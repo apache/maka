@@ -18,6 +18,7 @@
  */
 
 use crate::{durable::ExecutionIdentity, input::MessageInput};
+use maka_room_runtime::{Principal, RoomLayout};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -437,4 +438,18 @@ pub struct RoomState {
 pub struct RoomSearchMatch {
     pub message: RoomMessage,
     pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ActorProfile {
+    pub principal: Principal,
+    pub name: String,
+    pub avatar_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoomCore {
+    pub layout: RoomLayout,
+    pub actors: Vec<ActorProfile>,
 }

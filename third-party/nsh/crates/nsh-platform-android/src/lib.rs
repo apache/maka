@@ -40,6 +40,7 @@ mod package;
 pub mod permissions;
 pub mod picker;
 mod pixels;
+mod plugin_surface;
 mod presenting;
 pub mod proxy;
 pub mod receiver;

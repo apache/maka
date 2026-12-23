@@ -121,6 +121,14 @@ export function compareVersions(
   return 0;
 }
 
+export function preferLaterInstall(
+  current: string | null | undefined,
+  candidate: string | null | undefined,
+): boolean {
+  const order = compareVersions(current, candidate);
+  return order === null ? parseSemver(current) === null : order <= 0;
+}
+
 export function isNewerVersion(
   installed: string | null | undefined,
   remote: string | null | undefined,

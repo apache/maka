@@ -64,7 +64,7 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 
 ## Architecture
 
-- **One retained view per node, one window per surface.** Each node is an `NshView` (`view.rs`): an `Rc` node with
+- **One retained view per node.** Each node is an `NshView` (`view.rs`): an `Rc` node with
   its `ViewState` (frame, style, animated values, content), its children in drawing order and a weak parent. A
   surface's window draws its tree with Direct2D into a flip-model swap chain (`render.rs`); NSH content needs
   no child windows. Changing a view (`changed` / `moved`) queues it on its surface and invalidates the window;
@@ -81,6 +81,10 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   its composition; the composition stacks it in paint order like a web view's page and hands the component its
   `Placement` (transform, size, clip, corner radii, opacity) with `placed` every frame, which the component applies to
   its visual before the window commits. Unlike a child window, it is covered by what NSH draws after it.
+- **Plugin surfaces** (`plugin_surface.rs`) use a message-only window for engine wakeups and frame pacing.
+  Their swap chain and any nested composition layers sit inside a single `Portal` on the displaying window's
+  device. The displaying window hit-tests the host tree first and passes local coordinates to the plugin.
+  Its focused plugin receives keyboard and IME messages until focus leaves or a modal takes over.
 - **Backdrop views** (`backdrop.rs`). `windows={{ backdrop: { material: "blur" } }}` (`WindowsBackdrop::default()`) puts the system's
   blur of what is behind a see-through window under one view: a host backdrop brush (`CreateHostBackdropBrush`, with
   `DWMWA_USE_HOSTBACKDROPBRUSH`), a `Windows.UI.Composition` object that cannot join NSH's DirectComposition tree. A

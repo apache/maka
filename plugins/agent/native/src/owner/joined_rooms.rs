@@ -32,6 +32,7 @@ use maka_agent_facts::{
     },
 };
 use maka_agent_state::room::{
+    core::CoreRequest,
     guest::{ActiveRooms, BindableAgent, Binding, Bindings, Joined, JoinedState, Received},
     invite::{Membership, validate_display_name, validate_invite_max_uses},
     projection::{ProjectedMember, ProjectedMessage, RoomProjection, RoomRequest},
@@ -44,6 +45,7 @@ const _: () = assert!(
 use maka_capabilities::call::{Attachments, Scope, immutable_bytes};
 use maka_event_log::{
     StoreError,
+    connection::Query,
     writeback::{Prepared, Statement},
 };
 use serde_json::json;
@@ -69,6 +71,30 @@ pub enum RoomJoinSource {
 pub enum WakeOutcome {
     Delivered,
     BindingMismatch,
+}
+
+pub enum SpaceBridgeCommand {
+    Message(serde_json::Value),
+    Binary(Vec<u8>),
+}
+
+#[derive(Clone)]
+pub struct SpaceBridgeTx {
+    pub cmd: tokio::sync::mpsc::UnboundedSender<SpaceBridgeCommand>,
+    pub media: Option<maka_room_media::Client>,
+}
+
+pub struct RemoteSpaceConnection {
+    pub ui_source: String,
+    pub content_hash: String,
+    pub capabilities: Vec<String>,
+    pub ui_runtime: maka_plugin_core::package::RoomSpaceUiRuntime,
+    pub ui_entry: Option<String>,
+    pub ui_assets: std::collections::BTreeMap<String, Vec<u8>>,
+    pub is_community: bool,
+    pub tx: SpaceBridgeTx,
+    pub reliable_rx: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    pub datagram_rx: Option<crate::room_space::DatagramRx>,
 }
 
 pub trait RoomNetwork: std::marker::Send + Sync {
@@ -115,6 +141,11 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         max_uses: u32,
         expires: u64,
     ) -> BoxFuture<'a, Result<RoomInviteCreated, String>>;
+    fn core<'a>(
+        &'a self,
+        id: &'a str,
+        request: CoreRequest,
+    ) -> BoxFuture<'a, Result<maka_agent_facts::room::RoomCore, String>>;
     fn update_guest_agent<'a>(
         &'a self,
         id: &'a str,
@@ -122,15 +153,56 @@ pub trait RoomNetwork: std::marker::Send + Sync {
         agent_title: Option<String>,
         at: i64,
     ) -> BoxFuture<'a, Result<Option<String>, String>>;
+    fn delegated_space_connect<'a>(
+        &'a self,
+        _room: &'a str,
+        _space_id: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteSpaceConnection, String>> {
+        Box::pin(async { Err("Delegated space transport unavailable".into()) })
+    }
+    fn space_connect<'a>(
+        &'a self,
+        _id: &'a str,
+        _space_id: &'a str,
+    ) -> BoxFuture<'a, Result<RemoteSpaceConnection, String>> {
+        Box::pin(async { Err("Room space transport unavailable".into()) })
+    }
+    fn space_observe<'a>(
+        &'a self,
+        _target: crate::room_space::NetworkSeat,
+        _caller_session: &'a str,
+    ) -> BoxFuture<'a, Result<maka_agent_api::contract::RoomSpaceObserveOutput, String>> {
+        Box::pin(async { Err("Room space transport unavailable".into()) })
+    }
+    fn space_act<'a>(
+        &'a self,
+        _target: crate::room_space::NetworkSeat,
+        _caller_session: &'a str,
+        _action: &'a str,
+        _params: serde_json::Value,
+        _turn: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<maka_agent_api::contract::RoomSpaceActOutput, String>> {
+        Box::pin(async { Err("Room space transport unavailable".into()) })
+    }
 }
 
 #[derive(Clone)]
-pub struct RoomReceiver(pub(super) Weak<Owner>);
+pub struct RoomReceiver(pub(crate) Weak<Owner>);
+
+#[derive(Clone)]
+pub(crate) enum WakeSource {
+    Chat { member: String, op: Uuid },
+    GuestSpace { member: String },
+    Local,
+}
+
+fn guest_agent_id(membership_id: &str) -> String {
+    format!("guest_agent_{membership_id}")
+}
 
 pub(crate) enum Ingress {
     Wake {
-        member: String,
-        op: Uuid,
+        source: WakeSource,
         origin: MessageOrigin,
     },
     Post {
@@ -143,12 +215,62 @@ pub(crate) enum Ingress {
     },
 }
 
+struct GuestSpaceRoom {
+    membership: String,
+    session: String,
+}
+
+impl Query for GuestSpaceRoom {
+    type Output = Option<String>;
+
+    fn execute(self, db: &rusqlite::Connection) -> Result<Self::Output, StoreError> {
+        use rusqlite::OptionalExtension;
+        Ok(db.query_row(
+            "SELECT r.home_root_id, r.room_id FROM agent_joined_remote_rooms r
+             JOIN agent_joined_room_actors a ON a.join_id=r.join_id
+             WHERE r.membership_id=? AND a.local_session_id=? AND r.state='active' AND r.mode='collaborate'",
+            rusqlite::params![self.membership, self.session],
+            |row| Ok(maka_agent_state::room::guest::room_uri(
+                &row.get::<_, String>(0)?, &row.get::<_, String>(1)?,
+            )),
+        ).optional()?)
+    }
+}
+
 impl RoomReceiver {
     fn owner(&self) -> Result<Arc<Owner>, String> {
         self.0.upgrade().ok_or_else(|| "agent_closed".into())
     }
     pub fn run_owner(&self) -> Result<maka_agent_facts::durable::RunOwner, String> {
         Ok(self.owner()?.run_owner())
+    }
+    pub fn space_hub(&self) -> Result<Arc<crate::room_space::RoomSpaceHub>, String> {
+        Ok(self.owner()?.room_spaces.clone())
+    }
+    pub async fn space_client_asset(
+        &self,
+        package_id: &str,
+        entry: &str,
+        sha256: &[u8; 32],
+    ) -> Option<Vec<u8>> {
+        let owner = self.owner().ok()?;
+        owner
+            .room_spaces
+            .client_asset(package_id, entry, sha256)
+            .await
+    }
+    pub async fn space_connect_seat(
+        &self,
+        room_id: &str,
+        binding: &maka_room_runtime::SpaceBinding,
+        seat: crate::room_space::SpaceSeatDescriptor,
+    ) -> Result<crate::room_space::SpaceSeatConnection, String> {
+        let owner = self.owner()?;
+        let instance = owner
+            .room_spaces
+            .ensure_instance_monitored(room_id, binding, Some(owner.rooms()?))
+            .await?;
+        instance.connect_seat(seat).await
     }
 
     pub async fn publish(
@@ -262,6 +384,66 @@ impl RoomReceiver {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn guest_space_wake(
+        &self,
+        id: &str,
+        wake: crate::room_space::SpaceWake,
+    ) -> Result<(), String> {
+        let owner = self.owner()?;
+        let room = owner
+            .store
+            .data_writer()
+            .map_err(|e| e.to_string())?
+            .query(GuestSpaceRoom {
+                membership: id.into(),
+                session: wake.session.clone(),
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Space wake target is not bound to this membership")?;
+        self.wake_space(room, WakeSource::GuestSpace { member: id.into() }, wake)
+            .await
+    }
+
+    pub(crate) async fn wake_space(
+        &self,
+        room_id: String,
+        source: WakeSource,
+        wake: crate::room_space::SpaceWake,
+    ) -> Result<(), String> {
+        let owner = self.owner()?;
+        let args = json!({"roomId": room_id, "spaceId": wake.space_id});
+        let mut message = format!(
+            "Room Space requested your attention. Call RoomSpaceObserve({args}) to read your events and legal actions. Use RoomSpaceAct with the current turn if needed."
+        );
+        if matches!(source, WakeSource::GuestSpace { .. }) {
+            message.push_str(&format!(" Seat {:?} (you).", wake.seat_id));
+        }
+        if let Some(event) = wake.event {
+            message.push_str(&format!(" Recent event kind (untrusted data) {event:?}."));
+        }
+        let origin = MessageOrigin::RoomSpace {
+            room_id,
+            space_id: wake.space_id,
+            seat_id: wake.seat_id,
+        };
+        let result = owner
+            .native_mutation(
+                "send",
+                json!({"sessionId":wake.session, "message":message, "delivery":"steer"}),
+                Uuid::new_v4(),
+                Attachments::new(),
+                &owner.stop,
+                Some(Ingress::Wake { source, origin }),
+            )
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        if result["kind"] != "queued" {
+            return Err(format!("Space wake rejected: {result}"));
+        }
+        Ok(())
+    }
+
     pub async fn wake(
         &self,
         id: &str,
@@ -317,16 +499,13 @@ impl RoomReceiver {
             "maka://root/{}/session/{}",
             binding.home.root_id, binding.room_id
         );
-        let message = rooms::guest_envelope(&room, &page, &post);
+        let members = ProjectedMemberIndex::new(&page.members);
+        let message = rooms::guest_envelope(&room, &page, &post, &members, &guest_agent_id(id));
         let origin = MessageOrigin::Room {
             root_id: Some(binding.home.root_id.clone()),
             session_id: binding.room_id,
             message_id,
-            author: projected_author(
-                &binding.home.root_id,
-                &post,
-                &ProjectedMemberIndex::new(&page.members),
-            ),
+            author: projected_author(&binding.home.root_id, &post, &members),
             reply_to: post.reply_to,
             mentions: post.mentions,
             hop_count: Some(hop),
@@ -339,8 +518,10 @@ impl RoomReceiver {
                 Attachments::new(),
                 &owner.stop,
                 Some(Ingress::Wake {
-                    member: id.into(),
-                    op,
+                    source: WakeSource::Chat {
+                        member: id.into(),
+                        op,
+                    },
                     origin,
                 }),
             )
@@ -366,7 +547,7 @@ fn stored_mode(mode: &str) -> Result<InviteMode, String> {
 }
 
 pub(super) struct ProjectedMemberIndex<'a> {
-    by_id: std::collections::HashMap<&'a str, &'a ProjectedMember>,
+    pub(super) by_id: std::collections::HashMap<&'a str, &'a ProjectedMember>,
     guest_humans: std::collections::HashMap<&'a str, &'a str>,
 }
 
@@ -606,14 +787,15 @@ impl Owner {
                 )
                 .await
             }
-            Ingress::Wake { member, op, origin } => {
+            Ingress::Wake { source, origin } => {
                 let key = self.send_key(operation, &input.session_id);
                 let message = input.message.clone().into();
                 let prepared = self
-                    .prepare_agent_send(
-                        input,
+                    .prepare_room_wake(
+                        &input.session_id,
+                        &input,
                         message,
-                        Some(origin.clone()),
+                        origin,
                         &key,
                         operation,
                         scope,
@@ -625,8 +807,7 @@ impl Owner {
                             .message_writer(scope)?
                             .prepare_result(|_| {
                                 Ok(Enqueue {
-                                    member: member.clone(),
-                                    op: *op,
+                                    source: source.clone(),
                                     statement,
                                     value,
                                 })
@@ -642,8 +823,7 @@ impl Owner {
 }
 
 struct Enqueue {
-    member: String,
-    op: Uuid,
+    source: WakeSource,
     statement: Box<PreparedAgentSend>,
     value: QueuedSend,
 }
@@ -654,12 +834,19 @@ impl Statement for Enqueue {
         self.statement.retain()
     }
     fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<SendResult>, StoreError> {
-        let inserted = db.execute(
-            "INSERT INTO agent_room_guest_wakes(membership_id,op_id,message)
-            SELECT membership_id,?,? FROM agent_joined_remote_rooms WHERE membership_id=? AND local_session_id=? AND state='active' AND mode='collaborate'",
-            rusqlite::params![self.op.to_string(), self.value.message_id, self.member, self.value.session_id],
-        )?;
-        if inserted == 0 {
+        let bound = match &self.source {
+            WakeSource::Local => true,
+            WakeSource::GuestSpace { member } => GuestSpaceRoom {
+                membership: member.clone(),
+                session: self.value.session_id.clone(),
+            }.execute(db)?.is_some(),
+            WakeSource::Chat { member, op } => db.execute(
+                "INSERT INTO agent_room_guest_wakes(membership_id,op_id,message)
+                 SELECT membership_id,?,? FROM agent_joined_chat_rooms WHERE membership_id=? AND local_session_id=? AND state='active' AND mode='collaborate'",
+                rusqlite::params![op.to_string(), self.value.message_id, member, self.value.session_id],
+            )? != 0,
+        };
+        if !bound {
             return Err(StoreError::SessionNotFound);
         }
         let queued = self.statement.execute_for_room(db)?;
@@ -895,21 +1082,14 @@ impl Owner {
             .query(Bindings::Room {
                 root: root.into(),
                 room: room.into(),
+                local_session: scope.identity.agent().map(|exec| exec.session_id.clone()),
             })
             .await
             .map_err(|e| e.to_string())?;
         if found.len() > 1 {
             return Err("Ambiguous Room home".into());
         }
-        let Some(binding) = found.pop() else {
-            return Ok(None);
-        };
-        if let Some(exec) = scope.identity.agent()
-            && binding.session.as_deref() != Some(&exec.session_id)
-        {
-            return Err("Room is not bound to this Agent".into());
-        }
-        Ok(Some(binding))
+        Ok(found.pop())
     }
 
     pub(crate) async fn send_joined(
@@ -921,6 +1101,11 @@ impl Owner {
         scope: &Scope,
     ) -> Result<NativeMutation<SendResult>, String> {
         let caller = scope.identity.agent();
+        if let Some(exec) = caller
+            && binding.session.as_deref() != Some(&exec.session_id)
+        {
+            return Err("Only the default Chat Agent can post to this Room".into());
+        }
         let source = caller
             .map(|c| c.session_id.as_str())
             .or(binding.session.as_deref());
@@ -1027,7 +1212,37 @@ impl Owner {
         map: impl Fn(RoomManageResult) -> T + std::marker::Send + 'static,
     ) -> Result<NativeMutation<T>, String> {
         let binding = self.joined_room(&input.session_id, scope).await?;
+        let attach = matches!(input.action, RoomManageAction::AttachGuestAgent { .. });
         match input.action {
+            RoomManageAction::ReadCore => {
+                let core = self.network()?.core(&binding.id, CoreRequest::Read).await?;
+                Ok(NativeMutation::Returned(map(RoomManageResult::Core {
+                    core,
+                })))
+            }
+            RoomManageAction::DetachGuestAgent { local_session_id } => {
+                let target = local_session_id.trim();
+                if target.is_empty() {
+                    return Err("Local session ID must not be empty".into());
+                }
+                if let Some(exec) = scope.identity.agent()
+                    && exec.session_id != target
+                {
+                    return Err("Agents can only detach themselves".into());
+                }
+                let core = self
+                    .network()?
+                    .core(
+                        &binding.id,
+                        CoreRequest::Detach {
+                            session_id: target.into(),
+                        },
+                    )
+                    .await?;
+                Ok(NativeMutation::Returned(map(RoomManageResult::Core {
+                    core,
+                })))
+            }
             RoomManageAction::RenameGuestMember {
                 membership_id,
                 human_display_name,
@@ -1061,7 +1276,7 @@ impl Owner {
                     )
                     .await?;
                 let human_key = format!("guest_human_{membership_id}");
-                let agent_key = format!("guest_agent_{membership_id}");
+                let agent_key = guest_agent_id(&membership_id);
                 let resolved_human = projected
                     .members
                     .iter()
@@ -1146,7 +1361,11 @@ impl Owner {
                 )))
             }
             RoomManageAction::SetGuestAgent {
-                local_session_id,
+                local_session_id: Some(raw_session_id),
+                agent_title,
+            }
+            | RoomManageAction::AttachGuestAgent {
+                local_session_id: raw_session_id,
                 agent_title,
             } => {
                 let writer = self.message_writer(scope)?;
@@ -1161,76 +1380,93 @@ impl Owner {
                 }
                 let membership_id = binding.id.clone();
                 let at = i64::try_from(now()).map_err(|_| "invalid clock")?;
-                match local_session_id {
-                    Some(raw_session_id) => {
-                        let target_session = raw_session_id.trim().to_owned();
-                        if target_session.is_empty() {
-                            return Err("Local session ID must not be empty".into());
-                        }
-                        if target_session.starts_with("maka://") {
-                            return Err("Bound agent must be a local Agent session".into());
-                        }
-                        if scope
-                            .identity
-                            .agent()
-                            .is_some_and(|exec| exec.session_id == target_session)
-                        {
-                            self.scoped_session(scope, &target_session).await?;
-                        } else {
-                            self.require_interaction_access(scope, &target_session)
-                                .await?;
-                        }
-                        let default_title = writer
-                            .query(BindableAgent(target_session.clone()))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let requested_title = match agent_title.as_deref() {
-                            Some(raw) if !raw.trim().is_empty() => {
-                                validate_display_name(raw).map(str::to_owned)
-                            }
-                            _ => validate_display_name(&default_title).map(str::to_owned),
-                        }
-                        .map_err(|e| e.to_string())?;
-                        let resolved_agent = self
-                            .network()?
-                            .update_guest_agent(
-                                &membership_id,
-                                Some(target_session.clone()),
-                                Some(requested_title),
-                                at,
-                            )
-                            .await?
-                            .ok_or("Updated agent membership missing from Room projection")?;
-                        Ok(NativeMutation::Returned(map(
-                            RoomManageResult::GuestAgentUpdated {
-                                membership_id,
-                                local_session_id: Some(target_session),
-                                agent_title: Some(resolved_agent),
-                            },
-                        )))
-                    }
-                    None => {
-                        if agent_title
-                            .as_deref()
-                            .is_some_and(|raw| !raw.trim().is_empty())
-                        {
-                            return Err("Agent title requires a bound local session".into());
-                        }
-                        self.network()?
-                            .update_guest_agent(&membership_id, None, None, at)
-                            .await?;
-                        Ok(NativeMutation::Returned(map(
-                            RoomManageResult::GuestAgentUpdated {
-                                membership_id,
-                                local_session_id: None,
-                                agent_title: None,
-                            },
-                        )))
-                    }
+                let target_session = raw_session_id.trim().to_owned();
+                if target_session.is_empty() {
+                    return Err("Local session ID must not be empty".into());
                 }
+                if target_session.starts_with("maka://") {
+                    return Err("Bound agent must be a local Agent session".into());
+                }
+                if scope
+                    .identity
+                    .agent()
+                    .is_some_and(|exec| exec.session_id == target_session)
+                {
+                    self.scoped_session(scope, &target_session).await?;
+                } else {
+                    self.require_interaction_access(scope, &target_session)
+                        .await?;
+                }
+                let default_title = writer
+                    .query(BindableAgent(target_session.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let requested_title = match agent_title.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        validate_display_name(raw).map(str::to_owned)
+                    }
+                    _ => validate_display_name(&default_title).map(str::to_owned),
+                }
+                .map_err(|e| e.to_string())?;
+                if attach {
+                    let core = self
+                        .network()?
+                        .core(
+                            &membership_id,
+                            CoreRequest::Attach {
+                                session_id: target_session,
+                                title: requested_title,
+                            },
+                        )
+                        .await?;
+                    return Ok(NativeMutation::Returned(map(RoomManageResult::Core {
+                        core,
+                    })));
+                }
+                let resolved_agent = self
+                    .network()?
+                    .update_guest_agent(
+                        &membership_id,
+                        Some(target_session.clone()),
+                        Some(requested_title),
+                        at,
+                    )
+                    .await?
+                    .ok_or("Updated agent membership missing from Room projection")?;
+                Ok(NativeMutation::Returned(map(
+                    RoomManageResult::GuestAgentUpdated {
+                        membership_id,
+                        local_session_id: Some(target_session),
+                        agent_title: Some(resolved_agent),
+                    },
+                )))
+            }
+            RoomManageAction::SetGuestAgent {
+                local_session_id: None,
+                agent_title,
+            } => {
+                let membership_id = binding.id;
+                let at = i64::try_from(now()).map_err(|_| "invalid clock")?;
+                if agent_title
+                    .as_deref()
+                    .is_some_and(|raw| !raw.trim().is_empty())
+                {
+                    return Err("Agent title requires a bound local session".into());
+                }
+                self.network()?
+                    .update_guest_agent(&membership_id, None, None, at)
+                    .await?;
+                Ok(NativeMutation::Returned(map(
+                    RoomManageResult::GuestAgentUpdated {
+                        membership_id,
+                        local_session_id: None,
+                        agent_title: None,
+                    },
+                )))
             }
             _ => Err(
-                "Only renaming your own membership, updating your bound agent, or updating your avatar is supported in a joined Room"
+                "Only renaming your own membership, updating your bound agent, \
+                 or updating your avatar is supported in a joined Room"
                     .into(),
             ),
         }

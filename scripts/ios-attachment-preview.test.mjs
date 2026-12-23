@@ -17,6 +17,11 @@
  * under the License.
  */
 
+import * as policy from '../products/maka/ios-shell/app/state/attachmentPolicy.ts';
+import { PreviewSession } from '../products/maka/ios-shell/app/state/previewSession.ts';
+import { mkdtempDisposableSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -39,37 +44,56 @@ function signal(value) {
   return read;
 }
 
-test('Quick Look ignores a rejection after unmount', async (t) => {
-  const modal = new URL('../screens/chats/AttachmentPreviewModal.tsx', file);
-  const { code } = transformSync(readFileSync(modal, 'utf8'), { loader: 'tsx', format: 'cjs' });
-  const pending = Promise.withResolvers();
-  const dispose = t.mock.fn();
-  const warn = t.mock.fn();
-  let unmount;
-  const modules = {
-    nsh: {
-      signal,
-      effect: (fn) => fn(),
-      cleanup: (fn) => {
-        unmount = fn;
-      },
-    },
+test('only a saved, live preview can append a copy to its opening draft', async () => {
+  const owner = { rootId: 'host', sessionId: 'chat', generation: 1 };
+  const original = new File(['original'], 'Screenshot.png', { type: 'image/png' });
+  const copy = new File(['edited'], 'Markup.jpg', { type: 'image/jpeg' });
+  let items = [];
+  const append = (blob, target = owner) => {
+    const image = { ...target, name: blob.name, blob };
+    if (!policy.belongsToDraft(image, 'host', 'chat', 1)) return false;
+    items = policy.putAttachment(items, policy.imageEntry(image, items.length));
+    return true;
   };
-  const mod = { exports: {} };
-  compileFunction(code, ['module', 'require', 'console'])(mod, (name) => modules[name], { warn });
-  const { action, quickLook } = mod.exports.createPreviewActions(
-    () => 'blob:report',
-    () => ({ present: () => pending.promise, dispose }),
+  assert.equal(append(original), true);
+  for (const change of [{ rootId: 'other' }, { sessionId: 'other' }, { generation: 2 }])
+    assert.equal(append(copy, { ...owner, ...change }), false);
+  const source = items[0].local.url;
+  for (const outcome of ['cancel', 'failed', 'disposed', 'late rejection', 'changed', 'saved']) {
+    const dir = mkdtempDisposableSync(join(tmpdir(), 'preview-'));
+    const session = new PreviewSession({ dispose: dir.remove });
+    const pending = Promise.withResolvers();
+    let current = source;
+    const target = { add: append };
+    const editing = session.present(source, () => current, pending.promise, target.add);
+    target.add = () => assert.fail('must not use the newly selected draft');
+    if (outcome === 'disposed' || outcome === 'late rejection') session.dispose();
+    if (outcome === 'changed') current = null;
+    assert.equal(items.length, 1);
+    if (outcome === 'failed' || outcome === 'late rejection')
+      pending.reject(new Error('Invalid Markup image'));
+    else pending.resolve(outcome === 'cancel' ? null : copy);
+    if (outcome === 'failed') await assert.rejects(editing, /Invalid Markup/);
+    else assert.equal(await editing, ['cancel', 'saved'].includes(outcome) ? null : undefined);
+    if (existsSync(dir.path)) {
+      assert.ok(!['disposed', 'late rejection'].includes(outcome));
+      session.dispose();
+    }
+    assert.equal(existsSync(dir.path), false);
+  }
+  assert.deepEqual(
+    await Promise.all(
+      items.map(async ({ info, local }) => {
+        const blob = await (await fetch(local.url)).blob();
+        URL.revokeObjectURL(local.url);
+        return [info.name, await blob.text(), blob.type];
+      }),
+    ),
+    [
+      ['Screenshot.png', 'original', 'image/png'],
+      ['Markup.jpg', 'edited', 'image/jpeg'],
+    ],
   );
-  const presenting = quickLook('blob:report');
-  assert.equal(action(), 'preview');
-  unmount();
-  assert.equal(dispose.mock.callCount(), 1);
-  const changes = t.mock.method(action, 'set');
-  pending.reject(new Error('Could not present Quick Look'));
-  await presenting;
-  assert.equal(warn.mock.callCount(), 0);
-  assert.equal(changes.mock.callCount(), 0);
 });
 
 function chat(t, bytes, intercept, attachmentRange) {
@@ -420,6 +444,7 @@ function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
   const source = new URL('./attachments.ts', file);
   const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
   const modules = {
+    './attachmentPolicy': policy,
     nsh: {
       signal,
       computed: (fn) => fn,

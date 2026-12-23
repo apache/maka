@@ -17,6 +17,8 @@
  * under the License.
  */
 
+pub use super::core::SelfAgentBinding;
+use super::core::{RosterEntry, agent_id, home_roster, member_id, participant_id};
 use super::*;
 use maka_agent_facts::{
     artifact::{ArtifactKind, PublishedArtifact, upload_artifact_id},
@@ -25,7 +27,6 @@ use maka_agent_facts::{
     room::is_valid_room_avatar_id,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(
@@ -81,16 +82,7 @@ pub enum RoomRequest {
     },
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SelfAgentBinding {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Default, Serialize, Deserialize, Debug)]
 pub struct RoomProjection {
     pub title: String,
     pub topic: String,
@@ -250,6 +242,10 @@ impl Query for Project {
         let owner = serde_json::to_string(&self.store.owner)?;
         let member = super::invite::authorize(db, &owner, &self.peer, &self.membership)?;
         let room = &member.room;
+        if !matches!(&self.request,RoomRequest::Attachment{message_id,..} if message_id.is_empty())
+        {
+            super::core::require_chat(db, &owner, room)?;
+        }
         if let RoomRequest::Attachment {
             message_id,
             attachment_id,
@@ -258,16 +254,8 @@ impl Query for Project {
             let storage = visible_attachment(db, &owner, room, &message_id, &attachment_id)?;
             return Ok(RoomProjection {
                 title: member.title,
-                topic: String::new(),
-                members: Vec::new(),
-                historical_members: Vec::new(),
-                through: 0,
-                before: None,
-                after: None,
-                items: Vec::new(),
-                pinned: Vec::new(),
-                self_agent: None,
                 attachment: Some((message_id, storage)),
+                ..RoomProjection::default()
             });
         }
         let self_agent = (!member.chat_only).then_some(SelfAgentBinding {
@@ -524,19 +512,6 @@ impl Statement for Project {
     }
 }
 
-fn participant_id(kind: &str, room: &str, address: &str) -> String {
-    let digest = Sha256::new()
-        .chain_update(room)
-        .chain_update([0])
-        .chain_update(address)
-        .finalize();
-    format!("{kind}_{}", hex::encode(&digest[..16]))
-}
-
-fn agent_id(room: &str, address: &str) -> String {
-    participant_id("agent", room, address)
-}
-
 fn actor_id(room: &str, actor: RoomActor) -> String {
     match actor {
         RoomActor::Human => "human".into(),
@@ -647,7 +622,7 @@ fn load_historical_guest_members(
     if !missing.is_empty() {
         let mut pk_stmt = db.prepare_cached(
             "SELECT human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,human_avatar_id,agent_avatar_id
-             FROM agent_room_memberships WHERE membership_id=?1 AND owner=?2 AND room=?3",
+             FROM agent_room_chat_members WHERE membership_id=?1 AND owner=?2 AND room=?3",
         )?;
         for id in missing {
             if let Some((human_name, agent_title, human_avatar, agent_avatar)) = pk_stmt
@@ -800,77 +775,14 @@ fn project_message(
     item
 }
 
-fn member_id(room: &str, address: &str) -> String {
-    if address == "human"
-        || address.starts_with("guest_human_")
-        || address.starts_with("guest_agent_")
-    {
-        address.to_owned()
-    } else {
-        agent_id(room, address)
-    }
-}
-
-pub(super) struct RosterEntry {
-    pub(super) address: String,
-    pub(super) name: String,
-    pub(super) owner_name: Option<String>,
-    pub(super) avatar_id: Option<String>,
-}
-
 pub(super) fn roster(
     db: &Connection,
     owner: &str,
     room: &str,
 ) -> Result<Vec<RosterEntry>, StoreError> {
-    let (owner_name, owner_avatar_id): (Option<String>, Option<String>) = db
-        .query_row(
-            "SELECT owner_display_name, owner_avatar_id FROM agent_rooms WHERE owner=? AND session=?",
-            params![owner, room],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?
-        .unwrap_or((None, None));
-    let owner_name = owner_name.and_then(|value| super::invite::non_empty_name(&value));
-    let owner_avatar_id = owner_avatar_id.filter(|v| is_valid_room_avatar_id(v));
-    let mut members = vec![RosterEntry {
-        address: "human".into(),
-        name: owner_name.unwrap_or_else(|| "Human".into()),
-        owner_name: None,
-        avatar_id: owner_avatar_id,
-    }];
-    let mut agents = db.prepare_cached(
-        "SELECT m.member_session,
-                COALESCE(NULLIF(TRIM(m.display_name), ''), NULLIF(TRIM(s.configuration->>'title'), '')),
-                m.avatar_id
-         FROM agent_room_members m JOIN session_control s ON s.id=m.member_session
-         WHERE m.owner=?1 AND m.session=?2 AND NOT EXISTS(
-             SELECT 1 FROM session_retirements d WHERE d.session_id=s.id AND d.remove_session=1)
-         UNION ALL
-         SELECT 'maka://root/'||member_root||'/session/'||member_session,
-                COALESCE(NULLIF(TRIM(display_name), ''), NULLIF(TRIM(member_title), '')),
-                avatar_id
-         FROM agent_room_remote_members
-         WHERE owner=?1 AND session=?2
-         ORDER BY 1",
-    )?;
-    let mut rows = agents.query(params![owner, room])?;
-    while let Some(row) = rows.next()? {
-        let address: String = row.get(0)?;
-        let name = row
-            .get::<_, Option<String>>(1)?
-            .unwrap_or_else(|| member_id(room, &address));
-        members.push(RosterEntry {
-            address,
-            name,
-            owner_name: None,
-            avatar_id: row
-                .get::<_, Option<String>>(2)?
-                .filter(|v| is_valid_room_avatar_id(v)),
-        });
-    }
+    let mut members = home_roster(db, owner, room)?;
     let mut guests = db.prepare_cached(
-        "SELECT membership_id,human_display_name,agent_title,human_avatar_id,agent_avatar_id FROM agent_room_memberships
+        "SELECT membership_id,human_display_name,agent_title,human_avatar_id,agent_avatar_id FROM agent_room_chat_members
          WHERE owner=? AND room=? AND status='active' ORDER BY membership_id",
     )?;
     let mut rows = guests.query(params![owner, room])?;
@@ -898,6 +810,18 @@ pub(super) fn roster(
     Ok(members)
 }
 
+fn project_members(room: &str, members: Vec<RosterEntry>) -> Vec<ProjectedMember> {
+    members
+        .into_iter()
+        .map(|entry| ProjectedMember {
+            id: member_id(room, &entry.address),
+            name: entry.name,
+            owner_name: entry.owner_name,
+            avatar_id: entry.avatar_id,
+        })
+        .collect()
+}
+
 impl RoomProjection {
     fn load(
         db: &Connection,
@@ -906,6 +830,13 @@ impl RoomProjection {
         title: String,
         members: Vec<RosterEntry>,
     ) -> Result<Self, StoreError> {
+        if !super::core::has_chat(db, owner, room)? {
+            return Ok(Self {
+                title,
+                members: project_members(room, members),
+                ..Self::default()
+            });
+        }
         Self::load_with_items(
             db,
             owner,
@@ -933,15 +864,7 @@ impl RoomProjection {
         before: Option<String>,
         after: Option<String>,
     ) -> Result<Self, StoreError> {
-        let members: Vec<ProjectedMember> = members
-            .into_iter()
-            .map(|entry| ProjectedMember {
-                id: member_id(room, &entry.address),
-                name: entry.name,
-                owner_name: entry.owner_name,
-                avatar_id: entry.avatar_id,
-            })
-            .collect();
+        let members = project_members(room, members);
         const MAX_PINNED_MESSAGES: u32 = 32;
         const MAX_PINNED_PREVIEW_CHARS: usize = 512;
         let mut pinned = load_pinned_messages(db, owner, room, Some(MAX_PINNED_MESSAGES))?;

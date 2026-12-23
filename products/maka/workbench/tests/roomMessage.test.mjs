@@ -33,6 +33,7 @@ import {
   formatInlineRoleMention,
   formatRoomQuote,
   isGroupContinuation,
+  isHumanRoomMember,
   resolveRoomTimelineInitialSurface,
   roomInlineSegments,
   roomOwnerLabel,
@@ -418,4 +419,11 @@ test('parseRoomInviteMaxUses enforces positive integers within shared max bound'
     ok: false,
     reason: 'too_large',
   });
+});
+
+test('isHumanRoomMember distinguishes owner and guest humans from local and guest agents', () => {
+  assert.equal(isHumanRoomMember({ sessionId: 'human' }), true);
+  assert.equal(isHumanRoomMember({ sessionId: 'guest_human_m123' }), true);
+  assert.equal(isHumanRoomMember({ sessionId: 'guest_agent_m123' }), false);
+  assert.equal(isHumanRoomMember({ sessionId: 's_agent_1' }), false);
 });

@@ -51,7 +51,9 @@ import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { isInvitationOnly } from './RoomInviteCard';
 import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody } from './UserMessageBody';
+import { useLiveMessageStyle } from './roomMotion';
 import {
+  animateDisclosure,
   dropdownMotionProps,
   motion,
   chatBodyTextStyle,
@@ -250,6 +252,8 @@ export function MessageRow({
   conversationTitle,
   multiSelect,
   multiSelectId,
+  isLive,
+  testID,
 }: {
   item: () => Row;
   compactChat?: boolean;
@@ -309,6 +313,9 @@ export function MessageRow({
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   multiSelectId?: () => string;
+  /** True only when a message genuinely arrives live after session hydration. */
+  isLive?: () => boolean;
+  testID?: string;
 }) {
   const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
@@ -367,6 +374,7 @@ export function MessageRow({
         };
         const setExpanded = (action: MessageRowToggle) => {
           if (!ownsRow(action)) return;
+          animateDisclosure();
           expanded.set(action.value);
         };
         const replyActions = () => isReplyWithActions(row()) && Boolean(row().position);
@@ -771,24 +779,29 @@ export function MessageRow({
             </If>
           </ContextMenu>
         );
+        const enterStyle = useLiveMessageStyle(Boolean(isLive?.()));
         const userTopSpacer = () => user() && !compactChat;
         const message = (
           <View
+            testID={testID}
             class={menu && 'group'}
             // Launcher questions share a line with their hover actions and leave
             // 12 pt before the reply. The full transcript has actions underneath.
-            style={{
-              paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
-              paddingBottom: user()
-                ? compactChat
-                  ? 12
-                  : platform.idiom === 'terminal'
-                    ? 16
-                    : 0
-                : 0,
-              gap: 0,
-              width: '100%',
-            }}
+            style={[
+              {
+                paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
+                paddingBottom: user()
+                  ? compactChat
+                    ? 12
+                    : platform.idiom === 'terminal'
+                      ? 16
+                      : 0
+                  : 0,
+                gap: 0,
+                width: '100%',
+              },
+              enterStyle,
+            ]}
           >
             <If
               when={user()}

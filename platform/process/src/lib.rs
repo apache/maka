@@ -38,7 +38,7 @@ mod output;
 pub mod system;
 pub use output::{Captured as PipeResult, Outcome as ProcessOutcome, Termination};
 #[cfg(unix)]
-mod group;
+pub mod group;
 mod process;
 pub mod pty;
 mod shell;
@@ -475,9 +475,7 @@ fn launch_error(error: std::io::Error) -> ToolError {
 
 pub fn validate_command(command: &str) -> Result<(), ToolError> {
     if command.trim().is_empty() || command.contains('\0') {
-        return Err(failed(
-            "Shell requires a nonempty command of at most 64 KiB without NUL",
-        ));
+        return Err(failed("Shell requires a nonempty command without NUL"));
     }
     Ok(())
 }

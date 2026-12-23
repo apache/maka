@@ -101,6 +101,8 @@ semver = "1.0.28"
 tar = { version = "0.4.46", default-features = false }
 maka-host-runtime.workspace = true
 maka-remote-pairing.workspace = true
+maka-room-media.workspace = true
+maka-room-runtime.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
 maka-server-web.workspace = true
 maka-event-log.workspace = true

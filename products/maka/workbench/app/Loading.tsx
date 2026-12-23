@@ -32,8 +32,8 @@ import {
   type ViewRef,
   Easing,
 } from 'nsh';
+import { Presence } from 'nsh/base';
 import { appearance } from './appearance';
-import { delayed } from './delayed';
 import { tr } from './locale';
 import {
   createAgentLoaderDriver,
@@ -52,6 +52,7 @@ import {
   DISCLOSURE_GAP,
   DISCLOSURE_LEADING_SLOT,
   radius,
+  useDelayedLoading,
 } from './ui';
 import { Icon } from './Icon';
 
@@ -97,16 +98,84 @@ export function LoadingIndicator(props: { label?: string; size?: number; color?:
   );
 }
 
-export const LOADING_DELAY_MS = 200;
+export const LOADING_DELAY_MS = motion.feedbackDelay;
 
-function useDelayedVisibility(delay: number | undefined): () => boolean {
+function useDelayedVisibility(
+  active: () => boolean,
+  delay: number | undefined,
+  minHold: number | undefined,
+): () => boolean {
   const ms = delay ?? LOADING_DELAY_MS;
-  if (ms <= 0) return () => true;
-  return delayed(() => true, ms);
+  return useDelayedLoading(active, { delay: ms, minHold: minHold ?? motion.feedbackMin });
 }
 
-export function LoadingState(props: { label?: string; delay?: number }) {
-  const shown = useDelayedVisibility(props.delay);
+/**
+ * Coordinates a skeleton/spinner with real content: waits `delay` (300ms) before showing
+ * the placeholder so fast loads never flash, holds it for at least `minHold` (500ms) once
+ * visible, and cross-fades cleanly into the loaded content.
+ */
+export function LoadingReveal(props: {
+  loading: boolean;
+  delay?: number;
+  minHold?: number;
+  fallback: JSX.Element;
+  children: JSX.Element;
+  style?: object;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  const showPlaceholder = useDelayedVisibility(() => props.loading, props.delay, props.minHold);
+  const revealedFromPlaceholder = signal(false);
+  effect(() => {
+    if (showPlaceholder()) revealedFromPlaceholder.set(true);
+  });
+  const showContent = () => !props.loading && !showPlaceholder();
+  return (
+    <View style={[{ position: 'relative', flex: 1, minHeight: 0 }, props.style]}>
+      <Presence
+        when={showPlaceholder()}
+        class={
+          terminal
+            ? undefined
+            : `transition-opacity duration-${motion.collapse} ease-in-out motion-reduce:transition-none`
+        }
+        startingClass={terminal ? undefined : 'opacity-0'}
+        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        style={{
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          top: 0,
+          bottom: 0,
+          pointerEvents: showPlaceholder() ? 'auto' : 'none',
+        }}
+      >
+        {props.fallback}
+      </Presence>
+      <Presence
+        when={showContent()}
+        class={
+          terminal
+            ? undefined
+            : `transition-opacity duration-${motion.collapse} ease-in-out motion-reduce:transition-none`
+        }
+        startingClass={terminal || !revealedFromPlaceholder() ? undefined : 'opacity-0'}
+        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        style={{ flex: 1, minHeight: 0 }}
+      >
+        {props.children}
+      </Presence>
+    </View>
+  );
+}
+
+export function LoadingState(props: {
+  label?: string;
+  delay?: number;
+  active?: boolean;
+  minHold?: number;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  const shown = useDelayedVisibility(() => props.active !== false, props.delay, props.minHold);
   return (
     <View
       style={{
@@ -118,14 +187,24 @@ export function LoadingState(props: { label?: string; delay?: number }) {
         gap: 8,
       }}
     >
-      <If when={shown()}>
+      <Presence
+        when={shown()}
+        class={
+          terminal
+            ? undefined
+            : `transition-opacity duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`
+        }
+        startingClass={terminal ? undefined : 'opacity-0'}
+        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+        style={{ alignItems: 'center', justifyContent: 'center', gap: 8 }}
+      >
         <LoadingIndicator size={24} label={props.label} />
-        <If when={platform.idiom === 'terminal'}>
+        <If when={terminal}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>
             {props.label ?? tr('Loading…')}
           </Text>
         </If>
-      </If>
+      </Presence>
     </View>
   );
 }
@@ -138,9 +217,11 @@ export function SkeletonGroup(props: {
   children: JSX.Element;
   label?: string;
   delay?: number;
+  active?: boolean;
+  minHold?: number;
   style?: object;
 }) {
-  const shown = useDelayedVisibility(props.delay);
+  const shown = useDelayedVisibility(() => props.active !== false, props.delay, props.minHold);
   const terminal = platform.idiom === 'terminal';
   return (
     <If
@@ -153,7 +234,13 @@ export function SkeletonGroup(props: {
         </If>
       }
     >
-      <If when={shown()}>
+      <Presence
+        when={shown()}
+        class={`transition-opacity duration-${motion.indicatorIn} ease-in-out motion-reduce:transition-none`}
+        startingClass="opacity-0"
+        endingClass={`opacity-0 duration-${motion.indicatorOut}`}
+        style={{ flex: 1, minHeight: 0 }}
+      >
         <View
           role="progressbar"
           accessibilityLabel={props.label ?? tr('Loading…')}
@@ -170,7 +257,7 @@ export function SkeletonGroup(props: {
         >
           {props.children}
         </View>
-      </If>
+      </Presence>
     </If>
   );
 }

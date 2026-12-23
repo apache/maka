@@ -170,7 +170,7 @@ pub(super) fn authorize(
         bool,
     ) = db
         .query_row(
-            "SELECT room,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,CASE WHEN mode='collaborate' THEN agent_session_hint END,mode='chat_only' FROM agent_room_memberships
+            "SELECT room,human_display_name,CASE WHEN mode='collaborate' THEN agent_title END,CASE WHEN mode='collaborate' THEN agent_session_hint END,mode='chat_only' FROM agent_room_chat_members
          WHERE owner=? AND peer_id=? AND membership_id=? AND status='active'",
             params![owner, peer, membership],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -199,7 +199,7 @@ where
     }
 }
 
-struct Write<F>(F);
+pub(super) struct Write<F>(pub(super) F);
 impl<T: Send + 'static, F> Statement for Write<F>
 where
     F: Fn(&Connection) -> Result<Prepared<T>, StoreError> + Send + 'static,
@@ -392,19 +392,20 @@ impl RoomStore {
                 return Err(StoreError::SessionNotFound);
             }
             db.execute(
-                "INSERT INTO agent_room_memberships(membership_id,owner,room,peer_id,join_id,invite_id,human_display_name,agent_session_hint,agent_title,mode,status,created_at)
-                    SELECT ?,owner,room,?,?,invite_id,?,?,?,mode,'active',cast(unixepoch('subsec')*1000 AS INTEGER)
+                "INSERT INTO agent_room_memberships(membership_id,owner,room,peer_id,join_id,invite_id,human_display_name,mode,status,created_at)
+                    SELECT ?,owner,room,?,?,invite_id,?,mode,'active',cast(unixepoch('subsec')*1000 AS INTEGER)
                     FROM agent_room_invites WHERE invite_id=?",
                 params![
                     membership,
                     guest.peer,
                     guest.join_id,
                     guest.name,
-                    guest.agent.as_ref().map(|a| &a.session_id),
-                    guest.agent.as_ref().map(|a| &a.title),
                     id
                 ],
             )?;
+            if let Some(agent) = &guest.agent {
+                set_default_agent(db, &membership, Some(&agent.title), Some(&agent.session_id))?;
+            }
             db.execute("INSERT INTO agent_room_membership_outbox(membership_id,kind,payload) VALUES(?,'title',?)", params![membership, title])?;
             bump(db, &owner, &room)?;
             Ok(change(membership.clone(), Some(room)))
@@ -430,7 +431,9 @@ impl RoomStore {
                 });
             }
             revoke_active(db, &owner, &room, &id, peer.is_none())?;
-            Ok(change((), Some(room)))
+            let mut result = change((), Some(room));
+            result.notification = result.notification.with_sessions([core::member_route(&id)]);
+            Ok(result)
         });
         self.data.write(op).await
     }
@@ -554,7 +557,7 @@ pub(super) fn rename_guest_membership_tx(
     let next_agent = agent_title.map(validate_display_name).transpose()?;
     let (current_human, current_agent, mode): (String, Option<String>, String) = db
         .query_row(
-            "SELECT human_display_name,agent_title,mode FROM agent_room_memberships
+            "SELECT human_display_name,agent_title,mode FROM agent_room_chat_members
              WHERE owner=? AND room=? AND membership_id=? AND status='active'",
             params![owner, room, membership_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -572,10 +575,16 @@ pub(super) fn rename_guest_membership_tx(
     let changed = resolved_human != current_human || resolved_agent != current_agent;
     if changed {
         db.execute(
-            "UPDATE agent_room_memberships SET human_display_name=?,agent_title=?
+            "UPDATE agent_room_memberships SET human_display_name=?
              WHERE owner=? AND room=? AND membership_id=? AND status='active'",
-            params![resolved_human, resolved_agent, owner, room, membership_id],
+            params![resolved_human, owner, room, membership_id],
         )?;
+        if let Some(title) = next_agent {
+            db.execute(
+                "UPDATE agent_room_actors SET title=? WHERE membership_id=? AND is_default=1",
+                params![title, membership_id],
+            )?;
+        }
         bump(db, owner, room)?;
     }
     Ok((
@@ -628,7 +637,7 @@ impl Statement for SetGuestAvatarStatement {
         }
         let current: Option<String> = if self.agent {
             db.query_row(
-                "SELECT agent_avatar_id FROM agent_room_memberships WHERE owner=? AND room=? AND membership_id=? AND status='active'",
+                "SELECT agent_avatar_id FROM agent_room_chat_members WHERE owner=? AND room=? AND membership_id=? AND status='active'",
                 params![owner, member.room, self.membership_id],
                 |r| r.get(0),
             )?
@@ -648,8 +657,8 @@ impl Statement for SetGuestAvatarStatement {
         if column_changed {
             if self.agent {
                 db.execute(
-                    "UPDATE agent_room_memberships SET agent_avatar_id=?1 WHERE owner=?2 AND room=?3 AND membership_id=?4 AND status='active'",
-                    params![self.avatar_id, owner, member.room, self.membership_id],
+                    "UPDATE agent_room_actors SET avatar_id=? WHERE membership_id=? AND is_default=1",
+                    params![self.avatar_id, self.membership_id],
                 )?;
             } else {
                 db.execute(
@@ -680,6 +689,28 @@ impl Statement for SetGuestAvatarStatement {
     }
 }
 
+fn set_default_agent(
+    db: &Connection,
+    member: &str,
+    title: Option<&str>,
+    hint: Option<&str>,
+) -> Result<(), StoreError> {
+    db.execute(
+        "DELETE FROM agent_room_actors WHERE membership_id=? AND is_default=1 AND (? IS NULL OR session_hint IS NOT ?)",
+        params![member, title, hint],
+    )?;
+    if let Some(title) = title {
+        db.execute(
+            "INSERT INTO agent_room_actors(membership_id,actor_id,session_hint,title,is_default)
+             VALUES(?,lower(hex(randomblob(16))),?,?,1)
+             ON CONFLICT(membership_id,session_hint) DO UPDATE SET title=excluded.title,is_default=1
+             ON CONFLICT(membership_id) WHERE is_default=1 DO UPDATE SET title=excluded.title",
+            params![member, hint, title],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn update_guest_agent_binding_tx(
     db: &Connection,
     owner: &str,
@@ -695,12 +726,12 @@ pub(super) fn update_guest_agent_binding_tx(
             return Err(invalid("Agent session hint requires an agent title"));
         }
         (None, None) => None,
-        (Some(_), Some(hint)) => Some(validate_display_name(hint)?),
+        (Some(_), Some(hint)) => Some(super::core::validate_session_id(hint)?),
         (Some(_), None) => None,
     };
     let (current_title, current_hint, mode): (Option<String>, Option<String>, String) = db
         .query_row(
-            "SELECT agent_title,agent_session_hint,mode FROM agent_room_memberships
+            "SELECT agent_title,agent_session_hint,mode FROM agent_room_chat_members
              WHERE owner=? AND room=? AND membership_id=? AND status='active'",
             params![owner, room, membership_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -710,29 +741,18 @@ pub(super) fn update_guest_agent_binding_tx(
     if mode != "collaborate" {
         return Err(invalid("Chat-only memberships cannot bind an agent"));
     }
-    let next_title_owned = next_title.map(str::to_owned);
-    let next_hint_owned = next_hint.map(str::to_owned);
-    let binding_changed = next_title_owned != current_title || next_hint_owned != current_hint;
+    let binding_changed =
+        next_title != current_title.as_deref() || next_hint != current_hint.as_deref();
     if binding_changed {
-        db.execute(
-            "UPDATE agent_room_memberships SET agent_title=?,agent_session_hint=?
-             WHERE owner=? AND room=? AND membership_id=? AND status='active'",
-            params![
-                next_title_owned,
-                next_hint_owned,
-                owner,
-                room,
-                membership_id
-            ],
-        )?;
+        set_default_agent(db, membership_id, next_title, next_hint)?;
     }
-    let wakes_cancelled = if next_title_owned.is_none() {
+    let wakes_cancelled = if next_title.is_none() {
         db.execute(
             "UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL
              WHERE membership_id=? AND kind='wake' AND status='pending' AND terminal IS NULL",
             [membership_id],
         )? != 0
-    } else if next_hint_owned != current_hint {
+    } else if next_hint != current_hint.as_deref() {
         db.execute(
             "UPDATE agent_room_membership_outbox SET status='cancelled',payload=NULL
              WHERE membership_id=? AND kind='wake' AND status='pending' AND acknowledged=0 AND terminal IS NULL",
@@ -748,7 +768,7 @@ pub(super) fn update_guest_agent_binding_tx(
     Ok(changed)
 }
 
-fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {
+pub(super) fn bump(db: &Connection, owner: &str, room: &str) -> Result<(), StoreError> {
     db.execute(
         "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
         params![owner, room],

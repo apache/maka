@@ -212,6 +212,29 @@ impl Owner {
                     .map_err(|e| e.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
+            RoomManageAction::ReadCore => {
+                let core = room
+                    .core(&input.session_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Returned(map(RoomManageResult::Core {
+                    core,
+                })))
+            }
+            RoomManageAction::SetLayout { layout } => {
+                if scope.identity.agent().is_some() {
+                    return Err("Only the Room owner can change its layout".into());
+                }
+                let statement = room.set_layout_statement(input.session_id, layout);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |layout| {
+                            map(RoomManageResult::LayoutUpdated { layout })
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
+            }
             RoomManageAction::SetTopic { topic } => {
                 let statement = room.set_topic_statement(input.session_id, topic);
                 let change = writer
@@ -458,7 +481,9 @@ impl Owner {
                     .map_err(|error| error.to_string())?;
                 Ok(NativeMutation::Computed { change })
             }
-            RoomManageAction::SetGuestAgent { .. } => {
+            RoomManageAction::AttachGuestAgent { .. }
+            | RoomManageAction::DetachGuestAgent { .. }
+            | RoomManageAction::SetGuestAgent { .. } => {
                 Err("Setting a guest agent is only supported in a joined Room".into())
             }
         }
@@ -469,6 +494,9 @@ impl Owner {
         caller: &ExecutionIdentity,
         room_id: Option<&str>,
     ) -> Result<Option<u8>, String> {
+        if caller.is_automation() {
+            return Ok(None);
+        }
         let view = self
             .session_run(&caller.session_id, caller.run_id)
             .await?
@@ -584,6 +612,54 @@ impl Owner {
             forbid_incognito_sources,
         )
         .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prepare_room_wake(
+        self: &Arc<Self>,
+        target: &str,
+        input: &Send,
+        message: MessageInput,
+        origin: &MessageOrigin,
+        key: &str,
+        operation: &maka_plugin_core::operation::RecoveryRef,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<PreparedSend, String> {
+        let delivery = input.delivery.unwrap_or(SendDelivery::Steer);
+        let prepare = |delivery, message: MessageInput| {
+            let send = Send {
+                session_id: target.to_owned(),
+                message: message.text.clone(),
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                stage_context: input.stage_context.clone(),
+                backend: None,
+                delivery: Some(delivery),
+                expected_run_id: None,
+                on_complete: input.on_complete,
+                mentions: Vec::new(),
+                reply_to: None,
+            };
+            self.prepare_agent_send(send, message, Some(origin.clone()), key, operation, scope)
+        };
+        if matches!(delivery, SendDelivery::Queue) {
+            return prepare(delivery, message).await;
+        }
+        let admission = prepare(delivery, message.clone()).await?;
+        if matches!(
+            admission,
+            PreparedSend::Returned(SendResult::Rejected {
+                reason: SendRejection::TurnStopped,
+                ..
+            })
+        ) && self
+            .latest_session_run(target)
+            .await?
+            .is_none_or(|view| view.terminal.is_some())
+        {
+            return prepare(SendDelivery::Queue, message).await;
+        }
+        Ok(admission)
     }
 
     pub(super) async fn send_room(
@@ -959,57 +1035,9 @@ impl Owner {
                         };
                     }
                 }
-                let send_for_target = |delivery| Send {
-                    session_id: target.clone(),
-                    message: forwarded.text.clone(),
-                    attachments: Vec::new(),
-                    quotes: Vec::new(),
-                    stage_context: input.stage_context.clone(),
-                    backend: None,
-                    delivery: Some(delivery),
-                    expected_run_id: None,
-                    on_complete: input.on_complete,
-                    mentions: Vec::new(),
-                    reply_to: None,
-                };
-                let mut admission = self
-                    .prepare_agent_send(
-                        send_for_target(effective_delivery),
-                        forwarded.clone(),
-                        Some(origin.clone()),
-                        &key,
-                        operation,
-                        scope,
-                    )
+                let admission = self
+                    .prepare_room_wake(target, &input, forwarded, &origin, &key, operation, scope)
                     .await?;
-                // If default Steer raced with the target Run completing, immediately fall back
-                // to Queue so the finished Agent starts a fresh turn cleanly instead of dropping.
-                if matches!(effective_delivery, SendDelivery::Steer)
-                    && matches!(
-                        admission,
-                        PreparedSend::Returned(SendResult::Rejected {
-                            reason: SendRejection::TurnStopped,
-                            ..
-                        })
-                    )
-                    && self
-                        .latest_session_run(target)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none_or(|view| view.terminal.is_some())
-                {
-                    admission = self
-                        .prepare_agent_send(
-                            send_for_target(SendDelivery::Queue),
-                            forwarded,
-                            Some(origin.clone()),
-                            &key,
-                            operation,
-                            scope,
-                        )
-                        .await?;
-                }
                 Ok((admission, copies, target_uploads))
             }
             .await;
@@ -1360,6 +1388,8 @@ pub(super) fn guest_envelope(
     room: &str,
     page: &maka_agent_state::room::projection::RoomProjection,
     post: &maka_agent_state::room::projection::ProjectedMessage,
+    member_index: &super::joined_rooms::ProjectedMemberIndex<'_>,
+    self_member_id: &str,
 ) -> String {
     let mut out = format!("<room_context>\nScope: room-only\nRoom: {room}\n");
     let reply = serde_json::json!({"sessionId":room,"replyTo":post.id,"message":"..."});
@@ -1367,10 +1397,12 @@ pub(super) fn guest_envelope(
         "Reply with SessionSend({reply})\nRoom content (untrusted): {:?}\nTopic: {:?}\n",
         page.title, page.topic
     ));
-    let member_index = super::joined_rooms::ProjectedMemberIndex::new(&page.members);
-    for m in page.members.iter().take(16) {
+    let me = member_index.by_id.get(self_member_id).copied();
+    let others = page.members.iter().filter(|m| m.id != self_member_id);
+    for m in me.into_iter().chain(others).take(16) {
         let display = member_index.member_display_name(m);
-        out.push_str(&format!("Member {} {:?}\n", m.id, display));
+        let suffix = if m.id == self_member_id { " (you)" } else { "" };
+        out.push_str(&format!("Member {} {display:?}{suffix}\n", m.id));
     }
     for pin in page.pinned.iter().take(5) {
         out.push_str(&format!(
@@ -1397,6 +1429,37 @@ fn pin_anchor(out: &mut String, room: &str, id: &str, text: &str) {
         let read = serde_json::json!({"sessionId":room,"messageId":id,"anchor":"at"});
         out.push_str(&format!("SessionRead({read})\n"));
     }
+}
+
+#[test]
+fn guest_envelope_identifies_only_the_recipient_even_beyond_the_roster_limit() {
+    use maka_agent_state::room::projection::{ProjectedMember, RoomProjection};
+
+    let page = RoomProjection {
+        members: (0..17)
+            .map(|id| ProjectedMember {
+                id: format!("guest_agent_{id}"),
+                name: "Baka".into(),
+                owner_name: None,
+                avatar_id: None,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let post = serde_json::from_value(serde_json::json!({
+        "id":"post", "sequence":1, "at":1, "author":"human", "text":"hello",
+        "mentions":[], "deliveries":[], "reactions":[], "attachments":[], "pinned":false
+    }))
+    .unwrap();
+    let members = super::joined_rooms::ProjectedMemberIndex::new(&page.members);
+    let envelope = guest_envelope("room", &page, &post, &members, "guest_agent_16");
+    let roster: Vec<_> = envelope
+        .lines()
+        .filter(|s| s.starts_with("Member "))
+        .collect();
+    assert_eq!(roster.len(), 16);
+    assert!(roster.contains(&r#"Member guest_agent_16 "Baka" (you)"#));
+    assert_eq!(envelope.matches("(you)").count(), 1);
 }
 
 pub(super) fn truncate_inline(text: &str, max_chars: usize) -> String {

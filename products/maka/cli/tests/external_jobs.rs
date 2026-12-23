@@ -395,6 +395,7 @@ struct Rig {
     commands: Vec<Child>,
     clients: Vec<Client>,
     evidence: Vec<JoinHandle<Result<Transcript>>>,
+    resources: std::collections::HashMap<u64, Descriptor>,
     controller: Controller,
 }
 impl Rig {
@@ -407,6 +408,7 @@ impl Rig {
             commands: vec![],
             clients: vec![],
             evidence: vec![],
+            resources: std::collections::HashMap::new(),
             controller: Controller::open().await?,
         })
     }
@@ -512,7 +514,15 @@ impl Rig {
         }
         Ok(committed)
     }
-    async fn resource(&self, pid: u64) -> Result<Descriptor> {
+    async fn resource(&mut self, pid: u64) -> Result<Descriptor> {
+        if let Some(descriptor) = self.resources.get(&pid) {
+            return Ok(descriptor.clone());
+        }
+        let descriptor = self.resolve_resource(pid).await?;
+        self.resources.insert(pid, descriptor.clone());
+        Ok(descriptor)
+    }
+    async fn resolve_resource(&self, pid: u64) -> Result<Descriptor> {
         let events = self.controller.events();
         if !events
             .iter()
@@ -1855,6 +1865,191 @@ async fn quitting_host_reaps_the_active_original_external_process() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exact_stop_isolates_parallel_original_external_jobs() {
     run_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_concurrent_section_creation_and_writer_lock_failure() {
+    let mut rig = Rig::new().await.expect("owned external job fixture");
+    let outcome = AssertUnwindSafe(async {
+        let (mut anchor, bootstrap) = phase("start original Host", rig.start()).await?;
+        let state_dir = rig.sandbox.home.to_string_lossy().into_owned();
+        phase(
+            "configure codex runtime with slow section creation",
+            rig.configure_with_env(
+                &mut anchor,
+                &bootstrap,
+                "codex",
+                &[
+                    ("FAKE_STATE_DIR", state_dir),
+                    ("FAKE_SECTION_CREATE_DELAY_MS", "150".into()),
+                ],
+            ),
+        )
+        .await?;
+        phase("close bootstrap session", bootstrap.close()).await?;
+        rig.clients.pop();
+        let sdk = phase("connect to active Host", connect_sdk(&mut rig, &anchor)).await?;
+
+        let (launched_b, launched_e) = tokio::join!(
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "B",
+                "codex-section-race-b",
+                false,
+                "codex",
+            ),
+            launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "E",
+                "codex-section-race-e",
+                false,
+                "codex",
+            ),
+        );
+        let (session_b, run_b) = launched_b?;
+        let (session_e, run_e) = launched_e?;
+        let (ready_b, ready_e) = tokio::join!(
+            rig.controller.event("B", "ready"),
+            rig.controller.event("E", "ready"),
+        );
+        let ready_b = ready_b?;
+        let ready_e = ready_e?;
+        let thread_b = ready_b["thread"]
+            .as_str()
+            .ok_or("thread_b missing")?
+            .to_owned();
+        let thread_e = ready_e["thread"]
+            .as_str()
+            .ok_or("thread_e missing")?
+            .to_owned();
+
+        rig.controller.send(
+            ready_b["pid"].as_u64().unwrap(),
+            json!({"action":"complete"}),
+        )?;
+        rig.controller.send(
+            ready_e["pid"].as_u64().unwrap(),
+            json!({"action":"complete"}),
+        )?;
+        phase(
+            "first concurrent turn B completes",
+            terminal_state(&sdk, &session_b, &run_b, "completed"),
+        )
+        .await?;
+        phase(
+            "first concurrent turn E completes",
+            terminal_state(&sdk, &session_e, &run_e, "completed"),
+        )
+        .await?;
+
+        let events = rig.controller.events();
+        let creates: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "thread_section_create")
+            .collect();
+        assert_eq!(
+            creates.len(),
+            1,
+            "concurrent fresh sessions must create at most one Maka section: {events:?}"
+        );
+        assert_eq!(creates[0]["name"], "Maka");
+        let section_id = creates[0]["sectionId"]
+            .as_str()
+            .ok_or("created section id missing")?
+            .to_owned();
+
+        let moves: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "thread_section_move")
+            .collect();
+        assert_eq!(moves.len(), 2, "{moves:?}");
+        assert!(moves.iter().all(|e| e["sectionId"] == section_id));
+        assert!(moves.iter().any(|e| e["thread"] == thread_b));
+        assert!(moves.iter().any(|e| e["thread"] == thread_e));
+
+        let names: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "thread_name_set")
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names.iter().all(|e| {
+                e["name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with(" (Maka)"))
+            }),
+            "{names:?}"
+        );
+
+        let lock_file = rig.sandbox.home.join(format!("lock-thread-{thread_b}"));
+        tokio::fs::write(&lock_file, b"locked")
+            .await
+            .map_err(|error| error.to_string())?;
+        let locked_run = phase(
+            "send follow-up while Codex thread writer lock is held",
+            send_native(&sdk, &session_b, "F", "locked-followup", false),
+        )
+        .await?;
+        phase(
+            "locked resume fails cleanly",
+            terminal_state(&sdk, &session_b, &locked_run, "failed"),
+        )
+        .await?;
+        let locked_history = phase(
+            "read writer-lock failure from session history",
+            query(
+                &sdk,
+                "agent",
+                "history",
+                json!({"sessionId":session_b,"position":{"kind":"start"},"includeThinking":false}),
+            ),
+        )
+        .await?;
+        let locked_text = serde_json::to_string(&locked_history).unwrap();
+        assert!(
+            locked_text.contains("Codex Desktop") && locked_text.contains(&thread_b),
+            "writer-lock failure should explain Codex Desktop lock and thread id: {locked_history}"
+        );
+
+        tokio::fs::remove_file(&lock_file)
+            .await
+            .map_err(|error| error.to_string())?;
+        let unlocked_run = phase(
+            "retry follow-up after clearing Codex thread lock",
+            send_native(&sdk, &session_b, "D", "unlocked-followup", false),
+        )
+        .await?;
+        let resumed = phase(
+            "resumed turn reuses original Codex thread",
+            rig.controller.event("D", "ready"),
+        )
+        .await?;
+        assert_eq!(resumed["thread"], thread_b);
+        rig.controller.send(
+            resumed["pid"].as_u64().unwrap(),
+            json!({"action":"complete"}),
+        )?;
+        phase(
+            "unlocked retry completes",
+            terminal_state(&sdk, &session_b, &unlocked_run, "completed"),
+        )
+        .await?;
+
+        phase("close UI session", sdk.close()).await?;
+        rig.clients.pop();
+        phase("quit Host", rig.hosts[0].quit(&mut anchor)).await?;
+        Ok::<_, String>(())
+    })
+    .catch_unwind()
+    .await;
+    let cleanup = rig.cleanup().await;
+    match outcome {
+        Err(panic) => std::panic::resume_unwind(panic),
+        Ok(Err(error)) => panic!("{error}; cleanup={cleanup:?}"),
+        Ok(Ok(())) => assert!(cleanup.is_empty(), "{cleanup:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4719,6 +4914,7 @@ enum BridgeCut {
     NestedPair,
     LocalReturned,
     ChildAdmitted,
+    ChildStarted,
     WaitAdmitted,
     WaitInterrupted,
     CleanupConfirmed,
@@ -4728,7 +4924,10 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
     let path = rig.sandbox.root.join("runtime-rust.sqlite");
     let run = run.as_str().unwrap().to_owned();
     let cleanup = matches!(cut, BridgeCut::CleanupConfirmed);
-    let child = matches!(cut, BridgeCut::ChildAdmitted | BridgeCut::NestedPair);
+    let child = matches!(
+        cut,
+        BridgeCut::ChildAdmitted | BridgeCut::ChildStarted | BridgeCut::NestedPair
+    );
     let local = matches!(cut, BridgeCut::LocalReturned);
     let count = if matches!(cut, BridgeCut::Pair | BridgeCut::NestedPair) {
         2
@@ -4779,7 +4978,12 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
                 |r| r.get::<_,bool>(0),
             )
         }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
-        if reached {
+        if reached
+            && (!matches!(cut, BridgeCut::ChildStarted)
+                || tokio::fs::try_exists(rig.sandbox.workspace.join("nested-shell-started"))
+                    .await
+                    .map_err(|e| e.to_string())?)
+        {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5421,6 +5625,16 @@ async fn lost_bridge_case(label: &str, startup: Startup) {
                 rejected["reason"], "original_operation_unsettled",
                 "{rejected}"
             );
+            let rev = session_revision(&recovery, &session).await?;
+            let blocked_remove = mutate(
+                &recovery,
+                "agent",
+                "changeSession",
+                json!({ "sessionId": session, "expectedRevision": rev, "action": "remove" }),
+            )
+            .await?;
+            assert_eq!(blocked_remove["kind"], "rejected", "{blocked_remove}");
+            assert_eq!(blocked_remove["reason"], "busy", "{blocked_remove}");
             recovery.close().await?;
             rig.clients.pop();
             rig.hosts[1].quit(&mut reopened).await?;
@@ -5676,6 +5890,217 @@ async fn lost_bridge_rejects_service_drift_in_failed_run() {
     lost_bridge_case(
         "ACP-bound",
         Startup::FailedBound(Some(ChildGap::MissingService)),
+    )
+    .await;
+}
+
+async fn session_revision(client: &Client, session: &str) -> Result<u64> {
+    let read = query(
+        client,
+        "agent",
+        "sessionRead",
+        json!({ "sessionId": session }),
+    )
+    .await?;
+    read["session"]["revision"]
+        .as_u64()
+        .ok_or_else(|| format!("missing session revision: {read}"))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_bridge_sessions_can_be_archived_and_removed() {
+    configured_case("antigravity", "ACP-bound", async |rig, _, sdk, _| {
+        let (session, run) = launch(
+            &sdk,
+            &rig.sandbox.workspace,
+            "ACP-bound",
+            "Lost MCP return before delete",
+            true,
+            "antigravity",
+        )
+        .await?;
+        let original = rig.controller.event("ACP-bound", "ready").await?;
+        let _ = rig.resource(original["pid"].as_u64().unwrap()).await?;
+        bridge_cut(rig, &run, BridgeCut::Bound).await?;
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].sigkill().await?;
+
+        let (mut reopened, recovery) = rig.start().await?;
+        terminal_state(&recovery, &session, &run, "failed").await?;
+        bridge_cut(rig, &run, BridgeCut::CleanupConfirmed).await?;
+
+        let followup = send_native(&recovery, &session, "ACP-wake", "Follow-up", false).await?;
+        let wake = rig.controller.event("ACP-wake", "ready").await?;
+        let _ = rig.resource(wake["pid"].as_u64().unwrap()).await?;
+        terminal_state(&recovery, &session, &followup, "completed").await?;
+
+        let rev = session_revision(&recovery, &session).await?;
+        let archived = mutate(
+            &recovery,
+            "agent",
+            "changeSession",
+            json!({ "sessionId": session, "expectedRevision": rev, "action": "archive" }),
+        )
+        .await?;
+        assert_eq!(archived["kind"], "changed", "{archived}");
+        assert_eq!(archived["session"]["archived"], true, "{archived}");
+
+        let rev = archived["session"]["revision"].as_u64().unwrap();
+        let removed = mutate(
+            &recovery,
+            "agent",
+            "changeSession",
+            json!({ "sessionId": session, "expectedRevision": rev, "action": "remove" }),
+        )
+        .await?;
+        assert_eq!(removed["kind"], "removed", "{removed}");
+
+        recovery.close().await?;
+        rig.clients.pop();
+        rig.hosts[1].quit(&mut reopened).await?;
+        Ok(())
+    })
+    .await;
+
+    configured_case("antigravity", "ACP-nested", async |rig, _, sdk, _| {
+        let (session, run) = launch(
+            &sdk,
+            &rig.sandbox.workspace,
+            "ACP-nested",
+            "Lost MCP return with unconfirmed bound child stays busy",
+            true,
+            "antigravity",
+        )
+        .await?;
+        let original = rig.controller.event("ACP-nested", "ready").await?;
+        let _ = rig.resource(original["pid"].as_u64().unwrap()).await?;
+        bridge_cut(rig, &run, BridgeCut::ChildStarted).await?;
+        sdk.close().await?;
+        rig.clients.pop();
+        rig.hosts[0].sigkill().await?;
+
+        let (mut reopened, recovery) = rig.start().await?;
+        terminal_state(&recovery, &session, &run, "failed").await?;
+        bridge_cut(rig, &run, BridgeCut::CleanupConfirmed).await?;
+
+        let followup = send_native(&recovery, &session, "ACP-wake", "Follow-up", false).await?;
+        let wake = rig.controller.event("ACP-wake", "ready").await?;
+        let _ = rig.resource(wake["pid"].as_u64().unwrap()).await?;
+        terminal_state(&recovery, &session, &followup, "completed").await?;
+
+        let rev = session_revision(&recovery, &session).await?;
+        for action in ["archive", "remove"] {
+            let rejected = mutate(
+                &recovery,
+                "agent",
+                "changeSession",
+                json!({ "sessionId": session, "expectedRevision": rev, "action": action }),
+            )
+            .await?;
+            assert_eq!(rejected["kind"], "rejected", "{action}: {rejected}");
+            assert_eq!(rejected["reason"], "busy", "{action}: {rejected}");
+        }
+
+        recovery.close().await?;
+        rig.clients.pop();
+        rig.hosts[1].quit(&mut reopened).await?;
+        Ok(())
+    })
+    .await;
+
+    configured_case(
+        "antigravity",
+        "ACP-original",
+        async |rig, _, sdk, deployment| {
+            let (session, run) = launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-original",
+                "Historical lost bridge direct delete",
+                true,
+                "antigravity",
+            )
+            .await?;
+            let original = rig.controller.event("ACP-original", "ready").await?;
+            let pid = original["pid"].as_u64().unwrap();
+            checkpoint(&sdk, &session, &run, &original["checkpoint"]).await?;
+            sdk.close().await?;
+            rig.clients.pop();
+            rig.hosts[0].sigkill().await?;
+            rig.transcript(pid).await?;
+            append_bridge_fixture(rig, &run, Startup::FailedThenCleaned, deployment).await?;
+
+            let (mut reopened, recovery) = rig.start().await?;
+            terminal_state(&recovery, &session, &run, "failed").await?;
+            bridge_cut(rig, &run, BridgeCut::CleanupConfirmed).await?;
+
+            let rev = session_revision(&recovery, &session).await?;
+            let removed = mutate(
+                &recovery,
+                "agent",
+                "changeSession",
+                json!({ "sessionId": session, "expectedRevision": rev, "action": "remove" }),
+            )
+            .await?;
+            assert_eq!(removed["kind"], "removed", "{removed}");
+
+            recovery.close().await?;
+            rig.clients.pop();
+            rig.hosts[1].quit(&mut reopened).await?;
+            Ok(())
+        },
+    )
+    .await;
+
+    configured_case(
+        "antigravity",
+        "ACP-original",
+        async |rig, _, sdk, deployment| {
+            let (session, run) = launch(
+                &sdk,
+                &rig.sandbox.workspace,
+                "ACP-original",
+                "Historical lost bridge direct fork",
+                true,
+                "antigravity",
+            )
+            .await?;
+            let original = rig.controller.event("ACP-original", "ready").await?;
+            let pid = original["pid"].as_u64().unwrap();
+            checkpoint(&sdk, &session, &run, &original["checkpoint"]).await?;
+            sdk.close().await?;
+            rig.clients.pop();
+            rig.hosts[0].sigkill().await?;
+            rig.transcript(pid).await?;
+            append_bridge_fixture(rig, &run, Startup::FailedThenCleaned, deployment).await?;
+
+            let (mut reopened, recovery) = rig.start().await?;
+            terminal_state(&recovery, &session, &run, "failed").await?;
+            bridge_cut(rig, &run, BridgeCut::CleanupConfirmed).await?;
+
+            let rev = session_revision(&recovery, &session).await?;
+            let forked = mutate(
+                &recovery,
+                "agent",
+                "fork",
+                json!({
+                    "sessionId": session,
+                    "expectedRevision": rev,
+                    "position": { "kind": "end" },
+                    "title": "Forked historical lost bridge",
+                    "labels": [],
+                }),
+            )
+            .await?;
+            assert_eq!(forked["kind"], "forked", "{forked}");
+
+            recovery.close().await?;
+            rig.clients.pop();
+            rig.hosts[1].quit(&mut reopened).await?;
+            Ok(())
+        },
     )
     .await;
 }

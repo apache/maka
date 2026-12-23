@@ -143,7 +143,11 @@ pub(crate) fn listens(surface: &Surface, view: &NshView) -> bool {
 pub(crate) fn native_owns(view: &NshView) -> bool {
     matches!(
         view.state().kind,
-        ViewKind::Input | ViewKind::WebView | ViewKind::Native | ViewKind::Video
+        ViewKind::Input
+            | ViewKind::WebView
+            | ViewKind::Native
+            | ViewKind::Video
+            | ViewKind::PluginSurface
     )
 }
 

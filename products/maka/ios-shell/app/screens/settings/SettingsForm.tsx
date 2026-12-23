@@ -17,13 +17,24 @@
  * under the License.
  */
 
-import { platform, safeAreaInsets, Scroll, Text, View, token, type JSX } from 'nsh';
-import { AlertDialog, Input, MenuButton, NavPage, Switch as BaseSwitch } from 'nsh/base';
+import {
+  effect,
+  platform,
+  safeAreaInsets,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  token,
+  type JSX,
+} from 'nsh';
+import { AlertDialog, Input, MenuButton, NavPage, Presence, Switch as BaseSwitch } from 'nsh/base';
 import { Switch as NativeSwitch } from 'nsh-system-controls';
 import { tr } from '../../locale';
 import { hostById } from '../../state/hostPool';
 import type { SettingsWork } from '../../state/settings/rpc';
-import { type } from '../../theme/tokens';
+import { motion, type } from '../../theme/tokens';
 import { ActionButton, BannerNotice, GroupDivider, GroupRow, ScreenHeader } from '../../ui';
 
 import { ListSkeleton } from '../../ui/Skeleton';
@@ -48,6 +59,11 @@ export function SettingsForm(
   },
 ) {
   const insets = safeAreaInsets();
+  const displayedError = signal(untracked(() => props.work.error()));
+  effect(() => {
+    const next = props.work.error();
+    if (next) displayedError.set(next);
+  });
   const back = async () => {
     if (!props.dirty) return props.onBack();
     const current = props.work.fence();
@@ -96,14 +112,29 @@ export function SettingsForm(
           paddingBottom: Math.max(insets().bottom, 20) + 24,
         }}
       >
-        <If when={props.work.error()}>
+        <Presence
+          when={Boolean(props.work.error())}
+          onClose={() => {
+            if (!props.work.error()) displayedError.set('');
+          }}
+          class={`transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}
+          startingClass="opacity-0 -translate-y-[4px]"
+          endingClass={`opacity-0 duration-${motion.indicatorOut}`}
+          style={{ pointerEvents: Boolean(props.work.error()) ? 'auto' : 'none' }}
+        >
           <BannerNotice
-            title={props.work.error()}
+            title={displayedError()}
             tone="destructive"
             actionLabel={!props.ready ? tr('Retry') : undefined}
-            onAction={!props.ready ? props.reload : undefined}
+            onAction={
+              !props.ready
+                ? () => {
+                    if (props.work.error()) props.reload();
+                  }
+                : undefined
+            }
           />
-        </If>
+        </Presence>
         <If when={!props.ready && !props.work.busy() && !props.work.error()}>
           <BannerNotice
             title={tr('Unavailable')}
@@ -209,11 +240,11 @@ export function SettingSwitchControl(props: {
             justifyContent: 'center',
             opacity: props.disabled ? 0.45 : 1,
           }}
-          trackClass="w-[44px] h-[26px] p-[2px] rounded-full flex-row items-center checked:justify-end"
+          trackClass={`w-[44px] h-[26px] p-[2px] rounded-full flex-row items-center checked:justify-end transition-colors duration-${motion.release} motion-reduce:transition-none`}
           trackStyle={{
             backgroundColor: props.checked ? token('success') : token('surface-muted'),
           }}
-          thumbClass="size-[22px] rounded-full"
+          thumbClass={`size-[22px] rounded-full transition-transform duration-${motion.release} motion-reduce:transition-none`}
           thumbStyle={{ backgroundColor: token('primary-foreground') }}
         />
       }

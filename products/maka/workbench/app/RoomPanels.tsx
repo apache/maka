@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
+import {
+  cleanup,
+  effect,
+  platform,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  View,
+  windowSize,
+  type JSX,
+} from 'nsh';
 import { Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
@@ -48,6 +59,7 @@ import {
   type RoomLink,
   roomDeliveryReasonKey,
   guestMember,
+  isHumanRoomMember,
   roomAuthorMember,
   roomMemberId,
   roomRootLabel,
@@ -67,6 +79,7 @@ import {
   inputTextStyle,
   layered,
   lineWidth,
+  motion,
   PILL,
   quietFocusStyle,
   quietHoverStyle,
@@ -161,12 +174,21 @@ export function RoomHeaderControls(props: {
   guest?: boolean;
   hostName?: string;
   link?: () => RoomLink | null;
+  reconnecting?: () => boolean;
+  inspectorOpen?: () => boolean;
+  onToggleInspector?: () => void;
+  onOpenConnection?: () => void;
   sessionId: string;
   host: Host;
   members(): readonly AgentRoomMember[];
   pinned(): readonly AgentRoomMessage[];
   inspecting(): string | null;
   name(id: string): string;
+  spaceLabel?: () => string;
+  spacePluginActive?: () => boolean;
+  returnToSpaceLabel?: () => string | null;
+  onReturnToSpace?: () => void;
+  onOpenSpaces?: () => void;
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
   onJump(messageId: string): void;
@@ -175,17 +197,95 @@ export function RoomHeaderControls(props: {
 }) {
   const pinnedOpen = signal(false);
   const searchOpen = signal(false);
+  const avatarGroupHovered = signal(false);
+  const hoveredAvatarIndex = signal<number | null>(null);
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
   const shownMembers = () => activeMembers().slice(0, 5);
   const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
   const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
-  const headerBtnSize = () => (touch || narrow() ? 34 : 26);
+  const headerBtnSize = () => (touch || narrow() ? 34 : 28);
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
   const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+      <If when={Boolean(props.onReturnToSpace && props.returnToSpaceLabel?.())}>
+        <Button
+          testID="room-header-return-space"
+          accessibilityLabel={tr('Return to {space}', {
+            space: props.returnToSpaceLabel?.() ?? '',
+          })}
+          tooltip={textTooltip(() =>
+            tr('Return to {space}', { space: props.returnToSpaceLabel?.() ?? '' }),
+          )}
+          onPress={() => props.onReturnToSpace?.()}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: 26,
+            paddingHorizontal: 8,
+            marginRight: 4,
+            borderRadius: radius(6),
+            backgroundColor: stateLayer('selected'),
+            borderWidth: lineWidth(),
+            borderColor: C.accent,
+          }}
+          surface="filled"
+          fill={stateLayer('selected')}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon name="mosaic" size={12} color={C.accentText} />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.accentText,
+              fontWeight: fontWeights.medium,
+            }}
+          >
+            {tr('Return to {space}', { space: props.returnToSpaceLabel?.() ?? '' })}
+          </Text>
+        </Button>
+      </If>
+      <If when={Boolean(props.onOpenSpaces && props.spaceLabel)}>
+        <Button
+          testID="room-header-space-picker"
+          accessibilityLabel={tr('Room spaces')}
+          tooltip={textTooltip(() => tr('Room spaces'))}
+          onPress={() => props.onOpenSpaces?.()}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: 26,
+            paddingHorizontal: 8,
+            marginRight: 4,
+            borderRadius: radius(6),
+            backgroundColor: props.spacePluginActive?.() ? stateLayer('selected') : C.surface,
+            borderWidth: lineWidth(),
+            borderColor: props.spacePluginActive?.() ? C.accent : C.lineSoft,
+          }}
+          surface="filled"
+          fill={props.spacePluginActive?.() ? stateLayer('selected') : C.surface}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon
+            name={props.spacePluginActive?.() ? 'mosaic' : 'conversation'}
+            size={12}
+            color={props.spacePluginActive?.() ? C.accentText : C.secondary}
+          />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: props.spacePluginActive?.() ? C.accentText : C.text,
+              fontWeight: props.spacePluginActive?.() ? fontWeights.medium : fontWeights.regular,
+            }}
+          >
+            {props.spaceLabel?.() ?? tr('Chat')}
+          </Text>
+        </Button>
+      </If>
       <If when={guestLink()}>
         {(link) => (
           <Button
@@ -199,21 +299,16 @@ export function RoomHeaderControls(props: {
                 ? `${props.hostName} · ${roomLinkLabel(link())}`
                 : roomLinkLabel(link()),
             )}
-            onPress={props.onOpenMembers}
+            onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
-              gap: 5,
-              height: 22,
-              paddingHorizontal: 8,
-              marginRight: 4,
-              borderRadius: radius(PILL),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
+              gap: 6,
+              height: 26,
+              paddingHorizontal: 7,
+              marginRight: 2,
+              borderRadius: radius(6),
             }}
-            surface="filled"
-            fill={C.surface}
             focusStyle={quietFocusStyle()}
           >
             <View
@@ -225,17 +320,52 @@ export function RoomHeaderControls(props: {
                 backgroundColor: roomLinkTone(link()),
               }}
             />
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
               {narrow() ? formatRoomLatency(link().rttMs) : roomLinkLabel(link())}
             </Text>
           </Button>
         )}
       </If>
+      <If when={Boolean(props.guest && !guestLink() && props.reconnecting?.())}>
+        <Button
+          accessibilityLabel={tr('Reconnecting…')}
+          tooltip={textTooltip(() => props.hostName ?? tr('Reconnecting…'))}
+          onPress={props.onOpenConnection ?? props.onToggleInspector ?? props.onOpenMembers}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 6,
+            height: 26,
+            paddingHorizontal: 7,
+            marginRight: 2,
+            borderRadius: radius(6),
+          }}
+          focusStyle={quietFocusStyle()}
+        >
+          <View
+            accessibilityElementsHidden
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 3,
+              backgroundColor: C.warning,
+            }}
+          />
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Reconnecting…')}</Text>
+        </Button>
+      </If>
       {/* On narrow screens collapse avatar stack to a compact member count pill so the Room title stays readable */}
       <If
         when={narrow()}
         else={
-          <View style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}>
+          <View
+            onMouseEnter={() => avatarGroupHovered.set(true)}
+            onMouseLeave={() => {
+              avatarGroupHovered.set(false);
+              hoveredAvatarIndex.set(null);
+            }}
+            style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}
+          >
             <Each of={shownMembers()} key={roomMemberId}>
               {(member, index) => {
                 const isWorking = () => member().activity === 'working';
@@ -251,12 +381,41 @@ export function RoomHeaderControls(props: {
                       : null;
                   return status ? title() + ' · ' + status : title();
                 };
+                const animateHover = () => platform.idiom !== 'terminal' && !reduceMotion();
+                const avatarLiftStyle = () => {
+                  if (!animateHover()) return {};
+                  const active = hoveredAvatarIndex();
+                  const hovered = avatarGroupHovered();
+                  const i = index();
+                  const dist = active === null ? null : Math.abs(i - active);
+                  const liftY = dist === 0 ? -3 : dist === 1 ? -1.5 : 0;
+                  const spreadX =
+                    hovered && active !== null
+                      ? i < active
+                        ? -3
+                        : i > active
+                          ? 3
+                          : 0
+                      : hovered
+                        ? (i - (shownMembers().length - 1) / 2) * 2
+                        : 0;
+                  const scale = dist === 0 ? 1.08 : 1;
+                  const dur = hovered ? motion.hoverIn : motion.hoverOut;
+                  const ease = hovered ? motion.ease : motion.easePop;
+                  return {
+                    transform: [{ translateX: spreadX }, { translateY: liftY }, { scale }],
+                    transition: `transform ${dur}ms ${ease}`,
+                  };
+                };
                 return (
                   <View
+                    onMouseEnter={() => hoveredAvatarIndex.set(index())}
                     style={{
                       position: 'relative',
                       marginLeft: index() === 0 ? 0 : -6,
-                      zIndex: isInspected() ? 6 : 5 - index(),
+                      zIndex:
+                        hoveredAvatarIndex() === index() ? 8 : isInspected() ? 6 : 5 - index(),
+                      ...avatarLiftStyle(),
                     }}
                   >
                     <If when={isWorking() && !isInspected()}>
@@ -522,6 +681,29 @@ export function RoomHeaderControls(props: {
             }}
           />
         </Popover>
+      </If>
+      <If when={Boolean(props.onToggleInspector)}>
+        <Button
+          pressScale="icon"
+          accessibilityLabel={tr('Inspector sections')}
+          tooltip={textTooltip(() => tr('Inspector sections'))}
+          selected={Boolean(props.inspectorOpen?.())}
+          onPress={() => props.onToggleInspector?.()}
+          style={{
+            ...controlStyle(),
+            minHeight: headerBtnSize(),
+            height: headerBtnSize(),
+            width: headerBtnSize(),
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: props.inspectorOpen?.() ? stateLayer('selected') : 'transparent',
+          }}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon name="panelRight" size={14} color={props.inspectorOpen?.() ? C.text : C.muted} />
+        </Button>
       </If>
       <If when={Boolean(props.menuItems)}>
         <Menu
@@ -2189,5 +2371,400 @@ export function RoomMembersModal(props: {
         <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
       </If>
     </ModalDialog>
+  );
+}
+
+export type RoomInspectorTab = 'members' | 'pinned' | 'connection';
+
+/** Collapsible desktop right inspector pane for Room members, pinned messages, and connection info. */
+export function RoomInspectorPane(props: {
+  guest?: boolean;
+  hostName?: string;
+  link?: () => RoomLink | null;
+  reconnecting?: () => boolean;
+  tab?: () => RoomInspectorTab;
+  onSelectTab?: (tab: RoomInspectorTab) => void;
+  sessionId: string;
+  members(): readonly AgentRoomMember[];
+  pinned(): readonly AgentRoomMessage[];
+  inspecting(): string | null;
+  name(id: string): string;
+  onOpenAgent(id: string): void;
+  onOpenMembers(): void;
+  onJump(messageId: string): void;
+  onUnpin(messageId: string): void;
+}) {
+  const localTab = signal<RoomInspectorTab>('members');
+  const tab = () => props.tab?.() ?? localTab();
+  const selectTab = (next: RoomInspectorTab) => {
+    if (props.onSelectTab) props.onSelectTab(next);
+    else localTab.set(next);
+  };
+  const activeMembers = () => props.members().filter((m) => !m.unavailable);
+  const humanMembers = () => activeMembers().filter(isHumanRoomMember);
+  const agentMembers = () => activeMembers().filter((m) => !isHumanRoomMember(m));
+  const guestLink = () => (props.guest ? (props.link?.() ?? null) : null);
+
+  const memberStatusText = (member: AgentRoomMember) => {
+    if (member.activity === 'waiting' || (member.pendingInteractions ?? 0) > 0) {
+      return tr('Delivery waiting');
+    }
+    if (member.activity === 'working') {
+      return tr('Delivery working');
+    }
+    if (!isHumanRoomMember(member)) return member.roleName || null;
+    return null;
+  };
+
+  const renderMemberRow = (member: () => AgentRoomMember) => {
+    const id = () => roomMemberId(member());
+    const label = () => props.name(id());
+    const isHuman = () => isHumanRoomMember(member());
+    const isWorking = () => member().activity === 'working';
+    const isWaiting = () =>
+      member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
+    const isInspected = () => !isHuman() && props.inspecting() === id();
+    const status = () => memberStatusText(member());
+    const content = (
+      <>
+        <View style={{ position: 'relative' }}>
+          <RoomAvatar
+            id={id}
+            name={label}
+            size={24}
+            fontSize={fontSizes.micro}
+            sessionId={props.sessionId}
+            avatarId={() => member().avatarId}
+          />
+          <If when={isWorking() || isWaiting()}>
+            <View
+              accessibilityElementsHidden
+              style={{
+                position: 'absolute',
+                right: -1,
+                bottom: -1,
+                width: 8,
+                height: 8,
+                borderRadius: 4,
+                backgroundColor: isWaiting() ? C.warning : C.accent,
+                borderWidth: 1.5,
+                borderColor: C.background,
+              }}
+            />
+          </If>
+        </View>
+        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <Text
+            style={[
+              {
+                fontSize: fontSizes.secondary,
+                fontWeight: isInspected() ? fontWeights.medium : fontWeights.regular,
+                color: isInspected() ? C.accentText : C.text,
+              },
+              { numberOfLines: 1 },
+            ]}
+          >
+            {label()}
+          </Text>
+          <If when={Boolean(status())}>
+            <Text
+              style={[
+                {
+                  fontSize: fontSizes.caption,
+                  color: isWaiting() ? C.warning : isWorking() ? C.accentText : C.muted,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {status()!}
+            </Text>
+          </If>
+        </View>
+      </>
+    );
+    const rowStyle = {
+      flexDirection: 'row' as const,
+      alignItems: 'center' as const,
+      gap: 10,
+      paddingHorizontal: 8,
+      paddingVertical: 6,
+      borderRadius: radius(6),
+      backgroundColor: isInspected() ? stateLayer('selected') : 'transparent',
+    };
+    return (
+      <If when={!isHuman()} else={<View style={rowStyle}>{content}</View>}>
+        <Button
+          accessibilityLabel={label()}
+          onPress={() => props.onOpenAgent(id())}
+          style={rowStyle}
+          focusStyle={quietFocusStyle()}
+        >
+          {content}
+        </Button>
+      </If>
+    );
+  };
+
+  return (
+    <View
+      style={{
+        width: 264,
+        flexShrink: 0,
+        borderLeftWidth: lineWidth(),
+        borderLeftColor: C.lineSoft,
+        backgroundColor: C.background,
+        flexDirection: 'column',
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 4,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          borderBottomWidth: lineWidth(),
+          borderBottomColor: C.lineSoft,
+        }}
+      >
+        <Button
+          accessibilityLabel={tr('Members')}
+          selected={tab() === 'members'}
+          onPress={() => selectTab('members')}
+          style={{
+            height: 26,
+            paddingHorizontal: 8,
+            borderRadius: radius(6),
+            justifyContent: 'center',
+            backgroundColor: tab() === 'members' ? stateLayer('selected') : 'transparent',
+          }}
+          focusStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              ...captionTextStyle,
+              fontWeight: tab() === 'members' ? fontWeights.medium : fontWeights.regular,
+              color: tab() === 'members' ? C.text : C.muted,
+            }}
+          >
+            {tr('Members')}
+          </Text>
+        </Button>
+        <Button
+          accessibilityLabel={tr('Pinned')}
+          selected={tab() === 'pinned'}
+          onPress={() => selectTab('pinned')}
+          style={{
+            height: 26,
+            paddingHorizontal: 8,
+            borderRadius: radius(6),
+            justifyContent: 'center',
+            backgroundColor: tab() === 'pinned' ? stateLayer('selected') : 'transparent',
+          }}
+          focusStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              ...captionTextStyle,
+              fontWeight: tab() === 'pinned' ? fontWeights.medium : fontWeights.regular,
+              color: tab() === 'pinned' ? C.text : C.muted,
+            }}
+          >
+            {props.pinned().length > 0
+              ? `${tr('Pinned')} (${props.pinned().length})`
+              : tr('Pinned')}
+          </Text>
+        </Button>
+        <If when={Boolean(props.guest)}>
+          <Button
+            accessibilityLabel={tr('Connection')}
+            selected={tab() === 'connection'}
+            onPress={() => selectTab('connection')}
+            style={{
+              height: 26,
+              paddingHorizontal: 8,
+              borderRadius: radius(6),
+              justifyContent: 'center',
+              backgroundColor: tab() === 'connection' ? stateLayer('selected') : 'transparent',
+            }}
+            focusStyle={quietFocusStyle()}
+          >
+            <Text
+              style={{
+                ...captionTextStyle,
+                fontWeight: tab() === 'connection' ? fontWeights.medium : fontWeights.regular,
+                color: tab() === 'connection' ? C.text : C.muted,
+              }}
+            >
+              {tr('Connection')}
+            </Text>
+          </Button>
+        </If>
+      </View>
+
+      <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: 10, gap: 14 }}>
+        <If when={tab() === 'members'}>
+          <If when={humanMembers().length > 0}>
+            <View style={{ gap: 2 }}>
+              <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingBottom: 4 }}>
+                {`${tr('Members')} · ${humanMembers().length}`}
+              </Text>
+              <Each of={humanMembers()} key={roomMemberId}>
+                {(member) => renderMemberRow(member)}
+              </Each>
+            </View>
+          </If>
+          <If when={agentMembers().length > 0}>
+            <View style={{ gap: 2 }}>
+              <Text style={{ ...sectionHeaderTextStyle(), paddingHorizontal: 8, paddingBottom: 4 }}>
+                {`${tr('Agent')} · ${agentMembers().length}`}
+              </Text>
+              <Each of={agentMembers()} key={roomMemberId}>
+                {(member) => renderMemberRow(member)}
+              </Each>
+            </View>
+          </If>
+          <Button
+            accessibilityLabel={tr('Room members')}
+            onPress={props.onOpenMembers}
+            style={{
+              ...controlStyle(),
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 6,
+              marginTop: 4,
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+            }}
+            focusStyle={quietFocusStyle()}
+          >
+            <If when={!props.guest}>
+              <Icon name="plus" size={12} color={C.secondary} />
+            </If>
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
+              {props.guest ? tr('Room members') : tr('Invite')}
+            </Text>
+          </Button>
+        </If>
+
+        <If when={tab() === 'pinned'}>
+          <If
+            when={props.pinned().length > 0}
+            else={
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: C.muted,
+                  paddingHorizontal: 8,
+                  paddingVertical: 16,
+                }}
+              >
+                {tr('{count} pinned', { count: 0 })}
+              </Text>
+            }
+          >
+            <View style={{ gap: 6 }}>
+              <Each of={props.pinned()} key={(m) => m.id}>
+                {(msg) => (
+                  <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
+                    <Button
+                      accessibilityLabel={
+                        formatRoomPreviewText(msg().content.text) || tr('View replied message')
+                      }
+                      onPress={() => props.onJump(msg().id)}
+                      style={{
+                        flex: 1,
+                        paddingHorizontal: 8,
+                        paddingVertical: 6,
+                        borderRadius: radius(6),
+                      }}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Text
+                        style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 3 }]}
+                      >
+                        {formatRoomPreviewText(msg().content.text)}
+                      </Text>
+                    </Button>
+                    <If when={!props.guest}>
+                      <Button
+                        accessibilityLabel={tr('Unpin message')}
+                        onPress={() => props.onUnpin(msg().id)}
+                        style={{
+                          width: 24,
+                          height: 24,
+                          borderRadius: radius(6),
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name="close" size={11} color={C.muted} />
+                      </Button>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+        </If>
+
+        <If when={tab() === 'connection' && Boolean(props.guest)}>
+          <View style={{ gap: 10, paddingHorizontal: 4 }}>
+            <If when={Boolean(props.hostName)}>
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
+                <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Host')}</Text>
+                <Text
+                  style={[
+                    { ...captionTextStyle, color: C.text, flexShrink: 1 },
+                    { numberOfLines: 1 },
+                  ]}
+                >
+                  {props.hostName!}
+                </Text>
+              </View>
+            </If>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Connection')}</Text>
+              <If
+                when={guestLink()}
+                else={
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: C.warning,
+                      }}
+                    />
+                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                      {props.reconnecting?.() ? tr('Reconnecting…') : tr('Connecting…')}
+                    </Text>
+                  </View>
+                }
+              >
+                {(link) => (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: roomLinkTone(link()),
+                      }}
+                    />
+                    <Text style={{ ...captionTextStyle, color: C.text }}>
+                      {roomLinkLabel(link())}
+                    </Text>
+                  </View>
+                )}
+              </If>
+            </View>
+          </View>
+        </If>
+      </Scroll>
+    </View>
   );
 }

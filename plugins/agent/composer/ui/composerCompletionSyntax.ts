@@ -80,15 +80,21 @@ export const validSelection = (text: string, selection: Selection) =>
   boundary(text, selection.start) &&
   boundary(text, selection.end);
 
-function quotedPrefix(text: string): string | null {
-  // The user may be between the slash and the next character of an escape.
-  // Preserve that partial path instead of treating the closing quote as escaped.
-  const trailing = text.match(/\\+$/)?.[0].length ?? 0;
-  try {
-    return JSON.parse(`"${text}${trailing % 2 ? '\\' : ''}"`) as string;
-  } catch {
-    return null;
+function quotedPrefix(text: string): string {
+  // Decode the scanner's quoting: only `\"` and `\\` collapse, so typed paths
+  // such as `C:\Users` and `C:\temp` keep their backslashes (JSON escapes
+  // reject or rewrite them).
+  let decoded = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const next = text[i + 1];
+    if (text[i] === '\\' && (next === '"' || next === '\\')) {
+      decoded += next;
+      i += 1;
+      continue;
+    }
+    decoded += text[i]!;
   }
+  return decoded;
 }
 
 function tokenAt(text: string, caret: number, start: number): CompletionToken | null {

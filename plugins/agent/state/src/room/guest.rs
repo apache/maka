@@ -77,36 +77,31 @@ impl Statement for BeginJoin {
             ],
         )?;
         db.execute(
-            "INSERT INTO agent_joined_remote_rooms(join_id,invite_id,home_root_id,home_peer_id,room_id,room_title,home_name,mode,routes_json,local_session_id,human_display_name,state,joined_at,updated_at)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?)
+            "DELETE FROM agent_joined_remote_rooms WHERE home_peer_id=? AND home_root_id=? AND room_id=? AND state='pending' AND invite_id!=?",
+            params![peer_id, root_id, room_id, invite_id],
+        )?;
+        let join_id = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO agent_joined_remote_rooms(join_id,invite_id,home_root_id,home_peer_id,room_id,room_title,home_name,mode,routes_json,human_display_name,state,joined_at,updated_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?)
              ON CONFLICT(home_peer_id,home_root_id,room_id) WHERE state!='revoked'
-             DO UPDATE SET join_id=CASE WHEN invite_id!=excluded.invite_id THEN excluded.join_id ELSE join_id END,
-                invite_id=excluded.invite_id,room_title=excluded.room_title,
-                home_name=excluded.home_name,mode=excluded.mode,routes_json=excluded.routes_json,
-                local_session_id=CASE WHEN invite_id!=excluded.invite_id THEN excluded.local_session_id ELSE local_session_id END,
-                human_display_name=CASE WHEN invite_id!=excluded.invite_id THEN excluded.human_display_name ELSE human_display_name END,
-                joined_at=CASE WHEN invite_id!=excluded.invite_id THEN excluded.joined_at ELSE joined_at END,
-                updated_at=excluded.updated_at
+             DO UPDATE SET room_title=excluded.room_title,home_name=excluded.home_name,
+                mode=excluded.mode,routes_json=excluded.routes_json,updated_at=excluded.updated_at
              WHERE state='pending'",
             params![
-                Uuid::new_v4().to_string(),
-                invite_id,
-                root_id,
-                peer_id,
-                room_id,
-                room_title,
-                home_name,
-                mode,
-                routes_json,
-                local_session_id,
-                human_display_name,
-                at,
-                at
+                join_id, invite_id, root_id, peer_id, room_id, room_title, home_name, mode,
+                routes_json, human_display_name, at, at
             ],
         )?;
+        if let Some(session) = local_session_id {
+            db.execute(
+                "INSERT INTO agent_joined_room_actors SELECT join_id,?,1 FROM agent_joined_remote_rooms WHERE join_id=?",
+                params![session,join_id],
+            )?;
+        }
         let (mut value, session) = db
             .query_row("SELECT membership_id,human_display_name,local_session_id,key_file,join_id
-             FROM agent_joined_remote_rooms JOIN agent_room_guest_identities USING(home_peer_id,home_root_id)
+             FROM agent_joined_chat_rooms JOIN agent_room_guest_identities USING(home_peer_id,home_root_id)
              WHERE home_peer_id=? AND home_root_id=? AND room_id=? AND state IN ('pending','active')", params![peer_id, root_id, room_id], |row| {
                 Ok((
                     Join {
@@ -196,7 +191,7 @@ impl Query for Joined {
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
         let mut stmt = db.prepare("SELECT home_peer_id,home_root_id,room_id,room_title,mode,state,routes_json,key_file,local_session_id
-             FROM agent_joined_remote_rooms LEFT JOIN agent_room_guest_identities USING(home_peer_id,home_root_id)
+             FROM agent_joined_chat_rooms LEFT JOIN agent_room_guest_identities USING(home_peer_id,home_root_id)
              WHERE membership_id=?")?;
         let mut rows = stmt.query([self.0])?;
         let Some(row) = rows.next()? else {
@@ -297,6 +292,8 @@ pub enum Change {
     Title(String),
     Routes(String),
     LocalSession(Option<String>),
+    Attach(String),
+    Detach(String),
     Leave,
     Revoke,
 }
@@ -338,6 +335,13 @@ impl Statement for Update {
         } = self;
         let mut key = None;
         let mut notify_sessions: Vec<String> = Vec::new();
+        let change = match change {
+            Change::Detach(session) if db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_joined_chat_rooms WHERE membership_id=? AND local_session_id=?)",
+                params![id, session], |row| row.get::<_, bool>(0),
+            )? => &Change::LocalSession(None),
+            change => change,
+        };
         let changed = match change {
             Change::Activate {
                 join_id,
@@ -383,10 +387,27 @@ impl Statement for Update {
                     0
                 }
             }
+            Change::Attach(session) | Change::Detach(session) => {
+                let join_id: String = db
+                    .query_row("SELECT join_id FROM agent_joined_remote_rooms WHERE membership_id=? AND state='active' AND mode='collaborate'", [id], |r| r.get(0))
+                    .optional()?
+                    .ok_or(StoreError::SessionNotFound)?;
+                let count = if matches!(change, Change::Attach(_)) {
+                    bindable_agent_title(db, session)?;
+                    db.execute("INSERT INTO agent_joined_room_actors VALUES(?,?,0) ON CONFLICT DO NOTHING", params![join_id, session])?
+                } else {
+                    db.execute("DELETE FROM agent_joined_room_actors WHERE join_id=? AND local_session_id=? AND is_default=0", params![join_id, session])?
+                };
+                if count > 0 {
+                    db.execute("UPDATE agent_joined_remote_rooms SET updated_at=? WHERE membership_id=?", params![at, id])?;
+                    notify_sessions.push(session.clone());
+                }
+                count
+            }
             Change::LocalSession(next_session) => {
                 let current: Option<Option<String>> = db
                     .query_row(
-                        "SELECT local_session_id FROM agent_joined_remote_rooms
+                        "SELECT local_session_id FROM agent_joined_chat_rooms
                          WHERE membership_id=? AND state='active'",
                         [id],
                         |row| row.get(0),
@@ -415,11 +436,18 @@ impl Statement for Update {
                 };
                 if &previous != next_session {
                     db.execute(
-                        "UPDATE agent_joined_remote_rooms
-                         SET local_session_id=?,updated_at=?
-                         WHERE membership_id=? AND state='active'",
-                        params![next_session, at, id],
-                    )?
+                        "DELETE FROM agent_joined_room_actors WHERE join_id=(SELECT join_id FROM agent_joined_remote_rooms WHERE membership_id=?) AND is_default=1",
+                        [id],
+                    )?;
+                    if let Some(session) = next_session {
+                        db.execute(
+                            "INSERT INTO agent_joined_room_actors
+                             SELECT join_id,?,1 FROM agent_joined_remote_rooms WHERE membership_id=?
+                             ON CONFLICT(join_id,local_session_id) DO UPDATE SET is_default=1",
+                            params![session, id],
+                        )?;
+                    }
+                    db.execute("UPDATE agent_joined_remote_rooms SET updated_at=? WHERE membership_id=?", params![at, id])?
                 } else {
                     cleared_wakes
                 }
@@ -497,7 +525,7 @@ impl Statement for RecordRejected {
         )? != 0;
         let session: Option<String> = db
             .query_row(
-                "SELECT local_session_id FROM agent_joined_remote_rooms WHERE membership_id=?",
+                "SELECT local_session_id FROM agent_joined_chat_rooms WHERE membership_id=?",
                 [&self.0],
                 |r| r.get(0),
             )
@@ -646,9 +674,9 @@ impl Query for ActiveRooms {
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
         let mut stmt = db.prepare_cached(
-            "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id,
-                    home_name,mode,human_display_name FROM agent_joined_remote_rooms
-             WHERE state!='revoked' AND state='active' AND (?1 IS NULL OR local_session_id=?1)
+            "SELECT membership_id,home_root_id,room_id,room_title,updated_at,COALESCE(?1,local_session_id),
+                    home_name,mode,human_display_name FROM agent_joined_chat_rooms
+             WHERE state!='revoked' AND state='active' AND (?1 IS NULL OR EXISTS(SELECT 1 FROM agent_joined_room_actors a WHERE a.join_id=agent_joined_chat_rooms.join_id AND a.local_session_id=?1))
              ORDER BY joined_at DESC,membership_id",
         )?;
         Ok(stmt
@@ -697,6 +725,7 @@ pub enum Bindings {
     Room {
         root: String,
         room: String,
+        local_session: Option<String>,
     },
     Page {
         after: String,
@@ -708,15 +737,26 @@ pub enum Bindings {
 impl Query for Bindings {
     type Output = Vec<Binding>;
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
-        let mut stmt;
-        let mut rows = match self {
-            Self::Room { root, room } => {
-                stmt = db.prepare_cached(
-                    "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id
-                     FROM agent_joined_remote_rooms
-                    WHERE state!='revoked' AND state='active' AND home_root_id=? AND room_id=? LIMIT 2",
+        match self {
+            Self::Room {
+                root,
+                room,
+                local_session,
+            } => {
+                let mut stmt = db.prepare_cached(
+                    "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id,
+                            ?3 IS NULL OR EXISTS(SELECT 1 FROM agent_joined_room_actors a
+                                WHERE a.join_id=r.join_id AND a.local_session_id=?3)
+                     FROM agent_joined_chat_rooms r
+                     WHERE state='active' AND home_root_id=?1 AND room_id=?2 LIMIT 2",
                 )?;
-                stmt.query(params![root, room])?
+                stmt.query_and_then(params![root, room, local_session], |row| {
+                    if !row.get::<_, bool>(6)? {
+                        return Err(invalid("Room is not bound to this Agent"));
+                    }
+                    Ok(Binding::read(row)?)
+                })?
+                .collect()
             }
             Self::Page {
                 after,
@@ -724,20 +764,20 @@ impl Query for Bindings {
                 query,
                 session,
             } => {
-                stmt = db.prepare_cached(
-                    "SELECT membership_id,home_root_id,room_id,room_title,updated_at,local_session_id
-                     FROM agent_joined_remote_rooms
+                let mut stmt = db.prepare_cached(
+                    "SELECT membership_id,home_root_id,room_id,room_title,updated_at,COALESCE(?3,local_session_id)
+                     FROM agent_joined_chat_rooms
                    WHERE state='active' AND membership_id>?1 AND instr(lower(room_title),?2)>0
-                     AND (?3 IS NULL OR local_session_id=?3)
+                     AND (?3 IS NULL OR EXISTS(SELECT 1 FROM agent_joined_room_actors a WHERE a.join_id=agent_joined_chat_rooms.join_id AND a.local_session_id=?3))
                    ORDER BY membership_id LIMIT ?4",
                 )?;
-                stmt.query(params![after, query.unwrap_or_default(), session, limit])?
+                Ok(stmt
+                    .query_map(
+                        params![after, query.unwrap_or_default(), session, limit],
+                        Binding::read,
+                    )?
+                    .collect::<Result<_, _>>()?)
             }
-        };
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(Binding::read(row)?);
         }
-        Ok(out)
     }
 }

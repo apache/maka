@@ -319,7 +319,7 @@ pub(crate) struct Input {
     /// The mouse buttons held as of the last mouse message
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
-    mouse_buttons: Cell<u8>,
+    pub(crate) mouse_buttons: Cell<u8>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
     /// Two fingers pinching / rotating on the touchscreen.
@@ -1802,6 +1802,12 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
             let Some(hit) = pick(&surface.input_root(), x, y, true) else {
                 return false;
             };
+            if let Some(focused) = crate::keyboard::focused_in(surface, surface.input_root().id())
+                && focused.kind() == ViewKind::PluginSurface
+                && focused != hit.view
+            {
+                crate::keyboard::blur(surface, &focused);
+            }
             match hit.item {
                 Some(native)
                     if native.item.raw()
@@ -1852,6 +1858,7 @@ fn raw_pointer(surface: &Rc<Surface>, key: Key, event: &PointerEvent) -> bool {
     let held = match event.kind {
         PointerKind::Down => buttons | bit,
         PointerKind::Up => buttons & !bit,
+        PointerKind::Leave if view.kind() == ViewKind::PluginSurface => buttons,
         PointerKind::Cancel | PointerKind::Leave => 0,
         PointerKind::Move => buttons,
     };
@@ -1945,7 +1952,7 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 // A multiline field scrolls its own lines.
-                |v| matches!(v.kind(), ViewKind::Scroll | ViewKind::Input),
+                |v| v.kind() == ViewKind::Scroll || crate::text_input::scrolls_text(v),
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
@@ -2027,6 +2034,9 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
 pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
         return true;
+    }
+    if let Some(child) = crate::keyboard::focused_plugin(surface, surface.input_root().id()) {
+        return key(&child, event) || (event.down && tab(surface, &event));
     }
     if event.down
         && event.vk == 0x1B
@@ -2152,7 +2162,8 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// when there was a stop to move to.
 pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool) -> bool {
     let mut stops = Vec::new();
-    collect_stops(&crate::navigation::focus_scope(surface), from, &mut stops);
+    let scope = crate::navigation::focus_scope(surface);
+    collect_stops(&scope, from, &mut stops);
     let window = surface.input_root().id();
     let current = match from {
         Some(from) => stops.iter().position(|v| v == from),
@@ -2163,7 +2174,8 @@ pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool
                     .and_then(|f| stops.iter().position(|v| *v == f))
             }),
     };
-    let Some(next) = input::tab_stop(current, stops.len(), back, true) else {
+    let wrap = surface.portal.get().is_none() || scope != surface.root;
+    let Some(next) = input::tab_stop(current, stops.len(), back, wrap) else {
         return false;
     };
     let target = &stops[next];
@@ -7347,5 +7359,93 @@ mod tests {
             matches!(zoom_owner_after, Some((82, scale)) if scale > 1.0),
             "Ctrl+wheel zoom latch must move to window 8's view: {zoom_owner_after:?}"
         );
+    }
+
+    #[test]
+    fn wheel_over_single_line_input_reaches_ancestor_wheel_listener() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let host = view(
+            &surface.root,
+            901,
+            ViewKind::View,
+            rect(0.0, 0.0, 300.0, 200.0),
+        );
+        host.state_mut().events.set(EventKind::Wheel, true);
+
+        let single = view(&host, 902, ViewKind::Input, rect(10.0, 10.0, 200.0, 32.0));
+        crate::text_input::create(&surface, &single);
+        crate::text_input::config(
+            &surface,
+            &single,
+            &nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+
+        let multi = view(&host, 903, ViewKind::Input, rect(10.0, 60.0, 200.0, 80.0));
+        crate::text_input::create(&surface, &multi);
+        crate::text_input::config(
+            &surface,
+            &multi,
+            &nsh_core::InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+
+        // Single-line input is not scrollable: ancestor onWheel takes and latches the event.
+        assert!(wheel_event(
+            &surface,
+            &WheelEvent {
+                x: 50.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                modifiers: Modifiers::default(),
+                time: 1.0,
+            },
+        ));
+        let single_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, k, _)| *k == EventKind::Wheel)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(single_events, vec![901]);
+        assert_eq!(
+            surface
+                .input
+                .wheel_listener
+                .borrow()
+                .taker()
+                .map(|v| v.id()),
+            Some(901)
+        );
+
+        // Multiline input scrolls its own text: ancestor observes the wheel without taking/latching it.
+        reset(&surface);
+        assert!(!wheel_event(
+            &surface,
+            &WheelEvent {
+                x: 50.0,
+                y: 90.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                modifiers: Modifiers::default(),
+                time: 2.0,
+            },
+        ));
+        let multi_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, k, _)| *k == EventKind::Wheel)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(multi_events, vec![901]);
+        assert!(surface.input.wheel_listener.borrow().taker().is_none());
     }
 }

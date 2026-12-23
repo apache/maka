@@ -55,6 +55,12 @@ import { ActionButton, BannerNotice, ScreenHeader } from '../../ui';
 import { TranscriptSkeleton } from '../../ui/Skeleton';
 import { JoinedRoomInfoSheet } from './RoomInfoSheet';
 import { RoomReplyBar, RoomTranscriptItem } from './RoomMessage';
+import {
+  IosRoomSpaceStage,
+  RoomSpaceReturnBanner,
+  RoomSpacesSheet,
+  useRoomSpaceLayout,
+} from './RoomSpaceStage';
 
 type RoomPage = Extract<AgentHistoryPage, { kind: 'room' }>['page'];
 
@@ -65,6 +71,13 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
   const work = settingsWork(rootId, props.active);
   const rpc = settingsRpc(rootId, work.writeGeneration);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
+  const roomSpace = useRoomSpaceLayout({
+    rootId,
+    sessionId,
+    generation,
+    active: props.active,
+    guest: true,
+  });
   const page = signal<RoomPage | null>(null);
   const earlier = signal(false);
   const issue = signal('');
@@ -76,6 +89,11 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
   const draft = () => getDraft(rootId, sessionId).input.text;
   let list: ListRef | undefined;
   let opened = false;
+  effect(() => {
+    if (!roomSpace.pluginSpaceActive()) {
+      opened = false;
+    }
+  });
   const read = async (position: HistoryPosition, through?: number) => {
     const history = await rpc.query('agent', 'history', { sessionId, position, through });
     if (history.kind !== 'room') throw new Error(tr('Unavailable'), { cause: history.kind });
@@ -136,6 +154,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         lastWatermark = { through: watermark.through, revision: watermark.revision };
       }
       void refresh();
+      void roomSpace.loadLayout();
     };
     issue.set('');
     const stop = watchHost(
@@ -225,6 +244,12 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
     (type.headline.lineHeight + type.caption.lineHeight) * fontScale() <= spacing.rowMinHeight;
   const nativeHeader = computed(() => ({
     headerRightItems: [
+      {
+        key: 'spaces',
+        symbol: 'square.grid.2x2',
+        label: tr('Room spaces'),
+        onPress: roomSpace.openSpaces,
+      },
       { key: 'info', symbol: 'info.circle', label: tr('Room info'), onPress: openInfo },
     ],
   }));
@@ -272,7 +297,15 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
           title={title}
           onBack={props.back}
           trailing={
-            <ActionButton title={tr('Room info')} variant="quiet" compact onPress={openInfo} />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <ActionButton
+                title={tr('Room spaces')}
+                variant="quiet"
+                compact
+                onPress={roomSpace.openSpaces}
+              />
+              <ActionButton title={tr('Room info')} variant="quiet" compact onPress={openInfo} />
+            </View>
           }
         />
       }
@@ -295,104 +328,142 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
             onAction={() => retry.update((n) => n + 1)}
           />
         </If>
-        <List
-          ref={(value) => (list = value)}
-          each={messages()}
-          keyExtractor={(message) => message.id}
-          estimatedItemSize={96}
-          style={{ flex: 1 }}
-          contentStyle={{ padding: spacing.pageX, gap: 12 }}
-          keyboardShouldPersistTaps="handled"
-          keyboardDismissMode="interactive"
-          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
-          onContentSizeChange={() => {
-            if (opened || !messages().length) return;
-            opened = true;
-            list?.scrollToEnd({ animated: false });
-          }}
-          empty={
-            <If when={!page() && !issue() && generation() !== undefined}>
-              <TranscriptSkeleton />
-            </If>
-          }
-          header={
-            <If when={page()?.before}>
-              <ActionButton
-                variant="quiet"
-                title={tr('Earlier messages')}
-                disabled={earlier()}
-                onPress={() => void loadEarlier()}
-              />
-            </If>
+        <If
+          when={roomSpace.pluginSpaceActive()}
+          else={
+            <View style={{ flex: 1 }}>
+              <If when={roomSpace.escapedFromPlugin()}>
+                <RoomSpaceReturnBanner
+                  spaceTitle={roomSpace.primaryTitle()}
+                  onReturn={roomSpace.returnToSpace}
+                  onOpenSpaces={roomSpace.openSpaces}
+                />
+              </If>
+              <List
+                ref={(value) => (list = value)}
+                each={messages()}
+                keyExtractor={(message) => message.id}
+                estimatedItemSize={96}
+                style={{ flex: 1 }}
+                contentStyle={{ padding: spacing.pageX, gap: 12 }}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="interactive"
+                maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
+                onContentSizeChange={() => {
+                  if (opened || !messages().length) return;
+                  opened = true;
+                  list?.scrollToEnd({ animated: false });
+                }}
+                empty={
+                  <If when={!page() && !issue() && generation() !== undefined}>
+                    <TranscriptSkeleton />
+                  </If>
+                }
+                header={
+                  <If when={page()?.before}>
+                    <ActionButton
+                      variant="quiet"
+                      title={tr('Earlier messages')}
+                      disabled={earlier()}
+                      onPress={() => void loadEarlier()}
+                    />
+                  </If>
+                }
+              >
+                {(message) => {
+                  const expanded = signal(false);
+                  const target = () => original(message().replyTo);
+                  return (
+                    <RoomTranscriptItem
+                      rootId={rootId}
+                      sessionId={sessionId}
+                      onLink={(url) => openChatLink(url)}
+                      membershipId={membershipId}
+                      hostName={hostName}
+                      message={message()}
+                      members={members()}
+                      pinned={!!message().pinned}
+                      disabled={work.busy()}
+                      reply={target() ? roomReply(target()!) : undefined}
+                      replyName={replyName}
+                      onJump={jump}
+                      onReply={(message) => reply.set(roomReply(message))}
+                      expanded={expanded()}
+                      onToggle={() => expanded.update((value) => !value)}
+                    />
+                  );
+                }}
+              </List>
+              <If when={work.error()}>
+                <BannerNotice tone="destructive" title={work.error()} />
+              </If>
+              <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 8 }}>
+                <If when={reply()}>
+                  {(ref) => (
+                    <RoomReplyBar
+                      reply={ref()}
+                      name={replyName(ref())}
+                      onJump={jump}
+                      onCancel={() => reply.set(undefined)}
+                    />
+                  )}
+                </If>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <Input
+                    multiline
+                    value={draft()}
+                    placeholder={tr('Message…')}
+                    accessibilityLabel={tr('Message composer')}
+                    disabled={work.busy()}
+                    onChange={({ value }) => setDraft(rootId, sessionId, value)}
+                    style={{
+                      ...type.body,
+                      color: token('foreground'),
+                      backgroundColor: token('inline-card'),
+                      borderRadius: spacing.groupRadius,
+                      flex: 1,
+                      minHeight: 44,
+                      maxHeight: 140,
+                      padding: 12,
+                    }}
+                  />
+                  <ActionButton
+                    pill
+                    compact
+                    minHeight={44}
+                    title={tr('Send')}
+                    disabled={!draft().trim() || generation() === undefined || work.busy()}
+                    onPress={() => void post()}
+                  />
+                </View>
+              </View>
+            </View>
           }
         >
-          {(message) => {
-            const expanded = signal(false);
-            const target = () => original(message().replyTo);
-            return (
-              <RoomTranscriptItem
-                rootId={rootId}
-                sessionId={sessionId}
-                onLink={(url) => openChatLink(url)}
-                membershipId={membershipId}
-                hostName={hostName}
-                message={message()}
-                members={members()}
-                pinned={!!message().pinned}
-                disabled={work.busy()}
-                reply={target() ? roomReply(target()!) : undefined}
-                replyName={replyName}
-                onJump={jump}
-                onReply={(message) => reply.set(roomReply(message))}
-                expanded={expanded()}
-                onToggle={() => expanded.update((value) => !value)}
-              />
-            );
-          }}
-        </List>
-        <If when={work.error()}>
-          <BannerNotice tone="destructive" title={work.error()} />
+          <IosRoomSpaceStage
+            rootId={rootId}
+            roomId={sessionId}
+            spaceId={roomSpace.activeBinding()?.id ?? ''}
+            title={roomSpace.primaryTitle()}
+            active={props.active}
+            onEscape={roomSpace.escapeToChat}
+            onOpenSpaces={roomSpace.openSpaces}
+          />
         </If>
-        <View style={{ paddingHorizontal: spacing.pageX, paddingVertical: 8 }}>
-          <If when={reply()}>
-            {(ref) => (
-              <RoomReplyBar
-                reply={ref()}
-                name={replyName(ref())}
-                onJump={jump}
-                onCancel={() => reply.set(undefined)}
-              />
-            )}
-          </If>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Input
-              multiline
-              value={draft()}
-              placeholder={tr('Message…')}
-              accessibilityLabel={tr('Message composer')}
-              disabled={work.busy()}
-              onChange={({ value }) => setDraft(rootId, sessionId, value)}
-              style={{
-                ...type.body,
-                color: token('foreground'),
-                backgroundColor: token('inline-card'),
-                borderRadius: spacing.groupRadius,
-                flex: 1,
-                minHeight: 44,
-                maxHeight: 140,
-                padding: 12,
-              }}
-            />
-            <ActionButton
-              pill
-              compact
-              minHeight={44}
-              title={tr('Send')}
-              disabled={!draft().trim() || generation() === undefined || work.busy()}
-              onPress={() => void post()}
-            />
-          </View>
-        </View>
+        <If when={roomSpace.spacesOpen()}>
+          <RoomSpacesSheet
+            guest
+            layout={roomSpace.layout}
+            activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
+            installedSpaces={roomSpace.installedSpaces}
+            escapedToChat={roomSpace.escapedFromPlugin}
+            busy={roomSpace.busy}
+            onSelectLocalSpace={(spaceId) => roomSpace.selectLocalSpace(spaceId)}
+            onEscapeToChat={roomSpace.escapeToChat}
+            onUpdateLayout={roomSpace.updateLayout}
+            onClose={() => roomSpace.spacesOpen.set(false)}
+          />
+        </If>
         <If when={info()}>
           <JoinedRoomInfoSheet
             room={props.room}

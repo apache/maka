@@ -859,6 +859,7 @@ fn kind_name(kind: ViewKind) -> &'static str {
         ViewKind::WebView => "web",
         ViewKind::Native => "native",
         ViewKind::Video => "video",
+        ViewKind::PluginSurface => "plugin",
     }
 }
 
@@ -1877,6 +1878,25 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .num(v.progress_interval_ms)
                     .end();
             }
+            NativeProps::PluginSurface(p) => {
+                out.item("plugin")
+                    .num(*id)
+                    .opt_str(p.source.as_deref())
+                    .opt_str(p.content_hash.as_deref());
+                match p.limits.heap_mb {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                match p.limits.stack_kb {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                match p.limits.cpu_budget_ms {
+                    Some(v) => out.num(v),
+                    None => out.raw("null"),
+                };
+                out.end();
+            }
         },
         MountItem::Command { id, command } => encode_command(out, *id, command),
         MountItem::Component { id, name } => out.item("comp").num(*id).str(name).end(),
@@ -1928,6 +1948,13 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         // (`preventScroll`): in place, as the pointer's focus asks.
         Command::Focus | Command::FocusInPlace => out.item("cmd").num(id).str("focus").end(),
         Command::Blur => out.item("cmd").num(id).str("blur").end(),
+        Command::SetPointerLock(locked) => {
+            out.item("cmd")
+                .num(id)
+                .str("pointerLock")
+                .bool(*locked)
+                .end();
+        }
         Command::ClearSelection => out.item("cmd").num(id).str("clearSelection").end(),
         Command::SelectAll => out.item("cmd").num(id).str("selectAll").end(),
         Command::ScrollTo { x, y, animated } => {
@@ -2011,6 +2038,22 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
         Command::GoForward => out.item("cmd").num(id).str("goForward").end(),
         Command::PostMessage(m) => out.item("cmd").num(id).str("postMessage").str(m).end(),
+        Command::PluginMessage(data) => {
+            let json = serde_json::to_string(data).unwrap_or_else(|_| "null".into());
+            out.item("cmd")
+                .num(id)
+                .str("pluginMessage")
+                .raw(&json)
+                .end();
+        }
+        Command::PluginBinary(bytes) => {
+            let handle = crate::store_plugin_binary(bytes.clone());
+            out.item("cmd")
+                .num(id)
+                .str("pluginBinary")
+                .num(handle)
+                .end();
+        }
         Command::InjectJavaScript(s) => {
             out.item("cmd").num(id).str("injectJavaScript").str(s).end();
         }

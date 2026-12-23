@@ -240,6 +240,7 @@ export const motion = {
   indicatorOut: 100,
   feedbackDelay: 300,
   feedbackMin: 500,
+  shake: 280,
   spin: 800,
   pulse: 2000,
 

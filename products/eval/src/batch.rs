@@ -21,22 +21,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use maka_agent_facts::accounting::ToolScope;
-use maka_agent_facts::execution::ThinkingLevel;
+use maka_agent_facts::accounting::{ToolScope, ToolSummary, ToolTotals};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::guest::Metering;
 use crate::harbor::{
-    HarborRunOptions, REQUIRED_BUNDLE_BINARIES, SubjectConfig, TrialOutcome, default_sandbox_mode,
-    interrupt, parse_sandbox_mode, parse_thinking_level, run_trial, validate_subject,
-    validate_task_toml, validate_verifier_env,
+    HarborRunOptions, MakaSubjectConfig, PhaseTimings, REQUIRED_BUNDLE_BINARIES, SubjectConfig,
+    TrialOutcome, interrupt, run_trial, validate_subject, validate_task_toml,
+    validate_verifier_env,
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -49,27 +48,11 @@ pub(crate) struct BatchCliOptions {
     /// Parent directory whose child directories contain task.toml (repeatable).
     #[arg(long = "tasks-dir", conflicts_with_all = ["resume", "retry_infra"])]
     pub tasks_dir: Vec<PathBuf>,
-    /// JSON array of subjects (each with id, bundleDir, provider, modelId, apiKeyEnv, ...).
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra"])]
+    /// JSON array of subjects (Maka bundles and/or built-in Harbor agents).
+    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "maka_subject"])]
     pub subjects_file: Option<PathBuf>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub bundle_dir: Option<PathBuf>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub provider: Option<String>,
-    #[arg(long = "model", conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub model_id: Option<String>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub api_key_env: Option<String>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub base_url: Option<String>,
-    #[arg(long, value_parser = parse_thinking_level, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub thinking_level: Option<ThinkingLevel>,
-    #[arg(long, value_parser = parse_sandbox_mode, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub sandbox_mode: Option<maka_sandbox::Mode>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub max_steps: Option<NonZeroU32>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub timeout_ms: Option<NonZeroU64>,
+    #[command(flatten)]
+    pub subject: Option<MakaSubjectConfig>,
     #[arg(long = "verifier-env", value_name = "KEY[=${HOST_VAR}]", conflicts_with_all = ["resume", "retry_infra"])]
     pub verifier_env: Vec<String>,
     #[arg(long, default_value = "1", conflicts_with_all = ["resume", "retry_infra"])]
@@ -82,10 +65,10 @@ pub(crate) struct BatchCliOptions {
     #[arg(long)]
     pub force_build: bool,
     /// Resume an existing batch directory by running pending cells only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "maka_subject")]
     pub resume: bool,
     /// Resume and re-run infra-failed cells (never resamples scored cells).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "maka_subject")]
     pub retry_infra: bool,
 }
 
@@ -97,25 +80,32 @@ struct PlannedTask {
     task_toml_sha256: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SubjectSpec {
     id: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        deserialize_with = "SubjectConfig::deserialize_with_default_kind"
+    )]
     config: SubjectConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PlannedSubject {
-    id: String,
-    #[serde(flatten)]
-    config: SubjectConfig,
-    bundle_sha256: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PlannedSubject {
+    id: String,
+    #[serde(
+        flatten,
+        deserialize_with = "SubjectConfig::deserialize_with_default_kind"
+    )]
+    config: SubjectConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bundle_sha256: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BatchPlan {
     tasks: Vec<PlannedTask>,
     subjects: Vec<PlannedSubject>,
@@ -132,8 +122,12 @@ struct CellRecord {
     repeat: u32,
     attempt: u32,
     wall_duration_ms: u64,
+    #[serde(flatten)]
+    timings: PhaseTimings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trajectory_path: Option<String>,
     outcome: TrialOutcome,
 }
 
@@ -184,11 +178,22 @@ struct SubjectSummary {
     known_input_tokens: u64,
     known_cache_tokens: u64,
     known_output_tokens: u64,
+    known_reasoning_tokens: u64,
     known_cost_usd: f64,
     complete_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reported_cost_usd: Option<f64>,
     unpriced_trials: usize,
     lower_bound_trials: usize,
     mean_wall_duration_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_agent_setup_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_agent_execution_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_verifier_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    by_tool: Vec<ToolSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -277,6 +282,12 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         })?;
         let saved: BatchPlan = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid {}: {e}", plan_path.display()))?;
+        for task in &saved.tasks {
+            validate_safe_segment("task name", &task.name)?;
+        }
+        for subject in &saved.subjects {
+            validate_safe_segment("subject id", &subject.id)?;
+        }
         (saved, out_dir, lock)
     } else {
         check_fresh_out_dir(&opts.out_dir)?;
@@ -321,6 +332,15 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
                             .map_err(|e| {
                                 format!("corrupt cell record {}: {e}", cell_path.display())
                             })?;
+                        if record.task != task.name
+                            || record.subject != subject.id
+                            || record.repeat != repeat
+                        {
+                            return Err(format!(
+                                "cell record {} does not match plan.json",
+                                cell_path.display()
+                            ));
+                        }
                         Some(record)
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -346,7 +366,7 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         }
     }
 
-    // Spread concurrent workers across distinct tasks to avoid parallel cold Docker builds.
+    // Concurrent cold starts for the same task can contend on Harbor's Docker build.
     scheduled.sort_by_key(|c| (c.repeat, c.subject_idx, c.task_idx));
 
     if !scheduled.is_empty() && resume_mode {
@@ -364,11 +384,11 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
             "maka-eval batch: running {total_scheduled} trial(s) (total matrix {total_slots}, concurrency {})",
             opts.concurrency.get()
         );
+        let workers = opts.concurrency.get().min(total_scheduled);
         let queue = Mutex::new(scheduled.into_iter());
         let slots_lock = Mutex::new(&mut slots);
-        let stop = AtomicBool::new(false);
         let completed = AtomicUsize::new(0);
-        let workers = opts.concurrency.get().min(total_scheduled);
+        let stop = AtomicBool::new(false);
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -383,9 +403,13 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
                                     TrialOutcome::Scored { reward, .. } => format!("scored (reward={reward})"),
                                     TrialOutcome::InfraFailed { .. } => "infra_failed".to_owned(),
                                 };
+                                let timing_note = match record.timings.agent_execution_ms {
+                                    Some(exec_ms) => format!("exec {exec_ms} ms / wall {} ms", record.wall_duration_ms),
+                                    None => format!("{} ms", record.wall_duration_ms),
+                                };
                                 eprintln!(
-                                    "[{done}/{total_scheduled}] {} / {} r{} (attempt {}) -> {status} ({} ms)",
-                                    record.task, record.subject, record.repeat, record.attempt, record.wall_duration_ms
+                                    "[{done}/{total_scheduled}] {} / {} r{} (attempt {}) -> {status} ({timing_note})",
+                                    record.task, record.subject, record.repeat, record.attempt
                                 );
                                 slots_lock.lock().unwrap()[slot_idx] = Some(record);
                             }
@@ -435,6 +459,13 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn relative_artifact_path(out_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(out_dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 fn execute_cell(
     out_dir: &Path,
     harbor_bin: &str,
@@ -447,22 +478,16 @@ fn execute_cell(
     let c_dir = cell_dir(out_dir, &task.name, &subject.id, cell.repeat);
     let log_prefix = format!("harbor-attempt-{}", cell.attempt);
     let run_opts = HarborRunOptions {
-        task_path: task.path.clone(),
-        out_dir: c_dir.clone(),
-        harbor_bin: harbor_bin.to_owned(),
+        task_path: &task.path,
+        out_dir: &c_dir,
+        harbor_bin,
         force_build,
-        subject: subject.config.clone(),
-        verifier_env: plan.verifier_env.clone(),
+        subject: &subject.config,
+        verifier_env: &plan.verifier_env,
     };
 
-    let harbor_outcome = run_trial(&run_opts, Some(&log_prefix), true)?;
-    let outcome = harbor_outcome.settle_outcome();
-    let transcript_path = harbor_outcome.transcript_path.as_deref().map(|p| {
-        p.strip_prefix(out_dir)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/")
-    });
+    let harbor_outcome = run_trial(run_opts, Some(&log_prefix), true)?;
+    let relative = |path: Option<&Path>| path.map(|p| relative_artifact_path(out_dir, p));
 
     let record = CellRecord {
         task: task.name.clone(),
@@ -470,8 +495,10 @@ fn execute_cell(
         repeat: cell.repeat,
         attempt: cell.attempt,
         wall_duration_ms: harbor_outcome.wall_duration_ms,
-        transcript_path,
-        outcome,
+        timings: harbor_outcome.timings,
+        transcript_path: relative(harbor_outcome.transcript_path.as_deref()),
+        trajectory_path: relative(harbor_outcome.trajectory_path.as_deref()),
+        outcome: harbor_outcome.outcome,
     };
     write_json_atomic(&c_dir.join("cell.json"), &record, "cell record")?;
     Ok(record)
@@ -542,43 +569,25 @@ fn resolve_subjects(opts: &BatchCliOptions) -> Result<Vec<PlannedSubject>, Strin
     let subjects = match &opts.subjects_file {
         None => vec![PlannedSubject {
             id: "default".into(),
-            config: SubjectConfig {
-                bundle_dir: opts
-                    .bundle_dir
+            config: SubjectConfig::Maka(
+                opts.subject
                     .clone()
                     .ok_or("missing --bundle-dir (or --subjects-file)")?,
-                provider: opts
-                    .provider
-                    .clone()
-                    .ok_or("missing --provider (or --subjects-file)")?,
-                model_id: opts
-                    .model_id
-                    .clone()
-                    .ok_or("missing --model (or --subjects-file)")?,
-                api_key_env: opts
-                    .api_key_env
-                    .clone()
-                    .ok_or("missing --api-key-env (or --subjects-file)")?,
-                base_url: opts.base_url.clone(),
-                thinking_level: opts.thinking_level,
-                sandbox_mode: opts.sandbox_mode.unwrap_or_else(default_sandbox_mode),
-                max_steps: opts.max_steps,
-                timeout_ms: opts.timeout_ms,
-            },
+            ),
             bundle_sha256: BTreeMap::new(),
         }],
         Some(path) => {
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read --subjects-file {}: {e}", path.display()))?;
-            let specs: Vec<SubjectSpec> = serde_json::from_str(&raw)
+            let items: Vec<SubjectSpec> = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid --subjects-file {}: {e}", path.display()))?;
-            if specs.is_empty() {
+            if items.is_empty() {
                 return Err(format!(
                     "--subjects-file {} must contain at least one subject",
                     path.display()
                 ));
             }
-            specs
+            items
                 .into_iter()
                 .map(|spec| PlannedSubject {
                     id: spec.id,
@@ -606,7 +615,10 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
     match scheduled {
         None => {
             subject_indices.extend(0..plan.subjects.len());
-            let any_native = plan.subjects.iter().any(|s| s.config.timeout_ms.is_none());
+            let any_native = plan
+                .subjects
+                .iter()
+                .any(|s| s.config.timeout_ms().is_none());
             for task_idx in 0..plan.tasks.len() {
                 task_needs_timeout.insert(task_idx, any_native);
             }
@@ -614,7 +626,10 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
         Some(cells) => {
             for cell in cells {
                 subject_indices.insert(cell.subject_idx);
-                let needs_native = plan.subjects[cell.subject_idx].config.timeout_ms.is_none();
+                let needs_native = plan.subjects[cell.subject_idx]
+                    .config
+                    .timeout_ms()
+                    .is_none();
                 *task_needs_timeout.entry(cell.task_idx).or_insert(false) |= needs_native;
             }
         }
@@ -623,11 +638,22 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
         let subject = &mut plan.subjects[idx];
         validate_subject(&mut subject.config)
             .map_err(|e| format!("subject '{}': {e}", subject.id))?;
-        let actual_bundle = hash_bundle(&subject.config.bundle_dir)?;
-        if resume_mode {
-            verify_bundle_hashes(&subject.id, &subject.bundle_sha256, &actual_bundle)?;
-        } else {
-            subject.bundle_sha256 = actual_bundle;
+        match &subject.config {
+            SubjectConfig::Maka(maka) => {
+                let actual_bundle = hash_bundle(&maka.bundle_dir)?;
+                if resume_mode {
+                    verify_bundle_hashes(&subject.id, &subject.bundle_sha256, &actual_bundle)?;
+                } else {
+                    subject.bundle_sha256 = actual_bundle;
+                }
+            }
+            SubjectConfig::Harbor(_) if resume_mode && !subject.bundle_sha256.is_empty() => {
+                return Err(format!(
+                    "subject '{}': harbor subject in plan.json has unexpected bundleSha256",
+                    subject.id
+                ));
+            }
+            SubjectConfig::Harbor(_) => {}
         }
     }
     for (task_idx, validate_timeout) in task_needs_timeout {
@@ -778,6 +804,51 @@ fn build_reports<'a>(
     (summary, paired_csv)
 }
 
+#[derive(Default)]
+struct ToolTotalsAcc {
+    totals: ToolTotals,
+    missing_duration: bool,
+}
+
+impl ToolTotalsAcc {
+    fn merge_totals(&mut self, t: &ToolTotals) {
+        let total = &mut self.totals;
+        total.calls = total.calls.saturating_add(t.calls);
+        total.success = total.success.saturating_add(t.success);
+        total.error = total.error.saturating_add(t.error);
+        total.unknown = total.unknown.saturating_add(t.unknown);
+        total.rejected = total.rejected.saturating_add(t.rejected);
+        total.duration_ms += t.duration_ms;
+        self.missing_duration |= (t.success > 0 || t.error > 0) && t.mean_latency_ms.is_none();
+    }
+
+    fn finish(mut self) -> ToolTotals {
+        let settled = self.totals.success.saturating_add(self.totals.error);
+        self.totals.mean_latency_ms = (!self.missing_duration && settled > 0)
+            .then(|| self.totals.duration_ms / settled as f64);
+        self.totals
+    }
+}
+
+#[derive(Default)]
+struct MeanMs {
+    sum: u64,
+    count: usize,
+}
+
+impl MeanMs {
+    fn add(&mut self, value: Option<u64>) {
+        if let Some(ms) = value {
+            self.sum = self.sum.saturating_add(ms);
+            self.count += 1;
+        }
+    }
+
+    fn mean(self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum as f64 / self.count as f64)
+    }
+}
+
 fn summarize_subject(
     subject_idx: usize,
     subject_id: &str,
@@ -790,7 +861,9 @@ fn summarize_subject(
     };
     let (mut reward_sum, mut complete_cost_sum, mut total_wall_duration_ms) =
         (0.0_f64, 0.0_f64, 0_u64);
-
+    let [mut setup_ms, mut exec_ms, mut verifier_ms] = [(); 3].map(|()| MeanMs::default());
+    let mut reported_cost_sum = Some(0.0);
+    let mut by_tool_acc = Some(BTreeMap::<&str, ToolTotalsAcc>::new());
     let mut cell_tool_calls = Some(0_u64);
 
     for slot in slots.iter().skip(subject_idx).step_by(num_subjects) {
@@ -799,89 +872,137 @@ fn summarize_subject(
             summary.pending_trials += 1;
             continue;
         };
-        match &record.outcome {
-            TrialOutcome::Scored {
-                reward,
-                steps_observed,
-                metering,
-                models,
-                tools,
-                tool_scope,
-                cell_tools,
-                ..
-            } => {
-                summary.scored_trials += 1;
-                reward_sum += *reward;
-                total_wall_duration_ms =
-                    total_wall_duration_ms.saturating_add(record.wall_duration_ms);
-                summary.total_steps = summary
-                    .total_steps
-                    .saturating_add(u64::from(*steps_observed));
-                summary.total_model_calls = summary.total_model_calls.saturating_add(models.calls);
-                summary.total_tool_calls = summary.total_tool_calls.saturating_add(tools.calls);
-                let scope = SubjectToolScope::from(*tool_scope);
-                summary.tool_scope = Some(match summary.tool_scope {
-                    Some(previous) if previous != scope => SubjectToolScope::Mixed,
-                    _ => scope,
-                });
-                cell_tool_calls = cell_tool_calls
-                    .zip(cell_tools.as_ref())
-                    .map(|(sum, cell)| sum.saturating_add(cell.calls));
-                summary.known_input_tokens = summary
-                    .known_input_tokens
-                    .saturating_add(models.input.known);
-                summary.known_cache_tokens = summary
-                    .known_cache_tokens
-                    .saturating_add(models.cache_read.known);
-                summary.known_output_tokens = summary
-                    .known_output_tokens
-                    .saturating_add(models.output.known);
-                summary.known_cost_usd += models.cost.known_usd;
-                match metering {
-                    Metering::Complete {
-                        cost_usd: Some(cost),
-                    } => complete_cost_sum += *cost,
-                    Metering::Complete { cost_usd: None } => summary.unpriced_trials += 1,
-                    Metering::LowerBound => summary.lower_bound_trials += 1,
+        let TrialOutcome::Scored {
+            reward,
+            steps_observed,
+            metering,
+            models,
+            tools,
+            tool_scope,
+            cell_tools,
+            by_tool,
+            reported_cost_usd,
+            ..
+        } = &record.outcome
+        else {
+            summary.infra_failed_trials += 1;
+            continue;
+        };
+        summary.scored_trials += 1;
+        reward_sum += *reward;
+        total_wall_duration_ms = total_wall_duration_ms.saturating_add(record.wall_duration_ms);
+        setup_ms.add(record.timings.agent_setup_ms);
+        exec_ms.add(record.timings.agent_execution_ms);
+        verifier_ms.add(record.timings.verifier_ms);
+        summary.total_steps = summary
+            .total_steps
+            .saturating_add(u64::from(*steps_observed));
+        summary.total_model_calls = summary.total_model_calls.saturating_add(models.calls);
+        summary.total_tool_calls = summary.total_tool_calls.saturating_add(tools.calls);
+        let scope = tool_scope.map(SubjectToolScope::from);
+        summary.tool_scope = if summary.scored_trials == 1 || summary.tool_scope == scope {
+            scope
+        } else {
+            Some(SubjectToolScope::Mixed)
+        };
+        cell_tool_calls = cell_tool_calls
+            .zip(cell_tools.as_ref())
+            .map(|(sum, cell)| sum.saturating_add(cell.calls));
+        summary.known_input_tokens = summary
+            .known_input_tokens
+            .saturating_add(models.input.known);
+        summary.known_cache_tokens = summary
+            .known_cache_tokens
+            .saturating_add(models.cache_read.known);
+        summary.known_output_tokens = summary
+            .known_output_tokens
+            .saturating_add(models.output.known);
+        summary.known_reasoning_tokens = summary
+            .known_reasoning_tokens
+            .saturating_add(models.reasoning.known);
+        summary.known_cost_usd += models.cost.known_usd;
+        reported_cost_sum = reported_cost_sum
+            .zip(*reported_cost_usd)
+            .map(|(sum, cost)| sum + cost);
+        match (&mut by_tool_acc, by_tool) {
+            (Some(acc), Some(by_tool)) => {
+                for item in by_tool {
+                    acc.entry(&item.name)
+                        .or_default()
+                        .merge_totals(&item.totals);
                 }
             }
-            TrialOutcome::InfraFailed { .. } => summary.infra_failed_trials += 1,
+            (_, None) => by_tool_acc = None,
+            (None, Some(_)) => {}
+        }
+        match metering {
+            Metering::Complete {
+                cost_usd: Some(cost),
+            } => complete_cost_sum += *cost,
+            Metering::Complete { cost_usd: None } => summary.unpriced_trials += 1,
+            Metering::LowerBound => summary.lower_bound_trials += 1,
         }
     }
 
-    if summary.scored_trials > 0 {
-        summary.provider_tool_calls = (summary.tool_scope == Some(SubjectToolScope::Provider))
-            .then_some(summary.total_tool_calls);
-        summary.cell_tool_calls = cell_tool_calls;
-        let n = summary.scored_trials as f64;
-        summary.mean_reward = Some(reward_sum / n);
-        summary.mean_wall_duration_ms = Some(total_wall_duration_ms as f64 / n);
-        if summary.unpriced_trials == 0 && summary.lower_bound_trials == 0 {
-            summary.complete_cost_usd = Some(complete_cost_sum);
-        }
+    if summary.scored_trials == 0 {
+        return summary;
+    }
+    summary.provider_tool_calls = (summary.tool_scope == Some(SubjectToolScope::Provider))
+        .then_some(summary.total_tool_calls);
+    summary.cell_tool_calls = cell_tool_calls;
+    let n = summary.scored_trials as f64;
+    summary.mean_reward = Some(reward_sum / n);
+    summary.mean_wall_duration_ms = Some(total_wall_duration_ms as f64 / n);
+    summary.mean_agent_setup_ms = setup_ms.mean();
+    summary.mean_agent_execution_ms = exec_ms.mean();
+    summary.mean_verifier_ms = verifier_ms.mean();
+    if summary.unpriced_trials == 0 && summary.lower_bound_trials == 0 {
+        summary.complete_cost_usd = Some(complete_cost_sum);
+    }
+    summary.reported_cost_usd = reported_cost_sum;
+    if summary.tool_scope != Some(SubjectToolScope::Mixed)
+        && let Some(acc) = by_tool_acc
+    {
+        summary.by_tool = acc
+            .into_iter()
+            .map(|(name, acc)| ToolSummary {
+                name: name.to_owned(),
+                totals: acc.finish(),
+            })
+            .collect();
     }
     summary
 }
 
-fn paired_side(
-    record: Option<&CellRecord>,
-) -> (&'static str, Option<f64>, Option<f64>, Option<u64>) {
-    let Some(record) = record else {
-        return ("pending", None, None, None);
-    };
-    match &record.outcome {
-        TrialOutcome::Scored {
+struct PairedSide {
+    status: &'static str,
+    reward: Option<f64>,
+    cost_usd: Option<f64>,
+    wall_ms: Option<u64>,
+    timings: PhaseTimings,
+}
+
+fn paired_side(record: Option<&CellRecord>) -> PairedSide {
+    let (status, reward, cost_usd) = match record.map(|record| &record.outcome) {
+        Some(TrialOutcome::Scored {
             reward, metering, ..
-        } => {
-            let cost = match metering {
+        }) => (
+            "scored",
+            Some(*reward),
+            match metering {
                 Metering::Complete { cost_usd } => *cost_usd,
                 Metering::LowerBound => None,
-            };
-            ("scored", Some(*reward), cost, Some(record.wall_duration_ms))
-        }
-        TrialOutcome::InfraFailed { .. } => {
-            ("infra_failed", None, None, Some(record.wall_duration_ms))
-        }
+            },
+        ),
+        Some(TrialOutcome::InfraFailed { .. }) => ("infra_failed", None, None),
+        None => ("pending", None, None),
+    };
+    PairedSide {
+        status,
+        reward,
+        cost_usd,
+        wall_ms: record.map(|record| record.wall_duration_ms),
+        timings: record.map(|record| record.timings).unwrap_or_default(),
     }
 }
 
@@ -891,7 +1012,7 @@ fn opt_str<T: ToString>(value: Option<T>) -> String {
 
 fn render_paired_csv(plan: &BatchPlan, slots: &[Option<CellRecord>]) -> String {
     let mut out = String::from(
-        "baseline,candidate,task,repeat,outcome,baseline_status,candidate_status,baseline_reward,candidate_reward,baseline_cost_usd,candidate_cost_usd,baseline_wall_ms,candidate_wall_ms\n",
+        "baseline,candidate,task,repeat,outcome,baseline_status,candidate_status,baseline_reward,candidate_reward,baseline_cost_usd,candidate_cost_usd,baseline_wall_ms,candidate_wall_ms,baseline_agent_execution_ms,candidate_agent_execution_ms,baseline_agent_setup_ms,candidate_agent_setup_ms,baseline_verifier_ms,candidate_verifier_ms\n",
     );
     let n_subjects = plan.subjects.len();
     let repeats = plan.repeats.get() as usize;
@@ -901,31 +1022,146 @@ fn render_paired_csv(plan: &BatchPlan, slots: &[Option<CellRecord>]) -> String {
             for (task_idx, task) in plan.tasks.iter().enumerate() {
                 for repeat_idx in 0..repeats {
                     let row = &slots[(task_idx * repeats + repeat_idx) * n_subjects..];
-                    let (b_st, b_rev, b_cost, b_wall) = paired_side(row[i].as_ref());
-                    let (c_st, c_rev, c_cost, c_wall) = paired_side(row[j].as_ref());
-                    let outcome = match (b_rev, c_rev) {
-                        (Some(b), Some(c)) if c > b => "win",
-                        (Some(b), Some(c)) if c < b => "loss",
+                    let b = paired_side(row[i].as_ref());
+                    let c = paired_side(row[j].as_ref());
+                    let outcome = match (b.reward, c.reward) {
+                        (Some(bv), Some(cv)) if cv > bv => "win",
+                        (Some(bv), Some(cv)) if cv < bv => "loss",
                         (Some(_), Some(_)) => "tie",
                         _ => "uncomparable",
                     };
                     let _ = writeln!(
                         out,
-                        "{},{},{},{},{outcome},{b_st},{c_st},{},{},{},{},{},{}",
+                        "{},{},{},{},{outcome},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                         base_sub.id,
                         cand_sub.id,
                         task.name,
                         repeat_idx + 1,
-                        opt_str(b_rev),
-                        opt_str(c_rev),
-                        opt_str(b_cost),
-                        opt_str(c_cost),
-                        opt_str(b_wall),
-                        opt_str(c_wall),
+                        b.status,
+                        c.status,
+                        opt_str(b.reward),
+                        opt_str(c.reward),
+                        opt_str(b.cost_usd),
+                        opt_str(c.cost_usd),
+                        opt_str(b.wall_ms),
+                        opt_str(c.wall_ms),
+                        opt_str(b.timings.agent_execution_ms),
+                        opt_str(c.timings.agent_execution_ms),
+                        opt_str(b.timings.agent_setup_ms),
+                        opt_str(c.timings.agent_setup_ms),
+                        opt_str(b.timings.verifier_ms),
+                        opt_str(c.timings.verifier_ms),
                     );
                 }
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harbor::GuestOutcome;
+    use maka_agent_facts::accounting::ModelTotals;
+
+    #[test]
+    fn subject_summary_uses_observed_timings_and_complete_accounting() {
+        let tool = |name: &str, success, error, duration_ms, mean_latency_ms| ToolSummary {
+            name: name.into(),
+            totals: ToolTotals {
+                calls: success + error,
+                success,
+                error,
+                duration_ms,
+                mean_latency_ms,
+                ..ToolTotals::default()
+            },
+        };
+        use SubjectToolScope::Mixed;
+        use ToolScope::{All, Provider};
+        let by_tool = [
+            vec![
+                tool("read", 1, 0, 5.0, Some(5.0)),
+                tool("exec", 1, 0, 10.0, Some(10.0)),
+            ],
+            vec![
+                tool("exec", 1, 1, 50.0, Some(25.0)),
+                tool("read", 2, 0, 10.0, None),
+            ],
+            vec![tool("exec", 0, 1, 60.0, Some(60.0))],
+        ];
+        let phases = [(Some(30), 100, 50), (None, 220, 80), (Some(90), 400, 170)];
+        let scored = |i: usize, reported, detailed: bool, scope| {
+            let (setup, execution, verifier) = phases[i];
+            let mut models = Box::<ModelTotals>::default();
+            models.reasoning.known = [3, 5, 11][i];
+            CellRecord {
+                task: "task".into(),
+                subject: "agent".into(),
+                repeat: [1, 2, 3][i],
+                attempt: 1,
+                wall_duration_ms: 1000,
+                timings: PhaseTimings {
+                    agent_setup_ms: setup,
+                    agent_execution_ms: Some(execution),
+                    verifier_ms: Some(verifier),
+                },
+                transcript_path: None,
+                trajectory_path: None,
+                outcome: TrialOutcome::Scored {
+                    guest: GuestOutcome::Completed,
+                    reward: 1.0,
+                    steps_observed: 1,
+                    metering: Metering::LowerBound,
+                    models,
+                    tools: ToolTotals {
+                        calls: [2, 4, 1][i],
+                        success: [2, 3, 0][i],
+                        error: [0, 1, 1][i],
+                        duration_ms: [15.0, 60.0, 60.0][i],
+                        mean_latency_ms: [Some(7.5), None, Some(60.0)][i],
+                        ..ToolTotals::default()
+                    },
+                    tool_scope: Some(scope),
+                    cell_tools: None,
+                    by_tool: detailed.then(|| by_tool[i].clone()),
+                    reported_cost_usd: reported,
+                },
+            }
+        };
+
+        let totals = [
+            tool("exec", 2, 2, 120.0, Some(30.0)),
+            tool("read", 3, 0, 15.0, None),
+        ];
+        let full = Some(0.25);
+        let complete = Some(1.75);
+        let provider = Some(SubjectToolScope::Provider);
+        let scenarios = [
+            (full, true, Provider, complete, provider, &totals[..]),
+            (None, true, Provider, None, provider, &totals[..]),
+            (full, false, Provider, complete, provider, &[]),
+            (full, true, All, complete, Some(Mixed), &[]),
+        ];
+        for (reported, detailed, scope, cost, expected_scope, tools) in scenarios {
+            let cells = [
+                scored(0, reported, detailed, scope),
+                scored(1, Some(0.5), true, Provider),
+                scored(2, Some(1.0), true, Provider),
+            ];
+            for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+                let slots = order.map(|i| Some(cells[i].clone()));
+                let summary = summarize_subject(0, "agent", 1, &slots);
+                assert_eq!(summary.scored_trials, 3);
+                assert_eq!(summary.reported_cost_usd, cost);
+                assert_eq!(summary.mean_agent_setup_ms, Some(60.0));
+                assert_eq!(summary.mean_agent_execution_ms, Some(240.0));
+                assert_eq!(summary.mean_verifier_ms, Some(100.0));
+                assert_eq!(summary.known_reasoning_tokens, 19);
+                assert_eq!(summary.tool_scope, expected_scope);
+                assert_eq!(summary.by_tool, tools, "{order:?}");
+            }
+        }
+    }
 }

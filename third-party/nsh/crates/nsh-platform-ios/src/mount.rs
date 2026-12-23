@@ -81,6 +81,8 @@ enum Native {
     Video(Box<VideoHost>),
     /// A registered native component in its container.
     Component(Box<crate::component::ComponentHost>),
+    /// An isolated `<PluginSurface>` sub-surface.
+    PluginSurface(Box<crate::plugin_surface::PluginSurfaceHost>),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -139,6 +141,7 @@ impl Native {
             Native::Web(w) => &w.view,
             Native::Video(v) => &v.view,
             Native::Component(c) => &c.container,
+            Native::PluginSurface(p) => p.container_view(),
         }
     }
 
@@ -161,6 +164,7 @@ impl Native {
             | Native::HeaderItem(v)
             | Native::InputAccessory(v) => Some(v),
             Native::Component(c) => Some(&c.container),
+            Native::PluginSurface(p) => Some(&p.container),
             Native::Canvas(v) => Some(v),
             Native::Text(t) => Some(t),
             Native::Stack(s) => Some(&s.container),
@@ -202,7 +206,8 @@ impl Native {
             | Native::Canvas(_)
             | Native::Web(_)
             | Native::Video(_)
-            | Native::Component(_) => decor::Kind::View,
+            | Native::Component(_)
+            | Native::PluginSurface(_) => decor::Kind::View,
             Native::Text(_) => decor::Kind::Text,
             Native::Image(_) => decor::Kind::Image,
             Native::Scroll(_) => decor::Kind::Scroll,
@@ -961,6 +966,10 @@ pub(crate) struct Mounter {
     /// The outer scroll view gliding to where a handed-on drag ends: its
     /// animation's end ends its momentum.
     handoff_glide: Option<NodeId>,
+    environment: nsh_core::platform::Environment,
+    host_tokens: Option<nsh_engine::Tokens>,
+    plugin_surfaces: Vec<NodeId>,
+    is_plugin_child: bool,
     mtm: MainThreadMarker,
 }
 
@@ -1087,12 +1096,20 @@ impl Mounter {
             handoff: None,
             drag_handoff: None,
             handoff_glide: None,
+            environment: nsh_core::platform::Environment::default(),
+            host_tokens: None,
+            plugin_surfaces: Vec::new(),
+            is_plugin_child: false,
             mtm,
         }
     }
 
     /// Gives the app's addresses to the system from now on
     /// ([`crate::SurfaceOptions::handoff`]).
+    pub(crate) fn set_plugin_child(&mut self, is_plugin_child: bool) {
+        self.is_plugin_child = is_plugin_child;
+    }
+
     pub(crate) fn hand_off(&mut self) {
         self.handoff.get_or_insert_default();
     }
@@ -1171,6 +1188,104 @@ impl Mounter {
         if backdrop_changed {
             self.follow_background();
         }
+        if !self.plugin_surfaces.is_empty() {
+            self.reconcile_plugin_surfaces();
+        }
+    }
+
+    pub(crate) fn sync_plugin_environment(&mut self, env: nsh_core::platform::Environment) {
+        self.environment = env;
+        if self.plugin_surfaces.is_empty() {
+            return;
+        }
+        for &id in &self.plugin_surfaces {
+            if let Some(slot) = self.views.get_mut(id as usize)
+                && let Native::PluginSurface(plugin) = &mut slot.native
+            {
+                plugin.sync_environment(env);
+            }
+        }
+    }
+
+    pub(crate) fn sync_plugin_tokens(&mut self, tokens: Option<nsh_engine::Tokens>) {
+        self.host_tokens = tokens.clone();
+        if self.plugin_surfaces.is_empty() {
+            return;
+        }
+        for &id in &self.plugin_surfaces {
+            if let Some(slot) = self.views.get_mut(id as usize)
+                && let Native::PluginSurface(plugin) = &mut slot.native
+            {
+                plugin.sync_tokens(tokens.clone());
+            }
+        }
+    }
+
+    fn is_plugin_attached(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(node) = at {
+            if self.disappearing.contains(&node) {
+                return false;
+            }
+            if node == nsh_core::ROOT_ID {
+                return true;
+            }
+            at = self.slot(node).and_then(|s| s.parent);
+        }
+        false
+    }
+
+    fn is_within_subtree(&self, id: NodeId, ancestor: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(node) = at {
+            if node == ancestor {
+                return true;
+            }
+            at = self.slot(node).and_then(|s| s.parent);
+        }
+        false
+    }
+
+    fn detach_plugins_in_subtree(&mut self, ancestor: NodeId) {
+        if self.plugin_surfaces.is_empty() {
+            return;
+        }
+        let ids: Vec<NodeId> = self
+            .plugin_surfaces
+            .iter()
+            .copied()
+            .filter(|&id| self.is_within_subtree(id, ancestor))
+            .collect();
+        for id in ids {
+            if let Some(slot) = self.views.get_mut(id as usize)
+                && let Native::PluginSurface(plugin) = &mut slot.native
+            {
+                plugin.detach();
+            }
+        }
+    }
+
+    fn reconcile_plugin_surfaces(&mut self) {
+        let entries: Vec<(NodeId, bool, Size<Points>)> = self
+            .plugin_surfaces
+            .iter()
+            .copied()
+            .map(|id| {
+                let attached = self.is_plugin_attached(id);
+                let size = self
+                    .slot(id)
+                    .map(|s| viewport_size(s.native.view().bounds().size))
+                    .unwrap_or_default();
+                (id, attached, size)
+            })
+            .collect();
+        for (id, attached, size) in entries {
+            if let Some(slot) = self.views.get_mut(id as usize)
+                && let Native::PluginSurface(plugin) = &mut slot.native
+            {
+                plugin.reconcile(attached, size);
+            }
+        }
     }
 
     fn affects_backdrop(&self, item: &MountItem) -> bool {
@@ -1197,6 +1312,9 @@ impl Mounter {
     /// Keep the standalone backdrop in sync with the first mounted child
     /// when it paints the whole viewport, not with overlays above it.
     fn follow_background(&mut self) {
+        if self.is_plugin_child {
+            return;
+        }
         let Some(root) = self.slot(nsh_core::ROOT_ID) else {
             return;
         };
@@ -1249,6 +1367,9 @@ impl Mounter {
     }
 
     fn follow_animated_background(&mut self, id: NodeId, previous: Option<Color>) {
+        if self.is_plugin_child {
+            return;
+        }
         let Some(root) = self.slot(nsh_core::ROOT_ID) else {
             return;
         };
@@ -1450,6 +1571,7 @@ impl Mounter {
     pub(crate) fn in_component(&self, view: &UIView) -> bool {
         self.views.iter().any(|(_, s)| match &s.native {
             Native::Component(c) => view.isDescendantOfView(&c.container),
+            Native::PluginSurface(p) => view.isDescendantOfView(p.container_view()),
             _ => false,
         })
     }
@@ -1543,6 +1665,18 @@ impl Mounter {
                     ViewKind::Native => Native::Component(Box::new(
                         crate::component::ComponentHost::new(NshView::new(self.mtm)),
                     )),
+                    ViewKind::PluginSurface => {
+                        self.plugin_surfaces.push(id);
+                        Native::PluginSurface(Box::new(
+                            crate::plugin_surface::PluginSurfaceHost::new(
+                                self.mtm,
+                                id,
+                                self.control.clone(),
+                                self.environment,
+                                self.host_tokens.clone(),
+                            ),
+                        ))
+                    }
                     ViewKind::Video => Native::Video(Box::new(VideoHost::new(
                         self.mtm,
                         id,
@@ -1653,6 +1787,7 @@ impl Mounter {
                 }
             }
             MountItem::Remove { id } => {
+                self.detach_plugins_in_subtree(id);
                 if let Some(s) = self.slot_mut(id) {
                     s.parent = None;
                 }
@@ -1671,6 +1806,8 @@ impl Mounter {
                 }
             }
             MountItem::Delete { id } => {
+                self.detach_plugins_in_subtree(id);
+                self.plugin_surfaces.retain(|&p| p != id);
                 // A focused view removed with its node leaves no first
                 // responder; the root takes the keys back once the removal
                 // is done and no other view took the focus.
@@ -1888,6 +2025,11 @@ impl Mounter {
                     if image {
                         self.queue_sharper_image(id);
                     }
+                }
+                if let Some(s) = self.slot_mut(id)
+                    && let Native::PluginSurface(plugin) = &mut s.native
+                {
+                    plugin.resized(frame.size);
                 }
                 // A non-center `transformOrigin` depends on the view's bounds size.
                 if let Some(s) = self.slot_mut(id)
@@ -2548,14 +2690,18 @@ impl Mounter {
                 && let Some(component) = host.component.as_mut()
             {
                 component.command(name, args);
-            } else if name.as_ref() == "appendParagraph"
-                && let Some(Slot {
-                    native: Native::Input(input),
-                    ..
-                }) = self.slot(id)
-                && let Some(text) = args.as_str()
+            } else if let Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) = self.slot(id)
             {
-                input.append_paragraph(text);
+                match (name.as_ref(), args.as_str()) {
+                    ("appendParagraph", Some(text)) => input.append_paragraph(text),
+                    ("captureTextFromCamera", _) if self.access.allows_picker() => {
+                        input.capture_text_from_camera();
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -2602,6 +2748,41 @@ impl Mounter {
                 self.composition_changed(id, change);
             }
             return;
+        }
+        match command {
+            Command::PluginMessage(data) => {
+                let attached = self.is_plugin_attached(id);
+                let size = self
+                    .slot(id)
+                    .map(|s| viewport_size(s.native.view().bounds().size))
+                    .unwrap_or_default();
+                if let Some(slot) = self.slot_mut(id)
+                    && let Native::PluginSurface(plugin) = &mut slot.native
+                {
+                    if attached {
+                        plugin.reconcile(true, size);
+                    }
+                    plugin.send_message(data);
+                }
+                return;
+            }
+            Command::PluginBinary(bytes) => {
+                let attached = self.is_plugin_attached(id);
+                let size = self
+                    .slot(id)
+                    .map(|s| viewport_size(s.native.view().bounds().size))
+                    .unwrap_or_default();
+                if let Some(slot) = self.slot_mut(id)
+                    && let Native::PluginSurface(plugin) = &mut slot.native
+                {
+                    if attached {
+                        plugin.reconcile(true, size);
+                    }
+                    plugin.send_binary(bytes);
+                }
+                return;
+            }
+            _ => {}
         }
         // A selection JS set with a value the input dropped as stale.
         if matches!(command, Command::SetSelection { .. }) && self.stale_values.contains(&id) {
@@ -6332,6 +6513,10 @@ impl Mounter {
             let Some(s) = self.slot_mut(id) else { return };
             match (&mut s.native, props) {
                 (Native::Web(v), P::WebView(p)) => v.configure(*p),
+                (Native::PluginSurface(p), P::PluginSurface(props)) => {
+                    let size = viewport_size(p.container_view().bounds().size);
+                    p.set(&props, size);
+                }
                 (Native::Video(v), P::Video(p)) => {
                     v.configure(*p, move |result| {
                         let mtm = MainThreadMarker::new().expect("main queue");

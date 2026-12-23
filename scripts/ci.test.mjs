@@ -1414,6 +1414,52 @@ test('shared history and Room changes select iOS without selecting it for unrela
   assert.equal(selectsIos('Conversation.tsx'), false);
 });
 
+test('optional Live Activity packaging changes retain the full unmapped plan', () => {
+  const plan = createPlan({
+    root,
+    changes: ['scripts/rust/package-ios-live-activity.mjs'],
+    metadata: {},
+    revision: 'test',
+    baseline: 'base',
+  });
+  assert.equal(plan.full, true);
+  assert.deepEqual(
+    plan.workers.map((worker) => worker.id),
+    workers.map((worker) => worker.id),
+  );
+  assert.ok(plan.reasons.includes('unmapped input: scripts/rust/package-ios-live-activity.mjs'));
+});
+
+test('iOS PR workflow validates optional packaging without releasing an IPA', () => {
+  const workflow = readFileSync(join(root, '.github/workflows/ios-ipa.yml'), 'utf8');
+  const push = workflow.split('  push:\n')[1].split('\n  pull_request:\n')[0];
+  const pr = workflow.split('  pull_request:\n')[1].split('\npermissions:')[0];
+  assert.match(push, /^    branches: \[main\]\n    paths: &ios_paths\n/);
+  assert.equal(pr.trim(), 'paths: *ios_paths');
+  const prInputs = [...push.matchAll(/^      - "([^"]+)"$/gm)].map((match) => match[1]);
+  for (const [, action] of workflow.matchAll(/uses: \.\/(\.github\/actions\/[^\s]+)/g))
+    assert.ok(prInputs.includes(`${action}/action.yml`), action);
+  for (const input of [
+    'scripts/rust/package-ios-live-activity.mjs',
+    'products/maka/workbench/app/roomMessage.ts',
+    'plugins/shared/userMessagePreview.ts',
+    'products/maka/workbench/app/messageExportSelectionCore.ts',
+    'products/maka/workbench/app/agentLoader.ts',
+    'products/maka/workbench/app/streamPacing.ts',
+    'package-lock.json',
+  ])
+    assert.ok(prInputs.includes(input), input);
+  assert.match(
+    workflow,
+    /- name: Validate iOS shell and packaging\n\s+run: node scripts\/ci\.mjs check ios/,
+  );
+  assert.match(
+    workflow,
+    /- name: Build and verify IPA\n\s+if: github\.event_name != 'pull_request'/,
+  );
+  assert.match(workflow, /id: upload\n\s+if: github\.event_name != 'pull_request'/);
+});
+
 test('iOS and tooling checks discover app behavior tests alongside packaging tests', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maka-ios-validation-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
