@@ -1435,10 +1435,10 @@ export function RoomComposer(props: {
                   ...sheetElevation(),
                 }),
             borderRadius: radius(12),
-            paddingHorizontal: 14,
-            paddingTop: 12,
-            paddingBottom: 10,
-            gap: 8,
+            paddingHorizontal: 12,
+            paddingTop: 8,
+            paddingBottom: 6,
+            gap: 6,
           }}
         >
           <If when={replyTo() !== null}>
@@ -1546,7 +1546,7 @@ export function RoomComposer(props: {
             readonly={!ready() || busy() || pending() !== null}
             placeholder={tr('Message this room…')}
             autoFocus={false}
-            style={{ minHeight: 48, maxHeight: 200 }}
+            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200 }}
             onChange={({ value }) => {
               text.set(value);
               changed();

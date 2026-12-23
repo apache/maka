@@ -408,8 +408,11 @@ pub(super) fn AttachmentPicker(
             let submit = begin.clone();
             let click = begin.clone();
             view()
-                .gap(px(8.0))
-                .child(text(move || props.path_label.get()))
+                .flex_row()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
                 .child(
                     input()
                         .value(path)
@@ -422,16 +425,15 @@ pub(super) fn AttachmentPicker(
                             path.set(value.to_owned());
                             submit();
                         })
-                        .h(px(32.0))
-                        .px_2()
-                        .border_1()
-                        .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                        .rounded_md(),
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(26.0))
+                        .px_1(),
                 )
                 .child(
                     Button::element(ButtonProps {
                         disabled: Prop::bind(move || {
-                            busy.get() || props.disabled.get() || path.get().is_empty()
+                            busy.get() || props.disabled.get() || path.get().trim().is_empty()
                         }),
                         accessibility_label: Prop::bind(move || {
                             Some(props.upload_label.get().into())
@@ -450,11 +452,14 @@ pub(super) fn AttachmentPicker(
                             props.upload_label.get()
                         }
                     }))
+                    .flex_none()
+                    .h(px(26.0))
                     .px_3()
-                    .py_2()
+                    .items_center()
+                    .justify_center()
                     .border_1()
                     .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                    .rounded_md(),
+                    .rounded_full(),
                 )
         }))
 }
