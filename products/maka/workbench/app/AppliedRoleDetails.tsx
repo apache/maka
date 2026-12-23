@@ -22,7 +22,7 @@ import type {
   AppliedRole,
   AgentBackendPreference,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import { tr } from './locale';
 import { C, captionTextStyle } from './ui';
@@ -101,23 +101,21 @@ export function AppliedRoleDialog(props: {
 }) {
   return (
     <ModalDialog size="form" dismissOnBackdrop onCancel={props.close}>
-      <DialogHeader title={tr('Applied role')} />
+      <DialogHeader title={tr('Applied role')} trailing={<DialogClose onPress={props.close} />} />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <AppliedRoleDetails role={props.role} backend={props.backend} />
       </Scroll>
-      <DialogFooter>
-        <If when={!!props.edit}>
+      <If when={!!props.edit}>
+        <DialogFooter>
           <SettingsButton
             label={tr('Edit role')}
-            tone="quiet"
             onPress={() => {
               props.close();
               props.edit!(props.role.slug, props.role.location);
             }}
           />
-        </If>
-        <SettingsButton label={tr('Close')} autoFocus onPress={props.close} />
-      </DialogFooter>
+        </DialogFooter>
+      </If>
     </ModalDialog>
   );
 }

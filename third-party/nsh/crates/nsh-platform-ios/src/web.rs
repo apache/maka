@@ -21,7 +21,9 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+};
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
@@ -368,7 +370,12 @@ impl WebHandler {
         // SAFETY: NSError's documented domain and code, as on macOS.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![error, domain], msg_send![error, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        if (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+            || (downloading
+                && code == 102
+                && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+        {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -550,8 +557,8 @@ impl WebHost {
             if p.zoomable {
                 let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
             }
-            self.schemes =
-                nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+            let schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
+            self.schemes = nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &schemes);
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () = msg_send![&content, addScriptMessageHandler: &**handler, name: &*NSString::from_str("nsh")];
             let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];

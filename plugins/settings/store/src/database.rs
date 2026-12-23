@@ -122,6 +122,11 @@ static MIGRATIONS: &[Migration] = &[
         "cross-server model shares",
         include_str!("../migrations/0016_model_shares.sql"),
     ),
+    Migration::sql(
+        17,
+        "model share token limits",
+        include_str!("../migrations/0017_model_share_token_limits.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {
@@ -235,4 +240,47 @@ fn initialize_schema(connection: &Connection) -> std::result::Result<(), StoreEr
     }
     migration::run(connection, MIGRATIONS)?;
     Ok(())
+}
+
+#[test]
+fn v16_model_shares_upgrade_with_identity_and_unique_keys_intact() {
+    let db = Connection::open_in_memory().unwrap();
+    migration::run(&db, &MIGRATIONS[..16]).unwrap();
+    db.execute_batch(
+        "INSERT INTO model_shares (share_id, secret_hash, scope_json, invite_expires_at_ms,
+            created_at_ms, updated_at_ms) VALUES ('s', zeroblob(32), '{}', 10, 1, 2);
+         INSERT INTO model_share_sources VALUES (
+            'id', 'peer', 's', 'root', 'name', 'note', 'key', '{}', '{}', 'active', 42, 1, 2, 3);",
+    )
+    .unwrap();
+    migration::run(&db, MIGRATIONS).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE model_shares SET token_limit = 5
+         WHERE share_id = 's' AND token_limit IS NULL AND tokens_used = 0",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE model_share_sources SET state = 'exhausted', token_limit = 5, tokens_used = 6
+         WHERE source_id = 'id' AND key_file = 'key' AND state = 'active' AND expires_at_ms = 42
+           AND last_connected_at_ms = 3 AND token_limit IS NULL AND tokens_used = 0",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    let duplicate = db.execute(
+        "INSERT INTO model_share_sources (source_id, provider_peer_id, share_id, provider_root_id,
+            provider_name, key_file, routes_json, scope_summary_json, state, created_at_ms, updated_at_ms)
+         VALUES ('other', 'peer', 's', 'root', 'name', 'other-key', '{}', '{}', 'active', 1, 2)",
+        [],
+    ).unwrap_err();
+    assert_eq!(
+        duplicate.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::ConstraintViolation)
+    );
 }

@@ -95,9 +95,9 @@ pub(crate) fn is_stop(view: &NshView) -> bool {
     {
         let state = view.state();
         if state.kind == ViewKind::Input
-            || !state
-                .props
-                .focus_stop(state.events.contains(EventKind::Press))
+            || !state.props.focus_stop(
+                state.kind == ViewKind::PluginSurface || state.events.contains(EventKind::Press),
+            )
         {
             return false;
         }
@@ -336,6 +336,17 @@ pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
         return None;
     }
     Some(view)
+}
+
+pub(crate) fn focused_plugin(surface: &Surface, window: NodeId) -> Option<std::rc::Rc<Surface>> {
+    let view = surface.keyboard.focus.borrow().get(&window).cloned()?;
+    if view.kind() != ViewKind::PluginSurface
+        || crate::system::dialog_shown_in(surface, window)
+        || !crate::navigation::in_focus_scope(surface, &view)
+    {
+        return None;
+    }
+    crate::native::plugin_child(surface, &view).filter(|child| child.placed())
 }
 
 /// The focused custom view of the input window (or of any window when that
@@ -664,6 +675,11 @@ fn focus_view(
 /// `WM_KEY*` message comes to it rather than to a child a page took it
 /// from.
 fn take_keyboard(surface: &Surface, view: &NshView) {
+    if surface.portal.get().is_some()
+        && !crate::text_input::window_active_in(surface, nsh_core::ROOT_ID)
+    {
+        return;
+    }
     let hwnd = crate::app_window::hwnd_showing(surface, view);
     if hwnd.is_invalid() {
         return;
@@ -800,12 +816,11 @@ fn within(view: &NshView, ancestor: &NshView) -> bool {
 }
 
 /// The items `view` hosts that hear the keyboard focus, copied out so their
-/// callbacks may change it: only on a view the app made `focusable`, so a
-/// component on a view that is a stop because it takes presses is left as
-/// it was.
+/// callbacks may change it. Plugin surfaces enclose their own focus
+/// stops. Other controls opt in with `focusable`.
 fn hosted(view: &NshView) -> Vec<std::rc::Rc<dyn crate::view::Hosted>> {
     let state = view.state();
-    if state.props.focusable != Some(true) {
+    if state.kind != ViewKind::PluginSurface && state.props.focusable != Some(true) {
         return Vec::new();
     }
     state.natives.iter().map(|n| n.item.clone()).collect()
@@ -1611,7 +1626,12 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
         time: None,
     };
     let window = crate::window::app_window_root(msg.hwnd).unwrap_or(nsh_core::ROOT_ID);
-    if !captured_now(&surface, window, &event) {
+    let plugin = focused_plugin(&surface, window);
+    let captured = match plugin {
+        Some(child) => captured_now(&child, nsh_core::ROOT_ID, &event),
+        None => captured_now(&surface, window, &event),
+    };
+    if !captured {
         return false;
     }
     msg.message = if sys {

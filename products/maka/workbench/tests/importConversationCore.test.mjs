@@ -27,6 +27,7 @@ import {
   importEntryKey,
   importToolDefaultPathHint,
   importToolSpec,
+  inferImportProbeId,
   joinImportPath,
   mergeCatalogItems,
   parseImportSettingsPage,
@@ -420,11 +421,11 @@ test('probeDefaultImportSources incrementally discovers newly supported tools wi
     },
   };
 
-  // User already has Claude Code and previously removed Codex (so Codex is in skipTools),
+  // User already has Claude Code and previously removed Codex and Claude Desktop (so both are in skipTools),
   // while Antigravity is newly added and has never been probed yet.
   const result = await probeDefaultImportSources(client, revision, () => true, {
     existingSources: saved,
-    skipTools: new Set(['claude_code', 'codex']),
+    skipTools: new Set(['claude_code', 'claude_desktop', 'codex']),
   });
   assert.equal(result.probed, true);
   assert.deepEqual(
@@ -437,9 +438,204 @@ test('probeDefaultImportSources incrementally discovers newly supported tools wi
   ]);
 
   const parsed = parseProbedImportTools(
-    serializeProbedImportTools(['claude_code', 'antigravity', 'claude_code']),
+    serializeProbedImportTools(['claude_code', 'claude_desktop', 'antigravity', 'claude_code']),
   );
-  assert.deepEqual([...parsed], ['claude_code', 'antigravity']);
+  assert.deepEqual([...parsed], ['claude_code', 'claude_desktop', 'antigravity']);
   assert.deepEqual([...parseProbedImportTools('not-json')], []);
   assert.deepEqual([...parseProbedImportTools('["unknown","codex"]')], ['codex']);
+});
+
+test('probeDefaultImportSources discovers Claude Desktop alongside existing Claude Code and prefers non-empty candidate', async () => {
+  let revision = 3;
+  let saved = [
+    {
+      id: 'src-claude',
+      name: 'Claude Code',
+      location: { kind: 'claude_code', path: 'C:\\Users\\test\\.claude' },
+      path: 'C:\\Users\\test\\.claude',
+    },
+  ];
+  const probedPaths = [];
+
+  const client = {
+    async importDirectories(input) {
+      if (input.kind === 'roots') {
+        return {
+          kind: 'roots',
+          roots: [
+            { name: 'test', path: 'C:\\Users\\test' },
+            { name: 'C:', path: 'C:\\' },
+            { name: 'D:', path: 'D:\\' },
+          ],
+        };
+      }
+      probedPaths.push(input.path);
+      if (input.path === 'C:\\Users\\test\\AppData\\Roaming\\Claude\\local-agent-mode-sessions') {
+        return {
+          kind: 'children',
+          directory: { name: 'local-agent-mode-sessions', path: input.path },
+          children: [],
+          after: null,
+        };
+      }
+      if (input.path === 'C:\\Users\\test\\AppData\\Local\\Claude-3p\\local-agent-mode-sessions') {
+        return {
+          kind: 'children',
+          directory: { name: 'local-agent-mode-sessions', path: input.path },
+          children: [{ name: 'b6d9e5fa', path: `${input.path}\\b6d9e5fa` }],
+          after: null,
+        };
+      }
+      throw new Error('missing');
+    },
+    async imports() {
+      return { kind: 'sources', revision, sources: saved };
+    },
+    async mutate(input) {
+      if (input.kind === 'save_source') {
+        revision += 1;
+        saved = [
+          ...saved,
+          {
+            id: 'src-' + revision,
+            name: input.name,
+            location: input.location,
+            path: input.location.path,
+          },
+        ];
+        return { kind: 'sources', revision, sources: saved };
+      }
+      return { kind: 'invalid' };
+    },
+  };
+
+  // Existing users who already probed all previous tools still discover Claude Desktop once.
+  const result = await probeDefaultImportSources(client, revision, () => true, {
+    existingSources: saved,
+    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity']),
+  });
+  assert.equal(result.probed, true);
+  assert.equal(result.sources.length, 2);
+  assert.equal(result.sources[1].name, 'Claude Desktop');
+  assert.deepEqual(result.sources[1].location, {
+    kind: 'claude_code',
+    path: 'C:\\Users\\test\\AppData\\Local\\Claude-3p\\local-agent-mode-sessions',
+  });
+  assert.deepEqual(probedPaths, [
+    'C:\\Users\\test\\AppData\\Roaming\\Claude\\local-agent-mode-sessions',
+    'C:\\Users\\test\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude\\local-agent-mode-sessions',
+    'C:\\Users\\test\\AppData\\Local\\Claude-3p\\local-agent-mode-sessions',
+  ]);
+
+  assert.equal(inferImportProbeId(saved[0]), 'claude_code');
+  assert.equal(inferImportProbeId(saved[1]), 'claude_desktop');
+  assert.equal(
+    inferImportProbeId({
+      name: 'Custom',
+      location: {
+        kind: 'claude_code',
+        path: '/Users/test/Library/Application Support/Claude/local-agent-mode-sessions',
+      },
+    }),
+    'claude_desktop',
+  );
+  assert.equal(
+    inferImportProbeId({
+      name: 'Parent Win',
+      location: {
+        kind: 'claude_code',
+        path: 'C:\\Users\\test\\AppData\\Roaming\\Claude',
+      },
+    }),
+    'claude_desktop',
+  );
+  assert.equal(
+    inferImportProbeId({
+      name: 'Parent Linux',
+      location: {
+        kind: 'claude_code',
+        path: '/home/test/.config/Claude-3p',
+      },
+    }),
+    'claude_desktop',
+  );
+  assert.equal(
+    inferImportProbeId({
+      name: 'Parent MSIX',
+      location: {
+        kind: 'claude_code',
+        path: 'C:\\Users\\test\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude',
+      },
+    }),
+    'claude_desktop',
+  );
+});
+
+test('probeDefaultImportSources discovers Windows MSIX Claude Desktop package path', async () => {
+  let revision = 1;
+  let saved = [
+    {
+      id: 'src-claude',
+      name: 'Claude Code',
+      location: { kind: 'claude_code', path: 'C:\\Users\\test\\.claude' },
+      path: 'C:\\Users\\test\\.claude',
+    },
+  ];
+  const msixPath =
+    'C:\\Users\\test\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude\\local-agent-mode-sessions';
+  const probedPaths = [];
+
+  const client = {
+    async importDirectories(input) {
+      if (input.kind === 'roots') {
+        return { kind: 'roots', roots: [{ name: 'test', path: 'C:\\Users\\test' }] };
+      }
+      probedPaths.push(input.path);
+      if (input.path === msixPath) {
+        return {
+          kind: 'children',
+          directory: { name: 'local-agent-mode-sessions', path: input.path },
+          children: [{ name: 'org-1', path: `${input.path}\\org-1` }],
+          after: null,
+        };
+      }
+      throw new Error('missing');
+    },
+    async imports() {
+      return { kind: 'sources', revision, sources: saved };
+    },
+    async mutate(input) {
+      if (input.kind === 'save_source') {
+        revision += 1;
+        saved = [
+          ...saved,
+          {
+            id: 'src-' + revision,
+            name: input.name,
+            location: input.location,
+            path: input.location.path,
+          },
+        ];
+        return { kind: 'sources', revision, sources: saved };
+      }
+      return { kind: 'invalid' };
+    },
+  };
+
+  const result = await probeDefaultImportSources(client, revision, () => true, {
+    existingSources: saved,
+    skipTools: new Set(['claude_code', 'codex', 'open_code', 'antigravity']),
+  });
+  assert.equal(result.probed, true);
+  assert.equal(result.sources.length, 2);
+  assert.equal(result.sources[1].name, 'Claude Desktop');
+  assert.deepEqual(result.sources[1].location, {
+    kind: 'claude_code',
+    path: msixPath,
+  });
+  assert.deepEqual(probedPaths, [
+    'C:\\Users\\test\\AppData\\Roaming\\Claude\\local-agent-mode-sessions',
+    msixPath,
+  ]);
+  assert.equal(inferImportProbeId(result.sources[1]), 'claude_desktop');
 });

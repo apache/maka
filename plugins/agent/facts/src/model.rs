@@ -100,6 +100,41 @@ pub struct ModelUsage {
     pub reasoning_tokens: Option<u64>,
 }
 
+impl ModelUsage {
+    pub fn total_tokens(&self) -> u64 {
+        let input = self.input_tokens.unwrap_or_else(|| {
+            self.cache_read_tokens
+                .unwrap_or(0)
+                .saturating_add(self.cache_write_tokens.unwrap_or(0))
+        });
+        let output = self
+            .output_tokens
+            .unwrap_or_else(|| self.reasoning_tokens.unwrap_or(0));
+        input.saturating_add(output)
+    }
+}
+
+#[test]
+fn totals_use_subcounts_only_when_the_parent_is_missing() {
+    let mut usage = ModelUsage {
+        input_tokens: Some(70),
+        output_tokens: Some(30),
+        ..Default::default()
+    };
+    assert_eq!(usage.total_tokens(), 100);
+    usage.cache_read_tokens = Some(40);
+    usage.cache_write_tokens = Some(10);
+    assert_eq!(usage.total_tokens(), 100);
+    usage.reasoning_tokens = Some(20);
+    assert_eq!(usage.total_tokens(), 100);
+    usage.input_tokens = None;
+    assert_eq!(usage.total_tokens(), 80);
+    usage.output_tokens = None;
+    assert_eq!(usage.total_tokens(), 70);
+    usage.cache_read_tokens = Some(u64::MAX);
+    assert_eq!(usage.total_tokens(), u64::MAX);
+}
+
 /// Reported cache reads and their share of total prompt input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

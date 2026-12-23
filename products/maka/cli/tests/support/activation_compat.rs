@@ -17,6 +17,9 @@
  * under the License.
  */
 
+#[path = "activation_history.rs"]
+mod activation_history;
+
 use super::{EnvDirs, build_command};
 use maka_mock_ai::{ControlPlaneConfig, FinishReason, MockAiBuilder, ModelEntry, TurnPlan, Usage};
 use serde::{Deserialize, Serialize};
@@ -63,13 +66,29 @@ async fn invoke(mut command: tokio::process::Command, input: &Value) -> Vec<Valu
         .collect()
 }
 
-pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
+async fn setup(
+    bin: &Path,
+    directory: &Path,
+    dirs: &EnvDirs,
+    read_file: bool,
+) -> maka_mock_ai::MockAiServer {
     let mock = MockAiBuilder::new()
         .control(ControlPlaneConfig {
             models: vec![ModelEntry::simple("test-model")],
             ..Default::default()
         })
-        .handler_fn(|_, _| {
+        .handler_fn(move |request, turn| {
+            let messages = request.raw_body["messages"].to_string();
+            if read_file && turn.global_turn == 1 {
+                return TurnPlan::new()
+                    .push_tool_call("compat-read","exec",json!({"code":"text(await tools.Read({path:'proof.txt'}));","yield_time_ms":15000}))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if read_file {
+                assert!(messages.contains("saved workspace"), "{messages}");
+            } else {
+                assert!(messages.contains("activation compatibility history"), "{messages}");
+            }
             TurnPlan::new()
                 .push_text("activation compatibility history")
                 .with_usage(Usage::new(100, 20))
@@ -79,13 +98,19 @@ pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
         .await
         .unwrap();
     let config = directory.join("activation-config");
-    let workspace = directory.join("activation-workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("proof.txt"), "saved workspace").unwrap();
     let mut init = build_command(bin, dirs);
     init.args(["host", "init", "--settings-stdin", "--root"])
         .arg(&config);
     invoke(init,&json!({"chatDefaults":{"sandboxMode":"danger-full-access"},"connections":[{"slug":"activation-test","name":"Activation Test","provider":"openai-compatible","configuration":{"baseUrl":mock.base_url()},"apiKey":"compat-test-key","enabled":true,"enabledModelIds":["test-model"]}],"defaultTarget":{"slug":"activation-test","modelId":"test-model"}})).await;
+    mock
+}
+
+pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
+    let mock = setup(bin, directory, dirs, true).await;
+    let config = directory.join("activation-config");
+    let workspace = directory.join("activation-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("proof.txt"), "saved workspace").unwrap();
     let mut run = build_command(bin, dirs);
     run.args(["activation", "run", "--state-root"])
         .arg(directory.join("activation-state"))
@@ -95,7 +120,7 @@ pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
         .arg(config)
         .arg("--repository")
         .arg(directory.join("activation-repository"));
-    let output = invoke(run,&json!({"schemaVersion":1,"activationId":Uuid::new_v4(),"agentId":Uuid::new_v4(),"start":{"kind":"new"},"stimulus":{"kind":"message","text":"Save compatibility state"},"timeoutMillis":30_000,"tokenBudget":10_000,"permissions":{"access":"danger_full_access","requestPermissions":false},"ceiling":{"sandbox":{"kind":"disabled"},"tools":[]},"tools":[],"acceptExternalWritersRisk":true})).await;
+    let output = invoke(run,&json!({"schemaVersion":1,"activationId":Uuid::new_v4(),"agentId":Uuid::new_v4(),"start":{"kind":"new"},"stimulus":{"kind":"message","text":"Save compatibility state"},"timeoutMillis":30_000,"tokenBudget":10_000,"permissions":{"access":"danger_full_access","requestPermissions":false},"ceiling":{"sandbox":{"kind":"disabled"},"tools":["Read"]},"tools":["Read"],"acceptExternalWritersRisk":true})).await;
     let query = output
         .iter()
         .find(|e| e["type"] == "publication_prepared")
@@ -106,6 +131,14 @@ pub async fn produce(bin: &Path, directory: &Path, dirs: &EnvDirs) -> Capsule {
     assert_eq!(
         result["checkpoint"]["continuation"],
         json!({"kind":"ordinary_native_v1"})
+    );
+    assert_eq!(
+        activation_history::discovery(
+            &directory.join("activation-repository"),
+            &result["checkpoint"]
+        )
+        .await,
+        ["Read"]
     );
     mock.shutdown().await;
     Capsule {
@@ -144,4 +177,40 @@ pub async fn verify(bin: &Path, directory: &Path, dirs: &EnvDirs, saved: &Capsul
         bytes,
         "status and detached receipt must not rewrite the historical activation journal"
     );
+
+    // Old capsules contain a text-only checkpoint. A new target can offer Read
+    // in both cases, but only accepted source discoveries should be restored.
+    let fresh = tempfile::tempdir().unwrap();
+    let target = fresh.path().canonicalize().unwrap();
+    let mock = setup(bin, &target, dirs, false).await;
+    let state = target.join("state");
+    let workspace = target.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let mut request = record["request"].clone();
+    request["activationId"] = json!(Uuid::new_v4());
+    request["start"] = json!({"kind":"resume","identity":record["binding"]["identity"],"revision":saved.head["revision"]});
+    request["tools"] = json!(["Read"]);
+    request["ceiling"]["tools"] = json!(["Read"]);
+    request["stimulus"]["text"] = json!("Continue the saved task");
+    let mut run = build_command(bin, dirs);
+    run.args(["activation", "run", "--state-root"])
+        .arg(&state)
+        .arg("--workspace-root")
+        .arg(&workspace)
+        .arg("--config-root")
+        .arg(target.join("activation-config"))
+        .arg("--repository")
+        .arg(directory.join("activation-repository"));
+    let output = invoke(run, &request).await;
+    mock.shutdown().await;
+    let outcome = &output
+        .iter()
+        .find(|event| event["type"] == "terminal")
+        .unwrap()["outcome"];
+    let loaded = activation_history::discovery(
+        &directory.join("activation-repository"),
+        &outcome["checkpoint"],
+    )
+    .await;
+    assert_eq!(json!(loaded), record["request"]["tools"]);
 }

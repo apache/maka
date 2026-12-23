@@ -1158,9 +1158,10 @@ fn wheel_event(
         |view| view.is_mapped() && view.state().events.contains(EventKind::Wheel),
         || {
             let hit = pick(&event_root(surface), x, y)?;
-            // A hosted widget scrolling itself (a web page, a text view)
-            // keeps it.
-            let native_scrolls = hit.native.as_ref().is_some_and(scrolls_itself);
+            // A hosted widget scrolling itself (a web page, a text view, or an
+            // embedded plugin surface) keeps it.
+            let native_scrolls = hit.view.kind() == ViewKind::PluginSurface
+                || hit.native.as_ref().is_some_and(scrolls_itself);
             let (view, takes) = input::wheel_listener(
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
@@ -1539,6 +1540,8 @@ fn scroll_event(
     if let WheelInput::Step { .. } = kind
         && modifiers.contains(gdk::ModifierType::CONTROL_MASK)
         && dy != 0.0
+        && !pick(&event_root(surface), x, y)
+            .is_some_and(|hit| hit.view.kind() == ViewKind::PluginSurface)
         && wheel_zoom(surface, x, y, dy)
     {
         return glib::Propagation::Stop;
@@ -3876,7 +3879,8 @@ fn scrolls_itself(widget: &gtk::Widget) -> bool {
 /// where nothing around scrolls vertically.
 fn scroll_target(surface: &Surface, x: f32, y: f32, dx: f32, dy: f32) -> Option<NshView> {
     let hit = pick(&event_root(surface), x, y)?;
-    if hit.native.as_ref().is_some_and(scrolls_itself) {
+    if hit.view.kind() == ViewKind::PluginSurface || hit.native.as_ref().is_some_and(scrolls_itself)
+    {
         return None;
     }
     input::scroll_target(

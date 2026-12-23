@@ -27,7 +27,7 @@ import {
 } from '../approvalDeck';
 import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
   hostMutate,
   hostQuery,
@@ -2226,8 +2226,13 @@ export function createConversationController(
     const connection = activeHostInfo(rootId);
     const foreground = () =>
       !disposed && active() && activeHostInfo(rootId)?.generation === connection?.generation;
+    const notifyFailure = (message: string, tone: 'error' | 'warning' = 'error') => {
+      if (!foreground()) return;
+      hapticNotification(tone);
+      if (lifecycle() === 'active') announce(message);
+    };
     const failPreflight = (message: string) => {
-      if (foreground()) hapticNotification('error');
+      notifyFailure(message);
       if (!disposed && retryId === undefined) error.set(message);
       showToast(message);
       return false;
@@ -2272,7 +2277,7 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail }) && foreground()) hapticNotification('error');
+        if (keep({ ...send, state: 'failed', detail })) notifyFailure(detail);
         return false;
       };
 
@@ -2341,11 +2346,8 @@ export function createConversationController(
           cause instanceof MutationRejected ||
           (!pending && cause instanceof MutationNotSubmitted)
         ) {
-          if (
-            settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }) &&
-            foreground()
-          )
-            hapticNotification('error');
+          const detail = tr('Could not send the message.');
+          if (settle({ ...send, state: 'failed', detail })) notifyFailure(detail);
         } else {
           if (
             settle({
@@ -2356,7 +2358,7 @@ export function createConversationController(
               attempt,
             })
           ) {
-            if (foreground()) hapticNotification('warning');
+            notifyFailure(unconfirmedSend(), 'warning');
             if (isCurrent(generation)) {
               void loadHistory();
               void refreshQueue(generation);
@@ -2372,7 +2374,7 @@ export function createConversationController(
         isBot() || isHostBotSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
-        if (settle(terminal) && foreground()) hapticNotification('error');
+        if (settle(terminal)) notifyFailure(terminal.detail);
         return false;
       }
       // The watch may have settled the optimistic row before the send receipt.

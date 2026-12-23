@@ -24,6 +24,8 @@ use tokio::{
     runtime::{Handle, RuntimeFlavor},
 };
 
+pub mod mux;
+pub const ROOM_ALPN_V3: &[u8] = b"maka-room/v3";
 pub const ROOM_ALPN: &[u8] = b"maka-room/v1";
 pub const ROOM_ALPN_V2: &[u8] = b"maka-room/v2";
 pub const MODEL_SHARE_ALPN_V1: &[u8] = b"maka-model-share/v1";

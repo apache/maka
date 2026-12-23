@@ -551,6 +551,7 @@ impl NativeState {
         self.hosts.borrow().values().any(|host| match host {
             #[cfg(feature = "webview")]
             Host::Web(_) => true,
+            Host::PluginSurface(_) => true,
             Host::Component(item) => item.window.get().is_some(),
             #[cfg(feature = "media")]
             Host::Video(_) => false,
@@ -610,6 +611,7 @@ enum Host {
     Video(Rc<video::VideoItem>),
     #[cfg(feature = "webview")]
     Web(Rc<web::WebItem>),
+    PluginSurface(Rc<crate::plugin_surface::PluginSurfaceHost>),
     Component(Rc<ComponentItem>),
 }
 
@@ -620,6 +622,7 @@ impl Host {
             Host::Video(v) => v.clone(),
             #[cfg(feature = "webview")]
             Host::Web(w) => w.clone(),
+            Host::PluginSurface(p) => p.clone(),
             Host::Component(c) => c.clone(),
         }
     }
@@ -627,7 +630,6 @@ impl Host {
     fn component(&self) -> Option<Rc<ComponentItem>> {
         match self {
             Host::Component(c) => Some(c.clone()),
-            #[cfg(any(feature = "webview", feature = "media"))]
             _ => None,
         }
     }
@@ -644,6 +646,7 @@ impl Drop for Host {
             Host::Video(v) => v.close(),
             #[cfg(feature = "webview")]
             Host::Web(w) => w.retire(),
+            Host::PluginSurface(p) => p.close(),
             Host::Component(c) => c.close(),
         }
     }
@@ -664,6 +667,9 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         nsh_core::ViewKind::Video => Host::Video(video::VideoItem::new(surface, id)),
         #[cfg(feature = "webview")]
         nsh_core::ViewKind::WebView => Host::Web(web::WebItem::new(surface, view)),
+        nsh_core::ViewKind::PluginSurface => {
+            Host::PluginSurface(crate::plugin_surface::PluginSurfaceHost::new(surface, view))
+        }
         _ => Host::Component(Rc::new(ComponentItem {
             surface: Rc::downgrade(surface),
             id,
@@ -740,6 +746,9 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         }
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), NativeProps::WebView(p)) => web.set(surface, view, p),
+        (Some(HostRef::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
+            plugin.set(p);
+        }
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -820,6 +829,18 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         }
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), _) => web.command(command),
+        (Some(HostRef::PluginSurface(plugin)), Command::PluginMessage(data)) => {
+            if is_plugin_attached(view) {
+                plugin.reconcile(true, view.state().frame.size);
+            }
+            plugin.send_message(data.clone());
+        }
+        (Some(HostRef::PluginSurface(plugin)), Command::PluginBinary(bytes)) => {
+            if is_plugin_attached(view) {
+                plugin.reconcile(true, view.state().frame.size);
+            }
+            plugin.send_binary(bytes.clone());
+        }
         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
             item.with_component(|component| component.command(name, args));
         }
@@ -834,6 +855,7 @@ enum HostRef {
     Video(Rc<video::VideoItem>),
     #[cfg(feature = "webview")]
     Web(Rc<web::WebItem>),
+    PluginSurface(Rc<crate::plugin_surface::PluginSurfaceHost>),
     Component(Rc<ComponentItem>),
 }
 
@@ -844,8 +866,77 @@ impl Host {
             Host::Video(v) => HostRef::Video(v.clone()),
             #[cfg(feature = "webview")]
             Host::Web(w) => HostRef::Web(w.clone()),
+            Host::PluginSurface(p) => HostRef::PluginSurface(p.clone()),
             Host::Component(c) => HostRef::Component(c.clone()),
         }
+    }
+}
+
+pub(crate) fn plugins(surface: &Surface) -> Vec<Rc<crate::plugin_surface::PluginSurfaceHost>> {
+    surface
+        .native
+        .hosts
+        .borrow()
+        .values()
+        .filter_map(|h| match h {
+            Host::PluginSurface(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for plugin in plugins(surface) {
+        plugin.sync_environment(env);
+    }
+}
+
+pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
+    for plugin in plugins(surface) {
+        plugin.sync_tokens(tokens.clone());
+    }
+}
+
+fn is_plugin_attached(view: &NshView) -> bool {
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if v.state().live.as_ref().is_some_and(|l| l.dying()) {
+            return false;
+        }
+        if v.id() == nsh_core::ROOT_ID {
+            return true;
+        }
+        if v.kind() == nsh_core::ViewKind::Modal {
+            return v.attached();
+        }
+        at = v.parent_view();
+    }
+    false
+}
+
+pub(crate) fn removing(surface: &Surface, ancestor: &NshView) {
+    for plugin in plugins(surface) {
+        let in_subtree =
+            plugin.id() == ancestor.id() || plugin.view().is_some_and(|v| v.is_under(ancestor));
+        if in_subtree {
+            plugin.detach();
+        }
+    }
+}
+
+pub(crate) fn end_batch(surface: &Surface) {
+    for plugin in plugins(surface) {
+        let view = plugin.view();
+        let attached = view.as_ref().is_some_and(is_plugin_attached);
+        let size = view.map(|v| v.state().frame.size).unwrap_or_default();
+        plugin.reconcile(attached, size);
+    }
+}
+
+pub(crate) fn plugin_child(surface: &Surface, view: &NshView) -> Option<Rc<Surface>> {
+    match surface.native.hosts.borrow().get(&view.id()) {
+        Some(Host::PluginSurface(plugin)) => plugin.child(),
+        _ => None,
     }
 }
 
@@ -879,7 +970,10 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
 /// child (including an out-of-process WebView2) of its own window has it.
 pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
-        surface.hwnd()
+        if surface.portal.get().is_some() && !crate::text_input::window_active_in(surface, window) {
+            return;
+        }
+        surface.display_hwnd()
     } else if let Some(hwnd) = crate::app_window::hwnd_of(surface, window) {
         hwnd
     } else {
@@ -1451,11 +1545,19 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
         item.parent.set(reparented.then_some(main));
         item.hide_placement();
     }
+    for plugin in plugins(surface) {
+        if plugin
+            .child()
+            .is_some_and(|child| child.display_hwnd() == hwnd)
+        {
+            plugin.detach();
+        }
+    }
 }
 
 /// Makes `child` (a window a component brought) a child of `parent`.
 /// Returns true when `SetParent` succeeded.
-fn adopt(parent: HWND, child: HWND) -> bool {
+pub(crate) fn adopt(parent: HWND, child: HWND) -> bool {
     // SAFETY: plain calls on live windows; the style change makes it a
     // child before it is reparented, as `SetParent` requires.
     unsafe {

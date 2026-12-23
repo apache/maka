@@ -17,6 +17,13 @@
  * under the License.
  */
 
+import {
+  activeChoices,
+  botHead,
+  type choiceRequest,
+  type BotHead,
+  type ChoiceResult,
+} from './botChoices';
 import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
@@ -87,7 +94,59 @@ type SessionWindow =
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
-const botsByHost = signal<Record<string, BotOutbox>>({});
+const botsByHost = signal<Record<string, BotHead>>({});
+
+export function botChoices(rootId: string, sessionId: string) {
+  return activeChoices(botsByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
+}
+
+const pendingChoices = new Set<string>();
+
+export async function settleBotChoice(
+  rootId: string,
+  generation: number,
+  request: NonNullable<ReturnType<typeof choiceRequest>>,
+) {
+  const { sessionId, sequence, choiceId } = request.input;
+  const key = JSON.stringify([rootId, generation, sessionId, sequence]);
+  const current = () =>
+    activeHostInfo(rootId)?.generation === generation &&
+    botChoices(rootId, sessionId).some(
+      (card) => card.sequence === sequence && card.choices.id === choiceId,
+    );
+  if (pendingChoices.has(key) || !current()) return;
+  pendingChoices.add(key);
+  try {
+    const result = await hostMutate<ChoiceResult>(
+      'agent',
+      request.method,
+      { ...request.input },
+      { rootId, generation },
+    );
+    if (
+      activeHostInfo(rootId)?.generation !== generation ||
+      botsByHost()[rootId]?.activeSessionId !== sessionId
+    )
+      return;
+    if (result.kind !== 'rejected' && current()) {
+      botsByHost.update((hosts) => {
+        const head = hosts[rootId]!;
+        return {
+          ...hosts,
+          [rootId]: {
+            ...head,
+            openChoices: head.openChoices?.filter(
+              (card) => card.sequence !== result.sequence || card.choices.id !== result.choiceId,
+            ),
+          },
+        };
+      });
+    }
+    return result;
+  } finally {
+    pendingChoices.delete(key);
+  }
+}
 
 export function isHostBotSession(rootId: string, sessionId: string): boolean {
   return botsByHost()[rootId]?.sessionId === sessionId;
@@ -100,14 +159,28 @@ export const scopedBots = computed(() =>
         hasAgentEndpoint(connection) &&
         (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
     )
-    .map(({ host }) => {
+    .map(({ host, connection }) => {
       const outbox = botsByHost()[host.rootId];
       const session = outbox?.sessionId
         ? findScopedSession(host.rootId, outbox.sessionId)
         : undefined;
-      return { host, outbox, session };
+      return { host, generation: connection.generation, outbox, session };
     }),
 );
+
+export async function markHostBotRead(target: {
+  rootId: string;
+  generation: number;
+  sessionId: string;
+  through?: number;
+  messageId?: string | null;
+}) {
+  const { rootId, generation, sessionId, through, messageId } = target;
+  await Promise.all([
+    through && hostMutate('agent', 'markBotRead', { sessionId, through }, { rootId, generation }),
+    messageId && markSessionRead(rootId, generation, sessionId, messageId),
+  ]);
+}
 
 export async function openHostBot(rootId: string, hostName: string): Promise<ScopedSession> {
   const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
@@ -737,7 +810,10 @@ export async function refreshHostSessions(
     hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
         if (current() && sub.botRequest === request)
-          botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
+          botsByHost.update((prev) => ({
+            ...prev,
+            [rootId]: botHead(prev[rootId], outbox, sub.connectionGeneration),
+          }));
       })
       .catch((cause) => {
         if (current()) console.warn('Bot outbox unavailable', cause);
@@ -1086,7 +1162,7 @@ export async function listHostDirectoryRoots(
 type JoinedRooms = ServiceMethods['agent']['joinedRooms']['output'];
 export type JoinedRoom = { rootId: string } & Pick<
   JoinedRooms['rooms'][number],
-  'sessionId' | 'membershipId' | 'title' | 'hostName'
+  'sessionId' | 'membershipId' | 'title' | 'hostName' | 'mode' | 'localSessionId'
 >;
 const joinedByHost = signal<
   Record<string, { generation: number } & (JoinedRooms | { error: string })>
@@ -1340,7 +1416,10 @@ export function startSessionsStore() {
           { limit: 0 },
           (outbox) => {
             sub.botRequest = undefined;
-            botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
+            botsByHost.update((prev) => ({
+              ...prev,
+              [rootId]: botHead(prev[rootId], outbox, generation),
+            }));
           },
           (cause) => console.warn('Could not watch Bot outbox', cause),
         ),

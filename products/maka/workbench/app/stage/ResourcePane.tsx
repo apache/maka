@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  computed,
   effect,
   fontScale,
   inputAction,
@@ -30,12 +31,23 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
+import { Tab, Tabs } from 'nsh/base';
+import type {
+  WorkspaceFileDropTarget,
+  WorkspaceViewInput,
+} from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import { ChangesStudio } from '../ChangesStudio';
 import { hasOpenModalSurface } from '../ModalDialog';
+import type { FileDrag } from '../NativeFileTree';
 import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
 import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
-import { createReorderSession, DragGhostOverlay } from '../dragDrop';
+import {
+  createDropSession,
+  createReorderSession,
+  DragGhostOverlay,
+  dragSupported,
+} from '../dragDrop';
 import { RegionEmptyError } from '../Feedback';
 import { useHost } from '../host';
 import { Icon } from '../Icon';
@@ -70,9 +82,9 @@ import {
   fontWeights,
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
-import type { WorkspaceFileTarget } from '../workspaceFileState';
+import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
 import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
-import type { Resources, StageSectionTab } from './resources';
+import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
 /** Bind Stage plugin shortcuts once for any host surface (Conversations or Rooms). */
 export function bindStageShortcuts(
@@ -130,7 +142,11 @@ export function StageOverlays(props: { resources: Resources; visible?(): boolean
   );
 }
 
-export function ResourcePane(props: { resources: Resources; docked: boolean }) {
+export function ResourcePane(props: {
+  resources: Resources;
+  docked: boolean;
+  fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
+}) {
   const resources = props.resources;
   const sessionId = resources.sessionId();
   const paneScope =
@@ -289,11 +305,80 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       resources.reorderSection({ sessionId, section, targetIndex }),
   });
 
+  const fileDropTarget = computed(() =>
+    sessionId && props.docked && !resources.fullscreen() && !resources.blocked()
+      ? (props.fileDropTarget?.(sessionId) ?? null)
+      : null,
+  );
+  const measureComposer = async (target: WorkspaceFileDropTarget) => {
+    const box = await target.measure();
+    return box ? { left: box.x, top: box.y, width: box.width, height: box.height } : null;
+  };
+  const treeDrag = createDropSession<string, WorkspaceFileDropTarget>({
+    async measureTargets() {
+      const target = fileDropTarget();
+      if (!target) return [];
+      const rect = await measureComposer(target);
+      return rect ? [{ id: 'composer', data: target, rect }] : [];
+    },
+    canDrop: (_, target) => target.data === fileDropTarget(),
+    onDrop(id, target) {
+      const file = resources.files.resolveFile(id);
+      if (file?.sessionId === sessionId) target.data.insert(file.path);
+    },
+  });
+  const dragFile: FileDrag | undefined =
+    dragSupported() && props.fileDropTarget
+      ? {
+          enabled: () => fileDropTarget() !== null,
+          handlers: (entry) =>
+            treeDrag.draggableProps(
+              () => entry.id,
+              () => ({ label: entry.label, icon: 'file', disabled: !fileDropTarget() }),
+            ),
+        }
+      : undefined;
+  const fileDrop = (tab: ResourceTab | undefined) => {
+    if (!tab) return null;
+    const file =
+      tab.kind === 'file'
+        ? tab.model.target
+        : tab.kind === 'stage'
+          ? tab.meta().workspaceFile
+          : null;
+    if (!file || file.sessionId !== sessionId || !isWorkspacePath(file.path)) return null;
+    const target = fileDropTarget();
+    return target ? { target, path: file.path } : null;
+  };
+  const draggedFile = (id: string) => fileDrop(tabs().find((tab) => tab.instance === Number(id)));
   const tabReorder = createReorderSession<string>({
     axis: 'horizontal',
     getOrder: () => tabs().map((t) => String(t.instance)),
-    onCommit: (id, targetIndex) =>
-      resources.reorderTab({ sessionId, instance: Number(id), targetIndex }),
+    onCommit(id, targetIndex) {
+      if (tabs().length > 1) resources.reorderTab({ sessionId, instance: Number(id), targetIndex });
+    },
+    async measureDropTarget(id) {
+      const file = draggedFile(id);
+      return file ? measureComposer(file.target) : null;
+    },
+    onDrop(id) {
+      const file = draggedFile(id);
+      if (file) file.target.insert(file.path);
+    },
+  });
+  const hoveredLabel = computed(() => {
+    const tree = treeDrag.state();
+    if (tree?.target) return tree.label;
+    const tab = tabReorder.state();
+    return tab?.overDropTarget ? tab.label : null;
+  });
+  effect(() => {
+    const label = hoveredLabel();
+    if (!label) return;
+    const target = fileDropTarget();
+    if (!target) return;
+    target.highlight(label);
+    cleanup(() => target.highlight(null));
   });
 
   return (
@@ -396,6 +481,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             if (tab) {
               return { label: tab.label, point: tab.point, icon: tabReorder.icon() };
             }
+            const file = treeDrag.state();
+            if (file) return { label: file.label, point: file.point, icon: treeDrag.icon() };
             return null;
           }}
         />
@@ -408,7 +495,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           }}
           style={{ flex: 1, minWidth: 0 }}
         >
-          <View
+          <Tabs
+            orientation="horizontal"
+            accessibilityLabel={tr('Workspace')}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
@@ -416,6 +505,17 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               paddingVertical: 3,
               paddingHorizontal: 2,
             }}
+            indicatorStyle={
+              platform.idiom === 'terminal'
+                ? undefined
+                : {
+                    bottom: 0,
+                    height: 2,
+                    marginHorizontal: 6,
+                    borderRadius: 1,
+                    backgroundColor: C.accent,
+                  }
+            }
           >
             {/* Section Stage Tabs */}
             <If when={resources.openSections().length > 0}>
@@ -457,7 +557,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Button
+                          <Tab
                             ref={
                               idx() === 0
                                 ? (node) => {
@@ -539,7 +639,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                                 }}
                               />
                             </If>
-                          </Button>
+                          </Tab>
                         </View>
                         <Button
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
@@ -556,6 +656,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon name="close" size={12} color={C.muted} />
@@ -600,10 +702,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                     const shortTitle = () => tabDisplayTitle(tab());
                     const tabId = () => String(tab().instance);
                     const dragging = () => tabReorder.state()?.id === tabId();
+                    const draggable = () => tabs().length > 1 || fileDrop(tab()) !== null;
                     const dragHandlers = tabReorder.draggableProps(tabId, () => ({
                       label: shortTitle(),
                       icon: tabIcon(tab()),
-                      disabled: tabs().length <= 1,
+                      disabled: !draggable(),
                     }));
                     return (
                       <View
@@ -621,7 +724,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Button
+                          <Tab
                             ref={
                               resources.openSections().length === 0 && idx() === 0
                                 ? (node) => {
@@ -653,8 +756,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                               justifyContent: 'flex-start',
                               gap: 6,
                               maxWidth: 192,
-                              cursor:
-                                tabs().length > 1 ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
+                              cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
                             hoverStyle={{ opacity: 0.9 }}
                             activeStyle={{ opacity: 0.78 }}
@@ -685,7 +787,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             >
                               {shortTitle()}
                             </Text>
-                          </Button>
+                          </Tab>
                         </View>
                         <Button
                           onPress={inputAction(resources.closeTab, {
@@ -704,6 +806,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon name="close" size={12} color={C.muted} />
@@ -712,7 +816,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                     );
                   }}
                 </Each>
-                <If when={tabReorder.state()?.insideTrack}>
+                <If when={tabs().length > 1 && tabReorder.state()?.insideTrack}>
                   <View
                     style={[
                       {
@@ -749,7 +853,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             >
               <Icon name="plus" size={14} color={C.muted} />
             </Button>
-          </View>
+          </Tabs>
         </Scroll>
 
         {/* Right Stage Controls: Fullscreen / Exit Fullscreen + Close */}
@@ -794,7 +898,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="close" size={14} color={C.muted} />
+                <Icon
+                  name={props.docked ? 'panelRightClose' : 'close'}
+                  size={props.docked ? 15 : 14}
+                  color={C.secondary}
+                />
               </Button>
             </View>
           }
@@ -873,7 +981,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       {/* Workspace Files Browser */}
       <If when={resources.active() === 'files'}>
         <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-          <WorkspaceFiles model={resources.files} />
+          <WorkspaceFiles model={resources.files} dragFile={dragFile} />
         </View>
       </If>
 

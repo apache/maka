@@ -551,6 +551,153 @@ pub(crate) const VIDEO_TYPES: &str = r#"export interface VideoProps extends Omit
 }
 "#;
 
+pub(crate) const RTC_EXPORTS: &[Item] = &[(
+    "MediaSurface",
+    Export::Value(media_surface),
+    Ts::value(
+        "Displays a native video track under its children. Without a track the view is transparent.",
+        "(props: MediaSurfaceProps) => JSX.Element",
+    ),
+)];
+
+fn media_surface(cx: *mut JsContext) -> JsValue {
+    use crate::web::js::{V, string};
+
+    let Ok(name) = string(cx, nsh_core::gpu::MEDIA_SURFACE) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let spec = serde_json::json!({ "props": ["trackId", "fit", "mirror"] });
+    let Ok(spec) = V::checked(cx, crate::host::json_to_js(cx, &spec)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    make_gpu_view(cx, name.raw(), spec.raw())
+}
+
+pub(crate) const RTC_TYPES: &str = r#"export interface MediaSurfaceProps extends ViewProps {
+  trackId: string;
+  /** Center crop to fill the view, or show the whole frame (default). */
+  fit?: "cover" | "contain";
+  /** Flip the video horizontally. */
+  mirror?: boolean;
+}
+"#;
+
+/// `nsh`'s `PluginSurface`: an isolated sub-surface running its own sandboxed QuickJS VM.
+pub(crate) const PLUGIN_SURFACE_EXPORTS: &[Item] = &[(
+    "PluginSurface",
+    Export::Value(|cx| dom::host_component(cx, "pluginsurface", false)),
+    Ts::value(
+        "An isolated sub-surface running untrusted JS source in its own sandboxed QuickJS VM; its `ref` has `postMessage(data)` and `postBinary(bytes)`.",
+        "(props: PluginSurfaceProps) => JSX.Element",
+    ),
+)];
+
+/// `PluginSurface`'s types.
+pub(crate) const PLUGIN_SURFACE_TYPES: &str = r#"export type { PluginSurfaceLimits, SpaceBridge };
+
+export interface PluginSurfaceProps extends Omit<ViewProps, "children" | "ref">, PluginSurfaceHostProps {
+  ref?: PluginSurfaceRef | ((node: PluginSurfaceRef) => void);
+  source: string;
+}
+"#;
+
+/// Built-in `<GpuCanvas>` component backed by `nsh/gpu-canvas` on `Tag::GpuView`.
+unsafe extern "C" fn render_gpu_canvas(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let props = arg(argc, argv, 0);
+    let node = match dom::create_element(cx, Tag::GpuView) {
+        Ok(node) => node,
+        Err(e) => return e,
+    };
+    // SAFETY: live QuickJS context and NUL-terminated static string.
+    let name = unsafe {
+        qjs::JS_NewStringLen(cx, c"nsh/gpu-canvas".as_ptr(), "nsh/gpu-canvas".len() as _)
+    };
+    let result = (|| -> Result<(), JsValue> {
+        dom::set_prop_value(cx, node, "component", name)?;
+        dom::spread_except(
+            cx,
+            node,
+            props,
+            &["commands", "animating", "onError", "onFrame", "children"],
+        )?;
+        let reader = dom::prop_reader(cx, props, "children");
+        let r = dom::insert_value_at(cx, node, reader, None);
+        // SAFETY: owned JSValue.
+        unsafe { qjs::JS_FreeValue(cx, reader) };
+        r?;
+        for (prop_name, wire) in [("commands", "$commands"), ("animating", "$animating")] {
+            let get = dom::prop_reader(cx, props, prop_name);
+            let r = dom::bind_prop_with(cx, node, wire, get);
+            // SAFETY: owned JSValue.
+            unsafe { qjs::JS_FreeValue(cx, get) };
+            r?;
+        }
+        let on = native(cx, native_event, 1, &mut [props]);
+        let r = dom::set_handler(
+            cx,
+            dom::node_id(cx, node).unwrap_or(0),
+            EventKind::NativeEvent,
+            on,
+        );
+        // SAFETY: owned JSValue.
+        unsafe { qjs::JS_FreeValue(cx, on) };
+        r?;
+        Ok(())
+    })();
+    // SAFETY: owned JSValue.
+    unsafe { qjs::JS_FreeValue(cx, name) };
+    match result {
+        Ok(()) => reactive::finish_value(cx, node),
+        Err(e) => {
+            // SAFETY: owned JSValue.
+            unsafe { qjs::JS_FreeValue(cx, node) };
+            e
+        }
+    }
+}
+
+/// `nsh`'s `GpuCanvas`: unrestricted custom WGSL / 2D / 3D wgpu surface.
+pub(crate) const GPU_CANVAS_EXPORTS: &[Item] = &[(
+    "GpuCanvas",
+    Export::Function(render_gpu_canvas, 1),
+    Ts::value(
+        "An unrestricted wgpu GPU surface running custom WGSL vertex, fragment, and compute pipelines with optional Depth32Float depth testing on NSH's dedicated render thread.",
+        "(props: GpuCanvasProps) => JSX.Element",
+    ),
+)];
+
+/// `GpuCanvas`'s types.
+pub(crate) const GPU_CANVAS_TYPES: &str = r#"/** Error emitted by a `<GpuCanvas>` validation or shader error scope. */
+export interface GpuCanvasErrorEvent {
+  command: string;
+  id?: string | null;
+  message: string;
+}
+
+/** Command batch submitted to a `<GpuCanvas>`. */
+export interface GpuCanvasCommandBatch {
+  seq?: number;
+  ops: readonly Record<string, unknown>[];
+}
+
+export interface GpuCanvasProps extends Omit<ViewProps, "ref"> {
+  ref?: ViewRef | ((node: ViewRef) => void);
+  /** Command batch or array of raw wgpu commands (createShaderModule, createBuffer, createRenderPipeline, createComputePipeline, createBindGroup, submitFrame, ...). */
+  commands?: GpuCanvasCommandBatch | readonly Record<string, unknown>[] | null;
+  /** Re-render on every display frame while true. */
+  animating?: boolean;
+  /** Invoked when a shader compilation, pipeline, or pass validation error is caught inside wgpu error scopes. */
+  onError?: (error: GpuCanvasErrorEvent) => void;
+  /** Invoked when the renderer emits a frame event. */
+  onFrame?: (info: Record<string, unknown>) => void;
+}
+"#;
+
 // --- nsh/native ---------------------------------------------------------------------------
 
 /// `nativeComponent(name, { props, events })`: the component of native
@@ -575,8 +722,11 @@ unsafe extern "C" fn gpu_view(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    let mut data = [arg(argc, argv, 0), arg(argc, argv, 1), qjs::JS_TRUE];
-    native(cx, render_native, 1, &mut data)
+    make_gpu_view(cx, arg(argc, argv, 0), arg(argc, argv, 1))
+}
+
+fn make_gpu_view(cx: *mut JsContext, name: JsValue, spec: JsValue) -> JsValue {
+    native(cx, render_native, 1, &mut [name, spec, qjs::JS_TRUE])
 }
 
 /// The strings of array `spec[key]`; `None` (an exception pending) when
