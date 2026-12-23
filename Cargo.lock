@@ -7479,6 +7479,7 @@ name = "maka-eval"
 version = "0.4.0"
 dependencies = [
  "clap",
+ "jiff 1.0.3",
  "libc",
  "maka-agent-api",
  "maka-agent-facts",
@@ -7486,6 +7487,7 @@ dependencies = [
  "maka-agent-state",
  "maka-app-client",
  "maka-capabilities",
+ "maka-config",
  "maka-event-log",
  "maka-host-runtime",
  "maka-mock-ai",
