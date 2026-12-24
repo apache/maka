@@ -75,6 +75,7 @@ import {
   isChannelSettingsContribution,
 } from './channelSettingsCore';
 import { parseImportSettingsPage } from './importConversationCore';
+import { sortSettingsPages } from './settingsPageOrder';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -189,6 +190,7 @@ export function ModelSettings(props: {
   route: Signal<SettingsRoute | null>;
   defaultRoute: SettingsRoute;
   operations: SettingsOperations;
+  canManageHost(): Promise<boolean>;
 }) {
   const runtime = props.context.runtime;
   const operations = props.operations;
@@ -205,6 +207,37 @@ export function ModelSettings(props: {
           tool.declaration.contract === quickToolView.id &&
           sameValue(tool.instance.instance, item.instance.instance),
       );
+  const management = signal<boolean | null>(null);
+  effect(() => {
+    management.set(null);
+    if (!runtime.ready()) return;
+    if (
+      !runtime
+        .settings()
+        .some(
+          (item) =>
+            item.id === 'remote-access' &&
+            sameValue(item.instance.instance, props.context.instance),
+        )
+    ) {
+      management.set(false);
+      return;
+    }
+    let current = true;
+    void props.canManageHost().then(
+      (allowed) => {
+        if (current) management.set(allowed);
+      },
+      (error) => {
+        if (!current) return;
+        management.set(false);
+        console.warn('Could not check Host management permission:', error);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  });
   const pages = computed(() => {
     const localTarget = props.input.isLocalTarget?.() ?? true;
     const shown = runtime
@@ -213,10 +246,11 @@ export function ModelSettings(props: {
         (item) =>
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
+          (item.id !== 'remote-access' ||
+            management() ||
+            !sameValue(item.instance.instance, props.context.instance)) &&
           (localTarget ||
-            (item.id !== 'remote-access' &&
-              item.id !== 'system-permissions' &&
-              item.id !== 'dictation') ||
+            (item.id !== 'system-permissions' && item.id !== 'dictation') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
           (item.id !== 'dictation' ||
             !sameValue(item.instance.instance, props.context.instance) ||
@@ -225,9 +259,10 @@ export function ModelSettings(props: {
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
       );
+    const ordered = sortSettingsPages(shown, props.context.instance);
     return [
-      ...shown.filter((item) => item.id !== quickToolsSettings),
-      ...shown.filter((item) => item.id === quickToolsSettings),
+      ...ordered.filter((item) => item.id !== quickToolsSettings),
+      ...ordered.filter((item) => item.id === quickToolsSettings),
     ];
   });
   const contributed = computed(() => pages().find((item) => matches(item, props.route())));
@@ -244,6 +279,7 @@ export function ModelSettings(props: {
   effect(() => {
     if (!runtime.ready() || contributed()) return;
     const requested = props.route();
+    if (requested?.id === 'remote-access' && management() === null) return;
     const channelMatch = requested
       ? runtime
           .settings()

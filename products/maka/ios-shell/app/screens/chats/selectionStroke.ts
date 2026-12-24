@@ -36,8 +36,12 @@ export function selectionStroke(start: Finger[], width: number) {
   let cancelled = false;
   const visited = new Set<string>();
   return {
+    get cancelled() {
+      return cancelled;
+    },
     layout(rows: Frame[]) {
-      if (!rows.some((row) => row.top <= origin && row.bottom >= origin)) cancelled = true;
+      if (rows.length < 2 || !rows.some((row) => row.top <= origin && row.bottom >= origin))
+        cancelled = true;
       frames = rows;
     },
     move(points: Finger[]) {
@@ -59,10 +63,13 @@ export function selectionStroke(start: Finger[], width: number) {
       const dy = (da + db) / 2;
       const dx = (a.pageX + b.pageX - start[0].pageX - start[1].pageX) / 2;
       if (Math.abs(dx) > 16 && Math.abs(dx) > Math.abs(dy)) cancelled = true;
-      if (cancelled || da * db <= 0 || Math.abs(dy) < 20 || Math.abs(dy) < 1.5 * Math.abs(dx))
-        return;
-      low = Math.min(low, origin + dy);
-      high = Math.max(high, origin + dy);
+      if (cancelled || da * db <= 0 || Math.abs(dy) < 1.5 * Math.abs(dx)) return false;
+      if (Math.abs(dy) >= 20) {
+        low = Math.min(low, origin + dy);
+        high = Math.max(high, origin + dy);
+      }
+      // Claim a measured, parallel stroke before the scroll pan starts.
+      return frames.length > 0;
     },
     crossed() {
       if (cancelled) return [];

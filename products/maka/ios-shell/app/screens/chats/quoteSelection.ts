@@ -23,10 +23,16 @@ import type { HistoryRow, SideAnchor } from '../../state/chat';
 
 export type SentQuote = NonNullable<AgentHistoryChunk['quotes']>[number];
 
+export function canLocateSentQuote(quote: SentQuote, sessionId: string) {
+  return (
+    (quote.sourceSessionId == null || quote.sourceSessionId === sessionId) &&
+    !!(quote.sourceMessageId || quote.sourceTurnId)
+  );
+}
+
 export function sentQuoteSource(quote: SentQuote, sessionId: string) {
-  const { sourceMessageId, sourceTurnId, sourceSessionId } = quote;
-  if (sourceSessionId != null && sourceSessionId !== sessionId) return;
-  if (!sourceMessageId && !sourceTurnId) return;
+  if (!canLocateSentQuote(quote, sessionId)) return;
+  const { sourceMessageId, sourceTurnId } = quote;
   // Combined replies deliberately omit the message ID. Never relax a missing
   // message match to its turn: the prompt and answer share that turn.
   return (row: AgentHistoryChunk) =>

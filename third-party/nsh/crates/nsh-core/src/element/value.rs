@@ -834,10 +834,9 @@ impl JsValue for crate::PasteEvent {
         host.set_field(object, "html", self.html.to_js(host)?.into_raw())?;
         let mut files = Vec::with_capacity(self.files.len());
         for file in &self.files {
-            let data = crate::ImageData::new(file.data.clone());
             files.push(JsOwned::new(
                 host,
-                host.new_file(&data, &file.mime, &file.name, None)?,
+                host.new_file(&file.data, &file.mime, &file.name, None)?,
             ));
         }
         let files = JsOwned::new(

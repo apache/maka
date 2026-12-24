@@ -95,7 +95,9 @@ export function DiffScreen(props: {
       if (!next) return;
       selected.set(next);
       const { side, start, end } = next;
-      diffScroll()?.setSelectedLines({ side, start, end });
+      const view = diffScroll();
+      view?.setSelectedLines({ side, start, end });
+      view?.revealLine(side, lines().revealLine(next), { path: props.file.path, animated: false });
     }
     effect(() => {
       if (!props.canQuote || !props.active()) return;

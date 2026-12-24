@@ -49,7 +49,7 @@ Values that are not valid are left out, and the card says so. Keep to the names 
 
 | `base` | Character |
 | --- | --- |
-| `default` | Cool, nearly colorless neutrals with ink actions and a blue accent, rounded |
+| `default` | Cool, nearly colorless neutrals with ink actions and a blue accent, rounded controls |
 | `mono` | Black and white, no accent color, flat |
 | `paper` | Warm paper, red ink, serif, slightly spaced letters, flat, rounded controls |
 | `morandi` | Muted gray-green, lifted, round corners |

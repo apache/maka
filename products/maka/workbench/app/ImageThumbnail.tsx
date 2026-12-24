@@ -24,7 +24,6 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
-  stateLayer,
   textTooltip,
   tooltipMotionProps,
 } from './ui';
@@ -194,8 +193,8 @@ export function ImageThumbnail(props: {
                 flexShrink: 0,
                 backgroundColor: C.surface,
                 borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: props.mini && !props.box ? radius(4) : radius(8),
+                borderColor: C.lineSoft,
+                borderRadius: props.mini && !props.box ? radius(4) : radius(10),
                 overflow: 'hidden',
               }
             : {

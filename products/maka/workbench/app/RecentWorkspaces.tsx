@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Text, View, windowSize } from 'nsh';
+import { platform, Text, View, windowSize } from 'nsh';
 import { Select } from 'nsh/base';
 import { useToolbarCompact } from './composerToolbar';
 import { Icon } from './Icon';
@@ -31,10 +31,14 @@ import {
   composerToolbarIconSize,
   dropdownMotionProps,
   floatingStyle,
+  fontSizes,
+  fontWeights,
+  isTouchIdiom,
   menuRowStyle,
   menuSeparatorStyle,
   quietFocusStyle,
   radius,
+  singleLineText,
   stateLayer,
   textTooltip,
 } from './ui';
@@ -142,36 +146,73 @@ export function RecentWorkspaces(props: {
       itemStyle={{ padding: 0 }}
       itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
       renderGroup={() => <View style={menuSeparatorStyle()} />}
-      renderItem={(item) => (
-        <View
-          tooltip={item.value === 'browse' ? undefined : textTooltip(() => item.value)}
-          style={menuRowStyle()}
-        >
-          <Icon name={item.value === 'browse' ? 'plus' : 'folder'} color={C.secondary} />
-          <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 }}>
-            <Text
-              style={[{ ...captionTextStyle, color: C.text, flexShrink: 1 }, { numberOfLines: 1 }]}
+      renderItem={(item) => {
+        const isBrowse = item.value === 'browse';
+        const isSelected = () => !isBrowse && item.value === props.path();
+        return (
+          <View
+            tooltip={isBrowse ? undefined : textTooltip(() => item.value)}
+            style={{
+              ...menuRowStyle(),
+              minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
+              paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
+              borderRadius: radius(8),
+            }}
+          >
+            <Icon
+              name={isBrowse ? 'plus' : 'folder'}
+              size={14}
+              color={isSelected() ? C.accentText : isBrowse ? C.muted : C.secondary}
+            />
+            <View
+              style={{
+                flex: 1,
+                minWidth: 0,
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 8,
+              }}
             >
-              {item.value === 'browse' ? item.title : name(item.value)}
-            </Text>
-            <If when={item.value !== 'browse' && parent(item.value)}>
               <Text
                 style={[
-                  { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                  { numberOfLines: 1 },
+                  {
+                    fontSize: isBrowse ? fontSizes.small : fontSizes.secondary,
+                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                    fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
+                    color: isBrowse ? C.secondary : C.text,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  singleLineText,
                 ]}
               >
-                {parent(item.value)}
+                {isBrowse ? item.title : name(item.value)}
               </Text>
-            </If>
+              <If when={!isBrowse && parent(item.value)}>
+                <Text
+                  style={[
+                    {
+                      fontSize: fontSizes.caption,
+                      lineHeight: 16,
+                      color: C.muted,
+                      flexShrink: 1,
+                      maxWidth: '42%',
+                    },
+                    singleLineText,
+                  ]}
+                >
+                  {parent(item.value)}
+                </Text>
+              </If>
+            </View>
+            <View style={{ width: 16, alignItems: 'center', justifyContent: 'center' }}>
+              <If when={isSelected()}>
+                <Icon name="check" size={14} color={C.accentText} />
+              </If>
+            </View>
           </View>
-          <View style={{ width: 16 }}>
-            <If when={item.value === props.path()}>
-              <Icon name="check" color={C.accentText} />
-            </If>
-          </View>
-        </View>
-      )}
+        );
+      }}
     />
   );
 }
