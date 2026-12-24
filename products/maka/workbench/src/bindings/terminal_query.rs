@@ -653,23 +653,34 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
 
 fn grep_link_len(token: &str) -> usize {
     let positive = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
+    let mut extensionless = None;
+    let mut field_start = 0;
     for (i, _) in token.match_indices(':') {
-        let Some((line, rest)) = token[i + 1..].split_once(':') else {
+        let field = &token[field_start..i];
+        field_start = i + 1;
+        let Some((line, rest)) = token[field_start..].split_once(':') else {
             break;
         };
         if !positive(line) {
             continue;
         }
-        if !looks_like_file_path(&token[..i]) {
-            break;
-        }
-        let end = i + 1 + line.len();
+        let end = field_start + line.len();
         let column = rest.split_once(':').map_or(rest, |(col, _)| col);
-        return if positive(column) {
+        let end = if positive(column) {
             end + 1 + column.len()
         } else {
             end
         };
+        if has_file_extension(field) {
+            return end;
+        }
+        extensionless.get_or_insert((i, end));
+    }
+    if let Some((i, end)) = extensionless
+        && !has_file_extension(split_path_location(token).0)
+        && looks_like_file_path(&token[..i])
+    {
+        return end;
     }
     token.len()
 }
@@ -983,9 +994,16 @@ mod tests {
         } else {
             ("file:///tmp/项目/main.rs", "/tmp/项目/main.rs")
         };
+        let report = "logs/report-2026-12-24T06:30:00.json";
         for (prefix, path, location, suffix) in [
             ("", file_uri, ":12:3", "。"),
+            ("", report, ":17", ""),
+            ("", report, "", ""),
+            ("", report, ":12:3", ""),
+            ("", report, ":17", ":matched text"),
             ("", "src/main.rs", ":12", ":fn main() {"),
+            ("", "src/main.rs", ":12", ":other.rs:17"),
+            ("", "src/Makefile", ":12", ":target"),
             ("", "src/main.rs", ":12", ": fn main() {"),
             ("", r"C:\src\main.ts", ":12:3", ":const value = 1;"),
             ("", "src/name:part.rs", ":12:3", ""),
@@ -1044,7 +1062,9 @@ mod tests {
             let expected = match location {
                 "" => (None, None),
                 ":12" => (Some(12), None),
-                _ => (Some(12), Some(3)),
+                ":17" => (Some(17), None),
+                ":12:3" | "(12,3)" => (Some(12), Some(3)),
+                _ => panic!("unexpected test location: {location}"),
             };
             let target = if path == file_uri { local_path } else { path };
             for col in start..end {
