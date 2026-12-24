@@ -366,25 +366,7 @@ pub(super) fn link_at(view: View<'_>, line: usize, col: u16) -> Option<TerminalL
         logical_end.line,
         is_allowed_osc8_uri,
     ) {
-        if uri.to_ascii_lowercase().starts_with("file://")
-            && let Some(path) = file_uri_to_path(&uri)
-        {
-            let (clean, l_num, c_num) = split_path_location(&path);
-            return Some(TerminalLink {
-                kind: TerminalLinkKind::File,
-                target: clean.to_owned(),
-                line: l_num,
-                column: c_num,
-                spans,
-            });
-        }
-        return Some(TerminalLink {
-            kind: TerminalLinkKind::Url,
-            target: uri,
-            line: None,
-            column: None,
-            spans,
-        });
+        return Some(uri_link(uri, spans));
     }
 
     let mut joined = String::new();
@@ -408,42 +390,31 @@ pub(super) fn link_at(view: View<'_>, line: usize, col: u16) -> Option<TerminalL
     if let Some((start_b, end_b, url)) = find_url(&joined, at) {
         let spans = spans_for_bytes(&row_map, start_b, end_b);
         if !spans.is_empty() {
-            if url.to_ascii_lowercase().starts_with("file://")
-                && let Some(path) = file_uri_to_path(&url)
-            {
-                let (clean, l, c) = split_path_location(&path);
-                return Some(TerminalLink {
-                    kind: TerminalLinkKind::File,
-                    target: clean.to_owned(),
-                    line: l,
-                    column: c,
-                    spans,
-                });
-            }
-            return Some(TerminalLink {
-                kind: TerminalLinkKind::Url,
-                target: url,
-                line: None,
-                column: None,
-                spans,
-            });
+            return Some(uri_link(url, spans));
         }
     }
 
-    if let Some((start_b, end_b, path, l, c)) = find_file_path(&joined, at) {
-        let spans = spans_for_bytes(&row_map, start_b, end_b);
-        if !spans.is_empty() {
-            return Some(TerminalLink {
-                kind: TerminalLinkKind::File,
-                target: path,
-                line: l,
-                column: c,
-                spans,
-            });
-        }
-    }
+    let (start, target) = find_file_path(&joined, at)?;
+    let spans = spans_for_bytes(&row_map, start, start + target.len);
+    (!spans.is_empty()).then(|| target.into_link(spans))
+}
 
-    None
+fn uri_link(uri: String, spans: Vec<(usize, u16, u16)>) -> TerminalLink {
+    if uri
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"file://"))
+        && let Some(path) = file_uri_to_path(&uri)
+    {
+        return parse_file_target(&path, PathSyntax::Literal).into_link(spans);
+    }
+    TerminalLink {
+        kind: TerminalLinkKind::Url,
+        target: uri,
+        line: None,
+        column: None,
+        spans,
+    }
 }
 
 fn spans_for_bytes(
@@ -470,6 +441,10 @@ fn spans_for_bytes(
 
 fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3000}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+}
+
+fn is_cjk_path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '\u{3099}' | '\u{309a}')
 }
 
 fn trim_url_punctuation(url: &str) -> &str {
@@ -517,7 +492,7 @@ fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
                                 | '\u{2018}'
                                 | '\u{2019}'
                         )
-                        || (is_cjk(c) && (scheme != "file://" || !c.is_alphanumeric()))
+                        || (is_cjk(c) && (scheme != "file://" || !is_cjk_path_char(c)))
                 })
                 .map_or(text.len(), |e| start + e);
             let url = trim_url_punctuation(&text[start..end]);
@@ -613,7 +588,7 @@ fn file_delimiter(text: &str, idx: usize, c: char) -> bool {
         ',' => !is_paren_location_comma(text, idx),
         '[' | ']' => !is_path_bracket(text, idx),
         '"' | '\'' | '`' | '<' | '>' | '{' | '}' | '|' | ';' | '*' | '?' => true,
-        _ => c.is_whitespace() || (is_cjk(c) && !c.is_alphanumeric()),
+        _ => c.is_whitespace() || (is_cjk(c) && !is_cjk_path_char(c)),
     }
 }
 
@@ -650,24 +625,31 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
             break;
         }
     }
-    (start, start + grep_link_len(raw))
+    (start, start + raw.len())
 }
 
-fn location_colons(raw: &str) -> impl Iterator<Item = usize> + '_ {
-    static TIMESTAMP_OR_COLON: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?x)
-            [0-9]{4}[-._]?[0-9]{2}[-._]?[0-9]{2}[Tt_.-]
-            (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]
-            (?:\.[0-9]+)?(?:[+-][0-9]{2}:[0-5][0-9])?
-            | (?:^|[/\\_-])(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][./\\Zz+-]
-            | :",
-        )
-        .expect("valid timestamp or colon regex")
-    });
-    TIMESTAMP_OR_COLON
-        .find_iter(raw)
-        .filter_map(|m| (m.as_str() == ":").then_some(m.start()))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathSyntax {
+    Literal,
+    Terminal,
+}
+
+struct FileTarget<'a> {
+    path: &'a str,
+    location: Option<(u32, Option<u32>)>,
+    len: usize,
+}
+
+impl FileTarget<'_> {
+    fn into_link(self, spans: Vec<(usize, u16, u16)>) -> TerminalLink {
+        TerminalLink {
+            kind: TerminalLinkKind::File,
+            target: self.path.to_owned(),
+            line: self.location.map(|(line, _)| line),
+            column: self.location.and_then(|(_, column)| column),
+            spans,
+        }
+    }
 }
 
 fn location_number(field: &str) -> Option<u32> {
@@ -677,89 +659,123 @@ fn location_number(field: &str) -> Option<u32> {
     field.parse().ok().filter(|&n| n > 0)
 }
 
-fn grep_link_len(token: &str) -> usize {
-    if !token.contains(':') {
-        return token.len();
+fn timestamp_in_path(before: &str, after: &str) -> bool {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[0-9]{4}[-._]?(?:0[1-9]|1[0-2])[-._]?(?:0[1-9]|[12][0-9]|3[01])[Tt_.-]$")
+            .expect("valid date regex")
+    });
+    if DATE.is_match(before) {
+        return true;
     }
-    for i in location_colons(token) {
-        let Some((line, rest)) = token[i + 1..].split_once(':') else {
-            break;
-        };
-        if location_number(line).is_none() {
-            continue;
-        }
-        if !looks_like_file_path(&token[..i]) {
-            break;
-        }
-        let end = i + 1 + line.len();
-        let column = rest.split_once(':').map_or(rest, |(col, _)| col);
-        return if location_number(column).is_some() {
-            end + 1 + column.len()
-        } else {
-            end
-        };
+    if !before.is_empty() && !before.ends_with(['/', '\\', '_', '-']) {
+        return false;
     }
-    token.len()
+    let Some(suffix) = after.strip_prefix('.') else {
+        return false;
+    };
+    let mut fields = suffix.split(':');
+    let extension = fields.next().unwrap_or_default();
+    if fields
+        .next()
+        .is_some_and(|line| location_number(line).is_none())
+    {
+        return false;
+    }
+    extension.bytes().any(|b| b.is_ascii_alphabetic())
+        && extension
+            .split(['.', '_', '-'])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-fn find_file_path(
-    text: &str,
-    at: usize,
-) -> Option<(usize, usize, String, Option<u32>, Option<u32>)> {
+fn location_colons(raw: &str) -> impl Iterator<Item = usize> + '_ {
+    static CLOCK_OR_COLON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)
+            (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]
+            (?:[Zz]|(?:\.[0-9]+)?[+-][0-9]{2}:[0-5][0-9])?
+            | :",
+        )
+        .expect("valid clock regex")
+    });
+    CLOCK_OR_COLON
+        .find_iter(raw)
+        .filter(move |m| {
+            m.as_str() == ":" || !timestamp_in_path(&raw[..m.start()], &raw[m.end()..])
+        })
+        .flat_map(|m| {
+            m.as_str()
+                .match_indices(':')
+                .map(move |(i, _)| m.start() + i)
+        })
+}
+
+fn paren_location(raw: &str) -> Option<FileTarget<'_>> {
+    let (path, location) = raw.strip_suffix(')')?.rsplit_once('(')?;
+    if path.is_empty() {
+        return None;
+    }
+    let (line, column) = match location.split_once(',') {
+        Some((line, col)) => (line, Some(location_number(col)?)),
+        None => (location, None),
+    };
+    Some(FileTarget {
+        path,
+        location: Some((location_number(line)?, column)),
+        len: raw.len(),
+    })
+}
+
+fn parse_file_target(raw: &str, syntax: PathSyntax) -> FileTarget<'_> {
+    let target = paren_location(raw).unwrap_or(FileTarget {
+        path: raw,
+        location: None,
+        len: raw.len(),
+    });
+    if !target.path.contains(':') {
+        return target;
+    }
+    for i in location_colons(target.path) {
+        let mut fields = raw[i + 1..].split(':');
+        let first = fields.next().unwrap_or_default();
+        let Some(line) = location_number(first) else {
+            continue;
+        };
+        let mut len = i + 1 + first.len();
+        let column = fields.next().and_then(|field| {
+            let col = location_number(field)?;
+            len += 1 + field.len();
+            Some(col)
+        });
+        if i > 0 && (len == raw.len() || syntax == PathSyntax::Terminal) {
+            return FileTarget {
+                path: &raw[..i],
+                location: Some((line, column)),
+                len,
+            };
+        }
+    }
+    target
+}
+
+fn find_file_path(text: &str, at: usize) -> Option<(usize, FileTarget<'_>)> {
     if at >= text.len() {
         return None;
     }
-    let parse = |(start, end): (usize, usize), quoted: bool| {
-        let raw = &text[start..end];
-        if !(start..end).contains(&at) || raw.contains("://") {
+    let parse = |(start, end): (usize, usize), syntax| {
+        let target = parse_file_target(&text[start..end], syntax);
+        let end = start + target.len;
+        if !(start..end).contains(&at)
+            || target.path.contains("://")
+            || !looks_like_file_path(target.path)
+            || (syntax == PathSyntax::Literal && !looks_like_quoted_path(target.path))
+        {
             return None;
         }
-        let (path, line, col) = split_path_location(raw);
-        if !looks_like_file_path(path) || (quoted && !looks_like_quoted_path(path)) {
-            return None;
-        }
-        Some((start, end, path.to_owned(), line, col))
+        Some((start, target))
     };
     quoted_file_range(text, at)
-        .and_then(|range| parse(range, true))
-        .or_else(|| parse(unquoted_file_range(text, at), false))
-}
-
-fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
-    if let Some(stripped) = raw.strip_suffix(')')
-        && let Some((prefix, inside)) = stripped.rsplit_once('(')
-        && !prefix.is_empty()
-    {
-        if let Some((l, c)) = inside.split_once(',')
-            && let (Ok(ln), Ok(cn)) = (l.parse::<u32>(), c.parse::<u32>())
-            && ln > 0
-            && cn > 0
-        {
-            return (prefix, Some(ln), Some(cn));
-        }
-        if let Ok(ln) = inside.parse::<u32>()
-            && ln > 0
-        {
-            return (prefix, Some(ln), None);
-        }
-    }
-    if raw.ends_with(|c: char| c.is_ascii_digit()) && raw.contains(':') {
-        let (previous, last) =
-            location_colons(raw).fold((None, None), |(_, last), at| (last, Some(at)));
-        if let Some(i) = last
-            && i > 0
-            && let Some(n) = location_number(&raw[i + 1..])
-        {
-            if let Some(j) = previous
-                && j > 0
-                && let Some(line) = location_number(&raw[j + 1..i])
-            {
-                return (&raw[..j], Some(line), Some(n));
-            }
-            return (&raw[..i], Some(n), None);
-        }
-    }
-    (raw, None, None)
+        .and_then(|range| parse(range, PathSyntax::Literal))
+        .or_else(|| parse(unquoted_file_range(text, at), PathSyntax::Terminal))
 }
 
 fn has_file_extension(path: &str) -> bool {
@@ -1010,8 +1026,21 @@ mod tests {
         };
         let report = "logs/report-2026-12-24T06:30:00.json";
         let dotted = "logs/2026.12.24T06:30:00.json";
+        let (kana_uri, kana_path) = if cfg!(windows) {
+            (
+                "file:///C:/カ\u{3099}イト\u{3099}.md",
+                "C:\\カ\u{3099}イト\u{3099}.md",
+            )
+        } else {
+            (
+                "file:///tmp/カ\u{3099}イト\u{3099}.md",
+                "/tmp/カ\u{3099}イト\u{3099}.md",
+            )
+        };
         for (prefix, path, location, suffix) in [
             ("", file_uri, ":12:3", "。"),
+            ("", kana_uri, ":12:3", "。"),
+            ("", "src/ハ\u{309a}ス.md", ":12", "。"),
             ("", report, ":17", ""),
             ("", report, "", ""),
             ("", report, ":12:3", ""),
@@ -1042,6 +1071,24 @@ mod tests {
             ("", "logs/2026-12-24T06:30:45.123-03:30", ":17", ":matched"),
             ("", "logs/2026-12-24T06:30:45.123-03:30", "", ""),
             ("", "logs/report_06:30:45.txt", ":17", ":matched"),
+            ("", "logs/report_06:30:45.txt", "", ""),
+            ("", "logs/report_06:30:45.txt", ":12:3", ""),
+            ("", "logs/report_06:30:45.txt", "(12,3)", ""),
+            ("", "logs/report_06:30:45.123+08:00.log", ":12", ":matched"),
+            ("", "logs/report_06:30:45.log.1", "", ""),
+            ("", "logs/report_06:30:45.log.1.gz", ":12:3", ":matched"),
+            ("", "logs/file_02", ":12", ":33Z"),
+            ("", "logs/file-02", ":12", ":33/config"),
+            ("", r"C:\logs\file-02", ":12", r":33\config"),
+            ("", "logs/file_02", ":12", ":33+1"),
+            ("", "logs/file-02", ":12", ":33-text"),
+            ("", "logs/file_02", ":12", ":33.14"),
+            ("", "logs/file_02", ":12", ":33.json/config"),
+            ("", "logs/file_02", ":12", ":33.json:error"),
+            ("", "logs/build-12345678-02", ":12", ":33Z"),
+            ("", "logs/build-20261239-02", ":12", ":33Z"),
+            ("", "logs/report_06:30:45.7z", ":12", ":matched"),
+            ("", "logs/file_02", ":12:3", ":33Z"),
             ("", "logs/file_02", ":12:3", ":matched"),
             ("", "src/Makefile", ":12", ":target"),
             ("", "src/Makefile", ":12:3", ":other.rs:17"),
@@ -1108,7 +1155,13 @@ mod tests {
                 ":12:3" | "(12,3)" => (Some(12), Some(3)),
                 _ => panic!("unexpected test location: {location}"),
             };
-            let target = if path == file_uri { local_path } else { path };
+            let target = if path == file_uri {
+                local_path
+            } else if path == kana_uri {
+                kana_path
+            } else {
+                path
+            };
             for col in start..end {
                 let hit = link_at(View::Live(&screen), 0, col)
                     .unwrap_or_else(|| panic!("missing link at {col} in {text}"));
