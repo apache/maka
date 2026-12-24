@@ -110,9 +110,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
 - **iOS bounded row pans:** `panActivation.swipeX` opts a native pan into single-touch recognition, view-local edge exclusion and clamped horizontal values with immediate reversal. The gate and pan check event-wide touches on start and move; the root tracker interrupts an existing swipe even when its stationary finger is on a different row. The gate leaves rejected touches to scrolling. Other platforms and ordinary pans retain their existing behavior.
 - **iOS pan activation:** Non-edge horizontal pans and their responder gates
   yield touches on selection handles and horizontally scrollable descendants.
-- **iOS keyboard:** Non-directional UIKit focus updates for pressable views
-  and native buttons do not transfer the first responder away from an editor.
-  The iOS test agent also finds native controls in the active input accessory.
+- **iOS keyboard:** The iOS test agent also finds native controls in the
+  active input accessory.
   Titled keymap bindings expose discoverable UIKit Command shortcuts. The
   active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just

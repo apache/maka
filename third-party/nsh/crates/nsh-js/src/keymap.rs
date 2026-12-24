@@ -141,7 +141,7 @@ fn make(cx: Ctx) -> Raw {
     made.map_or(qjs::JS_EXCEPTION, V::take)
 }
 
-/// The options: `when` (`undefined`, `"always"` or `"notEditing"`),
+/// The options: `title` (a non-empty string), `when` (`undefined`, `"always"` or `"notEditing"`),
 /// `repeat`, `passThrough`, `forFocus`, `overFocused` (a boolean or
 /// `"pointer"`) and `scope` (`"app"` or `"window"`).
 fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
@@ -152,9 +152,20 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
         return Err(type_error(cx, "keymap.bind: options must be an object"));
     }
     let title = js::get(cx, options, "title")?;
-    let title = (!title.is_undefined())
-        .then(|| js::to_string(cx, title.raw()).map(Arc::from))
-        .transpose()?;
+    let title = if title.is_undefined() {
+        None
+    } else {
+        let invalid = || type_error(cx, "keymap.bind: title must be a non-empty string");
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsString(title.raw()) } {
+            return Err(invalid());
+        }
+        let text = js::to_string(cx, title.raw())?;
+        if text.trim().is_empty() {
+            return Err(invalid());
+        }
+        Some(Arc::from(text))
+    };
     let repeat = js::to_bool(cx, js::get(cx, options, "repeat")?.raw());
     let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
     let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());

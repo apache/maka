@@ -1438,6 +1438,13 @@ impl Owner {
                         ));
                     };
                     (workspace, None, None)
+                } else if parent_session_id.is_some() {
+                    let Some((workspace, _)) = self.child_directory_workspace(&path).await? else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (workspace, None, None)
                 } else {
                     let Some(prepared) = self.create_project_workspace(&path).await? else {
                         return Ok(creation::PreparedCreation::Rejected(

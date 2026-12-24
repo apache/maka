@@ -3042,6 +3042,7 @@ export function ChatScreen(
     chatSearchKeyScope({
       unobstructed:
         chatUnobstructed() &&
+        !computer() &&
         !dictation.active() &&
         !composing() &&
         !suggestions.visible() &&
