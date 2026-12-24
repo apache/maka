@@ -22,7 +22,7 @@ import { trimHostWhitespace } from './hostText.ts';
 
 export function fileQuote(
   path: string,
-  line: number | string,
+  line: number | string = 1,
   snippet?: { side: 'old' | 'new'; text: string },
 ) {
   const label = path + ':' + String(line);
