@@ -27,6 +27,33 @@ import { createText, errorText, UiError } from './text';
 import { tr } from './locale';
 import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
 
+type CachedMarkdownImage = {
+  uri: string;
+  actions?: FileActions;
+  dimensions?: { width: number; height: number };
+};
+const MARKDOWN_IMAGE_CACHE_MAX = 128;
+const IMAGE_KEY_SEP = '\u0000';
+const markdownImageCache = new Map<string, CachedMarkdownImage>();
+
+function getCachedImage(key: string): CachedMarkdownImage | undefined {
+  const hit = markdownImageCache.get(key);
+  if (!hit) return undefined;
+  markdownImageCache.delete(key);
+  markdownImageCache.set(key, hit);
+  return hit;
+}
+
+function setCachedImage(key: string, entry: CachedMarkdownImage): void {
+  markdownImageCache.delete(key);
+  markdownImageCache.set(key, entry);
+  while (markdownImageCache.size > MARKDOWN_IMAGE_CACHE_MAX) {
+    const oldest = markdownImageCache.keys().next().value;
+    if (oldest === undefined) break;
+    markdownImageCache.delete(oldest);
+  }
+}
+
 type Reading = { stream: Awaited<ReturnType<Host['readFile']>> | null };
 const close = async (reading: Reading | null) => {
   const stream = reading?.stream;
@@ -46,8 +73,12 @@ export function MarkdownImageView(props: {
   const host = useHost();
   const target = props.image().src;
   const sessionId = props.sessionId;
-  const source = signal<{ uri: string; actions?: FileActions } | null>(null);
-  const dimensions = signal<{ width: number; height: number } | null>(null);
+  const cacheKey = sessionId + IMAGE_KEY_SEP + target;
+  const cached = getCachedImage(cacheKey);
+  const source = signal<{ uri: string; actions?: FileActions } | null>(
+    cached ? { uri: cached.uri, actions: cached.actions } : null,
+  );
+  const dimensions = signal<{ width: number; height: number } | null>(cached?.dimensions ?? null);
   const error = createText();
   const viewing = signal(false);
   let reading: Reading | null = null;
@@ -75,6 +106,7 @@ export function MarkdownImageView(props: {
             ? await host.resolveImageUri(selected.uri)
             : selected.uri;
         if (!owns() || reading !== request) return;
+        setCachedImage(cacheKey, { uri, dimensions: getCachedImage(cacheKey)?.dimensions });
         source.set({ uri });
         return;
       }
@@ -93,10 +125,13 @@ export function MarkdownImageView(props: {
             'This file changed while it was being read. Refresh to capture it again.',
           );
         if (captured.kind !== 'image') throw new UiError('This file is not a supported image.');
-        source.set({
+        const actions = diskFileActions(host, platform.idiom, sessionId, selected.path);
+        setCachedImage(cacheKey, {
           uri: captured.uri,
-          actions: diskFileActions(host, platform.idiom, sessionId, selected.path),
+          actions,
+          dimensions: getCachedImage(cacheKey)?.dimensions,
         });
+        source.set({ uri: captured.uri, actions });
       } finally {
         await close(request);
       }
@@ -108,7 +143,7 @@ export function MarkdownImageView(props: {
     alive = false;
     void close(reading).catch(() => {});
   });
-  read();
+  if (!cached) read();
   const name = () => props.image().alt || target;
   const width = () => dimensions()?.width;
   const aspectRatio = () => {
@@ -136,10 +171,18 @@ export function MarkdownImageView(props: {
               role="image"
               accessibilityLabel={name()}
               onLoad={({ size }) => {
-                if (current()) dimensions.set(size);
+                if (current()) {
+                  setCachedImage(cacheKey, {
+                    uri: captured.uri,
+                    actions: captured.actions,
+                    dimensions: size,
+                  });
+                  dimensions.set(size);
+                }
               }}
               onError={(reason) => {
                 if (current()) {
+                  markdownImageCache.delete(cacheKey);
                   dimensions.set(null);
                   error.set(reason.message);
                 }

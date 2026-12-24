@@ -956,12 +956,15 @@ fn tree_window_inner<'a>(
                     break 'rows;
                 }
             }
-            remaining -= chunk.text.len();
             let partial = if reverse {
                 chunk.offset > 0
             } else {
                 chunk.offset + (chunk.text.len() as u64) < chunk.total_bytes
             };
+            if reverse && partial && !chunks.is_empty() {
+                break 'rows;
+            }
+            remaining -= chunk.text.len();
             chunks.push(chunk);
             if remaining == 0 || chunks.len() == page_chunks || partial {
                 break;

@@ -43,6 +43,12 @@ export function whenSessionScrollIdle(): Promise<void> {
   return store.whenIdle();
 }
 
+export function peekConversationReadingPosition(
+  sessionId: string,
+): ConversationReadingPosition | null {
+  return store.peekConversation(sessionId);
+}
+
 export function peekRoomReadingPosition(sessionId: string): RoomReadingPosition | null {
   return store.peekRoom(sessionId);
 }

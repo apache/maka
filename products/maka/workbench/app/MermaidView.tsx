@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Image, importModule, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, Image, importModule, platform, signal, Text, untracked, View } from 'nsh';
 import type { ViewRef } from 'nsh';
 import { TextView } from 'nsh/base';
 import { host } from 'maka/host';
@@ -80,6 +80,64 @@ const DARK_PALETTE: DiagramPalette = {
   danger: DARK_COLORS.danger,
 };
 
+const MERMAID_CACHE_MAX = 64;
+const MERMAID_KEY_SEP = '\u0000';
+const mermaidCache = new Map<string, RenderedDiagram>();
+const latestMermaidByTheme = new Map<string, RenderedDiagram>();
+
+function currentMermaidPalette(): DiagramPalette {
+  return {
+    background: C.panel,
+    text: C.text,
+    muted: C.muted,
+    secondary: C.secondary,
+    surface: C.card,
+    raised: C.cardRaised,
+    line: C.line,
+    accent: C.accent,
+    danger: C.danger,
+  };
+}
+
+function mermaidPaletteKey(palette: DiagramPalette): string {
+  return [
+    palette.background,
+    palette.text,
+    palette.muted,
+    palette.secondary,
+    palette.surface,
+    palette.raised,
+    palette.line,
+    palette.accent,
+    palette.danger,
+  ].join('|');
+}
+
+function cacheGetMermaid(key: string): RenderedDiagram | undefined {
+  const hit = mermaidCache.get(key);
+  if (!hit) return undefined;
+  mermaidCache.delete(key);
+  mermaidCache.set(key, hit);
+  return hit;
+}
+
+function cacheSetMermaid(exactKey: string, themeKey: string, value: RenderedDiagram): void {
+  mermaidCache.delete(exactKey);
+  mermaidCache.set(exactKey, value);
+  latestMermaidByTheme.delete(themeKey);
+  latestMermaidByTheme.set(themeKey, value);
+  while (mermaidCache.size > MERMAID_CACHE_MAX) {
+    const oldest = mermaidCache.keys().next().value;
+    if (oldest === undefined) break;
+    mermaidCache.delete(oldest);
+  }
+  while (latestMermaidByTheme.size > MERMAID_CACHE_MAX) {
+    const oldest = latestMermaidByTheme.keys().next().value;
+    if (oldest === undefined) break;
+    latestMermaidByTheme.delete(oldest);
+  }
+}
+
 export const mermaidExtensions = [{ name: 'mermaid', language: 'mermaid' }];
 
 export function MermaidView(props: { source(): string; editable?: boolean }) {
@@ -95,7 +153,14 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
   if (platform.idiom === 'terminal') return code();
 
   const width = signal(0);
-  const state = signal<Presentation>({ kind: 'loading' });
+  const initialSource = untracked(() => props.source());
+  const initialThemeKey = untracked(
+    () => mermaidPaletteKey(currentMermaidPalette()) + MERMAID_KEY_SEP + initialSource,
+  );
+  const initialCached = latestMermaidByTheme.get(initialThemeKey);
+  const state = signal<Presentation>(
+    initialCached ? { kind: 'image', ...initialCached } : { kind: 'loading' },
+  );
   const sourceShown = signal(false);
   const viewerImage = signal<ViewerImage | null>(null);
   const sourceLabel = () => (sourceShown() ? tr('Hide diagram source') : tr('Show diagram source'));
@@ -158,8 +223,14 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
       const { diagramSvg } = await loadDiagramSvg();
       const diagram = diagramSvg(request.source, request.palette, request.maxWidth);
       const uri = await host.diagramImage(diagram.svg);
-      if (alive && generation === request.generation)
-        state.set({ kind: 'image', uri, width: diagram.width, height: diagram.height });
+      const rendered: RenderedDiagram = { uri, width: diagram.width, height: diagram.height };
+      const paletteKey = mermaidPaletteKey(request.palette);
+      cacheSetMermaid(
+        paletteKey + MERMAID_KEY_SEP + request.maxWidth + MERMAID_KEY_SEP + request.source,
+        paletteKey + MERMAID_KEY_SEP + request.source,
+        rendered,
+      );
+      if (alive && generation === request.generation) state.set({ kind: 'image', ...rendered });
     } catch (error) {
       if (alive && generation === request.generation)
         state.set({
@@ -181,26 +252,33 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
   effect(() => {
     const source = props.source();
     const maxWidth = Math.floor(width());
-    const palette = {
-      background: C.panel,
-      text: C.text,
-      muted: C.muted,
-      secondary: C.secondary,
-      surface: C.card,
-      raised: C.cardRaised,
-      line: C.line,
-      accent: C.accent,
-      danger: C.danger,
-    };
-    if (lastSource !== undefined && lastSource !== source) {
+    const palette = currentMermaidPalette();
+    const paletteKey = mermaidPaletteKey(palette);
+    const themeKey = paletteKey + MERMAID_KEY_SEP + source;
+    const sourceChanged = lastSource !== undefined && lastSource !== source;
+    if (sourceChanged) {
       viewerGeneration += 1;
       viewerImage.set(null);
     }
     lastSource = source;
     const current = ++generation;
+    if (maxWidth > 0) {
+      const exact = cacheGetMermaid(
+        paletteKey + MERMAID_KEY_SEP + maxWidth + MERMAID_KEY_SEP + source,
+      );
+      if (exact) {
+        pending = null;
+        state.set({ kind: 'image', ...exact });
+        return;
+      }
+    }
+    const warm = latestMermaidByTheme.get(themeKey);
+    if (warm) {
+      state.set({ kind: 'image', ...warm });
+    } else if (sourceChanged || untracked(state).kind !== 'image') {
+      state.set({ kind: 'loading' });
+    }
     pending = maxWidth > 0 ? { generation: current, source, palette, maxWidth } : null;
-    state.set({ kind: 'loading' });
-    // Keep only the latest input; parse and outline at most one diagram per frame/job.
     schedule();
   });
   cleanup(() => {

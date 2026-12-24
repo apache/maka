@@ -1,0 +1,160 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  createSessionHistoryCache,
+  EMPTY_HOT_POOL,
+  evictHotSession,
+  expireRevealGrace,
+  hotSessionPoolLimit,
+  INITIAL_REVEAL_STATE,
+  markRevealReady,
+  selectRevealSession,
+  sessionSlotPresentation,
+  touchHotSession,
+} from '../../../../plugins/agent/conversations/ui/sessionPoolCore.ts';
+
+test('hotSessionPoolLimit disables pooling for compact and terminal views', () => {
+  assert.equal(hotSessionPoolLimit('desktop', false), 4);
+  assert.equal(hotSessionPoolLimit('phone', false), 2);
+  assert.equal(hotSessionPoolLimit('tablet', false), 2);
+  assert.equal(hotSessionPoolLimit('terminal', false), 1);
+  assert.equal(hotSessionPoolLimit('desktop', true), 1);
+});
+
+test('touchHotSession preserves mount order, enforces LRU eviction, and respects protected ids', () => {
+  let pool = EMPTY_HOT_POOL;
+  for (const id of ['s1', 's2', 's3', 's4']) {
+    pool = touchHotSession(pool, id, 4).pool;
+  }
+  assert.deepEqual(pool.mounted, ['s1', 's2', 's3', 's4']);
+  assert.deepEqual(pool.recency, ['s1', 's2', 's3', 's4']);
+
+  // Touching s1 refreshes recency without reordering mounted list children.
+  const touched = touchHotSession(pool, 's1', 4);
+  assert.deepEqual(touched.evicted, []);
+  assert.deepEqual(touched.pool.mounted, ['s1', 's2', 's3', 's4']);
+  assert.deepEqual(touched.pool.recency, ['s2', 's3', 's4', 's1']);
+
+  // Protecting s2 causes s3 (oldest unprotected) to be evicted when s5 enters.
+  const protectedEvict = touchHotSession(touched.pool, 's5', 4, new Set(['s2']));
+  assert.deepEqual(protectedEvict.evicted, ['s3']);
+  assert.deepEqual(protectedEvict.pool.mounted, ['s1', 's2', 's4', 's5']);
+  assert.deepEqual(protectedEvict.pool.recency, ['s2', 's4', 's1', 's5']);
+
+  const dropped = evictHotSession(protectedEvict.pool, 's4');
+  assert.deepEqual(dropped.mounted, ['s1', 's2', 's5']);
+  assert.deepEqual(dropped.recency, ['s2', 's1', 's5']);
+});
+
+test('reveal state machine holds previous on cold switch, swaps atomically on ready, and ignores stale switches', () => {
+  let state = selectRevealSession(INITIAL_REVEAL_STATE, 'a', false, true);
+  assert.deepEqual(state, { selected: 'a', presented: 'a', fallbackToSelected: false });
+
+  // Cold switch to b holds a visible while b stages offscreen.
+  state = selectRevealSession(state, 'b', false, true);
+  assert.equal(state.selected, 'b');
+  assert.equal(state.presented, 'a');
+  assert.equal(sessionSlotPresentation(state, 'a'), 'visible');
+  assert.equal(sessionSlotPresentation(state, 'b'), 'staging');
+  assert.equal(sessionSlotPresentation(state, 'c'), 'hidden');
+
+  // Rapid switch to c supersedes b; late ready signal from b is ignored.
+  state = selectRevealSession(state, 'c', false, true);
+  assert.equal(state.selected, 'c');
+  assert.equal(state.presented, 'a');
+  const ignored = markRevealReady(state, 'b');
+  assert.equal(ignored, state);
+
+  // Ready signal from c swaps atomically.
+  state = markRevealReady(state, 'c');
+  assert.deepEqual(state, { selected: 'c', presented: 'c', fallbackToSelected: false });
+
+  // Hot switch back to already-ready a reveals immediately without staging.
+  state = selectRevealSession(state, 'a', true, true);
+  assert.deepEqual(state, { selected: 'a', presented: 'a', fallbackToSelected: false });
+
+  // Grace timeout reveals slow target so skeleton can appear.
+  state = selectRevealSession(state, 'd', false, true);
+  state = expireRevealGrace(state, 'd');
+  assert.deepEqual(state, { selected: 'd', presented: 'd', fallbackToSelected: true });
+});
+
+test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and invalidation race safety', async () => {
+  let clock = 1000;
+  const cache = createSessionHistoryCache({
+    maxEntries: 2,
+    maxTotalChars: 2000,
+    ttlMs: 5000,
+    now: () => clock,
+  });
+
+  // Oversized single entry (> maxTotalChars / 4) is skipped so it cannot evict everything.
+  cache.set('huge', 'chat', { id: 'huge' }, 1000);
+  assert.equal(cache.get('huge', 'chat'), null);
+
+  cache.set('s1', 'chat', { id: 's1' }, 100);
+  cache.set('s2', 'chat', { id: 's2' }, 100);
+  // Refresh s1 so s2 becomes LRU.
+  assert.deepEqual(cache.get('s1', 'chat'), { id: 's1' });
+  cache.set('s3', 'chat', { id: 's3' }, 100);
+  assert.equal(cache.get('s2', 'chat'), null);
+  assert.deepEqual(cache.get('s1', 'chat'), { id: 's1' });
+  assert.deepEqual(cache.get('s3', 'chat'), { id: 's3' });
+
+  // TTL expiration drops stale entries.
+  clock += 6000;
+  assert.equal(cache.get('s1', 'chat'), null);
+
+  // Prefetch deduplicates concurrent loads and exposes getInFlight.
+  let loads = 0;
+  let resolveLoad;
+  const loadPromise = () =>
+    new Promise((resolve) => {
+      loads += 1;
+      resolveLoad = resolve;
+    });
+  const p1 = cache.prefetch('s4', 'chat', loadPromise, () => 50);
+  const p2 = cache.prefetch('s4', 'chat', loadPromise, () => 50);
+  assert.equal(loads, 1);
+  assert.equal(cache.getInFlight('s4', 'chat'), p1);
+  resolveLoad({ id: 's4' });
+  assert.deepEqual(await p1, { id: 's4' });
+  assert.deepEqual(await p2, { id: 's4' });
+  assert.equal(cache.getInFlight('s4', 'chat'), null);
+  assert.deepEqual(cache.get('s4', 'chat'), { id: 's4' });
+
+  // Invalidating during an in-flight prefetch prevents stale result from populating cache.
+  let resolveStale;
+  const staleTask = cache.prefetch(
+    's5',
+    'chat',
+    () =>
+      new Promise((resolve) => {
+        resolveStale = resolve;
+      }),
+    () => 50,
+  );
+  cache.invalidate('s5');
+  resolveStale({ id: 's5-stale' });
+  await staleTask;
+  assert.equal(cache.get('s5', 'chat'), null);
+});

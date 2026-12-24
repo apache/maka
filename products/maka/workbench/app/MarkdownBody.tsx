@@ -194,9 +194,16 @@ export function MarkdownBody(props: {
       <If
         when={props.text !== undefined || hasTextPrefix(props.row())}
         else={
-          <Text style={{ ...readingStyle(), color: color() }}>
-            <SourceText row={props.row} sourceId={props.sourceId} />
-          </Text>
+          <If
+            when={props.row().role === 'assistant' && props.row().field === 'body'}
+            else={
+              <Text style={{ ...readingStyle(), color: color() }}>
+                <SourceText row={props.row} sourceId={props.sourceId} />
+              </Text>
+            }
+          >
+            <View style={{ minHeight: 24, width: '100%' }} />
+          </If>
         }
       >
         <View style={{ width: '100%', gap: blockGap }}>
