@@ -412,6 +412,49 @@ test('connection material changes hide results from the previous endpoint', asyn
   assert.equal(h.owner.representativeTest(connectionId)?.kind, 'failed');
 });
 
+test('a delayed probe cannot relabel or roll back a newer configuration', async (t) => {
+  const initialFacts = editing({
+    discoveredModelIds: ['existing-model', 'secondary-model'],
+    enabledModelIds: ['existing-model', 'secondary-model'],
+  });
+  let finishProbe;
+  const probeReply = new Promise((resolve) => {
+    finishProbe = resolve;
+  });
+  const h = createHarness(t, {
+    editor: editorState(1, initialFacts),
+    mutate({ endpoint, method }) {
+      if (endpoint === 'setup' && method === 'testConnection') return probeReply;
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  const probing = h.owner.testModel({ ...h.owner.action(), modelId: 'secondary-model' });
+  await flush();
+  assert.equal(h.owner.modelTest(connectionId, 'secondary-model')?.kind, 'testing');
+
+  const refreshed = detail(4, initialFacts);
+  refreshed.target.configuration = { baseUrl: 'https://new.example/v1' };
+  h.setDetail(refreshed);
+  h.owner.refresh();
+  await flush();
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 4);
+
+  finishProbe(committedTest({ modelId: 'secondary-model' }));
+  await probing;
+  await flush();
+
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 4);
+  assert.equal(h.owner.editor()?.baseline?.target.configuration.baseUrl, 'https://new.example/v1');
+  assert.equal(h.owner.modelTest(connectionId, 'secondary-model'), undefined);
+
+  h.setDetail(detail(5, initialFacts));
+  h.owner.refresh();
+  await flush();
+  assert.equal(h.owner.editor()?.baseline?.target.revision, 5);
+  assert.equal(h.owner.modelTest(connectionId, 'secondary-model'), undefined);
+});
+
 test('superseded probe reloads the latest connection without overwriting its configuration', async (t) => {
   const latestFacts = editing({
     enabledModelIds: ['latest-model'],

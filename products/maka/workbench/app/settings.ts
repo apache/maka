@@ -352,11 +352,19 @@ export function createModelSettings(
     connectionId: string,
     modelId: string | null,
     state: ConnectionModelTest | null,
+    scope: string,
   ) => {
     const key = connectionModelTestKey(connectionId, modelId);
     const next = { ...connectionModelTests() };
-    if (state) next[key] = { scope: connectionTestScope(), state };
+    if (state) next[key] = { scope, state };
     else delete next[key];
+    connectionModelTests.set(next);
+  };
+  const clearModelTest = (connectionId: string, modelId: string | null, scope: string) => {
+    const key = connectionModelTestKey(connectionId, modelId);
+    if (connectionModelTests()[key]?.scope !== scope) return;
+    const next = { ...connectionModelTests() };
+    delete next[key];
     connectionModelTests.set(next);
   };
   const knownModelIds = computed(() => {
@@ -933,22 +941,42 @@ export function createModelSettings(
       form.baseline.target.connectionId !== connectionId
     )
       return;
-    setModelTest(connectionId, modelId, { kind: 'testing' });
+    const scope = connectionTestScope();
+    const capturedRevision = form.baseline.target.revision;
+    const replyIsCurrent = () =>
+      alive &&
+      editor()?.instance === instance &&
+      editor()?.baseline?.target.connectionId === connectionId &&
+      editor()?.baseline?.target.revision === capturedRevision &&
+      connectionTestScope() === scope;
+    setModelTest(connectionId, modelId, { kind: 'testing' }, scope);
     let result: ConnectionTestRunResult;
     try {
       result = await mutate('setup', 'testConnection', { connectionId, modelId });
     } catch {
-      if (alive && editor()?.instance === instance)
-        setModelTest(connectionId, modelId, {
+      if (!replyIsCurrent()) {
+        clearModelTest(connectionId, modelId, scope);
+        return;
+      }
+      setModelTest(
+        connectionId,
+        modelId,
+        {
           kind: 'failed',
           checkedAt: new Date().toISOString(),
           errorClass: 'unknown',
           statusCode: null,
-        });
+        },
+        scope,
+      );
       return;
     }
     if (!alive || editor()?.instance !== instance) return;
     if (result.kind === 'committed') {
+      if (!replyIsCurrent()) {
+        clearModelTest(connectionId, modelId, scope);
+        return;
+      }
       const representative = modelId === null;
       const testedModelId = result.test.modelId ?? modelId;
       const state: ConnectionModelTest =
@@ -964,8 +992,8 @@ export function createModelSettings(
               errorClass: result.test.errorClass,
               statusCode: result.test.statusCode,
             };
-      setModelTest(connectionId, testedModelId, state);
-      if (representative) setModelTest(connectionId, null, state);
+      setModelTest(connectionId, testedModelId, state, scope);
+      if (representative) setModelTest(connectionId, null, state, scope);
       const current = editor();
       if (current?.baseline?.target.connectionId === connectionId) {
         editor.set({
@@ -990,7 +1018,8 @@ export function createModelSettings(
       return;
     }
     if (result.kind === 'superseded') {
-      setModelTest(connectionId, modelId, { kind: 'superseded' });
+      if (replyIsCurrent()) setModelTest(connectionId, modelId, { kind: 'superseded' }, scope);
+      else clearModelTest(connectionId, modelId, scope);
       try {
         const latest = await readDetail({ connectionId }, true);
         if (alive && editor()?.instance === instance) {
@@ -1004,9 +1033,14 @@ export function createModelSettings(
       } catch {}
       return;
     }
-    setModelTest(connectionId, modelId, { kind: 'not_applicable' });
-    if (alive && editor()?.instance === instance) notice.set(rejectedTestMessage(result.reason));
+    if (!replyIsCurrent()) {
+      clearModelTest(connectionId, modelId, scope);
+      return;
+    }
+    setModelTest(connectionId, modelId, { kind: 'not_applicable' }, scope);
+    notice.set(rejectedTestMessage(result.reason));
   };
+
   const testModel = (request: ConnectionTestAction) => {
     if (!current(request) || busy() || dirty()) return;
     const form = editor();
