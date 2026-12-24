@@ -89,6 +89,8 @@ const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
 export const settingsGutter = terminal ? 0 : 24;
 /** Where text starts inside a group; rows and dividers align to it. */
 export const settingsInset = terminal ? 0 : 16;
+/** Alignment offset shared by page titles, section headers, lede, and notes above/below cards. */
+export const settingsHeaderInset = terminal ? 0 : 4;
 /** Maximum width of a settings card on desktop; 740 + 24px gutters = 788px column. */
 export const settingsContentWidth = 740;
 export const settingsColumnWidth = settingsContentWidth + 2 * 24;
@@ -172,9 +174,6 @@ export const settingsControlSurfaceStyle = () => {
 export const settingsControlHoverStyle = () =>
   terminal ? { backgroundColor: C.pressed } : filledHoverStyle(settingsControlFill());
 export const settingsControlActiveStyle = () => filledActiveStyle(settingsControlFill());
-export const cardRaisedHoverStyle = () =>
-  terminal ? { backgroundColor: C.pressed } : filledHoverStyle(C.cardRaised);
-export const cardRaisedActiveStyle = () => filledActiveStyle(C.cardRaised);
 
 function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
   const content = props.render();
@@ -410,9 +409,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                 : {
                     padding: 3,
                     borderRadius: controlWellRadius(tabRadius(), 3),
-                    backgroundColor: C.surface,
-                    borderWidth: lineWidth(),
-                    borderColor: C.lineSoft,
+                    backgroundColor: ink(0.055),
                   }),
             }}
             indicatorStyle={terminal ? undefined : tabThumbStyle()}
@@ -506,7 +503,7 @@ export function SettingsLede(props: { children: string }) {
       style={{
         ...descriptionStyle,
         color: C.muted,
-        paddingHorizontal: terminal ? 0 : 4,
+        paddingHorizontal: settingsHeaderInset,
       }}
     >
       {props.children}
@@ -536,7 +533,7 @@ export function SettingsSection(props: {
             flexWrap: 'wrap',
             gap: 8,
             minHeight: terminal ? 16 : 22,
-            paddingLeft: terminal ? 0 : 4,
+            paddingLeft: settingsHeaderInset,
           }}
         >
           <View
@@ -611,7 +608,7 @@ export function SettingsSection(props: {
           style={{
             ...descriptionStyle,
             color: props.noteWarns ? C.warning : C.muted,
-            paddingHorizontal: terminal ? 0 : 4,
+            paddingHorizontal: settingsHeaderInset,
           }}
         >
           {props.note}
@@ -1752,21 +1749,21 @@ export function SettingsTextArea(props: {
 /** A command in a section header, a row or the footer. */
 export function SettingsButton(props: Parameters<typeof ActionButton>[0]) {
   const raisedSurface = () =>
-    !terminal && !props.selected && (props.tone === undefined || props.tone === 'default');
+    !terminal && !props.selected && props.tone !== 'primary' && props.tone !== 'quiet';
   return (
     <ActionButton
       {...props}
       fill={props.fill ?? (raisedSurface() ? settingsControlFill() : undefined)}
       style={
-        raisedSurface()
-          ? {
-              ...settingsControlSurfaceStyle(),
+        terminal
+          ? props.style
+          : {
+              ...(raisedSurface() ? settingsControlSurfaceStyle() : {}),
               minHeight: touch ? 36 : 28,
               height: touch ? 36 : 28,
               paddingVertical: 0,
               ...props.style,
             }
-          : props.style
       }
     />
   );

@@ -128,8 +128,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
             onPress={() => owner.openSourceChooser(tool().kind)}
             style={{
               ...controlStyle(),
-              minHeight: 28,
-              height: 28,
+              minHeight: touch ? 36 : 28,
+              height: touch ? 36 : 28,
               paddingVertical: 0,
               paddingHorizontal: 12,
               flexDirection: 'row',
@@ -289,7 +289,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           if (!owner.actionBusy()) owner.toolFilter.set('all');
         }}
         style={{
-          height: 28,
+          height: touch ? 32 : 26,
           paddingHorizontal: 11,
           borderRadius: terminal ? radius(6) : radius(PILL),
           flexDirection: 'row',
@@ -323,7 +323,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 if (!owner.actionBusy()) owner.toolFilter.set(kind());
               }}
               style={{
-                height: 28,
+                height: touch ? 32 : 26,
                 paddingHorizontal: 11,
                 borderRadius: terminal ? radius(6) : radius(PILL),
                 flexDirection: 'row',
