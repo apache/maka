@@ -33,7 +33,7 @@ import {
   type ViewRef,
   type ViewStyle,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Input, Popover, Tab } from 'nsh/base';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentScheduleChange,
@@ -103,8 +103,6 @@ import {
   fontSizes,
   fontWeights,
   Header,
-  ink,
-  controlWellRadius,
   inputBorderRadius,
   inputTextStyle,
   layered,
@@ -112,14 +110,16 @@ import {
   PILL,
   quietFocusStyle,
   radius,
-  segmentedThumbStyle,
-  raisedShadow,
   SearchClearButton,
   selectedRowStyle,
   stateLayer,
   textTooltip,
   headerControlStyle,
   type BrowserHeader,
+  ViewSegmentGroup,
+  quietHoverStyle,
+  quietActiveStyle,
+  interactiveTransition,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -336,21 +336,11 @@ function SegmentedBar<T extends string>(props: {
   change(value: T): void;
 }) {
   return (
-    <View
-      role="tablist"
+    <ViewSegmentGroup
       style={{
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 2,
-        padding: 2,
         ...(terminal
-          ? {
-              borderRadius: radius(8),
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-            }
-          : { borderRadius: controlWellRadius(radius(PILL), 2), backgroundColor: ink(0.055) }),
+          ? { backgroundColor: C.surface, borderWidth: lineWidth(), borderColor: C.line }
+          : {}),
         ...(props.fullWidth ? { width: '100%' } : { alignSelf: 'flex-start' }),
       }}
     >
@@ -358,8 +348,7 @@ function SegmentedBar<T extends string>(props: {
         {(opt) => {
           const active = () => opt().value === props.value;
           return (
-            <Button
-              role="tab"
+            <Tab
               accessibilityLabel={opt().label}
               selected={active()}
               disabled={props.disabled}
@@ -374,11 +363,12 @@ function SegmentedBar<T extends string>(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
                 gap: 5,
-                backgroundColor: active() ? C.card : 'transparent',
-                ...(active() ? (terminal ? raisedShadow() : segmentedThumbStyle()) : {}),
+                backgroundColor: terminal && active() ? C.card : 'transparent',
+                ...interactiveTransition(),
               }}
-              surface={active() ? 'bare' : 'quiet'}
-              focusStyle={
+              hoverStyle={active() ? undefined : quietHoverStyle()}
+              activeStyle={active() ? undefined : quietActiveStyle()}
+              focusVisibleStyle={
                 terminal ? { backgroundColor: active() ? C.card : C.pressed } : quietFocusStyle()
               }
               disabledStyle={controlDisabledStyle}
@@ -395,11 +385,11 @@ function SegmentedBar<T extends string>(props: {
               <If when={opt().count !== undefined && opt().count! > 0}>
                 <Text style={{ ...captionTextStyle, color: C.muted }}>{String(opt().count)}</Text>
               </If>
-            </Button>
+            </Tab>
           );
         }}
       </Each>
-    </View>
+    </ViewSegmentGroup>
   );
 }
 

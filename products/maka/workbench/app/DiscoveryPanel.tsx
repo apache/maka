@@ -66,6 +66,7 @@ import { SettingsEditor } from './SettingsField';
 import {
   SettingsButton,
   SettingsInlineInput,
+  settingsSegmentStyle,
   SettingsSelect,
   SettingsSwitchControl,
 } from './SettingsPage';
@@ -81,18 +82,16 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlWellRadius,
-  ink,
-  PILL,
   quietFocusStyle,
   radius,
-  segmentedThumbStyle,
   selectedRowStyle,
   stateLayer,
   textTooltip,
   headerControlStyle,
   fontWeights,
   fontSizes,
+  ViewSegmentGroup,
+  ViewSegment,
 } from './ui';
 import { sameValue } from '../../../../plugins/shared/value';
 import { settingsValue } from './settingsOperations';
@@ -1160,33 +1159,24 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
           <View style={formDivider()}>
             <View style={{ ...formRow, flexWrap: 'wrap' }}>
               <Text style={formLabel()}>{tr('Discovery permissions')}</Text>
-              <View
-                style={{
-                  flexDirection: 'row',
-                  gap: 2,
-                  padding: 2,
-                  backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-                  borderRadius:
-                    platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
-                }}
-              >
-                <Each of={['read_only', 'session'] as const}>
+              <ViewSegmentGroup accessibilityLabel={tr('Discovery permissions')}>
+                <Each of={['read_only', 'session'] as const} key={(profile) => profile}>
                   {(profile) => (
-                    <SettingsButton
+                    <ViewSegment
                       label={tr(
                         profile() === 'read_only'
                           ? 'Use read-only investigation tools'
                           : 'Use standard Session tools',
                       )}
+                      style={settingsSegmentStyle()}
+                      textStyle={captionTextStyle}
                       selected={workerTools() === profile()}
-                      tone={workerTools() === profile() ? undefined : 'quiet'}
-                      style={workerTools() === profile() ? segmentedThumbStyle() : undefined}
                       disabled={busy() || !basis()}
                       onPress={() => changeWorkerTools(profile())}
                     />
                   )}
                 </Each>
-              </View>
+              </ViewSegmentGroup>
             </View>
             <If when={toolPreview() !== null}>
               <DiscoveryToolPicker

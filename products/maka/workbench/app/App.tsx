@@ -125,20 +125,17 @@ import {
   C,
   controlHoverStyle,
   controlStyle,
-  controlWellRadius,
-  ink,
   lineWidth,
-  PILL,
   quietActiveStyle,
   quietFocusStyle,
   radius,
-  segmentedThumbStyle,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
-  controlDisabledStyle,
   fontWeights,
   isTouchIdiom,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
@@ -2563,55 +2560,30 @@ function App(
     );
   };
   const modeSwitch = () => (
-    <View
-      role="tablist"
-      accessibilityLabel={tr('Workspace mode')}
-      style={{
-        flexDirection: 'row',
-        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-        padding: 2,
-        gap: 2,
-        borderRadius:
-          platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
-      }}
-    >
+    <ViewSegmentGroup accessibilityLabel={tr('Workspace mode')}>
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
         {(mode) => (
-          <Button
-            role="tab"
-            accessibilityLabel={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
+          <ViewSegment
+            label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
             selected={workspaceMode() === mode()}
             disabled={blocked()}
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
               height: isTouchIdiom() ? 32 : 26,
+              paddingHorizontal: 0,
               alignItems: 'center',
-              justifyContent: 'center',
-              ...(workspaceMode() === mode()
-                ? segmentedThumbStyle()
-                : { backgroundColor: 'transparent' }),
-              borderRadius: platform.idiom === 'terminal' ? radius(6) : radius(PILL),
             }}
-            surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Text
-              style={{
-                fontSize: 13,
-                lineHeight: 16,
-                fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
-                color: workspaceMode() === mode() ? C.text : C.secondary,
-                ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
-              }}
-            >
-              {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            </Text>
-          </Button>
+            textStyle={{
+              fontSize: 13,
+              lineHeight: 16,
+              fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
+              ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
+            }}
+          />
         )}
       </Each>
-    </View>
+    </ViewSegmentGroup>
   );
 
   function openBeside(id: string) {
