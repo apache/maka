@@ -7984,6 +7984,8 @@ version = "0.4.0"
 dependencies = [
  "apply-patch",
  "base64 0.23.1",
+ "cap-fs-ext",
+ "cap-std",
  "futures-util",
  "hex",
  "maka-host-runtime",

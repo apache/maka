@@ -10000,6 +10000,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: {
         path: string;
+        recursive?: boolean;
       };
       output: {
         deleted: boolean;
@@ -10091,6 +10092,7 @@ export interface ServiceMethods {
       input: {
         id: string;
         targetId: string;
+        title?: string | null;
       };
       output: {
         note: NotesMoveNoteOutput_NoteDocument;
@@ -10219,6 +10221,11 @@ export interface ServiceMethods {
             fromId: string;
             toId: string;
             revision: string;
+          }
+        | {
+            kind: 'folder_deleted';
+            path: string;
+            deletedIds: string[];
           }
         | {
             kind: 'folder_moved';

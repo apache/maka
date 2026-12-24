@@ -20,7 +20,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { splitFrontmatter } from './ui/markdownCodec.ts';
-import { createDraftVault, createNotesDocSession, docKeyOf } from './ui/noteSession.ts';
+import {
+  createDraftVault,
+  createNotesDocSession,
+  docKeyOf,
+  renamedNoteId,
+} from './ui/noteSession.ts';
 
 function deferred() {
   let resolve;
@@ -1644,4 +1649,35 @@ test('failed createPersonal while note B is loading does not leak opening/loadin
   assert.equal(await h.session.flushSave(), true);
   assert.equal(h.personal.get('b')?.content, '# Note B edited');
   h.session.dispose();
+});
+
+test('renaming keeps the parent, fits UTF-8 path limits and preserves daily IDs', () => {
+  assert.equal(renamedNoteId('work/ref', ' .. 计划/草稿:*?  .'), 'work/计划-草稿-');
+  assert.equal(renamedNoteId('daily/2026-02-03', 'Trip'), 'daily/2026-02-03');
+  assert.equal(renamedNoteId('work/2026-02-03', 'Trip'), 'work/Trip');
+  assert.equal(renamedNoteId('abc', '...'), null);
+  assert.equal(renamedNoteId('abc', '笔'.repeat(43)), '笔'.repeat(42));
+});
+
+test('deleting a subtree forgets moved drafts and tab targets but keeps siblings', () => {
+  const vault = createDraftVault();
+  for (const id of ['work/a', 'work/b']) {
+    vault.save('personal:' + id, {
+      editVersion: vault.nextVersion(),
+      markdown: id,
+      baseVersion: 'r1',
+      hasConflict: false,
+      error: null,
+    });
+    vault.setTab(id, { params: null, target: { kind: 'personal', id } });
+  }
+  vault.migratePersonalId('work/a', 'work/archive/a');
+  assert.equal(vault.getTab('work/a').target.id, 'work/archive/a');
+  vault.forgetPersonal(new Set(['work/archive/a']));
+  assert.equal(vault.getTab('work/a'), undefined);
+  assert.deepEqual(
+    vault.allDrafts().map((draft) => draft.markdown),
+    ['work/b'],
+  );
+  assert.equal(vault.getTab('work/b').target.id, 'work/b');
 });
