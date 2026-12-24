@@ -4105,9 +4105,8 @@ async fn external_recovery_survives_unrelated_agent_configuration_change() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disable() {
+async fn antigravity_runs_quiet_background_update_once_and_respects_disable() {
     let run_scenario = |extra_env: Vec<(&'static str, String)>, expect_update: bool| async move {
         let mut rig = Rig::new().await.expect("isolated ACP Host");
         let update_log = rig.sandbox.directory.path().join("agy-update.log");
@@ -4129,7 +4128,7 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
                     &sdk,
                     &rig.sandbox.workspace,
                     "ACP-followup",
-                    "Windows background update 1",
+                    "Background update 1",
                     false,
                     "antigravity",
                 ),
@@ -4154,20 +4153,14 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
                         break;
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        return Err("expected Windows background agy update to run".into());
+                        return Err("expected background agy update to run".into());
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
             let second_run = phase(
                 "run second Antigravity turn while Host stays alive",
-                send_native(
-                    &sdk,
-                    &session,
-                    "ACP-followup",
-                    "Windows background update 2",
-                    false,
-                ),
+                send_native(&sdk, &session, "ACP-followup", "Background update 2", false),
             )
             .await?;
             phase(
@@ -4178,13 +4171,7 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
             if expect_update {
                 let third_run = phase(
                     "run third Antigravity turn to ensure second turn exited before observing log",
-                    send_native(
-                        &sdk,
-                        &session,
-                        "ACP-followup",
-                        "Windows background update 3",
-                        false,
-                    ),
+                    send_native(&sdk, &session, "ACP-followup", "Background update 3", false),
                 )
                 .await?;
                 phase(
@@ -4224,7 +4211,12 @@ async fn antigravity_windows_runs_quiet_background_update_once_and_respects_disa
     };
 
     run_scenario(vec![], true).await;
-    run_scenario(vec![("agy_cli_disable_auto_update", "true".into())], false).await;
+    let key = if cfg!(windows) {
+        "agy_cli_disable_auto_update"
+    } else {
+        "AGY_CLI_DISABLE_AUTO_UPDATE"
+    };
+    run_scenario(vec![(key, "YeS".into())], false).await;
 }
 
 #[tokio::test]
