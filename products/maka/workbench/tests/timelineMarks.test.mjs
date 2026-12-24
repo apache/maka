@@ -25,6 +25,7 @@ import {
   roomOpenTarget,
   turnHeads,
   unreadAfter,
+  unreadPlacement,
   unreadReplyTurn,
 } from '../app/timelineMarksCore.ts';
 
@@ -138,6 +139,44 @@ test('unreadReplyTurn anchors the earliest unread reply Turn below the user prom
   ];
   assert.equal(unreadReplyTurn(sections, access, reply), 's2');
   assert.equal(unreadReplyTurn([sections[0]], access, reply), undefined);
+});
+
+const placement = (index, viewport, heights = []) =>
+  unreadPlacement({
+    index,
+    viewport: { index: viewport[0], offset: viewport[1] },
+    height: (row) => heights[row],
+    inset: 12,
+    tolerance: 24,
+  });
+
+test('unreadPlacement: a reply showing only its last lines starts above', () => {
+  assert.equal(placement(3, [3, 900]), 'above');
+  assert.equal(placement(3, [3, 25]), 'above');
+});
+
+test('unreadPlacement: the earliest of several unread replies scrolled out starts above', () => {
+  assert.equal(placement(1, [3, 0]), 'above');
+  assert.equal(placement(1, [2, 40], [100, 100, 100]), 'above');
+});
+
+test('unreadPlacement: a start on screen never counts as above', () => {
+  assert.equal(placement(3, [1, 60], [0, 100, 300]), 'below');
+  assert.equal(placement(0, [0, -154]), 'below');
+  // Only spacing within the at-end tolerance is cut off.
+  assert.equal(placement(3, [3, 24]), 'top');
+  // The row before it is not laid out, so how far down it starts is unknown.
+  assert.equal(placement(3, [2, 900]), 'top');
+});
+
+test('unreadPlacement tells a landed jump from one the end of the content stopped', () => {
+  // The jump leaves the inset, which belongs to the row before.
+  assert.equal(placement(3, [2, 88], [0, 0, 100]), 'top');
+  assert.equal(placement(3, [2, 50], [0, 0, 100]), 'below');
+});
+
+test('unreadPlacement: an entry that left the list does not move the view', () => {
+  assert.equal(placement(-1, [0, 100]), 'below');
 });
 
 test('resolveRoomVisit never moves a reader who was not at the end', () => {

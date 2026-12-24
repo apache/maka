@@ -157,6 +157,33 @@ export function unreadReplyTurn<E>(
   return undefined;
 }
 
+/**
+ * Where the first unread entry starts in the viewport: `above` it, at its `top` (up to `inset`
+ * below), or further `below`. A long reply still shows its last lines when it starts above, so
+ * being partly visible does not count. `viewport` is the row at its start and the depth into it.
+ * `top` also stands for a start that is on screen while a row before it is not laid out.
+ */
+export function unreadPlacement(input: {
+  index: number;
+  viewport: { index: number; offset: number };
+  /** The height of a laid out row; unknown for the others. */
+  height(index: number): number | undefined;
+  inset: number;
+  tolerance: number;
+}): 'above' | 'top' | 'below' {
+  const { index, viewport, inset, tolerance } = input;
+  if (index < 0) return 'below';
+  if (index < viewport.index) return 'above';
+  let y = -viewport.offset;
+  for (let row = viewport.index; row < index; row++) {
+    const height = input.height(row);
+    if (height === undefined) return 'top';
+    y += height;
+  }
+  if (y < -tolerance) return 'above';
+  return y > inset + tolerance ? 'below' : 'top';
+}
+
 function lastPosition<E>(
   sections: readonly (readonly E[])[],
   match: (entry: E) => boolean,
