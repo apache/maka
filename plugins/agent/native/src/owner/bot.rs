@@ -2256,6 +2256,7 @@ pub(super) fn prompt_settings() -> Configuration {
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
@@ -2295,6 +2296,7 @@ mod prompt_tests {
                 "NotePatch",
                 "Recall",
                 "ScheduledTask",
+                "Shell",
             ] {
                 assert_eq!(prompt.matches(name).count(), 1, "{prompt}");
                 assert!(!minimal.contains(name), "{minimal}");
@@ -2370,7 +2372,7 @@ mod prompt_tests {
             partial.remove(index);
             let prompt = bot_prompt(Language::ZH_CN, &partial, None);
             assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
-            assert!(prompt.ends_with("使用 ScheduledTask。"));
+            assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
         }
     }
 
