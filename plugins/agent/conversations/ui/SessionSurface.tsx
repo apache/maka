@@ -283,7 +283,10 @@ import {
 } from '../../../../products/maka/workbench/app/chrome';
 import {
   performSessionAction,
+  sessionActionTarget,
+  SessionRevisionConflict,
   type SessionAction,
+  type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
 import {
   createTerminalInterrupt,
@@ -1470,32 +1473,44 @@ export function createConversationUi(
   };
   const busyWorkspaceMessage =
     'Stop the current run and clear any queued messages before changing workspaces.';
+  const runWorkspaceChangeControl = async (
+    sessionId: string,
+    expectedRevision: number,
+    path: string,
+    conflictError: () => Error,
+  ) => {
+    const result: import('../../../../packages/plugin-sdk/src/index.js').ServiceMethods['agent']['changeSessionWorkspace']['output'] =
+      await control('changeSessionWorkspace', {
+        sessionId,
+        expectedRevision,
+        path,
+      });
+    if (result.kind === 'revision_conflict') throw conflictError();
+    if (result.kind === 'rejected') {
+      switch (result.reason) {
+        case 'busy':
+          throw new UiError(busyWorkspaceMessage);
+        case 'workspace_unavailable':
+          throw new UiError('The selected workspace is unavailable. Choose another folder.');
+        default:
+          throw new UiError(
+            'Could not change the workspace. Reopen the conversation and try again.',
+          );
+      }
+    }
+  };
   const changeSessionWorkspace = async (target: WorkspaceChange, path: string) => {
     const owner = handle();
     if (!alive || !owner || owner.sessionId !== target.sessionId || selected() !== target.sessionId)
       return;
     try {
       error.set('');
-      const result: import('../../../../packages/plugin-sdk/src/index.js').ServiceMethods['agent']['changeSessionWorkspace']['output'] =
-        await control('changeSessionWorkspace', {
-          sessionId: target.sessionId,
-          expectedRevision: target.revision,
-          path,
-        });
-      if (result.kind === 'revision_conflict')
-        throw new UiError('This conversation changed. Open the workspace picker again.');
-      if (result.kind === 'rejected') {
-        switch (result.reason) {
-          case 'busy':
-            throw new UiError(busyWorkspaceMessage);
-          case 'workspace_unavailable':
-            throw new UiError('The selected workspace is unavailable. Choose another folder.');
-          default:
-            throw new UiError(
-              'Could not change the workspace. Reopen the conversation and try again.',
-            );
-        }
-      }
+      await runWorkspaceChangeControl(
+        target.sessionId,
+        target.revision,
+        path,
+        () => new UiError('This conversation changed. Open the workspace picker again.'),
+      );
       if (alive && handle() === owner) {
         await owner.refresh();
         await owner.refreshWorkspace();
@@ -1511,6 +1526,40 @@ export function createConversationUi(
             new UiError('Could not change the workspace. Reopen the conversation and try again.'),
           );
         }
+      }
+    }
+  };
+  const moveSessionWorkspace = async (
+    session: SessionActionTarget,
+    path: string,
+    options?: { unpin?: boolean },
+  ): Promise<boolean> => {
+    if (!alive || switching() || busy()) return false;
+    let workspaceChanged = false;
+    try {
+      await runWorkspaceChangeControl(session.id, session.revision, path, () => {
+        if (alive) void browsing.refresh().catch(() => {});
+        return new SessionRevisionConflict();
+      });
+      workspaceChanged = true;
+      if (options?.unpin && session.pinned && alive) {
+        const observed = await host.query('agent', 'observe', { sessionId: session.id });
+        if (alive && observed.session.pinned) {
+          await performSessionAction(control, {
+            kind: 'unpin',
+            session: sessionActionTarget(observed.session),
+          });
+        }
+      }
+      return true;
+    } finally {
+      if (workspaceChanged && alive) {
+        if (shell()?.sessionChanged) await shell()!.sessionChanged!(session.id);
+        else if (handle()?.sessionId === session.id) {
+          await handle()!.refresh();
+          await handle()!.refreshWorkspace();
+        }
+        if (alive) await browsing.refresh();
       }
     }
   };
@@ -3586,6 +3635,7 @@ export function createConversationUi(
       }
       await changeBrowsedSession(action, origin);
     },
+    changeSessionWorkspace: moveSessionWorkspace,
     create: async (workspace, expectedSessionId, label) => {
       if (automationsOpen() && automationsLeaveGuard) {
         automationsLeaveGuard(() => {
@@ -3909,7 +3959,12 @@ export function createConversationUi(
     },
     async refreshSession(sessionId) {
       const owner = handle();
-      if (owner?.sessionId === sessionId) await owner.refresh();
+      if (owner?.sessionId === sessionId) {
+        await owner.refresh();
+        if (alive && handle() === owner && owner.workspaceUnavailable()) {
+          await owner.refreshWorkspace();
+        }
+      }
     },
     floatingComposer: () =>
       selected() === null ? null : (

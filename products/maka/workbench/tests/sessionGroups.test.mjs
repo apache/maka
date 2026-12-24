@@ -21,10 +21,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   browserOrder,
+  canDropSessionOnFolder,
   desktopSidebarGroups,
+  folderDropTarget,
+  folderDropTargetForRoot,
   mergeGroupedSessions,
   projectSessionLimit,
   projectUnreadSessions,
+  sessionBelongsToFolder,
   withinLimit,
 } from '../app/conversationGroups.ts';
 import {
@@ -559,4 +563,158 @@ test('executeAssignSessionToLogicalGroup deduplicates concurrent and rapid back-
   );
   assert.equal(createCount, 2);
   assert.equal(r4.groupId, 'win-new-2');
+});
+
+test('folderDropTarget and folderDropTargetForRoot resolve local and same-computer remote folders safely', () => {
+  const activeProject = {
+    reference: { id: 'proj-a' },
+    name: 'Alpha',
+    archived: false,
+    available: true,
+    path: '/work/alpha',
+  };
+  const unavailableProject = {
+    reference: { id: 'proj-offline' },
+    name: 'Offline',
+    archived: false,
+    available: false,
+    path: '/work/offline',
+  };
+  const archivedProject = {
+    reference: { id: 'proj-archived' },
+    name: 'Archived',
+    archived: true,
+    available: true,
+    path: '/work/archived',
+  };
+
+  const groups = desktopSidebarGroups(
+    [
+      makeSession('s-pinned', { pinned: true }),
+      makeSession('s-path', { workspace: { projectId: null, path: '/tmp/scratch' } }),
+      makeSession('s-offline', {
+        workspace: { projectId: 'proj-offline', path: '/work/offline' },
+      }),
+      makeSession('s-archived', {
+        workspace: { projectId: 'proj-archived', path: '/work/archived' },
+      }),
+    ],
+    [activeProject, unavailableProject, archivedProject],
+    [],
+    { mode: 'project', withEmpty: true, attachBubbles: false },
+  ).map((group) => ({
+    ...group,
+    name: group.pinned
+      ? 'Pinned'
+      : (group.project?.name ?? group.path?.split('/').filter(Boolean).at(-1) ?? ''),
+  }));
+
+  const byKey = new Map(groups.map((g) => [g.key, g]));
+  assert.equal(folderDropTarget(byKey.get('pinned')), null);
+  assert.deepEqual(folderDropTarget(byKey.get('project:proj-a')), {
+    groupKey: 'project:proj-a',
+    projectId: 'proj-a',
+    path: '/work/alpha',
+    label: 'Alpha',
+  });
+  assert.equal(folderDropTarget(byKey.get('project:proj-offline')), null);
+  assert.equal(folderDropTarget(byKey.get('project:proj-archived')), null);
+  assert.deepEqual(folderDropTarget(byKey.get('path:/tmp/scratch')), {
+    groupKey: 'path:/tmp/scratch',
+    projectId: null,
+    path: '/tmp/scratch',
+    label: 'scratch',
+  });
+
+  // Remote-only folder is rejected for local sessions, accepted only for matching remote root.
+  const remoteOnlyFolder = {
+    key: 'remote:proj-r',
+    pinned: false,
+    project: null,
+    customGroup: null,
+    path: null,
+    sessions: [],
+    nested: new Set(),
+    name: 'RemoteRepo',
+    remoteOnly: true,
+    checkouts: [{ rootId: 'root-win', projectId: 'win-proj-1', path: 'C:/work/repo' }],
+  };
+  assert.equal(folderDropTargetForRoot(remoteOnlyFolder, true, 'root-mac'), null);
+  assert.equal(folderDropTargetForRoot(remoteOnlyFolder, false, 'root-linux'), null);
+  assert.deepEqual(folderDropTargetForRoot(remoteOnlyFolder, false, 'root-win'), {
+    groupKey: 'remote:proj-r',
+    projectId: 'win-proj-1',
+    path: 'C:/work/repo',
+    label: 'RemoteRepo',
+  });
+
+  // Shared multi-computer repo resolves local checkout for local session and remote checkout for remote root.
+  const sharedRepo = {
+    ...byKey.get('project:proj-a'),
+    remoteOnly: false,
+    checkouts: [{ rootId: 'root-win', projectId: 'win-alpha', path: 'C:/work/alpha' }],
+  };
+  assert.deepEqual(folderDropTargetForRoot(sharedRepo, true, 'root-mac'), {
+    groupKey: 'project:proj-a',
+    projectId: 'proj-a',
+    path: '/work/alpha',
+    label: 'Alpha',
+  });
+  assert.deepEqual(folderDropTargetForRoot(sharedRepo, false, 'root-win'), {
+    groupKey: 'project:proj-a',
+    projectId: 'win-alpha',
+    path: 'C:/work/alpha',
+    label: 'Alpha',
+  });
+});
+
+test('canDropSessionOnFolder enforces same-folder, worktree, pinned, path, and lifecycle rules', () => {
+  const folderA = { projectId: 'proj-a', path: '/work/alpha' };
+  const folderB = { projectId: 'proj-b', path: '/work/beta' };
+  const pathX = { projectId: null, path: '/tmp/x' };
+  const pathY = { projectId: null, path: '/tmp/y' };
+
+  const inA = makeSession('s-a', { workspace: { projectId: 'proj-a', path: '/work/alpha' } });
+  const inAWorktree = makeSession('s-wt', {
+    workspace: { projectId: 'proj-a', path: '/worktrees/alpha-1' },
+  });
+  const pinnedInA = makeSession('s-pin-a', {
+    pinned: true,
+    workspace: { projectId: 'proj-a', path: '/work/alpha' },
+  });
+  const inPathX = makeSession('s-x', { workspace: { projectId: null, path: '/tmp/x' } });
+  const unregisteredAtAlpha = makeSession('s-unreg', {
+    workspace: { projectId: null, path: '/work/alpha' },
+  });
+  const archived = makeSession('s-arch', { archived: true });
+  const room = makeSession('s-room', { kind: 'room' });
+
+  // Same folder (including managed worktree of the same project) rejects unpinned drop.
+  assert.equal(sessionBelongsToFolder(inA, folderA), true);
+  assert.equal(sessionBelongsToFolder(inAWorktree, folderA), true);
+  assert.equal(canDropSessionOnFolder(inA, folderA, true), false);
+  assert.equal(canDropSessionOnFolder(inAWorktree, folderA, true), false);
+
+  // Moving to another project or path folder is allowed when workspace changes are supported.
+  assert.equal(canDropSessionOnFolder(inA, folderB, true), true);
+  assert.equal(canDropSessionOnFolder(inA, folderB, false), false);
+  assert.equal(canDropSessionOnFolder(inA, pathX, true), true);
+  assert.equal(canDropSessionOnFolder(inPathX, pathY, true), true);
+  assert.equal(canDropSessionOnFolder(inPathX, pathX, true), false);
+  assert.equal(canDropSessionOnFolder(inPathX, folderA, true), true);
+
+  // Unregistered path session at the same filesystem path can move into the registered project.
+  assert.equal(sessionBelongsToFolder(unregisteredAtAlpha, folderA), false);
+  assert.equal(canDropSessionOnFolder(unregisteredAtAlpha, folderA, true), true);
+  // Registered project session at /work/alpha does not no-op drop onto an unregistered path:/work/alpha.
+  assert.equal(sessionBelongsToFolder(inA, { projectId: null, path: '/work/alpha' }), true);
+
+  // Pinned session can unpin into its own folder even without workspace change, or move + unpin to another.
+  assert.equal(canDropSessionOnFolder(pinnedInA, folderA, false), true);
+  assert.equal(canDropSessionOnFolder(pinnedInA, folderB, true), true);
+  assert.equal(canDropSessionOnFolder(pinnedInA, folderB, false), false);
+
+  // Archived sessions and rooms are never droppable onto folders.
+  assert.equal(canDropSessionOnFolder(archived, folderB, true), false);
+  assert.equal(canDropSessionOnFolder(room, folderB, true), false);
 });

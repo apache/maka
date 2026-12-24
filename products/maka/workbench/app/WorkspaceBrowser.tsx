@@ -32,7 +32,7 @@ import {
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { appUpdater } from './appUpdater';
-import { errorText, message, renderText } from './text';
+import { errorText, message, renderText, UiError } from './text';
 import { toast } from './toastStore';
 import { tr, isRtlLayout } from './locale';
 import {
@@ -138,14 +138,18 @@ import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
 import {
+  canDropSessionOnFolder,
   desktopSidebarGroups,
+  folderDropTargetForRoot,
   groupWorkspace,
   mergeGroupedSessions,
   mergeUnreadSessions,
   projectSessionLimit,
   projectUnreadSessions,
+  sessionBelongsToFolder,
   withinLimit,
   type ConversationGroup,
+  type FolderDropTarget,
 } from './conversationGroups';
 import type { UnreadSummary } from './notifications';
 import {
@@ -164,6 +168,7 @@ import {
   hasForkPrefix,
   performSessionAction,
   sessionActionTarget,
+  SessionRevisionConflict,
   unwrapControlReceipt,
   type SessionAction,
   type SessionActionTarget,
@@ -252,6 +257,11 @@ export type WorkspaceBrowserProps = {
   settings(expectedSessionId: string | null): void;
   search(expectedSessionId: string | null): void;
   changeSession(action: SessionAction, expectedSessionId: string | null): Promise<void>;
+  changeSessionWorkspace?(
+    session: SessionActionTarget,
+    path: string,
+    options?: { unpin?: boolean },
+  ): Promise<boolean>;
   /** Whether a conversation can open in a pane beside the current one. */
   canOpenBeside?(): boolean;
   /** The conversations open beside the selected one, marked like a selected row. */
@@ -644,6 +654,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   >(null);
   const groupBusyCount = signal(0);
   const groupBusy = () => groupBusyCount() > 0;
+  const workspaceMoveCount = signal(0);
+  const workspaceMoving = () => workspaceMoveCount() > 0;
   const actions = signal<{
     session: SessionActionTarget;
     origin: string | null;
@@ -802,12 +814,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     | { kind: 'unpin' }
     | { kind: 'group'; groupKey: string }
     | { kind: 'ungroup' }
+    | { kind: 'folder'; groupKey: string }
     | { kind: 'row'; sessionId: string };
   type ResolvedDropTarget =
     | { kind: 'pin'; label: string }
     | { kind: 'unpin'; label: string }
     | { kind: 'group'; groupKey: string; logicalGroup: LogicalSessionGroup; label: string }
-    | { kind: 'ungroup'; label: string };
+    | { kind: 'ungroup'; label: string }
+    | { kind: 'folder'; group: UnifiedSidebarGroup; label: string };
   const draggingGroupedSession = signal(false);
   const hasMultipleComputers = () => {
     const fleet = props.fleet;
@@ -1118,9 +1132,31 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
   };
   const canDragEntry = (entry: UnifiedSessionEntry): boolean => {
-    if (entry.session.archived || entry.session.kind !== 'agent' || groupBusy()) return false;
+    if (
+      entry.session.archived ||
+      entry.session.kind !== 'agent' ||
+      groupBusy() ||
+      workspaceMoving()
+    ) {
+      return false;
+    }
     if (entry.isLocal) return !props.connectionLost();
     return !entry.mirrored && isFleetRootConnected(entry.ref.rootId);
+  };
+  const resolveFolderGroup = (
+    group: UnifiedSidebarGroup | undefined,
+  ): ResolvedDropTarget | null => {
+    if (
+      !group ||
+      group.pinned ||
+      group.logicalGroup ||
+      group.customGroup !== null ||
+      group.key.startsWith('time:') ||
+      group.key === 'ungrouped'
+    ) {
+      return null;
+    }
+    return { kind: 'folder', group, label: group.name };
   };
   const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
     if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
@@ -1137,19 +1173,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }
         : null;
     }
-    if (!sortByGroup()) return null;
+    if (data.kind === 'folder') {
+      if (!showProjectsSection()) return null;
+      return resolveFolderGroup(groupsById().get(data.groupKey));
+    }
     const enclosing = sessionGroupById().get(data.sessionId);
     if (!enclosing) return null;
     if (enclosing.pinned) return { kind: 'pin', label: tr('Pinned') };
-    if (enclosing.logicalGroup) {
-      return {
-        kind: 'group',
-        groupKey: enclosing.key,
-        logicalGroup: enclosing.logicalGroup,
-        label: enclosing.name,
-      };
+    if (sortByGroup()) {
+      if (enclosing.logicalGroup) {
+        return {
+          kind: 'group',
+          groupKey: enclosing.key,
+          logicalGroup: enclosing.logicalGroup,
+          label: enclosing.name,
+        };
+      }
+      if (enclosing.key === 'ungrouped') return { kind: 'ungroup', label: tr('Ungrouped') };
+      return null;
     }
-    if (enclosing.key === 'ungrouped') return { kind: 'ungroup', label: tr('Ungrouped') };
+    if (showProjectsSection()) {
+      return resolveFolderGroup(enclosing);
+    }
     return null;
   };
   const changeEntryPin = async (entry: UnifiedSessionEntry, kind: 'pin' | 'unpin') => {
@@ -1205,6 +1250,115 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }
     })();
   };
+  const moveRemoteEntryWorkspace = async (
+    entry: UnifiedSessionEntry,
+    path: string,
+    unpin: boolean,
+  ): Promise<boolean> => {
+    const scoped = await hostForRoot(entry.ref.rootId);
+    let workspaceChanged = false;
+    try {
+      const expectedRevision =
+        entry.session.revision ??
+        (await scoped.query('agent', 'observe', { sessionId: entry.ref.sessionId })).session
+          .revision;
+      const reply = await scoped.control('changeSessionWorkspace', {
+        sessionId: entry.ref.sessionId,
+        expectedRevision,
+        path,
+      });
+      const result: import('../../../../packages/plugin-sdk/src/index.js').ServiceMethods['agent']['changeSessionWorkspace']['output'] =
+        unwrapControlReceipt('changeSessionWorkspace', reply.reply);
+      if (result.kind === 'revision_conflict') {
+        props.fleet?.catalog.refresh();
+        throw new SessionRevisionConflict();
+      }
+      if (result.kind === 'rejected') {
+        switch (result.reason) {
+          case 'busy':
+            throw new UiError(
+              'Stop the current run and clear any queued messages before changing workspaces.',
+            );
+          case 'workspace_unavailable':
+            throw new UiError('The selected workspace is unavailable. Choose another folder.');
+          default:
+            throw new UiError(
+              'Could not change the workspace. Reopen the conversation and try again.',
+            );
+        }
+      }
+      workspaceChanged = true;
+      if (unpin && entry.session.pinned && alive) {
+        const observed = await scoped.query('agent', 'observe', {
+          sessionId: entry.ref.sessionId,
+        });
+        if (alive && observed.session.pinned) {
+          await performSessionAction(
+            async (method, input) =>
+              unwrapControlReceipt(method, (await scoped.control(method, input)).reply),
+            { kind: 'unpin', session: sessionActionTarget(observed.session) },
+          );
+        }
+      }
+      return true;
+    } finally {
+      if (workspaceChanged && alive) {
+        props.fleet?.catalog.refresh();
+      }
+    }
+  };
+  const runEntryWorkspaceMove = (entry: UnifiedSessionEntry, target: FolderDropTarget) => {
+    const showWorkspaceError = (reason: unknown) => {
+      const message = renderText(
+        errorText(reason, 'Could not change the workspace. Reopen the conversation and try again.'),
+      );
+      if (message) {
+        toast.show({
+          id: 'workbench.session-workspace-error',
+          tone: 'danger',
+          message,
+        });
+      }
+    };
+    const expandTarget = () => {
+      if (alive && collapsed().has(target.groupKey)) {
+        const next = new Set(collapsed());
+        next.delete(target.groupKey);
+        collapsed.set(next);
+      }
+    };
+    if (sessionBelongsToFolder(entry.session, target)) {
+      if (!entry.session.pinned) return;
+      void (async () => {
+        workspaceMoveCount.set(workspaceMoveCount() + 1);
+        try {
+          await changeEntryPin(entry, 'unpin');
+          expandTarget();
+        } catch (reason) {
+          showWorkspaceError(reason);
+        } finally {
+          if (alive) workspaceMoveCount.set(Math.max(0, workspaceMoveCount() - 1));
+        }
+      })();
+      return;
+    }
+    if (entry.isLocal && !props.changeSessionWorkspace) return;
+    void (async () => {
+      workspaceMoveCount.set(workspaceMoveCount() + 1);
+      try {
+        const moved = entry.isLocal
+          ? await props.changeSessionWorkspace!(sessionActionTarget(entry.session), target.path, {
+              unpin: entry.session.pinned,
+            })
+          : await moveRemoteEntryWorkspace(entry, target.path, entry.session.pinned);
+        if (moved) expandTarget();
+      } catch (reason) {
+        showWorkspaceError(reason);
+      } finally {
+        if (alive) workspaceMoveCount.set(Math.max(0, workspaceMoveCount() - 1));
+      }
+    })();
+  };
   const sessionDrop = createDropSession<UnifiedSessionEntry, SessionDropTarget>({
     canDrop: (entry, target) => {
       if (!canDragEntry(entry)) return false;
@@ -1221,13 +1375,29 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           );
         return entry.session.pinned || !alreadyInGroup;
       }
+      if (resolved.kind === 'folder') {
+        const folderTarget = folderDropTargetForRoot(
+          resolved.group,
+          entry.isLocal,
+          entry.ref.rootId,
+        );
+        if (!folderTarget) return false;
+        const canChangeWorkspace = entry.isLocal
+          ? Boolean(props.changeSessionWorkspace)
+          : !entry.mirrored && isFleetRootConnected(entry.ref.rootId);
+        return canDropSessionOnFolder(entry.session, folderTarget, canChangeWorkspace);
+      }
       return entry.session.pinned || Boolean(entry.session.groupId);
     },
     onHoverDwell: (target) => {
       const resolved = resolveDropTarget(target.data);
-      if (resolved?.kind !== 'group') return false;
-      const key = resolved.groupKey;
-      if (!collapsed().has(key)) return false;
+      const key =
+        resolved?.kind === 'group'
+          ? resolved.groupKey
+          : resolved?.kind === 'folder'
+            ? resolved.group.key
+            : null;
+      if (!key || !collapsed().has(key)) return false;
       const next = new Set(collapsed());
       next.delete(key);
       collapsed.set(next);
@@ -1255,6 +1425,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         );
         return;
       }
+      if (resolved.kind === 'folder') {
+        const folderTarget = folderDropTargetForRoot(
+          resolved.group,
+          entry.isLocal,
+          entry.ref.rootId,
+        );
+        if (folderTarget) runEntryWorkspaceMove(entry, folderTarget);
+        return;
+      }
       runEntryGroupAssignment(entry, null, null, entry.session.pinned);
     },
   });
@@ -1273,6 +1452,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const hoveredCustomGroupKey = () => {
     const resolved = activeResolvedDropTarget();
     return resolved?.kind === 'group' ? resolved.groupKey : null;
+  };
+  const hoveredFolderKey = () => {
+    const resolved = activeResolvedDropTarget();
+    return resolved?.kind === 'folder' ? resolved.group.key : null;
   };
   const hoveredUngrouped = () => activeResolvedDropTarget()?.kind === 'ungroup';
   const renderedSessionIds = computed(() =>
@@ -2769,8 +2952,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         withinLimit(group, all, projectSessionLimit(group), unreadIds()).length,
                     );
                   };
+                  const isCustomGroupFooter = Boolean(groupsById().get(groupKey)?.logicalGroup);
                   return (
-                    <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
+                    <View
+                      ref={sessionDrop.registerTarget(
+                        `drop:show-more:${groupKey}`,
+                        isCustomGroupFooter
+                          ? { kind: 'group', groupKey }
+                          : { kind: 'folder', groupKey },
+                        { priority: 15, clip: 'list' },
+                      )}
+                      onLayout={() => sessionDrop.invalidate()}
+                      style={{ flexDirection: 'row', height: navigationRowHeight() }}
+                    >
                       <Button
                         accessibilityLabel={tr(
                           open()
@@ -3174,17 +3368,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       canMarkRead() ||
                       canRename() ||
                       canRemove());
-                  const dropId = `drop:group:${group().key}`;
+                  const dropId = `drop:group:${initialGroup.key}`;
                   const groupDropHovered = () =>
-                    isDropTargetHovered(dropId) ||
-                    (pinned && activeResolvedDropTarget()?.kind === 'pin');
+                    pinned
+                      ? isDropTargetHovered(dropId) || activeResolvedDropTarget()?.kind === 'pin'
+                      : hoveredFolderKey() === group().key;
                   const row = (
                     <View
                       ref={sessionDrop.registerTarget(
                         dropId,
-                        { kind: pinned ? 'pin' : 'unpin' },
-                        { label: pinned ? tr('Pinned') : tr('Unpin'), priority: 10, clip: 'list' },
+                        pinned ? { kind: 'pin' } : { kind: 'folder', groupKey: initialGroup.key },
+                        {
+                          label: pinned ? tr('Pinned') : initialGroup.name,
+                          priority: pinned ? 10 : 20,
+                          clip: 'list',
+                        },
                       )}
+                      onLayout={() => sessionDrop.invalidate()}
                       style={{
                         flexDirection: 'row',
                         alignItems: hasHeaderComputer() ? 'flex-start' : 'center',

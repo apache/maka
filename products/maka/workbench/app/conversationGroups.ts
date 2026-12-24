@@ -480,3 +480,106 @@ export function groupWorkspace(
   const seed = group.sessions[0];
   return seed ? { kind: 'session', sessionId: seed } : null;
 }
+
+export type FolderDropTarget = {
+  groupKey: string;
+  projectId: string | null;
+  path: string;
+  label: string;
+};
+
+export type FolderDropCheckout = {
+  rootId: string;
+  path: string;
+  projectId: string | null;
+};
+
+/** Resolve a local sidebar folder group (registered project or path) to a workspace drop target. */
+export function folderDropTarget(
+  group: ConversationGroup<Pick<AgentProject, 'reference' | 'archived' | 'available' | 'path'>> & {
+    name: string;
+    remoteOnly?: boolean;
+  },
+): FolderDropTarget | null {
+  if (
+    group.remoteOnly ||
+    group.pinned ||
+    group.customGroup !== null ||
+    group.key.startsWith('time:') ||
+    group.key === 'ungrouped'
+  ) {
+    return null;
+  }
+  if (group.project) {
+    if (group.project.archived || !group.project.available || !group.project.path) return null;
+    return {
+      groupKey: group.key,
+      projectId: group.project.reference.id,
+      path: group.project.path,
+      label: group.name,
+    };
+  }
+  if (group.key.startsWith('path:') && group.path) {
+    return {
+      groupKey: group.key,
+      projectId: null,
+      path: group.path,
+      label: group.name,
+    };
+  }
+  return null;
+}
+
+/** Resolve a sidebar folder group to a workspace drop target for a local or remote root session. */
+export function folderDropTargetForRoot(
+  group: ConversationGroup<Pick<AgentProject, 'reference' | 'archived' | 'available' | 'path'>> & {
+    name: string;
+    remoteOnly?: boolean;
+    checkouts?: readonly FolderDropCheckout[];
+  },
+  isLocal: boolean,
+  rootId: string,
+): FolderDropTarget | null {
+  if (isLocal) return folderDropTarget(group);
+  if (
+    group.pinned ||
+    group.customGroup !== null ||
+    group.key.startsWith('time:') ||
+    group.key === 'ungrouped'
+  ) {
+    return null;
+  }
+  const checkout = group.checkouts?.find((item) => item.rootId === rootId && Boolean(item.path));
+  if (!checkout) return null;
+  return {
+    groupKey: group.key,
+    projectId: checkout.projectId,
+    path: checkout.path,
+    label: group.name,
+  };
+}
+
+export function sessionBelongsToFolder(
+  session: { workspace: { projectId?: string | null; path: string } },
+  target: Pick<FolderDropTarget, 'projectId' | 'path'>,
+): boolean {
+  if (target.projectId !== null) {
+    return (session.workspace.projectId ?? null) === target.projectId;
+  }
+  return session.workspace.path === target.path;
+}
+
+export function canDropSessionOnFolder(
+  session: {
+    archived?: boolean;
+    pinned: boolean;
+    kind?: string;
+    workspace: { projectId?: string | null; path: string };
+  },
+  target: Pick<FolderDropTarget, 'projectId' | 'path'>,
+  canChangeWorkspace: boolean,
+): boolean {
+  if (session.archived || session.kind === 'room') return false;
+  if (sessionBelongsToFolder(session, target)) return session.pinned;
+  return canChangeWorkspace;
+}

@@ -134,6 +134,7 @@ export const forkTitle = (title: string) => {
 
 const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
   changeSession: 'Update conversation',
+  changeSessionWorkspace: 'Choose workspace',
   fork: 'Fork conversation',
   metadata: 'Update conversation',
   setCompactionPrompt: 'Save compaction instructions',
