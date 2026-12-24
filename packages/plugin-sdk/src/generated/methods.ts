@@ -8412,6 +8412,7 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: {
         query?: string;
+        limit?: number | null;
       };
       output: Runtime.AgentModelsPage;
     };

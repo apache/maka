@@ -84,6 +84,7 @@ mount(() => {
   const backend = signal<ModelBackend | null>(null);
   const instance = signal<number | null>(null);
   const searches = signal<string[]>([]);
+  const passthroughKeys = signal<string[]>([]);
   const managed = signal(0);
   let serial = 0;
   let catalog = CHOICES;
@@ -107,6 +108,8 @@ mount(() => {
   cleanup(
     keymap.bind(
       {
+        left: () => passthroughKeys.set([...passthroughKeys(), 'left']),
+        right: () => passthroughKeys.set([...passthroughKeys(), 'right']),
         f6: () => {
           holdSaves = true;
         },
@@ -190,6 +193,7 @@ mount(() => {
     <HostProvider value={host}>
       <View style={{ flex: 1, justifyContent: 'flex-end', padding: 16, gap: 8 }}>
         <Text>{`Searches:${JSON.stringify(searches())}`}</Text>
+        <Text>{`Keys:${JSON.stringify(passthroughKeys())}`}</Text>
         <Text>{managed() > 0 ? `Managed:${managed()}` : 'Idle'}</Text>
         <Text>{backend() ? `Selected:${backendName(backend()!)}` : 'No selection'}</Text>
         <ModelSelect

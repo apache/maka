@@ -916,6 +916,7 @@ impl Handler for Agent {
                             owner
                                 .models_page(
                                     input.query.clone(),
+                                    input.limit,
                                     None,
                                     read,
                                     &context.scope().cancellation,
