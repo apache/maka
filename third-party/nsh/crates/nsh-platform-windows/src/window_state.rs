@@ -1066,6 +1066,21 @@ mod tests {
                 && (got.origin.y.0 - bounds.origin.y.0).abs() < 1.0,
             "shown at {got:?}, asked for {bounds:?}"
         );
+
+        crate::shell::request(hwnd, &nsh_core::desktop::WindowRequest::Hide);
+        set_placement(hwnd, WindowPlacement::new(WindowMode::Normal, bounds));
+        crate::shell::request(
+            hwnd,
+            &nsh_core::desktop::WindowRequest::SetContentSize {
+                width: None,
+                height: Some(px(120.0)),
+            },
+        );
+        assert!(hidden(hwnd));
+        window::show(hwnd);
+        let fitted = state(hwnd).unwrap();
+        assert!((fitted.content_bounds.size.height.0 - 120.0).abs() < 1.0);
+        assert!((fitted.bounds.origin.y.0 - 90.0).abs() < 1.0);
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
     }

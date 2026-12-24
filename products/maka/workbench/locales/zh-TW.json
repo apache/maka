@@ -2116,6 +2116,7 @@
   "No proxy password is stored. Choose Replace password and enter one.": "未儲存代理密碼。請選擇「取代密碼」並輸入密碼。",
   "No queued messages": "沒有排隊的訊息",
   "No quick tools to set up.": "沒有可設定的快速工具。",
+  "Shares one switch with {names}": "與{names}共用一個開關",
   "No references found for {symbol}.": "找不到 {symbol} 的參考。",
   "No relay connected": "未連線至中繼",
   "No results.": "沒有結果。",

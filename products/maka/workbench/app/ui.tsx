@@ -649,7 +649,7 @@ const alphaHex = (alpha: number) =>
     .toString(16)
     .padStart(2, '0');
 /** Whether the look in effect draws its states, lines and focus strongly. */
-const highContrast = () => {
+export const highContrast = () => {
   const value = platform.idiom === 'terminal' ? null : appearance.look();
   return !!value && lookChoice(value, 'contrast') === 'high';
 };
@@ -1195,6 +1195,8 @@ export function ActionButton(props: {
   icon?: Parameters<typeof Icon>[0]['name'];
   /** Shows only the icon; the label still names the button. */
   iconOnly?: boolean;
+  /** Optional base fill for `tone="default"` so hover/active layers match an overridden background. */
+  fill?: string;
   autoFocus?: boolean;
   style?: ViewStyle;
 }) {
@@ -1228,6 +1230,7 @@ export function ActionButton(props: {
         if (props.autoFocus) node.focus();
       }}
       surface={segment() ? 'bare' : primary() ? 'action' : quiet() ? 'quiet' : 'filled'}
+      fill={props.fill}
       pressScale={segment() ? 'none' : props.iconOnly ? 'icon' : 'default'}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       tooltip={
@@ -1264,7 +1267,11 @@ export function ActionButton(props: {
         justifyContent: 'center',
         flexShrink: 0,
         ...(props.loading && !terminal ? { cursor: 'progress' as const } : {}),
-        backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
+        backgroundColor: primaryFill()
+          ? C.action
+          : quiet()
+            ? undefined
+            : (props.fill ?? C.cardRaised),
         ...(primaryFill() ? controlShadow() : {}),
         // A segment's selected choice: the white key of a segmented control.
         ...(segment() ? raisedControlStyle() : {}),

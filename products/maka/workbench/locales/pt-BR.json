@@ -2116,6 +2116,7 @@
   "No proxy password is stored. Choose Replace password and enter one.": "Nenhuma senha de proxy salva. Escolha Substituir senha e digite uma.",
   "No queued messages": "Nenhuma mensagem na fila",
   "No quick tools to set up.": "Nenhuma ferramenta rápida para configurar.",
+  "Shares one switch with {names}": "Compartilha a mesma chave com {names}",
   "No references found for {symbol}.": "Nenhuma referência encontrada para {symbol}.",
   "No relay connected": "Nenhum relay conectado",
   "No results.": "Sem resultados.",

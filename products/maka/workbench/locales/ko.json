@@ -2116,6 +2116,7 @@
   "No proxy password is stored. Choose Replace password and enter one.": "저장된 프록시 비밀번호가 없습니다. 비밀번호 교체를 선택하고 비밀번호를 입력하세요.",
   "No queued messages": "대기열에 메시지 없음",
   "No quick tools to set up.": "설정할 빠른 도구가 없습니다.",
+  "Shares one switch with {names}": "{names}와(과) 스위치 공유",
   "No references found for {symbol}.": "{symbol}의 참조를 찾을 수 없습니다.",
   "No relay connected": "연결된 릴레이 없음",
   "No results.": "결과가 없습니다.",

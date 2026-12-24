@@ -36,6 +36,7 @@ import {
   SettingsRow,
   SettingsSearch,
   SettingsSection,
+  settingsSectionCardStyle,
   SettingsSelect,
   SettingsSwitch,
   type SettingsChoice,
@@ -54,14 +55,12 @@ import {
 import {
   Button,
   C,
-  bodyTextStyle,
   captionTextStyle,
   chartColors,
   fontSizes,
   fontWeights,
   quietFocusStyle,
   radius,
-  sheetStyle,
   stateLayer,
 } from './ui';
 
@@ -337,7 +336,7 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
       <SettingsAnchor id="storage">
         <View
           style={{
-            ...sheetStyle(12),
+            ...settingsSectionCardStyle(),
             padding: terminal ? 8 : 16,
             gap: terminal ? 8 : 14,
           }}
@@ -509,7 +508,7 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <Text
                         style={{
-                          ...bodyTextStyle,
+                          ...captionTextStyle,
                           fontWeight: fontWeights.medium,
                           color: cat().warning ? C.warning : C.text,
                         }}
@@ -655,7 +654,7 @@ function ConversationsDetail(props: { owner: StorageSettingsOwner }) {
       {/* Compact breakdown strip */}
       <View
         style={{
-          ...sheetStyle(12),
+          ...settingsSectionCardStyle(),
           paddingHorizontal: terminal ? 8 : 14,
           paddingVertical: terminal ? 6 : 10,
           flexDirection: 'row',
@@ -770,7 +769,7 @@ function ConversationsDetail(props: { owner: StorageSettingsOwner }) {
         <If
           when={page()!.items.length > 0}
           else={
-            <View style={{ ...sheetStyle(12), padding: 20, alignItems: 'center' }}>
+            <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
               <Text style={{ ...captionTextStyle, color: C.muted }}>
                 {tr('No matching conversations')}
               </Text>
@@ -819,7 +818,7 @@ function ConversationsDetail(props: { owner: StorageSettingsOwner }) {
                         <View style={{ alignItems: 'flex-end' }}>
                           <Text
                             style={{
-                              ...bodyTextStyle,
+                              ...captionTextStyle,
                               fontWeight: fontWeights.medium,
                               color: C.text,
                             }}
@@ -946,7 +945,7 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
         <If
           when={page()!.items.length > 0}
           else={
-            <View style={{ ...sheetStyle(12), padding: 20, alignItems: 'center' }}>
+            <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
               <Text style={{ ...captionTextStyle, color: C.muted }}>
                 {tr('No isolated workspaces on disk')}
               </Text>
@@ -1000,7 +999,7 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
                         </If>
                         <Text
                           style={{
-                            ...bodyTextStyle,
+                            ...captionTextStyle,
                             fontWeight: fontWeights.medium,
                             color: C.text,
                           }}
@@ -1057,7 +1056,7 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
         }
       >
         <If when={page()!.sharedStorage}>
-          <View style={{ ...sheetStyle(12), padding: 14 }}>
+          <View style={{ ...settingsSectionCardStyle(), padding: 14 }}>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
               {tr('Checkpoints are managed by shared storage and cannot be cleared locally.')}
             </Text>
@@ -1080,7 +1079,7 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                   <Text
                     style={{
-                      ...bodyTextStyle,
+                      ...captionTextStyle,
                       fontWeight: fontWeights.medium,
                       color: C.warning,
                     }}
@@ -1126,7 +1125,7 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
         <If
           when={page()!.sessions.length > 0}
           else={
-            <View style={{ ...sheetStyle(12), padding: 20, alignItems: 'center' }}>
+            <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
               <Text style={{ ...captionTextStyle, color: C.muted }}>
                 {tr('No session checkpoints stored')}
               </Text>
@@ -1170,7 +1169,7 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
                         <If when={!page()!.sharedStorage}>
                           <Text
                             style={{
-                              ...bodyTextStyle,
+                              ...captionTextStyle,
                               fontWeight: fontWeights.medium,
                               color: C.text,
                             }}
@@ -1214,7 +1213,7 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Full-text search indexes')}
           description={tr('Derived recall, memory and room search tables')}
           trailing={
-            <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+            <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
               {details().dbstatPending && details().searchIndexBytes === 0
                 ? '…'
                 : formatStorageBytes(details().searchIndexBytes)}
@@ -1227,7 +1226,7 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
             count: details().memoryEntryCount,
           })}
           trailing={
-            <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+            <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
               {details().dbstatPending && details().memoryBytes === 0
                 ? '…'
                 : formatStorageBytes(details().memoryBytes)}
@@ -1314,7 +1313,7 @@ function PluginsDetail(props: { owner: StorageSettingsOwner; runtime?: UiRuntime
       <If
         when={plugins().length > 0}
         else={
-          <View style={{ ...sheetStyle(12), padding: 20, alignItems: 'center' }}>
+          <View style={{ ...settingsSectionCardStyle(), padding: 20, alignItems: 'center' }}>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
               {tr('No plugin storage found')}
             </Text>
@@ -1370,7 +1369,7 @@ function PluginsDetail(props: { owner: StorageSettingsOwner; runtime?: UiRuntime
                       </If>
                       <Text
                         style={{
-                          ...bodyTextStyle,
+                          ...captionTextStyle,
                           fontWeight: fontWeights.medium,
                           color: item().orphaned ? C.warning : C.text,
                         }}
@@ -1424,7 +1423,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           })}
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
                 {formatStorageBytes(dbReclaimable())}
               </Text>
               <SettingsButton
@@ -1444,7 +1443,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           }
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
                 {formatStorageBytes(details().updatesCacheBytes)}
               </Text>
               <SettingsButton
@@ -1464,7 +1463,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           }
           trailing={
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+              <Text style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
                 {formatStorageBytes(details().hostLogsBytes)}
               </Text>
               <SettingsButton
@@ -1483,7 +1482,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Configuration & credentials')}
           description={tr('Settings, model connections & vault')}
           trailing={
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
               {formatStorageBytes(details().configBytes)}
             </Text>
           }
@@ -1492,7 +1491,7 @@ function SystemDetail(props: { owner: StorageSettingsOwner }) {
           label={tr('Local drafts & client state')}
           description={tr('Unsent messages, recent workspaces & window state')}
           trailing={
-            <Text style={{ ...bodyTextStyle, color: C.secondary }}>
+            <Text style={{ ...captionTextStyle, color: C.secondary }}>
               {formatStorageBytes(details().clientStateBytes)}
             </Text>
           }

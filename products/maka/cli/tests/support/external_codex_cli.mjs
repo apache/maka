@@ -23,12 +23,19 @@ import { spawn } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { text } from 'node:stream/consumers';
 import { randomUUID } from 'node:crypto';
 
 const args = process.argv.slice(2);
 if (args.length === 1 && args[0] === 'update') {
-  if (process.env.FAKE_AGY_UPDATE_LOG)
+  if (process.env.FAKE_AGY_UPDATE_LOG) {
+    if (await text(process.stdin)) throw Error('Unexpected agy update input');
+    if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE === 'true')
+      throw Error('The agy update process inherited the ACP disable flag');
     await writeFile(process.env.FAKE_AGY_UPDATE_LOG, 'update\n', { flag: 'a' });
+    process.stderr.write('Installation is read-only\n');
+    process.exit(1);
+  }
   process.exit(0);
 }
 const antigravity =
@@ -40,8 +47,8 @@ if (!antigravity && args.join(' ') !== 'app-server --listen stdio://')
 if (antigravity && !process.env.FAKE_ACP_WORKER) {
   if (realpathSync(process.cwd()) === realpathSync(process.env.TMPDIR))
     throw Error('Expected the agy front not to start in its per-run temporary directory');
-  if (process.platform === 'win32' && process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true')
-    throw Error('Expected the Windows agy front to disable auto-updates by default');
+  if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== 'true')
+    throw Error('Expected the agy front to disable auto-updates');
   const sessions = new Map();
   const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
   for await (const line of createInterface({ input: process.stdin })) {

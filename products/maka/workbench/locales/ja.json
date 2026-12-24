@@ -2116,6 +2116,7 @@
   "No proxy password is stored. Choose Replace password and enter one.": "プロキシのパスワードは保存されていません。「パスワードを置き換える」を選択して入力してください。",
   "No queued messages": "キュー内のメッセージはありません",
   "No quick tools to set up.": "設定できるクイックツールはありません。",
+  "Shares one switch with {names}": "{names}と共通のスイッチ",
   "No references found for {symbol}.": "{symbol} の参照が見つかりません。",
   "No relay connected": "リレー未接続",
   "No results.": "結果がありません。",
