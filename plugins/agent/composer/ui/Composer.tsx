@@ -1063,10 +1063,11 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             <View
                               style={{
                                 flexDirection: 'row',
+                                flexWrap: 'wrap',
                                 alignItems: 'center',
                                 gap: isTerminal ? 8 : 6,
                                 paddingLeft: isTerminal ? 8 : 10,
-                                paddingRight: isTerminal ? 4 : 4,
+                                paddingRight: 4,
                                 paddingVertical: isTerminal ? 0 : 4,
                                 borderRadius: radius(isTerminal ? 4 : 10),
                                 backgroundColor: isTerminal ? C.background : C.card,
@@ -1074,73 +1075,101 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                 borderColor: pickerFocused() ? C.accent : C.lineSoft,
                               }}
                             >
-                              <Icon name="paperclip" size={isTerminal ? 16 : 14} color={C.muted} />
-                              <Input
-                                accessibilityLabel={tr('Attachment path')}
-                                placeholder={tr('Absolute file path…')}
-                                onFocus={() => pickerFocused.set(true)}
-                                onBlur={() => pickerFocused.set(false)}
+                              <View
                                 style={{
-                                  ...captionTextStyle,
-                                  ...(isTouchIdiom() ? { fontSize: 16, lineHeight: 22 } : {}),
-                                  flex: 1,
-                                  minWidth: 0,
-                                  height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
-                                  color: C.text,
-                                  placeholderColor: C.muted,
-                                }}
-                                autoFocus={!isTouchIdiom()}
-                                value={path()}
-                                onChange={({ value }) => path.set(value)}
-                                onSubmit={() => {
-                                  if (path().trim())
-                                    local?.intake({ kind: 'files', paths: [path().trim()] });
-                                }}
-                              />
-                              <Button
-                                surface={path().trim() ? 'action' : 'quiet'}
-                                accessibilityLabel={tr('Upload selected file')}
-                                disabled={!path().trim()}
-                                onPress={() => {
-                                  if (path().trim())
-                                    local?.intake({ kind: 'files', paths: [path().trim()] });
-                                }}
-                                style={{
-                                  height: isTerminal ? 16 : isTouchIdiom() ? 30 : 26,
-                                  paddingHorizontal: isTerminal ? 8 : 10,
-                                  borderRadius: radius(isTerminal ? 4 : PILL),
+                                  flexDirection: 'row',
                                   alignItems: 'center',
-                                  justifyContent: 'center',
-                                  flexShrink: 0,
-                                  ...(path().trim() ? { backgroundColor: C.action } : {}),
+                                  gap: isTerminal ? 8 : 6,
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: isTerminal ? 120 : 140,
+                                  minWidth: 0,
                                 }}
                               >
-                                <Text
+                                <Icon
+                                  name="paperclip"
+                                  size={isTerminal ? 16 : 14}
+                                  color={C.muted}
+                                />
+                                <Input
+                                  accessibilityLabel={tr('Attachment path')}
+                                  placeholder={tr('Absolute file path…')}
+                                  onFocus={() => pickerFocused.set(true)}
+                                  onBlur={() => pickerFocused.set(false)}
                                   style={{
-                                    fontSize: fontSizes.small,
-                                    lineHeight: 16,
-                                    fontWeight: fontWeights.medium,
-                                    color: path().trim() ? C.onAction : C.muted,
+                                    ...captionTextStyle,
+                                    ...(isTouchIdiom() ? { fontSize: 16, lineHeight: 22 } : {}),
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
+                                    color: C.text,
+                                    placeholderColor: C.muted,
+                                  }}
+                                  autoFocus={!isTouchIdiom()}
+                                  value={path()}
+                                  onChange={({ value }) => path.set(value)}
+                                  onSubmit={() => {
+                                    if (path().trim())
+                                      local?.intake({ kind: 'files', paths: [path().trim()] });
+                                  }}
+                                />
+                              </View>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  marginLeft: 'auto',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <Button
+                                  surface="subtle"
+                                  accessibilityLabel={tr('Upload selected file')}
+                                  tooltip={textTooltip(() => tr('Upload selected file'))}
+                                  disabled={!path().trim()}
+                                  onPress={() => {
+                                    if (path().trim())
+                                      local?.intake({ kind: 'files', paths: [path().trim()] });
+                                  }}
+                                  style={{
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
+                                    paddingHorizontal: isTerminal ? 8 : 10,
+                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    borderWidth: lineWidth(),
+                                    borderColor: path().trim() ? C.line : C.lineSoft,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0,
                                   }}
                                 >
-                                  {tr('Upload selected file')}
-                                </Text>
-                              </Button>
-                              <Button
-                                accessibilityLabel={tr('Close attachment picker')}
-                                tooltip={textTooltip(() => tr('Close picker'))}
-                                onPress={() => local?.openPicker(false)}
-                                style={{
-                                  width: isTerminal ? 24 : isTouchIdiom() ? 30 : 24,
-                                  height: isTerminal ? 16 : isTouchIdiom() ? 30 : 24,
-                                  borderRadius: radius(isTerminal ? 4 : PILL),
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  flexShrink: 0,
-                                }}
-                              >
-                                <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
-                              </Button>
+                                  <Text
+                                    style={{
+                                      fontSize: fontSizes.small,
+                                      lineHeight: 16,
+                                      fontWeight: fontWeights.medium,
+                                      color: path().trim() ? C.text : C.muted,
+                                    }}
+                                  >
+                                    {tr('Upload selected file')}
+                                  </Text>
+                                </Button>
+                                <Button
+                                  accessibilityLabel={tr('Close attachment picker')}
+                                  tooltip={textTooltip(() => tr('Close picker'))}
+                                  onPress={() => local?.openPicker(false)}
+                                  style={{
+                                    width: isTerminal ? 24 : isTouchIdiom() ? 32 : 24,
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 24,
+                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
+                                </Button>
+                              </View>
                             </View>
                           );
                         })()}

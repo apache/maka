@@ -31,6 +31,7 @@ use nsh_core::{
     JsonValue,
     element::{self, Arg, JsHost, JsIn, JsOwned, JsValue, PropError, Ret, TsTypes},
     image::loader::MAX_BYTES,
+    platform::Idiom,
 };
 use std::{io::Write, rc::Rc, sync::Arc};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -402,6 +403,16 @@ pub(super) fn AttachmentPicker(
             });
         });
     });
+    let idiom = element::idiom();
+    let is_terminal = matches!(idiom, Idiom::Terminal);
+    let is_touch = matches!(idiom, Idiom::Phone | Idiom::Pad);
+    let control_height = if is_terminal {
+        16.0
+    } else if is_touch {
+        32.0
+    } else {
+        26.0
+    };
     view()
         .inline_style(move || element::Style::from(props.text_style.get()))
         .child(when(props.visible, move || {
@@ -409,6 +420,7 @@ pub(super) fn AttachmentPicker(
             let click = begin.clone();
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .w_full()
                 .min_w_0()
@@ -418,7 +430,7 @@ pub(super) fn AttachmentPicker(
                         .value(path)
                         .placeholder(move || props.path_placeholder.get())
                         .label(move || props.path_label.get())
-                        .auto_focus(true)
+                        .auto_focus(!is_touch)
                         .readonly(move || busy.get() || props.disabled.get())
                         .on_change(move |value: &str| path.set(value.to_owned()))
                         .on_submit(move |value: &str| {
@@ -426,8 +438,8 @@ pub(super) fn AttachmentPicker(
                             submit();
                         })
                         .flex_1()
-                        .min_w_0()
-                        .h(px(26.0))
+                        .min_w(px(if is_terminal { 96.0 } else { 110.0 }))
+                        .h(px(control_height))
                         .px_1(),
                 )
                 .child(
@@ -453,13 +465,13 @@ pub(super) fn AttachmentPicker(
                         }
                     }))
                     .flex_none()
-                    .h(px(26.0))
-                    .px_3()
+                    .h(px(control_height))
+                    .px(px(if is_terminal { 8.0 } else { 10.0 }))
                     .items_center()
                     .justify_center()
                     .border_1()
                     .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                    .rounded_full(),
+                    .rounded(px(if is_terminal { 4.0 } else { 9999.0 })),
                 )
         }))
 }

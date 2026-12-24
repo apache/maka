@@ -64,6 +64,7 @@ import {
   lineWidth,
   motion,
   PILL,
+  quietFocusStyle,
   radius,
   textTooltip,
 } from './ui';
@@ -99,7 +100,7 @@ const size = (bytes: number) =>
     : bytes < 1024 * 1024
       ? `${Math.ceil(bytes / 1024)} KB`
       : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-const tileHeight = () => (isTouchIdiom() ? 56 : 52);
+const tileHeight = () => (platform.idiom === 'terminal' ? 48 : isTouchIdiom() ? 56 : 52);
 const thumbBox = () => ({ width: tileHeight(), height: tileHeight() });
 const thumbBadgeSize = () => (platform.idiom === 'terminal' ? 24 : isTouchIdiom() ? 24 : 18);
 const thumbCornerInset = () => (platform.idiom === 'terminal' ? 0 : 5);
@@ -222,7 +223,7 @@ function FileTile(props: {
           justifyContent: 'center',
           flexShrink: 0,
         }}
-        focusVisibleStyle={{ borderWidth: 1, borderColor: C.accent }}
+        focusVisibleStyle={quietFocusStyle()}
       >
         <Icon name="close" size={platform.idiom === 'terminal' ? 16 : 12} color={C.muted} />
       </Button>
@@ -254,7 +255,7 @@ function FileTile(props: {
           }}
           hoverStyle={{ opacity: 0.85 }}
           activeStyle={{ opacity: 0.72 }}
-          focusVisibleStyle={{ borderRadius: radius(6), borderWidth: 1, borderColor: C.accent }}
+          focusVisibleStyle={quietFocusStyle()}
         >
           {body()}
         </Button>
@@ -471,7 +472,11 @@ export function StagedAttachments(props: {
                         fill={C.floating}
                         focusVisibleStyle={{ borderColor: C.accent }}
                       >
-                        <Icon name="close" size={10} color={C.secondary} />
+                        <Icon
+                          name="close"
+                          size={platform.idiom === 'terminal' ? 16 : 10}
+                          color={C.secondary}
+                        />
                       </Button>
                     </View>
                     <If when={viewing() && loaded()}>
@@ -502,36 +507,45 @@ export function DraftAttachments(props: {
   const owner = props.draft;
   const Picker = owner.renderPicker;
   const strip = useAttachmentStripMotion(owner.files);
+  const isWeb = platform.os === 'web';
+  const isTerminal = platform.idiom === 'terminal';
+  const hasFooter = () =>
+    owner.rows().length > 0 || Boolean(owner.notice()) || Boolean(owner.error());
   return (
     <View>
       {/* Keep this native owner mounted. Hiding only closes its private picker;
         the original selected path and in-flight resource retain their owner. */}
       <View
+        class={owner.picker() && !isWeb ? `focus-within:border-[${C.accent}]` : undefined}
         style={
           owner.picker()
-            ? {
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 6,
-                paddingLeft: 10,
-                paddingRight: 4,
-                paddingVertical: 4,
-                borderRadius: radius(10),
-                backgroundColor: C.card,
-                borderWidth: lineWidth(),
-                borderColor: C.lineSoft,
-                marginBottom:
-                  strip.open() || owner.rows().length > 0 || owner.notice() || owner.error()
-                    ? 6
-                    : 0,
-              }
+            ? isWeb
+              ? {
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                  marginBottom: strip.open() || hasFooter() ? 6 : 0,
+                }
+              : {
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: isTerminal ? 8 : 6,
+                  paddingLeft: isTerminal ? 8 : 10,
+                  paddingRight: 4,
+                  paddingVertical: isTerminal ? 0 : 4,
+                  borderRadius: radius(isTerminal ? 4 : 10),
+                  backgroundColor: isTerminal ? C.background : C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: C.lineSoft,
+                  marginBottom: strip.open() || hasFooter() ? 6 : 0,
+                }
             : {}
         }
       >
-        <If when={owner.picker()}>
-          <Icon name="paperclip" size={14} color={C.muted} />
+        <If when={owner.picker() && !isWeb}>
+          <Icon name="paperclip" size={isTerminal ? 16 : 14} color={C.muted} />
         </If>
-        <View style={owner.picker() ? { flex: 1, minWidth: 0 } : {}}>
+        <View style={owner.picker() && !isWeb ? { flex: 1, minWidth: 0 } : {}}>
           <Picker
             pathLabel={tr('Attachment path')}
             pathPlaceholder={tr('Absolute file path…')}
@@ -547,15 +561,15 @@ export function DraftAttachments(props: {
             tooltip={textTooltip(() => tr('Close picker'))}
             onPress={inputAction(owner.open, { owner: owner.sessionId, value: false })}
             style={{
-              width: isTouchIdiom() ? 30 : 24,
-              height: isTouchIdiom() ? 30 : 24,
-              borderRadius: radius(PILL),
+              width: isTerminal ? 24 : isTouchIdiom() ? 32 : 24,
+              height: isTerminal ? 16 : isTouchIdiom() ? 32 : 24,
+              borderRadius: radius(isTerminal ? 4 : PILL),
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
             }}
           >
-            <Icon name="close" size={13} color={C.muted} />
+            <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
           </Button>
         </If>
       </View>
@@ -664,7 +678,11 @@ export function DraftAttachments(props: {
                           fill={C.floating}
                           focusVisibleStyle={{ borderColor: C.accent }}
                         >
-                          <Icon name="close" size={10} color={C.secondary} />
+                          <Icon
+                            name="close"
+                            size={platform.idiom === 'terminal' ? 16 : 10}
+                            color={C.secondary}
+                          />
                         </Button>
                       </View>
                     </If>
@@ -675,98 +693,104 @@ export function DraftAttachments(props: {
           </View>
         </Scroll>
       </Presence>
-      <Each of={owner.rows()} key={(row) => row.id}>
-        {(row) => (
-          <View
-            style={{
-              backgroundColor: C.surface,
-              borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              borderRadius: radius(8),
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              gap: 4,
-            }}
-          >
-            <View
-              style={{
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-              }}
-            >
-              <Text
-                style={[
-                  {
-                    fontSize: fontSizes.small,
-                    lineHeight: 16,
-                    fontWeight: fontWeights.medium,
-                    color: C.text,
-                    flexGrow: 1,
-                    flexShrink: 1,
-                    minWidth: 120,
-                  },
-                  { userSelect: 'text', numberOfLines: 1, textOverflow: 'ellipsis' },
-                ]}
-              >
-                {row().name}
-              </Text>
-              <Text
+      <If when={hasFooter()}>
+        <View style={{ gap: 6 }}>
+          <Each of={owner.rows()} key={(row) => row.id}>
+            {(row) => (
+              <View
                 style={{
-                  fontSize: fontSizes.caption,
-                  lineHeight: 16,
-                  flexShrink: 0,
-                  color:
-                    row().kind === 'failed'
-                      ? C.danger
-                      : row().kind === 'unknown'
-                        ? C.warning
-                        : C.muted,
+                  backgroundColor: C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: C.lineSoft,
+                  borderRadius: radius(8),
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  gap: 4,
                 }}
               >
-                {row().kind === 'reading'
-                  ? tr('Reading selected file…')
-                  : row().kind === 'uploading'
-                    ? tr('Confirming upload…')
-                    : row().kind === 'unknown'
-                      ? tr('Checking upload status…')
-                      : tr('Upload failed')}
-              </Text>
-            </View>
-            <If when={row().error}>
-              <Text
-                style={[
-                  { fontSize: fontSizes.caption, lineHeight: 16, color: C.danger },
-                  { userSelect: 'text' },
-                ]}
-              >
-                {row().error!}
-              </Text>
-            </If>
-            <If when={row().kind === 'failed'}>
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                <Button
-                  accessibilityLabel={tr('Remove failed attachment {name}', { name: row().name })}
-                  onPress={inputAction(owner.remove, {
-                    owner: owner.sessionId,
-                    id: row().id,
-                  })}
-                  style={controlStyle()}
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
                 >
-                  <Text style={{ color: C.muted }}>{tr('Remove')}</Text>
-                </Button>
+                  <Text
+                    style={[
+                      {
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        fontWeight: fontWeights.medium,
+                        color: C.text,
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        minWidth: 120,
+                      },
+                      { userSelect: 'text', numberOfLines: 1, textOverflow: 'ellipsis' },
+                    ]}
+                  >
+                    {row().name}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.caption,
+                      lineHeight: 16,
+                      flexShrink: 0,
+                      color:
+                        row().kind === 'failed'
+                          ? C.danger
+                          : row().kind === 'unknown'
+                            ? C.warning
+                            : C.muted,
+                    }}
+                  >
+                    {row().kind === 'reading'
+                      ? tr('Reading selected file…')
+                      : row().kind === 'uploading'
+                        ? tr('Confirming upload…')
+                        : row().kind === 'unknown'
+                          ? tr('Checking upload status…')
+                          : tr('Upload failed')}
+                  </Text>
+                </View>
+                <If when={row().error}>
+                  <Text
+                    style={[
+                      { fontSize: fontSizes.caption, lineHeight: 16, color: C.danger },
+                      { userSelect: 'text' },
+                    ]}
+                  >
+                    {row().error!}
+                  </Text>
+                </If>
+                <If when={row().kind === 'failed'}>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <Button
+                      accessibilityLabel={tr('Remove failed attachment {name}', {
+                        name: row().name,
+                      })}
+                      onPress={inputAction(owner.remove, {
+                        owner: owner.sessionId,
+                        id: row().id,
+                      })}
+                      style={controlStyle()}
+                    >
+                      <Text style={{ color: C.muted }}>{tr('Remove')}</Text>
+                    </Button>
+                  </View>
+                </If>
               </View>
-            </If>
-          </View>
-        )}
-      </Each>
-      <If when={owner.notice()}>
-        <Text style={{ ...captionTextStyle, color: C.warning }}>{owner.notice()}</Text>
-      </If>
-      <If when={owner.error()}>
-        <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{owner.error()}</Text>
+            )}
+          </Each>
+          <If when={owner.notice()}>
+            <Text style={{ ...captionTextStyle, color: C.warning }}>{owner.notice()}</Text>
+          </If>
+          <If when={owner.error()}>
+            <Text style={[{ color: C.danger }, { userSelect: 'text' }]}>{owner.error()}</Text>
+          </If>
+        </View>
       </If>
     </View>
   );
