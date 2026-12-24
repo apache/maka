@@ -39,8 +39,6 @@ pub(super) enum OriginalScope {
         driver: Option<Arc<driver::NativeDriver>>,
         cells: Option<Arc<driver_cells::RunCells>>,
         effects: WorkEffects,
-        state: maka_agent_state::Store,
-        pending: Option<Box<maka_agent_engine::PendingPublication>>,
     },
     Preparation(Option<Box<driver_model::DriverModel>>),
 }
@@ -220,9 +218,8 @@ impl OriginalScope {
             Self::Driver {
                 driver: None,
                 cells: None,
-                pending: None,
-                ..
-            } => true,
+                effects,
+            } => effects.has_pending(),
             Self::Preparation(Some(model)) => model.is_cleanup_unrecoverable(),
             Self::Preparation(None) => true,
             _ => false,
@@ -234,12 +231,7 @@ impl OriginalScope {
                 driver,
                 cells,
                 effects,
-                state,
-                pending,
             } => {
-                if let Some(pending) = pending {
-                    pending.reconcile(state).await?;
-                }
                 let probe = match (driver, cells) {
                     (Some(driver), _) => driver.probe_original_cleanup().await?,
                     (None, Some(cells)) => {
@@ -254,23 +246,16 @@ impl OriginalScope {
                             driver::CleanupProbe::Unconfirmed
                         }
                     }
-                    (None, None) => {
-                        if pending.is_some() {
-                            driver::CleanupProbe::Confirmed
-                        } else {
-                            driver::CleanupProbe::Unconfirmed
-                        }
-                    }
+                    (None, None) => driver::CleanupProbe::Confirmed,
                 };
                 Ok(match probe {
                     driver::CleanupProbe::Confirmed if !effects.has_pending() => {
                         driver::CleanupProbe::Confirmed
                     }
                     driver::CleanupProbe::WorkersPending
-                        if pending.is_none()
-                            && driver
-                                .as_ref()
-                                .is_some_and(|driver| driver.is_clean_executor_backend()) =>
+                        if driver
+                            .as_ref()
+                            .is_some_and(|driver| driver.is_clean_executor_backend()) =>
                     {
                         driver::CleanupProbe::WorkersPending
                     }

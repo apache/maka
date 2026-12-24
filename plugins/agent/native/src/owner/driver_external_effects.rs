@@ -84,12 +84,54 @@ pub(super) struct NativeExternalEffects {
     finishes_turn: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchClaim {
+    Initial,
+    Resubmission,
+    Exhausted,
+}
+#[derive(Default)]
+struct BatchRetry {
+    uncertain: bool,
+    resubmitted: bool,
+    cause: Option<Arc<StoreError>>,
+}
+impl BatchRetry {
+    fn claim(&mut self) -> BatchClaim {
+        if !self.uncertain {
+            self.uncertain = true;
+            return BatchClaim::Initial;
+        }
+        if self.resubmitted {
+            return BatchClaim::Exhausted;
+        }
+        self.resubmitted = true;
+        BatchClaim::Resubmission
+    }
+    fn settle(&mut self, claim: BatchClaim, committed: bool, cause: Option<Arc<StoreError>>) {
+        if committed {
+            self.uncertain = true;
+            self.resubmitted = true;
+        } else if let Some(cause) = cause {
+            self.cause = Some(cause);
+        } else if claim == BatchClaim::Initial && !self.resubmitted {
+            self.uncertain = false;
+        }
+    }
+    fn unresolved(&self) -> StoreError {
+        match &self.cause {
+            Some(cause) => StoreError::Shared(cause.clone()),
+            None => StoreError::OperationUnknown,
+        }
+    }
+}
 struct RetainedBatch {
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     artifacts: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
     admission: bool,
     acknowledged: std::sync::atomic::AtomicBool,
+    retry: Mutex<BatchRetry>,
 }
 struct OwnedReader {
     request: Arc<maka_host_runtime::application::NativeRequest>,
@@ -707,6 +749,17 @@ impl NativeExternalEffects {
             if batch.admission {
                 return Ok(());
             }
+            let claim = {
+                let mut retry = batch
+                    .retry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let claim = retry.claim();
+                if claim == BatchClaim::Exhausted {
+                    return Err(persistence(retry.unresolved()));
+                }
+                claim
+            };
             match self
                 .state
                 .observe_artifacts(
@@ -718,6 +771,11 @@ impl NativeExternalEffects {
                 .await
             {
                 Ok(_) => {
+                    batch
+                        .retry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .settle(claim, true, None);
                     batch.acknowledged.store(true, Ordering::SeqCst);
                     return Ok(());
                 }
@@ -725,8 +783,23 @@ impl NativeExternalEffects {
                     if matches!(
                         error.underlying(),
                         StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                    ) => {}
-                Err(error) => return Err(persistence(error)),
+                    ) =>
+                {
+                    let cause = Arc::new(error);
+                    batch
+                        .retry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .settle(claim, false, Some(cause));
+                }
+                Err(error) => {
+                    batch
+                        .retry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .settle(claim, false, None);
+                    return Err(persistence(error));
+                }
             }
         }
     }
@@ -752,6 +825,7 @@ impl NativeExternalEffects {
             artifacts: artifacts.to_vec(),
             admission,
             acknowledged: std::sync::atomic::AtomicBool::new(false),
+            retry: Mutex::new(BatchRetry::default()),
         });
         self.retained
             .lock()

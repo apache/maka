@@ -242,6 +242,7 @@ impl Engine {
                     .collect(),
                 contents,
                 steering: None,
+                resubmission: Arc::default(),
             };
             match self
                 .store

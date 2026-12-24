@@ -209,6 +209,8 @@ struct Runs {
     failed_frontiers: BTreeMap<String, (maka_agent_facts::durable::RunId, u64)>,
     /// Original execution custody retained after its worker has ended.
     retained_cleanup: BTreeMap<String, Vec<Arc<driver_cleanup::RetainedScope>>>,
+    /// Original cleanup publications whose commit outcome is still unresolved.
+    pending_cleanup: BTreeMap<String, Vec<Arc<maka_agent_engine::PendingPublication>>>,
 }
 impl Runs {
     fn busy(&self, session: &str) -> bool {
@@ -216,6 +218,7 @@ impl Runs {
             || self.preparing.contains_key(session)
             || self.finishing.contains_key(session)
             || self.retained_cleanup.contains_key(session)
+            || self.pending_cleanup.contains_key(session)
     }
 }
 struct AgentCaller {
@@ -1967,11 +1970,8 @@ impl Owner {
         if !runs.controls.is_empty()
             || !runs.preparing.is_empty()
             || !runs.finishing.is_empty()
-            || runs
-                .retained_cleanup
-                .values()
-                .flatten()
-                .any(|scope| scope.is_pending())
+            || !runs.retained_cleanup.is_empty()
+            || !runs.pending_cleanup.is_empty()
             || !self.workers.is_empty()
             || !self.cleanup_workers.is_empty()
             || self.auxiliary.resources.has_pending()
@@ -2027,6 +2027,7 @@ impl Owner {
                     "Agent configuration store cleanup failed");
             }
             owner.try_confirm_retained_scopes().await;
+            let _ = owner.reconcile_pending_cleanup().await;
             let component_result = projects
                 .and(mcp)
                 .and(scheduler)
@@ -2039,6 +2040,7 @@ impl Owner {
             let runs = owner.runs.lock().await;
             let preparing_pending = !runs.preparing.is_empty();
             let retained_pending = !runs.retained_cleanup.is_empty();
+            let cleanup_pending = !runs.pending_cleanup.is_empty();
             let observer_exited = runs
                 .retained_cleanup
                 .values()
@@ -2047,14 +2049,14 @@ impl Owner {
             drop(runs);
             if component_result.is_ok()
                 && !preparing_pending
-                && retained_pending
+                && (retained_pending || cleanup_pending)
                 && !observer_exited
             {
                 owner
                     .recoverable_close
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            if retained_pending || preparing_pending {
+            if retained_pending || preparing_pending || cleanup_pending {
                 return Err("agent_cleanup_unconfirmed".into());
             }
             component_result
@@ -2072,9 +2074,13 @@ impl Owner {
             let mut changes = owner.physical_changes();
             loop {
                 changes.borrow_and_update();
+                let _ = owner.reconcile_pending_cleanup().await;
                 {
                     let runs = owner.runs.lock().await;
-                    if runs.retained_cleanup.is_empty() && runs.preparing.is_empty() {
+                    if runs.retained_cleanup.is_empty()
+                        && runs.preparing.is_empty()
+                        && runs.pending_cleanup.is_empty()
+                    {
                         return Ok(());
                     }
                     if !runs.preparing.is_empty()

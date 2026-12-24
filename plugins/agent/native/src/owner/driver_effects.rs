@@ -70,6 +70,48 @@ enum PhysicalCleanup {
     Unobservable,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchClaim {
+    Initial,
+    Resubmission,
+    Exhausted,
+}
+#[derive(Default)]
+struct BatchRetry {
+    uncertain: bool,
+    resubmitted: bool,
+    cause: Option<Arc<StoreError>>,
+}
+impl BatchRetry {
+    fn claim(&mut self) -> BatchClaim {
+        if !self.uncertain {
+            self.uncertain = true;
+            return BatchClaim::Initial;
+        }
+        if self.resubmitted {
+            return BatchClaim::Exhausted;
+        }
+        self.resubmitted = true;
+        BatchClaim::Resubmission
+    }
+    fn settle(&mut self, claim: BatchClaim, committed: bool, cause: Option<Arc<StoreError>>) {
+        if committed {
+            self.uncertain = true;
+            self.resubmitted = true;
+        } else if let Some(cause) = cause {
+            self.cause = Some(cause);
+        } else if claim == BatchClaim::Initial && !self.resubmitted {
+            self.uncertain = false;
+        }
+    }
+    fn unresolved(&self) -> StoreError {
+        match &self.cause {
+            Some(cause) => StoreError::Shared(cause.clone()),
+            None => StoreError::OperationUnknown,
+        }
+    }
+}
+
 struct OriginalBatch {
     // The final observation change is the result or observation acknowledged to the driver.
     changes: Vec<Change>,
@@ -82,6 +124,7 @@ struct OriginalBatch {
     accepted: Option<(Change, ContentBlob)>,
     coalesce_accepted: std::sync::atomic::AtomicBool,
     attempted: std::sync::atomic::AtomicBool,
+    retry: std::sync::Mutex<BatchRetry>,
     local: Option<super::LocalCompletion>,
 }
 impl OriginalBatch {
@@ -134,6 +177,7 @@ impl OriginalBatch {
             accepted: None,
             coalesce_accepted: std::sync::atomic::AtomicBool::new(false),
             attempted: std::sync::atomic::AtomicBool::new(false),
+            retry: std::sync::Mutex::new(BatchRetry::default()),
             local: None,
         })
     }
@@ -152,6 +196,17 @@ impl OriginalBatch {
                 && self.accepted.is_some()
                 && self.coalesce_accepted.load(Ordering::Acquire);
             if submit {
+                let claim = {
+                    let mut retry = self
+                        .retry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let claim = retry.claim();
+                    if claim == BatchClaim::Exhausted {
+                        return Err(retry.unresolved().into());
+                    }
+                    claim
+                };
                 let committed = match &self.local {
                     Some(local) => {
                         local
@@ -210,6 +265,10 @@ impl OriginalBatch {
                 };
                 match committed {
                     Ok(mut commit) => {
+                        self.retry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .settle(claim, true, None);
                         let idx = self.changes.len() - 1;
                         return Ok(commit.facts.swap_remove(idx));
                     }
@@ -217,8 +276,21 @@ impl OriginalBatch {
                         if matches!(
                             error.underlying(),
                             StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                        ) => {}
-                    Err(error) => return Err(error.into()),
+                        ) =>
+                    {
+                        let cause = Arc::new(error);
+                        self.retry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .settle(claim, false, Some(cause));
+                    }
+                    Err(error) => {
+                        self.retry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .settle(claim, false, None);
+                        return Err(error.into());
+                    }
                 }
             }
             // One FIFO barrier and one SQL snapshot for the complete original
@@ -1250,6 +1322,7 @@ async fn prepare_local_result(
         accepted,
         coalesce_accepted,
         attempted: std::sync::atomic::AtomicBool::new(false),
+        retry: std::sync::Mutex::new(BatchRetry::default()),
         local: None,
     })
 }

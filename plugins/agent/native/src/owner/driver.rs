@@ -990,10 +990,34 @@ impl NativeDriver {
             .await;
         // Global Evidence records historical errors. Only these source-owned
         // physical and canonical ACK proofs release this particular Scope.
-        let binding = binding?;
-        let ordinary = ordinary?;
-        let external = external?;
-        let backend = backend?;
+        let binding = match binding {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                tracing::error!(%error, "Original binding cleanup remains unresolved");
+                false
+            }
+        };
+        let ordinary = match ordinary {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                tracing::error!(%error, "Original effects cleanup remains unresolved");
+                false
+            }
+        };
+        let external = match external {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                tracing::error!(%error, "Original external cleanup remains unresolved");
+                false
+            }
+        };
+        let backend = match backend {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                tracing::error!(%error, "Original backend cleanup remains unresolved");
+                false
+            }
+        };
         if binding
             && ordinary
             && external

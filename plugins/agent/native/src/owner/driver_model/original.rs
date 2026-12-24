@@ -86,7 +86,9 @@ struct OwnedCleanup {
     partial: Option<Arc<PendingObservation>>,
     physical_closed: Option<UnixMillis>,
     confirmed: Option<Arc<PendingObservation>>,
+    confirmed_cleanup: bool,
     first_failure: Option<Arc<RunError>>,
+    unsettled_hint: AtomicBool,
 }
 #[derive(Clone, Default)]
 pub(in crate::owner) struct OriginalModelCleanup {
@@ -162,16 +164,27 @@ impl OriginalModelCleanup {
             partial: None,
             physical_closed: None,
             confirmed: None,
+            confirmed_cleanup: false,
             first_failure: None,
+            unsettled_hint: AtomicBool::new(false),
         });
     }
     fn acknowledged(&self, attempt: ModelAttemptId) {
         self.owned
             .lock()
             .unwrap()
-            .retain(|owned| owned.attempt != attempt);
+            .retain(|owned| owned.attempt != attempt || owned.witness.has_unsettled());
     }
     pub(super) fn mark_confirmed(&self, attempt: ModelAttemptId) {
+        if let Some(owned) = self
+            .owned
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|owned| owned.attempt == attempt)
+        {
+            owned.confirmed_cleanup = true;
+        }
         self.acknowledged(attempt);
         self.changes.0.send_replace(());
     }
@@ -375,14 +388,50 @@ impl OriginalModelCleanup {
             .find(|owned| owned.attempt == attempt)
             .map(|owned| {
                 (
+                    owned.witness.clone(),
                     owned.partial.clone(),
                     owned.physical_closed,
                     owned.confirmed.clone(),
                 )
             });
-        let Some((partial, closed, confirmed)) = pending else {
+        let Some((witness, partial, closed, confirmed)) = pending else {
             return Ok(());
         };
+        if let Err(error) = witness.reconcile_unsettled().await {
+            let error = Arc::new(error);
+            self.remember_failure(attempt, error.clone());
+            let hint = self
+                .owned
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|owned| owned.attempt == attempt)
+                .is_some_and(|owned| !owned.unsettled_hint.swap(true, Ordering::AcqRel));
+            if hint {
+                self.changes.0.send_modify(|_| {});
+            }
+            return Err(error);
+        }
+        if let Some(owned) = self
+            .owned
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|owned| owned.attempt == attempt)
+        {
+            owned.unsettled_hint.store(false, Ordering::Release);
+        }
+        let cleanup_confirmed = self
+            .owned
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|owned| owned.attempt == attempt)
+            .is_some_and(|owned| owned.confirmed_cleanup);
+        if cleanup_confirmed {
+            self.acknowledged(attempt);
+            return Ok(());
+        }
         if let Some(partial) = partial {
             self.reconcile_observation(attempt, &partial).await?;
             if let Some(owned) = self
@@ -413,7 +462,11 @@ impl OriginalModelCleanup {
             .lock()
             .unwrap()
             .iter()
-            .filter(|owned| owned.physical_closed.is_some() || owned.confirmed.is_some())
+            .filter(|owned| {
+                owned.witness.has_unsettled()
+                    || owned.physical_closed.is_some()
+                    || owned.confirmed.is_some()
+            })
             .map(|owned| owned.attempt)
             .collect();
         let mut failure = None;
@@ -422,6 +475,10 @@ impl OriginalModelCleanup {
                 failure.get_or_insert(error);
             }
         }
+        self.owned
+            .lock()
+            .unwrap()
+            .retain(|owned| !owned.confirmed_cleanup || owned.witness.has_unsettled());
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -527,6 +584,13 @@ impl DriverModel {
                 .unwrap()
                 .iter()
                 .any(|cut| cut.binding.attempt_id == attempt)
+            || self
+                .original_cleanup
+                .owned
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|owned| owned.attempt == attempt && owned.witness.has_unsettled())
         {
             return Err(RunError::CleanupUnconfirmed);
         }
@@ -652,9 +716,22 @@ impl DriverModel {
             .lock()
             .unwrap()
             .iter()
-            .map(|owned| (owned.attempt, owned.confirmed.clone()))
+            .map(|owned| {
+                (
+                    owned.attempt,
+                    owned.confirmed.clone(),
+                    owned.confirmed_cleanup,
+                    owned.witness.clone(),
+                )
+            })
             .collect();
-        for (attempt, publication) in owned {
+        for (attempt, publication, confirmed_cleanup, witness) in owned {
+            if witness.has_unsettled() {
+                return Ok(false);
+            }
+            if confirmed_cleanup {
+                continue;
+            }
             let result = match publication {
                 Some(publication) => {
                     self.original_cleanup
