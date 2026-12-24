@@ -651,6 +651,15 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
     (start, start + grep_link_len(raw))
 }
 
+fn continues_numeric_filename(field: &str, rest: &str) -> bool {
+    let digit = |c: char| c.is_ascii_digit();
+    field.ends_with(digit)
+        && rest
+            .split(':')
+            .take_while(|part| part.starts_with(digit))
+            .any(|part| has_file_extension(split_path_location(part).0))
+}
+
 fn grep_link_len(token: &str) -> usize {
     let positive = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
     let mut extensionless = None;
@@ -672,6 +681,9 @@ fn grep_link_len(token: &str) -> usize {
             end
         };
         if has_file_extension(field) {
+            if continues_numeric_filename(field, rest) {
+                continue;
+            }
             return end;
         }
         extensionless.get_or_insert((i, end));
@@ -995,14 +1007,27 @@ mod tests {
             ("file:///tmp/项目/main.rs", "/tmp/项目/main.rs")
         };
         let report = "logs/report-2026-12-24T06:30:00.json";
+        let dotted = "logs/2026.12.24T06:30:00.json";
         for (prefix, path, location, suffix) in [
             ("", file_uri, ":12:3", "。"),
             ("", report, ":17", ""),
             ("", report, "", ""),
             ("", report, ":12:3", ""),
             ("", report, ":17", ":matched text"),
+            ("", dotted, "", ""),
+            ("", dotted, ":17", ""),
+            ("", dotted, ":12:3", ""),
+            ("", dotted, ":17", ":matched text"),
+            ("", dotted, ":12:3", ":matched text"),
+            (
+                "",
+                "logs/2026.12.24T06:30:00+08:00.json",
+                ":17",
+                ":matched text",
+            ),
             ("", "src/main.rs", ":12", ":fn main() {"),
             ("", "src/main.rs", ":12", ":other.rs:17"),
+            ("", "src/main.rs", ":12:3", ":2026.json:17"),
             ("", "src/Makefile", ":12", ":target"),
             ("", "src/main.rs", ":12", ": fn main() {"),
             ("", r"C:\src\main.ts", ":12:3", ":const value = 1;"),
