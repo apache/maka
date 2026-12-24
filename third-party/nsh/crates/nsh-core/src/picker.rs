@@ -307,6 +307,10 @@ pub enum PickedStatus {
     /// ([`FilePickRequest::size_limit`]): its bytes were not read, and only
     /// its name, type and size ([`PickedFile::len`]) answer.
     TooLarge,
+    /// The selection exceeded the requested file count.
+    OverLimit,
+    /// The provider could not return the complete selection.
+    Failed(&'static str),
 }
 
 impl std::fmt::Debug for PickedFile {

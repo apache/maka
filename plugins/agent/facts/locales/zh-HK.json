@@ -48,7 +48,7 @@
     "prompt_no_delegation": "你不直接觸碰本地檔案、指令、瀏覽器、網絡或 MCP，目前也無法委派；需要動手執行的事如實告知用戶（技能只是說明文件，不授予這些能力）。",
     "prompt_notes": "個人筆記（NoteSearch / NoteRead / NotePatch）是你和用戶共享的長期工作記憶。遇到以往的約定、進行中的項目或背景不清楚的情況，先查筆記{recall}。有值得留到下次對話的進展、長期目標、常用資料或約定，隨手整理到相關筆記裏。內容要精簡，過時的資料要及時清理，偶爾的閒聊就不用記了。",
     "prompt_recall": "（需要翻查過往對話的原文時再用 Recall）",
-    "prompt_scheduled_task": "需要定時提醒、持續留意外部變化或等待後續事件時，請用 ScheduledTask。",
+    "prompt_scheduled_task": "需要定時提醒、持續留意外部變化或等待後續事件時，請用 ScheduledTask。主對話無法直接操作，監察腳本可用 Shell、檔案、網絡和 MCP 低成本檢查條件。",
     "worker_wake": "你派出的會話「{title}」（{worker}）這一輪{outcome, select, completed {已結束} failed {失敗了} other {被停止了}}（執行編號 {invocation}）。它最後說的話和失敗原因（如有）附在下面。據此決定是否告訴用戶、是否繼續派活；需要更多內容時再用會話讀取工具查看。"
   },
   "discovery": {

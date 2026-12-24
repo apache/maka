@@ -33,7 +33,7 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Popover, Presence } from 'nsh/base';
-import { PANEL_INSET, TOASTER_TOP } from './chrome';
+import { PANEL_INSET, toasterTop } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
@@ -609,7 +609,7 @@ export function Toaster(props: {
           style={[
             {
               position: 'absolute',
-              top: props.top ?? TOASTER_TOP,
+              top: props.top ?? toasterTop(),
               right: props.right ?? PANEL_INSET + 16,
               width: cardWidth(),
               height: stackHeight(),

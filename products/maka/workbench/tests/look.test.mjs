@@ -36,6 +36,9 @@ registerHooks({
 const {
   PILL,
   contrast,
+  controlWellRadius,
+  defaultRuntimePalette,
+  lookChoice,
   lookIds,
   lookRadius,
   lookTokens,
@@ -93,4 +96,78 @@ test('a choice reset with null in a theme block survives a restart', () => {
   assert.ok(sameLook(block.look, restored));
   const copied = readThemeBlock(JSON.parse(writeThemeBlock(restored)));
   assert.ok(sameLook(block.look, copied.look));
+});
+
+test('default runtime and derived palettes keep AA contrast across all surface layers and distinct sidebar chrome', () => {
+  for (const mode of ['light', 'dark']) {
+    const runtime = defaultRuntimePalette[mode];
+    const colors = presetLooks.default.cssVars[mode];
+    const derived = lookTokens(colors, presetLooks.default);
+
+    for (const [label, palette] of [
+      ['runtime', runtime],
+      ['derived', derived],
+    ]) {
+      assert.notEqual(
+        palette.sidebar,
+        palette.background,
+        `${mode} ${label} sidebar differs from background`,
+      );
+      const sheet = mode === 'dark' ? palette.surface : palette.background;
+      assert.ok(
+        contrast(sheet, palette.sidebar) >= 1.07,
+        `${mode} ${label} selected sheet contrasts with sidebar chrome`,
+      );
+      assert.ok(contrast(palette.text, palette.background) >= 10, `${mode} ${label} body contrast`);
+      for (const layer of ['background', 'surface', 'raised', 'sidebar']) {
+        assert.ok(
+          contrast(palette.muted, palette[layer]) >= 4.5,
+          `${mode} ${label} muted contrast on ${layer} (${palette[layer]})`,
+        );
+      }
+      for (const layer of ['background', 'surface']) {
+        assert.ok(
+          contrast(palette.accentText, palette[layer]) >= 4.5,
+          `${mode} ${label} accentText contrast on ${layer}`,
+        );
+      }
+    }
+  }
+});
+
+test('rounded control-shape is scoped to default preset without flipping pill presets', () => {
+  assert.equal(lookChoice(presetLooks.default, 'control-shape'), 'rounded');
+  assert.equal(lookRadius(presetLooks.default, PILL), 8);
+  for (const id of ['mono', 'morandi', 'contrast']) {
+    assert.equal(lookChoice(presetLooks[id], 'control-shape'), 'pill', `${id} preserves pill`);
+    assert.equal(lookRadius(presetLooks[id], PILL), PILL, `${id} radius stays pill`);
+  }
+});
+
+test('controlWellRadius keeps segmented wells concentric across rounded, pill, and sharp looks', () => {
+  const defaultControl = lookRadius(presetLooks.default, PILL);
+  assert.equal(controlWellRadius(defaultControl, 2), 10);
+  assert.equal(controlWellRadius(defaultControl, 3), 11);
+
+  for (const id of ['paper', 'blueprint']) {
+    assert.equal(controlWellRadius(lookRadius(presetLooks[id], PILL), 2), 4, id);
+  }
+  assert.equal(controlWellRadius(lookRadius(presetLooks.brutalist, PILL), 2), 8);
+
+  for (const id of ['bauhaus', 'terminal']) {
+    const sharpControl = lookRadius(presetLooks[id], PILL);
+    assert.equal(sharpControl, 0, id);
+    assert.equal(controlWellRadius(sharpControl, 2), 0, id);
+  }
+
+  const maxRounded = lookRadius(
+    withTheme(presetLooks.default, { radius: 20, 'control-shape': 'rounded' }),
+    PILL,
+  );
+  assert.equal(controlWellRadius(maxRounded, 2), 22);
+
+  for (const id of ['mono', 'morandi', 'contrast']) {
+    const pillControl = lookRadius(presetLooks[id], PILL);
+    assert.equal(controlWellRadius(pillControl, 2), PILL, `${id} well stays pill`);
+  }
 });

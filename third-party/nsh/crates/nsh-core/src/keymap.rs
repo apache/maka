@@ -15,7 +15,7 @@
 //! layout's character of the same key, as menus do, so shortcuts work on
 //! any layout.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use crate::platform::Os;
 
@@ -925,6 +925,7 @@ impl KeyMatch {
 /// The bindings of a surface, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
+    pub(crate) titles: Arc<[(u32, Arc<str>)]>,
     bindings: Vec<KeyBinding>,
     /// The bindings of typed characters ([`Self::find_typed`]); their
     /// keystroke is not matched.
@@ -937,9 +938,21 @@ impl Keymap {
     pub fn new(bindings: Vec<KeyBinding>) -> Keymap {
         Keymap {
             bindings,
+            titles: Arc::default(),
             typed: Vec::new(),
             pointer_focus: false,
         }
+    }
+
+    /// Localized command titles keyed by binding ID, for platform shortcut menus.
+    pub fn with_titles(mut self, titles: Arc<[(u32, Arc<str>)]>) -> Self {
+        self.titles = titles;
+        self
+    }
+
+    /// Localized titles of bindings that opt into shortcut discovery.
+    pub fn titles(&self) -> &[(u32, Arc<str>)] {
+        &self.titles
     }
 
     /// The table with `typed` as its bindings of typed characters, oldest

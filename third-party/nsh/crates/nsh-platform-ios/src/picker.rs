@@ -92,6 +92,12 @@ define_class!(
     }
 );
 
+fn failed(reason: &'static str) -> Vec<PickedFile> {
+    let mut file = PickedFile::default();
+    file.status = nsh_core::picker::PickedStatus::Failed(reason);
+    vec![file]
+}
+
 fn answer(control: &EngineControl, id: u32, files: Vec<PickedFile>) {
     control.dispatch_event(
         nsh_core::ROOT_ID,
@@ -211,15 +217,38 @@ define_class!(
                 self.forget();
                 return;
             }
+            if urls.count() > request.limit as usize {
+                let mut file = PickedFile::default();
+                file.status = nsh_core::picker::PickedStatus::OverLimit;
+                answer(control, *id, vec![file]);
+                self.forget();
+                return;
+            }
+            if paths.len() != urls.count() {
+                answer(control, *id, failed("Cannot read the complete selection"));
+                self.forget();
+                return;
+            }
             let (id, request, control) = (*id, request.clone(), control.clone());
             let spawned = std::thread::Builder::new()
                 .name("nsh-picker".into())
                 .spawn(move || {
-                    let files = nsh_core::picker::read_picked_files(&paths, &request);
+                    let files = paths.iter().map(|path| {
+                        let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+                        crate::file_drop::read_file(path, name.to_string_lossy().into_owned(), request.size_limit(), || true)
+                    }).collect::<std::io::Result<Vec<_>>>();
+                    let files = match files {
+                        Ok(files) => nsh_core::picker::finish_files(&request, files),
+                        Err(e) => {
+                            log::warn!("cannot read the picked files: {e}");
+                            failed("Cannot read the complete selection")
+                        }
+                    };
                     answer(&control, id, files);
                 });
             if let Err(e) = spawned {
                 log::warn!("cannot read the picked files: {e}");
+                answer(&self.ivars().control, id, failed("Cannot start the file reader"));
             }
             self.forget();
         }

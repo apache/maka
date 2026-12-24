@@ -130,6 +130,9 @@ pub struct TextViewProps {
     /// by its language either way.
     #[prop(default = true)]
     pub code_block_language_label: Prop<bool>,
+    /// Give each built-in code block a shared element key for its action's zoom transition.
+    #[prop(default)]
+    pub code_block_zoom: Prop<bool>,
     /// Whether tables show the scroll indicator of their horizontal scroll
     /// view (default true).
     #[prop(default = true)]
@@ -790,6 +793,8 @@ pub struct TextViewCodeActionEvent {
     pub id: SharedString,
     /// The code block.
     pub code: CodeBlock,
+    /// The presenting block's shared element key when codeBlockZoom is enabled.
+    pub zoom_source: Option<SharedString>,
 }
 
 /// A document of Markdown, HTML or the app's own blocks (`markdown`,
@@ -3381,6 +3386,17 @@ impl Cx {
                 .any(|a| a.id.as_ref() == "wrap"),
         );
         let props = self.props;
+        let zoom_id = {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        let zoom_source = computed(move || {
+            props
+                .code_block_zoom
+                .get()
+                .then(|| Arc::<str>::from(format!("nsh-code-{zoom_id}")))
+        });
         let actions = computed(move || props.code_block_actions.get());
         let action_cx = self.clone();
         let action_key = key.to_owned();
@@ -3407,7 +3423,14 @@ impl Cx {
                 move |action, _| {
                     let action = computed(move || action.get());
                     let key = format!("{action_key}.{}", action.get_untracked().id);
-                    action_cx.code_action_live(action, code, wrapped, &key, &action_key)
+                    action_cx.code_action_live(
+                        action,
+                        code,
+                        wrapped,
+                        &key,
+                        &action_key,
+                        zoom_source,
+                    )
                 },
             ));
         let app_highlighter = self.highlighter.is_some();
@@ -3441,6 +3464,7 @@ impl Cx {
         let cx = self.clone();
         self.part(
             view()
+                .shared_element(move || zoom_source.get())
                 .flex_col()
                 .direction(LayoutDirection::Ltr)
                 .rounded(px(8.0))
@@ -3713,6 +3737,7 @@ impl Cx {
         wrapped: Signal<bool>,
         key: &str,
         choice_key: &str,
+        zoom_source: Memo<Option<Arc<str>>>,
     ) -> AnyElement {
         let scope = self.scope;
         let owner = Owner::current();
@@ -3794,6 +3819,7 @@ impl Cx {
                 scope.emit(TextViewEvent::CodeBlockAction(TextViewCodeActionEvent {
                     id: id.clone(),
                     code,
+                    zoom_source: zoom_source.get_untracked().map(SharedString::from),
                 }));
             })
             .child(icon)

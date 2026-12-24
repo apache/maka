@@ -24,6 +24,7 @@ use nsh_core::{
     element::Instance,
     platform::{Environment, Idiom, Os},
     prelude::{Callback, px},
+    time::Clock,
 };
 
 #[path = "fixtures/pdf_bridge.rs"]
@@ -75,6 +76,10 @@ fn stage_isolation_app() -> nsh_testing::Headless {
 }
 
 fn session_app(fixture: &str) -> nsh_testing::Headless {
+    session_app_with_clock(fixture, Clock::system())
+}
+
+fn session_app_with_clock(fixture: &str, clock: Clock) -> nsh_testing::Headless {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(StageIsolationHost));
@@ -104,6 +109,7 @@ fn session_app(fixture: &str) -> nsh_testing::Headless {
             ..Environment::default()
         },
         ui_sets: sets,
+        clock,
         ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
     })
     .unwrap()
@@ -670,6 +676,28 @@ fn pdf_reads_from_the_source_session_and_delivers_only_to_the_display_session() 
         .unwrap();
     app.press("role:button[Send]").unwrap();
     app.wait_for("text:handoff:scope=session-b:active=file:shared.pdf:ro=true:ext=none:delivered=session-b:shared.pdf · Page 2").unwrap();
+}
+
+#[test]
+fn reopening_a_closing_stage_keeps_the_live_pdf_viewer() {
+    let mut app = session_app_with_clock(
+        "stage-session-isolation.tsx",
+        Clock::manual(std::time::SystemTime::UNIX_EPOCH),
+    );
+    app.set_viewport(Size::new(px(1440.), px(900.))).unwrap();
+    app.press("role:button[Open PDF in Workbench]").unwrap();
+    pdf_bridge::ready(&mut app);
+    let viewer = pdf_bridge::viewer_id(&app);
+    app.pause_clock().unwrap();
+    app.press("role:button[Hide workspace]").unwrap();
+    app.run_for(std::time::Duration::from_millis(120)).unwrap();
+    app.press("role:button[Show workspace]").unwrap();
+    app.resume_clock().unwrap();
+    app.wait_for("role:button[Hide workspace]").unwrap();
+    assert_eq!(pdf_bridge::viewer_id(&app), viewer);
+    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    app.wait_for("role:button[Ask about selected text in shared.pdf · Page 2]")
+        .unwrap();
 }
 
 #[test]

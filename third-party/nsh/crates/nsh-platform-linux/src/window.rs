@@ -637,7 +637,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     view.set_vexpand(true);
     overlay.set_child(Some(view));
     window.set_child(Some(&overlay));
-    connect(surface, id, &window, view);
+    connect(surface, id, &window, view, open);
     crate::input::install_on(surface, view, Some(view));
     surface.windows.borrow_mut().insert(
         id,
@@ -711,7 +711,13 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
 }
 
 /// Follows window `id`'s size, state, focus and close presses.
-fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshView) {
+fn connect(
+    surface: &Rc<Surface>,
+    id: NodeId,
+    window: &gtk::Window,
+    view: &NshView,
+    open: &OpenWindow,
+) {
     // Its own focus chain: Tab stops, focus events, a stop's keys.
     crate::key_focus::watch(surface, window);
     // The app's shortcuts, with the focus in its content first.
@@ -780,6 +786,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
     });
     let weak = Rc::downgrade(surface);
+    let restore = open.options.restore_bounds
+        && open.options.attributes.frame == Some(WindowFrameStyle::None);
     window.connect_realize(move |window| {
         if window.renderer().is_some() {
             crate::app::release_prepared_renderer();
@@ -794,6 +802,10 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
                 }
             }
         };
+        if restore && gdk_surface.is::<gdk4_x11::X11Surface>() {
+            let moved = follow(weak.clone());
+            gdk_surface.connect_layout(move |_, _, _| moved());
+        }
         let f = follow(weak.clone());
         gdk_surface.connect_scale_notify(move |_| f());
         let f = follow(weak.clone());
@@ -808,7 +820,26 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
     });
     let weak = Rc::downgrade(surface);
-    window.connect_map(move |_| {
+    let origin = Cell::new(open.placement.filter(|_| restore).map(|p| p.bounds.origin));
+    window.connect_map(move |window| {
+        if let Some(at) = origin.take() {
+            with_x11_window(window, |connection, xid, scale| {
+                use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt};
+                let position = ConfigureWindowAux::new()
+                    .x((f64::from(at.x.0) * scale).round() as i32)
+                    .y((f64::from(at.y.0) * scale).round() as i32);
+                // GTK and x11rb use different connections. Map must reach X before ConfigureWindow.
+                WidgetExt::display(window).sync();
+                if let Err(error) = connection
+                    .configure_window(xid, &position)
+                    .map_err(x11rb::errors::ReplyError::from)
+                    .and_then(|request| request.check())
+                {
+                    log::warn!("window: restoring X11 position: {error}");
+                }
+                Some(())
+            });
+        }
         // The host's window never shows: the app's own windows tell whether
         // it is in the background (`lifecycle()`).
         crate::system::lifecycle_changed();
@@ -2067,11 +2098,10 @@ fn moved_only(last: &WindowState, next: &WindowState) -> bool {
         && last.scale_factor == next.scale_factor
 }
 
-fn native_content_bounds(
+fn with_x11_window<T>(
     window: &gtk::Window,
-    content: &gtk::Widget,
-) -> Option<nsh_core::desktop::NativeDesktopBounds> {
-    use x11rb::protocol::xproto::ConnectionExt;
+    f: impl FnOnce(&x11rb::rust_connection::RustConnection, u32, f64) -> Option<T>,
+) -> Option<T> {
     thread_local! {
         static CONNECTION: std::cell::OnceCell<Result<x11rb::rust_connection::RustConnection, x11rb::errors::ConnectError>> = const { std::cell::OnceCell::new() };
     }
@@ -2086,6 +2116,16 @@ fn native_content_bounds(
             })
             .as_ref()
             .ok()?;
+        f(connection, xid, surface.scale() as f64)
+    })
+}
+
+fn native_content_bounds(
+    window: &gtk::Window,
+    content: &gtk::Widget,
+) -> Option<nsh_core::desktop::NativeDesktopBounds> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    with_x11_window(window, |connection, xid, scale| {
         let geometry = connection.get_geometry(xid).ok()?.reply().ok()?;
         let origin = connection
             .translate_coordinates(xid, geometry.root, 0, 0)
@@ -2093,7 +2133,6 @@ fn native_content_bounds(
             .reply()
             .ok()?;
         let local = content.compute_bounds(window)?;
-        let scale = surface.scale() as f64;
         let mut native = nsh_core::desktop::NativeDesktopBounds::default();
         native.x = nsh_core::geometry::ScaledPixels(
             (origin.dst_x as f64 + local.x() as f64 * scale) as f32,
@@ -3254,6 +3293,32 @@ mod tests {
                 seen.iter().all(|layout| WINDOWS.contains(layout)),
                 "a window was laid out at another window's size: {seen:?}"
             );
+        });
+    }
+
+    #[test]
+    fn restored_x11_popup_opens_at_the_saved_origin() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let view = NshView::new(42, nsh_core::ViewKind::View);
+            let mut popup = OpenWindow::default();
+            popup.options.kind = WindowKind::Popup;
+            popup.options.attributes = WindowAttributes::for_kind(WindowKind::Popup);
+            popup.options.restore_bounds = true;
+            let origin = point(Points(120.0), Points(90.0));
+            popup.placement = Some(WindowPlacement::new(
+                WindowMode::Normal,
+                Bounds::new(origin, size(Points(360.0), Points(240.0))),
+            ));
+            open(&surface, &view, &popup);
+            show_first(&surface, 42);
+            assert!(crate::gtk_test::wait_until(|| {
+                surface.windows.borrow()[&42]
+                    .tracker
+                    .last
+                    .is_some_and(|s| s.visible && s.placement.bounds.origin == origin)
+            }));
+            assert!(removed(&surface, &view));
         });
     }
 

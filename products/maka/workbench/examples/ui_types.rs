@@ -93,6 +93,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/sidebar-relative-time.tsx",
     "products/maka/workbench/tests/fixtures/turn-usage.tsx",
     "products/maka/workbench/tests/fixtures/tool-image-gallery.tsx",
+    "products/maka/workbench/tests/fixtures/quick-tool-rows.tsx",
     "products/maka/workbench/tests/fixtures/whats-new.tsx",
     "products/maka/workbench/tests/fixtures/plugin-error-escape-hatch.tsx",
     "products/maka/terminal-shell/tests/real_host/permission_preview.tsx",

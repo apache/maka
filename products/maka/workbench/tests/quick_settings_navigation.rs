@@ -103,6 +103,88 @@ fn fixture_app(fixture: &str) -> nsh_testing::Headless {
 }
 
 #[test]
+fn model_picker_keeps_ready_effort_while_refreshing_on_open() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    let trigger = "role:button[Choose model and effort]";
+    let backend = serde_json::json!({
+        "kind": "model", "connectionId": "openai", "modelId": "o4-mini"
+    });
+    app.wait_for(trigger).unwrap();
+    app.send_host_event("fixture.backend", backend.clone())
+        .unwrap();
+    app.wait_for("text:Reasoning model · Medium").unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "holdRefresh": true,
+            "choices": [{
+                "label": "Updated", "sourceName": "OpenAI", "selection": backend,
+                "thinkingLevels": ["low", "high"], "defaultThinkingLevel": "high"
+            }]
+        }),
+    )
+    .unwrap();
+    app.press(trigger).unwrap();
+    app.wait_for("role:button[Use Updated · OpenAI]").unwrap();
+    assert!(app.shows("Reasoning model · Medium"));
+    assert!(!app.shows("Unsupported"));
+    app.press("role:button[Reasoning effort]").unwrap();
+    app.wait_for("role:button[Use effort Medium]").unwrap();
+
+    app.send_host_event("fixture.resolveRefresh", serde_json::json!({}))
+        .unwrap();
+    app.wait_for("text:Updated · High").unwrap();
+    assert_eq!(
+        app.screen().matches("role:button[Use effort High]"),
+        Ok(true)
+    );
+    assert_eq!(
+        app.screen().matches("role:button[Use effort Medium]"),
+        Ok(false)
+    );
+}
+
+#[test]
+fn model_picker_keeps_rows_during_exit_and_reopens_with_a_fresh_search() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/model-select.tsx",
+        Size::new(px(720.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        true,
+    );
+    let trigger = "role:button[Choose model and effort]";
+    let row = "role:button[Use Plain model · DeepSeek]";
+    app.wait_for(trigger).unwrap();
+    app.press(trigger).unwrap();
+    app.wait_for(row).unwrap();
+    app.type_text("label:Search models and sources", "k")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["k"]"#).unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    let bounds = app.screen().layout(row).unwrap().unwrap().bounds;
+    app.press_key("escape").unwrap();
+    app.run_for(Duration::from_millis(50)).unwrap();
+    assert_eq!(
+        app.screen().accessibility_state(trigger).unwrap().expanded,
+        Some(false)
+    );
+    assert_eq!(app.screen().layout(row).unwrap().unwrap().bounds, bounds);
+
+    app.press(trigger).unwrap();
+    app.wait_for("role:button[Use Reasoning model · OpenAI]")
+        .unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert_eq!(app.screen().matches(row), Ok(true));
+    app.press(trigger).unwrap();
+    app.run_for(Duration::from_millis(300)).unwrap();
+    assert_eq!(app.screen().matches(row), Ok(false));
+}
+
+#[test]
 fn model_picker_uses_watch_page_until_search() {
     let mut app = fixture_app("tests/fixtures/model-select.tsx");
     app.wait_for("role:button[Choose model and effort]")
@@ -149,6 +231,105 @@ fn model_picker_retry_queries_after_watch_failure() {
     app.press("role:button[Retry model catalog]").unwrap();
     app.wait_for(r#"text:Searches:[""]"#).unwrap();
     app.wait_for("role:button[Use New model · Cloud]").unwrap();
+}
+
+#[test]
+fn model_picker_cascading_submenu_keyboard_and_search_caret() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "choices": [
+                {
+                    "label": "Alpha One", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-1"}
+                },
+                {
+                    "label": "Alpha Two", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-2"}
+                },
+                {
+                    "label": "Beta Solo", "sourceName": "Provider B", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pb", "modelId": "beta-1"}
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+    // Open Provider A cascading submenu with Right arrow, move down inside it, and select Alpha Two.
+    app.press_key("right").unwrap();
+    app.wait_for("role:button[Use Alpha One · Provider A]")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Selected:alpha-2").unwrap();
+
+    // Left arrow closes an open cascading submenu without falling through.
+    app.press_key("left").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+    app.wait_for("text:Keys:[]").unwrap();
+
+    // Typing a query unbinds Left/Right from ModelSelect so arrow keys pass through
+    // to the search input instead of being consumed by keymap bindings.
+    app.type_text("label:Search models and sources", "ab")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["a","ab"]"#).unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for(r#"text:Keys:["left","right"]"#).unwrap();
+}
+
+#[test]
+fn model_picker_narrow_drill_view_keyboard_navigation() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/model-select.tsx",
+        Size::new(px(480.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "choices": [
+                {
+                    "label": "Alpha One", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-1"}
+                },
+                {
+                    "label": "Alpha Two", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-2"}
+                },
+                {
+                    "label": "Beta Solo", "sourceName": "Provider B", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pb", "modelId": "beta-1"}
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+    // In narrow viewport (<540px), Enter drills into Provider A; arrow keys & Enter keep working.
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Back]").unwrap();
+    app.wait_for("role:button[Use Alpha Two · Provider A]")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Selected:alpha-2").unwrap();
+    // Left arrow returns from drillView back to the provider root list.
+    app.press_key("left").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
 }
 
 fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
@@ -198,6 +379,45 @@ fn clicking_tool_switch_keeps_arrow_and_enter_navigation_working() {
     app.wait_for("text:disabled:").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Beta One").unwrap();
+}
+
+#[test]
+fn quick_links_and_text_snippets_have_their_own_rows_and_share_one_switch() {
+    let mut app = fixture_app("tests/fixtures/quick-tool-rows.tsx");
+    for (own, other) in [
+        ("Quick Links", "Text Snippets"),
+        ("Text Snippets", "Quick Links"),
+    ] {
+        app.wait_for(&format!("role:switch[{own}]")).unwrap();
+        app.wait_for(&format!("text:Shares one switch with {other}"))
+            .unwrap();
+    }
+    assert!(!app.shows("Quick Library"));
+    // Tools without pages of their own stay under their plugin.
+    app.wait_for("role:switch[Quick Notes]").unwrap();
+
+    app.press("text:Quick Links").unwrap();
+    app.wait_for("text:page:linksSettings").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for("text:Text Snippets").unwrap();
+    app.press("text:Text Snippets").unwrap();
+    app.wait_for("text:page:snippetsSettings").unwrap();
+    app.press_key("escape").unwrap();
+
+    app.wait_for("role:switch[Quick Links]").unwrap();
+    app.press("role:switch[Quick Links]").unwrap();
+    app.wait_for("text:disabled:quick-library-ui").unwrap();
+    for row in ["role:switch[Quick Links]", "role:switch[Text Snippets]"] {
+        app.wait_for(row).unwrap();
+        assert_eq!(
+            app.screen().accessibility_state(row).unwrap().checked,
+            Some(nsh_core::Checked::False)
+        );
+    }
+    app.press("role:switch[Text Snippets]").unwrap();
+    app.wait_for("text:disabled:").unwrap();
+    app.press("text:Quick Links").unwrap();
+    app.wait_for("text:page:linksSettings").unwrap();
 }
 
 #[test]
@@ -680,6 +900,9 @@ fn launcher_scopes_wire_library_calculator_alias_only_scopes_and_ime_guard() {
     clear_input(&mut app);
     app.type_text("text:24 * 7, 10 km to mi", "24 * 7").unwrap();
     app.wait_for("text:168").unwrap();
+    app.press("role:button[Calculator · Back]").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+    app.wait_for(r#"text:Use "calc" with…"#).unwrap();
 }
 
 #[test]

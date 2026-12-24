@@ -432,10 +432,8 @@ fn overlay_in(surface: &Surface, hwnd: HWND) -> Option<NodeId> {
         .map(|p| p.view.id())
 }
 
-/// Opens a popup for each overlay a shown window's root view shows beyond
-/// it, places the open ones where their overlays draw now, and closes the
-/// ones whose overlay left its root view, is no longer beyond it, or whose
-/// window hid. After each batch and each move of a window.
+/// Keeps a popup for each overlay shown beyond its visible host window.
+/// After each batch and each move of a window.
 pub(crate) fn sync(surface: &Rc<Surface>) {
     if surface.popups.list.borrow().is_empty() && !any_beyond(surface) {
         return;
@@ -465,42 +463,28 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
         close(&popup);
     }
     for (view, host) in wanted {
-        let open_one = surface
-            .popups
-            .list
-            .borrow()
-            .iter()
-            .find(|p| p.view == view)
-            .cloned();
-        match open_one {
-            Some(popup) => follow(surface, &popup),
-            None => {
-                let scale = host.scale(surface);
-                let needed = needed_rect(&view, client_origin(host.hwnd), scale);
-                if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale)
-                {
-                    surface.popups.list.borrow_mut().push(popup);
-                }
-            }
+        if surface.popups.list.borrow().iter().any(|p| p.view == view) {
+            continue;
+        }
+        let scale = host.scale(surface);
+        let needed = needed_rect(&view, client_origin(host.hwnd), scale);
+        if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale) {
+            surface.popups.list.borrow_mut().push(popup);
         }
     }
 }
 
-/// Moves and sizes `popup` to cover what its overlay draws now, when its
-/// rectangle no longer does (or is much larger than it); it is drawn whole
-/// again then.
-fn follow(surface: &Surface, popup: &Popup) {
-    let scale = popup.host.scale(surface);
-    let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
+fn frame_rect(popup: &Popup, origin: POINT, scale: f32) -> RECT {
+    let needed = needed_rect(&popup.view, origin, scale);
     let current = popup.rect.get();
-    let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
-    if !rescaled && contains(&current, &needed) && !much_larger(&current, &needed) {
-        return;
+    if (popup.scale.get() - scale).abs() <= f32::EPSILON
+        && contains(&current, &needed)
+        && (popup.view.state().props.overlay_closing || !much_larger(&current, &needed))
+    {
+        current
+    } else {
+        roomy(needed, scale)
     }
-    let rect = roomy(needed, scale);
-    popup.rect.set(rect);
-    place(popup.hwnd, rect);
-    popup.drawn.set(None);
 }
 
 /// A window showed, hid, moved, or changed display, scale or work area:
@@ -512,6 +496,21 @@ pub(crate) fn window_moved(surface: &Rc<Surface>) {
         tell_areas(surface, &hosts(surface));
     }
     sync(surface);
+    for popup in surface.popups.list.borrow().iter() {
+        popup.drawn.set(None);
+        // SAFETY: the popup owns this HWND on the UI thread. The main HWND
+        // can be hidden when an AppWindow hosts the popup.
+        if let Err(err) = unsafe {
+            PostMessageW(
+                Some(popup.hwnd),
+                crate::window::WM_NSH_PAINT,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        } {
+            log::error!("cannot request popup paint: {err}");
+        }
+    }
 }
 
 /// A window of `surface` started (`true`) or ended being dragged or sized
@@ -552,8 +551,9 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         }
         // A layout animation or a transition moves and sizes the overlay
         // frame by frame, with no batch: the popup follows.
-        follow(surface, &popup);
-        let r = popup.rect.get();
+        let origin = client_origin(popup.host.hwnd);
+        let scale = popup.host.scale(surface);
+        let r = frame_rect(&popup, origin, scale);
         let size = (
             (r.right - r.left).max(1) as u32,
             (r.bottom - r.top).max(1) as u32,
@@ -567,13 +567,8 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
                 swap: &mut popup.swap.borrow_mut(),
                 target_scale: &popup.target_scale,
                 size,
-                scale: popup.scale.get(),
-                inset: inset(
-                    &popup.view,
-                    client_origin(popup.host.hwnd),
-                    r,
-                    popup.scale.get(),
-                ),
+                scale,
+                inset: inset(&popup.view, origin, r, scale),
                 origin_hwnd,
             },
         );
@@ -584,6 +579,12 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
             PopupDrawn::Shown => {}
             PopupDrawn::DeviceLost => return true,
             PopupDrawn::Deferred | PopupDrawn::Failed => continue,
+        }
+        // SetWindowPos also moves and clips the previous swap-chain image
+        // while DXGI defers a frame.
+        popup.scale.set(scale);
+        if popup.rect.replace(r) != r {
+            place(popup.hwnd, r);
         }
         popup.drawn.set(Some((stamp, whole)));
         if !popup.shown.replace(true) {

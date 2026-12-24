@@ -48,6 +48,10 @@ globalThis.__makaAttachmentTestNsh = {
   effect(fn) {
     fn();
   },
+  platform: {
+    os: 'windows',
+    idiom: 'desktop',
+  },
 };
 
 registerHooks({
@@ -74,7 +78,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaAttachmentTestNsh; export const { signal, context, cleanup, effect } = api;',
+          'const api = globalThis.__makaAttachmentTestNsh; export const { signal, context, cleanup, effect, platform } = api;',
       };
     }
     if (url === 'maka-attachment-test:///maka-host') {
@@ -207,6 +211,184 @@ test('attachmentDraft.observeIntake formats failed file-status errors through er
       renderText(row.error),
       'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.',
     );
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('attachmentDraft.open opens native file dialog on desktop, observes intake, and guards re-entry', async () => {
+  let resolvePick;
+  let pickCalls = 0;
+  let focusCalls = 0;
+  const draft = createAttachmentDraft({
+    sessionId: 'session-1',
+    client: {
+      async findUpload() {
+        return null;
+      },
+      watchUploads() {
+        return {
+          async next() {
+            return null;
+          },
+          close() {},
+        };
+      },
+      pickAttachments() {
+        pickCalls += 1;
+        return new Promise((resolve) => {
+          resolvePick = resolve;
+        });
+      },
+    },
+    changed() {},
+    focus() {
+      focusCalls += 1;
+    },
+  });
+  try {
+    draft.open({ owner: 'session-1', value: true });
+    draft.open({ owner: 'session-1', value: true });
+    assert.equal(pickCalls, 1);
+    assert.equal(draft.picker(), false);
+
+    const events = [{ operationId: 'op-dialog', name: 'spec.pdf', kind: 'reading' }, null];
+    let index = 0;
+    resolvePick({
+      kind: 'intake',
+      intake: {
+        async next() {
+          return events[index++] ?? null;
+        },
+        close() {},
+      },
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(draft.picker(), false);
+    assert.equal(focusCalls, 1);
+    const row = draft.rows().find((item) => item.id === 'op-dialog');
+    assert.ok(row);
+    assert.equal(row.name, 'spec.pdf');
+    assert.equal(row.kind, 'reading');
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('attachmentDraft.open falls back to inline path picker when native dialog is unsupported or terminal', async () => {
+  const draft = createAttachmentDraft({
+    sessionId: 'session-1',
+    client: {
+      async findUpload() {
+        return null;
+      },
+      watchUploads() {
+        return {
+          async next() {
+            return null;
+          },
+          close() {},
+        };
+      },
+      async pickAttachments() {
+        return { kind: 'unsupported' };
+      },
+    },
+    changed() {},
+    focus() {},
+  });
+  try {
+    draft.open({ owner: 'session-1', value: true });
+    await flushMicrotasks();
+    assert.equal(draft.picker(), true);
+
+    draft.open({ owner: 'session-1', value: false });
+    assert.equal(draft.picker(), false);
+
+    globalThis.__makaAttachmentTestNsh.platform.idiom = 'terminal';
+    draft.open({ owner: 'session-1', value: true });
+    assert.equal(draft.picker(), true);
+
+    draft.open({ owner: 'session-1', value: false });
+    globalThis.__makaAttachmentTestNsh.platform.idiom = 'desktop';
+    globalThis.__makaAttachmentTestNsh.platform.os = 'web';
+    draft.open({ owner: 'session-1', value: true });
+    assert.equal(draft.picker(), true);
+  } finally {
+    globalThis.__makaAttachmentTestNsh.platform.os = 'windows';
+    globalThis.__makaAttachmentTestNsh.platform.idiom = 'desktop';
+    drainCleanups();
+  }
+});
+
+test('attachmentDraft.open handles cancel, rejection, and mid-dialog unmount cleanly', async () => {
+  let mode = 'cancelled';
+  let focusCalls = 0;
+  let resolvePending;
+  const draft = createAttachmentDraft({
+    sessionId: 'session-1',
+    client: {
+      async findUpload() {
+        return null;
+      },
+      watchUploads() {
+        return {
+          async next() {
+            return null;
+          },
+          close() {},
+        };
+      },
+      pickAttachments() {
+        if (mode === 'cancelled') return Promise.resolve({ kind: 'cancelled' });
+        if (mode === 'reject') return Promise.reject(new Error('dialog unavailable'));
+        return new Promise((resolve) => {
+          resolvePending = resolve;
+        });
+      },
+    },
+    changed() {},
+    focus() {
+      focusCalls += 1;
+    },
+  });
+  try {
+    draft.open({ owner: 'session-1', value: true });
+    await flushMicrotasks();
+    assert.equal(draft.picker(), false);
+    assert.equal(focusCalls, 1);
+    assert.equal(draft.notice(), '');
+
+    mode = 'reject';
+    draft.open({ owner: 'session-1', value: true });
+    await flushMicrotasks();
+    assert.match(draft.notice(), /dialog unavailable/);
+
+    mode = 'cancelled';
+    draft.open({ owner: 'session-1', value: true });
+    await flushMicrotasks();
+    assert.equal(draft.notice(), '');
+    assert.equal(focusCalls, 2);
+
+    mode = 'pending';
+    let closed = false;
+    draft.open({ owner: 'session-1', value: true });
+    drainCleanups();
+    resolvePending({
+      kind: 'intake',
+      intake: {
+        async next() {
+          return null;
+        },
+        close() {
+          closed = true;
+        },
+      },
+    });
+    await flushMicrotasks();
+    assert.equal(closed, true);
   } finally {
     drainCleanups();
   }

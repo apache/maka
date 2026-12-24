@@ -2609,6 +2609,11 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
 /// The props of [`ContextMenu`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ContextMenuProps {
+    /// iOS: target only inline text links under the finger. Shows the web
+    /// origin (otherwise the menu title), never loading the destination.
+    /// Supply one Open item; both it and the preview press the original link.
+    #[prop(default)]
+    pub open_text_link: Prop<bool>,
     /// Open (controlled): the app owns the value and changes it in
     /// `onOpenChange`. Without it the menu keeps its own state. Set true
     /// by the app itself (a key of its own, a list with the focus asking
@@ -3039,6 +3044,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                     let (title, disabled) = (props.title, props.disabled);
                     when(system, move || {
                         system_menu(
+                            props.open_text_link,
                             items,
                             title,
                             disabled,
@@ -3175,6 +3181,7 @@ const PREVIEW_ASIDE: f32 = 100_000.0;
 /// by, and `open` (with `at`, where a finger asked for it) shows it.
 #[allow(clippy::too_many_arguments)]
 fn system_menu(
+    open_text_link: Prop<bool>,
     items: Prop<Vec<MenuButtonItem>>,
     title: Prop<Option<SharedString>>,
     disabled: Prop<bool>,
@@ -3195,6 +3202,9 @@ fn system_menu(
         .when(android, |v| v.inset_0())
         .when(!android, |v| v.size_0())
         .pointer_events(PointerEvents::None)
+        .prop("openTextLink", move || {
+            JsonValue::Bool(open_text_link.get())
+        })
         .prop("preview", move || {
             JsonValue::Bool(preview.slot.with(Option::is_some))
         })
