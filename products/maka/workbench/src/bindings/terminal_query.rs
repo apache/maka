@@ -659,28 +659,32 @@ fn location_number(field: &str) -> Option<u32> {
     field.parse().ok().filter(|&n| n > 0)
 }
 
-fn timestamp_in_path(before: &str, after: &str) -> bool {
+fn timestamp_in_path(raw: &str, clock: regex::Match<'_>) -> bool {
     static DATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"[0-9]{4}[-._]?(?:0[1-9]|1[0-2])[-._]?(?:0[1-9]|[12][0-9]|3[01])[Tt_.-]$")
             .expect("valid date regex")
     });
+    let before = &raw[..clock.start()];
     if DATE.is_match(before) {
         return true;
     }
     if !before.is_empty() && !before.ends_with(['/', '\\', '_', '-']) {
         return false;
     }
-    let Some(suffix) = after.strip_prefix('.') else {
-        return false;
-    };
-    let mut fields = suffix.split(':');
-    let extension = fields.next().unwrap_or_default();
+    let mut fields = raw[clock.end()..].split(':');
+    let suffix = fields.next().unwrap_or_default();
     if fields
         .next()
         .is_some_and(|line| location_number(line).is_none())
     {
         return false;
     }
+    if suffix.is_empty() {
+        return clock.as_str().contains(['+', '-']);
+    }
+    let Some(extension) = suffix.strip_prefix('.') else {
+        return false;
+    };
     extension.bytes().any(|b| b.is_ascii_alphabetic())
         && extension
             .split(['.', '_', '-'])
@@ -692,16 +696,14 @@ fn location_colons(raw: &str) -> impl Iterator<Item = usize> + '_ {
         Regex::new(
             r"(?x)
             (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]
-            (?:[Zz]|(?:\.[0-9]+)?[+-][0-9]{2}:[0-5][0-9])?
+            (?:[Zz]|(?:\.[0-9]+)?[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?
             | :",
         )
         .expect("valid clock regex")
     });
     CLOCK_OR_COLON
         .find_iter(raw)
-        .filter(move |m| {
-            m.as_str() == ":" || !timestamp_in_path(&raw[..m.start()], &raw[m.end()..])
-        })
+        .filter(move |m| m.as_str() == ":" || !timestamp_in_path(raw, *m))
         .flat_map(|m| {
             m.as_str()
                 .match_indices(':')
@@ -1024,8 +1026,30 @@ mod tests {
         } else {
             ("file:///tmp/项目/main.rs", "/tmp/项目/main.rs")
         };
-        let report = "logs/report-2026-12-24T06:30:00.json";
-        let dotted = "logs/2026.12.24T06:30:00.json";
+        let timestamp_cases = [
+            "logs/report-2026-12-24T06:30:00.json",
+            "logs/2026.12.24T06:30:00.json",
+            "logs/2026.12.24T06:30:00+08:00.json",
+            "logs/2026-12-24T06:30:45.123-03:30",
+            "logs/report_06:30:45.txt",
+            "logs/report_06:30:45+08:00",
+            "logs/report_06:30:45-07:45",
+            "logs/report_06:30:45.123-03:30",
+            "logs/report_06:30:45.123+08:00.log",
+        ]
+        .into_iter()
+        .flat_map(|path| {
+            [
+                ("", path, "", ""),
+                ("", path, ":17", ""),
+                ("", path, ":12:3", ""),
+                ("", path, "(12,3)", ""),
+                ("", path, ":12", ":matched"),
+                ("", path, ":17", ":matched text"),
+                ("", path, ":17:1", ":marker"),
+                ("", path, ":12:3", ":matched text"),
+            ]
+        });
         let (kana_uri, kana_path) = if cfg!(windows) {
             (
                 "file:///C:/カ\u{3099}イト\u{3099}.md",
@@ -1041,21 +1065,6 @@ mod tests {
             ("", file_uri, ":12:3", "。"),
             ("", kana_uri, ":12:3", "。"),
             ("", "src/ハ\u{309a}ス.md", ":12", "。"),
-            ("", report, ":17", ""),
-            ("", report, "", ""),
-            ("", report, ":12:3", ""),
-            ("", report, ":17", ":matched text"),
-            ("", dotted, "", ""),
-            ("", dotted, ":17", ""),
-            ("", dotted, ":12:3", ""),
-            ("", dotted, ":17", ":matched text"),
-            ("", dotted, ":12:3", ":matched text"),
-            (
-                "",
-                "logs/2026.12.24T06:30:00+08:00.json",
-                ":17",
-                ":matched text",
-            ),
             ("", "src/main.rs", ":12", ":fn main() {"),
             ("", "src/main.rs", ":12", ":other.rs:17"),
             ("", "src/main.rs", ":12:3", ":2026.json:17"),
@@ -1068,19 +1077,18 @@ mod tests {
             ("", "logs/2026.12.24T06:30:45/Makefile", ":17", ":target"),
             ("", "logs/2026.12.24T06:30:45", "", ""),
             ("", "logs/2026.12.24T06:30:45", ":17", ":2026.json:25"),
-            ("", "logs/2026-12-24T06:30:45.123-03:30", ":17", ":matched"),
-            ("", "logs/2026-12-24T06:30:45.123-03:30", "", ""),
-            ("", "logs/report_06:30:45.txt", ":17", ":matched"),
-            ("", "logs/report_06:30:45.txt", "", ""),
-            ("", "logs/report_06:30:45.txt", ":12:3", ""),
-            ("", "logs/report_06:30:45.txt", "(12,3)", ""),
-            ("", "logs/report_06:30:45.123+08:00.log", ":12", ":matched"),
             ("", "logs/report_06:30:45.log.1", "", ""),
             ("", "logs/report_06:30:45.log.1.gz", ":12:3", ":matched"),
+            ("", "logs/file_02", ":12:33", ""),
+            ("", "logs/file_02", ":12:33", ":marker"),
             ("", "logs/file_02", ":12", ":33Z"),
             ("", "logs/file-02", ":12", ":33/config"),
             ("", r"C:\logs\file-02", ":12", r":33\config"),
             ("", "logs/file_02", ":12", ":33+1"),
+            ("", "logs/file_02", ":12", ":33+24:00"),
+            ("", "logs/file_02", ":12", ":33+08:60"),
+            ("", "logs/file_02", ":12", ":33+08:00/config"),
+            ("", "logs/file_02", ":12", ":33-03:30:error"),
             ("", "logs/file-02", ":12", ":33-text"),
             ("", "logs/file_02", ":12", ":33.14"),
             ("", "logs/file_02", ":12", ":33.json/config"),
@@ -1089,6 +1097,7 @@ mod tests {
             ("", "logs/build-20261239-02", ":12", ":33Z"),
             ("", "logs/report_06:30:45.7z", ":12", ":matched"),
             ("", "logs/file_02", ":12:3", ":33Z"),
+            ("", "logs/undated_02", ":12:1", ":33.json"),
             ("", "logs/file_02", ":12:3", ":matched"),
             ("", "src/Makefile", ":12", ":target"),
             ("", "src/Makefile", ":12:3", ":other.rs:17"),
@@ -1126,7 +1135,10 @@ mod tests {
             ("\"don't\" '", r"C:\my dir\a.ts", "", "'"),
             ("[", "[id]/page.ts", ":12:3", "]"),
             ("[", "[[...slug]]/page.ts", ":12:3", "]"),
-        ] {
+        ]
+        .into_iter()
+        .chain(timestamp_cases)
+        {
             let text = format!("{prefix}{path}{location}{suffix}");
             let screen = screen_with(&text, 80, 2);
             let line = read_line(View::Live(&screen), 0);
@@ -1150,6 +1162,8 @@ mod tests {
             let expected = match location {
                 "" => (None, None),
                 ":12" => (Some(12), None),
+                ":12:1" => (Some(12), Some(1)),
+                ":12:33" => (Some(12), Some(33)),
                 ":17" => (Some(17), None),
                 ":17:1" => (Some(17), Some(1)),
                 ":12:3" | "(12,3)" => (Some(12), Some(3)),
