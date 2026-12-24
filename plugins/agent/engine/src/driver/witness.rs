@@ -970,15 +970,7 @@ pub(super) async fn settle_reconcile(
     store: &Store,
     publication: &PendingPublication,
 ) -> Result<PublicationResolution, RunError> {
-    match publication.reconcile(store).await {
-        Ok(resolution) => Ok(resolution),
-        Err(error) if unknown_commit(&error) => final_receipt(store, publication, error).await,
-        Err(error) if definite_settlement_failure(&error) => Err(error.into()),
-        Err(error) => Err(RunError::PublicationUncertain {
-            publication: Box::new(publication.clone()),
-            source: error,
-        }),
-    }
+    settle_uncertain(store, publication).await
 }
 
 pub(super) async fn settle_result(

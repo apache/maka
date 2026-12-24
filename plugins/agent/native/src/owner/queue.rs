@@ -1381,6 +1381,7 @@ impl Owner {
                     .await
                 {
                     Ok(exit) => {
+                        cleanup_store.finish();
                         tracing::error!(%run, %error, "Agent Run failed after a driver error");
                         Ok(exit)
                     }
@@ -1393,6 +1394,8 @@ impl Owner {
                             )
                             .await;
                             cleanup = super::driver_cleanup::ScopeCleanup::Unconfirmed;
+                        } else {
+                            cleanup_store.finish();
                         }
                         tracing::error!(%run, %error, %failure, "Agent Run failure could not be recorded");
                         Err(error)
@@ -1559,12 +1562,15 @@ impl Owner {
                 }
             }
             if recorded {
+                cleanup.finish();
                 tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
             } else if let Some((failure, transient)) = failure {
                 if let RunError::PublicationUncertain { publication, .. } = &failure {
                     self.retain_pending_cleanup(session, cleanup, (**publication).clone())
                         .await;
                     unconfirmed = true;
+                } else {
+                    cleanup.finish();
                 }
                 if transient && transient_driver_error(&error) {
                     tracing::warn!(
@@ -1589,6 +1595,7 @@ impl Owner {
                     pin = true;
                 }
             } else {
+                cleanup.finish();
                 pin = true;
             }
         }

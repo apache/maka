@@ -215,13 +215,16 @@ impl CleanupStore {
     fn has_lease(&self) -> bool {
         self.lease.is_some()
     }
-}
-impl Drop for CleanupStore {
-    fn drop(&mut self) {
+    pub(super) fn finish(mut self) {
         self.store.take();
         if let Some(lease) = self.lease.take() {
             lease.finish();
         }
+    }
+}
+impl Drop for CleanupStore {
+    fn drop(&mut self) {
+        self.store.take();
     }
 }
 
@@ -265,7 +268,9 @@ impl Owner {
                 );
             }
         }
-        drop(incoming);
+        if let Some(cleanup) = incoming.take() {
+            cleanup.finish();
+        }
         self.physical_availability_changed();
     }
 
@@ -302,7 +307,7 @@ impl Owner {
                             if entry.publications.is_empty()
                                 && let Some(entry) = runs.pending_cleanup.remove(&session)
                             {
-                                finished.push(entry);
+                                finished.push(entry.store);
                             }
                         }
                     }
@@ -313,7 +318,9 @@ impl Owner {
                 }
             }
         }
-        drop(finished);
+        for cleanup in finished {
+            cleanup.finish();
+        }
         if changed {
             self.physical_availability_changed();
         }
@@ -387,6 +394,7 @@ impl Owner {
                     Err(RunError::Blocked(reason)) if matches!(reason.as_ref(), maka_agent_facts::durable::BlockerKind::ModelCleanupUnconfirmed { .. })
                 );
                 if result.is_err() && !unavailable {
+                    cleanup.finish();
                     return Err("model_cleanup_reconciliation_failed".into());
                 }
                 if result.is_err() {
@@ -394,16 +402,27 @@ impl Owner {
                 }
                 drop(activity);
                 if self.stop.is_cancelled() {
+                    cleanup.finish();
                     return Ok(());
                 }
-                self.require_execution(&candidate.session_id).await?;
-                let Some(claim) = self
+                if let Err(error) = self.require_execution(&candidate.session_id).await {
+                    cleanup.finish();
+                    return Err(error);
+                }
+                let claim = match self
                     .durable
                     .reserve_driver(candidate.run, DriverPurpose::Business, self.stop.clone())
                     .await
-                    .map_err(|_| "model_settlement_claim_failed".to_owned())?
-                else {
-                    continue;
+                {
+                    Ok(Some(claim)) => claim,
+                    Ok(None) => {
+                        cleanup.finish();
+                        continue;
+                    }
+                    Err(_) => {
+                        cleanup.finish();
+                        return Err("model_settlement_claim_failed".into());
+                    }
                 };
                 let activity = DriverActivity(claim.clone());
                 let engine = Engine::new(cleanup.store());
@@ -425,6 +444,8 @@ impl Owner {
                         return Err("model_cleanup_blocker_publication_failed".into());
                     }
                     if result.is_err() {
+                        drop(engine);
+                        cleanup.finish();
                         return Err("model_cleanup_blocker_publication_failed".into());
                     }
                 }
@@ -443,8 +464,12 @@ impl Owner {
                 }
                 drop(activity);
                 if result.is_err() {
+                    drop(engine);
+                    cleanup.finish();
                     return Err("model_canonical_settlement_failed".into());
                 }
+                drop(engine);
+                cleanup.finish();
             }
         }
     }
@@ -506,8 +531,12 @@ impl Owner {
                     owner
                         .retain_pending_cleanup(&session, cleanup, (**publication).clone())
                         .await;
+                } else {
+                    cleanup.finish();
                 }
                 tracing::error!(%run, %error, "Original task cleanup observer stopped");
+            } else {
+                cleanup.finish();
             }
             drop(activity);
             if changed {

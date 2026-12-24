@@ -226,12 +226,13 @@ impl OriginalScope {
             Self::Driver {
                 driver: None,
                 cells: None,
+                effects,
                 pending,
                 ..
-            } => pending
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .is_none(),
+            } => {
+                let pending = pending.lock().unwrap_or_else(|error| error.into_inner());
+                pending.is_none() && !effects.has_pending()
+            }
             Self::Preparation(Some(model)) => model.is_cleanup_unrecoverable(),
             Self::Preparation(None) => true,
             _ => false,

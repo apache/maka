@@ -403,6 +403,8 @@ impl Owner {
                         .await;
                     if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
                         self.retain_pending_cleanup(&view.spec.session_id, cleanup, (**publication).clone()).await;
+                    } else {
+                        cleanup.finish();
                     }
                     return result;
                 }
@@ -418,6 +420,8 @@ impl Owner {
                         .await;
                     if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
                         self.retain_pending_cleanup(&view.spec.session_id, cleanup, (**publication).clone()).await;
+                    } else {
+                        cleanup.finish();
                     }
                     return result;
                 }
