@@ -22,6 +22,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/attachments/drag.m");
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
+        println!("cargo:rerun-if-changed=src/paste.m");
         println!("cargo:rerun-if-changed=src/symbols.m");
         println!("cargo:rustc-link-lib=framework=Symbols");
         println!("cargo:rerun-if-changed=src/catalog_search.m");
@@ -34,6 +35,7 @@ fn main() {
             .file("src/attachments/drag.m")
             .file(source)
             .file("src/refresh.m")
+            .file("src/paste.m")
             .file("src/symbols.m")
             .file("src/catalog_search.m")
             .file("src/live_activity.m")
