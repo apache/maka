@@ -456,6 +456,7 @@
   "Quote limit reached ({count})": "Limite de citations atteinte ({count})",
   "Quote line to chat": "Citer cette ligne dans le chat",
   "Quote line {line} to chat": "Citer la ligne {line} dans le chat",
+  "Quote selection": "Citer la sélection",
   "Quoted {path}": "{path} cité",
   "Quoted {path}:{line}": "{path}:{line} cité",
   "Rate limited": "Limite de requêtes atteinte",

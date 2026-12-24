@@ -456,6 +456,7 @@
   "Quote limit reached ({count})": "Quote limit reached ({count})",
   "Quote line to chat": "Quote line to chat",
   "Quote line {line} to chat": "Quote line {line} to chat",
+  "Quote selection": "Quote selection",
   "Quoted {path}": "Quoted {path}",
   "Quoted {path}:{line}": "Quoted {path}:{line}",
   "Rate limited": "Rate limited",

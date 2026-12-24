@@ -232,8 +232,8 @@ export function MessageBody(props: {
   selecting?: boolean;
   details: MessageDetailsAction;
   onSelectMessages?: () => void;
-  limitReached: boolean;
-  onQuote: (row: HistoryRow, text: string) => boolean;
+  canQuote: boolean;
+  onQuote: (row: HistoryRow, text: string) => void;
   onAskSide?: (row: HistoryRow, text: string) => boolean;
 }) {
   const selection = signal<{ key: string; body: string; text: string } | null>(null);
@@ -257,11 +257,8 @@ export function MessageBody(props: {
     return props.publishOutline?.({ key: props.row.key, view, headings: parsed });
   });
   const quoteSelection = () => {
-    const text = trimHostWhitespace(selectedExcerpt());
-    if (text && !props.limitReached && props.onQuote(props.row, text)) {
-      selection.set(null);
-      area?.clearSelection();
-    }
+    const text = selectedExcerpt();
+    if (text && !props.selecting && props.canQuote) props.onQuote(props.row, text);
   };
 
   const askSide = () => {
@@ -285,9 +282,9 @@ export function MessageBody(props: {
           !props.selecting && isQuotable(props.row)
             ? [
                 {
-                  label: tr('Add to quotes'),
+                  label: tr('Quote selection'),
                   symbol: 'quote.bubble',
-                  disabled: props.limitReached,
+                  disabled: !props.canQuote,
                   onSelect: quoteSelection,
                 },
                 { ...props.details, symbol: 'info.circle' },
@@ -365,8 +362,8 @@ export function MessageBody(props: {
       </View>
       <If when={!props.selecting && selectedExcerpt()}>
         <Button
-          accessibilityLabel={tr('Add to quotes')}
-          disabled={props.limitReached}
+          accessibilityLabel={tr('Quote selection')}
+          disabled={!props.canQuote}
           onPress={quoteSelection}
           class="active:opacity-60 disabled:opacity-45"
           style={{
@@ -380,7 +377,7 @@ export function MessageBody(props: {
         >
           <Icon name="quote" color={token('muted-foreground')} size={16} />
           <Text style={{ ...type.footnote, color: token('foreground') }}>
-            {tr('Add to quotes')}
+            {tr('Quote selection')}
           </Text>
         </Button>
       </If>

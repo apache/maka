@@ -456,6 +456,7 @@
   "Quote limit reached ({count})": "Достигнут лимит цитат ({count})",
   "Quote line to chat": "Цитировать строку в чат",
   "Quote line {line} to chat": "Цитировать строку {line} в чат",
+  "Quote selection": "Цитировать выделение",
   "Quoted {path}": "Процитировано: {path}",
   "Quoted {path}:{line}": "Процитировано: {path}:{line}",
   "Rate limited": "Превышен лимит запросов",

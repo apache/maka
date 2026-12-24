@@ -202,6 +202,22 @@ fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
 
 #[cfg(all(test, not(target_os = "ios")))]
 #[test]
+fn quoting_an_excerpt_preserves_the_draft_without_submitting() {
+    let host = HostChannel::new();
+    let (sent, received) = std::sync::mpsc::channel();
+    host.handle("ios.hostMutate", move |mut call| {
+        sent.send(call.take_data()).unwrap();
+    });
+    let mut app = preview_fixture("tests/quoteExcerpt.tsx", host);
+    app.wait_for("text:unfinished | ell | original").unwrap();
+    assert_eq!(
+        received.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
 fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     use nsh_testing::DialogAnswer;
     use serde_json::json;
