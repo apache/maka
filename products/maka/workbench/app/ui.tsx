@@ -44,12 +44,11 @@ import {
   headerShowsSidebarToggle,
   headerInsets,
   sidebarShortcut,
-  sidebarRowHeight,
+  sidebarToggleSize,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
   TITLE_BAR_HEIGHT,
   topChromeBar,
-  windowTitleBarHeight,
   windowDrag,
 } from './chrome';
 import { appearance } from './appearance';
@@ -1517,6 +1516,8 @@ export function IconButton(props: {
   onPress: () => void;
 }) {
   const iconColor = () => (props.selected ? C.accentText : C.muted);
+  const compactIcon = () =>
+    Boolean(props.compact) && platform.idiom !== 'terminal' && !isTouchIdiom();
   return (
     <Button
       pressScale="icon"
@@ -1530,15 +1531,20 @@ export function IconButton(props: {
       onPress={props.onPress}
       style={{
         ...controlStyle(),
-        width: props.compact ? 24 : 32,
-        minHeight: props.compact ? 24 : 32,
-        paddingVertical: props.compact ? 4 : 8,
-        paddingHorizontal: props.compact ? 4 : 8,
+        width: compactIcon() ? 24 : 32,
+        minHeight: compactIcon() ? 24 : 32,
+        paddingVertical: compactIcon() ? 4 : 8,
+        paddingHorizontal: compactIcon() ? 4 : 8,
         alignItems: 'center',
         flexShrink: 0,
       }}
     >
-      <IconSwap name={props.icon} color={iconColor()} filled={props.selected} />
+      <IconSwap
+        name={props.icon}
+        size={compactIcon() ? 14 : 16}
+        color={iconColor()}
+        filled={props.selected}
+      />
     </Button>
   );
 }
@@ -1721,7 +1727,7 @@ export function SidebarToggle(props: {
   toggle(): void;
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
 }) {
-  const size = () => (platform.idiom === 'terminal' ? 32 : sidebarRowHeight());
+  const size = () => sidebarToggleSize();
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
   let hovered = false;
@@ -1754,8 +1760,9 @@ export function SidebarToggle(props: {
         ...controlStyle(),
         borderRadius: radius(CONTROL_RADIUS),
         width: size(),
-        height: topChromeBar ? windowTitleBarHeight() : size(),
-        paddingHorizontal: 8,
+        minHeight: size(),
+        height: size(),
+        paddingHorizontal: 0,
         paddingVertical: 0,
         alignItems: 'center',
       }}
@@ -2011,24 +2018,38 @@ export function Header(props: {
           onPress={props.files}
           style={{
             ...headerControlStyle(),
+            ...(desktop
+              ? {
+                  minHeight: 24,
+                  height: 24,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(8),
+                  backgroundColor: C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: C.lineSoft,
+                }
+              : {}),
             flexDirection: 'row',
             alignItems: 'center',
-            gap: desktop ? 4 : 8,
+            gap: desktop ? 5 : 8,
             maxWidth: desktop ? 180 : 240,
             minWidth: desktop ? 30 : 0,
             ...(desktop ? { overflow: 'hidden' as const } : {}),
             flexShrink: desktop ? 2 : 1,
           }}
-          hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
-          activeStyle={quietActiveStyle()}
+          hoverStyle={
+            desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
+          }
+          activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
-          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
+          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: desktop ? C.muted : C.secondary,
+                fontSize: desktop ? fontSizes.small : fontSizes.secondary,
+                lineHeight: 16,
+                color: C.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },
@@ -2148,10 +2169,20 @@ export function Header(props: {
           onPress={props.inspector!.toggle}
           style={{
             ...iconStyle(28),
+            borderRadius: radius(8),
             backgroundColor: props.inspector!.open ? C.card : 'transparent',
+            ...(props.inspector!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
+          hoverStyle={
+            props.inspector!.open
+              ? { backgroundColor: layered(C.card, 'hover') }
+              : quietHoverStyle()
+          }
+          activeStyle={
+            props.inspector!.open
+              ? { backgroundColor: layered(C.card, 'press') }
+              : quietActiveStyle()
+          }
           focusStyle={quietFocusStyle()}
         >
           <Icon
@@ -2172,10 +2203,16 @@ export function Header(props: {
           onPress={props.stage!.toggle}
           style={{
             ...iconStyle(),
+            borderRadius: radius(8),
             backgroundColor: props.stage!.open ? C.card : 'transparent',
+            ...(props.stage!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
+          hoverStyle={
+            props.stage!.open ? { backgroundColor: layered(C.card, 'hover') } : quietHoverStyle()
+          }
+          activeStyle={
+            props.stage!.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()
+          }
           focusStyle={quietFocusStyle()}
         >
           <View

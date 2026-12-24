@@ -168,7 +168,13 @@ import {
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import { ownTitleBar, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import {
+  ownTitleBar,
+  sidebarIconSize,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  windowDrag,
+} from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
 import {
@@ -397,7 +403,7 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
-    fontSize: fontSizes.body,
+    fontSize: fontSizes.secondary,
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
     fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
@@ -1685,10 +1691,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             ...raisedControlStyle(),
             borderRadius: radius(CONTROL_RADIUS),
             paddingHorizontal: 8,
+            minHeight: navigationRowHeight(),
             height: navigationRowHeight(),
             flexDirection: 'row',
             gap: 8,
-            paddingVertical: 8,
+            paddingVertical: 0,
             alignItems: 'center',
           }}
           hoverStyle={
@@ -1706,10 +1713,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="squarePen" size={18} color={C.secondary} />
+          <Icon name="squarePen" size={sidebarIconSize()} color={C.secondary} />
           <Text
             style={[
-              { color: navText(), fontSize: fontSizes.body, flex: 1, minWidth: 0 },
+              { color: navText(), fontSize: fontSizes.secondary, flex: 1, minWidth: 0 },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -1750,7 +1757,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             flexDirection: 'row',
             alignItems: 'center',
             paddingHorizontal: 8,
+            paddingVertical: 0,
             gap: 8,
+            minHeight: navigationRowHeight(),
             height: navigationRowHeight(),
             backgroundColor: platform.idiom === 'terminal' ? C.background : 'transparent',
             borderRadius: radius(CONTROL_RADIUS),
@@ -1758,13 +1767,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           surface="subtle"
           focusStyle={platform.idiom === 'terminal' ? controlFocusStyle() : quietFocusStyle()}
         >
-          <Icon name="search" size={18} color={C.secondary} />
+          <Icon name="search" size={sidebarIconSize()} color={C.secondary} />
           <If
             when={platform.idiom === 'terminal'}
             else={
               <Text
                 style={[
-                  { color: navText(), flex: 1, fontSize: fontSizes.body },
+                  { color: navText(), flex: 1, fontSize: fontSizes.secondary },
                   { numberOfLines: 1 },
                 ]}
               >
@@ -1798,7 +1807,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               flexDirection: 'row',
               gap: 8,
               paddingHorizontal: 8,
-              paddingVertical: 8,
+              paddingVertical: 0,
               alignItems: 'center',
               borderRadius: radius(CONTROL_RADIUS),
             }}
@@ -1811,7 +1820,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="baka"
-              size={18}
+              size={sidebarIconSize()}
               color={botSelected() ? C.text : C.secondary}
               filled={botSelected()}
             />
@@ -1983,7 +1992,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               flexDirection: 'row',
               gap: 8,
               paddingHorizontal: 8,
-              paddingVertical: 8,
+              paddingVertical: 0,
               alignItems: 'center',
               borderRadius: radius(CONTROL_RADIUS),
             }}
@@ -1996,7 +2005,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="activity"
-              size={18}
+              size={sidebarIconSize()}
               color={automationsSelected() ? C.text : C.secondary}
               filled={automationsSelected()}
             />
@@ -2015,6 +2024,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               gap: 8,
               paddingHorizontal: 8,
+              paddingVertical: 0,
+              minHeight: navigationRowHeight(),
               height: navigationRowHeight(),
               borderRadius: radius(CONTROL_RADIUS),
             }}
@@ -2022,8 +2033,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="rooms" size={18} color={C.secondary} />
-            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
+            <Icon name="rooms" size={sidebarIconSize()} color={C.secondary} />
+            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.secondary }}>
               {tr('Rooms')}
             </Text>
           </Button>
@@ -2043,6 +2054,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               gap: 8,
               paddingHorizontal: 8,
+              paddingVertical: 0,
+              minHeight: navigationRowHeight(),
               height: navigationRowHeight(),
               borderRadius: radius(CONTROL_RADIUS),
             }}
@@ -2051,7 +2064,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="inbox"
-              size={18}
+              size={sidebarIconSize()}
               color={browser.filter() === 'needs_you' ? C.text : C.secondary}
               filled={browser.filter() === 'needs_you'}
             />
@@ -2084,15 +2097,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   alignItems: 'center',
                   gap: 8,
                   paddingHorizontal: 8,
+                  paddingVertical: 0,
+                  minHeight: navigationRowHeight(),
                   height: navigationRowHeight(),
-                  borderRadius: radius(8),
+                  borderRadius: radius(CONTROL_RADIUS),
                 }}
                 selectedStyle={{ backgroundColor: stateLayer('selected') }}
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="mosaic" color={C.muted} />
-                <Text style={{ color: C.muted, flex: 1, fontSize: fontSizes.body }}>
+                <Icon name="mosaic" size={sidebarIconSize()} color={C.muted} />
+                <Text style={{ color: C.muted, flex: 1, fontSize: fontSizes.secondary }}>
                   {tr('More features')}
                 </Text>
               </Button>
@@ -2272,12 +2287,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             alignItems: 'center',
             gap: 8,
             paddingHorizontal: 8,
+            paddingVertical: 0,
+            minHeight: navigationRowHeight(),
+            height: navigationRowHeight(),
+            borderRadius: radius(CONTROL_RADIUS),
           }}
           surface="subtle"
           focusStyle={quietFocusStyle()}
         >
-          <Icon name="back" color={C.secondary} />
-          <Text style={{ color: C.text, fontWeight: fontWeights.medium }}>{tr('Archived')}</Text>
+          <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+          <Text
+            style={{ color: C.text, fontSize: fontSizes.secondary, fontWeight: fontWeights.medium }}
+          >
+            {tr('Archived')}
+          </Text>
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
@@ -2980,16 +3003,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
                         >
+                          <Icon name={open() ? 'down' : 'right'} size={12} color={C.muted} />
                           <Icon
                             name={open() ? 'folderOpen' : 'folder'}
-                            size={18}
+                            size={sidebarIconSize()}
                             color={C.secondary}
                           />
                           <Text
                             style={[
                               {
-                                fontSize: fontSizes.body,
-                                lineHeight: 20,
+                                fontSize: fontSizes.secondary,
+                                lineHeight: 18,
                                 fontWeight: fontWeights.medium,
                                 color: C.text,
                                 flex: 1,
@@ -3003,7 +3027,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           <If when={!open() && groupHasUnread()}>
                             <Icon name="unread" color={C.accentText} />
                           </If>
-                          <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                         </Button>
                       </View>
                     );
@@ -3070,7 +3093,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                   const projectRow = () => !pinned && showProjectsSection();
                   const hasHeaderComputer = () => projectRow() && group().headerComputer !== null;
-                  const groupHeight = () => (hasHeaderComputer() ? 46 : navigationRowHeight());
+                  const groupHeight = () =>
+                    platform.idiom === 'terminal'
+                      ? hasHeaderComputer()
+                        ? 48
+                        : 32
+                      : hasHeaderComputer()
+                        ? sidebarRowHeight() > 36
+                          ? 46
+                          : 42
+                        : navigationRowHeight();
                   const canCreate = () =>
                     browser.filter() === 'all' &&
                     (workspace() !== null || connectedCheckouts().length > 0);
@@ -3188,16 +3220,21 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           when={hasHeaderComputer()}
                           else={
                             <>
+                              <Icon name={open() ? 'down' : 'right'} size={12} color={C.muted} />
                               <If when={projectRow()}>
-                                <Icon name="folderOpen" size={18} color={C.secondary} />
+                                <Icon
+                                  name={open() ? 'folderOpen' : 'folder'}
+                                  size={sidebarIconSize()}
+                                  color={C.secondary}
+                                />
                               </If>
                               <Text
                                 role={pinned ? 'header' : undefined}
                                 style={[
                                   projectRow()
                                     ? {
-                                        fontSize: fontSizes.body,
-                                        lineHeight: 20,
+                                        fontSize: fontSizes.secondary,
+                                        lineHeight: 18,
                                         fontWeight: fontWeights.medium,
                                         color: C.text,
                                         flex: 1,
@@ -3215,7 +3252,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               <If when={!open() && groupHasUnread()}>
                                 <Icon name="unread" color={C.accentText} />
                               </If>
-                              <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                             </>
                           }
                         >
@@ -3223,15 +3259,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             style={{
                               flexDirection: 'row',
                               alignItems: 'center',
-                              gap: 8,
+                              gap: 6,
                             }}
                           >
-                            <Icon name="folderOpen" size={18} color={C.secondary} />
+                            <Icon name={open() ? 'down' : 'right'} size={12} color={C.muted} />
+                            <Icon
+                              name={open() ? 'folderOpen' : 'folder'}
+                              size={sidebarIconSize()}
+                              color={C.secondary}
+                            />
                             <Text
                               style={[
                                 {
-                                  fontSize: fontSizes.body,
-                                  lineHeight: 20,
+                                  fontSize: fontSizes.secondary,
+                                  lineHeight: 18,
                                   fontWeight: fontWeights.medium,
                                   color: C.text,
                                   flex: 1,
@@ -3245,14 +3286,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             <If when={!open() && groupHasUnread()}>
                               <Icon name="unread" color={C.accentText} />
                             </If>
-                            <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                           </View>
                           <View
                             style={{
                               flexDirection: 'row',
                               alignItems: 'center',
                               gap: 4,
-                              paddingStart: 24,
+                              paddingStart: 38,
                             }}
                           >
                             <Icon
@@ -3319,7 +3359,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
-                              <Icon name="squarePen" size={18} color={C.muted} />
+                              <Icon name="squarePen" size={sidebarIconSize()} color={C.muted} />
                             </Button>
                           }
                         >
@@ -3348,7 +3388,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 focusStyle={quietFocusStyle()}
                                 disabledStyle={controlDisabledStyle}
                               >
-                                <Icon name="squarePen" size={18} color={C.muted} />
+                                <Icon name="squarePen" size={sidebarIconSize()} color={C.muted} />
                               </Button>
                             }
                           >
@@ -3832,7 +3872,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             paddingVertical: isTwoLine() ? 4 : 0,
                             justifyContent: 'center',
                             gap: isTwoLine() ? 2 : 0,
-                            borderRadius: radius(8),
+                            borderRadius: radius(CONTROL_RADIUS),
                             opacity: sessionDrop.state()?.item.key === key() ? 0.35 : 1,
                             backgroundColor:
                               platform.idiom === 'terminal'
@@ -4204,19 +4244,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             ...controlStyle(),
             flex: 1,
             minHeight: navigationRowHeight(),
+            height: navigationRowHeight(),
+            paddingVertical: 0,
             flexDirection: 'row',
             justifyContent: 'flex-start',
             alignItems: 'center',
             gap: 8,
             paddingHorizontal: 8,
+            borderRadius: radius(CONTROL_RADIUS),
           }}
           surface="subtle"
           focusStyle={
             platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
           }
         >
-          <Icon name="settings" size={18} color={C.secondary} />
-          <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
+          <Icon name="settings" size={sidebarIconSize()} color={C.secondary} />
+          <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
+            {tr('Settings')}
+          </Text>
         </Button>
         <If when={platform.idiom !== 'terminal'}>
           <Button
@@ -4233,9 +4278,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             )}
             style={{
               ...controlStyle(),
+              minHeight: navigationRowHeight(),
               width: navigationRowHeight(),
               height: navigationRowHeight(),
+              paddingVertical: 0,
               paddingHorizontal: 0,
+              borderRadius: radius(CONTROL_RADIUS),
               alignItems: 'center',
               justifyContent: 'center',
             }}
@@ -4245,6 +4293,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="archive"
+              size={sidebarIconSize()}
               color={browser.filter() === 'archived' ? C.accentText : C.muted}
               filled={browser.filter() === 'archived'}
             />
