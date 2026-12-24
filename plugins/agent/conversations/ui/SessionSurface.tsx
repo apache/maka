@@ -743,7 +743,10 @@ export function createConversationUi(
         });
         return;
       }
-      pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      const details = pendingModelDetails();
+      if (details.kind !== 'ready' || !selectionForChoice(backend, details.choice)) {
+        pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      }
       try {
         const result = await host.query('agent', 'model', { backend });
         if (!alive || generation !== pendingModelGeneration) return;
