@@ -24,10 +24,44 @@ typedef void (^MakaPasteReply)(NSString *);
 @interface MakaPairingPasteView : UIView
 @property(nonatomic, copy) MakaPasteReply reply;
 @property(nonatomic) NSUInteger request;
+@property(nonatomic) BOOL disabled;
+@property(nonatomic) UIUserInterfaceStyle appliedStyle;
 @property(nonatomic, weak) UIPasteControl *control API_AVAILABLE(ios(16.0));
 @end
 
 @implementation MakaPairingPasteView
+- (void)updatePasteControl {
+    if (@available(iOS 16.0, *)) {
+        UITraitCollection *traits = self.traitCollection;
+        if (!self.window || (self.control && self.appliedStyle == traits.userInterfaceStyle)) return;
+
+        // Secure Paste snapshots its colors when the control is created.
+        [self.control removeFromSuperview];
+        self.appliedStyle = traits.userInterfaceStyle;
+        UIPasteControlConfiguration *configuration = [UIPasteControlConfiguration new];
+        configuration.baseBackgroundColor = [UIColor.systemGray4Color resolvedColorWithTraitCollection:traits];
+        configuration.baseForegroundColor = [UIColor.labelColor resolvedColorWithTraitCollection:traits];
+        configuration.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        UIPasteControl *control = [[UIPasteControl alloc] initWithConfiguration:configuration];
+        self.control = control;
+        control.frame = self.bounds;
+        control.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        control.target = self;
+        control.enabled = !self.disabled;
+        [self addSubview:control];
+    }
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    [self updatePasteControl];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    [self updatePasteControl];
+}
+
 - (void)pasteItemProviders:(NSArray<NSItemProvider *> *)providers {
     NSItemProvider *provider = providers.firstObject;
     Class type = [provider canLoadObjectOfClass:NSString.class] ? NSString.class : NSURL.class;
@@ -55,24 +89,13 @@ UIView *maka_pairing_paste(MakaPasteReply reply) NS_RETURNS_RETAINED {
     view.reply = reply;
     view.pasteConfiguration = [[UIPasteConfiguration alloc] initWithAcceptableTypeIdentifiers:
         [NSString.readableTypeIdentifiersForItemProvider arrayByAddingObjectsFromArray:NSURL.readableTypeIdentifiersForItemProvider]];
-    if (@available(iOS 16.0, *)) {
-        UIPasteControlConfiguration *configuration = [UIPasteControlConfiguration new];
-        configuration.baseBackgroundColor = UIColor.systemGray4Color;
-        configuration.baseForegroundColor = UIColor.labelColor;
-        configuration.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-        UIPasteControl *control = [[UIPasteControl alloc] initWithConfiguration:configuration];
-        view.control = control;
-        control.frame = view.bounds;
-        control.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        control.target = view;
-        [view addSubview:control];
-    }
     return view;
 }
 
 void maka_pairing_paste_disabled(MakaPairingPasteView *view, bool disabled) {
     if (@available(iOS 16.0, *)) {
         if (disabled) view.request++;
+        view.disabled = disabled;
         view.control.enabled = !disabled;
     }
 }
