@@ -2382,7 +2382,7 @@ export function createConversationController(
         ? current.input.text
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
-      if (!mergeAttachments(key, send.draft.attachments)) return false;
+      mergeAttachments(key, send.draft.attachments);
       updateDraft(rootId, sessionId, (draft) => ({
         ...draft,
         input: { text },
