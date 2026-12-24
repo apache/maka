@@ -981,7 +981,7 @@ impl Driver for Remote {
             files: content
                 .files
                 .iter()
-                .map(|f| nsh_dev::protocol::TestFile::new(&f.name, &f.mime, f.data.clone()))
+                .map(|f| nsh_dev::protocol::TestFile::new(&f.name, &f.mime, f.data.to_vec()))
                 .collect(),
             uris: content.uris.clone(),
         })

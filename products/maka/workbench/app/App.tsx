@@ -125,17 +125,20 @@ import {
   C,
   controlHoverStyle,
   controlStyle,
+  controlWellRadius,
   ink,
   lineWidth,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   radius,
-  raisedControlStyle,
+  segmentedThumbStyle,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
   controlDisabledStyle,
   fontWeights,
+  isTouchIdiom,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
@@ -2568,7 +2571,8 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
         padding: 2,
         gap: 2,
-        borderRadius: radius(8),
+        borderRadius:
+          platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
       }}
     >
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
@@ -2581,13 +2585,13 @@ function App(
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
-              height: 28,
+              height: isTouchIdiom() ? 32 : 26,
               alignItems: 'center',
               justifyContent: 'center',
               ...(workspaceMode() === mode()
-                ? raisedControlStyle()
+                ? segmentedThumbStyle()
                 : { backgroundColor: 'transparent' }),
-              borderRadius: radius(6),
+              borderRadius: platform.idiom === 'terminal' ? radius(6) : radius(PILL),
             }}
             surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
             focusStyle={quietFocusStyle()}
@@ -2595,9 +2599,11 @@ function App(
           >
             <Text
               style={{
-                ...menuDetailTextStyle,
-                fontWeight: fontWeights.medium,
+                fontSize: 13,
+                lineHeight: 16,
+                fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
                 color: workspaceMode() === mode() ? C.text : C.secondary,
+                ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
               }}
             >
               {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}

@@ -81,10 +81,12 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  controlWellRadius,
   ink,
   PILL,
   quietFocusStyle,
   radius,
+  segmentedThumbStyle,
   selectedRowStyle,
   stateLayer,
   textTooltip,
@@ -1164,7 +1166,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                   gap: 2,
                   padding: 2,
                   backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-                  borderRadius: radius(PILL),
+                  borderRadius:
+                    platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
                 }}
               >
                 <Each of={['read_only', 'session'] as const}>
@@ -1177,6 +1180,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                       )}
                       selected={workerTools() === profile()}
                       tone={workerTools() === profile() ? undefined : 'quiet'}
+                      style={workerTools() === profile() ? segmentedThumbStyle() : undefined}
                       disabled={busy() || !basis()}
                       onPress={() => changeWorkerTools(profile())}
                     />

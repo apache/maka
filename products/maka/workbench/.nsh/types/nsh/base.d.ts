@@ -2581,6 +2581,8 @@ export interface TextViewCodeActionEvent {
   id: string;
   /** The code block. */
   code: TextViewCodeBlock;
+  /** The presenting block's shared element key when codeBlockZoom is enabled. */
+  zoomSource?: string | null;
 }
 
 /** A block of code. */
@@ -3774,6 +3776,8 @@ export interface CommandProps extends Omit<ComponentHostProps, "ref" | "accessib
 export declare const Command: ((props: CommandProps) => JSX.Element);
 
 export interface ContextMenuProps extends ComponentHostProps {
+  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. Supply one Open item; both it and the preview press the original link. */
+  openTextLink?: boolean;
   /** Open (controlled): the app owns the value and changes it in `onOpenChange`. Without it the menu keeps its own state. Set true by the app itself (a key of its own, a list with the focus asking for its row's menu), it opens as from the keyboard: below the trigger with the keyboard focus on its first enabled item. */
   open?: boolean | null;
   /** No menu: the secondary button and held fingers do nothing. */
@@ -3825,7 +3829,7 @@ export interface ContextMenuProps extends ComponentHostProps {
   /** iOS only, with `items`: what the system lifts beside the menu in place of the trigger (a message's or a document's content, a conversation's last lines). Made when a finger goes down on the trigger and laid out at its own size out of sight, then shown as a picture of how it looked when the menu opened; gone once the menu closed. Change `previewRevision` after changing its content to refresh the picture while it is shown. A press reports `onPreviewPress`. Without it, or when it is not laid out yet, the trigger lifts. Not used on the other platforms, nor for the secondary click's compact menu, which has no preview. */
   preview?: JSX.Element;
   /** iOS: change after the preview's content changes to refresh its picture. `onPreviewShow` is sent when the system requests the preview; `onPreviewHide` is sent when that opening ends. */
-  previewRevision?: number;
+  previewRevision?: number | null;
   /** The items, made on each opening. */
   children?: JSX.Element;
   /** It opened or closed (a secondary click or a held finger, a press outside or on the backdrop, Escape or back, an item chosen), with why: set `open` to follow it. */
@@ -5947,6 +5951,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   codeBlockScrollbar?: boolean;
   /** Whether code blocks name their language where the view shows it: in a terminal, a label above the code (default true). Off where the app names the language itself, around the view (a header of its own over a view that shows only the code); the code is highlighted by its language either way. */
   codeBlockLanguageLabel?: boolean;
+  /** Give each built-in code block a shared element key for its action's zoom transition. */
+  codeBlockZoom?: boolean;
   /** Whether tables show the scroll indicator of their horizontal scroll view (default true). */
   tableScrollbar?: boolean;
   /** Shown inline at the end of the last block (a streaming reply's caret). */

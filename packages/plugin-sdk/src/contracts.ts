@@ -40482,6 +40482,12 @@ export const contracts: {
                     type: 'string',
                     default: '',
                   },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind'],
@@ -40516,6 +40522,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
                   },
                 },
                 additionalProperties: false,
@@ -40753,6 +40765,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
                   },
                 },
                 additionalProperties: false,
@@ -76766,6 +76784,12 @@ export const contracts: {
                 type: 'string',
                 default: '',
               },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 1,
+                maximum: 2048,
+              },
             },
             additionalProperties: false,
           },
@@ -76999,6 +77023,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
                   },
                 },
                 additionalProperties: false,
@@ -110477,6 +110507,10 @@ export const contracts: {
               path: {
                 type: 'string',
               },
+              recursive: {
+                type: 'boolean',
+                default: false,
+              },
             },
             required: ['path'],
             title: 'NotesDeleteFolderInput',
@@ -110925,6 +110959,9 @@ export const contracts: {
               },
               targetId: {
                 type: 'string',
+              },
+              title: {
+                type: ['string', 'null'],
               },
             },
             required: ['id', 'targetId'],
@@ -111636,6 +111673,26 @@ export const contracts: {
                   },
                 },
                 required: ['kind', 'fromId', 'toId', 'revision'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'folder_deleted',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  deletedIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                required: ['kind', 'path', 'deletedIds'],
               },
               {
                 type: 'object',

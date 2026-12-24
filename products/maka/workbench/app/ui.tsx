@@ -44,7 +44,7 @@ import {
   headerShowsSidebarToggle,
   headerInsets,
   sidebarShortcut,
-  sidebarRowHeight,
+  sidebarToggleSize,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
   TITLE_BAR_HEIGHT,
@@ -53,7 +53,10 @@ import {
 } from './chrome';
 import { appearance } from './appearance';
 import {
+  contrast,
+  controlWellRadius,
   darkBackground,
+  defaultRuntimePalette,
   lookChoice,
   lookElevation,
   lookRadius,
@@ -61,6 +64,7 @@ import {
   lookTokens,
   mix,
   PILL,
+  presetLooks,
   shapeValue,
   type Look,
   type LookTokens,
@@ -119,78 +123,57 @@ export function textTooltip(
 // surface in light and its darkest in dark; the sidebar sits one step toward the middle (about 2%
 // ink in light, 4% white in dark), and sheets, menus and fills step from the panel.
 const DARK = {
-  /** The content panel: the darkest surface. */
-  background: '#111418',
-  /** A sheet, a menu or a popover: about 5% white over the panel. */
-  surface: '#1d2025',
-  /** A fill on a sheet: inline code, a track, a badge. */
-  raised: '#21252b',
-  text: '#eef1f5',
-  secondary: '#c3c9d1',
-  muted: '#8e97a2',
-  accent: '#6cbcf0',
-  accentHover: '#9ad3f7',
-  /** The accent as text on the window's surfaces (links, a selected item's label). */
-  accentText: '#6cbcf0',
+  ...defaultRuntimePalette.dark,
+  accentHover: '#93c5fd',
   /** Text and icons on an accent fill. */
-  onAccent: '#0f1215',
+  onAccent: '#0d1016',
   /** The fill of the one action a view leads with (Send, a dialog's confirm): ink, not a hue. */
-  action: '#eef1f5',
+  action: '#eceff5',
   /** `action` hovered or pressed. */
-  actionHover: '#d3d9e1',
+  actionHover: '#d5dce7',
   /** Text and icons on an `action` fill. */
-  onAction: '#12161c',
+  onAction: '#11151d',
   /** Maka's own mark: the logo's blue. */
-  brand: '#47a3e2',
-  warning: '#e7b86b',
-  danger: '#f48a8a',
+  brand: '#60a5fa',
+  warning: '#fbbf24',
+  danger: '#f87171',
   /** Lines and state layers are the ink (`text`) at a fixed opacity, so one reads alike on every
-   * surface it crosses. `line` (9% in light, 11% in dark) frames a field or the panel's edge and
+   * surface it crosses. `line` (10% in light, 11% in dark) frames a field or the panel's edge and
    * marks a focused composer. */
-  line: '#eef1f51c',
+  line: '#eceff51c',
   /** The quiet line (6%, 7% in dark): what rests on the panel (a message, a tool's card, a menu)
    * and the rules that divide rows. */
-  lineSoft: '#eef1f512',
+  lineSoft: '#eceff511',
   /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
-  pressed: '#2b3037',
-  /** The sidebar's and title bar's fill. */
-  sidebar: '#1b1e22',
-  success: '#9bd5a5',
-  added: '#1d3326',
-  removed: '#3a2428',
+  pressed: '#2b3344',
+  success: '#4ade80',
+  added: '#1a3326',
+  removed: '#3a2228',
   /** Behind a dialog. */
   scrim: '#00000099',
   /** Under what floats: menus and popovers. */
   shadow: '#00000099',
   /** Light along a lifted surface's top edge. */
-  highlight: '#ffffff11',
+  highlight: '#ffffff0e',
 };
 const LIGHT: typeof DARK = {
-  background: '#ffffff',
-  surface: '#f3f5f7',
-  raised: '#e9ecf0',
-  text: '#12161c',
-  secondary: '#3d444e',
-  muted: '#5f6772',
-  accent: '#1a6aa8',
-  accentHover: '#155a90',
-  accentText: '#1a6aa8',
+  ...defaultRuntimePalette.light,
+  accentHover: '#1d4ed8',
   onAccent: '#ffffff',
-  action: '#12161c',
-  actionHover: '#2d343e',
+  action: '#141820',
+  actionHover: '#2a3140',
   onAction: '#ffffff',
-  brand: '#47a3e2',
-  warning: '#9a5b00',
-  danger: '#c43c3c',
-  line: '#12161c17',
-  lineSoft: '#12161c0f',
-  pressed: '#e0e4e9',
-  sidebar: '#f8f9fa',
-  success: '#1f7a3a',
+  brand: '#2563eb',
+  warning: '#b45309',
+  danger: '#b91c1c',
+  line: '#1418201a',
+  lineSoft: '#14182010',
+  pressed: '#dfe4eb',
+  success: '#15803d',
   added: '#e2f3e6',
   removed: '#fbe7e8',
   scrim: '#0c121c40',
-  shadow: '#0c121c29',
+  shadow: '#0c121c24',
   highlight: '#ffffff',
 };
 /** The default palette's colors in one appearance. */
@@ -225,7 +208,7 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
     /** A corner of radius `n` in the default look, as this look draws it. */
     radius: (n: number) => {
       const value = shaped();
-      return value ? lookRadius(value, n) : n;
+      return value ? lookRadius(value, n) : lookRadius(presetLooks.default, n);
     },
     /** The width of the line around a control, a field or a card. */
     lineWidth: () => {
@@ -579,7 +562,7 @@ export const shortcut = (label: string, keystroke: string) =>
 export const controlStyle = () =>
   ({
     minHeight: isTouchIdiom() ? 36 : 32,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
     borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
@@ -792,7 +775,55 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
         'boxShadow' in own
           ? `${ring}, ${own.boxShadow}`
           : lit()
-            ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px ${darkInk() ? '#0000004d' : inked(0.06)}`
+            ? darkInk()
+              ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px #0000004d`
+              : `${ring}, 0 1px 2px ${inked(0.06)}`
+            : ring;
+      return { backgroundColor: colors.sheet, boxShadow };
+    },
+    /** The active thumb inside a segmented control's `ink(0.055)` well. In lifted light mode the
+     * well already frames the white thumb, so a soft drop shadow alone avoids a heavy double-border
+     * bottom; dark, flat, high-contrast and custom-shadow looks retain the defining ink ring. */
+    segmentedThumbStyle: () => {
+      if (terminal) return { backgroundColor: colors.raised };
+      const value = look();
+      const high = !!value && lookChoice(value, 'contrast') === 'high';
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(0.07)}`;
+      const own = controlShadow();
+      const boxShadow =
+        'boxShadow' in own
+          ? `${ring}, ${own.boxShadow}`
+          : lit()
+            ? high
+              ? `${ring}, 0 1px 2px ${darkInk() ? '#0000004d' : inked(0.06)}`
+              : darkInk()
+                ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px #0000004d`
+                : `0 1px 2px ${inked(0.045)}`
+            : ring;
+      return { backgroundColor: colors.sheet, boxShadow };
+    },
+    /** A selected row resting on the sidebar chrome (`C.chrome`): crisp sheet surface when chrome
+     * and sheet have distinct luminance, falling back to a tinted selection layer on low-contrast
+     * dark flat or high-contrast presets (`mono`, `terminal`, `contrast`). */
+    sidebarSelectedRowStyle: () => {
+      if (terminal) return { backgroundColor: colors.raised };
+      const value = look();
+      const high = !!value && lookChoice(value, 'contrast') === 'high';
+      if (contrast(colors.sheet, colors.chrome) < SIDEBAR_SHEET_MIN_CONTRAST) {
+        return {
+          backgroundColor: inked(stateAlphaOf('selected', darkInk(), high)),
+          boxShadow: `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.06 : 0.055)}`,
+        };
+      }
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.08)}`;
+      const own = controlShadow();
+      const boxShadow =
+        'boxShadow' in own
+          ? `${ring}, ${own.boxShadow}`
+          : lit()
+            ? darkInk()
+              ? `inset 0 1px 0 ${colors.highlight}, ${ring}`
+              : `${ring}, 0 1px 2px ${inked(0.06)}`
             : ring;
       return { backgroundColor: colors.sheet, boxShadow };
     },
@@ -800,6 +831,12 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
     fieldHighlight: () => (terminal || !lit() ? null : darkInk() ? '#ffffff0d' : colors.highlight),
   };
 }
+/** Minimum luminance contrast between `sheet` and `chrome` required to use `sheet` as a distinct
+ * selected sidebar row fill instead of a translucent selection layer. */
+const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
+/** Whether the active look uses `C.sheet` (vs a translucent selection layer) for selected sidebar rows. */
+export const sidebarSelectedUsesSheet = () =>
+  platform.idiom !== 'terminal' && contrast(C.sheet, C.chrome) >= SIDEBAR_SHEET_MIN_CONTRAST;
 /** The elevation of the look in effect. */
 export const {
   topHighlightStyle,
@@ -807,6 +844,8 @@ export const {
   dialogElevation,
   sheetElevation,
   raisedControlStyle,
+  segmentedThumbStyle,
+  sidebarSelectedRowStyle,
   fieldHighlight,
 } = lookDepth(() => appearance.look());
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
@@ -819,14 +858,14 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   borderRadius: radius(corner),
   ...(lifted ? sheetElevation() : {}),
 });
-export { PILL };
+export { controlWellRadius, PILL };
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
  * Terminals draw their own composer. */
 export const COMPOSER_TRAY_INSET = 4;
-export const composerTrayStyle = (corner: number) =>
-  platform.idiom === 'terminal'
+export const composerTrayStyle = (corner: number, hasShelf = true) =>
+  platform.idiom === 'terminal' || !hasShelf
     ? {}
     : {
         backgroundColor: C.chrome,
@@ -837,17 +876,23 @@ export const composerTrayStyle = (corner: number) =>
         ...sheetElevation(),
       };
 /** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. Where a look draws heavy lines (wider than a point, or high contrast) the tray's
- * line frames the field alone, so the two do not read as a double frame; focus still draws `line`. */
-export const composerFieldStyle = (focused = false) => ({
+ * pass `focused`. Standalone renders a full border + elevation (`lineSoft` at rest, `line` on focus);
+ * inside a tray, heavy-border/high-contrast looks let the tray's line frame the field at rest while
+ * focus still draws `line`. */
+export const composerFieldStyle = (focused = false, standalone = false) => ({
   backgroundColor: C.sheet,
   ...(lineWidth() > 1 || highContrast()
-    ? { borderWidth: 1, borderColor: focused ? C.line : 'transparent' }
+    ? {
+        borderWidth: standalone ? lineWidth() : 1,
+        borderColor: focused ? C.line : standalone ? C.lineSoft : 'transparent',
+      }
     : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
-  ...(() => {
-    const highlight = fieldHighlight();
-    return highlight ? { boxShadow: `inset 0 1px 0 ${highlight}` } : {};
-  })(),
+  ...(standalone
+    ? sheetElevation()
+    : (() => {
+        const highlight = fieldHighlight();
+        return highlight ? { boxShadow: `inset 0 1px 0 ${highlight}` } : {};
+      })()),
 });
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
@@ -887,7 +932,7 @@ export const menuLabelStyle = () => ({
 });
 export const menuSeparatorStyle = () => ({
   height: 1,
-  backgroundColor: C.line,
+  backgroundColor: C.lineSoft,
   marginVertical: 4,
   marginHorizontal: 8,
 });
@@ -1496,6 +1541,8 @@ export function IconButton(props: {
   onPress: () => void;
 }) {
   const iconColor = () => (props.selected ? C.accentText : C.muted);
+  const compactIcon = () =>
+    Boolean(props.compact) && platform.idiom !== 'terminal' && !isTouchIdiom();
   return (
     <Button
       pressScale="icon"
@@ -1509,15 +1556,20 @@ export function IconButton(props: {
       onPress={props.onPress}
       style={{
         ...controlStyle(),
-        width: props.compact ? 24 : 32,
-        minHeight: props.compact ? 24 : 32,
-        paddingVertical: props.compact ? 4 : 8,
-        paddingHorizontal: props.compact ? 4 : 8,
+        width: compactIcon() ? 24 : 32,
+        minHeight: compactIcon() ? 24 : 32,
+        paddingVertical: compactIcon() ? 4 : 8,
+        paddingHorizontal: compactIcon() ? 4 : 8,
         alignItems: 'center',
         flexShrink: 0,
       }}
     >
-      <IconSwap name={props.icon} color={iconColor()} filled={props.selected} />
+      <IconSwap
+        name={props.icon}
+        size={compactIcon() ? 14 : 16}
+        color={iconColor()}
+        filled={props.selected}
+      />
     </Button>
   );
 }
@@ -1700,6 +1752,7 @@ export function SidebarToggle(props: {
   toggle(): void;
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
 }) {
+  const size = () => sidebarToggleSize();
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
   let hovered = false;
@@ -1731,9 +1784,10 @@ export function SidebarToggle(props: {
       style={{
         ...controlStyle(),
         borderRadius: radius(CONTROL_RADIUS),
-        width: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
-        height: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
-        paddingHorizontal: 8,
+        width: size(),
+        minHeight: size(),
+        height: size(),
+        paddingHorizontal: 0,
         paddingVertical: 0,
         alignItems: 'center',
       }}
@@ -1785,7 +1839,8 @@ export function ViewSegmentGroup(props: { children: JSX.Element; accessibilityLa
         alignItems: 'center',
         gap: 2,
         padding: 2,
-        borderRadius: radius(8),
+        borderRadius:
+          platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
         backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
       }}
     >
@@ -1812,9 +1867,9 @@ export function ViewSegment(props: {
       style={{
         height: 24,
         paddingHorizontal: 9,
-        borderRadius: radius(6),
+        borderRadius: platform.idiom === 'terminal' ? radius(6) : radius(PILL),
         justifyContent: 'center',
-        ...(props.selected ? raisedControlStyle() : { backgroundColor: 'transparent' }),
+        ...(props.selected ? segmentedThumbStyle() : { backgroundColor: 'transparent' }),
       }}
     >
       <Text
@@ -1823,6 +1878,7 @@ export function ViewSegment(props: {
           lineHeight: 16,
           color: props.selected ? C.text : C.secondary,
           fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+          ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
         }}
       >
         {props.label}
@@ -1989,24 +2045,38 @@ export function Header(props: {
           onPress={props.files}
           style={{
             ...headerControlStyle(),
+            ...(desktop
+              ? {
+                  minHeight: 24,
+                  height: 24,
+                  paddingHorizontal: 7,
+                  borderRadius: radius(8),
+                  backgroundColor: C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: C.lineSoft,
+                }
+              : {}),
             flexDirection: 'row',
             alignItems: 'center',
-            gap: desktop ? 4 : 8,
+            gap: desktop ? 5 : 8,
             maxWidth: desktop ? 180 : 240,
             minWidth: desktop ? 30 : 0,
             ...(desktop ? { overflow: 'hidden' as const } : {}),
             flexShrink: desktop ? 2 : 1,
           }}
-          hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
-          activeStyle={quietActiveStyle()}
+          hoverStyle={
+            desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
+          }
+          activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
-          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
+          <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
           <Text
             style={[
               {
-                ...captionTextStyle,
-                color: desktop ? C.muted : C.secondary,
+                fontSize: desktop ? fontSizes.small : fontSizes.secondary,
+                lineHeight: 16,
+                color: C.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },
@@ -2126,10 +2196,20 @@ export function Header(props: {
           onPress={props.inspector!.toggle}
           style={{
             ...iconStyle(28),
+            borderRadius: radius(8),
             backgroundColor: props.inspector!.open ? C.card : 'transparent',
+            ...(props.inspector!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
+          hoverStyle={
+            props.inspector!.open
+              ? { backgroundColor: layered(C.card, 'hover') }
+              : quietHoverStyle()
+          }
+          activeStyle={
+            props.inspector!.open
+              ? { backgroundColor: layered(C.card, 'press') }
+              : quietActiveStyle()
+          }
           focusStyle={quietFocusStyle()}
         >
           <Icon
@@ -2150,10 +2230,16 @@ export function Header(props: {
           onPress={props.stage!.toggle}
           style={{
             ...iconStyle(),
+            borderRadius: radius(8),
             backgroundColor: props.stage!.open ? C.card : 'transparent',
+            ...(props.stage!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
+          hoverStyle={
+            props.stage!.open ? { backgroundColor: layered(C.card, 'hover') } : quietHoverStyle()
+          }
+          activeStyle={
+            props.stage!.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()
+          }
           focusStyle={quietFocusStyle()}
         >
           <View

@@ -104,6 +104,7 @@ import {
   fontWeights,
   Header,
   ink,
+  controlWellRadius,
   inputBorderRadius,
   inputTextStyle,
   layered,
@@ -111,7 +112,7 @@ import {
   PILL,
   quietFocusStyle,
   radius,
-  raisedControlStyle,
+  segmentedThumbStyle,
   raisedShadow,
   SearchClearButton,
   selectedRowStyle,
@@ -349,7 +350,7 @@ function SegmentedBar<T extends string>(props: {
               borderWidth: lineWidth(),
               borderColor: C.line,
             }
-          : { borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
+          : { borderRadius: controlWellRadius(radius(PILL), 2), backgroundColor: ink(0.055) }),
         ...(props.fullWidth ? { width: '100%' } : { alignSelf: 'flex-start' }),
       }}
     >
@@ -374,7 +375,7 @@ function SegmentedBar<T extends string>(props: {
                 justifyContent: 'center',
                 gap: 5,
                 backgroundColor: active() ? C.card : 'transparent',
-                ...(active() ? (terminal ? raisedShadow() : raisedControlStyle()) : {}),
+                ...(active() ? (terminal ? raisedShadow() : segmentedThumbStyle()) : {}),
               }}
               surface={active() ? 'bare' : 'quiet'}
               focusStyle={

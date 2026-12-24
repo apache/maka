@@ -1842,6 +1842,7 @@ pub(super) fn TerminalView(
 
     view()
         .test_id("terminal-canvas")
+        .focusable(false)
         .label(move || props.accessibility_label.get())
         .flex_1()
         .min_h(px(0.0))

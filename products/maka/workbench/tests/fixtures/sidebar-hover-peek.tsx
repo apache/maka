@@ -33,6 +33,7 @@ import {
   Input,
   Menu,
   Workbench,
+  WorkbenchTitleBar,
 } from '../../app/Workbench';
 
 installWorkbenchLocaleCatalog();
@@ -94,15 +95,14 @@ function SidebarHoverPeek() {
   return (
     <View style={{ flex: 1 }}>
       <If when={topChromeBar}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', height: 38, paddingLeft: 8 }}>
-          <SidebarToggle
-            expanded={topChromeSidebar.shown()}
-            toggle={topChromeSidebar.toggle}
-            hover={topChromeSidebar.hover}
-          />
+        <WorkbenchTitleBar
+          showToggle
+          expanded={topChromeSidebar.shown()}
+          toggle={topChromeSidebar.toggle}
+          hover={topChromeSidebar.hover}
+        >
           <Text>mode:{mode()}</Text>
-          <View style={{ flex: 1 }} />
-        </View>
+        </WorkbenchTitleBar>
       </If>
 
       <View style={{ flex: 1, display: mode() === 'conversations' ? 'flex' : 'none' }}>

@@ -19,12 +19,14 @@
 
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import { escapePathText, formatFilePath } from './filePath';
 import {
   canSubmitInteraction,
   type InteractionQueue,
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { fileQuote, prepareQuote } from '../draftQuotes';
 import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
@@ -523,16 +525,17 @@ export function appendDraftQuotes(
   const { quotes } = getDraft(rootId, sessionId);
   const next = [...quotes];
   for (const { sourceKey, reference, anchor } of additions) {
-    const text = trimHostWhitespace(reference.text);
-    if (!text) return false;
-    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+    const prepared = prepareQuote(reference);
+    if (!prepared) return false;
+    if (
+      next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === reference.text)
+    )
       continue;
     if (next.length >= quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
       return false;
     }
-    const label = trimHostWhitespace(reference.label ?? '') || undefined;
-    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
+    next.push(draftQuote(sourceKey, prepared, anchor));
   }
   if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
@@ -557,14 +560,10 @@ export function appendFileQuote(
   rootId: string,
   sessionId: string,
   path: string,
-  line: number,
+  line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {
@@ -585,43 +584,6 @@ const gitEscapes: Record<string, string> = {
   t: '\t',
   v: '\v',
 };
-
-const pathUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-function decodePathUtf8(bytes: Uint8Array): string | undefined {
-  try {
-    return pathUtf8.decode(bytes);
-  } catch (cause) {
-    if (!(cause instanceof TypeError)) throw cause;
-    return undefined; // Git paths may contain arbitrary non-UTF-8 bytes.
-  }
-}
-
-function escapePathText(text: string): string {
-  return text.replaceAll('\\', '\\\\');
-}
-
-// A shared path spelling for list keys and quote labels: literal backslashes
-// are doubled, so an octal escape always denotes an undecodable byte.
-export function formatFilePath(bytes: Uint8Array): string {
-  const text = decodePathUtf8(bytes);
-  if (text !== undefined) return escapePathText(text);
-
-  let path = '';
-  for (let i = 0; i < bytes.length; ) {
-    const first = bytes[i];
-    const width = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    const scalar = decodePathUtf8(bytes.subarray(i, i + width));
-    if (scalar === undefined) {
-      path += '\\' + first.toString(8).padStart(3, '0');
-      i += 1;
-    } else {
-      path += escapePathText(scalar);
-      i += width;
-    }
-  }
-  return path;
-}
 
 function quotedGitPath(text: string) {
   const match = /^"((?:[^"\\]|\\.)*)"/.exec(text);
@@ -719,41 +681,6 @@ export function parseUnifiedDiffFiles(fullPatch: string): ParsedDiffFile[] {
     files.push({ path: path ?? 'changes.diff', oldPath, status, added, deleted, patch });
   }
   return files;
-}
-
-export function extractPatchLineText(
-  patch: string,
-  side: 'old' | 'new',
-  targetLine: number,
-): string {
-  const lines = patch.split('\n');
-  let oldCur = 0;
-  let newCur = 0;
-  let inHunk = false;
-  for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      oldCur = Number(hunk[1]);
-      newCur = Number(hunk[2]);
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) {
-      if (side === 'new' && newCur === targetLine) return line.slice(1);
-      newCur += 1;
-    } else if (line.startsWith('-')) {
-      if (side === 'old' && oldCur === targetLine) return line.slice(1);
-      oldCur += 1;
-    } else if (!line.startsWith('\\')) {
-      if ((side === 'new' && newCur === targetLine) || (side === 'old' && oldCur === targetLine)) {
-        return line.startsWith(' ') ? line.slice(1) : line;
-      }
-      oldCur += 1;
-      newCur += 1;
-    }
-  }
-  return '';
 }
 
 export async function fetchGitWorkspaceDiff(
@@ -859,13 +786,16 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, isBot = false) {
+function sendRejection(
+  result: Extract<AgentSendResult, { kind: 'rejected' }>,
+  isBot: () => boolean,
+) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
       return tr(
-        isBot
+        isBot()
           ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
@@ -982,7 +912,7 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
-  isBot = false,
+  isBot: () => boolean,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
@@ -1009,7 +939,7 @@ onRecoveredSend((receipt) => {
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
-      isHostBotSession(receipt.rootId, receipt.sessionId),
+      () => isHostBotSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -2371,7 +2301,7 @@ export function createConversationController(
         send,
         startsRun,
         result,
-        isBot() || isHostBotSession(rootId, sessionId),
+        () => isBot() || isHostBotSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
         if (settle(terminal)) notifyFailure(terminal.detail);
@@ -2452,7 +2382,7 @@ export function createConversationController(
         ? current.input.text
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
-      if (!mergeAttachments(key, send.draft.attachments)) return false;
+      mergeAttachments(key, send.draft.attachments);
       updateDraft(rootId, sessionId, (draft) => ({
         ...draft,
         input: { text },
