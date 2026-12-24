@@ -85,7 +85,7 @@ import {
   settingsColumnStyle,
   settingsColumnWidth,
   settingsGutter,
-  settingsInset,
+  settingsHeaderInset,
   settingsWideColumnWidth,
 } from './SettingsPage';
 import {
@@ -887,8 +887,8 @@ export function ModelSettings(props: {
               alignItems: 'center',
               gap: 8,
               minHeight: terminal ? 16 : rail() ? 56 : 52,
-              paddingLeft: headerGutter() + settingsInset,
-              paddingRight: headerGutter(),
+              paddingStart: headerGutter() + settingsHeaderInset,
+              paddingEnd: headerGutter(),
             }}
           >
             <If when={page()?.nested() ?? false}>

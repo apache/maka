@@ -635,7 +635,11 @@ function Pairing({ owner, configure }: Props & { configure(): void }) {
           description={tr('Confirm this code matches on the new device.')}
           trailing={
             <Text
-              style={{ fontSize: fontSizes.body, fontWeight: fontWeights.medium, color: C.text }}
+              style={{
+                fontSize: fontSizes.secondary,
+                fontWeight: fontWeights.medium,
+                color: C.text,
+              }}
             >
               {owner.sas()!.sas}
             </Text>
