@@ -17,7 +17,14 @@
  * under the License.
  */
 
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use nsh_core::{
     Size,
@@ -40,7 +47,7 @@ impl ImportSettingsFixtureHost {
     }
 }
 
-fn start_fixture() -> nsh_testing::Headless {
+fn start_fixture(chosen_folders: Vec<&'static str>) -> (nsh_testing::Headless, Arc<AtomicUsize>) {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(ImportSettingsFixtureHost));
@@ -61,7 +68,9 @@ fn start_fixture() -> nsh_testing::Headless {
         ..Default::default()
     })
     .unwrap();
-    nsh_testing::Headless::start(nsh_engine::EngineConfig {
+    let picks = Arc::new(AtomicUsize::new(0));
+    let picks_handle = Arc::clone(&picks);
+    let config = nsh_engine::EngineConfig {
         viewport: Size::new(px(1100.0), px(760.0)),
         environment: Environment {
             os: Os::MacOs,
@@ -69,14 +78,26 @@ fn start_fixture() -> nsh_testing::Headless {
             ..Environment::default()
         },
         ui_sets: sets,
-        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-    })
-    .unwrap()
+        ..nsh_engine::EngineConfig::new(
+            nsh_engine::Bundle::source(bundle.code)
+                .with_capabilities_json(Some(r#"{"host":["workspace.chooseFolder"]}"#))
+                .unwrap(),
+        )
+    };
+    config.host.handle("workspace.chooseFolder", move |call| {
+        let idx = picks_handle.fetch_add(1, Ordering::SeqCst);
+        let value = chosen_folders
+            .get(idx)
+            .map(|path| nsh_engine::JsonValue::from(*path))
+            .unwrap_or(nsh_engine::JsonValue::Null);
+        call.resolve(value);
+    });
+    (nsh_testing::Headless::start(config).unwrap(), picks)
 }
 
 #[test]
 fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end() {
-    let mut app = start_fixture();
+    let (mut app, _picks) = start_fixture(vec![]);
     app.wait_for("text:Refactor popover trigger").unwrap();
     app.wait_for("text:Antigravity design session").unwrap();
     app.wait_for("text:Settings view ready.").unwrap();
@@ -175,4 +196,27 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     .unwrap();
     app.press("role:button[TargetRoot]").unwrap();
     app.wait_for("text:No conversation sources found").unwrap();
+}
+
+#[test]
+fn import_settings_uses_native_folder_picker_for_workspace_and_source_folders() {
+    let (mut app, picks) =
+        start_fixture(vec!["/workspace/native-target", "/Users/dev/.claude-extra"]);
+    app.wait_for("text:Refactor popover trigger").unwrap();
+    app.wait_for("text:Settings view ready.").unwrap();
+
+    // Target workspace button invokes the OS native folder picker directly instead of WorkspacePicker.
+    app.press("id:import-workspace-button").unwrap();
+    app.wait_for("text:ws:/workspace/native-target").unwrap();
+    assert_eq!(picks.load(Ordering::SeqCst), 1);
+    assert!(!app.screen().shows("Choose workspace"));
+
+    // Adding a conversation source folder also invokes the OS native folder picker directly.
+    app.press("role:button[TargetSources]").unwrap();
+    app.wait_for("text:Conversation sources").unwrap();
+    app.press("role:button[Add folder…] >> nth=0").unwrap();
+    app.wait_for("text:/claude-extra/").unwrap();
+    assert!(app.screen().shows("/Users/dev/.claude-extra"));
+    assert_eq!(picks.load(Ordering::SeqCst), 2);
+    assert!(!app.screen().shows("Add project"));
 }

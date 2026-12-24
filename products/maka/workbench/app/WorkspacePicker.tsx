@@ -45,8 +45,8 @@ import { Input } from 'nsh/base';
 import type { ListRef, Signal } from 'nsh';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
-import { host as shell } from 'nsh';
 import { useHost } from './host';
+import { chooseNativeFolder } from './nativeFolderPicker';
 import type { RootClient } from './rootClient';
 import type {
   AgentDirectory,
@@ -263,10 +263,7 @@ export function WorkspacePicker(props: {
         // The dialog stays open as long as the user needs it.
         const currentTarget = activeTarget();
         const wslDistro = currentTarget ? currentTarget.wslDistro : host.wslDistro;
-        const folderParams = wslDistro ? { wslDistro } : {};
-        const path: string | null = await shell.call('workspace.chooseFolder', folderParams, {
-          timeout: 0,
-        });
+        const path = await chooseNativeFolder(wslDistro);
         if (!path || !alive || !props.current()) return;
         const targetRootId = props.targets
           ? (currentTarget as WorkspacePickerTarget | undefined)?.rootId

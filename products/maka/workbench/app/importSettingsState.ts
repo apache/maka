@@ -44,6 +44,7 @@ import type {
   ServiceMethods,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Host } from './host';
+import { canUseNativeFolderPicker, chooseNativeFolder } from './nativeFolderPicker';
 import {
   buildImportLocation,
   groupImportEntries,
@@ -163,7 +164,8 @@ export function createImportSettings(
 
   const importing = signal(false);
   const openingSession = signal(false);
-  const actionBusy = () => importing() || openingSession();
+  const pickingFolder = signal(false);
+  const actionBusy = () => importing() || openingSession() || pickingFolder();
   const changedNotice = signal(false);
   const actionError = signal('');
 
@@ -729,6 +731,7 @@ export function createImportSettings(
     batch(() => {
       importing.set(false);
       openingSession.set(false);
+      pickingFolder.set(false);
       sourceMutationBusy.set(false);
       loadingSources.set(true);
       loadingCatalog.set(false);
@@ -1116,11 +1119,64 @@ export function createImportSettings(
 
   const openWorkspaceChooser = () => {
     if (actionBusy()) return;
+    if (canUseNativeFolderPicker(host)) {
+      const myLoadGen = loadGeneration;
+      pickingFolder.set(true);
+      actionError.set('');
+      void chooseNativeFolder(host.wslDistro)
+        .then((path) => {
+          if (!path || !alive || myLoadGen !== loadGeneration) return;
+          setManualWorkspacePath(path);
+        })
+        .catch((reason) => {
+          if (alive && myLoadGen === loadGeneration) {
+            actionError.set(
+              renderText(
+                errorText(
+                  reason,
+                  'This folder is unavailable or cannot be opened. Choose another location or retry.',
+                ),
+              ),
+            );
+          }
+        })
+        .finally(() => {
+          if (alive) pickingFolder.set(false);
+        });
+      return;
+    }
     pickerOverlay.set({ kind: 'workspace', instance: ++pickerCounter });
   };
 
   const openSourceChooser = (tool: ImportToolKind) => {
     if (busy() || loadingSources()) return;
+    if (canUseNativeFolderPicker(host)) {
+      const myLoadGen = loadGeneration;
+      pickingFolder.set(true);
+      sourceMutationError.set('');
+      void chooseNativeFolder(host.wslDistro)
+        .then((path) => {
+          if (!alive) return;
+          pickingFolder.set(false);
+          if (!path || myLoadGen !== loadGeneration) return;
+          void addSourceFolder(tool, path);
+        })
+        .catch((reason) => {
+          if (!alive) return;
+          pickingFolder.set(false);
+          if (myLoadGen === loadGeneration) {
+            sourceMutationError.set(
+              renderText(
+                errorText(
+                  reason,
+                  'This folder is unavailable or cannot be opened. Choose another location or retry.',
+                ),
+              ),
+            );
+          }
+        });
+      return;
+    }
     pickerOverlay.set({ kind: 'source', tool, instance: ++pickerCounter });
   };
 
@@ -1214,6 +1270,7 @@ export function createImportSettings(
       manualWorkspacePath.set(null);
       importing.set(false);
       openingSession.set(false);
+      pickingFolder.set(false);
       sourceMutationBusy.set(false);
       loadingSources.set(false);
       loadingCatalog.set(false);
@@ -1272,7 +1329,7 @@ export function createImportSettings(
 
   const backLabel = () => tr('Back from import settings');
 
-  const busy = () => importing() || openingSession() || sourceMutationBusy();
+  const busy = () => importing() || openingSession() || sourceMutationBusy() || pickingFolder();
 
   const headerAction = () =>
     managingSources()

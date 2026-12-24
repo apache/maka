@@ -33,7 +33,7 @@ const BASE_ROOTS: readonly RootInfo[] = [
     kind: 'local',
     connected: true,
     state: 'local',
-    hostFs: 'posix',
+    hostFs: true,
     wslDistro: null,
   },
   {
@@ -42,7 +42,7 @@ const BASE_ROOTS: readonly RootInfo[] = [
     kind: 'remote',
     connected: true,
     state: 'direct',
-    hostFs: 'windows',
+    hostFs: false,
     wslDistro: null,
   },
   {
@@ -51,7 +51,7 @@ const BASE_ROOTS: readonly RootInfo[] = [
     kind: 'remote',
     connected: false,
     state: 'offline',
-    hostFs: 'posix',
+    hostFs: false,
     wslDistro: null,
   },
   {
@@ -60,7 +60,7 @@ const BASE_ROOTS: readonly RootInfo[] = [
     kind: 'remote',
     connected: false,
     state: 'reconnecting',
-    hostFs: 'posix',
+    hostFs: false,
     wslDistro: null,
   },
 ];
@@ -116,6 +116,16 @@ function Fixture() {
         }
         if (endpoint === 'agent' && method === 'botOutbox') {
           return { sessionId: 'bot_1', items: [] };
+        }
+        if (endpoint === 'agent' && method === 'listRoles') {
+          return { roles: [] };
+        }
+        if (endpoint === 'agent' && method === 'directories') {
+          return {
+            current: { name: 'work', path: 'C:/work' },
+            directories: [],
+            next: null,
+          };
         }
         return {};
       },

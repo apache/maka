@@ -213,6 +213,21 @@ function Fixture() {
         session: { id: 'sess_imported_1' },
       };
     }
+    if (input.kind === 'save_source') {
+      sourceRevision += 1;
+      const next = {
+        id: `src_added_${sourceRevision}`,
+        name: input.name,
+        location: input.location,
+        path: input.location.path,
+      };
+      activeSources = [...activeSources, next];
+      return {
+        kind: 'sources',
+        revision: sourceRevision,
+        sources: activeSources,
+      };
+    }
     if (input.kind === 'remove_source') {
       sourceRevision += 1;
       activeSources = activeSources.filter((src) => src.id !== input.id);
