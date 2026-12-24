@@ -66931,7 +66931,7 @@ export const contracts: {
               },
               cursor: {
                 description:
-                  'Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.',
+                  "Opaque pagination token from beforeCursor, afterCursor or a source page's next.",
                 type: ['string', 'null'],
                 default: null,
               },
@@ -66991,6 +66991,12 @@ export const contracts: {
                       'Return only Session status, Run state, pending interactions, and queue without transcript rows.',
                     type: 'string',
                     const: 'status_only',
+                  },
+                  {
+                    description:
+                      'Read one text body using sessionId and row with through. Continue by passing next unchanged.',
+                    type: 'string',
+                    const: 'source',
                   },
                 ],
               },
@@ -67134,70 +67140,80 @@ export const contracts: {
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentSessionReadOutput',
-            type: 'object',
-            properties: {
-              session: {
-                $ref: '#/$defs/AgentSessionSummary',
+            title: 'AgentSessionReadResult',
+            anyOf: [
+              {
+                $ref: '#/$defs/AgentSessionReadOutput',
               },
-              systemPrompt: {
-                type: ['string', 'null'],
+              {
+                $ref: '#/$defs/AgentSessionSourcePage',
               },
-              run: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentSessionRunOverview',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              pendingInteractions: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/InteractionRecord',
-                },
-              },
-              queuedMessages: {
-                type: 'array',
-                items: {
-                  $ref: '#/$defs/AgentQueuedMessageOverview',
-                },
-              },
-              queueRevision: {
-                type: ['integer', 'null'],
-                format: 'uint64',
-                minimum: 0,
-                maximum: 9007199254740991,
-              },
-              liveOutputPreview: {
-                type: ['string', 'null'],
-              },
-              room: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentRoomOverview',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              transcript: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentSessionTranscript',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-            },
-            additionalProperties: false,
-            required: ['session'],
+            ],
             $defs: {
+              AgentSessionReadOutput: {
+                type: 'object',
+                properties: {
+                  session: {
+                    $ref: '#/$defs/AgentSessionSummary',
+                  },
+                  systemPrompt: {
+                    type: ['string', 'null'],
+                  },
+                  run: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionRunOverview',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  pendingInteractions: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/InteractionRecord',
+                    },
+                  },
+                  queuedMessages: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentQueuedMessageOverview',
+                    },
+                  },
+                  queueRevision: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  liveOutputPreview: {
+                    type: ['string', 'null'],
+                  },
+                  room: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentRoomOverview',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  transcript: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionTranscript',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['session'],
+              },
               AgentSessionSummary: {
                 type: 'object',
                 properties: {
@@ -69503,6 +69519,61 @@ export const contracts: {
                   },
                 ],
               },
+              AgentSessionSourcePage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/AgentSessionSourceRole',
+                  },
+                  offset: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  next: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentSessionSourceNext',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'offset', 'totalBytes', 'text', 'next'],
+              },
+              AgentSessionSourceRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              AgentSessionSourceNext: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      view: {
+                        type: 'string',
+                        const: 'source',
+                      },
+                      cursor: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['view', 'cursor'],
+                  },
+                ],
+              },
             },
           },
           resources: {},
@@ -70071,315 +70142,6 @@ export const contracts: {
                     const: 'registered',
                   },
                 ],
-              },
-            },
-          },
-          resources: {},
-        },
-        sessionSource: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentSessionSourceInput',
-            type: 'object',
-            properties: {
-              sessionId: {
-                type: 'string',
-                minLength: 1,
-              },
-              through: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              position: {
-                $ref: '#/$defs/HistoryRowAddress',
-              },
-              offset: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-                maximum: 9007199254740991,
-                default: 0,
-              },
-            },
-            additionalProperties: false,
-            required: ['sessionId', 'through', 'position'],
-            $defs: {
-              HistoryRowAddress: {
-                description:
-                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'live',
-                      },
-                      sequence: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      fact: {
-                        $ref: '#/$defs/FactId',
-                      },
-                      itemIndex: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'snapshot',
-                      },
-                      path: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/RunId',
-                        },
-                      },
-                      snapshot: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      sequence: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      fact: {
-                        $ref: '#/$defs/FactId',
-                      },
-                      itemIndex: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'imported',
-                      },
-                      path: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/RunId',
-                        },
-                      },
-                      snapshot: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      messageOrdinal: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      partOrdinal: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
-                  },
-                ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'AgentSessionSourcePage',
-            type: 'object',
-            properties: {
-              role: {
-                $ref: '#/$defs/AgentSessionSourceRole',
-              },
-              offset: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              totalBytes: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 0,
-              },
-              text: {
-                type: 'string',
-              },
-              next: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/AgentSessionSourceInput',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-            },
-            additionalProperties: false,
-            required: ['role', 'offset', 'totalBytes', 'text', 'next'],
-            $defs: {
-              AgentSessionSourceRole: {
-                type: 'string',
-                enum: ['user', 'assistant'],
-              },
-              AgentSessionSourceInput: {
-                type: 'object',
-                properties: {
-                  sessionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  through: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 1,
-                    maximum: 9007199254740991,
-                  },
-                  position: {
-                    $ref: '#/$defs/HistoryRowAddress',
-                  },
-                  offset: {
-                    type: 'integer',
-                    format: 'uint64',
-                    minimum: 0,
-                    maximum: 9007199254740991,
-                    default: 0,
-                  },
-                },
-                additionalProperties: false,
-                required: ['sessionId', 'through', 'position'],
-              },
-              HistoryRowAddress: {
-                description:
-                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'live',
-                      },
-                      sequence: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      fact: {
-                        $ref: '#/$defs/FactId',
-                      },
-                      itemIndex: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'snapshot',
-                      },
-                      path: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/RunId',
-                        },
-                      },
-                      snapshot: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      sequence: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      fact: {
-                        $ref: '#/$defs/FactId',
-                      },
-                      itemIndex: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'imported',
-                      },
-                      path: {
-                        type: 'array',
-                        items: {
-                          $ref: '#/$defs/RunId',
-                        },
-                      },
-                      snapshot: {
-                        type: 'string',
-                        format: 'uuid',
-                      },
-                      messageOrdinal: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                      partOrdinal: {
-                        type: 'integer',
-                        format: 'uint64',
-                        minimum: 0,
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
-                  },
-                ],
-              },
-              FactId: {
-                type: 'string',
-                format: 'uuid',
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
             },
           },

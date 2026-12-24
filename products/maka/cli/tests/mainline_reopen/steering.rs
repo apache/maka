@@ -450,18 +450,19 @@ async fn assert_source(
     row: &Value,
     expected: &str,
 ) {
-    let mut input = json!({"sessionId": session, "through": through, "position": row["position"]});
+    let lookup = json!({"through": through, "position": row["position"], "field": "body"});
+    let mut input = json!({"sessionId": session, "row": lookup, "view": "source"});
     let mut offset = 0;
     loop {
-        let page = call(client, "agent", "sessionSource", input, Attachments::new()).await;
+        let page = call(client, "agent", "sessionRead", input, Attachments::new()).await;
         assert!(page.to_string().encode_utf16().count() <= maka_agent_facts::read::MAX_PAGE_CHARS);
         let text = page["text"].as_str().unwrap();
         assert!(!text.is_empty() && expected[offset..].starts_with(text));
         let end = offset + text.len();
         let next = (end < expected.len()).then(|| {
-            json!({
-                "sessionId": session, "through": through, "position": row["position"], "offset": end
-            })
+            let cursor = page["next"]["cursor"].as_str().unwrap();
+            assert!(!cursor.is_empty());
+            json!({"view": "source", "cursor": cursor})
         });
         assert_eq!(
             page,
@@ -470,10 +471,10 @@ async fn assert_source(
                 "totalBytes": expected.len(), "next": next
             })
         );
-        if page["next"].is_null() {
+        let Some(next) = next else {
             break;
-        }
-        input = page["next"].clone();
+        };
+        input = next;
         offset = end;
     }
 }
@@ -569,6 +570,12 @@ async fn history_usage_and_model_time_match_between_live_and_forked_snapshot() {
             assert_source(client, session_id, &obs["through"], &user, &question()).await;
             let reply = page["chunks"].as_array().unwrap().iter().find(|c| c["finalOutput"] == true).unwrap();
             assert_source(client, session_id, &obs["through"], reply, "Usage verified.").await;
+            let browse = call(client, "agent", "sessionRead", json!({
+                "sessionId": session_id,
+                "row": {"through": obs["through"], "position": reply["position"], "field": "body"}
+            }), Attachments::new()).await;
+            assert_eq!(browse["session"]["id"], session_id);
+            assert!(browse["transcript"]["items"].as_array().unwrap().iter().any(|item| item["text"] == "Usage verified."));
             let traces = call(client, "agent", "historyRequests", json!({"sessionId": session_id, "through": obs["through"], "position": user["position"]}), Attachments::new()).await;
             (obs, user["timing"].clone(), traces["requests"].as_array().unwrap().clone())
         }

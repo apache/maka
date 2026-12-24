@@ -18,15 +18,69 @@
  */
 
 use super::{Owner, Scope, check_cancelled, cut, encoded_bytes, open, source, stream, wire};
-use crate::contract::{SessionSourceInput, SessionSourcePage, SessionSourceRole};
+use crate::contract::{SessionReadInput, SessionSourceNext, SessionSourcePage, SessionSourceRole};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use maka_agent_facts::read::{MAX_PAGE_CHARS, json_char_utf16_len};
 use maka_agent_state::session_history::source_tree::SourceTree;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourceCursor {
+    session_id: String,
+    through: u64,
+    position: wire::HistoryRowAddress,
+    offset: u64,
+}
+
+impl SourceCursor {
+    fn resolve(input: SessionReadInput) -> Result<Self, String> {
+        if input.position.is_some()
+            || input.message_id.is_some()
+            || input.anchor.is_some()
+            || input.search_query.is_some()
+        {
+            return Err("Source view accepts only sessionId and row, or the returned next".into());
+        }
+        match (input.session_id, input.row, input.cursor) {
+            (Some(session_id), Some(row), None) if !session_id.trim().is_empty() => {
+                if row.field != wire::HistoryField::Body {
+                    return Err("agent_history_field_invalid".into());
+                }
+                Ok(Self {
+                    session_id,
+                    through: row
+                        .through
+                        .filter(|n| *n > 0)
+                        .ok_or("Source view requires row.through")?,
+                    position: row.position,
+                    offset: 0,
+                })
+            }
+            (None, None, Some(token)) if token.len() <= MAX_PAGE_CHARS => {
+                let bytes = URL_SAFE_NO_PAD
+                    .decode(token)
+                    .map_err(|_| "agent_cursor_invalid")?;
+                serde_json::from_slice(&bytes).map_err(|_| "agent_cursor_invalid".into())
+            }
+            _ => Err("Source view requires sessionId and row, or the returned next".into()),
+        }
+    }
+
+    fn next(&self) -> Result<SessionSourceNext, String> {
+        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(SessionSourceNext::Source {
+            cursor: URL_SAFE_NO_PAD.encode(bytes),
+        })
+    }
+}
 
 pub(crate) async fn session_source(
     owner: &Owner,
     scope: &Scope,
-    input: SessionSourceInput,
+    input: SessionReadInput,
 ) -> Result<SessionSourcePage, String> {
+    let input = SourceCursor::resolve(input)?;
     let history = open(owner, scope, &input.session_id).await?;
     let cut = cut(&history, Some(input.through)).await?;
     let tree = SourceTree::live(&history, &cut)
@@ -88,7 +142,7 @@ pub(crate) async fn session_source(
 }
 
 fn page(
-    mut input: SessionSourceInput,
+    mut input: SourceCursor,
     role: SessionSourceRole,
     excerpt: source::RenderedExcerpt,
 ) -> Result<SessionSourcePage, String> {
@@ -117,7 +171,7 @@ fn page(
         return Ok(page);
     }
     input.offset = end;
-    page.next = Some(input);
+    page.next = Some(input.next()?);
     let mut remaining = MAX_PAGE_CHARS.saturating_sub(encoded_bytes(&page)?);
     let mut bytes = 0;
     for ch in text.chars() {
@@ -132,6 +186,9 @@ fn page(
     }
     text.truncate(bytes);
     page.text = text;
-    page.next.as_mut().expect("continuation").offset = offset + bytes as u64;
+    if offset + bytes as u64 != end {
+        input.offset = offset + bytes as u64;
+        page.next = Some(input.next()?);
+    }
     Ok(page)
 }

@@ -3954,7 +3954,11 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'history_unavailable'
   | 'closed';
 export type AgentSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
-export type AgentSessionReadInput_AgentSessionTranscriptView = 'turns' | 'raw' | 'status_only';
+export type AgentSessionReadInput_AgentSessionTranscriptView =
+  | 'turns'
+  | 'raw'
+  | 'status_only'
+  | 'source';
 export type AgentSessionReadInput_AgentSessionWindowPosition = 'tail' | 'start';
 export type AgentSessionReadInput_AgentRoomAnchorMode = 'at' | 'before' | 'after' | 'around';
 /**
@@ -4452,6 +4456,11 @@ export type AgentSessionReadOutput_AgentRoomActor =
       kind: 'guest_agent';
       membershipId: string;
     };
+export type AgentSessionReadOutput_AgentSessionSourceRole = 'user' | 'assistant';
+export type AgentSessionReadOutput_AgentSessionSourceNext = {
+  view: 'source';
+  cursor: string;
+};
 export type AgentSessionSendInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
 /**
@@ -4485,35 +4494,6 @@ export type AgentSessionSendInput_ThinkingLevel =
  */
 export type AgentSessionSendInput_ExecutorEffort = string;
 export type AgentSessionSendInput_RunId = string;
-export type AgentSessionSourceOutput_AgentSessionSourceRole = 'user' | 'assistant';
-/**
- * An original row within the actual read capability supplied by the caller.
- * Marker paths are relative to that capability; none of these fields grants access.
- */
-export type AgentSessionSourceOutput_HistoryRowAddress =
-  | {
-      kind: 'live';
-      sequence: number;
-      fact: AgentSessionSourceOutput_FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'snapshot';
-      path: AgentSessionSourceOutput_RunId[];
-      snapshot: string;
-      sequence: number;
-      fact: AgentSessionSourceOutput_FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'imported';
-      path: AgentSessionSourceOutput_RunId[];
-      snapshot: string;
-      messageOrdinal: number;
-      partOrdinal: number;
-    };
-export type AgentSessionSourceOutput_FactId = string;
-export type AgentSessionSourceOutput_RunId = string;
 export type AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome =
   | {
       kind: 'saved';
@@ -8075,7 +8055,7 @@ export interface ServiceMethods {
         view?: AgentSessionReadInput_AgentSessionTranscriptView;
         position?: AgentSessionReadInput_AgentSessionWindowPosition | null;
         /**
-         * Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
+         * Opaque pagination token from beforeCursor, afterCursor or a source page's next.
          */
         cursor?: string | null;
         /**
@@ -8092,17 +8072,9 @@ export interface ServiceMethods {
          */
         row?: AgentSessionReadInput_AgentSessionRowLookup | null;
       };
-      output: {
-        session: AgentSessionReadOutput_AgentSessionSummary;
-        systemPrompt?: string | null;
-        run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
-        pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
-        queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
-        queueRevision?: number | null;
-        liveOutputPreview?: string | null;
-        room?: AgentSessionReadOutput_AgentRoomOverview | null;
-        transcript?: AgentSessionReadOutput_AgentSessionTranscript | null;
-      };
+      output:
+        | AgentSessionReadOutput_AgentSessionReadOutput
+        | AgentSessionReadOutput_AgentSessionSourcePage;
     };
     sessionSend: {
       mode: 'mutation';
@@ -8135,22 +8107,6 @@ export interface ServiceMethods {
         replyTo?: string | null;
       };
       output: Runtime.AgentSendResult;
-    };
-    sessionSource: {
-      mode: 'query';
-      input: {
-        sessionId: string;
-        through: number;
-        position: Runtime.HistoryRowAddress;
-        offset?: number;
-      };
-      output: {
-        role: AgentSessionSourceOutput_AgentSessionSourceRole;
-        offset: number;
-        totalBytes: number;
-        text: string;
-        next: AgentSessionSourceOutput_AgentSessionSourceInput | null;
-      };
     };
     sessionStop: {
       mode: 'mutation';
@@ -12873,6 +12829,17 @@ export interface AgentSessionReadInput_AgentSessionRowLookup {
   position: AgentSessionReadInput_HistoryRowAddress;
   field?: AgentSessionReadInput_HistoryField;
 }
+export interface AgentSessionReadOutput_AgentSessionReadOutput {
+  session: AgentSessionReadOutput_AgentSessionSummary;
+  systemPrompt?: string | null;
+  run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
+  pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
+  queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
+  queueRevision?: number | null;
+  liveOutputPreview?: string | null;
+  room?: AgentSessionReadOutput_AgentRoomOverview | null;
+  transcript?: AgentSessionReadOutput_AgentSessionTranscript | null;
+}
 export interface AgentSessionReadOutput_AgentSessionSummary {
   hostCapabilities?: AgentSessionReadOutput_HostCapabilities;
   id: string;
@@ -13122,6 +13089,13 @@ export interface AgentSessionReadOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionReadOutput_AgentRoomActor[];
 }
+export interface AgentSessionReadOutput_AgentSessionSourcePage {
+  role: AgentSessionReadOutput_AgentSessionSourceRole;
+  offset: number;
+  totalBytes: number;
+  text: string;
+  next: AgentSessionReadOutput_AgentSessionSourceNext | null;
+}
 export interface AgentSessionSendInput_AgentExecutorSelection {
   hostRootId?: string | null;
   executor: string;
@@ -13134,12 +13108,6 @@ export interface AgentSessionSendInput_ExecutorSettings {
   model?: string | null;
   thinkingLevel?: AgentSessionSendInput_ExecutorEffort | null;
   runtime?: string | null;
-}
-export interface AgentSessionSourceOutput_AgentSessionSourceInput {
-  sessionId: string;
-  through: number;
-  position: AgentSessionSourceOutput_HistoryRowAddress;
-  offset?: number;
 }
 export interface AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt {
   afterSequence: number;

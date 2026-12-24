@@ -659,14 +659,15 @@ impl Handler for Agent {
                 )
             }),
             "sessionRead" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(
-                    owner
-                        .session_read_tool(decode(input)?, context.scope())
-                        .await?,
-                )
-            }),
-            "sessionSource" => json_rpc(&mut args, |owner, input, context| async move {
-                encode(history::session_source(&owner, context.scope(), decode(input)?).await?)
+                let input: SessionReadInput = decode(input)?;
+                encode(match input.view {
+                    SessionTranscriptView::Source => SessionReadResult::Source(
+                        history::session_source(&owner, context.scope(), input).await?,
+                    ),
+                    _ => SessionReadResult::Overview(Box::new(
+                        owner.session_read_tool(input, context.scope()).await?,
+                    )),
+                })
             }),
             "roomSpaceObserve" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_space_observe(decode(input)?, &context).await?)

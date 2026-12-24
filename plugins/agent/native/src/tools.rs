@@ -646,7 +646,7 @@ pub(crate) fn catalog(
                     }
                     "fork" => (Some(Kind::ForkSession), Group::Sessions),
                     "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions),
-                    "sessionList" | "sessionRead" | "sessionSource" => (None, Group::History),
+                    "sessionList" | "sessionRead" => (None, Group::History),
                     "agentRole" => (Some(Kind::AgentRole), Group::Sessions),
                     "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
                     | "saveRole" | "deleteRole" | "roomSpaceObserve" | "roomSpaceAct" => {

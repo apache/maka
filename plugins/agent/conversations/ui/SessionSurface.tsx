@@ -2940,8 +2940,14 @@ export function createConversationUi(
         bot: botHead,
         viewing: (id) => viewing(id) || window.sideViewing(id),
         rootId: host.rootId,
-        readSession: (sessionId) =>
-          host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
+        async readSession(sessionId) {
+          const detail = await host.query('agent', 'sessionRead', {
+            sessionId,
+            view: 'status_only',
+          });
+          if (!('session' in detail)) throw new Error('Expected session status from SessionRead');
+          return detail;
+        },
       });
     } else if (!side) {
       const botHead = watchBotHead(host);
