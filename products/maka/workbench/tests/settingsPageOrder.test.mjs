@@ -40,23 +40,6 @@ test('every page the Settings package contributes has a place in the default ord
 });
 
 test('built-in pages follow the default order however the Host lists them', () => {
-  const expected = [
-    'general',
-    'connections',
-    'roles',
-    'memory',
-    'skills',
-    'mcp',
-    'plugins',
-    'web-search',
-    'channels',
-    'dictation',
-    'remote-access',
-    'network',
-    'imports',
-    'storage',
-    'system-permissions',
-  ];
   const alphabetical = [...builtIn].sort();
   for (const listed of [builtIn, alphabetical, alphabetical.toReversed()]) {
     assert.deepEqual(
@@ -66,7 +49,7 @@ test('built-in pages follow the default order however the Host lists them', () =
           owner,
         ),
       ),
-      expected,
+      DEFAULT_SETTINGS_PAGE_ORDER,
     );
   }
 });
