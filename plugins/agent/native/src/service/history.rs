@@ -38,6 +38,7 @@ pub(super) use navigation::{landmarks, search};
 mod data;
 mod imported;
 mod projection;
+mod session_source;
 mod source;
 mod stream;
 
@@ -1110,6 +1111,7 @@ fn encoded_bytes(value: &impl serde::Serialize) -> Result<usize, String> {
     Ok(count.0)
 }
 
+pub(super) use session_source::session_source;
 pub(super) use source::prompt;
 pub(crate) use source::source;
 

@@ -2394,8 +2394,18 @@ pub(super) fn excerpt_ref(
         ValueRef::Text(body) => {
             let total = body.len_bytes() as u64;
             let (start, end) = resolve_range(position, total, limit)?;
-            let mut window = Window::new(start, end);
-            for chunk in body.chunks() {
+            let (base, slice) = (start.saturating_sub(3)..=start)
+                .rev()
+                .find_map(|base| {
+                    body.slice(base as usize..body.len_bytes())
+                        .map(|slice| (base, slice))
+                })
+                .ok_or("agent_cursor_invalid")?;
+            let mut window = Window::new(start - base, end - base);
+            for chunk in slice.chunks() {
+                if window.total >= window.end {
+                    break;
+                }
                 window
                     .write_all(chunk.as_bytes())
                     .map_err(|error| error.to_string())?;
@@ -2667,6 +2677,31 @@ impl Write for TailWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_and_contiguous_text_agree_on_utf8_page_boundaries() {
+        let text = "a\u{00e9}你🌱".repeat(200);
+        let rope = Field::Text(text.as_str().into());
+        let flat = Field::Json(Value::String(text));
+        let read = |field: &Field, position, limit| {
+            excerpt_ref(field, None, position, limit)
+                .map(|part| (part.offset, part.total, part.text))
+        };
+        for offset in (993..1008).chain(1996..=2001) {
+            for limit in [1, 2, 3, 4, 17, 1024] {
+                for position in [
+                    SourcePosition::After { offset },
+                    SourcePosition::Before { offset },
+                ] {
+                    assert_eq!(
+                        read(&rope, position, limit),
+                        read(&flat, position, limit),
+                        "{position:?}, {limit} bytes"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn excerpt_ref_json_single_pass_matches_all_positions_and_errors() {

@@ -443,8 +443,50 @@ async fn steering_after_admitted_prefix_waits_for_tool_and_continues_on_same_run
     steering(true).await;
 }
 
+async fn assert_source(
+    client: &Client,
+    session: &str,
+    through: &Value,
+    row: &Value,
+    expected: &str,
+) {
+    let mut input = json!({"sessionId": session, "through": through, "position": row["position"]});
+    let mut offset = 0;
+    loop {
+        let page = call(client, "agent", "sessionSource", input, Attachments::new()).await;
+        assert!(page.to_string().encode_utf16().count() <= maka_agent_facts::read::MAX_PAGE_CHARS);
+        let text = page["text"].as_str().unwrap();
+        assert!(!text.is_empty() && expected[offset..].starts_with(text));
+        let end = offset + text.len();
+        let next = (end < expected.len()).then(|| {
+            json!({
+                "sessionId": session, "through": through, "position": row["position"], "offset": end
+            })
+        });
+        assert_eq!(
+            page,
+            json!({
+                "role": row["role"], "text": text, "offset": offset,
+                "totalBytes": expected.len(), "next": next
+            })
+        );
+        if page["next"].is_null() {
+            break;
+        }
+        input = page["next"].clone();
+        offset = end;
+    }
+}
+
 #[tokio::test]
 async fn history_usage_and_model_time_match_between_live_and_forked_snapshot() {
+    fn question() -> String {
+        format!(
+            "measure-history-usage\n{}done",
+            "报价🍏\t\"\\\n".repeat(1024)
+        )
+    }
+
     let model = "gpt-4.1";
     let sandbox = Sandbox::new().await.unwrap();
     let step = Arc::new(AtomicUsize::new(0));
@@ -517,13 +559,16 @@ async fn history_usage_and_model_time_match_between_live_and_forked_snapshot() {
             "backend": {"kind": "model", "connectionId": connection, "modelId": model, "thinkingLevel": null}
         }), Attachments::new()).await;
         let session = created["session"]["id"].as_str().unwrap().to_owned();
-        let sent = call(&client, "agent", "send", json!({"sessionId": session, "message": "measure-history-usage", "delivery": "queue"}), Attachments::new()).await;
+        let sent = call(&client, "agent", "send", json!({"sessionId": session, "message": question(), "delivery": "queue"}), Attachments::new()).await;
         work(&client, &session, json!({"kind": "message", "messageId": sent["messageId"]}), Some("completed")).await;
 
         async fn read_turn(client: &Client, session_id: &str) -> (Value, Value, Vec<Value>) {
             let obs = call(client, "agent", "observe", json!({"sessionId": session_id}), Attachments::new()).await;
             let page = call(client, "agent", "history", json!({"sessionId": session_id, "through": obs["through"], "position": {"kind": "start"}, "view": "conversation"}), Attachments::new()).await;
             let user = page["chunks"].as_array().unwrap().iter().find(|c| c["role"] == "user").unwrap().clone();
+            assert_source(client, session_id, &obs["through"], &user, &question()).await;
+            let reply = page["chunks"].as_array().unwrap().iter().find(|c| c["finalOutput"] == true).unwrap();
+            assert_source(client, session_id, &obs["through"], reply, "Usage verified.").await;
             let traces = call(client, "agent", "historyRequests", json!({"sessionId": session_id, "through": obs["through"], "position": user["position"]}), Attachments::new()).await;
             (obs, user["timing"].clone(), traces["requests"].as_array().unwrap().clone())
         }

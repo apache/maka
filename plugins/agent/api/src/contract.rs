@@ -3250,6 +3250,10 @@ pub fn contract() -> Contract {
                     method::<SessionReadInput, SessionReadOutput>(MethodMode::Query),
                 ),
                 (
+                    "sessionSource".into(),
+                    method::<SessionSourceInput, SessionSourcePage>(MethodMode::Query),
+                ),
+                (
                     "sessionCreate".into(),
                     method::<SessionCreateInput, SessionCreateOutput>(MethodMode::Mutation),
                 ),

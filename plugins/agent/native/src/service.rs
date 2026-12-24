@@ -665,6 +665,9 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "sessionSource" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(history::session_source(&owner, context.scope(), decode(input)?).await?)
+            }),
             "roomSpaceObserve" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.room_space_observe(decode(input)?, &context).await?)
             }),

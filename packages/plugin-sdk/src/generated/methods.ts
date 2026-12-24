@@ -4485,6 +4485,35 @@ export type AgentSessionSendInput_ThinkingLevel =
  */
 export type AgentSessionSendInput_ExecutorEffort = string;
 export type AgentSessionSendInput_RunId = string;
+export type AgentSessionSourceOutput_AgentSessionSourceRole = 'user' | 'assistant';
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentSessionSourceOutput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentSessionSourceOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentSessionSourceOutput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentSessionSourceOutput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentSessionSourceOutput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentSessionSourceOutput_FactId = string;
+export type AgentSessionSourceOutput_RunId = string;
 export type AgentSetAutomaticMemoryOutput_AutomaticMemoryOutcome =
   | {
       kind: 'saved';
@@ -8106,6 +8135,22 @@ export interface ServiceMethods {
         replyTo?: string | null;
       };
       output: Runtime.AgentSendResult;
+    };
+    sessionSource: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        position: Runtime.HistoryRowAddress;
+        offset?: number;
+      };
+      output: {
+        role: AgentSessionSourceOutput_AgentSessionSourceRole;
+        offset: number;
+        totalBytes: number;
+        text: string;
+        next: AgentSessionSourceOutput_AgentSessionSourceInput | null;
+      };
     };
     sessionStop: {
       mode: 'mutation';
@@ -13089,6 +13134,12 @@ export interface AgentSessionSendInput_ExecutorSettings {
   model?: string | null;
   thinkingLevel?: AgentSessionSendInput_ExecutorEffort | null;
   runtime?: string | null;
+}
+export interface AgentSessionSourceOutput_AgentSessionSourceInput {
+  sessionId: string;
+  through: number;
+  position: AgentSessionSourceOutput_HistoryRowAddress;
+  offset?: number;
 }
 export interface AgentSetAutomaticMemoryOutput_AutomaticMemoryReceipt {
   afterSequence: number;

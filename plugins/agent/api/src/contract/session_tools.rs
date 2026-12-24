@@ -206,6 +206,40 @@ pub struct SessionRowLookup {
     pub field: HistoryField,
 }
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionSourceInput")]
+pub struct SessionSourceInput {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(min = 1, max = MAX_SAFE_INT))]
+    pub through: u64,
+    pub position: HistoryRowAddress,
+    #[serde(default)]
+    #[schemars(range(max = MAX_SAFE_INT))]
+    pub offset: u64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "AgentSessionSourceRole")]
+pub enum SessionSourceRole {
+    User,
+    Assistant,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentSessionSourcePage")]
+pub struct SessionSourcePage {
+    pub role: SessionSourceRole,
+    pub offset: u64,
+    pub total_bytes: u64,
+    pub text: String,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<SessionSourceInput>")]
+    pub next: Option<SessionSourceInput>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentSessionReadInput")]
