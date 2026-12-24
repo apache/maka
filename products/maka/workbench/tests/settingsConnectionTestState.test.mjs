@@ -357,6 +357,61 @@ test('a saved model can be explicitly retested and records the new result', asyn
   assert.equal(h.owner.editor()?.baseline?.editing?.lastTest?.status, 'verified');
 });
 
+test('connection material changes hide results from the previous endpoint', async (t) => {
+  const initialFacts = editing({
+    discoveredModelIds: ['existing-model', 'secondary-model'],
+    enabledModelIds: ['existing-model', 'secondary-model'],
+  });
+  const h = createHarness(t, {
+    editor: editorState(1, initialFacts),
+    mutate({ endpoint, method, input, setDetail }) {
+      if (
+        endpoint === 'setup' &&
+        method === 'testConnection' &&
+        input.modelId === 'secondary-model'
+      ) {
+        return committedTest({ modelId: 'secondary-model' });
+      }
+      if (endpoint === 'settings' && method === 'update') {
+        const next = detail(4, initialFacts);
+        next.target.configuration = { baseUrl: 'https://new.example/v1' };
+        setDetail(next);
+        return { kind: 'committed', connection: { connectionId, revision: 4 } };
+      }
+      if (endpoint === 'setup' && method === 'discoverModels') {
+        return { kind: 'ready', connection: { connectionId, revision: 4 } };
+      }
+      if (endpoint === 'setup' && method === 'testConnection' && input.modelId === null) {
+        return {
+          kind: 'committed',
+          test: {
+            kind: 'failed',
+            checkedAt: '2026-12-23T01:01:00Z',
+            modelId: 'existing-model',
+            latencyMs: 85,
+            statusCode: null,
+            errorClass: 'network',
+          },
+          connection: { connectionId, revision: 5 },
+          catalogRevision: 6,
+        };
+      }
+      throw new Error(`Unexpected mutation ${endpoint}.${method}`);
+    },
+  });
+
+  await h.owner.testModel({ ...h.owner.action(), modelId: 'secondary-model' });
+  await flush();
+  assert.equal(h.owner.modelTest(connectionId, 'secondary-model')?.kind, 'verified');
+
+  h.owner.edit('baseUrl', 'https://new.example/v1');
+  await h.owner.saveConnection(h.owner.action());
+  await flush();
+
+  assert.equal(h.owner.modelTest(connectionId, 'secondary-model'), undefined);
+  assert.equal(h.owner.representativeTest(connectionId)?.kind, 'failed');
+});
+
 test('superseded probe reloads the latest connection without overwriting its configuration', async (t) => {
   const latestFacts = editing({
     enabledModelIds: ['latest-model'],

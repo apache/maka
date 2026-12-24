@@ -283,7 +283,9 @@ export function createModelSettings(
   const loading = signal(false);
   const connectionsFailed = signal(false);
   const discovery = signal<'idle' | 'fetching' | 'ready' | 'failed'>(restored?.discovery ?? 'idle');
-  const connectionModelTests = signal<Record<string, ConnectionModelTest>>({});
+  const connectionModelTests = signal<
+    Record<string, { scope: string; state: ConnectionModelTest }>
+  >({});
   const confirmation = signal<'connection' | 'key' | 'model' | null>(
     restored?.confirmation ?? null,
   );
@@ -326,10 +328,26 @@ export function createModelSettings(
   const enabledModels = computed(() => new Set(draftEnabledModelIds()));
   const connectionModelTestKey = (connectionId: string, modelId: string | null) =>
     `${connectionId}\u0000${modelId ?? '*'}`;
-  const modelTest = (connectionId: string, modelId: string) =>
-    connectionModelTests()[connectionModelTestKey(connectionId, modelId)];
-  const representativeTest = (connectionId: string) =>
-    connectionModelTests()[connectionModelTestKey(connectionId, null)];
+  const connectionTestScope = () => {
+    const detail = editor()?.baseline;
+    if (!detail) return '';
+    const status = credential();
+    return JSON.stringify([
+      detail.target.configuration,
+      detail.editing?.requestBodyOverlay ?? null,
+      status?.configured ?? false,
+      status?.credentialId ?? null,
+      status?.revision ?? null,
+    ]);
+  };
+  const modelTest = (connectionId: string, modelId: string) => {
+    const cached = connectionModelTests()[connectionModelTestKey(connectionId, modelId)];
+    return cached?.scope === connectionTestScope() ? cached.state : undefined;
+  };
+  const representativeTest = (connectionId: string) => {
+    const cached = connectionModelTests()[connectionModelTestKey(connectionId, null)];
+    return cached?.scope === connectionTestScope() ? cached.state : undefined;
+  };
   const setModelTest = (
     connectionId: string,
     modelId: string | null,
@@ -337,7 +355,7 @@ export function createModelSettings(
   ) => {
     const key = connectionModelTestKey(connectionId, modelId);
     const next = { ...connectionModelTests() };
-    if (state) next[key] = state;
+    if (state) next[key] = { scope: connectionTestScope(), state };
     else delete next[key];
     connectionModelTests.set(next);
   };
