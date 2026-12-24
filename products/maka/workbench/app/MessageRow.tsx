@@ -68,13 +68,13 @@ import {
   floatingStyle,
   IconButton,
   isTouchIdiom,
+  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
-  sheetStyle,
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
@@ -1136,21 +1136,25 @@ export function MessageRow({
                               : '78%'
                             : undefined,
                         paddingHorizontal: 16,
-                        paddingVertical: compactChat ? 10 : 16,
+                        paddingVertical: compactChat ? 10 : 12,
                         gap: 8,
                         ...(platform.idiom === 'terminal'
                           ? {
-                              borderRadius: compactChat ? radius(17) : radius(20),
-                              ...raisedShadow(),
+                              borderRadius: compactChat ? radius(12) : radius(14),
                             }
-                          : sheetStyle(compactChat ? 17 : 20, true)),
+                          : {
+                              borderRadius: radius(12),
+                              borderWidth: lineWidth(),
+                              borderColor: C.lineSoft,
+                              ...raisedShadow(),
+                            }),
                         backgroundColor: highlighted?.()
-                          ? layered(C.sheet, 'selected')
+                          ? layered(C.surface, 'selected')
                           : beside
                             ? C.panel
                             : platform.idiom === 'terminal'
                               ? C.card
-                              : C.sheet,
+                              : C.surface,
                       }}
                     >
                       <MessageQuotes quotes={() => row().quotes ?? []} />

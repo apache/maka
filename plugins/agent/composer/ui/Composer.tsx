@@ -44,7 +44,7 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { cleanup, effect, Image, inputAction, signal, Text, View } from 'nsh';
+import { cleanup, effect, Image, inputAction, signal, Text, untracked, View } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
 import { platform, windowSize } from 'nsh';
@@ -346,10 +346,10 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     return () => unbind.forEach((remove) => remove());
   });
   const hero = () => props.session() === null || props.session()!.empty();
-  // A focused composer darkens its field's ring instead of drawing the accent.
+  // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
-  // On the desktop the card's 8-point inset makes its corners concentric with the 32-point round buttons.
-  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 16 : radius(24));
+  // Crisp desktop composer corner radius shared with its inline detail strip.
+  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 12 : radius(14));
   // Desktop only: the terminal keeps its start pane as it is.
   const noConnections = () => platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false);
   const pending = () => props.pending?.() ?? null;
@@ -735,6 +735,18 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     if (err) rows.push(err);
     return rows;
   };
+  const detailsVisibleSession = signal<string | null>(null);
+  const hasShelf = () => {
+    if (shelfStatuses().length > 0) return true;
+    const current = props.session();
+    if (current === null) return false;
+    const goal = current.goal?.view()?.current;
+    if (goal && !goal.dismissed) return true;
+    if (current.sends().length > 0) return true;
+    if (current.queue.snapshot()?.entries.some((entry) => entry.kind === 'followup')) return true;
+    if (current.projectMcp.proposal()) return true;
+    return detailsVisibleSession() === current.sessionId;
+  };
 
   return (
     <View
@@ -765,7 +777,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             gap: compact() ? 8 : 16,
             // The tray's band counts toward the space under the hero, so the field sits where
             // it would without one.
-            paddingBottom: 12 - (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
+            paddingBottom:
+              12 - (platform.idiom === 'terminal' || !hasShelf() ? 0 : COMPOSER_TRAY_INSET),
             ...(platform.idiom === 'terminal'
               ? {}
               : {
@@ -841,9 +854,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </If>
       {props.request}
       <If when={props.session() !== null}>{props.aboveTray}</If>
-      <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(14, hasShelf()) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
-          <ComposerShelf inset={24}>
+          <ComposerShelf inset={14}>
             <Each of={shelfStatuses()} key="index">
               {(item, index) => (
                 <ComposerShelfRow
@@ -865,7 +878,17 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             return (
               <View>
                 <ProjectMcp owner={owner.projectMcp} />
-                <ComposerDetails session={owner} statuses={shelfStatuses} />
+                <ComposerDetails
+                  session={owner}
+                  statuses={shelfStatuses}
+                  onVisibleChange={(visible) => {
+                    if (visible) {
+                      detailsVisibleSession.set(owner.sessionId);
+                    } else if (untracked(detailsVisibleSession) === owner.sessionId) {
+                      detailsVisibleSession.set(null);
+                    }
+                  }}
+                />
               </View>
             );
           }}
@@ -881,7 +904,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             flexShrink: 0,
             ...(platform.idiom === 'terminal'
               ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
-              : composerFieldStyle(editorFocused())),
+              : composerFieldStyle(editorFocused(), !hasShelf())),
             borderRadius: cardRadius(),
             ...(fileDragging() || externalDrop()?.active ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'

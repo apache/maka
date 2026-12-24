@@ -192,26 +192,55 @@ export const hardShadow = {
   'shadow-opacity': 1,
 } satisfies LookShape;
 
+/** Runtime surface and muted-ink tokens for the built-in default appearance, shared by `ui.tsx`
+ * and verified alongside derived `presetLooks.default` tokens in `look.test.mjs`. */
+export const defaultRuntimePalette = {
+  light: {
+    background: '#ffffff',
+    surface: '#f3f5f8',
+    raised: '#eaeef3',
+    sidebar: '#f0f2f5',
+    text: '#141820',
+    secondary: '#3b4250',
+    muted: '#57606f',
+    accent: '#2563eb',
+    accentText: '#2563eb',
+  },
+  dark: {
+    background: '#11151d',
+    surface: '#1e232e',
+    raised: '#242a37',
+    sidebar: '#171b24',
+    text: '#eceff5',
+    secondary: '#c0c8d4',
+    muted: '#939eb0',
+    accent: '#60a5fa',
+    accentText: '#60a5fa',
+  },
+};
+
 /** Each preset's look; the default is the window's own colors, which `defaultLook` names. */
 export const presetLooks: Record<LookId, Look> = {
   default: look(
     'default',
     {
-      background: '#ffffff',
-      foreground: '#12161c',
-      primary: '#1a6aa8',
-      card: '#f6f8fa',
-      border: '#e1e5eb',
-      'muted-foreground': '#5f6772',
+      background: defaultRuntimePalette.light.background,
+      foreground: defaultRuntimePalette.light.text,
+      primary: defaultRuntimePalette.light.accent,
+      card: defaultRuntimePalette.light.sidebar,
+      border: '#dfe4ec',
+      'muted-foreground': defaultRuntimePalette.light.muted,
     },
     {
-      background: '#111418',
-      foreground: '#eef1f5',
-      primary: '#6cbcf0',
-      card: '#1b1e22',
-      border: '#2b3037',
-      'muted-foreground': '#8e97a2',
+      background: defaultRuntimePalette.dark.background,
+      foreground: defaultRuntimePalette.dark.text,
+      primary: defaultRuntimePalette.dark.accent,
+      card: defaultRuntimePalette.dark.sidebar,
+      border: '#252c3b',
+      'muted-foreground': defaultRuntimePalette.dark.muted,
     },
+    undefined,
+    { 'control-shape': 'rounded' },
   ),
   mono: look(
     'mono',
