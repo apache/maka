@@ -33,6 +33,8 @@ mod media;
 mod notification_actions;
 #[cfg(target_os = "ios")]
 mod paste;
+#[cfg(target_os = "ios")]
+mod rotors;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
 #[cfg(target_os = "ios")]
@@ -150,6 +152,7 @@ pub fn run() {
         paste::register(components);
         symbols::register(components);
         scanner::register(components);
+        rotors::register(components);
         catalog_search::register(components);
         components.register_file_drop_contents(
             "maka-chat-drop",
