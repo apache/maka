@@ -22,6 +22,8 @@
 use super::terminal_osc::is_allowed_osc8_uri;
 use maka_process::terminal::display::View;
 use nsh_core::prelude::*;
+use regex::Regex;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct GridPos {
@@ -651,48 +653,51 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
     (start, start + grep_link_len(raw))
 }
 
-fn continues_numeric_filename(field: &str, rest: &str) -> bool {
-    let digit = |c: char| c.is_ascii_digit();
-    field.ends_with(digit)
-        && rest
-            .split(':')
-            .take_while(|part| part.starts_with(digit))
-            .any(|part| has_file_extension(split_path_location(part).0))
+fn location_colons(raw: &str) -> impl Iterator<Item = usize> + '_ {
+    static TIMESTAMP_OR_COLON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)
+            [0-9]{4}[-._]?[0-9]{2}[-._]?[0-9]{2}[Tt_.-]
+            (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]
+            (?:\.[0-9]+)?(?:[+-][0-9]{2}:[0-5][0-9])?
+            | (?:^|[/\\_-])(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][./\\Zz+-]
+            | :",
+        )
+        .expect("valid timestamp or colon regex")
+    });
+    TIMESTAMP_OR_COLON
+        .find_iter(raw)
+        .filter_map(|m| (m.as_str() == ":").then_some(m.start()))
+}
+
+fn location_number(field: &str) -> Option<u32> {
+    if !field.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok().filter(|&n| n > 0)
 }
 
 fn grep_link_len(token: &str) -> usize {
-    let positive = |s: &str| s.parse::<u32>().is_ok_and(|n| n > 0);
-    let mut extensionless = None;
-    let mut field_start = 0;
-    for (i, _) in token.match_indices(':') {
-        let field = &token[field_start..i];
-        field_start = i + 1;
-        let Some((line, rest)) = token[field_start..].split_once(':') else {
+    if !token.contains(':') {
+        return token.len();
+    }
+    for i in location_colons(token) {
+        let Some((line, rest)) = token[i + 1..].split_once(':') else {
             break;
         };
-        if !positive(line) {
+        if location_number(line).is_none() {
             continue;
         }
-        let end = field_start + line.len();
+        if !looks_like_file_path(&token[..i]) {
+            break;
+        }
+        let end = i + 1 + line.len();
         let column = rest.split_once(':').map_or(rest, |(col, _)| col);
-        let end = if positive(column) {
+        return if location_number(column).is_some() {
             end + 1 + column.len()
         } else {
             end
         };
-        if has_file_extension(field) {
-            if continues_numeric_filename(field, rest) {
-                continue;
-            }
-            return end;
-        }
-        extensionless.get_or_insert((i, end));
-    }
-    if let Some((i, end)) = extensionless
-        && !has_file_extension(split_path_location(token).0)
-        && looks_like_file_path(&token[..i])
-    {
-        return end;
     }
     token.len()
 }
@@ -738,23 +743,20 @@ fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
             return (prefix, Some(ln), None);
         }
     }
-    let mut parts = raw.rsplitn(3, ':');
-    if let Some(last) = parts.next()
-        && let Ok(last_num) = last.parse::<u32>()
-        && last_num > 0
-        && let Some(mid) = parts.next()
-    {
-        if let Ok(mid_num) = mid.parse::<u32>()
-            && mid_num > 0
-            && let Some(prefix) = parts.next()
-            && !prefix.is_empty()
+    if raw.ends_with(|c: char| c.is_ascii_digit()) && raw.contains(':') {
+        let (previous, last) =
+            location_colons(raw).fold((None, None), |(_, last), at| (last, Some(at)));
+        if let Some(i) = last
+            && i > 0
+            && let Some(n) = location_number(&raw[i + 1..])
         {
-            return (prefix, Some(mid_num), Some(last_num));
-        }
-        let prefix_len = raw.len() - last.len() - 1;
-        let prefix = &raw[..prefix_len];
-        if !prefix.is_empty() {
-            return (prefix, Some(last_num), None);
+            if let Some(j) = previous
+                && j > 0
+                && let Some(line) = location_number(&raw[j + 1..i])
+            {
+                return (&raw[..j], Some(line), Some(n));
+            }
+            return (&raw[..i], Some(n), None);
         }
     }
     (raw, None, None)
@@ -1028,7 +1030,21 @@ mod tests {
             ("", "src/main.rs", ":12", ":fn main() {"),
             ("", "src/main.rs", ":12", ":other.rs:17"),
             ("", "src/main.rs", ":12:3", ":2026.json:17"),
+            ("", "logs/session.log1", ":17", ":2026.json:25"),
+            ("", "logs/session.log1", ":17:1", ":2026.json:25"),
+            ("", "logs/session.out12", ":17", ":30.json:25"),
+            ("", "logs/session.log.12", ":17", ":30.json:25"),
+            ("", "src/main.rs", ":17", ":+1:change"),
+            ("", "logs/2026.12.24T06:30:00.log1", ":17", ":2026.json:25"),
+            ("", "logs/2026.12.24T06:30:45/Makefile", ":17", ":target"),
+            ("", "logs/2026.12.24T06:30:45", "", ""),
+            ("", "logs/2026.12.24T06:30:45", ":17", ":2026.json:25"),
+            ("", "logs/2026-12-24T06:30:45.123-03:30", ":17", ":matched"),
+            ("", "logs/2026-12-24T06:30:45.123-03:30", "", ""),
+            ("", "logs/report_06:30:45.txt", ":17", ":matched"),
+            ("", "logs/file_02", ":12:3", ":matched"),
             ("", "src/Makefile", ":12", ":target"),
+            ("", "src/Makefile", ":12:3", ":other.rs:17"),
             ("", "src/main.rs", ":12", ": fn main() {"),
             ("", r"C:\src\main.ts", ":12:3", ":const value = 1;"),
             ("", "src/name:part.rs", ":12:3", ""),
@@ -1088,6 +1104,7 @@ mod tests {
                 "" => (None, None),
                 ":12" => (Some(12), None),
                 ":17" => (Some(17), None),
+                ":17:1" => (Some(17), Some(1)),
                 ":12:3" | "(12,3)" => (Some(12), Some(3)),
                 _ => panic!("unexpected test location: {location}"),
             };
