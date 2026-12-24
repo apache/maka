@@ -185,7 +185,6 @@ impl PublicationOutcome {
 enum PublicationState {
     Pending {
         attempted: bool,
-        resubmitted: bool,
     },
     Rejected {
         publication: Arc<OriginalPublication>,
@@ -205,7 +204,6 @@ struct VmPublication {
     id: FactId,
     at: UnixMillis,
     batch: Mutex<Option<(Vec<Change>, ContentBlob)>>,
-    resubmitted: Mutex<bool>,
 }
 impl RunCells {
     pub(super) fn new(
@@ -290,6 +288,19 @@ impl RunCells {
     }
     pub(super) fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
         self.workers.original_cleanup_signals()
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let publications = self
+            .publications
+            .lock()
+            .map(|publications| !publications.is_empty())
+            .unwrap_or(true);
+        let closures = self
+            .closures
+            .lock()
+            .map(|closures| !closures.is_empty())
+            .unwrap_or(true);
+        publications || closures
     }
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         self.coordinator.cancel();
@@ -541,7 +552,6 @@ impl RunCells {
             local,
             settling: tokio::sync::Mutex::new(PublicationState::Pending {
                 attempted: admission,
-                resubmitted: false,
             }),
         });
         pending.insert(key, original.clone());
@@ -553,20 +563,6 @@ impl RunCells {
             .map_err(persistence)?
             .remove(&original.changes[0].id);
         Ok(())
-    }
-    async fn claim_resubmission(&self, original: &OriginalPublication) -> Result<bool, ToolError> {
-        let mut settling = original.settling.lock().await;
-        match &mut *settling {
-            PublicationState::Pending { resubmitted, .. } => {
-                if *resubmitted {
-                    Ok(false)
-                } else {
-                    *resubmitted = true;
-                    Ok(true)
-                }
-            }
-            _ => Ok(false),
-        }
     }
     async fn publish(
         &self,
@@ -586,8 +582,9 @@ impl RunCells {
         original: &OriginalPublication,
     ) -> Result<PublicationOutcome, ToolError> {
         let mut settling = original.settling.lock().await;
+        let mut resubmitted = false;
         loop {
-            match &*settling {
+            let attempted = match &*settling {
                 PublicationState::Settled(outcome) => {
                     let outcome = outcome.clone();
                     self.release_publication(original)?;
@@ -611,26 +608,23 @@ impl RunCells {
                     self.release_publication(original)?;
                     return Ok(outcome);
                 }
-                PublicationState::Pending {
-                    attempted: true,
-                    resubmitted,
-                } => {
-                    let resubmitted = *resubmitted;
-                    if let Some(sequence) = self.observe_original(&original.changes).await? {
-                        let outcome = PublicationOutcome::Published { sequence };
-                        *settling = PublicationState::Settled(outcome.clone());
-                        self.release_publication(original)?;
-                        return Ok(outcome);
-                    }
-                    if resubmitted && !original.admission {
+                PublicationState::Pending { attempted } => *attempted,
+            };
+            if attempted {
+                if let Some(sequence) = self.observe_original(&original.changes).await? {
+                    let outcome = PublicationOutcome::Published { sequence };
+                    *settling = PublicationState::Settled(outcome.clone());
+                    self.release_publication(original)?;
+                    return Ok(outcome);
+                }
+                if !original.admission {
+                    if resubmitted {
                         return Err(persistence(
                             "Original Cell publication outcome remains unknown",
                         ));
                     }
+                    resubmitted = true;
                 }
-                PublicationState::Pending {
-                    attempted: false, ..
-                } => {}
             }
             if original.admission {
                 let outcome = PublicationOutcome::Rejected {
@@ -640,18 +634,7 @@ impl RunCells {
                 self.release_publication(original)?;
                 return Ok(outcome);
             }
-            // A previous attempt is retried at most once after its original FIFO proved no commit.
-            let resubmitted = matches!(
-                &*settling,
-                PublicationState::Pending {
-                    attempted: true,
-                    ..
-                }
-            );
-            *settling = PublicationState::Pending {
-                attempted: true,
-                resubmitted,
-            };
+            *settling = PublicationState::Pending { attempted: true };
             let committed = match &original.local {
                 Some(local) => {
                     local
@@ -1186,6 +1169,7 @@ impl RunCells {
             fact,
         };
         let mut retained: Option<Arc<OriginalPublication>> = None;
+        let mut resubmitted = false;
         loop {
             // A risk decision never permits this old script to resume; nor may
             // its late observer reintroduce a second blocker for the same Cell.
@@ -1198,17 +1182,15 @@ impl RunCells {
                 if original.fact != change.fact {
                     return Err(persistence("Cell quarantine identity conflict"));
                 }
-                if let Some(original) = retained {
+                if let Some(original) = retained.take() {
                     self.release_publication(&original)?;
                 }
                 return Ok(());
             }
             let view = self.access.original_frontier().await.map_err(persistence)?;
             if view.terminal.is_some() {
-                if retained.is_some() {
-                    return Err(persistence(
-                        "Cell quarantine publication outcome remains unknown",
-                    ));
+                if let Some(original) = retained.take() {
+                    self.release_publication(&original)?;
                 }
                 return Ok(());
             }
@@ -1223,7 +1205,7 @@ impl RunCells {
                 .await
             {
                 Ok(_) => {
-                    if let Some(original) = retained {
+                    if let Some(original) = retained.take() {
                         self.release_publication(&original)?;
                     }
                     return Ok(());
@@ -1263,12 +1245,13 @@ impl RunCells {
                             return Ok(());
                         }
                         None => {
-                            if self.claim_resubmission(&original).await? {
-                                continue;
+                            if resubmitted {
+                                return Err(persistence(
+                                    "Cell quarantine publication outcome remains unknown",
+                                ));
                             }
-                            return Err(persistence(
-                                "Cell quarantine publication outcome remains unknown",
-                            ));
+                            resubmitted = true;
+                            continue;
                         }
                     }
                 }
@@ -1319,7 +1302,6 @@ impl RunCells {
                         id: FactId::new(),
                         at: self.now(),
                         batch: Mutex::new(None),
-                        resubmitted: Mutex::new(false),
                     });
                     let (complete, result) = completion::new();
                     entry.insert(PendingVmPublication {
@@ -1359,19 +1341,12 @@ impl RunCells {
     }
     async fn publish_vm_gone(&self, original: &VmPublication) -> Result<(), ToolError> {
         let retained = original.batch.lock().map_err(persistence)?.clone();
-        let replay = if let Some((changes, _)) = retained {
+        let mut resubmitted = false;
+        let mut replay = if let Some((changes, _)) = retained {
             if self.observe_original(&changes).await?.is_some() {
                 return Ok(());
             }
-            {
-                let mut resubmitted = original.resubmitted.lock().map_err(persistence)?;
-                if *resubmitted {
-                    return Err(persistence(
-                        "Original VM closure publication outcome remains unknown",
-                    ));
-                }
-                *resubmitted = true;
-            }
+            resubmitted = true;
             // After the original writer proves no commit, resample the children
             // before late publication. The retained snapshot may have lost a head race.
             true
@@ -1501,14 +1476,13 @@ impl RunCells {
                     match self.observe_original(&changes).await? {
                         Some(_) => return Ok(()),
                         None => {
-                            let mut resubmitted =
-                                original.resubmitted.lock().map_err(persistence)?;
-                            if *resubmitted {
+                            if resubmitted {
                                 return Err(persistence(
                                     "Original VM closure publication outcome remains unknown",
                                 ));
                             }
-                            *resubmitted = true;
+                            resubmitted = true;
+                            replay = true;
                             continue;
                         }
                     }
@@ -1838,6 +1812,7 @@ impl NativeCellPort {
             }
         }
         let mut retained: Option<Arc<OriginalPublication>> = None;
+        let mut resubmitted = false;
         loop {
             let view = self
                 .run
@@ -1850,18 +1825,14 @@ impl NativeCellPort {
                 || view.stopped
                 || view.terminal.is_some()
             {
-                if retained.is_some() {
-                    return Err(persistence(
-                        "Cell admission publication outcome remains unknown",
-                    ));
+                if let Some(original) = retained.take() {
+                    self.run.release_publication(&original)?;
                 }
                 return Err(ToolError::Failed("Cell admission is stopped".into()));
             }
             if let Err(error) = view.check_effect_admission() {
-                if retained.is_some() {
-                    return Err(persistence(
-                        "Cell admission publication outcome remains unknown",
-                    ));
+                if let Some(original) = retained.take() {
+                    self.run.release_publication(&original)?;
                 }
                 return Err(ToolError::Failed(format!(
                     "Cell admission is quarantined: {error}"
@@ -1879,7 +1850,7 @@ impl NativeCellPort {
                 .await
             {
                 Ok(commit) => {
-                    if let Some(original) = retained {
+                    if let Some(original) = retained.take() {
                         self.run.release_publication(&original)?;
                     }
                     return Ok(commit.head.revision);
@@ -1919,12 +1890,13 @@ impl NativeCellPort {
                             return Ok(revision);
                         }
                         None => {
-                            if self.run.claim_resubmission(&original).await? {
-                                continue;
+                            if resubmitted {
+                                return Err(persistence(
+                                    "Cell admission publication outcome remains unknown",
+                                ));
                             }
-                            return Err(persistence(
-                                "Cell admission publication outcome remains unknown",
-                            ));
+                            resubmitted = true;
+                            continue;
                         }
                     }
                 }
@@ -1976,22 +1948,23 @@ impl NativeCellPort {
             input,
         };
         let mut retained: Option<Arc<OriginalPublication>> = None;
+        let mut resubmitted = false;
         loop {
             if self.admission_closed.is_cancelled() || !self.run.cleanup.confirmed() {
-                if retained.is_some() {
-                    return Err(ChildAdmissionCommitError::Other(persistence(
-                        "Cell child admission publication outcome remains unknown",
-                    )));
+                if let Some(original) = retained.take() {
+                    self.run
+                        .release_publication(&original)
+                        .map_err(ChildAdmissionCommitError::Other)?;
                 }
                 return Err(ChildAdmissionCommitError::PolicyRejected(
                     "Cell admission is stopped".into(),
                 ));
             }
             if let Err(reason) = self.run.access.check_owner_live() {
-                if retained.is_some() {
-                    return Err(ChildAdmissionCommitError::Other(persistence(
-                        "Cell child admission publication outcome remains unknown",
-                    )));
+                if let Some(original) = retained.take() {
+                    self.run
+                        .release_publication(&original)
+                        .map_err(ChildAdmissionCommitError::Other)?;
                 }
                 return Err(ChildAdmissionCommitError::LifecycleClosed(reason));
             }
@@ -2007,7 +1980,7 @@ impl NativeCellPort {
                 .await
             {
                 Ok(maka_agent_state::CellChildAdmissionOutcome::Committed(commit)) => {
-                    if let Some(original) = retained {
+                    if let Some(original) = retained.take() {
                         self.run
                             .release_publication(&original)
                             .map_err(ChildAdmissionCommitError::Other)?;
@@ -2019,7 +1992,7 @@ impl NativeCellPort {
                         .unwrap_or(commit.head.revision));
                 }
                 Ok(maka_agent_state::CellChildAdmissionOutcome::Rejected(reason)) => {
-                    if let Some(original) = retained {
+                    if let Some(original) = retained.take() {
                         self.run
                             .release_publication(&original)
                             .map_err(ChildAdmissionCommitError::Other)?;
@@ -2063,17 +2036,13 @@ impl NativeCellPort {
                             return Ok(revision);
                         }
                         None => {
-                            if self
-                                .run
-                                .claim_resubmission(&original)
-                                .await
-                                .map_err(ChildAdmissionCommitError::Other)?
-                            {
-                                continue;
+                            if resubmitted {
+                                return Err(ChildAdmissionCommitError::Other(persistence(
+                                    "Cell child admission publication outcome remains unknown",
+                                )));
                             }
-                            return Err(ChildAdmissionCommitError::Other(persistence(
-                                "Cell child admission publication outcome remains unknown",
-                            )));
+                            resubmitted = true;
+                            continue;
                         }
                     }
                 }
@@ -3610,10 +3579,7 @@ mod tests {
             artifacts: vec![],
             admission: false,
             local: None,
-            settling: tokio::sync::Mutex::new(PublicationState::Pending {
-                attempted: true,
-                resubmitted: false,
-            }),
+            settling: tokio::sync::Mutex::new(PublicationState::Pending { attempted: true }),
         };
 
         let store_err = state

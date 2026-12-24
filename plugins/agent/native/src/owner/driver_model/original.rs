@@ -156,6 +156,24 @@ impl OriginalModelCleanup {
                 .values()
                 .any(|work| !work.started.load(Ordering::Acquire) || !work.worker.is_empty())
     }
+    pub(in crate::owner) fn has_pending_publication(&self) -> bool {
+        self.owned.lock().unwrap().iter().any(|owned| {
+            owned.witness.has_unsettled()
+                || owned.partial.is_some()
+                || owned.confirmed.is_some()
+                || (owned.physical_closed.is_some() && !owned.confirmed_cleanup)
+        })
+    }
+    pub(in crate::owner) fn holds_publication(
+        &self,
+        publication: &maka_agent_engine::PendingPublication,
+    ) -> bool {
+        self.owned
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|owned| owned.witness.holds(publication))
+    }
 
     pub(super) fn own(&self, attempt: ModelAttemptId, witness: ModelWitness) {
         self.owned.lock().unwrap().push(OwnedCleanup {
@@ -355,6 +373,15 @@ impl OriginalModelCleanup {
     ) -> Result<FactId, Arc<RunError>> {
         match self.reconcile_observation(attempt, &publication).await {
             Ok(fact) => {
+                if let Some(owned) = self
+                    .owned
+                    .lock()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|owned| owned.attempt == attempt)
+                {
+                    owned.confirmed_cleanup = true;
+                }
                 self.acknowledged(attempt);
                 Ok(fact)
             }

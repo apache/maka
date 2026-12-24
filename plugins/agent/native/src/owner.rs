@@ -210,7 +210,7 @@ struct Runs {
     /// Original execution custody retained after its worker has ended.
     retained_cleanup: BTreeMap<String, Vec<Arc<driver_cleanup::RetainedScope>>>,
     /// Original cleanup publications whose commit outcome is still unresolved.
-    pending_cleanup: BTreeMap<String, Vec<Arc<maka_agent_engine::PendingPublication>>>,
+    pending_cleanup: BTreeMap<String, cleanup_driver::PendingCleanup>,
 }
 impl Runs {
     fn busy(&self, session: &str) -> bool {
@@ -1970,8 +1970,11 @@ impl Owner {
         if !runs.controls.is_empty()
             || !runs.preparing.is_empty()
             || !runs.finishing.is_empty()
-            || !runs.retained_cleanup.is_empty()
-            || !runs.pending_cleanup.is_empty()
+            || runs
+                .retained_cleanup
+                .values()
+                .flatten()
+                .any(|scope| scope.is_pending())
             || !self.workers.is_empty()
             || !self.cleanup_workers.is_empty()
             || self.auxiliary.resources.has_pending()
@@ -2075,7 +2078,7 @@ impl Owner {
             loop {
                 changes.borrow_and_update();
                 let _ = owner.reconcile_pending_cleanup().await;
-                {
+                let pending_cleanup = {
                     let runs = owner.runs.lock().await;
                     if runs.retained_cleanup.is_empty()
                         && runs.preparing.is_empty()
@@ -2092,8 +2095,16 @@ impl Owner {
                     {
                         return Err("agent_cleanup_unconfirmed".into());
                     }
-                }
-                if changes.changed().await.is_err() {
+                    !runs.pending_cleanup.is_empty()
+                };
+                if pending_cleanup {
+                    tokio::select! {
+                        changed = changes.changed() => if changed.is_err() {
+                            return Err("agent_cleanup_unconfirmed".into());
+                        },
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
+                } else if changes.changed().await.is_err() {
                     return Err("agent_cleanup_unconfirmed".into());
                 }
             }

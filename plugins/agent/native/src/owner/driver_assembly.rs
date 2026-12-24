@@ -398,10 +398,11 @@ impl Owner {
             let current = match self.mutable_session(&view.spec.session_id).await {
                 Ok(current) => current,
                 Err(error) => {
-                    let result = self.unavailable_current(self.durable.clone(), claim, &view.spec.session_id, AuthorityStage::CurrentSession, error)
+                    let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
+                    let result = self.unavailable_current(cleanup.store(), claim, &view.spec.session_id, AuthorityStage::CurrentSession, error)
                         .await;
                     if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
-                        self.retain_pending_cleanup(&view.spec.session_id, (**publication).clone()).await;
+                        self.retain_pending_cleanup(&view.spec.session_id, cleanup, (**publication).clone()).await;
                     }
                     return result;
                 }
@@ -412,10 +413,11 @@ impl Owner {
             {
                 Ok(scope) => scope,
                 Err(error) => {
-                    let result = self.unavailable_current(self.durable.clone(), claim, &view.spec.session_id, AuthorityStage::WorkspaceScope, error.to_string())
+                    let cleanup = super::cleanup_driver::CleanupStore::acquire(self, &view.spec.session_id).await;
+                    let result = self.unavailable_current(cleanup.store(), claim, &view.spec.session_id, AuthorityStage::WorkspaceScope, error.to_string())
                         .await;
                     if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
-                        self.retain_pending_cleanup(&view.spec.session_id, (**publication).clone()).await;
+                        self.retain_pending_cleanup(&view.spec.session_id, cleanup, (**publication).clone()).await;
                     }
                     return result;
                 }
@@ -638,7 +640,10 @@ impl Owner {
                         }
                     let driven = Box::pin(engine.drive(claim.clone(), driver.clone(), cancellation.clone())).await;
                     match driven {
-                        Err(RunError::PublicationUncertain { publication, .. }) => {
+                        Err(RunError::PublicationUncertain { publication, source }) => {
+                            if driver.holds_pending_publication(&publication).await {
+                                break Err(RunError::PublicationUncertain { publication, source });
+                            }
                             match engine.settle_pending(&publication).await {
                                 Ok(_) => {}
                                 Err(RunError::PublicationUncertain { source, .. }) => {
@@ -662,14 +667,7 @@ impl Owner {
                                         source,
                                     });
                                 }
-                                Err(error) => {
-                                    self.retain_pending_cleanup(
-                                        &view.spec.session_id,
-                                        (*publication).clone(),
-                                    )
-                                    .await;
-                                    break Err(error);
-                                }
+                                Err(error) => break Err(error),
                             }
                         }
                         Ok(exit @ (DriverExit::Waiting { due_at, .. } | DriverExit::Blocked { due_at, .. })) => {
@@ -818,11 +816,22 @@ impl Owner {
                     None => driver_cleanup::ScopeCleanup::Confirmed,
                 };
             }
-            let pending = match &result { Err(RunError::PublicationUncertain { publication, .. }) => Some(publication.clone()), _ => None };
-            if finish_state != driver_cleanup::ScopeCleanup::Confirmed || pending.is_some() {
-                if let Some(publication) = &pending {
-                    self.retain_pending_cleanup(&view.spec.session_id, (**publication).clone()).await;
+            let held_by_driver = match &result {
+                Err(RunError::PublicationUncertain { publication, .. }) => {
+                    match original_driver.as_ref() {
+                        Some(driver) => driver.holds_pending_publication(publication).await,
+                        None => false,
+                    }
                 }
+                _ => false,
+            };
+            let pending = match &result {
+                Err(RunError::PublicationUncertain { publication, .. }) if !held_by_driver => {
+                    Some(publication.clone())
+                }
+                _ => None,
+            };
+            if finish_state != driver_cleanup::ScopeCleanup::Confirmed || pending.is_some() {
                 let pending_teardown = finish_state == driver_cleanup::ScopeCleanup::Pending
                     && pending.is_none()
                     && match effects.seal() {
@@ -847,6 +856,8 @@ impl Owner {
                         driver: original_driver,
                         cells: preflight_cells,
                         effects,
+                        state: publication_store,
+                        pending: std::sync::Mutex::new(pending),
                     },
                     pending_teardown,
                     client_mcp,
@@ -860,7 +871,7 @@ impl Owner {
                 return result.and(Err(RunError::CleanupUnconfirmed));
             }
             if let Err(error) = effects.settle().await {
-                self.retain_original_scope(view.spec.session_id.clone(), lease, driver_cleanup::OriginalScope::Driver { driver: original_driver, cells: preflight_cells, effects }).await;
+                self.retain_original_scope(view.spec.session_id.clone(), lease, driver_cleanup::OriginalScope::Driver { driver: original_driver, cells: preflight_cells, effects, state: publication_store, pending: std::sync::Mutex::new(None) }).await;
                 return result.and(Err(RunError::Store(error)));
             }
             drop(original_driver);

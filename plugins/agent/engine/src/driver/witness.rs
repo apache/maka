@@ -80,6 +80,12 @@ fn has_custody(custody: &Custody) -> bool {
     !lock_custody(custody).is_empty()
 }
 
+fn custody_holds(custody: &Custody, publication: &PendingPublication) -> bool {
+    lock_custody(custody).iter().any(|retained| {
+        retained.run() == publication.run() && retained.fact_ids().eq(publication.fact_ids())
+    })
+}
+
 /// One original source observation, frozen before its first publication attempt.
 #[derive(Clone)]
 pub struct ModelCleanupPublication {
@@ -113,7 +119,6 @@ impl ModelCleanupPublication {
                 )],
                 contents: vec![],
                 steering: None,
-                resubmission: Arc::default(),
             }),
         })
     }
@@ -131,7 +136,8 @@ impl ModelCleanupPublication {
     }
 
     pub async fn record(&self) -> Result<FactId, RunError> {
-        match settle_reconcile(&self.store, &self.publication).await? {
+        let result = settle(&self.store, &self.publication).await?;
+        match result {
             PublicationResolution::Committed(commit)
                 if self.publication.original_recorded(&commit.facts)? =>
             {
@@ -187,6 +193,10 @@ impl ModelWitness {
 
     pub fn has_unsettled(&self) -> bool {
         has_custody(&self.custody)
+    }
+
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        custody_holds(&self.custody, publication)
     }
 
     pub async fn reconcile_unsettled(&self) -> Result<(), RunError> {
@@ -340,7 +350,6 @@ impl ModelWitness {
                 )],
                 contents: vec![partial],
                 steering: None,
-                resubmission: Arc::default(),
             }),
         }
     }
@@ -477,7 +486,6 @@ impl ModelWitness {
                 )],
                 contents: vec![],
                 steering: None,
-                resubmission: Arc::default(),
             }),
         }
     }
@@ -524,7 +532,6 @@ impl ModelWitness {
             changes: vec![change],
             contents: evidence.contents,
             steering: None,
-            resubmission: Arc::default(),
         });
         match settle(&self.store, &publication).await {
             Ok(PublicationResolution::Committed(_)) => Ok(Some(id)),
@@ -554,7 +561,6 @@ impl ModelWitness {
             changes,
             contents,
             steering: None,
-            resubmission: Arc::default(),
         });
         match settle(&self.store, &publication).await {
             Ok(PublicationResolution::Committed(_)) => Ok(id),
@@ -600,6 +606,10 @@ impl ExternalWitness {
 
     pub fn has_unsettled(&self) -> bool {
         has_custody(&self.custody)
+    }
+
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        custody_holds(&self.custody, publication)
     }
 
     pub async fn reconcile_unsettled(&self) -> Result<(), RunError> {
@@ -708,7 +718,6 @@ impl ExternalWitness {
             changes,
             contents,
             steering: None,
-            resubmission: Arc::default(),
         }
     }
 }
@@ -721,6 +730,11 @@ pub struct ExternalCleanupPublication {
 impl ExternalCleanupPublication {
     pub fn fact_id(&self) -> FactId {
         self.publication.changes[0].id
+    }
+
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        self.publication.run() == publication.run()
+            && self.publication.fact_ids().eq(publication.fact_ids())
     }
 
     pub async fn record(&self) -> Result<FactId, RunError> {
@@ -768,6 +782,9 @@ impl PublicationWitness {
     }
     pub fn has_unsettled(&self) -> bool {
         has_custody(&self.custody)
+    }
+    pub fn holds(&self, publication: &PendingPublication) -> bool {
+        custody_holds(&self.custody, publication)
     }
     pub async fn reconcile_unsettled(&self) -> Result<(), RunError> {
         reconcile_custody(&self.store, &self.custody).await
@@ -875,7 +892,6 @@ impl PublicationWitness {
             changes,
             contents: vec![],
             steering: None,
-            resubmission: Arc::default(),
         });
         match settle(&self.store, &publication).await {
             Ok(PublicationResolution::Committed(_)) => Ok(id),
@@ -932,19 +948,22 @@ async fn settle(
             // are absent and this claim/head is fenced. Do not infer that
             // from an InvalidTransition diagnostic. Reconciliation is this
             // settlement's single bounded resubmission.
-            match publication.reconcile(store).await {
-                Ok(resolution) => Ok(resolution),
-                Err(source) if unknown_commit(&source) => {
-                    final_receipt(store, publication, source).await
-                }
-                Err(error) => Err(error.into()),
-            }
+            settle_reconcile(store, publication).await
         }
         Err(source) if unknown_commit(&source) => {
             settle_result(store, publication, Err(source)).await
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn definite_settlement_failure(error: &StoreError) -> bool {
+    matches!(
+        error.underlying(),
+        StoreError::EventConflict
+            | StoreError::RevisionConflict { .. }
+            | StoreError::InvalidTransition(_)
+    )
 }
 
 pub(super) async fn settle_reconcile(
@@ -954,7 +973,11 @@ pub(super) async fn settle_reconcile(
     match publication.reconcile(store).await {
         Ok(resolution) => Ok(resolution),
         Err(error) if unknown_commit(&error) => final_receipt(store, publication, error).await,
-        Err(error) => Err(error.into()),
+        Err(error) if definite_settlement_failure(&error) => Err(error.into()),
+        Err(error) => Err(RunError::PublicationUncertain {
+            publication: Box::new(publication.clone()),
+            source: error,
+        }),
     }
 }
 
@@ -974,20 +997,14 @@ pub(super) async fn settle_uncertain(
     store: &Store,
     publication: &PendingPublication,
 ) -> Result<PublicationResolution, RunError> {
-    match publication.receipt(store).await {
-        Ok(Some(resolution)) => return Ok(resolution),
-        Ok(None) => {}
-        Err(error) => {
-            return Err(RunError::PublicationUncertain {
-                publication: Box::new(publication.clone()),
-                source: error,
-            });
-        }
-    }
     match publication.reconcile(store).await {
         Ok(resolution) => Ok(resolution),
         Err(error) if unknown_commit(&error) => final_receipt(store, publication, error).await,
-        Err(error) => Err(error.into()),
+        Err(error) if definite_settlement_failure(&error) => Err(error.into()),
+        Err(error) => Err(RunError::PublicationUncertain {
+            publication: Box::new(publication.clone()),
+            source: error,
+        }),
     }
 }
 
@@ -1104,7 +1121,6 @@ mod tests {
             changes: vec![Change::new(Fact::BudgetCharged { tokens }, at())],
             contents: vec![],
             steering: None,
-            resubmission: Arc::default(),
         }
     }
 
@@ -1226,7 +1242,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_resubmission_only_reads_the_receipt() -> TestResult<()> {
+    async fn transient_commit_unknown_recovers_on_next_settlement() -> TestResult<()> {
         let (temp, root, store, run) = fixture().await?;
         let db = inject_commit_failure(temp.path())?;
         let publication = budget_publication(run, 8);
@@ -1238,17 +1254,29 @@ mod tests {
         assert!(matches!(error, RunError::PublicationUncertain { .. }));
 
         db.execute_batch("DROP TRIGGER settle_fail_commit")?;
-        let error = tokio::time::timeout(
+        let settled = tokio::time::timeout(
             Duration::from_secs(5),
             settle_uncertain(&store, &publication),
         )
         .await
-        .map_err(|_| "exhausted settlement must be bounded")?
-        .expect_err("an exhausted publication must not resubmit");
-        assert!(matches!(error, RunError::PublicationUncertain { .. }));
-        assert!(
-            store.publication(run, ids, None).await?.facts.is_empty(),
-            "exhausted settlement must not write the batch again"
+        .map_err(|_| "recovered settlement must be bounded")??;
+        let PublicationResolution::Committed(commit) = settled else {
+            return Err("a proven-absent publication must commit after recovery".into());
+        };
+        assert_eq!(commit.facts.len(), 1);
+        assert_eq!(commit.facts[0].id, ids[0]);
+        assert_eq!(commit.facts[0].fact, Fact::BudgetCharged { tokens: 8 });
+
+        let again = settle_uncertain(&store, &publication).await?;
+        assert!(matches!(again, PublicationResolution::Committed(_)));
+        assert_eq!(
+            store
+                .history(run, 0, 32)
+                .await?
+                .iter()
+                .filter(|recorded| recorded.fact == Fact::BudgetCharged { tokens: 8 })
+                .count(),
+            1
         );
         root.shutdown().await?;
         Ok(())
@@ -1267,30 +1295,11 @@ mod tests {
             changes: vec![Change::new(fact, at())],
             contents: vec![],
             steering: None,
-            resubmission: Arc::default(),
         }
     }
 
-    async fn exhaust(store: &Store, publication: &PendingPublication) -> TestResult<()> {
-        let caused = settle_result(
-            store,
-            publication,
-            Err(StoreError::CommitUnknown(
-                rusqlite::Error::QueryReturnedNoRows,
-            )),
-        )
-        .await;
-        assert!(matches!(caused, Err(RunError::PublicationUncertain { .. })));
-        let resubmitted = settle_uncertain(store, publication).await;
-        assert!(matches!(
-            resubmitted,
-            Err(RunError::PublicationUncertain { .. })
-        ));
-        Ok(())
-    }
-
     #[tokio::test]
-    async fn exhausted_fenced_publication_resolves_not_committed() -> TestResult<()> {
+    async fn fenced_publication_resolves_not_committed() -> TestResult<()> {
         let (temp, root, store, run) = fixture().await?;
         let head = Head::from(&store.frontier(run).await?);
         let claim = store.claim(run).await?;
@@ -1308,7 +1317,14 @@ mod tests {
         );
         let ids: Vec<_> = publication.fact_ids().collect();
         let db = inject_commit_failure(temp.path())?;
-        exhaust(&store, &publication).await?;
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            settle_uncertain(&store, &publication),
+        )
+        .await
+        .map_err(|_| "uncertain settlement must be bounded")?
+        .expect_err("sustained CommitUnknown cannot report a resolution");
+        assert!(matches!(error, RunError::PublicationUncertain { .. }));
         db.execute_batch("DROP TRIGGER settle_fail_commit")?;
         let _replacement = store.claim(run).await?;
         let resolution = tokio::time::timeout(
@@ -1320,48 +1336,18 @@ mod tests {
         assert!(matches!(resolution, PublicationResolution::NotCommitted));
         assert!(
             store.publication(run, ids, None).await?.facts.is_empty(),
-            "a fenced exhausted publication must not resubmit or observe"
+            "a fenced publication must not resubmit or observe"
         );
         root.shutdown().await?;
         Ok(())
     }
 
     #[tokio::test]
-    async fn exhausted_fenced_late_publication_keeps_its_cause() -> TestResult<()> {
+    async fn fenced_late_publication_recovers_after_transient_failure() -> TestResult<()> {
         let (temp, root, store, run) = fixture().await?;
         let head = Head::from(&store.frontier(run).await?);
         let claim = store.claim(run).await?;
         let publication = claimed_publication(run, claim, head, Fact::BudgetCharged { tokens: 13 });
-        let ids: Vec<_> = publication.fact_ids().collect();
-        let db = inject_commit_failure(temp.path())?;
-        exhaust(&store, &publication).await?;
-        db.execute_batch("DROP TRIGGER settle_fail_commit")?;
-        let _replacement = store.claim(run).await?;
-        let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            settle_reconcile(&store, &publication),
-        )
-        .await
-        .map_err(|_| "fenced late settlement must be bounded")?
-        .expect_err("uncommitted late evidence cannot report a resolution");
-        let RunError::PublicationUncertain { source, .. } = error else {
-            return Err(format!("expected PublicationUncertain, got {error:?}").into());
-        };
-        assert!(matches!(source.underlying(), StoreError::CommitUnknown(_)));
-        assert!(
-            store.publication(run, ids, None).await?.facts.is_empty(),
-            "an exhausted late publication must not observe again"
-        );
-        root.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn fenced_late_observe_uses_bounded_resubmission() -> TestResult<()> {
-        let (temp, root, store, run) = fixture().await?;
-        let head = Head::from(&store.frontier(run).await?);
-        let claim = store.claim(run).await?;
-        let publication = claimed_publication(run, claim, head, Fact::BudgetCharged { tokens: 17 });
         let ids: Vec<_> = publication.fact_ids().collect();
         let _replacement = store.claim(run).await?;
         let db = inject_commit_failure(temp.path())?;
@@ -1371,29 +1357,34 @@ mod tests {
                 settle_reconcile(&store, &publication),
             )
             .await
-            .map_err(|_| "fenced late observe must be bounded")?
-            .expect_err("unknown late observe cannot report a resolution");
+            .map_err(|_| "fenced late settlement must be bounded")?
+            .expect_err("uncommitted late evidence cannot report a resolution");
             let RunError::PublicationUncertain { source, .. } = error else {
                 return Err(format!("expected PublicationUncertain, got {error:?}").into());
             };
             assert!(matches!(source.underlying(), StoreError::CommitUnknown(_)));
+            assert!(
+                store
+                    .publication(run, ids.clone(), None)
+                    .await?
+                    .facts
+                    .is_empty(),
+                "a failed late observation must leave the receipt absent"
+            );
         }
         db.execute_batch("DROP TRIGGER settle_fail_commit")?;
-        let error = tokio::time::timeout(
+        let resolution = tokio::time::timeout(
             Duration::from_secs(5),
-            settle_reconcile(&store, &publication),
+            settle_uncertain(&store, &publication),
         )
         .await
-        .map_err(|_| "exhausted fenced late observe must be bounded")?
-        .expect_err("an exhausted late publication must stay read-only");
-        let RunError::PublicationUncertain { source, .. } = error else {
-            return Err(format!("expected PublicationUncertain, got {error:?}").into());
+        .map_err(|_| "recovered late settlement must be bounded")??;
+        let PublicationResolution::Committed(commit) = resolution else {
+            return Err("fenced late publication must observe after recovery".into());
         };
-        assert!(matches!(source.underlying(), StoreError::CommitUnknown(_)));
-        assert!(
-            store.publication(run, ids, None).await?.facts.is_empty(),
-            "an exhausted fenced late publication must not observe again"
-        );
+        assert_eq!(commit.facts.len(), 1);
+        assert_eq!(commit.facts[0].id, ids[0]);
+        assert_eq!(commit.facts[0].fact, Fact::BudgetCharged { tokens: 13 });
         root.shutdown().await?;
         Ok(())
     }

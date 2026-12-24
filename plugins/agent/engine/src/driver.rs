@@ -80,85 +80,6 @@ pub enum DriverExit {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Submission {
-    Initial,
-    Resubmission,
-    Exhausted,
-}
-fn commit_unknown(error: &StoreError) -> bool {
-    matches!(
-        error.underlying(),
-        StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-    )
-}
-struct Resubmission {
-    state: std::sync::Mutex<ResubmissionState>,
-    gate: tokio::sync::Mutex<()>,
-}
-impl Default for Resubmission {
-    fn default() -> Self {
-        Self {
-            state: std::sync::Mutex::default(),
-            gate: tokio::sync::Mutex::new(()),
-        }
-    }
-}
-#[derive(Default)]
-struct ResubmissionState {
-    uncertain: bool,
-    resubmitted: bool,
-    cause: Option<Arc<StoreError>>,
-}
-impl Resubmission {
-    fn claim(&self) -> Submission {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.uncertain {
-            state.uncertain = true;
-            return Submission::Initial;
-        }
-        if state.resubmitted {
-            return Submission::Exhausted;
-        }
-        state.resubmitted = true;
-        Submission::Resubmission
-    }
-    fn settle(&self, submission: Submission, committed: bool, cause: Option<Arc<StoreError>>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if committed {
-            state.uncertain = true;
-            state.resubmitted = true;
-        } else if let Some(cause) = cause {
-            state.cause = Some(cause);
-        } else if submission == Submission::Initial && !state.resubmitted {
-            state.uncertain = false;
-        }
-    }
-    fn exhausted(&self) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.uncertain && state.resubmitted
-    }
-    fn unresolved(&self) -> StoreError {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &state.cause {
-            Some(cause) => StoreError::Shared(cause.clone()),
-            None => StoreError::OperationUnknown,
-        }
-    }
-}
-
 /// Retain the original stable fact IDs after an uncertain commit. Reconciling
 /// this object is not a new admission and never repeats an external effect.
 #[derive(Clone)]
@@ -169,7 +90,6 @@ pub struct PendingPublication {
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     steering: Option<maka_agent_state::queue::Consume>,
-    resubmission: Arc<Resubmission>,
 }
 #[derive(Debug)]
 pub enum PublicationResolution {
@@ -200,7 +120,6 @@ impl PendingPublication {
         self.changes.iter().map(|change| change.id)
     }
     pub async fn reconcile(&self, store: &Store) -> Result<PublicationResolution, StoreError> {
-        let _serial = self.resubmission.gate.lock().await;
         let original = store
             .publication(self.run, self.fact_ids().collect(), self.claim.as_ref())
             .await?;
@@ -215,9 +134,6 @@ impl PendingPublication {
                 return self.observe_late(store).await;
             }
             return Ok(PublicationResolution::NotCommitted);
-        }
-        if self.resubmission.exhausted() {
-            return Err(self.resubmission.unresolved());
         }
         match self.submit(store).await {
             Ok(commit) => Ok(PublicationResolution::Committed(commit)),
@@ -290,36 +206,13 @@ impl PendingPublication {
         Ok(false)
     }
     async fn observe_late(&self, store: &Store) -> Result<PublicationResolution, StoreError> {
-        let submission = self.resubmission.claim();
-        if submission == Submission::Exhausted {
-            return Err(self.resubmission.unresolved());
-        }
-        match store
+        store
             .observe(self.run, self.changes.clone(), self.contents.clone())
             .await
-        {
-            Ok(commit) => {
-                self.resubmission.settle(submission, true, None);
-                Ok(PublicationResolution::Committed(commit))
-            }
-            Err(error) if commit_unknown(&error) => {
-                let cause = Arc::new(error);
-                self.resubmission
-                    .settle(submission, false, Some(cause.clone()));
-                Err(StoreError::Shared(cause))
-            }
-            Err(error) => {
-                self.resubmission.settle(submission, false, None);
-                Err(error)
-            }
-        }
+            .map(PublicationResolution::Committed)
     }
     async fn submit(&self, store: &Store) -> Result<Commit, StoreError> {
-        let submission = self.resubmission.claim();
-        if submission == Submission::Exhausted {
-            return Err(self.resubmission.unresolved());
-        }
-        let result = match &self.claim {
+        match &self.claim {
             Some(claim) if self.steering.is_some() => {
                 store
                     .append_steering(
@@ -345,22 +238,6 @@ impl PendingPublication {
                 store
                     .observe(self.run, self.changes.clone(), self.contents.clone())
                     .await
-            }
-        };
-        match result {
-            Ok(commit) => {
-                self.resubmission.settle(submission, true, None);
-                Ok(commit)
-            }
-            Err(error) if commit_unknown(&error) => {
-                let cause = Arc::new(error);
-                self.resubmission
-                    .settle(submission, false, Some(cause.clone()));
-                Err(StoreError::Shared(cause))
-            }
-            Err(error) => {
-                self.resubmission.settle(submission, false, None);
-                Err(error)
             }
         }
     }
@@ -469,7 +346,6 @@ impl PendingPublication {
                 changes,
                 contents,
                 steering: prepared.steering,
-                resubmission: Arc::default(),
             },
             prompt,
             launch,
@@ -818,7 +694,6 @@ impl Engine {
                 .collect(),
             contents,
             steering: None,
-            resubmission: Arc::default(),
         };
         match publication.submit(&self.store).await {
             Ok(_) => Ok(true),
@@ -2223,7 +2098,6 @@ impl Engine {
             changes,
             contents,
             steering: None,
-            resubmission: Arc::default(),
         };
         match publication.submit(&self.store).await {
             Ok(_) => {
@@ -2519,7 +2393,6 @@ impl Engine {
                                 ],
                                 contents: decision.contents,
                                 steering: None,
-                                resubmission: Arc::default(),
                             };
                             match publication.submit(&self.store).await {
                                 Ok(_) => {

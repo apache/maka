@@ -39,6 +39,8 @@ pub(super) enum OriginalScope {
         driver: Option<Arc<driver::NativeDriver>>,
         cells: Option<Arc<driver_cells::RunCells>>,
         effects: WorkEffects,
+        state: maka_agent_state::Store,
+        pending: std::sync::Mutex<Option<Box<maka_agent_engine::PendingPublication>>>,
     },
     Preparation(Option<Box<driver_model::DriverModel>>),
 }
@@ -86,6 +88,12 @@ impl RetainedScope {
         guard
             .as_ref()
             .is_some_and(|material| matches!(material.settlement, SettlementOwner::Pending(_)))
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let guard = self.material.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|material| material.original.has_pending_publication())
     }
     pub(super) fn client_mcp(&self) -> Option<crate::mcp::ClientGeneration> {
         self.client_mcp
@@ -218,11 +226,38 @@ impl OriginalScope {
             Self::Driver {
                 driver: None,
                 cells: None,
-                effects,
-            } => effects.has_pending(),
+                pending,
+                ..
+            } => pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none(),
             Self::Preparation(Some(model)) => model.is_cleanup_unrecoverable(),
             Self::Preparation(None) => true,
             _ => false,
+        }
+    }
+    fn has_pending_publication(&self) -> bool {
+        match self {
+            Self::Driver {
+                driver,
+                cells,
+                pending,
+                ..
+            } => {
+                pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .is_some()
+                    || driver
+                        .as_ref()
+                        .is_some_and(|driver| driver.has_pending_publication())
+                    || cells
+                        .as_ref()
+                        .is_some_and(|cells| cells.has_pending_publication())
+            }
+            Self::Preparation(Some(model)) => model.original_cleanup.has_pending_publication(),
+            Self::Preparation(None) => false,
         }
     }
     async fn probe_cleanup(&self) -> Result<driver::CleanupProbe, RunError> {
@@ -231,7 +266,21 @@ impl OriginalScope {
                 driver,
                 cells,
                 effects,
+                state,
+                pending: pending_custody,
             } => {
+                let pending = pending_custody
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|publication| (**publication).clone());
+                if let Some(current) = &pending {
+                    Engine::new(state.clone()).settle_pending(current).await?;
+                    pending_custody
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                }
                 let probe = match (driver, cells) {
                     (Some(driver), _) => driver.probe_original_cleanup().await?,
                     (None, Some(cells)) => {
@@ -456,7 +505,9 @@ impl RetainedScope {
                     OriginalScope::Preparation(None) => {}
                 }
             }
+            let mut retry_delay = Duration::from_millis(50);
             loop {
+                let mut timer_fired = false;
                 if let Some(changes) = model_changes.as_mut() {
                     changes.borrow_and_update();
                 }
@@ -505,6 +556,9 @@ impl RetainedScope {
                 };
                 let unrecoverable = panicked || original.is_unrecoverable();
                 let effects_status = original.effects_status();
+                let retry_pending =
+                    matches!(&probed, Err(_) | Ok(driver::CleanupProbe::Unconfirmed))
+                        && retained.has_pending_publication();
                 drop(original);
                 if matches!(&probed, Ok(driver::CleanupProbe::Confirmed)) {
                     if let Err(effect_error) = &effects_status
@@ -584,6 +638,9 @@ impl RetainedScope {
                     changed = async { notices.as_mut().expect("SQL receiver branch enabled").changed().await }, if notices.is_some() => if changed.is_err() { notices = None; },
                     _ = physical.next(), if !physical.is_empty() => {},
                     _ = cells.next(), if !cells.is_empty() => {},
+                    _ = tokio::time::sleep(retry_delay), if retry_pending => {
+                        timer_fired = true;
+                    },
                     else => {
                         if retained.mark_unconfirmed() {
                             tracing::error!(
@@ -594,8 +651,191 @@ impl RetainedScope {
                         return;
                     }
                 }
+                retry_delay = if timer_fired {
+                    (retry_delay * 2).min(Duration::from_secs(1))
+                } else {
+                    Duration::from_millis(50)
+                };
             }
         });
         *observer_slot = Some(observer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::owner::settings_test_support::{Boundary, Script, mock_ai, reply};
+    use serde_json::json;
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn root_database(fx: &Boundary) -> PathBuf {
+        fx.root
+            .canonical_path()
+            .join(maka_event_log::root::ROOT_DATABASE)
+    }
+
+    async fn arm_commit_failure(path: PathBuf, run: String) {
+        tokio::task::spawn_blocking(move || {
+            let db = rusqlite::Connection::open(path).expect("open root database");
+            db.busy_timeout(Duration::from_secs(10))
+                .expect("busy timeout");
+            let run = run.replace('\'', "''");
+            db.execute_batch(&format!(
+                "CREATE TABLE IF NOT EXISTS settle_fault_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE IF NOT EXISTS settle_fault_child(
+                     id INTEGER REFERENCES settle_fault_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );
+                 DROP TRIGGER IF EXISTS settle_fail_run;
+                 CREATE TRIGGER settle_fail_run AFTER INSERT ON agent_facts
+                 WHEN NEW.run = '{run}'
+                 BEGIN
+                     INSERT INTO settle_fault_child VALUES(1);
+                 END;"
+            ))
+            .expect("arm commit failure");
+        })
+        .await
+        .expect("arm task");
+    }
+
+    async fn clear_commit_failure(path: PathBuf) {
+        tokio::task::spawn_blocking(move || {
+            let db = rusqlite::Connection::open(path).expect("open root database");
+            db.busy_timeout(Duration::from_secs(10))
+                .expect("busy timeout");
+            db.execute_batch("DROP TRIGGER IF EXISTS settle_fail_run;")
+                .expect("clear commit failure");
+        })
+        .await
+        .expect("clear task");
+    }
+
+    async fn wait_until<F, Fut>(label: &str, mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if check().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+    }
+
+    async fn wait_pending_publication(owner: &Arc<Owner>, session: &str) {
+        wait_until("pending publication custody", || async {
+            let runs = owner.runs.state().await;
+            runs.retained_cleanup
+                .get(session)
+                .is_some_and(|scopes| scopes.iter().any(|scope| scope.has_pending_publication()))
+        })
+        .await;
+    }
+
+    async fn wait_cleanup_released(owner: &Arc<Owner>) {
+        wait_until("original cleanup release", || async {
+            let runs = owner.runs.state().await;
+            runs.retained_cleanup.is_empty() && runs.pending_cleanup.is_empty()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn uncertain_publication_retains_original_custody_and_recovers() {
+        let (script, started, release) = Script::new();
+        let mock = mock_ai(script, |script, _, _| async move {
+            script.pause().await;
+            reply("done")
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+        let session = fx.create_session_with_tools("custody handoff", &[]).await;
+        let first = fx.send(&session, json!("first")).await;
+        started.await.expect("model request started");
+        let active = fx.query("observe", json!({ "sessionId": session })).await;
+        let run = active["run"]["runId"]
+            .as_str()
+            .expect("active run identity")
+            .to_owned();
+        let db = root_database(&fx);
+        arm_commit_failure(db.clone(), run).await;
+        release.send(()).expect("release model response");
+        wait_pending_publication(&fx.owner, &session).await;
+
+        {
+            let runs = fx.owner.runs.state().await;
+            assert!(
+                runs.pending_cleanup.is_empty(),
+                "driver publication custody must stay inside its original retained scope"
+            );
+            let scopes = runs
+                .retained_cleanup
+                .get(&session)
+                .expect("original retained scope");
+            assert!(scopes.iter().any(|scope| scope.has_pending_publication()));
+            assert!(runs.controls.is_empty());
+            assert!(runs.preparing.get(&session).is_none());
+            assert!(
+                runs.busy(&session),
+                "session stays fenced while original publication custody is pending"
+            );
+        }
+
+        clear_commit_failure(db).await;
+        wait_cleanup_released(&fx.owner).await;
+        tokio::time::timeout(Duration::from_secs(20), fx.wait_done(&session, &first))
+            .await
+            .expect("recovered original publication completes the first Run");
+        let second = fx.send(&session, json!("second")).await;
+        tokio::time::timeout(Duration::from_secs(20), fx.wait_done(&session, &second))
+            .await
+            .expect("session resumes after recovered original publication");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unresolved_publication_bounds_shutdown() {
+        let (script, started, release) = Script::new();
+        let mock = mock_ai(script, |script, _, _| async move {
+            script.pause().await;
+            reply("done")
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+        let session = fx.create_session_with_tools("bounded shutdown", &[]).await;
+        let _sent = fx.send(&session, json!("hello")).await;
+        started.await.expect("model request started");
+        let active = fx.query("observe", json!({ "sessionId": session })).await;
+        let run = active["run"]["runId"]
+            .as_str()
+            .expect("active run identity")
+            .to_owned();
+        let db = root_database(&fx);
+        arm_commit_failure(db, run).await;
+        release.send(()).expect("release model response");
+        wait_pending_publication(&fx.owner, &session).await;
+
+        let began = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(15), fx.shutdown_result())
+            .await
+            .expect("shutdown must remain bounded while publication is unresolved");
+        let error = result.expect_err("unresolved publication must fail shutdown");
+        assert!(
+            error.contains("agent_cleanup_unconfirmed"),
+            "unexpected shutdown error: {error}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "shutdown exceeded the bounded recovery grace"
+        );
     }
 }

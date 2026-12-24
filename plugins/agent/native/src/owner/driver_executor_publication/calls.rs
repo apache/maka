@@ -179,6 +179,35 @@ impl LivePublication {
         }))
     }
 
+    pub(in crate::owner) fn has_pending_publication(&self) -> bool {
+        self.live
+            .items
+            .lock()
+            .expect("publication originals")
+            .values()
+            .any(|io| {
+                io.witnesses
+                    .lock()
+                    .expect("publication witnesses")
+                    .iter()
+                    .any(PublicationWitness::has_unsettled)
+            })
+    }
+    pub(in crate::owner) fn holds_publication(&self, publication: &PendingPublication) -> bool {
+        self.live
+            .items
+            .lock()
+            .expect("publication originals")
+            .values()
+            .any(|io| {
+                io.witnesses
+                    .lock()
+                    .expect("publication witnesses")
+                    .iter()
+                    .any(|witness| witness.holds(publication))
+            })
+    }
+
     pub(in crate::owner) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         if !self.live.active.is_empty() {
             return Ok(false);

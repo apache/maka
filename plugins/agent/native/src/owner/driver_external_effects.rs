@@ -84,54 +84,12 @@ pub(super) struct NativeExternalEffects {
     finishes_turn: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchClaim {
-    Initial,
-    Resubmission,
-    Exhausted,
-}
-#[derive(Default)]
-struct BatchRetry {
-    uncertain: bool,
-    resubmitted: bool,
-    cause: Option<Arc<StoreError>>,
-}
-impl BatchRetry {
-    fn claim(&mut self) -> BatchClaim {
-        if !self.uncertain {
-            self.uncertain = true;
-            return BatchClaim::Initial;
-        }
-        if self.resubmitted {
-            return BatchClaim::Exhausted;
-        }
-        self.resubmitted = true;
-        BatchClaim::Resubmission
-    }
-    fn settle(&mut self, claim: BatchClaim, committed: bool, cause: Option<Arc<StoreError>>) {
-        if committed {
-            self.uncertain = true;
-            self.resubmitted = true;
-        } else if let Some(cause) = cause {
-            self.cause = Some(cause);
-        } else if claim == BatchClaim::Initial && !self.resubmitted {
-            self.uncertain = false;
-        }
-    }
-    fn unresolved(&self) -> StoreError {
-        match &self.cause {
-            Some(cause) => StoreError::Shared(cause.clone()),
-            None => StoreError::OperationUnknown,
-        }
-    }
-}
 struct RetainedBatch {
     changes: Vec<Change>,
     contents: Vec<ContentBlob>,
     artifacts: Vec<maka_agent_facts::event::ProjectionArtifactWrite>,
     admission: bool,
     acknowledged: std::sync::atomic::AtomicBool,
-    retry: Mutex<BatchRetry>,
 }
 struct OwnedReader {
     request: Arc<maka_host_runtime::application::NativeRequest>,
@@ -209,6 +167,22 @@ impl NativeExternalEffects {
             .lock()
             .expect("original external sources")
             .is_empty()
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let calls = self
+            .calls
+            .lock()
+            .expect("original external sources")
+            .clone();
+        calls.iter().any(|call| match call.try_lock() {
+            Ok(source) => source
+                .retained
+                .lock()
+                .expect("external T2 material")
+                .iter()
+                .any(|batch| !batch.acknowledged.load(std::sync::atomic::Ordering::SeqCst)),
+            Err(_) => true,
+        })
     }
 
     pub(super) fn belongs_to(&self, access: &Arc<RunAccess>) -> bool {
@@ -715,8 +689,10 @@ impl NativeExternalEffects {
         if batch.acknowledged.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let mut resubmitted = false;
+        let mut cause: Option<Arc<StoreError>> = None;
         loop {
-            let publication = self
+            let publication = match self
                 .state
                 .publication(
                     self.claim.run(),
@@ -724,7 +700,15 @@ impl NativeExternalEffects {
                     None,
                 )
                 .await
-                .map_err(persistence)?;
+            {
+                Ok(publication) => publication,
+                Err(error) => {
+                    return Err(persistence(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()),
+                        None => error,
+                    }));
+                }
+            };
             if !publication.facts.is_empty() {
                 if publication.facts.len() != batch.changes.len()
                     || !publication
@@ -747,19 +731,16 @@ impl NativeExternalEffects {
             // The original invocation has ended. Absent preparation/admission
             // cannot be revived as a fresh grant by its cleanup observer.
             if batch.admission {
+                batch.acknowledged.store(true, Ordering::SeqCst);
                 return Ok(());
             }
-            let claim = {
-                let mut retry = batch
-                    .retry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let claim = retry.claim();
-                if claim == BatchClaim::Exhausted {
-                    return Err(persistence(retry.unresolved()));
-                }
-                claim
-            };
+            if resubmitted {
+                return Err(persistence(match &cause {
+                    Some(cause) => StoreError::Shared(cause.clone()),
+                    None => StoreError::OperationUnknown,
+                }));
+            }
+            resubmitted = true;
             match self
                 .state
                 .observe_artifacts(
@@ -771,11 +752,6 @@ impl NativeExternalEffects {
                 .await
             {
                 Ok(_) => {
-                    batch
-                        .retry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .settle(claim, true, None);
                     batch.acknowledged.store(true, Ordering::SeqCst);
                     return Ok(());
                 }
@@ -785,21 +761,9 @@ impl NativeExternalEffects {
                         StoreError::CommitUnknown(_) | StoreError::OperationUnknown
                     ) =>
                 {
-                    let cause = Arc::new(error);
-                    batch
-                        .retry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .settle(claim, false, Some(cause));
+                    cause = Some(Arc::new(error));
                 }
-                Err(error) => {
-                    batch
-                        .retry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .settle(claim, false, None);
-                    return Err(persistence(error));
-                }
+                Err(error) => return Err(persistence(error)),
             }
         }
     }
@@ -825,7 +789,6 @@ impl NativeExternalEffects {
             artifacts: artifacts.to_vec(),
             admission,
             acknowledged: std::sync::atomic::AtomicBool::new(false),
-            retry: Mutex::new(BatchRetry::default()),
         });
         self.retained
             .lock()

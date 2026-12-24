@@ -1374,7 +1374,9 @@ impl Owner {
                     && fails_run(&error) =>
             {
                 let diagnostic = format!("Maka could not continue this turn: {error}");
-                match Engine::new(self.durable.clone())
+                let cleanup_store =
+                    super::cleanup_driver::CleanupStore::acquire(&self, &session).await;
+                match Engine::new(cleanup_store.store())
                     .fail_after_driver_error(&claim, diagnostic, UnixMillis(now() as i64))
                     .await
                 {
@@ -1384,8 +1386,12 @@ impl Owner {
                     }
                     Err(failure) => {
                         if let RunError::PublicationUncertain { publication, .. } = &failure {
-                            self.retain_pending_cleanup(&session, (**publication).clone())
-                                .await;
+                            self.retain_pending_cleanup(
+                                &session,
+                                cleanup_store,
+                                (**publication).clone(),
+                            )
+                            .await;
                             cleanup = super::driver_cleanup::ScopeCleanup::Unconfirmed;
                         }
                         tracing::error!(%run, %error, %failure, "Agent Run failure could not be recorded");
@@ -1520,8 +1526,9 @@ impl Owner {
             let mut recorded = false;
             let mut failure = None;
             let mut attempts = 0;
+            let cleanup = super::cleanup_driver::CleanupStore::acquire(self, session).await;
             loop {
-                match Engine::new(self.durable.clone())
+                match Engine::new(cleanup.store())
                     .fail_after_driver_error(claim, diagnostic.clone(), UnixMillis(now() as i64))
                     .await
                 {
@@ -1555,7 +1562,7 @@ impl Owner {
                 tracing::error!(%run, %error, stage, "Agent Run reached a terminal state after a capability probe error");
             } else if let Some((failure, transient)) = failure {
                 if let RunError::PublicationUncertain { publication, .. } = &failure {
-                    self.retain_pending_cleanup(session, (**publication).clone())
+                    self.retain_pending_cleanup(session, cleanup, (**publication).clone())
                         .await;
                     unconfirmed = true;
                 }

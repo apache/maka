@@ -932,12 +932,17 @@ impl NativeDriver {
             cells.coordinator.cancel();
             cells.close_original_workers();
         }
-        if let NativeBackend::Executor(executor) = &self.backend
-            && executor.retire_root_observation().await?
-                == super::driver_executor::RootObservation::Deferred
-        {
-            self.workers.close();
-            return Ok(CleanupProbe::WorkersPending);
+        if let NativeBackend::Executor(executor) = &self.backend {
+            match executor.retire_root_observation().await {
+                Ok(super::driver_executor::RootObservation::Deferred) => {
+                    self.workers.close();
+                    return Ok(CleanupProbe::WorkersPending);
+                }
+                Ok(super::driver_executor::RootObservation::Retired) => {}
+                Err(error) => {
+                    tracing::error!(%error, "Original executor root observation remains unresolved");
+                }
+            }
         }
         self.workers.close();
         if !self.workers.is_empty() {
@@ -973,10 +978,22 @@ impl NativeDriver {
             }
             NativeBackend::Executor(executor) => {
                 executor.workers.close();
-                let executor = executor.original_cleanup_confirmed().await?;
+                let executor = match executor.original_cleanup_confirmed().await {
+                    Ok(confirmed) => confirmed,
+                    Err(error) => {
+                        tracing::error!(%error, "Original executor cleanup remains unresolved");
+                        false
+                    }
+                };
                 let cells = match self.run_cells() {
                     Some(cells) if cells.coordinator.is_idle() && !cells.has_original_workers() => {
-                        cells.original_cleanup_confirmed().await?
+                        match cells.original_cleanup_confirmed().await {
+                            Ok(confirmed) => confirmed,
+                            Err(error) => {
+                                tracing::error!(%error, "Original executor cell cleanup remains unresolved");
+                                false
+                            }
+                        }
                     }
                     Some(_) => false,
                     None => true,
@@ -1040,6 +1057,33 @@ impl NativeDriver {
             || self
                 .run_cells()
                 .is_some_and(|cells| !cells.coordinator.is_idle() || cells.has_original_workers())
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        self.original_effects.has_pending_publication()
+            || self
+                .external_effects
+                .get()
+                .is_some_and(|external| external.has_pending_publication())
+            || self
+                .run_cells()
+                .is_some_and(|cells| cells.has_pending_publication())
+            || match &self.backend {
+                NativeBackend::Model { model, .. } => {
+                    model.original_cleanup.has_pending_publication()
+                }
+                NativeBackend::Executor(executor) => executor.has_pending_publication(),
+            }
+    }
+    pub(super) async fn holds_pending_publication(
+        &self,
+        publication: &maka_agent_engine::PendingPublication,
+    ) -> bool {
+        match &self.backend {
+            NativeBackend::Model { model, .. } => {
+                model.original_cleanup.holds_publication(publication)
+            }
+            NativeBackend::Executor(executor) => executor.holds_publication(publication).await,
+        }
     }
 
     pub(super) fn run_cells(&self) -> Option<&Arc<super::driver_cells::RunCells>> {

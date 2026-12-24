@@ -565,6 +565,50 @@ impl DriverExecutor {
         Ok(())
     }
 
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let prepared_pending = match self.prepared_private.try_lock() {
+            Ok(slot) => matches!(slot.as_ref(), Some(PrivateLaunch::Sealed(_))),
+            Err(_) => true,
+        };
+        if prepared_pending {
+            return true;
+        }
+        let retained_pending = match self.retained.try_lock() {
+            Ok(retained) => retained.iter().any(|source| match source {
+                RetainedSource::Resources(_) => false,
+                RetainedSource::Cleanup(_) => true,
+                RetainedSource::Observations(witness) => witness.has_unsettled(),
+            }),
+            Err(_) => true,
+        };
+        retained_pending
+            || self
+                .publication
+                .get()
+                .is_some_and(|publication| publication.has_pending_publication())
+    }
+    pub(super) async fn holds_publication(
+        &self,
+        publication: &maka_agent_engine::PendingPublication,
+    ) -> bool {
+        if self
+            .publication
+            .get()
+            .is_some_and(|live| live.holds_publication(publication))
+        {
+            return true;
+        }
+        self.retained
+            .lock()
+            .await
+            .iter()
+            .any(|source| match source {
+                RetainedSource::Cleanup(cleanup) => cleanup.holds(publication),
+                RetainedSource::Observations(witness) => witness.holds(publication),
+                RetainedSource::Resources(_) => false,
+            })
+    }
+
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         if !self.root_observation.is_cancelled() || !self.workers.is_empty() {
             return Ok(false);

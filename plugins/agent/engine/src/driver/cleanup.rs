@@ -364,7 +364,6 @@ impl Engine {
                 changes: vec![change.clone()],
                 contents: vec![],
                 steering: None,
-                resubmission: Arc::default(),
             };
             loop {
                 notices.borrow_and_update();

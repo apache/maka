@@ -70,48 +70,6 @@ enum PhysicalCleanup {
     Unobservable,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatchClaim {
-    Initial,
-    Resubmission,
-    Exhausted,
-}
-#[derive(Default)]
-struct BatchRetry {
-    uncertain: bool,
-    resubmitted: bool,
-    cause: Option<Arc<StoreError>>,
-}
-impl BatchRetry {
-    fn claim(&mut self) -> BatchClaim {
-        if !self.uncertain {
-            self.uncertain = true;
-            return BatchClaim::Initial;
-        }
-        if self.resubmitted {
-            return BatchClaim::Exhausted;
-        }
-        self.resubmitted = true;
-        BatchClaim::Resubmission
-    }
-    fn settle(&mut self, claim: BatchClaim, committed: bool, cause: Option<Arc<StoreError>>) {
-        if committed {
-            self.uncertain = true;
-            self.resubmitted = true;
-        } else if let Some(cause) = cause {
-            self.cause = Some(cause);
-        } else if claim == BatchClaim::Initial && !self.resubmitted {
-            self.uncertain = false;
-        }
-    }
-    fn unresolved(&self) -> StoreError {
-        match &self.cause {
-            Some(cause) => StoreError::Shared(cause.clone()),
-            None => StoreError::OperationUnknown,
-        }
-    }
-}
-
 struct OriginalBatch {
     // The final observation change is the result or observation acknowledged to the driver.
     changes: Vec<Change>,
@@ -124,7 +82,6 @@ struct OriginalBatch {
     accepted: Option<(Change, ContentBlob)>,
     coalesce_accepted: std::sync::atomic::AtomicBool,
     attempted: std::sync::atomic::AtomicBool,
-    retry: std::sync::Mutex<BatchRetry>,
     local: Option<super::LocalCompletion>,
 }
 impl OriginalBatch {
@@ -177,7 +134,6 @@ impl OriginalBatch {
             accepted: None,
             coalesce_accepted: std::sync::atomic::AtomicBool::new(false),
             attempted: std::sync::atomic::AtomicBool::new(false),
-            retry: std::sync::Mutex::new(BatchRetry::default()),
             local: None,
         })
     }
@@ -190,23 +146,14 @@ impl OriginalBatch {
         use std::sync::atomic::Ordering;
         let run = access.execution().run_id;
         let mut submit = !self.attempted.swap(true, Ordering::SeqCst);
+        let mut resubmitted = false;
+        let mut cause: Option<Arc<StoreError>> = None;
         loop {
             let try_combined = self.local.is_none()
                 && self.artifacts.is_empty()
                 && self.accepted.is_some()
                 && self.coalesce_accepted.load(Ordering::Acquire);
             if submit {
-                let claim = {
-                    let mut retry = self
-                        .retry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let claim = retry.claim();
-                    if claim == BatchClaim::Exhausted {
-                        return Err(retry.unresolved().into());
-                    }
-                    claim
-                };
                 let committed = match &self.local {
                     Some(local) => {
                         local
@@ -265,10 +212,6 @@ impl OriginalBatch {
                 };
                 match committed {
                     Ok(mut commit) => {
-                        self.retry
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .settle(claim, true, None);
                         let idx = self.changes.len() - 1;
                         return Ok(commit.facts.swap_remove(idx));
                     }
@@ -278,19 +221,9 @@ impl OriginalBatch {
                             StoreError::CommitUnknown(_) | StoreError::OperationUnknown
                         ) =>
                     {
-                        let cause = Arc::new(error);
-                        self.retry
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .settle(claim, false, Some(cause));
+                        cause = Some(Arc::new(error));
                     }
-                    Err(error) => {
-                        self.retry
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .settle(claim, false, None);
-                        return Err(error.into());
-                    }
+                    Err(error) => return Err(error.into()),
                 }
             }
             // One FIFO barrier and one SQL snapshot for the complete original
@@ -307,14 +240,30 @@ impl OriginalBatch {
             } else {
                 self.changes.iter().collect()
             };
-            let mut publication = state
+            let mut publication = match state
                 .publication(
                     run,
                     expected_changes.iter().map(|change| change.id).collect(),
                     None,
                 )
-                .await?;
+                .await
+            {
+                Ok(publication) => publication,
+                Err(error) => {
+                    return Err(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()).into(),
+                        None => error.into(),
+                    });
+                }
+            };
             if publication.facts.is_empty() {
+                if resubmitted {
+                    return Err(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()).into(),
+                        None => StoreError::OperationUnknown.into(),
+                    });
+                }
+                resubmitted = true;
                 submit = true;
                 continue;
             }
@@ -656,6 +605,17 @@ impl OriginalEffects {
                 .lock()
                 .expect("original read owners")
                 .is_empty()
+    }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let originals = self
+            .retained
+            .lock()
+            .expect("original effect owners")
+            .clone();
+        originals.iter().any(|original| match original.try_lock() {
+            Ok(material) => material.batch.is_some() && !material.acknowledged,
+            Err(_) => true,
+        })
     }
     pub(super) async fn original_cleanup_signals(&self) -> Vec<BoxFuture<'static, ()>> {
         let mut resources = Vec::new();
@@ -1322,7 +1282,6 @@ async fn prepare_local_result(
         accepted,
         coalesce_accepted,
         attempted: std::sync::atomic::AtomicBool::new(false),
-        retry: std::sync::Mutex::new(BatchRetry::default()),
         local: None,
     })
 }
