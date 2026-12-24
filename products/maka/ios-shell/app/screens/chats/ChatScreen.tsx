@@ -77,12 +77,12 @@ import { formatDuration } from '../../../../workbench/app/duration';
 import { formatMessageTime } from '../../../../workbench/app/messageTimeCore';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from '../../../../workbench/app/streamPacing';
 import { currentLocale, formatCount, isThinkingLevel, thinkingLevelLabel, tr } from '../../locale';
+import { formatFilePath } from '../../state/filePath';
 import {
   appendDraftQuotes,
   appendFileQuote,
   appendSideLink,
   assembleHistoryRows,
-  formatFilePath,
   isCompleteHistoryRow,
   backendKey,
   displayModelKey,

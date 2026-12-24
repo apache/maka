@@ -154,6 +154,8 @@
   "Current conversation: {title}": "目前對話：{title}",
   "Copied": "已複製",
   "Copy": "複製",
+  "Copy path": "複製路徑",
+  "Copy name": "複製名稱",
   "Copy a pairing link from Maka Settings on your computer, then paste it here.": "在電腦端 Maka 設定中複製配對連結，再貼到此處。",
   "Copy code": "複製裝置碼",
   "Copy edit": "複製編輯內容",

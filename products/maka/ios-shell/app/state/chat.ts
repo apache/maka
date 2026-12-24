@@ -19,6 +19,7 @@
 
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import { escapePathText, formatFilePath } from './filePath';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -583,43 +584,6 @@ const gitEscapes: Record<string, string> = {
   t: '\t',
   v: '\v',
 };
-
-const pathUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-function decodePathUtf8(bytes: Uint8Array): string | undefined {
-  try {
-    return pathUtf8.decode(bytes);
-  } catch (cause) {
-    if (!(cause instanceof TypeError)) throw cause;
-    return undefined; // Git paths may contain arbitrary non-UTF-8 bytes.
-  }
-}
-
-function escapePathText(text: string): string {
-  return text.replaceAll('\\', '\\\\');
-}
-
-// A shared path spelling for list keys and quote labels: literal backslashes
-// are doubled, so an octal escape always denotes an undecodable byte.
-export function formatFilePath(bytes: Uint8Array): string {
-  const text = decodePathUtf8(bytes);
-  if (text !== undefined) return escapePathText(text);
-
-  let path = '';
-  for (let i = 0; i < bytes.length; ) {
-    const first = bytes[i];
-    const width = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    const scalar = decodePathUtf8(bytes.subarray(i, i + width));
-    if (scalar === undefined) {
-      path += '\\' + first.toString(8).padStart(3, '0');
-      i += 1;
-    } else {
-      path += escapePathText(scalar);
-      i += width;
-    }
-  }
-  return path;
-}
 
 function quotedGitPath(text: string) {
   const match = /^"((?:[^"\\]|\\.)*)"/.exec(text);

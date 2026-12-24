@@ -32,13 +32,13 @@ import {
   View,
   token,
 } from 'nsh';
-import { NavPage } from 'nsh/base';
+import { ContextMenu, NavPage } from 'nsh/base';
 import { SegmentedControl } from 'nsh-system-controls';
+import { createTextCopy } from '../../copyText';
 import { formatCount, tr } from '../../locale';
 import {
   appendFileQuote,
   appendDraftQuotes,
-  formatFilePath,
   getDraft,
   quoteLimit,
   fetchGitWorkspaceDiff,
@@ -47,6 +47,7 @@ import {
 } from '../../state/chat';
 import { fileQuote } from '../../draftQuotes';
 import { selectFiles } from '../../state/fileQuotes';
+import { clipboardFilePath, formatFilePath } from '../../state/filePath';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { findScopedSession, listHostFiles, type ScopedSession } from '../../state/sessions';
@@ -106,6 +107,7 @@ export function ProjectFilesScreen(props: {
     );
   });
   const draft = () => getDraft(rootId, sessionId);
+  const copy = createTextCopy();
 
   const segment = signal(0); // 0 = Changes, 1 = Files
   const diffFiles = signal<ParsedDiffFile[]>([]);
@@ -301,7 +303,8 @@ export function ProjectFilesScreen(props: {
 
   function FileRow(row: {
     index: number;
-    path?: string;
+    path: string;
+    selectable: boolean;
     drag?: (view: ViewRef) => void;
     children?: JSX.Element;
   }) {
@@ -309,13 +312,14 @@ export function ProjectFilesScreen(props: {
     effect(() => {
       const view = mounted();
       const path = row.path;
-      if (!view || !path) return;
+      if (!view || !row.selectable || !path) return;
       const index = row.index;
       stroke.rows.set(index, { view, path });
       cleanup(() => {
         if (stroke.rows.get(index)?.view === view) stroke.rows.delete(index);
       });
     });
+    let shownPath: string | undefined;
     return (
       <View
         ref={(view) => {
@@ -334,7 +338,24 @@ export function ProjectFilesScreen(props: {
         onResponderTerminate={stroke.cancel}
         onResponderTerminationRequest={stroke.canTerminate}
       >
-        {row.children}
+        <ContextMenu
+          disabled={editing()}
+          title={row.path}
+          items={[
+            { id: 'path', label: tr('Copy path'), icon: 'doc.on.doc' },
+            { id: 'name', label: tr('Copy name'), icon: 'doc.on.doc' },
+          ]}
+          onOpen={() => {
+            shownPath = row.path;
+          }}
+          onSelect={({ id }) => {
+            if (editing() || shownPath !== row.path) return;
+            if (id === 'path') void copy(clipboardFilePath(row.path), tr('Copied'));
+            else if (id === 'name')
+              void copy(clipboardFilePath(row.path.split('/').at(-1)!), tr('Copied'));
+          }}
+          trigger={row.children}
+        />
       </View>
     );
   }
@@ -480,7 +501,7 @@ export function ProjectFilesScreen(props: {
                       return parts.length > 1 ? parts.slice(0, -1).join('/') : '';
                     };
                     return (
-                      <FileRow index={index()} path={selectable() ? file().path : undefined}>
+                      <FileRow index={index()} path={file().path} selectable={selectable()}>
                         <GroupRow
                           sharedElement={zoomSource()}
                           first={index() === 0}
@@ -630,7 +651,8 @@ export function ProjectFilesScreen(props: {
                     return (
                       <FileRow
                         index={index()}
-                        path={isFile() ? entry().displayPath : undefined}
+                        path={entry().displayPath}
+                        selectable={isFile()}
                         drag={drag}
                       >
                         <GroupRow
