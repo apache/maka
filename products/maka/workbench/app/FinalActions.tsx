@@ -31,7 +31,6 @@ import { useHost } from './host';
 import { sameHistoryRow, type Row } from './history';
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
-import { MessageCopy } from './MessageCopy';
 import {
   createMessageExporter,
   isMessageExportSupported,
@@ -95,6 +94,7 @@ export function FinalActions(props: {
   menu?: MessageMenu;
   selection?: MessageSelection;
   compact?: boolean;
+  copy: JSX.Element;
   /** Quotes this reply or its selected passage into the current conversation's draft. */
   quote?(quote: QuoteRef): boolean;
   /** Quotes a selected passage and focuses its inline comment editor. */
@@ -201,16 +201,6 @@ export function FinalActions(props: {
       busy: pending,
       action: () => (target() === null ? null : inputAction(fork, target())),
     });
-  const copy = () => (
-    <MessageCopy
-      compact
-      row={props.row}
-      ownerKey={props.ownerKey}
-      sessionId={props.sessionId}
-      through={props.through}
-      menu={props.menu}
-    />
-  );
   const exporter =
     props.exporter ??
     createMessageExporter(
@@ -263,7 +253,7 @@ export function FinalActions(props: {
     return (
       <View style={{ maxWidth: '100%' }}>
         <CompactReplyFooter
-          copy={copy()}
+          copy={props.copy}
           extra={exportAction()}
           at={props.row().timestamp}
           metrics={() => replyMetrics(props.row())}
@@ -334,7 +324,7 @@ export function FinalActions(props: {
           gap: platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2,
         }}
       >
-        {copy()}
+        {props.copy}
         {props.extra}
         {quote()}
         <If when={canAskBeside()}>

@@ -21,7 +21,7 @@ import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/inde
 import { UiError, errorText, renderText } from './text';
 import { tr } from './locale';
 import { toast } from './toastStore';
-import { cleanup, computed, effect, inputAction, signal, untracked } from 'nsh';
+import { cleanup, computed, effect, signal, untracked } from 'nsh';
 import { Clipboard } from 'nsh';
 import { useHost } from './host';
 import { messageBytes, sameHistoryRow, type Row } from './history';
@@ -49,15 +49,6 @@ export type OriginalMessage = {
   position: HistoryRowAddress;
   through: number;
 };
-const sameMessage = (left: OriginalMessage | null, right: OriginalMessage | null) =>
-  left === right ||
-  (left !== null &&
-    right !== null &&
-    left.sessionId === right.sessionId &&
-    left.key === right.key &&
-    left.role === right.role &&
-    sameHistoryRow(left.position, right.position));
-
 /** The whole original text of a message, read page by page; null once it is no longer current. */
 export async function readOriginal(
   host: ReturnType<typeof useHost>,
@@ -103,76 +94,99 @@ export async function readOriginal(
   return content;
 }
 
-/** Copy one canonical body, including text outside the loaded history window. */
-export function MessageCopy(props: {
-  compact?: boolean;
-  row(): Row;
-  ownerKey(): string;
-  sessionId: string;
-  through(): number;
-  menu?: MessageMenu;
-}) {
-  const host = useHost();
-  const busy = signal(false);
+type CopySource =
+  | { kind: 'original'; message: OriginalMessage }
+  | { kind: 'snapshot'; text: string };
+
+export function createMessageCopy(
+  host: ReturnType<typeof useHost>,
+  props: {
+    row(): Row;
+    ownerKey(): string;
+    sessionId: string;
+    through(): number;
+    menu?: MessageMenu;
+  },
+) {
+  const pending = signal<CopySource['kind'] | null>(null);
+  const busy = () => pending() !== null;
   const copied = signal(false);
   let alive = true;
   let resetTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetCopied = () => {
+    if (resetTimer !== null) clearTimeout(resetTimer);
+    resetTimer = null;
+    copied.set(false);
+  };
   cleanup(() => {
     alive = false;
     if (resetTimer !== null) clearTimeout(resetTimer);
   });
-  const target = computed<OriginalMessage | null>(
-    () => {
-      const row = props.row();
-      if (row.field !== 'body' || !row.position) return null;
-      if (
-        row.role !== 'user' &&
-        (row.role !== 'assistant' || (!row.finalOutput && row.position.kind === 'live'))
-      )
-        return null;
-      return {
-        sessionId: props.sessionId,
-        key: props.ownerKey(),
-        role: row.role,
-        position: { ...row.position },
-        through: row.metadataThrough ?? props.through(),
-      };
-    },
-    // A canonical body is immutable at its position. New metadata fences
-    // do not replace the original copy target while another turn streams.
-    { equals: sameMessage },
-  );
+  const ownerKey = computed(props.ownerKey);
   effect(() => {
-    void target();
-    if (resetTimer !== null) {
-      clearTimeout(resetTimer);
-      resetTimer = null;
-    }
-    if (untracked(copied)) copied.set(false);
+    ownerKey();
+    untracked(resetCopied);
   });
-  const owns = (original: OriginalMessage) => alive && sameMessage(target(), original);
-  const copy = async (original: OriginalMessage | null) => {
-    if (original === null || !owns(original) || busy()) return;
-    busy.set(true);
+  const eligible = (row: Row): row is Row & { role: OriginalMessage['role'] } =>
+    row.field === 'body' &&
+    (row.role === 'user' || row.role === 'assistant') &&
+    !row.tool &&
+    !row.sourceCitation;
+  const available = computed(() => {
+    const row = props.row();
+    return eligible(row) && (row.position !== undefined || row.text.length > 0);
+  });
+  const source = (key: string): CopySource | null => {
+    const row = props.row();
+    if (!eligible(row)) return null;
+    if (!row.position) return row.text.length > 0 ? { kind: 'snapshot', text: row.text } : null;
+    return {
+      kind: 'original',
+      message: {
+        sessionId: props.sessionId,
+        key,
+        role: row.role,
+        position: row.position,
+        through: row.metadataThrough ?? props.through(),
+      },
+    };
+  };
+  const copy = async () => {
+    if (!alive || busy()) return;
+    const key = ownerKey();
+    const request = source(key);
+    if (request === null) return;
+    const current = () => {
+      if (!alive || ownerKey() !== key) return false;
+      if (request.kind === 'snapshot') return true;
+      const row = props.row();
+      return (
+        eligible(row) &&
+        row.role === request.message.role &&
+        row.position !== undefined &&
+        sameHistoryRow(row.position, request.message.position)
+      );
+    };
+    pending.set(request.kind);
     try {
-      const content = await readOriginal(host, original, () => owns(original));
-      if (content === null) return;
+      const content =
+        request.kind === 'snapshot'
+          ? request.text
+          : await readOriginal(host, request.message, current);
+      if (content === null || !current()) return;
       await writeClipboardText(content);
-      if (owns(original)) {
-        copied.set(true);
+      if (current()) {
         if (resetTimer !== null) clearTimeout(resetTimer);
-        resetTimer = setTimeout(() => {
-          resetTimer = null;
-          if (alive) copied.set(false);
-        }, 1500);
+        copied.set(true);
+        resetTimer = setTimeout(resetCopied, 1500);
       }
     } catch (reason) {
-      if (owns(original)) {
-        copied.set(false);
+      if (current()) {
+        resetCopied();
         reportClipboardError(reason);
       }
     } finally {
-      if (owns(original)) busy.set(false);
+      if (alive) pending.set(null);
     }
   };
   const label = () => (props.row().role === 'user' ? tr('Copy user message') : tr('Copy message'));
@@ -180,16 +194,33 @@ export function MessageCopy(props: {
     kind: 'copy',
     label,
     busy,
-    action: () => (target() === null ? null : inputAction(copy, target())),
+    action: () => (available() ? copy : null),
   });
+  return { available, busy, copied, copy, label, readingOriginal: () => pending() === 'original' };
+}
+
+export function MessageCopyButton(props: {
+  compact?: boolean;
+  controller: ReturnType<typeof createMessageCopy>;
+}) {
+  const { available, busy, copied, copy, label, readingOriginal } = props.controller;
   return (
     <IconButton
       compact={props.compact}
       label={label()}
-      tooltip={busy() ? tr('Reading original message…') : copied() ? tr('Copied') : undefined}
+      tooltip={
+        readingOriginal() ? tr('Reading original message…') : copied() ? tr('Copied') : undefined
+      }
       icon={copied() ? 'check' : 'copy'}
-      disabled={target() === null}
-      onPress={inputAction(copy, target())}
+      disabled={!available() || busy()}
+      onPress={copy}
     />
   );
+}
+
+export function MessageCopy(
+  props: Parameters<typeof createMessageCopy>[1] & { compact?: boolean },
+) {
+  const controller = createMessageCopy(useHost(), props);
+  return <MessageCopyButton compact={props.compact} controller={controller} />;
 }
