@@ -18,7 +18,7 @@
  */
 
 import type { UploadFile } from 'maka/host';
-import type { AttachmentInfo, DraftAttachment, PickerKind } from './attachments';
+import type { PickerKind } from './attachments';
 
 export type Local = { picker?: PickerKind | 'drop' } & (
   | { url: string; staged?: never }
