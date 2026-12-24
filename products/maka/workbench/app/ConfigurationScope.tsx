@@ -23,22 +23,41 @@ import type {
   AgentWorkspaceSelection,
   ConfigurationLocation,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { Host } from './host';
+import { canUseNativeFolderPicker, chooseNativeFolder } from './nativeFolderPicker';
 import type { SettingsOperations } from './settingsOperations';
 import { settingsRejection } from './settingsOperations';
 import { WorkspacePicker } from './WorkspacePicker';
 import { tr } from './locale';
 import { SettingsSegmented, SettingsSelect } from './SettingsPage';
 
-export function createConfigurationWorkspace(operations: SettingsOperations) {
+export function createConfigurationWorkspace(
+  host: Pick<Host, 'localFolderPicker' | 'wslDistro'>,
+  operations: SettingsOperations,
+) {
   const workspace = signal<AgentWorkspace | null>(null);
   const picker = signal<number | null>(null);
+  const picking = signal(false);
   let serial = 0;
   let alive = true;
   cleanup(() => {
     alive = false;
   });
   const busy = () =>
-    operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
+    picking() || operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
+  const choose = async (selection: AgentWorkspaceSelection) => {
+    if (selection.kind !== 'directory') return;
+    await operations.run(async () => {
+      const selected = await operations.mutate('agent', 'selectWorkspace', {
+        path: selection.path,
+      });
+      if (!selected) throw settingsRejection({ reason: 'workspace_unavailable' });
+      if (alive) {
+        workspace.set(selected);
+        picker.set(null);
+      }
+    });
+  };
   return {
     workspace,
     picker,
@@ -52,6 +71,23 @@ export function createConfigurationWorkspace(operations: SettingsOperations) {
       workspace.set(null);
     },
     open: () => {
+      if (!alive || busy()) return;
+      if (canUseNativeFolderPicker(host)) {
+        picking.set(true);
+        void chooseNativeFolder(host.wslDistro)
+          .then((path) => {
+            if (!alive) return;
+            picking.set(false);
+            if (!path) return;
+            void choose({ kind: 'directory', path });
+          })
+          .catch((reason) => {
+            if (!alive) return;
+            picking.set(false);
+            operations.report(reason);
+          });
+        return;
+      }
       picker.set(++serial);
     },
     close: (instance: number) => {
@@ -59,19 +95,7 @@ export function createConfigurationWorkspace(operations: SettingsOperations) {
       picker.set(null);
       return true;
     },
-    async choose(selection: AgentWorkspaceSelection) {
-      if (selection.kind !== 'directory') return;
-      await operations.run(async () => {
-        const selected = await operations.mutate('agent', 'selectWorkspace', {
-          path: selection.path,
-        });
-        if (!selected) throw settingsRejection({ reason: 'workspace_unavailable' });
-        if (alive) {
-          workspace.set(selected);
-          picker.set(null);
-        }
-      });
-    },
+    choose,
   };
 }
 export type ConfigurationWorkspace = ReturnType<typeof createConfigurationWorkspace>;

@@ -52,6 +52,8 @@ import {
   stateLayer,
 } from './ui';
 import { Input } from './Workbench';
+import { canUseNativeFolderPicker, chooseNativeFolder } from './nativeFolderPicker';
+import { errorText, renderText } from './text';
 import { WorkspacePicker } from './WorkspacePicker';
 
 type Props = {
@@ -101,8 +103,9 @@ function JoinDialog(props: Props & { uri: string }) {
   const bot = signal<string | null>(null);
   const botTitle = signal<string | null>(null);
   const phase = signal<'idle' | 'previewing' | 'joining'>('idle');
+  const pickingFolder = signal(false);
   const joining = () => phase() === 'joining';
-  const busy = () => phase() !== 'idle';
+  const busy = () => phase() !== 'idle' || pickingFolder();
   const error = signal('');
   const name = signal<string | null>(null);
   const defaultName = () => selectedRoot()?.name ?? '';
@@ -298,8 +301,49 @@ function JoinDialog(props: Props & { uri: string }) {
     );
   });
   const selectHost = (root: RootInfo) => {
-    if (joining() || root.rootId === selectedRootId() || !isJoinHostAvailable(root)) return;
+    if (
+      joining() ||
+      pickingFolder() ||
+      root.rootId === selectedRootId() ||
+      !isJoinHostAvailable(root)
+    )
+      return;
     resetForHost(root.rootId, Boolean(preview()) || phase() === 'previewing');
+  };
+  const openWorkspacePicker = async () => {
+    if (!alive || busy() || !!created()) return;
+    const host = activeHost();
+    if (!host) return;
+    const root = selectedRoot();
+    const target = root ? { hostFs: root.hostFs, wslDistro: root.wslDistro } : host;
+    if (!canUseNativeFolderPicker(target)) {
+      picking.set(true);
+      return;
+    }
+    const rootId = selectedRootId();
+    const seq = hostResolveSeq;
+    pickingFolder.set(true);
+    error.set('');
+    try {
+      const path = await chooseNativeFolder(target.wslDistro);
+      if (!path || !alive || selectedRootId() !== rootId || seq !== hostResolveSeq || created())
+        return;
+      workspace.set({ kind: 'directory', path });
+      role.set(null);
+    } catch (reason) {
+      if (alive && selectedRootId() === rootId && seq === hostResolveSeq) {
+        error.set(
+          renderText(
+            errorText(
+              reason,
+              'This folder is unavailable or cannot be opened. Choose another location or retry.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (alive) pickingFolder.set(false);
+    }
   };
   const canSubmit = () =>
     !busy() &&
@@ -354,7 +398,7 @@ function JoinDialog(props: Props & { uri: string }) {
       <ModalDialog
         size="form"
         onCancel={() => {
-          if (!joining()) close();
+          if (!joining() && !pickingFolder()) close();
         }}
       >
         <DialogHeader
@@ -492,7 +536,7 @@ function JoinDialog(props: Props & { uri: string }) {
                           label={folder()}
                           icon="folder"
                           disabled={busy() || !!created()}
-                          onPress={() => picking.set(true)}
+                          onPress={() => void openWorkspacePicker()}
                         />
                         <RoleSelect
                           workspace={workspace}
@@ -529,7 +573,12 @@ function JoinDialog(props: Props & { uri: string }) {
           </If>
         </Scroll>
         <DialogFooter>
-          <ActionButton tone="quiet" label={tr('Cancel')} disabled={joining()} onPress={close} />
+          <ActionButton
+            tone="quiet"
+            label={tr('Cancel')}
+            disabled={joining() || pickingFolder()}
+            onPress={close}
+          />
           <ActionButton
             tone="primary"
             label={preview() ? tr('Join room') : tr('Preview')}

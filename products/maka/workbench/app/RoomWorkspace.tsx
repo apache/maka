@@ -76,7 +76,7 @@ import { toast } from './toastStore';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
 import { tr } from './locale';
-import { isObservationCancelled } from './text';
+import { errorText, isObservationCancelled, renderText } from './text';
 import {
   Button,
   durations,
@@ -113,6 +113,7 @@ import {
 } from './ui';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import { sidebarIconSize, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import { canUseNativeFolderPicker, chooseNativeFolder } from './nativeFolderPicker';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ContextMenu, Input, inlineSidebarTitle, sidebarTopInset } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
@@ -382,7 +383,10 @@ export function createRoomWorkspace(options: {
   const createWorkspace = signal<AgentWorkspaceSelection | null>(null);
   const createWorkspaceLabel = signal('');
   const choosingWorkspace = signal(false);
+  const pickingWorkspace = signal(false);
   const createBusy = signal(false);
+  let pickSeq = 0;
+  let autoSubmitWorkspace = false;
   const installedRoomSpaces = signal<InstalledRoomSpaceOption[]>([]);
   const createSpace = signal<InstalledRoomSpaceOption | null>(null);
   const createIncludeChat = signal(true);
@@ -529,7 +533,10 @@ export function createRoomWorkspace(options: {
       createWorkspace.set(null);
       createWorkspaceLabel.set('');
     }
+    pickSeq += 1;
+    autoSubmitWorkspace = false;
     choosingWorkspace.set(false);
+    pickingWorkspace.set(false);
     creating.set(true);
   };
 
@@ -575,10 +582,47 @@ export function createRoomWorkspace(options: {
     }
   };
 
+  const openWorkspacePicker = async (submitAfter: boolean) => {
+    if (!alive || !creating() || createBusy() || pickingWorkspace()) return;
+    if (canUseNativeFolderPicker(host)) {
+      const seq = ++pickSeq;
+      pickingWorkspace.set(true);
+      error.set('');
+      try {
+        const path = await chooseNativeFolder(host.wslDistro);
+        if (!path || !alive || seq !== pickSeq || !creating()) return;
+        const ws: AgentWorkspaceSelection = { kind: 'directory', path };
+        createWorkspace.set(ws);
+        createWorkspaceLabel.set(workspaceTailName(path));
+        if (submitAfter && createTitle().trim()) {
+          pickingWorkspace.set(false);
+          await create(ws);
+        }
+      } catch (reason) {
+        if (alive && seq === pickSeq && creating()) {
+          error.set(
+            renderText(
+              errorText(
+                reason,
+                'This folder is unavailable or cannot be opened. Choose another location or retry.',
+              ),
+            ),
+          );
+        }
+      } finally {
+        if (alive && seq === pickSeq) pickingWorkspace.set(false);
+      }
+      return;
+    }
+    autoSubmitWorkspace = submitAfter;
+    choosingWorkspace.set(true);
+  };
+
   const submitCreate = async () => {
+    if (createBusy() || pickingWorkspace()) return;
     const ws = createWorkspace();
     if (ws) await create(ws);
-    else choosingWorkspace.set(true);
+    else await openWorkspacePicker(true);
   };
 
   const rename = async () => {
@@ -1326,7 +1370,7 @@ export function createRoomWorkspace(options: {
         size="form"
         onOpen={() => createInput?.focus()}
         onCancel={() => {
-          if (!createBusy()) creating.set(false);
+          if (!createBusy() && !pickingWorkspace()) creating.set(false);
         }}
       >
         <DialogHeader title={tr('New room')} />
@@ -1375,7 +1419,8 @@ export function createRoomWorkspace(options: {
             </Text>
             <Button
               accessibilityLabel={tr('Change workspace')}
-              onPress={() => choosingWorkspace.set(true)}
+              disabled={createBusy() || pickingWorkspace()}
+              onPress={() => void openWorkspacePicker(false)}
               style={controlStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.accentText }}>
@@ -1409,13 +1454,13 @@ export function createRoomWorkspace(options: {
             label={tr('Cancel')}
             tone="quiet"
             onPress={() => creating.set(false)}
-            disabled={createBusy()}
+            disabled={createBusy() || pickingWorkspace()}
           />
           <ActionButton
             label={tr('New room')}
             tone="primary"
             onPress={() => void submitCreate()}
-            disabled={createBusy() || !createTitle().trim()}
+            disabled={createBusy() || pickingWorkspace() || !createTitle().trim()}
           />
         </DialogFooter>
       </ModalDialog>
@@ -1425,16 +1470,19 @@ export function createRoomWorkspace(options: {
           instance={1}
           current={() => creating() && choosingWorkspace()}
           close={() => {
+            autoSubmitWorkspace = false;
             choosingWorkspace.set(false);
             return true;
           }}
           create={async (workspace) => {
+            const shouldSubmit = autoSubmitWorkspace;
+            autoSubmitWorkspace = false;
             createWorkspace.set(workspace);
             if ('path' in workspace && typeof workspace.path === 'string') {
               createWorkspaceLabel.set(workspaceTailName(workspace.path));
             }
             choosingWorkspace.set(false);
-            if (createTitle().trim()) await create(workspace);
+            if (shouldSubmit && createTitle().trim()) await create(workspace);
           }}
         />
       </If>

@@ -155,6 +155,7 @@ import {
   type WorkspaceBrowserFleet,
 } from './ComputerFilterPopover';
 import { WorkspaceBrowser } from './WorkspaceBrowser';
+import { canUseNativeFolderPicker, chooseNativeFolder } from './nativeFolderPicker';
 import { WorkspacePicker, type WorkspacePickerTarget } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
 import {
@@ -1983,16 +1984,13 @@ function App(
   const creationBlocked = () =>
     creating() || blocked() || picker() !== null || pickingFolder() || connection();
   const openRootPicker = async (root: RootInfo) => {
-    if (!ownTitleBar || !root.hostFs) {
+    if (!canUseNativeFolderPicker(root)) {
       picker.set({ root, instance: ++pickerInstance });
       return;
     }
     pickingFolder.set(true);
     try {
-      const folderParams = root.wslDistro ? { wslDistro: root.wslDistro } : {};
-      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
-        timeout: 0,
-      });
+      const path = await chooseNativeFolder(root.wslDistro);
       if (!path || !alive) return;
       const dest = roots().find((r) => r.rootId === root.rootId);
       if (!dest?.connected || !dest.endpoints.includes('agent') || !canWrite(dest))
@@ -2047,6 +2045,10 @@ function App(
       (r) => r.connected && r.endpoints.includes('agent') && canWrite(r),
     );
     if (connected.length === 0) return;
+    if (connected.length === 1) {
+      void openRootPicker(connected[0]!);
+      return;
+    }
     const preferred =
       connected.find((r) => r.rootId === rootId()) ??
       connected.find((r) => r.kind === 'local') ??

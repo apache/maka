@@ -33,7 +33,6 @@ import {
   untracked,
   computed,
   effect,
-  host as nativeShell,
   inputAction,
   signal,
   Scroll,
@@ -194,6 +193,10 @@ import {
   pinnedPromptTemplates,
   type PromptTemplate,
 } from '../../../../products/maka/workbench/app/promptTemplatesCore';
+import {
+  canUseNativeFolderPicker,
+  chooseNativeFolder,
+} from '../../../../products/maka/workbench/app/nativeFolderPicker';
 import { WorkspacePicker } from '../../../../products/maka/workbench/app/WorkspacePicker';
 import {
   ProjectRemoveDialog,
@@ -1519,7 +1522,7 @@ export function createConversationUi(
   const openWorkspacePicker = async (sessionId: string | null, change?: WorkspaceChange) => {
     if (!alive || selected() !== sessionId || pickingWorkspaceFolder() || projectActionBusy())
       return;
-    if (!ownTitleBar || host.localFolderPicker === false) {
+    if (!canUseNativeFolderPicker(host)) {
       open(change ? { kind: 'change-workspace', ...change } : { kind: 'workspaces', sessionId });
       return;
     }
@@ -1529,10 +1532,7 @@ export function createConversationUi(
     browserFocus.set(false);
     pickingWorkspaceFolder.set(true);
     try {
-      const folderParams = host.wslDistro ? { wslDistro: host.wslDistro } : {};
-      const path: string | null = await nativeShell.call('workspace.chooseFolder', folderParams, {
-        timeout: 0,
-      });
+      const path = await chooseNativeFolder(host.wslDistro);
       if (!path || !alive || selected() !== sessionId) return;
       if (change) {
         await changeSessionWorkspace(change, path);

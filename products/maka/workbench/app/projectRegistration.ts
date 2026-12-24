@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { host as shell, signal } from 'nsh';
+import { signal } from 'nsh';
+import { chooseNativeFolder } from './nativeFolderPicker';
 import type {
   AgentProject,
   AgentProjectChange,
@@ -373,13 +374,7 @@ export function createProjectRegistrationController(input: {
   const addProject = () => {
     if (!input.alive() || adding() || input.blocked?.()) return;
     if (input.useNativeFolderPicker() && input.host.localFolderPicker !== false) {
-      const folderParams = input.host.wslDistro ? { wslDistro: input.host.wslDistro } : {};
-      void run(
-        () =>
-          shell.call('workspace.chooseFolder', folderParams, { timeout: 0 }) as Promise<
-            string | null
-          >,
-      );
+      void run(() => chooseNativeFolder(input.host.wslDistro));
       return;
     }
     input.openPicker();

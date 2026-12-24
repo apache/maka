@@ -17,7 +17,13 @@
  * under the License.
  */
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use nsh_core::{
     Size,
@@ -40,7 +46,9 @@ impl RoomJoinFixtureHost {
     }
 }
 
-fn start_fixture() -> nsh_testing::Headless {
+fn start_fixture_with_picker(
+    chosen_folder: Option<&'static str>,
+) -> (nsh_testing::Headless, Arc<AtomicUsize>) {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut registry = maka_workbench::bindings::ui_registry();
     registry.value("host", || Instance::new(RoomJoinFixtureHost));
@@ -61,7 +69,9 @@ fn start_fixture() -> nsh_testing::Headless {
         ..Default::default()
     })
     .unwrap();
-    nsh_testing::Headless::start(nsh_engine::EngineConfig {
+    let picks = Arc::new(AtomicUsize::new(0));
+    let picks_handle = Arc::clone(&picks);
+    let config = nsh_engine::EngineConfig {
         viewport: Size::new(px(960.0), px(720.0)),
         environment: Environment {
             os: Os::MacOs,
@@ -69,9 +79,25 @@ fn start_fixture() -> nsh_testing::Headless {
             ..Environment::default()
         },
         ui_sets: sets,
-        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
-    })
-    .unwrap()
+        ..nsh_engine::EngineConfig::new(
+            nsh_engine::Bundle::source(bundle.code)
+                .with_capabilities_json(Some(r#"{"host":["workspace.chooseFolder"]}"#))
+                .unwrap(),
+        )
+    };
+    config.host.handle("workspace.chooseFolder", move |call| {
+        picks_handle.fetch_add(1, Ordering::SeqCst);
+        call.resolve(
+            chosen_folder
+                .map(nsh_engine::JsonValue::from)
+                .unwrap_or(nsh_engine::JsonValue::Null),
+        );
+    });
+    (nsh_testing::Headless::start(config).unwrap(), picks)
+}
+
+fn start_fixture() -> nsh_testing::Headless {
+    start_fixture_with_picker(None).0
 }
 
 #[test]
@@ -177,4 +203,39 @@ fn room_join_refreshes_routes_when_preview_flags_needs_route_refresh() {
         .unwrap();
     app.wait_for("text:resolved:r_win|opened:r_win:maka://root/home/session/room_healthy")
         .unwrap();
+}
+
+#[test]
+fn room_join_uses_native_folder_picker_on_local_host_and_falls_back_on_remote() {
+    let (mut app, picks) = start_fixture_with_picker(Some("/Users/dev/native-room-ws"));
+    app.wait_for("text:idle").unwrap();
+    app.send_host_event("fixture-cmd", "open-multi".into())
+        .unwrap();
+    app.wait_for("text:resolved:r_local").unwrap();
+
+    // Preview on local host, choose "New conversation", and pick a folder via the native dialog.
+    app.type_text("label:Invite link", "maka://room-invite/native-test")
+        .unwrap();
+    app.press("role:button[Preview]").unwrap();
+    app.send_host_event("fixture-cmd", "release-slow".into())
+        .unwrap();
+    app.wait_for("text:Design Review (r_local) · from Alice Host")
+        .unwrap();
+    app.press("role:button[New conversation]").unwrap();
+    app.wait_for("role:button[work]").unwrap();
+    app.press("role:button[work]").unwrap();
+    app.wait_for("role:button[native-room-ws]").unwrap();
+    assert_eq!(picks.load(Ordering::SeqCst), 1);
+    assert!(!app.screen().shows("Choose workspace on Mac Studio"));
+
+    // Switch to the remote host: picking a folder falls back to the in-app WorkspacePicker.
+    app.press("role:button[Windows Workstation]").unwrap();
+    app.wait_for("text:Design Review (r_win) · from Alice Host")
+        .unwrap();
+    app.press("role:button[New conversation]").unwrap();
+    app.wait_for("role:button[work]").unwrap();
+    app.press("role:button[work]").unwrap();
+    app.wait_for("text:Choose workspace on Windows Workstation")
+        .unwrap();
+    assert_eq!(picks.load(Ordering::SeqCst), 1);
 }

@@ -363,7 +363,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       modelShares.refresh();
     },
   };
-  const configurationWorkspace = createConfigurationWorkspace(operations);
+  const configurationWorkspace = createConfigurationWorkspace(host, operations);
   const roles = createRoleSettings(host, operations, configurationWorkspace, restored?.roles);
   const skills = createSkillSettings(host, operations, configurationWorkspace);
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
