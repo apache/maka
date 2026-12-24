@@ -57,7 +57,7 @@ export function ChatContext(props: {
   status: string | null;
   page: number;
   onSelect: (id: ContextPin['id']) => void;
-  onOpen: (id: string) => void;
+  onOpen: (id: ContextPin['id']) => void;
 }) {
   const height = () => contextPageHeight(props.folded);
   const multiple = () => props.pins.length > 1;
@@ -75,7 +75,7 @@ export function ChatContext(props: {
     const index = props.pins.findIndex((pin) => pin.id === id);
     if (index < 0) return;
     if (select(index)) pages?.scrollTo({ y: index * height(), animated: false });
-    props.onOpen(id);
+    props.onOpen(props.pins[index].id);
   };
   // Restore by identity when the catalog changes or Dynamic Type resizes the pages.
   const layout = () => [height(), ...props.pins.map((pin) => pin.id)].join(':');

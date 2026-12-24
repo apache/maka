@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, signal, Text, View, type InputRef, type JSX } from 'nsh';
+import { platform, signal, Text, View, type InputRef, type JSX, type Signal } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import {
   parseServerInviteLink,
@@ -67,6 +67,7 @@ export function ServerEnrollmentForm(props: {
   scan?(): void;
   formatError?(cause: unknown): string;
   enroll(input: ServerEnrollment): Promise<void>;
+  renderLinkPaste?(link: Signal<string>, busy: () => boolean): JSX.Element;
   renderActions(action: EnrollmentPrimaryAction): JSX.Element;
 }) {
   const touch = platform.os === 'ios' || platform.os === 'android';
@@ -326,6 +327,7 @@ export function ServerEnrollmentForm(props: {
                 style={inputStyle()}
                 focusStyle={inputFocusStyle()}
               />
+              {props.renderLinkPaste?.(link, busy)}
             </View>
           </If>
           <If when={manual()}>

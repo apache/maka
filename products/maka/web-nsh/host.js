@@ -30,6 +30,46 @@ export async function createHost(player) {
   const onHashChange = () => {
     player.hostEvent('hashChanged', { hash: location.hash || '' });
   };
+  let menuOpen = false;
+  let backPending = false;
+  let pendingUrl = null;
+  if (history.state?.sidebarMenu) {
+    const { sidebarMenu, ...state } = history.state;
+    history.replaceState(state, '');
+  }
+  const pushMenu = () => history.pushState({ ...history.state, sidebarMenu: true }, '');
+  const cycleMenu = (event) => {
+    if (event.key !== 'Tab' || !menuOpen) return;
+    const trigger = document.querySelector('header [aria-expanded="true"]');
+    const menu =
+      event.target.closest('nav') ?? document.querySelector('nav:not([aria-hidden="true"])');
+    if (!trigger || !menu || (event.target !== trigger && !menu.contains(event.target))) return;
+    const last = Array.from(menu.querySelectorAll('[tabindex="0"], input, textarea')).findLast(
+      (node) =>
+        node.tabIndex >= 0 &&
+        !node.disabled &&
+        node.getClientRects().length > 0 &&
+        getComputedStyle(node).visibility === 'visible',
+    );
+    if (!last || (event.shiftKey ? event.target !== trigger : event.target !== last)) return;
+    event.preventDefault();
+    (event.shiftKey ? last : trigger).focus();
+  };
+  window.addEventListener('keydown', cycleMenu);
+  const onPopState = () => {
+    if (pendingUrl !== null) {
+      history.replaceState(history.state, '', pendingUrl);
+      pendingUrl = null;
+    }
+    if (backPending) {
+      backPending = false;
+      if (menuOpen) pushMenu();
+    } else if (menuOpen && !history.state?.sidebarMenu) {
+      menuOpen = false;
+      player.hostEvent('sidebarBack', {});
+    }
+  };
+  window.addEventListener('popstate', onPopState);
   const onOnline = () => {
     player.hostEvent('networkOnline', { at: Date.now() });
   };
@@ -117,6 +157,16 @@ export async function createHost(player) {
           return location.origin;
         case 'systemLocale':
           return navigator.language || 'en';
+        case 'sidebarMenu':
+          if (menuOpen === args.open) return true;
+          menuOpen = args.open;
+          if (backPending) return true;
+          if (menuOpen) pushMenu();
+          else if (history.state?.sidebarMenu) {
+            backPending = true;
+            history.back();
+          }
+          return true;
         case 'hashGet':
           return location.hash || '';
         case 'hashSet': {
@@ -128,7 +178,8 @@ export async function createHost(player) {
           const next = String(args?.hash ?? '');
           const cleanUrl = location.pathname + location.search + next;
           if (typeof history?.replaceState === 'function') {
-            history.replaceState(null, '', cleanUrl);
+            if (backPending || menuOpen) pendingUrl = cleanUrl;
+            history.replaceState(history.state, '', cleanUrl);
           } else if (location.hash !== next) {
             location.hash = next;
           }
@@ -142,6 +193,8 @@ export async function createHost(player) {
     dispose() {
       window.removeEventListener('hashchange', onHashChange);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', cycleMenu);
       document.removeEventListener('visibilitychange', onVisibility);
     },
   };

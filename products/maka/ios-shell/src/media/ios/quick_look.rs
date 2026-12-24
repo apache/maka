@@ -317,18 +317,18 @@ fn start(
 }
 
 pub(in crate::media) async fn show(
-    files: &mut VecDeque<(u32, StagedFile)>,
+    path: &Path,
     editable: bool,
     cancel: CancellationToken,
-    mut gallery: Option<DocumentGallery>,
+    mut gallery: Option<(DocumentGallery, &mut VecDeque<(u32, StagedFile)>)>,
 ) -> EditedCopy {
     let (mut shown, presented) = oneshot::channel();
     let (mut closed, mut dismissed) = oneshot::channel();
-    let (selected, mut selection) = watch::channel(files[0].0);
-    let count = gallery.as_ref().map_or(1, |g| g.count);
+    let (selected, mut selection) = watch::channel(gallery.as_ref().map_or(0, |(g, _)| g.index));
+    let count = gallery.as_ref().map_or(1, |(g, _)| g.count);
     let presentation = loop {
         let (tx, rx) = oneshot::channel();
-        let path = files[0].1.path.clone();
+        let path = path.to_owned();
         let pending = cancel.clone();
         let selected = selected.clone();
         DispatchQueue::main().exec_async(move || {
@@ -384,10 +384,12 @@ pub(in crate::media) async fn show(
             changed = selection.changed(), if gallery.is_some() => {
                 changed.expect("presentation owns the sender");
                 let index = *selection.borrow_and_update();
+                let (gallery, files) = gallery.as_ref().unwrap();
                 let cached = files.iter().any(|(i, _)| *i == index);
-                gallery.as_ref().unwrap().request.post((!cached).then_some(index));
+                gallery.request.post((!cached).then_some(index));
             }
-            Some(page) = async { gallery.as_mut().unwrap().pages.recv().await }, if gallery.is_some() => {
+            Some(page) = async { gallery.as_mut().unwrap().0.pages.recv().await }, if gallery.is_some() => {
+                let (_, files) = gallery.as_mut().unwrap();
                 let result = install(&presentation, files, &selection, page.index, page.name, page.blob).await;
                 let _ = page.done.send(result);
             }

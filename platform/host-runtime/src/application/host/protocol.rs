@@ -206,6 +206,12 @@ pub enum Request {
     RevokePeerAccess {
         peer_id: String,
     },
+    CanManageHost,
+    SetHostAdmin {
+        roster_id: Uuid,
+        peer_id: String,
+        enabled: bool,
+    },
     SetServerDeviceAccess {
         roster_id: Uuid,
         peer_id: String,
@@ -257,6 +263,7 @@ pub enum Response {
     PeerAccessRevoked,
     Pairing(Result<super::Pairing>),
     Revoked(Result<bool>),
+    CanManageHost(bool),
     ServerDeviceAccessSet(Result<()>),
     HostUpdate(Result<super::update::Status>),
     ComputerPermissionRequested(Result<()>),

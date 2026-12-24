@@ -1440,21 +1440,12 @@ impl Node {
     /// screen readers skip a spare list cell.
     fn mounted_props(&self) -> Box<ViewProps> {
         let mut props = self.props.clone().unwrap_or_default();
-        props.overlay_anchor = self
-            .root
-            .as_ref()
-            .and_then(|root| root.overlay.as_ref())
-            .and_then(|overlay| overlay.native_anchor);
-        props.beyond_root = self
-            .root
-            .as_ref()
-            .and_then(|root| root.overlay.as_ref())
-            .is_some_and(|overlay| overlay.beyond_root);
-        props.tab_after = self
-            .root
-            .as_ref()
-            .and_then(|root| root.overlay.as_ref())
-            .and_then(|overlay| overlay.tab_after);
+        if let Some(overlay) = self.root.as_ref().and_then(|root| root.overlay.as_ref()) {
+            props.overlay_anchor = overlay.native_anchor;
+            props.beyond_root = overlay.beyond_root;
+            props.overlay_closing = overlay.beyond_root && overlay.closing;
+            props.tab_after = overlay.tab_after;
+        }
         props.key_parent = self.rare().key_parent;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;

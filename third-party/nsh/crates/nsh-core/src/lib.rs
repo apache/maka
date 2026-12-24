@@ -231,7 +231,7 @@ pub use crate::{
         AccessibilityRole, AccessibilityState, AccessibilityValue, Checked, EdgeInsets,
         GestureValues, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, LiveRegion,
         PanActivation, PanDirection, PanEdge, PointerEvents, Ripple, ScrollEdge, ScrollEdgeElement,
-        ViewProps,
+        SwipeX, ViewProps,
     },
     space_bridge::{PluginSurfaceLimits, SpaceBridgeSink},
     style::{

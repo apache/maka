@@ -19,8 +19,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileQuote } from '../app/state/fileQuotes.ts';
-import { prepareQuote } from '../app/draftQuotes.ts';
+import { fileQuote, prepareQuote } from '../app/draftQuotes.ts';
 import { diffLines } from '../app/diffSelection.ts';
 
 const diff = diffLines(
@@ -86,4 +85,12 @@ test('a selected range keeps its indentation in the outgoing quote reference', (
   });
   assert.equal(prepareQuote({ text: '\t\n' }), undefined);
   assert.equal(fileQuote('demo.py', 4, { side: 'old', text: '  ' }).reference.text, 'demo.py:4');
+});
+
+test('reveal follows the moving file line across a hunk gap in both directions', () => {
+  const last = diff.move({ side: 'new', anchor: 3, start: 3, end: 3 }, 1, true)!;
+  assert.equal(diff.revealLine(last), 100);
+  const up = diff.move({ side: 'old', anchor: 3, start: 3, end: 3 }, -1, true)!;
+  assert.equal(diff.revealLine(up), 11);
+  assert.equal(diff.revealLine(diff.move(up, 1, true)!), 89);
 });
