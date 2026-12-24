@@ -2116,6 +2116,7 @@
   "No proxy password is stored. Choose Replace password and enter one.": "Пароль прокси не сохранён. Выберите «Заменить пароль» и введите его.",
   "No queued messages": "Нет сообщений в очереди",
   "No quick tools to set up.": "Нет быстрых инструментов для настройки.",
+  "Shares one switch with {names}": "Общий переключатель с: {names}",
   "No references found for {symbol}.": "Ссылки на {symbol} не найдены.",
   "No relay connected": "Нет подключённых ретрансляторов",
   "No results.": "Нет результатов.",
