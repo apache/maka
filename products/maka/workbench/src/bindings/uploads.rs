@@ -457,14 +457,20 @@ pub(super) fn AttachmentPicker(
                             click();
                         }
                     })
-                    .child(text(move || {
-                        if busy.get() {
-                            props.uploading_label.get()
-                        } else {
-                            props.upload_label.get()
-                        }
-                    }))
-                    .flex_none()
+                    .child(
+                        text(move || {
+                            if busy.get() {
+                                props.uploading_label.get()
+                            } else {
+                                props.upload_label.get()
+                            }
+                        })
+                        .truncate(),
+                    )
+                    .flex_shrink(1.0)
+                    .max_w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(control_height))
                     .px(px(if is_terminal { 8.0 } else { 10.0 }))
                     .items_center()

@@ -349,7 +349,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
   // Crisp desktop composer corner radius shared with its inline detail strip.
-  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 12 : radius(14));
+  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 12 : radius(20));
   // Desktop only: the terminal keeps its start pane as it is.
   const noConnections = () => platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false);
   const pending = () => props.pending?.() ?? null;
@@ -914,8 +914,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   paddingBottom: 8,
                   gap: 12,
                 }
-              : { paddingHorizontal: 10, paddingTop: 8, paddingBottom: 6, gap: 6 }),
-            minHeight: hero() && !compact() ? 92 : undefined,
+              : { paddingHorizontal: 12, paddingTop: 11, paddingBottom: 9, gap: 8 }),
+            minHeight: hero() && !compact() ? 104 : undefined,
           }}
         >
           <Each
@@ -1120,7 +1120,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                   alignItems: 'center',
                                   gap: 4,
                                   marginLeft: 'auto',
-                                  flexShrink: 0,
+                                  maxWidth: '100%',
+                                  minWidth: 0,
+                                  flexShrink: 1,
                                 }}
                               >
                                 <Button
@@ -1140,16 +1142,22 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                                     borderColor: path().trim() ? C.line : C.lineSoft,
                                     alignItems: 'center',
                                     justifyContent: 'center',
-                                    flexShrink: 0,
+                                    maxWidth: '100%',
+                                    minWidth: 0,
+                                    flexShrink: 1,
+                                    overflow: 'hidden',
                                   }}
                                 >
                                   <Text
-                                    style={{
-                                      fontSize: fontSizes.small,
-                                      lineHeight: 16,
-                                      fontWeight: fontWeights.medium,
-                                      color: path().trim() ? C.text : C.muted,
-                                    }}
+                                    style={[
+                                      {
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 16,
+                                        fontWeight: fontWeights.medium,
+                                        color: path().trim() ? C.text : C.muted,
+                                      },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
                                   >
                                     {tr('Upload selected file')}
                                   </Text>

@@ -507,6 +507,7 @@ export function DraftAttachments(props: {
   const owner = props.draft;
   const Picker = owner.renderPicker;
   const strip = useAttachmentStripMotion(owner.files);
+  const pickerFocused = signal(false);
   const isWeb = platform.os === 'web';
   const isTerminal = platform.idiom === 'terminal';
   const hasFooter = () =>
@@ -516,18 +517,21 @@ export function DraftAttachments(props: {
       {/* Keep this native owner mounted. Hiding only closes its private picker;
         the original selected path and in-flight resource retain their owner. */}
       <View
-        class={owner.picker() && !isWeb ? `focus-within:border-[${C.accent}]` : undefined}
+        onFocusIn={() => pickerFocused.set(true)}
+        onFocusOut={() => pickerFocused.set(false)}
         style={
           owner.picker()
             ? isWeb
               ? {
                   flexDirection: 'row',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   gap: 6,
                   marginBottom: strip.open() || hasFooter() ? 6 : 0,
                 }
               : {
                   flexDirection: 'row',
+                  flexWrap: 'wrap',
                   alignItems: 'center',
                   gap: isTerminal ? 8 : 6,
                   paddingLeft: isTerminal ? 8 : 10,
@@ -536,7 +540,7 @@ export function DraftAttachments(props: {
                   borderRadius: radius(isTerminal ? 4 : 10),
                   backgroundColor: isTerminal ? C.background : C.card,
                   borderWidth: lineWidth(),
-                  borderColor: C.lineSoft,
+                  borderColor: pickerFocused() ? C.accent : C.lineSoft,
                   marginBottom: strip.open() || hasFooter() ? 6 : 0,
                 }
             : {}
@@ -545,7 +549,18 @@ export function DraftAttachments(props: {
         <If when={owner.picker() && !isWeb}>
           <Icon name="paperclip" size={isTerminal ? 16 : 14} color={C.muted} />
         </If>
-        <View style={owner.picker() && !isWeb ? { flex: 1, minWidth: 0 } : {}}>
+        <View
+          style={
+            owner.picker() && !isWeb
+              ? {
+                  flexGrow: 1,
+                  flexShrink: 1,
+                  flexBasis: isTerminal ? 120 : 180,
+                  minWidth: 0,
+                }
+              : {}
+          }
+        >
           <Picker
             pathLabel={tr('Attachment path')}
             pathPlaceholder={tr('Absolute file path…')}
@@ -566,6 +581,7 @@ export function DraftAttachments(props: {
               borderRadius: radius(isTerminal ? 4 : PILL),
               alignItems: 'center',
               justifyContent: 'center',
+              marginLeft: isWeb ? 0 : 'auto',
               flexShrink: 0,
             }}
           >

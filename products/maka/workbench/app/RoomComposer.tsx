@@ -1434,11 +1434,11 @@ export function RoomComposer(props: {
                   borderColor: editorFocused() ? C.line : C.lineSoft,
                   ...sheetElevation(),
                 }),
-            borderRadius: radius(12),
+            borderRadius: radius(20),
             paddingHorizontal: 12,
-            paddingTop: 8,
-            paddingBottom: 6,
-            gap: 6,
+            paddingTop: 11,
+            paddingBottom: 9,
+            gap: 8,
           }}
         >
           <If when={replyTo() !== null}>
