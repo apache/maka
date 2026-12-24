@@ -17,6 +17,9 @@
  * under the License.
  */
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +33,9 @@ use maka_mock_ai::{
     NormalizedRequest, TurnContext, TurnEvent, TurnPlan, Usage,
 };
 use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use super::support::{eval_bin_path, read_json, write_fake_harbor_cli, write_task_toml};
 
 struct IsolatedEnv {
     _root: tempfile::TempDir,
@@ -39,6 +45,8 @@ struct IsolatedEnv {
     bundle: PathBuf,
     empty_cwd: PathBuf,
     seq: AtomicUsize,
+    observed_hosts: RefCell<BTreeMap<u64, discovery::Discovery>>,
+    host_observed: watch::Sender<bool>,
 }
 
 impl IsolatedEnv {
@@ -90,6 +98,8 @@ impl IsolatedEnv {
             bundle,
             empty_cwd,
             seq: AtomicUsize::new(0),
+            observed_hosts: RefCell::default(),
+            host_observed: watch::Sender::new(false),
         }
     }
 
@@ -170,20 +180,14 @@ impl IsolatedEnv {
 
         let mut cmd = self.eval_command();
         cmd.current_dir(&self.workspace);
-        let req_for_cmd = req_path.clone();
-        let res_for_cmd = res_path.clone();
-        let out = tokio::task::spawn_blocking(move || {
-            cmd.args(["guest-run", "--request-file"])
-                .arg(&req_for_cmd)
-                .arg("--result-file")
-                .arg(&res_for_cmd);
-            if let Some(ms) = timeout_ms {
-                cmd.args(["--timeout-ms", &ms.to_string()]);
-            }
-            cmd.output().expect("run guest-run")
-        })
-        .await
-        .unwrap();
+        cmd.args(["guest-run", "--request-file"])
+            .arg(&req_path)
+            .arg("--result-file")
+            .arg(&res_path);
+        if let Some(ms) = timeout_ms {
+            cmd.args(["--timeout-ms", &ms.to_string()]);
+        }
+        let out = self.output_observing_hosts(cmd).await;
         assert!(!req_path.exists());
         let parsed = read_json(&res_path);
         (
@@ -242,10 +246,16 @@ impl IsolatedEnv {
         std::fs::create_dir_all(&stub_dir).unwrap();
         let fake_harbor = write_fake_harbor_cli(
             &stub_dir,
-            guest_result,
-            transcript,
-            trial_result_json,
-            exit_code,
+            &json!({
+                "strictMaka": true,
+                "behavior": {"*": {
+                    "guestResultFile": guest_result,
+                    "transcriptFile": transcript,
+                    "omitTranscript": true,
+                    "trialResult": trial_result_json,
+                    "exitCode": exit_code,
+                }},
+            }),
         );
         let out_dir = self.tmp.join(format!("run-out-{id}"));
         let mut cmd = self.eval_command();
@@ -273,17 +283,63 @@ impl IsolatedEnv {
     }
 
     fn host_run_dirs(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(&self.tmp)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("maka-eval-host-"))
-            })
-            .collect()
+        host_run_dirs(&self.tmp).expect("read guest Host run directories")
+    }
+
+    async fn output_observing_hosts(&self, cmd: StdCommand) -> Output {
+        self.observed_hosts.borrow_mut().clear();
+        self.host_observed.send_replace(false);
+        let mut cmd = tokio::process::Command::from(cmd);
+        cmd.kill_on_drop(true);
+        let output = cmd.output();
+        tokio::pin!(output);
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        let mut seen_dirs = HashSet::new();
+        loop {
+            tokio::select! {
+                out = &mut output => return out.expect("run guest-run"),
+                _ = poll.tick() => {
+                    let tmp = self.tmp.clone();
+                    let seen = seen_dirs.clone();
+                    let hosts = tokio::task::spawn_blocking(move || discover_hosts(&tmp, &seen))
+                        .await
+                        .expect("join Host observation")
+                        .expect("discover guest Hosts");
+                    if !hosts.is_empty() {
+                        let mut observed = self.observed_hosts.borrow_mut();
+                        for (dir, host) in hosts {
+                            seen_dirs.insert(dir);
+                            observed.insert(u64::from(host.pid.get()), host);
+                        }
+                        self.host_observed.send_replace(true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_host_retired(&self, require_observed: bool) {
+        assert!(self.host_run_dirs().is_empty());
+        let hosts = self.observed_hosts.borrow();
+        assert!(
+            !require_observed || !hosts.is_empty(),
+            "no Host was observed while guest-run was active"
+        );
+        for host in hosts.values() {
+            #[cfg(unix)]
+            assert_pid_exited(libc::pid_t::try_from(host.pid.get()).unwrap());
+            #[cfg(windows)]
+            {
+                use tokio::net::windows::named_pipe::ClientOptions;
+
+                let result = ClientOptions::new().open(&host.endpoint);
+                assert!(
+                    matches!(result, Err(ref error) if error.kind() == io::ErrorKind::NotFound),
+                    "Host pipe {} outlived guest-run: {result:?}",
+                    host.endpoint.display()
+                );
+            }
+        }
     }
 
     async fn retire_live_hosts(&self) -> usize {
@@ -307,9 +363,61 @@ impl IsolatedEnv {
     }
 }
 
+fn host_run_dirs(tmp: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(tmp)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("maka-eval-host-")
+        {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+fn discover_hosts(
+    tmp: &Path,
+    seen_dirs: &HashSet<PathBuf>,
+) -> io::Result<Vec<(PathBuf, discovery::Discovery)>> {
+    let mut hosts = Vec::new();
+    for dir in host_run_dirs(tmp)? {
+        if !seen_dirs.contains(&dir)
+            && let Ok(host) = discovery::read(&dir.join("root"))
+        {
+            hosts.push((dir, host));
+        }
+    }
+    Ok(hosts)
+}
+
+#[cfg(unix)]
+fn assert_pid_exited(pid: libc::pid_t) {
+    assert!(pid > 0);
+    // SAFETY: signal 0 probes PID existence without sending a signal.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "PID {pid} is still alive"
+    );
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH),
+        "PID {pid}"
+    );
+}
+
 impl Drop for IsolatedEnv {
     fn drop(&mut self) {
-        let run_dirs = self.host_run_dirs();
+        let run_dirs = match host_run_dirs(&self.tmp) {
+            Ok(dirs) => dirs,
+            Err(error) => {
+                eprintln!("failed to scan guest Host run directories during cleanup: {error}");
+                return;
+            }
+        };
         if !run_dirs.is_empty() {
             let _ = std::thread::spawn(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -331,16 +439,6 @@ impl Drop for IsolatedEnv {
             .join();
         }
     }
-}
-
-fn eval_bin_path() -> PathBuf {
-    std::env::var_os("CARGO_BIN_EXE_maka-eval")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_maka-eval")))
-}
-
-fn read_json(path: &Path) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 fn stage_executable(src: &Path, bundle: &Path, stem: &str) {
@@ -418,6 +516,14 @@ fn usage_with_cache(input: u64, output: u64, cached: Option<u64>) -> Usage {
 }
 
 async fn start_mock_provider(mode: MockMode) -> MockAiServer {
+    start_mock_provider_with_host_sync(mode, None).await
+}
+
+async fn start_mock_provider_with_host_sync(
+    mode: MockMode,
+    wait_host: Option<watch::Receiver<bool>>,
+) -> MockAiServer {
+    let mode = Arc::new(mode);
     MockAiBuilder::new()
         .control(ControlPlaneConfig {
             models: vec![
@@ -426,12 +532,26 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
             ],
             ..Default::default()
         })
-        .handler_fn(move |req: &NormalizedRequest, ctx: &TurnContext| {
-            let call_idx = ctx.global_turn;
-            if matches!(mode, MockMode::Retry429AndDelegateSubagent { .. }) && call_idx == 1 {
-                return TurnPlan::http_error(HttpErrorSpec::rate_limit(Some(0), "rate limit"));
-            }
-            match &mode {
+        .handler_async(move |req: NormalizedRequest, ctx: TurnContext| {
+            let mode = Arc::clone(&mode);
+            let wait_host = wait_host.clone();
+            async move {
+                if let Some(mut rx) = wait_host {
+                    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|seen| *seen))
+                        .await
+                        .expect("observe live Host before mock provider responds")
+                        .expect("Host observation channel");
+                }
+                let call_idx = ctx.global_turn;
+                if matches!(mode.as_ref(), MockMode::Retry429AndDelegateSubagent { .. })
+                    && call_idx == 1
+                {
+                    return Some(TurnPlan::http_error(HttpErrorSpec::rate_limit(
+                        Some(0),
+                        "rate limit",
+                    )));
+                }
+                Some(match mode.as_ref() {
                 MockMode::Retry429AndDelegateSubagent { workspace_path } => {
                     let msgs = req.raw_body["messages"].to_string();
                     if call_idx == 2 {
@@ -518,85 +638,13 @@ async fn start_mock_provider(mode: MockMode) -> MockAiServer {
                     "authentication_error",
                     "invalid api key",
                 )),
+            })
             }
         })
         .start()
         .await
         .expect("start mock-ai server")
 }
-fn write_fake_harbor_cli(
-    dir: &Path,
-    guest_result: Option<&Path>,
-    transcript: Option<&Path>,
-    trial_result_json: &Value,
-    exit_code: i32,
-) -> PathBuf {
-    let state_path = dir.join("harbor-stub-spec.json");
-    std::fs::write(
-        &state_path,
-        serde_json::to_vec(&json!({
-            "guestResult": guest_result,
-            "transcript": transcript,
-            "trialResult": trial_result_json,
-            "exitCode": exit_code,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mjs_path = dir.join("fake-harbor.mjs");
-    let script = format!(
-        r#"#!/usr/bin/env node
-import {{ copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync }} from "node:fs";
-import {{ delimiter, join }} from "node:path";
-const args = process.argv.slice(2);
-if (args[0] !== "run") process.exit(2);
-let configPath;
-const verifierEnv = [];
-for (let i = 1; i < args.length; i++) {{
-  if (args[i] === "-c" && i + 1 < args.length) {{
-    configPath = args[++i];
-  }} else if (args[i] === "--verifier-env" && i + 1 < args.length) {{
-    verifierEnv.push(args[++i]);
-  }} else {{
-    process.exit(2);
-  }}
-}}
-if (!configPath) process.exit(2);
-const cfg = JSON.parse(readFileSync(configPath, "utf8"));
-if (cfg.retry?.max_retries !== 0 || cfg.n_attempts !== 1) process.exit(2);
-const mount = cfg.environment?.mounts?.[0];
-if (mount?.target !== "/opt/maka-agent" || mount?.read_only !== true) process.exit(2);
-const pyDirs = (process.env.PYTHONPATH ?? "").split(delimiter).filter(Boolean);
-if (!pyDirs.some((d) => existsSync(join(d, "maka_host_agent.py")))) process.exit(2);
-const spec = JSON.parse(readFileSync({}, "utf8"));
-const trialDir = join(cfg.jobs_dir, cfg.job_name, "trial-0");
-const makaDir = join(trialDir, "agent", "maka");
-mkdirSync(makaDir, {{ recursive: true }});
-if (spec.guestResult) copyFileSync(spec.guestResult, join(makaDir, "guest-result.json"));
-if (spec.transcript) copyFileSync(spec.transcript, join(makaDir, "transcript.json"));
-writeFileSync(join(trialDir, "result.json"), JSON.stringify(spec.trialResult) + "\n");
-writeFileSync(join(cfg.jobs_dir, cfg.job_name, "argv-verifier-env.json"), JSON.stringify(verifierEnv) + "\n");
-process.exit(spec.exitCode);
-"#,
-        serde_json::to_string(&state_path).unwrap()
-    );
-    std::fs::write(&mjs_path, script).unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&mjs_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        mjs_path
-    }
-    #[cfg(windows)]
-    {
-        let cmd_path = dir.join("fake-harbor.cmd");
-        std::fs::write(&cmd_path, "@node \"%~dp0fake-harbor.mjs\" %*\r\n").unwrap();
-        cmd_path
-    }
-}
-
 #[test]
 fn guest_run_unlinks_secret_request_and_records_infra_failure() {
     let env = IsolatedEnv::new(false);
@@ -870,7 +918,11 @@ async fn guest_run_completed_accounts_delegated_subagents_retries_429_and_keeps_
 #[tokio::test]
 async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_validation() {
     let env = IsolatedEnv::new(true);
-    let mock_server = start_mock_provider(MockMode::MaxStepsSlowSecondTurn).await;
+    let mock_server = start_mock_provider_with_host_sync(
+        MockMode::MaxStepsSlowSecondTurn,
+        Some(env.host_observed.subscribe()),
+    )
+    .await;
 
     let (guest_json, res_path, transcript_path) = env
         .run_guest_live(&mock_server.base_url(), Some(1), None)
@@ -912,8 +964,7 @@ async fn guest_run_max_steps_stops_in_flight_stream_retires_host_and_passes_vali
         }
         _ => panic!("expected one or two model calls"),
     }
-    assert!(env.host_run_dirs().is_empty());
-    assert_eq!(env.retire_live_hosts().await, 0);
+    env.assert_host_retired(true);
 
     let (run_out, stopped_summary_path) = env.run_harbor(
         Some(&res_path),
@@ -987,13 +1038,7 @@ fn run_cli_config_contract_and_corrupt_guest_result() {
     let env = IsolatedEnv::new(false);
     let trial_ok = json!({ "verifier_result": { "rewards": { "reward": 1.0 } }, "exception_info": Value::Null });
 
-    let task_frac = env.tmp.join("task-frac");
-    std::fs::create_dir_all(&task_frac).unwrap();
-    std::fs::write(
-        task_frac.join("task.toml"),
-        "[task]\nname = \"ws-frac\"\n[agent]\ntimeout_sec = 10.5\n",
-    )
-    .unwrap();
+    let task_frac = write_task_toml(&env.tmp.join("task-frac"), "ws-frac", Some(10.5));
     let (task_budget_out, task_budget_summary) =
         env.run_harbor_with_args(Some(&task_frac), None, None, &trial_ok, 0, &[], &[]);
     assert!(!task_budget_out.status.success());
@@ -1217,14 +1262,18 @@ async fn guest_run_enforces_pre_start_timeout() {
             .unwrap()
             .contains("agent timeout budget (1 ms) exhausted")
     );
-    assert!(env.host_run_dirs().is_empty());
+    env.assert_host_retired(false);
     assert!(recorded.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn guest_run_mid_run_timeout_stops_execution_and_retires_host() {
     let env = IsolatedEnv::new(true);
-    let slow_server = start_mock_provider(MockMode::SlowFirstTurn).await;
+    let slow_server = start_mock_provider_with_host_sync(
+        MockMode::SlowFirstTurn,
+        Some(env.host_observed.subscribe()),
+    )
+    .await;
 
     let (mid_status, mid_stderr, mid_guest, _, _) = env
         .run_guest_live_with_options(
@@ -1246,8 +1295,7 @@ async fn guest_run_mid_run_timeout_stops_execution_and_retires_host() {
     );
     assert_eq!(mid_stopped["settlement"]["metering"], "lower_bound");
     assert!(mid_stopped["settlement"].get("inputTokens").is_none());
-    assert!(env.host_run_dirs().is_empty());
-    assert_eq!(env.retire_live_hosts().await, 0);
+    env.assert_host_retired(true);
 }
 
 #[test]
@@ -1255,27 +1303,40 @@ fn maka_host_agent_python_unit_tests() {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    let tests_dir = manifest_dir.join("tests");
     let python = if cfg!(windows) { "python" } else { "python3" };
     let out = StdCommand::new(python)
-        .args(["-B", "-m", "unittest", "discover", "-s"])
-        .arg(&tests_dir)
-        .args(["-p", "test_maka_host_agent.py", "-v"])
+        .current_dir(manifest_dir)
+        .env("PYTHON_COLORS", "0")
+        .env_remove("FORCE_COLOR")
+        .args(["-B", "tests/test_maka_host_agent.py", "-v"])
         .output()
         .unwrap_or_else(|e| panic!("failed to spawn {python}: {e}"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
         "Python unit tests failed ({}):\nstdout:\n{}\nstderr:\n{}",
         out.status,
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+        stderr,
     );
+    let count = stderr.lines().find_map(|line| {
+        let mut fields = line.strip_prefix("Ran ")?.split_whitespace();
+        let count = fields.next()?.parse::<usize>().ok()?;
+        matches!(fields.next(), Some("test" | "tests")).then_some(count)
+    });
+    assert!(count.is_some_and(|count| count > 0), "{stderr}");
+    assert_eq!(stderr.lines().last(), Some("OK"), "{stderr}");
+    assert!(!stderr.contains("skipped="), "{stderr}");
 }
 
 #[tokio::test]
 async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
     let env = IsolatedEnv::new(true);
-    let mock_server = start_mock_provider(MockMode::Unauthorized401).await;
+    let mock_server = start_mock_provider_with_host_sync(
+        MockMode::Unauthorized401,
+        Some(env.host_observed.subscribe()),
+    )
+    .await;
 
     let (status, stderr, guest_json, res_path, _) = env
         .run_guest_live_status(&mock_server.base_url(), None, None)
@@ -1292,6 +1353,7 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
     let host_stderr = std::fs::read(res_path.parent().unwrap().join("host.stderr.log"))
         .expect("abnormal session exit must persist host.stderr.log");
     assert!(!host_stderr.is_empty());
+    env.assert_host_retired(true);
 
     let blocked_artifacts = env.tmp.join("artifacts-transcript-dir");
     std::fs::create_dir_all(blocked_artifacts.join("transcript.json")).unwrap();
@@ -1317,9 +1379,7 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
         .arg(&blocked_req)
         .arg("--result-file")
         .arg(&blocked_res);
-    let out = tokio::task::spawn_blocking(move || cmd.output().expect("run guest-run"))
-        .await
-        .unwrap();
+    let out = env.output_observing_hosts(cmd).await;
     assert!(!out.status.success());
     let blocked_err = read_json(&blocked_res)["infraFailed"]["infraError"]
         .as_str()
@@ -1336,8 +1396,7 @@ async fn guest_run_provider_401_fails_as_infra_and_retires_host() {
             .is_empty()
     );
 
-    assert!(env.host_run_dirs().is_empty());
-    assert_eq!(env.retire_live_hosts().await, 0);
+    env.assert_host_retired(true);
 }
 
 #[cfg(unix)]
@@ -1468,6 +1527,10 @@ esac
             "mode={mode}: {err}"
         );
 
+        if check_pid {
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+            assert_pid_exited(pid);
+        }
         let persisted_stderr = artifacts.join("host.stderr.log");
         if mode == "pre_capture_exit7" {
             assert!(err.contains("early root open failure"), "{err}");
@@ -1492,15 +1555,6 @@ esac
                 persisted
                     .windows(excerpt_marker.len())
                     .any(|w| w == excerpt_marker)
-            );
-        }
-        if check_pid {
-            let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
-            // SAFETY: signal 0 probes PID existence without sending a signal.
-            assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "mode={mode}");
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ESRCH)
             );
         }
     }

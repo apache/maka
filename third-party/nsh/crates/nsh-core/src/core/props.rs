@@ -2426,6 +2426,9 @@ impl<M: TextEngine> Core<M> {
                     && state.closing != closing
                 {
                     state.closing = closing;
+                    if state.beyond_root {
+                        self.mark(key, dirty::VIEW_PROPS);
+                    }
                     if self.nodes[key as usize]
                         .events
                         .contains(EventKind::PressOutside)

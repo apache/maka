@@ -21,10 +21,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [[bin]]
 name = "maka-eval"
 path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 clap = { workspace = true, features = ["derive"] }
