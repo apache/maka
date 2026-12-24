@@ -262,16 +262,15 @@ impl Owner {
             .map(|(workspace, _)| workspace))
     }
 
-    pub(super) async fn prepare_project_workspace(
+    async fn resolve_directory_workspace(
         &self,
         path: &str,
-        writer: &DataWriter,
-    ) -> Result<Option<(PreparedProjectWorkspace, filesystem::ResolvedProject)>, String> {
+    ) -> Result<Option<(Workspace, filesystem::ResolvedProject)>, String> {
         let root = self
             .store
             .owned_root()
             .map_err(|_| "agent_root_unavailable")?;
-        let Some((mut workspace, identity)) = workspace::initialize_observed(
+        let Some((workspace, identity)) = workspace::initialize_observed(
             path,
             self.home.as_deref(),
             &self.managed_worktrees,
@@ -290,6 +289,38 @@ impl Owner {
         if physical.observation != identity {
             return Ok(None);
         }
+        Ok(Some((workspace, physical)))
+    }
+
+    pub(super) async fn child_directory_workspace(
+        &self,
+        path: &str,
+    ) -> Result<Option<(Workspace, filesystem::ResolvedProject)>, String> {
+        let Some((mut workspace, physical)) = self.resolve_directory_workspace(path).await? else {
+            return Ok(None);
+        };
+        let Ok(physical_identity) = physical.identity() else {
+            return Ok(None);
+        };
+        let identity = self.project_identity(&physical_identity);
+        workspace.project_id = self
+            .store
+            .project_by_identity(&identity)
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|record| record.archived_at.is_none())
+            .map(|record| Uuid::parse_str(&record.id).expect("stored project UUID"));
+        Ok(Some((workspace, physical)))
+    }
+
+    pub(super) async fn prepare_project_workspace(
+        &self,
+        path: &str,
+        writer: &DataWriter,
+    ) -> Result<Option<(PreparedProjectWorkspace, filesystem::ResolvedProject)>, String> {
+        let Some((mut workspace, physical)) = self.resolve_directory_workspace(path).await? else {
+            return Ok(None);
+        };
         let Some(registration) = self.project_registration(workspace.path.clone(), &physical)
         else {
             return Ok(None);
@@ -832,5 +863,107 @@ where
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         S::isolated_rejection(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::owner::settings_test_support::*;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    async fn last_used_at(fx: &Boundary) -> i64 {
+        let path = fx
+            .root
+            .canonical_path()
+            .join(maka_event_log::root::ROOT_DATABASE);
+        tokio::task::spawn_blocking(move || {
+            let db = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT last_used_at FROM projects WHERE archived_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn child_directory_creation_and_switch_leave_projects_unchanged() {
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script.clone(), |script, request, n| async move {
+            if last_tool(&request).is_some() {
+                return reply("done");
+            }
+            let path = script.target.lock().await.take().unwrap();
+            tool_call(
+                format!("create-{n}"),
+                "SessionCreate",
+                json!({"title": "worker", "workspace": {"kind": "directory", "path": path}}),
+            )
+        })
+        .await;
+        let fx = Boundary::open(mock, false).await;
+        let parent = fx
+            .create_session_with_tools("parent", &["SessionCreate"])
+            .await;
+        let current = fx.query("observe", json!({"sessionId": parent})).await;
+        let registered = &current["session"]["workspace"];
+        assert!(registered["projectId"].is_string());
+
+        let old = tempfile::tempdir().unwrap();
+        let register = json!({"kind": "register", "path": old.path(), "expected": null});
+        let added = fx.mutate("project", register).await;
+        assert_eq!(added["kind"], "committed", "{added}");
+        let archive = json!({"kind": "archive", "project": added["project"]["reference"]});
+        let archived = fx.mutate("project", archive).await;
+        assert_eq!(archived["project"]["archived"], true, "{archived}");
+        let archived = json!({"path": added["project"]["path"]});
+        let temp = tempfile::tempdir().unwrap();
+        let scratch_path = temp.path().canonicalize().unwrap();
+        let scratch = json!({"path": super::filesystem::host_path(&scratch_path).unwrap()});
+
+        let list = json!({"kind": "list", "cursor": null});
+        let before = fx.query("projects", list.clone()).await;
+        assert_eq!(before["projects"].as_array().unwrap().len(), 2);
+        let used = last_used_at(&fx).await;
+        for (start, destination) in [
+            (&scratch, registered),
+            (registered, &archived),
+            (&archived, &scratch),
+        ] {
+            *script.target.lock().await = Some(start["path"].as_str().unwrap().to_owned());
+            let sent = fx.send(&parent, json!("create worker")).await;
+            fx.wait_done(&parent, &sent).await;
+            let raw = script.outputs.lock().await.pop().unwrap();
+            let created: Value = serde_json::from_str(&raw).unwrap();
+            let child = &created["session"];
+            assert_eq!(child["parentSessionId"], parent, "{created}");
+            assert_eq!(&child["workspace"], start);
+            assert_eq!(fx.query("projects", list.clone()).await, before);
+
+            let changed = fx
+                .mutate(
+                    "changeSessionWorkspace",
+                    json!({
+                        "sessionId": child["id"],
+                        "expectedRevision": child["revision"],
+                        "path": destination["path"]
+                    }),
+                )
+                .await;
+            assert_eq!(changed["kind"], "changed", "{changed}");
+            let observed = fx.query("observe", json!({"sessionId": child["id"]})).await;
+            assert_eq!(&observed["session"]["workspace"], destination);
+            assert_eq!(fx.query("projects", list.clone()).await, before);
+        }
+        assert_eq!(last_used_at(&fx).await, used);
+        fx.shutdown().await;
     }
 }
