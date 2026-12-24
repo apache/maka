@@ -107,6 +107,7 @@ function Bootstrap() {
     initializeComposerToolbar(),
     initializeSidebarPreferences(),
     platform.idiom === 'terminal' ? undefined : sidebarPreferences.layout.load('desktop'),
+    platform.idiom === 'terminal' ? undefined : sidebarPreferences.stage.load('desktop'),
     initializeTrayMenuPreferences(),
   ]).then(() => preferencesReady.set(true));
   const plugins = createPlugins(undefined, undefined, { preloadStartup: true });

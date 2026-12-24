@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { tr } from './locale';
+import { tr, isRtlLayout } from './locale';
 import { Text, View } from 'nsh';
 import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
@@ -44,6 +44,7 @@ import {
   headerShowsSidebarToggle,
   headerInsets,
   sidebarShortcut,
+  stageShortcut,
   sidebarToggleSize,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
@@ -1938,6 +1939,7 @@ export function Header(props: {
 }) {
   const desktop = platform.idiom !== 'terminal';
   const narrow = signal(false);
+  const toolsWidth = signal(0);
   const largeControls = () => isTouchIdiom() || windowSize().width < 640;
   const iconStyle = (size = largeControls() ? 36 : 28) => ({
     ...controlStyle(),
@@ -2062,7 +2064,9 @@ export function Header(props: {
         <Button
           accessibilityLabel={tr('Browse workspace files')}
           tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
-          ref={props.filesOpener}
+          ref={(node) => {
+            if (!props.stage || props.browser.close) props.filesOpener?.(node);
+          }}
           onPress={props.files}
           style={{
             ...headerControlStyle(),
@@ -2149,109 +2153,133 @@ export function Header(props: {
       <If when={Boolean(props.actions)}>
         <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
       </If>
-      <If when={narrow() && hasOverflow()}>
-        <Menu
-          offset={6}
-          margin={8}
-          {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={{ ...floatingStyle(), minWidth: 180 }}
-          trigger={
+      {/* Newly mounted controls start at their final frame in NSH. Anchor them to the moving toggle. */}
+      <View style={{ width: 0, marginStart: toolsWidth(), alignSelf: 'stretch' }}>
+        <View
+          onLayout={({ bounds }) => toolsWidth.set(bounds.size.width)}
+          style={{
+            position: 'absolute',
+            end: 0,
+            top: 0,
+            bottom: 0,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+          }}
+        >
+          <If when={narrow() && hasOverflow()}>
+            <Menu
+              offset={6}
+              margin={8}
+              {...dropdownMotionProps('bottom', 'end')}
+              popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+              trigger={
+                <Button
+                  accessibilityLabel={tr('More')}
+                  style={iconStyle()}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Icon name="more" size={16} color={C.secondary} />
+                </Button>
+              }
+            >
+              {props.overflowItems}
+              <If when={props.files && Boolean(props.workspace)}>
+                <MenuItem
+                  accessibilityLabel={tr('Browse workspace files')}
+                  onSelect={() => props.files?.()}
+                  style={menuRowStyle()}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={menuRowHoverStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Browse workspace files')}
+                  </Text>
+                </MenuItem>
+              </If>
+              <If when={props.role}>
+                <MenuItem
+                  accessibilityLabel={tr('Applied role')}
+                  onSelect={() => props.role?.open()}
+                  style={menuRowStyle()}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={menuRowHoverStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Applied role') + ': ' + props.role!.name}
+                  </Text>
+                </MenuItem>
+              </If>
+              <If when={props.inspector !== undefined}>
+                <MenuItem
+                  accessibilityLabel={tr('Toggle session details')}
+                  onSelect={() => props.inspector?.toggle()}
+                  style={menuRowStyle()}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={menuRowHoverStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.text }}>
+                    {tr('Toggle session details')}
+                  </Text>
+                </MenuItem>
+              </If>
+            </Menu>
+          </If>
+          <If when={desktop && !narrow() && props.inspector !== undefined}>
             <Button
-              accessibilityLabel={tr('More')}
-              style={iconStyle()}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
+              accessibilityLabel={tr('Toggle session details')}
+              tooltip={textTooltip(() => tr('Toggle session details'), 'bottom')}
+              selected={props.inspector!.open}
+              onPress={props.inspector!.toggle}
+              style={{
+                ...iconStyle(28),
+                borderRadius: radius(8),
+                backgroundColor: props.inspector!.open ? C.card : 'transparent',
+                ...(props.inspector!.open
+                  ? { borderWidth: lineWidth(), borderColor: C.lineSoft }
+                  : {}),
+              }}
+              hoverStyle={
+                props.inspector!.open
+                  ? { backgroundColor: layered(C.card, 'hover') }
+                  : quietHoverStyle()
+              }
+              activeStyle={
+                props.inspector!.open
+                  ? { backgroundColor: layered(C.card, 'press') }
+                  : quietActiveStyle()
+              }
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="more" size={16} color={C.secondary} />
+              <Icon
+                name="inspector"
+                size={15}
+                color={props.inspector!.open ? C.text : C.muted}
+                filled={props.inspector!.open}
+              />
             </Button>
-          }
-        >
-          {props.overflowItems}
-          <If when={props.files && Boolean(props.workspace)}>
-            <MenuItem
-              accessibilityLabel={tr('Browse workspace files')}
-              onSelect={() => props.files?.()}
-              style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Browse workspace files')}
-              </Text>
-            </MenuItem>
           </If>
-          <If when={props.role}>
-            <MenuItem
-              accessibilityLabel={tr('Applied role')}
-              onSelect={() => props.role?.open()}
-              style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Applied role') + ': ' + props.role!.name}
-              </Text>
-            </MenuItem>
-          </If>
-          <If when={props.inspector !== undefined}>
-            <MenuItem
-              accessibilityLabel={tr('Toggle session details')}
-              onSelect={() => props.inspector?.toggle()}
-              style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
-              focusStyle={menuRowHoverStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Toggle session details')}
-              </Text>
-            </MenuItem>
-          </If>
-        </Menu>
-      </If>
-      <If when={desktop && !narrow() && props.inspector !== undefined}>
-        <Button
-          accessibilityLabel={tr('Toggle session details')}
-          tooltip={textTooltip(() => tr('Toggle session details'), 'bottom')}
-          selected={props.inspector!.open}
-          onPress={props.inspector!.toggle}
-          style={{
-            ...iconStyle(28),
-            borderRadius: radius(8),
-            backgroundColor: props.inspector!.open ? C.card : 'transparent',
-            ...(props.inspector!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
-          }}
-          hoverStyle={
-            props.inspector!.open
-              ? { backgroundColor: layered(C.card, 'hover') }
-              : quietHoverStyle()
-          }
-          activeStyle={
-            props.inspector!.open
-              ? { backgroundColor: layered(C.card, 'press') }
-              : quietActiveStyle()
-          }
-          focusStyle={quietFocusStyle()}
-        >
-          <Icon
-            name="inspector"
-            size={15}
-            color={props.inspector!.open ? C.text : C.muted}
-            filled={props.inspector!.open}
-          />
-        </Button>
-      </If>
-      <If when={!narrow()}>{props.views}</If>
+          <If when={!narrow()}>{props.views}</If>
+        </View>
+      </View>
       <If when={desktop && props.stage !== undefined && !props.browser.close}>
         <Button
           class="group/stage-toggle"
+          ref={(node) => props.filesOpener?.(node)}
+          testID="stage-toggle"
+          expanded={props.stage!.open}
           accessibilityLabel={tr('Toggle workspace pane')}
-          tooltip={textTooltip(() => tr('Toggle workspace pane'), 'bottom')}
+          tooltip={textTooltip(
+            () => shortcut(tr('Toggle workspace pane'), stageShortcut),
+            'bottom',
+          )}
           selected={props.stage!.open}
           onPress={props.stage!.toggle}
           style={{
-            ...iconStyle(),
-            borderRadius: radius(8),
+            ...iconStyle(Math.min(sidebarToggleSize(), PANEL_HEADER_HEIGHT)),
+            borderRadius: radius(CONTROL_RADIUS),
             backgroundColor: props.stage!.open ? C.card : 'transparent',
             ...(props.stage!.open ? { borderWidth: lineWidth(), borderColor: C.lineSoft } : {}),
           }}
@@ -2265,12 +2293,15 @@ export function Header(props: {
         >
           <View
             accessibilityElementsHidden
-            style={[{ width: 15, height: 15 }, { pointerEvents: 'none' }]}
+            style={[
+              { width: 18, height: 18, transform: isRtlLayout() ? [{ scaleX: -1 }] : [] },
+              { pointerEvents: 'none' },
+            ]}
           >
             <View class="group-hover/stage-toggle:opacity-0">
               <Icon
                 name="panelRight"
-                size={15}
+                size={18}
                 color={props.stage!.open ? C.text : C.muted}
                 filled={props.stage!.open}
               />
@@ -2281,7 +2312,7 @@ export function Header(props: {
             >
               <Icon
                 name={props.stage!.open ? 'panelRightClose' : 'panelRightOpen'}
-                size={15}
+                size={18}
                 color={props.stage!.open ? C.text : C.muted}
                 filled={props.stage!.open}
               />
