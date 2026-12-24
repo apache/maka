@@ -161,7 +161,7 @@ function FileTile(props: {
           style={{
             width: 32,
             height: 32,
-            borderRadius: radius(7),
+            borderRadius: radius(5),
             backgroundColor: C.sheet,
             borderWidth: lineWidth(),
             borderColor: C.lineSoft,

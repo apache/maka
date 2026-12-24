@@ -54,6 +54,7 @@ import {
 import { appearance } from './appearance';
 import {
   contrast,
+  controlWellRadius,
   darkBackground,
   defaultRuntimePalette,
   lookChoice,
@@ -774,7 +775,30 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
         'boxShadow' in own
           ? `${ring}, ${own.boxShadow}`
           : lit()
-            ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px ${darkInk() ? '#0000004d' : inked(0.06)}`
+            ? darkInk()
+              ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px #0000004d`
+              : `${ring}, 0 1px 2px ${inked(0.06)}`
+            : ring;
+      return { backgroundColor: colors.sheet, boxShadow };
+    },
+    /** The active thumb inside a segmented control's `ink(0.055)` well. In lifted light mode the
+     * well already frames the white thumb, so a soft drop shadow alone avoids a heavy double-border
+     * bottom; dark, flat, high-contrast and custom-shadow looks retain the defining ink ring. */
+    segmentedThumbStyle: () => {
+      if (terminal) return { backgroundColor: colors.raised };
+      const value = look();
+      const high = !!value && lookChoice(value, 'contrast') === 'high';
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(0.07)}`;
+      const own = controlShadow();
+      const boxShadow =
+        'boxShadow' in own
+          ? `${ring}, ${own.boxShadow}`
+          : lit()
+            ? high
+              ? `${ring}, 0 1px 2px ${darkInk() ? '#0000004d' : inked(0.06)}`
+              : darkInk()
+                ? `inset 0 1px 0 ${colors.highlight}, ${ring}, 0 1px 2px #0000004d`
+                : `0 1px 2px ${inked(0.045)}`
             : ring;
       return { backgroundColor: colors.sheet, boxShadow };
     },
@@ -820,6 +844,7 @@ export const {
   dialogElevation,
   sheetElevation,
   raisedControlStyle,
+  segmentedThumbStyle,
   sidebarSelectedRowStyle,
   fieldHighlight,
 } = lookDepth(() => appearance.look());
@@ -833,7 +858,7 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   borderRadius: radius(corner),
   ...(lifted ? sheetElevation() : {}),
 });
-export { PILL };
+export { controlWellRadius, PILL };
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
@@ -1814,7 +1839,8 @@ export function ViewSegmentGroup(props: { children: JSX.Element; accessibilityLa
         alignItems: 'center',
         gap: 2,
         padding: 2,
-        borderRadius: radius(8),
+        borderRadius:
+          platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
         backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
       }}
     >
@@ -1841,9 +1867,9 @@ export function ViewSegment(props: {
       style={{
         height: 24,
         paddingHorizontal: 9,
-        borderRadius: radius(6),
+        borderRadius: platform.idiom === 'terminal' ? radius(6) : radius(PILL),
         justifyContent: 'center',
-        ...(props.selected ? raisedControlStyle() : { backgroundColor: 'transparent' }),
+        ...(props.selected ? segmentedThumbStyle() : { backgroundColor: 'transparent' }),
       }}
     >
       <Text
@@ -1852,6 +1878,7 @@ export function ViewSegment(props: {
           lineHeight: 16,
           color: props.selected ? C.text : C.secondary,
           fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+          ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
         }}
       >
         {props.label}
