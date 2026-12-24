@@ -146,7 +146,11 @@ function createPreviewActions(props: PreviewProps) {
     'preview' | 'share' | 'previewFailed' | 'shareFailed' | { issue: string } | null
   >(null);
   const sharing = () => action() === 'share' || action() === 'preview';
-  const present = async (session: Session, source: string) => {
+  const present = async (
+    session: Session,
+    source: string,
+    gallery?: ReturnType<AttachmentPreview['documentGallery']>,
+  ) => {
     action.set('preview');
     const image = isPreviewableImage(preview.state()?.request.info?.mimeType ?? '');
     let failure: { cause: unknown } | undefined;
@@ -154,7 +158,11 @@ function createPreviewActions(props: PreviewProps) {
       const result = await session.present(
         source,
         url,
-        session.handle.present(source),
+        gallery
+          ? session.handle
+              .presentGallery(source, gallery.index, gallery.count, gallery.request)
+              .then(() => null)
+          : session.handle.present(source),
         props.markup,
       );
       if (result === undefined || document() !== session) return;
@@ -210,7 +218,16 @@ function createPreviewActions(props: PreviewProps) {
       });
     }
     route.set(next.kind);
-    if (session && next.kind === 'native') void present(session, next.url);
+    if (session && next.kind === 'native') {
+      const gallery = state.request.messageItems
+        ? preview.documentGallery(
+            (mime) => iosAttachments.supportsDocument(mime),
+            (index, url, mime, name) => session.handle.supply(index, url, mime, name),
+          )
+        : undefined;
+      if (gallery) cleanup(() => gallery.dispose());
+      void present(session, next.url, gallery);
+    }
   });
   return { route, document, action, sharing, quickLook };
 }

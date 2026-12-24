@@ -88,14 +88,18 @@ impl StagedFile {
     }
 }
 
-pub(crate) fn document_name(mime: &str, name: &str) -> Option<String> {
-    let suffix = match mime {
+pub(crate) fn document_suffix(mime: &str) -> Option<&'static str> {
+    Some(match mime {
         "application/pdf" => "pdf",
         "text/plain" | "text/markdown" | "text/csv" | "application/json" => "txt",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
         _ => return None,
-    };
+    })
+}
+
+pub(crate) fn document_name(mime: &str, name: &str) -> Option<String> {
+    let suffix = document_suffix(mime)?;
     let stem = Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -108,6 +112,30 @@ pub(crate) fn document_name(mime: &str, name: &str) -> Option<String> {
         })
         .unwrap_or("Document");
     Some(format!("{stem}.{suffix}"))
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) struct DocumentGallery {
+    pub index: u32,
+    pub count: u32,
+    pub request: nsh_core::element::Callback<Option<u32>>,
+    pub pages: tokio::sync::mpsc::Receiver<DocumentPage>,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) struct DocumentPage {
+    pub index: u32,
+    pub name: String,
+    pub blob: ImageData,
+    pub done: oneshot::Sender<Result<(), JsError>>,
+}
+
+#[cfg(target_os = "ios")]
+async fn stage_document(name: String, blob: ImageData) -> Result<StagedFile, JsError> {
+    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
+        return Err(error("Invalid document size"));
+    }
+    StagedFile::write(name, blob).await
 }
 
 #[derive(Clone)]
@@ -145,10 +173,8 @@ pub(crate) async fn preview_document(
     blob: ImageData,
     item: PreviewItem,
     cancel: CancellationToken,
+    gallery: Option<DocumentGallery>,
 ) -> Result<PreviewResult, JsError> {
-    if !(1..=32 * 1024 * 1024).contains(&blob.bytes().len()) {
-        return Err(error("Invalid document size"));
-    }
     if cancel.is_cancelled() {
         return Ok(PreviewResult(None));
     }
@@ -156,12 +182,23 @@ pub(crate) async fn preview_document(
         PreviewItem::Document(name) => (name, false),
         PreviewItem::Markup(name) => (name.into(), true),
     };
-    let file = StagedFile::write(name, blob).await?;
-    let result = ios::quick_look::show(&file.path, editable, cancel.clone()).await;
+    let file = stage_document(name, blob).await?;
+    let path = file.path.clone();
+    let mut files =
+        std::collections::VecDeque::from([(gallery.as_ref().map_or(0, |g| g.index), file)]);
+    let result = ios::quick_look::show(
+        &path,
+        editable,
+        cancel.clone(),
+        gallery.map(|g| (g, &mut files)),
+    )
+    .await;
     blocking(move || {
         use std::io::Read;
 
-        file._directory.close().map_err(error)?;
+        for (_, file) in files {
+            file._directory.close().map_err(error)?;
+        }
         let Some(copy) = result? else {
             return Ok(PreviewResult(None));
         };
@@ -189,6 +226,7 @@ pub(crate) async fn preview_document(
     _: ImageData,
     _: PreviewItem,
     _: CancellationToken,
+    _: Option<DocumentGallery>,
 ) -> Result<PreviewResult, JsError> {
     Err(error("Quick Look requires iOS"))
 }
@@ -274,7 +312,7 @@ impl UploadFile {
         Later::new(async move {
             #[cfg(target_os = "ios")]
             if preview {
-                ios::quick_look::show(&file.path, false, cancel)
+                ios::quick_look::show(&file.path, false, cancel, None)
                     .await
                     .map(drop)
             } else {

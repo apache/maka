@@ -57,11 +57,19 @@ declare module 'maka/host' {
     ): Promise<void>;
     imageDrag(view: import('nsh').ViewRef, blobUrl: string): Promise<void>;
     pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
+    supportsDocument(mimeType: string): boolean;
     documentPreview(
       mimeType: string,
       name: string,
     ): {
       present(blobUrl: string): Promise<File | null>;
+      presentGallery(
+        blobUrl: string,
+        index: number,
+        count: number,
+        request: (index: number | null) => void,
+      ): Promise<void>;
+      supply(index: number, blobUrl: string, mimeType: string, name: string): Promise<void>;
       dispose(): void;
     } | null;
     share(blobUrl: string, name: string): Promise<void>;
