@@ -82,3 +82,37 @@ test('a short catalog can page without a touch drag, once per forward crossing',
   pager.scroll(scroll(8, 8));
   assert.equal(pages, 2);
 });
+
+test('a wheel scroll can leave a negative resting inset without crossing zero', () => {
+  let pages = 0;
+  const pager = catalogPager(
+    () => 'projects',
+    () => true,
+    () => pages++,
+  );
+  pager.scroll(scroll(-110, 0));
+  pager.scroll(scroll(-140, -30));
+  pager.scroll(scroll(-110, 30));
+  assert.equal(pages, 0);
+  pager.scroll(scroll(-80, 30));
+  pager.scroll(scroll(-50, 30));
+  assert.equal(pages, 1);
+});
+
+test('a fresh wheel scroll at the bottom can advance past a page with no matches', () => {
+  let pages = 0;
+  const pager = catalogPager(
+    () => 'filtered',
+    () => true,
+    () => pages++,
+  );
+  pager.scroll(scroll(400, 0, 1200));
+  pager.scroll(scroll(600, 200, 1200));
+  pager.scroll(scroll(604, 4, 1200));
+  assert.equal(pages, 1);
+  pager.scroll(scroll(600, -4, 1200));
+  pager.end();
+  pager.scroll(scroll(610, 10, 1200));
+  pager.scroll(scroll(620, 10, 1200));
+  assert.equal(pages, 2);
+});

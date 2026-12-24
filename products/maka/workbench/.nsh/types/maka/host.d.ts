@@ -509,9 +509,11 @@ export declare class ApplicationHost {
   rootMutate(rootId: string, operationId: string, endpoint: string, method: string, input: unknown): Promise<unknown>;
   rootSubscribe(rootId: string, endpoint: string, method: string, input: unknown): Promise<RootSubscription>;
   normalizeRemoteRelayUrl(url: string): string | null;
+  canManageHost(): Promise<boolean>;
+  setHostAdmin(rosterId: string, peerId: string, enabled: boolean): Promise<unknown>;
   remoteAccessStatus(inviteId?: string | null): Promise<unknown>;
   updateRemoteAccess(config: unknown, tokens: (string | null)[]): Promise<unknown>;
-  prepareDevicePairing(): Promise<unknown>;
+  prepareDevicePairing(hostName: string): Promise<unknown>;
   listPairedDevices(): Promise<unknown>;
   revokePairedDevice(peerId: string): Promise<unknown>;
   setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean): Promise<unknown>;

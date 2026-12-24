@@ -302,12 +302,14 @@ function QuickNotesTool(props: { input: QuickToolInput; host: Host }) {
         if (!event || !alive) break;
         if (event.kind === 'changed') {
           dropPreviewIds([event.id]);
-        } else if (event.kind === 'deleted') {
+        } else if (event.kind === 'deleted' || event.kind === 'folder_deleted') {
           listSeq += 1;
+          const ids = event.kind === 'deleted' ? [event.id] : event.deletedIds;
+          const removed = new Set(ids);
           searchSeq += 1;
-          dropPreviewIds([event.id]);
-          dropIdsFromHits([event.id]);
-          summaries.set(untracked(summaries).filter((note) => note.id !== event.id));
+          dropPreviewIds(ids);
+          dropIdsFromHits(ids);
+          summaries.set(untracked(summaries).filter((note) => !removed.has(note.id)));
         } else if (event.kind === 'moved') {
           listSeq += 1;
           searchSeq += 1;
