@@ -1890,6 +1890,158 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     fixture.finish().await;
 }
 
+async fn open_forward_preview() -> (Fixture, Desktop) {
+    let mut fixture = Fixture::open().await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1600),
+            nsh_terminal::DevicePixels(960),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    desktop.type_text("KEEP_EXISTING_DRAFT").await;
+    desktop
+        .wait(
+            "the destination draft did not persist",
+            super::support::wait_draft(&desktop.client, &fixture.session, "KEEP_EXISTING_DRAFT"),
+        )
+        .await;
+    desktop.new_draft().await;
+    desktop.type_text("ORIGINAL_REQUIREMENT").await;
+    desktop.submit().await;
+    let mut reply = desktop.request(&mut fixture).await;
+    reply.delta("PROPOSED_SOLUTION").await;
+    desktop.finish_turn(reply).await;
+    desktop.control("Quote message").await;
+    desktop
+        .right_click("Open conversation NSH real Agent")
+        .await;
+    desktop.press("Open to the side").await;
+    desktop
+        .until("expected two open conversations", || {
+            (desktop.controls("Focus message composer").len() == 2).then_some(())
+        })
+        .await;
+    desktop.press("Export").await;
+    desktop.press("Select messages").await;
+    desktop.press("Select message").await;
+    desktop.press("Forward to conversation").await;
+    desktop.press("NSH real Agent").await;
+    (fixture, desktop)
+}
+
+async fn desktop_retries_forward_after_a_draft_conflict() {
+    let (fixture, desktop) = open_forward_preview().await;
+    let editor = super::support::EDITOR;
+    let draft = desktop
+        .client
+        .load_draft("agent", &fixture.session, editor)
+        .await
+        .unwrap()
+        .unwrap();
+    let newer = desktop
+        .client
+        .save_draft(
+            "agent",
+            &fixture.session,
+            editor,
+            Some(draft.revision),
+            serde_json::from_value(json!({
+                "text": "NEWER_TEXT", "attachments": [], "settledUploads": [],
+                "quotes": [{"text":"EXISTING_QUOTE"}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    desktop.press("Add to draft").await;
+    desktop.control("Close").await;
+    desktop.key("escape", false);
+    desktop.control("Forward to conversation").await;
+    desktop.control("Remove quote").await;
+    let saved = desktop
+        .client
+        .load_draft("agent", &fixture.session, editor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision, newer.revision);
+    assert_eq!(saved.quotes.len(), 1);
+    assert_eq!(saved.quotes[0].text, "EXISTING_QUOTE");
+    desktop.press("Forward to conversation").await;
+    desktop.press("NSH real Agent").await;
+    desktop.press("Add to draft").await;
+    desktop
+        .until("retry did not append the selection", || {
+            (desktop.controls("Remove quote").len() == 3
+                && desktop.controls("Add to draft").is_empty())
+            .then_some(())
+        })
+        .await;
+    let saved = desktop
+        .client
+        .load_draft("agent", &fixture.session, editor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.text, "NEWER_TEXT");
+    assert_eq!(saved.quotes.len(), 3);
+    assert_eq!(saved.quotes[0].text, "EXISTING_QUOTE");
+    assert_eq!(saved.quotes[1].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(saved.quotes[2].text, "PROPOSED_SOLUTION");
+    assert_eq!(fixture.request_count(), 1);
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_forwards_selected_messages_to_an_open_draft() {
+    let (fixture, desktop) = open_forward_preview().await;
+    if std::env::var_os("MAKA_UI_ARTIFACT_DIR").is_some() {
+        desktop.control("Add to draft").await;
+        desktop
+            .wait(
+                "forward preview animation",
+                tokio::time::sleep(Duration::from_millis(350)),
+            )
+            .await;
+        desktop.artifact("forward-messages-preview");
+    }
+    desktop.press("Add to draft").await;
+    desktop
+        .until("forwarded quotes did not reach the other draft", || {
+            (desktop.controls("Remove quote").len() == 2
+                && desktop.controls("Add to draft").is_empty())
+            .then_some(())
+        })
+        .await;
+    let draft = desktop
+        .client
+        .load_draft("agent", &fixture.session, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.text, "KEEP_EXISTING_DRAFT");
+    assert_eq!(draft.quotes.len(), 2);
+    assert_eq!(draft.quotes[0].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(draft.quotes[1].text, "PROPOSED_SOLUTION");
+    let source = desktop
+        .sessions()
+        .await
+        .into_iter()
+        .find(|s| s["id"] != fixture.session)
+        .unwrap();
+    for quote in &draft.quotes {
+        assert_eq!(quote.source.as_ref().unwrap().session_id, source["id"]);
+    }
+    assert_eq!(fixture.request_count(), 1);
+    desktop.artifact("forward-messages-draft");
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_quotes_a_message_into_the_current_session() {
     let mut fixture = Fixture::open().await;
     let (_, appearance, _, _, _) = visual_case();
@@ -4372,6 +4524,8 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_asks_a_side_question_beside_a_reply",
     "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
+    "desktop_forwards_selected_messages_to_an_open_draft",
+    "desktop_retries_forward_after_a_draft_conflict",
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
     "desktop_composer_large_paste_keeps_controls_on_screen",
@@ -4444,6 +4598,12 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())
+        }
+        "desktop_forwards_selected_messages_to_an_open_draft" => {
+            runtime.block_on(desktop_forwards_selected_messages_to_an_open_draft())
+        }
+        "desktop_retries_forward_after_a_draft_conflict" => {
+            runtime.block_on(desktop_retries_forward_after_a_draft_conflict())
         }
         "desktop_steering_freezes_each_message_and_queue_is_one_shot" => {
             runtime.block_on(desktop_steering_freezes_each_message_and_queue_is_one_shot())

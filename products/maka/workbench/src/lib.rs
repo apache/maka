@@ -757,6 +757,53 @@ mod tests {
     }
 
     #[test]
+    fn multi_select_forward_preserves_selection_on_cancel_and_appends_a_whole_batch() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.wait_for("text:1. Assistant · Fixture Thread").unwrap();
+        app.wait_for("text:2. You · Fixture Thread").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Almost full]").unwrap();
+        app.press("role:button[Add to draft]").unwrap();
+        app.wait_for("text:You can attach up to 16 quotes.")
+            .unwrap();
+        app.press("role:button[Implementation]").unwrap();
+        app.press("role:button[Add to draft]").unwrap();
+        app.wait_for("text:export-state:Implementation:prior,s1/a1,s1/u1|toast:none")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Forward to conversation]")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn multi_select_forward_keeps_selection_when_saving_the_draft_fails() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Offline]").unwrap();
+        app.press("role:button[Add to draft]").unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        assert!(!app.screen().matches("role:button[Add to draft]").unwrap());
+        app.press("role:button[Close]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.wait_for("role:button[Forward to conversation]")
+            .unwrap();
+    }
+
+    #[test]
     fn multi_select_batch_export_orders_chronologically_handles_cancel_and_escape() {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
         app.wait_for("text:/Alpha beta gamma/").unwrap();

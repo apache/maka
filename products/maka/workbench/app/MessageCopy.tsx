@@ -48,6 +48,7 @@ export type OriginalMessage = {
   role: 'user' | 'assistant';
   position: HistoryRowAddress;
   through: number;
+  totalBytes?: number;
 };
 const sameMessage = (left: OriginalMessage | null, right: OriginalMessage | null) =>
   left === right ||
@@ -66,7 +67,7 @@ export async function readOriginal(
 ): Promise<string | null> {
   let content = '';
   let offset = 0;
-  let total: number | null = null;
+  let total: number | null = original.totalBytes ?? null;
   for (;;) {
     const page = await host.query('agent', 'source', {
       sessionId: original.sessionId,

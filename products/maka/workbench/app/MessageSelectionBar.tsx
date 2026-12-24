@@ -281,9 +281,10 @@ export function MessageSelectCheckbox(props: {
 
 export function MessageSelectionBar(props: {
   controller: MessageBatchExportController;
+  onForward?(): void;
   style?: ViewStyle;
 }) {
-  const exportDisabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
+  const disabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
   return (
     <If when={isMessageExportSupported() && props.controller.active()}>
       <View
@@ -353,25 +354,33 @@ export function MessageSelectionBar(props: {
               gap: 6,
             }}
           >
+            <If when={props.onForward}>
+              <ActionButton
+                label={tr('Forward to conversation')}
+                icon="arrow"
+                disabled={disabled()}
+                onPress={() => props.onForward?.()}
+              />
+            </If>
             <ActionButton
               label={tr('Markdown')}
               accessibilityLabel={tr('Export as Markdown')}
               icon="markdown"
-              disabled={exportDisabled()}
+              disabled={disabled()}
               onPress={() => void props.controller.run('markdown')}
             />
             <ActionButton
               label={tr('Plain text')}
               accessibilityLabel={tr('Export as plain text')}
               icon="text"
-              disabled={exportDisabled()}
+              disabled={disabled()}
               onPress={() => void props.controller.run('text')}
             />
             <ActionButton
               label={tr('Copy image')}
               accessibilityLabel={tr('Copy as image')}
               icon="copy"
-              disabled={exportDisabled()}
+              disabled={disabled()}
               onPress={() => void props.controller.run('copy_image')}
             />
             <ActionButton
@@ -379,7 +388,7 @@ export function MessageSelectionBar(props: {
               accessibilityLabel={tr('Save as image')}
               icon="download"
               tone="primary"
-              disabled={exportDisabled()}
+              disabled={disabled()}
               onPress={() => void props.controller.run('save_image')}
             />
           </View>

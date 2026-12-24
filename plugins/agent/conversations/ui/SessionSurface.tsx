@@ -167,6 +167,7 @@ import {
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import type { ForwardTarget } from './forwardMessages';
 import {
   clipAccessByRole,
   draftCreation,
@@ -418,6 +419,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  forwardTargets(sourceId: string): readonly ForwardTarget[];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
@@ -4216,6 +4218,10 @@ export function createConversationUi(
   };
   return {
     sessionId: selected,
+    forwardTarget(): ForwardTarget | null {
+      const owner = handle();
+      return owner && owner.sessionId === selected() && owner.canReceiveForward() ? owner : null;
+    },
     viewing,
     fileDropTarget,
     selectionAskMode,
@@ -4782,6 +4788,7 @@ export function createConversationUi(
                           }
                     }
                     compact={input.compact !== undefined}
+                    forwardTargets={window.forwardTargets}
                     side={input.compact?.side !== undefined}
                     onTurnNavActive={(active) => transcriptNavActive.set(active)}
                     askBeside={shell()?.askBeside}

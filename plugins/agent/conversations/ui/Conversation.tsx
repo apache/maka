@@ -24,6 +24,8 @@ import {
   type InlineCitation,
 } from '../../../../products/maka/workbench/app/answerCitations';
 import { createTrajectoryRequests } from './trajectoryRequests';
+import { ConversationSelectionBar } from './ForwardMessagesDialog';
+import type { ForwardTarget } from './forwardMessages';
 import {
   DRAFT_QUOTE_LIMIT,
   appendDistinctDraftQuotes,
@@ -515,6 +517,8 @@ export type ConversationHandle = Omit<
     input: string | { text?: string; quotes?: QuoteRef[] },
   ): ExternalPromptSendResult;
   selectionAskMode(): SelectionAskMode;
+  canReceiveForward(): boolean;
+  forwardDraftQuotes: ForwardTarget['forwardDraftQuotes'];
   addDraftQuotes(quotes: readonly QuoteRef[]): boolean;
   goal: ReturnType<typeof createSessionGoal>;
   modelDetails(): ModelDetails;
@@ -575,6 +579,7 @@ const continuationRejected: Record<AgentContinuationRejection, MessageKey> = {
 
 type ConversationProps = {
   client: ScopedHost;
+  forwardTargets(sourceId: string): readonly ForwardTarget[];
   control: Control;
   continuationPending(): boolean;
   /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
@@ -839,6 +844,7 @@ export function Conversation(props: ConversationProps) {
   const selectionScrollTick = signal(0);
   const draftReady = signal(false);
   const savingFailed = signal(false);
+  const savingForward = signal(false);
   const unresolved = signal<SendOperation[]>([]);
   type ComposerDraftEdit = AttachmentEdit & { text: string; quotes: QuoteRef[] };
   type FrozenSend = {
@@ -4515,6 +4521,12 @@ export function Conversation(props: ConversationProps) {
     );
   });
   cleanup(() => props.onTurnNavActive?.(false));
+  const persistDraft = async (edit: ComposerDraftEdit) => {
+    const saved = await saveDraft(client, draftRevision, edit);
+    if (!alive) return;
+    draftRevision = saved.revision;
+    attachments.saved(edit);
+  };
   // A slow disk retains one in-flight snapshot and one replaceable latest
   // edit, rather than one complete draft and Promise closure per keystroke.
   const startSave = () => {
@@ -4523,10 +4535,7 @@ export function Conversation(props: ConversationProps) {
       while (alive && pendingDraft !== null) {
         const edit = pendingDraft;
         pendingDraft = null;
-        const saved = await saveDraft(client, draftRevision, edit);
-        if (!alive) return;
-        draftRevision = saved.revision;
-        attachments.saved(edit);
+        await persistDraft(edit);
       }
     })()
       .catch((reason) => {
@@ -4565,8 +4574,9 @@ export function Conversation(props: ConversationProps) {
     draft.set(text);
     queueDraft({ text, quotes: quotes(), ...attachments.snapshot() });
   };
+  const canEditDraft = () => draftReady() && !savingFailed() && !savingForward();
   const quoteDraft = (quote: QuoteRef) => {
-    if (!draftReady() || savingFailed() || !quote.text.trim()) return false;
+    if (!canEditDraft() || !quote.text.trim()) return false;
     const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
     if (!result) {
       notice.set(tr('Too many quotes'));
@@ -4578,7 +4588,7 @@ export function Conversation(props: ConversationProps) {
     return true;
   };
   const commentDraft = (quote: QuoteRef) => {
-    if (!draftReady() || savingFailed() || !quote.text.trim()) return false;
+    if (!canEditDraft() || !quote.text.trim()) return false;
     const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
     if (!result) {
       notice.set(tr('Too many quotes'));
@@ -4590,7 +4600,7 @@ export function Conversation(props: ConversationProps) {
     return true;
   };
   const addDraftQuotes = (incoming: readonly QuoteRef[]) => {
-    if (!draftReady() || savingFailed() || incoming.length === 0) return false;
+    if (!canEditDraft() || incoming.length === 0) return false;
     const next = appendDistinctDraftQuotes(quotes(), incoming, restoringQuotes);
     if (!next) {
       notice.set(tr('Too many quotes'));
@@ -4602,7 +4612,7 @@ export function Conversation(props: ConversationProps) {
     return true;
   };
   const setQuoteNote = (index: number, note: string | null): boolean => {
-    if (!draftReady() || savingFailed()) return false;
+    if (!canEditDraft()) return false;
     const current = quotes();
     const updated = updateDraftQuoteNote(current, index, note, restoringQuotes);
     if (!updated) {
@@ -5084,7 +5094,7 @@ export function Conversation(props: ConversationProps) {
     if (attachmentBlock) return attachmentBlock;
     if (confirmingContinuation())
       return { kind: 'draft', message: tr('Confirming continuation…'), transient: true };
-    if (sending() || (includeAutoSend && autoSending()))
+    if (savingForward() || sending() || (includeAutoSend && autoSending()))
       return { kind: 'draft', message: tr('Saving message… New typing is kept.'), transient: true };
     if (freezeState().kind === 'failed')
       return {
@@ -7371,6 +7381,57 @@ export function Conversation(props: ConversationProps) {
   });
 
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
+  const canForward = () => platform.desktop && !props.compact && stableBotView() === 'ordinary';
+  const canReceiveForward = () =>
+    alive &&
+    canForward() &&
+    props.visible() &&
+    reading() === 'chat' &&
+    !batchExport.active() &&
+    !recovering() &&
+    autoSend() === null &&
+    sendBlock() === null &&
+    !holding;
+  const reloadForwardDraft = async () => {
+    const stored = await loadDraft(client);
+    if (!alive) return;
+    draftRevision = stored.revision;
+    const restored = pendingDraft
+      ? mergeRestoredIntoHeldDraft({ ...pendingDraft, quotes: [] }, stored)
+      : stored;
+    draft.set(restored.text);
+    quotes.set(stored.quotes ?? []);
+    focusedQuote.set(null);
+    attachments.restore(restored.attachments);
+    if (pendingDraft) changeDraft(restored.text);
+  };
+  const forwardDraftQuotes: ForwardTarget['forwardDraftQuotes'] = async (incoming) => {
+    await flushDraft();
+    if (!canReceiveForward() || saveTask || pendingDraft)
+      throw new UiError('This conversation action is no longer current.');
+    const next = appendDistinctDraftQuotes(quotes(), incoming, restoringQuotes);
+    if (!next) return 'full';
+    savingForward.set(true);
+    try {
+      saveTask = persistDraft({ text: draft(), quotes: next, ...attachments.snapshot() }).catch(
+        async (reason) => {
+          if (alive && errorMessage(reason) === 'draft revision conflicts with a newer saved value')
+            await reloadForwardDraft();
+          throw reason;
+        },
+      );
+      await saveTask;
+      if (alive) {
+        quotes.set(next);
+        if (pendingDraft) changeDraft(draft());
+      }
+      return 'saved';
+    } finally {
+      saveTask = null;
+      savingForward.set(false);
+      startSave();
+    }
+  };
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
   effect(() => {
@@ -7512,7 +7573,7 @@ export function Conversation(props: ConversationProps) {
     draft,
     quotes,
     removeQuote(index) {
-      if (!draftReady() || savingFailed()) return;
+      if (!canEditDraft()) return;
       quotes.set(quotes().filter((_, i) => i !== index));
       const focused = focusedQuote();
       if (focused === index) focusedQuote.set(null);
@@ -7523,11 +7584,13 @@ export function Conversation(props: ConversationProps) {
     focusedQuote,
     focusQuote: (index) => focusedQuote.set(index),
     selectionAskMode,
+    canReceiveForward,
+    forwardDraftQuotes,
     addDraftQuotes,
     attachments,
     previewImage: props.previewImage,
     openAttachment: props.openAttachment,
-    editable: () => draftReady() && !savingFailed(),
+    editable: canEditDraft,
     loading: () => !ready() || !draftReady(),
     sendBlock,
     backend,
@@ -9611,7 +9674,15 @@ export function Conversation(props: ConversationProps) {
               </View>
             </View>
           </If>
-          <MessageSelectionBar controller={batchExport} />
+          <ConversationSelectionBar
+            controller={batchExport}
+            enabled={canForward()}
+            sessionId={sessionId}
+            title={displayTitle}
+            through={() => latestKnown}
+            collect={collectSelectedConversationItems}
+            targets={props.forwardTargets}
+          />
         </View>
         <Each
           of={selectedTrajectory() === null ? [] : [selectedTrajectory()!]}
