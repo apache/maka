@@ -92,14 +92,12 @@ function drainCleanups() {
   while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 }
 
-const { createAttachmentDraft } = await import('../app/attachmentDraft.ts');
+const { createAttachmentDraft, projectUploadRow } = await import('../app/attachmentDraft.ts');
 const { message, renderText } = await import('../app/text.ts');
 
-function createDraftForTest() {
+function createDraftForTest(findUpload = async () => null) {
   const client = {
-    async findUpload() {
-      return null;
-    },
+    findUpload,
     watchUploads() {
       return {
         async next() {
@@ -142,6 +140,13 @@ test('attachmentDraft.status maps selected_file_permission_denied to localized g
     const rendered = renderText(row.error);
     assert.equal(rendered, expected);
     assert.equal(rendered.includes('selected_file_permission_denied'), false);
+    assert.deepEqual(projectUploadRow(row), {
+      id: 'op-perm',
+      name: 'wechat-export.pdf',
+      kind: 'failed',
+      error: expected,
+      permissionDenied: true,
+    });
   } finally {
     drainCleanups();
   }
@@ -172,6 +177,7 @@ test('attachmentDraft.status formats unknown error codes with fallback copy and 
     assert.ok(failedRow);
     assert.equal(failedRow.kind, 'failed');
     assert.equal(renderText(failedRow.error), 'Could not attach the file. unexpected_read_failure');
+    assert.equal('permissionDenied' in projectUploadRow(failedRow), false);
   } finally {
     drainCleanups();
   }
@@ -207,6 +213,28 @@ test('attachmentDraft.observeIntake formats failed file-status errors through er
       renderText(row.error),
       'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.',
     );
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('a failed upload lookup replaces the permission failure together with its settings action', async () => {
+  const draft = createDraftForTest(async () => {
+    throw new Error('lookup_failed');
+  });
+  try {
+    draft.status({
+      operationId: 'op-lookup',
+      name: 'private.pdf',
+      kind: 'failed',
+      error: 'selected_file_permission_denied',
+    });
+    await flushMicrotasks();
+
+    const row = projectUploadRow(draft.rows().find((item) => item.id === 'op-lookup'));
+    assert.equal(row.kind, 'unknown');
+    assert.equal(row.error, 'Could not attach the file. lookup_failed');
+    assert.equal('permissionDenied' in row, false);
   } finally {
     drainCleanups();
   }

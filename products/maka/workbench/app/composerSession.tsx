@@ -23,10 +23,9 @@ import type {
   ComposerAttachments,
   ComposerIntake,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import type { AttachmentDraft } from './attachmentDraft';
+import { projectUploadRow, type AttachmentDraft } from './attachmentDraft';
 import type { Host } from './host';
 import { immutableAsset } from './immutableAsset';
-import { renderText } from './text';
 import { C, inputTextStyle } from './ui';
 
 /** Keep the native upload owner and receipt lifecycle inside the session. */
@@ -37,13 +36,7 @@ export function projectComposerAttachments(
   return {
     sessionId: draft.sessionId,
     files: draft.files,
-    rows: () =>
-      draft.rows().map((row) => ({
-        id: row.id,
-        name: row.name,
-        kind: row.kind,
-        ...(row.error === undefined ? {} : { error: renderText(row.error) }),
-      })),
+    rows: () => draft.rows().map(projectUploadRow),
     ids: draft.ids,
     picker: draft.picker,
     restoring: draft.restoring,

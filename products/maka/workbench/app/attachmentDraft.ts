@@ -17,13 +17,23 @@
  * under the License.
  */
 
-import { createText, UiError, errorText, type UiText, message as uiMessage } from './text';
+import {
+  createText,
+  UiError,
+  errorText,
+  renderText,
+  type UiText,
+  message as uiMessage,
+} from './text';
 import { tr } from './locale';
 import { createPendingRecovery } from './pendingRecovery';
 import { cleanup, signal } from 'nsh';
 import { findUpload, recoverUpload, watchUploads, type ScopedHost } from './host';
 import type { ClientDraftAttachment } from '../../../../packages/plugin-sdk/src/index.js';
-import type { ComposerSendBlock } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import type {
+  ComposerSendBlock,
+  ComposerUploadRow,
+} from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 export type DraftAttachment = ClientDraftAttachment;
 type AttachmentStatus = {
@@ -38,8 +48,16 @@ export type UploadRow = {
   name: string;
   kind: 'reading' | 'uploading' | 'failed' | 'unknown';
   error?: UiText;
+  permissionDenied?: boolean;
   original?: any;
 };
+export const projectUploadRow = (row: UploadRow): ComposerUploadRow => ({
+  id: row.id,
+  name: row.name,
+  kind: row.kind,
+  ...(row.error === undefined ? {} : { error: renderText(row.error) }),
+  ...(row.permissionDenied ? { permissionDenied: true } : {}),
+});
 export type AttachmentEdit = { attachments: DraftAttachment[]; settledUploads: string[] };
 type UploadSubscription = { next(): Promise<any[] | null>; close(): void };
 type UploadIntake = { next(): Promise<unknown>; close(): void };
@@ -236,7 +254,12 @@ export function createAttachmentDraft(options: {
         selecting.set(
           selecting().map((item) =>
             item.id === target.id
-              ? { ...item, kind: 'unknown', error: errorText(reason, 'Could not attach the file.') }
+              ? {
+                  ...item,
+                  kind: 'unknown',
+                  error: errorText(reason, 'Could not attach the file.'),
+                  permissionDenied: false,
+                }
               : item,
           ),
         );
@@ -265,6 +288,7 @@ export function createAttachmentDraft(options: {
           update.error === undefined
             ? undefined
             : errorText(update.error, 'Could not attach the file.'),
+        permissionDenied: update.error === 'selected_file_permission_denied',
       },
     ]);
     if (update.kind === 'failed' || update.kind === 'complete')

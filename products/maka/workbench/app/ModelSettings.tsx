@@ -76,6 +76,7 @@ import {
 } from './channelSettingsCore';
 import { parseImportSettingsPage } from './importConversationCore';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
+import { hasSystemPermissionsPage } from './systemPermissionsCore';
 import {
   SettingsSearch,
   SettingsButton,
@@ -256,7 +257,7 @@ export function ModelSettings(props: {
             supportsDictation()) &&
           (item.id !== 'system-permissions' ||
             !sameValue(item.instance.instance, props.context.instance) ||
-            (platform.os === 'macos' && platform.idiom !== 'terminal')),
+            hasSystemPermissionsPage(platform)),
       );
     return [
       ...shown.filter((item) => item.id !== quickToolsSettings),
