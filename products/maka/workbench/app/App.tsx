@@ -1636,7 +1636,7 @@ function App(
       if (leavingPanes && panes().some((pane) => pane?.hasUnsavedDraft?.())) return false;
       if (!current()) return false;
       if (changesRoot) {
-        closePreview();
+        preview()?.hide?.();
         batch(() => {
           sides.set([]);
           sideCard.set(null);

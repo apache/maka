@@ -173,7 +173,6 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
         crate::native::end_batch(surface);
-        // Overlays shown, moved or gone: their popup windows follow.
         crate::popup::sync(surface);
     }
 

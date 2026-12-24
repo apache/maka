@@ -27,7 +27,7 @@ use maka_agent_authority::{
     publication::{PublicationAccess, PublicationCallContext},
 };
 use maka_agent_engine::{
-    PublicationWitness, RunError,
+    PendingPublication, PublicationWitness, RunError,
     ports::{ExternalPublicationPorts, OriginalLookup, PreparedExternalPublication},
 };
 use maka_agent_facts::{
@@ -37,6 +37,7 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{DriverClaim, Store, fold::RunView};
 use maka_capabilities::call::{Attachments, Identity, ReadResource};
+use maka_event_log::StoreError;
 use maka_fs_tools::publication::{
     PublicationChange, PublicationEntry, PublicationResult, PublishChange, SourceIdentity,
 };
@@ -64,7 +65,12 @@ use tokio_util::task::TaskTracker;
 
 const METHOD: &str = "publishChange";
 type PreparedResult = Result<Arc<PreparedPublication>, String>;
-type DispatchResult = Result<FactId, String>;
+#[derive(Clone)]
+enum DispatchFailure {
+    Unknown,
+    Uncertain(Box<PendingPublication>, Arc<StoreError>),
+}
+type DispatchResult = Result<FactId, DispatchFailure>;
 
 #[derive(Clone)]
 pub(in crate::owner) struct LivePublication {
@@ -92,6 +98,7 @@ struct SelectedFiles {
 struct OriginalIo {
     requests: Mutex<Vec<RetainedRequest>>,
     dispatch: Mutex<Option<watch::Receiver<Option<DispatchResult>>>>,
+    witnesses: Mutex<Vec<PublicationWitness>>,
     writer_failed: AtomicBool,
     recovery_only: AtomicBool,
 }
@@ -172,24 +179,69 @@ impl LivePublication {
         }))
     }
 
-    pub(in crate::owner) fn original_cleanup_confirmed(&self) -> bool {
-        if !self.live.active.is_empty() {
-            return false;
-        }
+    pub(in crate::owner) fn has_pending_publication(&self) -> bool {
         self.live
             .items
             .lock()
             .expect("publication originals")
             .values()
-            .all(|io| {
-                !io.writer_failed.load(Ordering::Acquire)
-                    && io
-                        .requests
-                        .lock()
-                        .expect("publication scopes")
-                        .iter()
-                        .all(|request| matches!(request.request.scope().resources.seal(), Ok(true)))
+            .any(|io| {
+                io.witnesses
+                    .lock()
+                    .expect("publication witnesses")
+                    .iter()
+                    .any(PublicationWitness::has_unsettled)
             })
+    }
+    pub(in crate::owner) fn holds_publication(&self, publication: &PendingPublication) -> bool {
+        self.live
+            .items
+            .lock()
+            .expect("publication originals")
+            .values()
+            .any(|io| {
+                io.witnesses
+                    .lock()
+                    .expect("publication witnesses")
+                    .iter()
+                    .any(|witness| witness.holds(publication))
+            })
+    }
+
+    pub(in crate::owner) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
+        if !self.live.active.is_empty() {
+            return Ok(false);
+        }
+        let items: Vec<_> = self
+            .live
+            .items
+            .lock()
+            .expect("publication originals")
+            .values()
+            .cloned()
+            .collect();
+        for io in &items {
+            let witnesses: Vec<_> = io.witnesses.lock().expect("publication witnesses").clone();
+            for witness in witnesses {
+                if let Err(error) = witness.reconcile_unsettled().await {
+                    tracing::error!(%error, "Original publication observation remains unresolved");
+                    return Ok(false);
+                }
+            }
+            io.witnesses
+                .lock()
+                .expect("publication witnesses")
+                .retain(PublicationWitness::has_unsettled);
+        }
+        Ok(items.iter().all(|io| {
+            !io.writer_failed.load(Ordering::Acquire)
+                && io
+                    .requests
+                    .lock()
+                    .expect("publication scopes")
+                    .iter()
+                    .all(|request| matches!(request.request.scope().resources.seal(), Ok(true)))
+        }))
     }
 
     /// Arm only after the driver fences publication producers. This closes the
@@ -375,6 +427,10 @@ impl ExternalPublicationPorts for LivePublication {
                     return Err(unknown(key));
                 }
                 dispatch.get_or_insert_with(|| {
+                    io.witnesses
+                        .lock()
+                        .expect("publication witnesses")
+                        .push(witness.clone());
                     let (sender, receiver) = watch::channel(None);
                     let live = self.live.clone();
                     let io = io.clone();
@@ -387,7 +443,14 @@ impl ExternalPublicationPorts for LivePublication {
                         let result = AssertUnwindSafe(live.dispatch(&io, &role)).catch_unwind().await;
                         let result = match result { Ok(result) => result, Err(_) => { io.writer_failed.store(true, Ordering::Release); Err(invalid("original publication worker panicked")) } };
                         if let Err(error) = &result { tracing::warn!(%error, "publication original dispatch observation failed"); }
-                        sender.send_replace(Some(result.map_err(|error| error.to_string())));
+                        let result = match result {
+                            Ok(fact) => Ok(fact),
+                            Err(RunError::PublicationUncertain { publication, source }) => {
+                                Err(DispatchFailure::Uncertain(publication, Arc::new(source)))
+                            }
+                            Err(_) => Err(DispatchFailure::Unknown),
+                        };
+                        sender.send_replace(Some(result));
                         live.settle_original(&io, &witness).await;
                     });
                     receiver
@@ -395,7 +458,16 @@ impl ExternalPublicationPorts for LivePublication {
             };
             loop {
                 if let Some(result) = receiver.borrow().clone() {
-                    return result.map_err(|_| unknown(key));
+                    return match result {
+                        Ok(fact) => Ok(fact),
+                        Err(DispatchFailure::Uncertain(publication, source)) => {
+                            Err(RunError::PublicationUncertain {
+                                publication,
+                                source: StoreError::Shared(source),
+                            })
+                        }
+                        Err(DispatchFailure::Unknown) => Err(unknown(key)),
+                    };
                 }
                 receiver.changed().await.map_err(|_| unknown(key))?;
             }
@@ -413,6 +485,10 @@ impl ExternalPublicationPorts for LivePublication {
             self.live.original_key(key).await?;
             let witness = self.witness(witness)?;
             let io = self.item_io(key);
+            io.witnesses
+                .lock()
+                .expect("publication witnesses")
+                .push(witness.clone());
             io.recovery_only.store(true, Ordering::Release);
             let live = self.live.clone();
             let token = live.active.token();
@@ -463,6 +539,10 @@ impl ExternalPublicationPorts for LivePublication {
             self.live.check_reference(key, &reference)?;
             let witness = self.witness(witness)?;
             let io = self.item_io(key);
+            io.witnesses
+                .lock()
+                .expect("publication witnesses")
+                .push(witness.clone());
             io.recovery_only.store(true, Ordering::Release);
             let live = self.live.clone();
             let token = live.active.token();
@@ -708,7 +788,9 @@ impl Live {
         };
         let outcome = outcome(&reply)?;
         let result = role.witness.observed(reply, outcome, timestamp()).await;
-        if result.is_err() {
+        if let Err(error) = &result
+            && !matches!(error, RunError::PublicationUncertain { .. })
+        {
             io.writer_failed.store(true, Ordering::Release);
         }
         result
@@ -1169,7 +1251,9 @@ fn outcome(reply: &OperationReply) -> Result<ExternalPublicationOutcome, RunErro
     })
 }
 fn ack<T>(io: &OriginalIo, result: Result<T, RunError>) -> Result<T, RunError> {
-    if result.is_err() {
+    if let Err(error) = &result
+        && !matches!(error, RunError::PublicationUncertain { .. })
+    {
         io.writer_failed.store(true, Ordering::Release);
     }
     result

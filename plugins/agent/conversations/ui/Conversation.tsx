@@ -4663,7 +4663,9 @@ export function Conversation(props: ConversationProps) {
     }
     if (modelRead?.route === route) return modelRead.task;
     const generation = ++modelGeneration;
-    modelProjection.set({ route, details: { kind: 'loading' } });
+    if (modelDetails().kind !== 'ready') {
+      modelProjection.set({ route, details: { kind: 'loading' } });
+    }
     const current = () => alive && generation === modelGeneration && modelRoute() === route;
     const task = Promise.resolve().then(async () => {
       try {

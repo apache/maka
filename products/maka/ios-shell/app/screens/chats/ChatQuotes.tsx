@@ -65,6 +65,7 @@ import {
   Icon,
 } from '../../ui';
 import { AttachmentMenu } from './AttachmentStrip';
+import { canLocateSentQuote, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
 import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
@@ -556,12 +557,27 @@ export function ReplyActions(props: {
   );
 }
 
-export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['quotes']> }) {
+export function HistoryQuotes(props: {
+  sessionId: string;
+  quotes: SentQuote[];
+  onLocate?: (quote: SentQuote) => void;
+}) {
+  const canLocate = (entry: SentQuote) =>
+    !!props.onLocate && canLocateSentQuote(entry, props.sessionId);
   return (
     <Each of={props.quotes}>
       {(entry) => (
         <View
+          role={canLocate(entry()) ? 'button' : undefined}
+          accessibilityLabel={
+            canLocate(entry())
+              ? tr('Show original: {text}', { text: entry().text.slice(0, 80) })
+              : undefined
+          }
+          onPress={canLocate(entry()) ? () => props.onLocate?.(entry()) : undefined}
+          class={canLocate(entry()) ? 'active:opacity-70' : ''}
           style={{
+            minHeight: canLocate(entry()) ? 44 : undefined,
             paddingLeft: 8,
             paddingVertical: 2,
             gap: 2,

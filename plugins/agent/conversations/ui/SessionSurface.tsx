@@ -247,7 +247,10 @@ import { workspaceSessions } from '../../../../products/maka/workbench/app/sessi
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
-import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
+import {
+  canDockPreview,
+  isCompactViewport,
+} from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -272,6 +275,7 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
+  stageShortcut,
   floatingSidebarDialogTop,
   ownTitleBar,
   PANEL_INSET,
@@ -745,7 +749,10 @@ export function createConversationUi(
         });
         return;
       }
-      pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      const details = pendingModelDetails();
+      if (details.kind !== 'ready' || !selectionForChoice(backend, details.choice)) {
+        pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      }
       try {
         const result = await host.query('agent', 'model', { backend });
         if (!alive || generation !== pendingModelGeneration) return;
@@ -1601,6 +1608,26 @@ export function createConversationUi(
     prefills.delete(sessionId);
     submission.set({ kind: 'preparing', attempt });
   };
+  const appendPendingFiles = (files: readonly StagedFile[]) => {
+    updatePending({
+      files: [
+        ...pendingFiles(),
+        ...files.map((file) => {
+          const metadata = file.metadata() as {
+            name: string;
+            bytes: number;
+          };
+          return {
+            id: file.id,
+            name: metadata.name,
+            bytes: metadata.bytes,
+            imageUri: file.imageUri(),
+            file,
+          };
+        }),
+      ],
+    });
+  };
   const stagePending = (input: ComposerIntake, onText?: (text: string) => void) => {
     const workspace = pendingWorkspace();
     if (!workspace || pendingFileBusy() || pendingSending()) return;
@@ -1617,24 +1644,7 @@ export function createConversationUi(
         if (staged.kind === 'text') {
           if (staged.text) onText?.(staged.text);
         } else {
-          updatePending({
-            files: [
-              ...pendingFiles(),
-              ...staged.files.map((file) => {
-                const metadata = file.metadata() as {
-                  name: string;
-                  bytes: number;
-                };
-                return {
-                  id: file.id,
-                  name: metadata.name,
-                  bytes: metadata.bytes,
-                  imageUri: file.imageUri(),
-                  file,
-                };
-              }),
-            ],
-          });
+          appendPendingFiles(staged.files);
         }
         pendingPicker.set(false);
         if (selected() === null && overlay() === null && (shell()?.visible() ?? false))
@@ -1643,6 +1653,43 @@ export function createConversationUi(
       .catch((reason) => {
         if (alive && pendingWorkspace() === workspace)
           error.fail(reason, 'Could not attach the file.');
+      })
+      .finally(() => {
+        if (alive) pendingIntake.set(null);
+      });
+    pendingIntake.set(intake);
+  };
+  const pickPendingFiles = () => {
+    const workspace = pendingWorkspace();
+    const generation = pendingDraftGeneration();
+    if (!workspace || pendingFileBusy() || pendingSending()) return;
+    const stillOwns = () =>
+      alive &&
+      selected() === null &&
+      pendingWorkspace() === workspace &&
+      pendingDraftGeneration() === generation;
+    error.clearDenied();
+    const intake = host
+      .pickStagedAttachments()
+      .then((picked) => {
+        if (!stillOwns()) {
+          if (picked.kind === 'files') {
+            for (const file of picked.files) file.dispose();
+          }
+          return;
+        }
+        if (picked.kind === 'files') {
+          appendPendingFiles(picked.files);
+          pendingPicker.set(false);
+          if (overlay() === null && (shell()?.visible() ?? false)) focusComposer();
+        } else if (picked.kind === 'unsupported') {
+          pendingPicker.set(true);
+        } else if (overlay() === null && (shell()?.visible() ?? false)) {
+          focusComposer();
+        }
+      })
+      .catch((reason) => {
+        if (stillOwns()) error.fail(reason, 'Could not attach the file.');
       })
       .finally(() => {
         if (alive) pendingIntake.set(null);
@@ -1726,7 +1773,20 @@ export function createConversationUi(
       files: pendingFiles,
       picking: pendingPicker,
       openPicker: (open: boolean) => {
-        if (owns()) pendingPicker.set(open);
+        if (!owns()) return;
+        if (!open) {
+          pendingPicker.set(false);
+          return;
+        }
+        if (
+          platform.os === 'web' ||
+          platform.idiom === 'terminal' ||
+          typeof host.pickStagedAttachments !== 'function'
+        ) {
+          pendingPicker.set(true);
+          return;
+        }
+        pickPendingFiles();
       },
       removeFile: (id: string) => {
         if (!owns() || pendingSending()) return;
@@ -4068,6 +4128,33 @@ export function createConversationUi(
       owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text) === 'sent'
     );
   };
+  if (!side && platform.idiom !== 'terminal') {
+    let restored = false;
+    effect(() => {
+      const sessionId = selected();
+      if (
+        !sessionId ||
+        !workspace() ||
+        !shell()?.visible() ||
+        reloading() ||
+        automationsOpen() ||
+        (isCompactViewport() && sidebarExpanded())
+      )
+        return;
+      if (!restored) {
+        restored = true;
+        untracked(() => {
+          if (canDockPreview() && sidebarPreferences.stage.value().open && !resources.shown())
+            resources.openLaunchpad({ sessionId });
+        });
+      }
+      if (overlay() || hasOpenModalSurface() || workspace()?.modalSuppressed()) return;
+      return keymap.bind(stageShortcut, () => resources.toggleStage({ sessionId }), {
+        when: 'always',
+        overFocused: true,
+      });
+    });
+  }
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
     confirmLeaveSession: (id: string, current?: () => boolean) =>
@@ -4094,6 +4181,7 @@ export function createConversationUi(
       }
       return 'loading';
     },
+    hide: () => workspace()?.hide(),
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,

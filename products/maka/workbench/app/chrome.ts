@@ -27,6 +27,7 @@ import { tr, isRtlLayout } from './locale';
 import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
 export const sidebarShortcut = platform.os === 'macos' ? 'ctrl+cmd+s' : 'ctrl+alt+s';
+export const stageShortcut = platform.os === 'macos' ? 'ctrl+cmd+j' : 'ctrl+alt+j';
 export const usableWidth = () => windowSize().width - safeArea().left - safeArea().right;
 export const isCompactViewport = () => usableWidth() < MOBILE_BREAKPOINT;
 export const sidebarRowHeight = () =>

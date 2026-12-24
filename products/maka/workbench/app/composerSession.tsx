@@ -18,7 +18,7 @@
  */
 
 import { AttachmentPicker } from 'maka/host';
-import type { JSX } from 'nsh';
+import { platform, type JSX } from 'nsh';
 import type {
   ComposerAttachments,
   ComposerIntake,
@@ -26,7 +26,7 @@ import type {
 import { projectUploadRow, type AttachmentDraft } from './attachmentDraft';
 import type { Host } from './host';
 import { immutableAsset } from './immutableAsset';
-import { C, inputTextStyle } from './ui';
+import { C, inputTextStyle, PILL, radius } from './ui';
 
 /** Keep the native upload owner and receipt lifecycle inside the session. */
 export function projectComposerAttachments(
@@ -50,6 +50,7 @@ export function projectComposerAttachments(
         {...input}
         textStyle={{ ...inputTextStyle, color: C.secondary }}
         borderColor={C.line}
+        buttonRadius={platform.idiom === 'terminal' ? radius(4) : radius(PILL)}
         onStatus={draft.status}
       />
     ),
