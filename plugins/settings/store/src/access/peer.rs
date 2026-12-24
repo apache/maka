@@ -267,6 +267,12 @@ impl ConfigurationStore {
                     .map(PeerId::as_str)
                     .collect();
                 let peers = serde_json::to_string(&peers)?;
+                tx.prepare_cached(
+                    "UPDATE host_peer_access SET host_admin = 0
+                     WHERE directory_managed = 0 AND host_admin = 1
+                       AND peer_id NOT IN (SELECT value FROM json_each(?))",
+                )?
+                .execute([&peers])?;
                 removed = tx
                     .prepare_cached(
                         "DELETE FROM host_peer_access
@@ -313,9 +319,15 @@ impl ConfigurationStore {
             let mut remove = tx.prepare_cached(
                 "DELETE FROM host_peer_access WHERE peer_id = ? AND directory_managed = 1",
             )?;
+            let mut clear_admin = tx.prepare_cached(
+                "UPDATE host_peer_access SET host_admin = 0
+                 WHERE peer_id = ? AND directory_managed = 0 AND host_admin = 1",
+            )?;
             for peer in revoked {
                 if remove.execute([peer.as_str()])? != 0 {
                     removed.push(peer);
+                } else {
+                    clear_admin.execute([peer.as_str()])?;
                 }
             }
             Ok(removed)

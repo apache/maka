@@ -228,7 +228,10 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
   const builtinInviteControl = signal(false);
 
   const joinInviteLink = signal('');
-  const joinExposeAsHost = signal(true);
+  const shareComputer = signal(true);
+  const joinExposeAsHost = () =>
+    status()?.directoryRole === 'none' &&
+    (!fleetServer() || !!fleetServer()?.serverUrl || shareComputer());
   const joinDisplayName = signal<string | null>(null);
   const joinNoMirror = signal(false);
   const joinNoConfigSync = signal(false);
@@ -722,10 +725,10 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
       joinInviteLink.set(raw);
       joinError.set('');
       const role = new URLSearchParams(raw.trim().split('?')[1] ?? '').get('role');
-      if (role === 'device' || role === 'host') joinExposeAsHost.set(role === 'host');
+      if (role === 'device' || role === 'host') shareComputer.set(role === 'host');
     },
     joinExposeAsHost,
-    setJoinExposeAsHost: joinExposeAsHost.set,
+    setJoinExposeAsHost: shareComputer.set,
     joinDisplayName: () => joinDisplayName() ?? status()?.localComputerName ?? '',
     setJoinDisplayName: (value: string) => joinDisplayName.set(value),
     joinNoMirror,
@@ -752,9 +755,7 @@ export function createRemoteAccessSettings(host: ApplicationHost) {
           invitation: joinInviteLink().trim(),
           serverUrl: usingCode() ? joinUrl().trim() : null,
           certSha256: usingCode() ? joinPin().trim() || null : null,
-          exposeAsHost:
-            status()?.directoryRole === 'none' &&
-            (!fleetServer() || !!fleetServer()?.serverUrl || joinExposeAsHost()),
+          exposeAsHost: joinExposeAsHost(),
           displayName: joinDisplayName()?.trim() || status()?.localComputerName,
           noMirror: joinNoMirror(),
           noConfigSync: joinNoConfigSync(),

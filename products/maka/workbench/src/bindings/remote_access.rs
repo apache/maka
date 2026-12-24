@@ -201,7 +201,7 @@ pub(super) async fn update_builtin_server(
             Response::BuiltinServerUpdated(value) => value?,
             _ => return Err("unexpected built-in server response".into()),
         };
-        if !client.is_local_owner().await {
+        if !owner.is_desktop_local_host().await {
             return to_value(status).map_err(|error| error.to_string());
         }
         // Always drop any prior ephemeral attachment when the built-in server configuration
@@ -254,14 +254,14 @@ pub(super) async fn join_maka_server(
                 .map_err(|error| error.to_string())?,
         };
         enrollment.allow_insecure_http = parsed.allow_insecure_http;
-        let local = owner.client().is_local_owner().await;
-        let has_fleet = local && owner.fleet.server_status().await?.server_url.is_some();
+        let desktop = owner.is_desktop_local_host().await;
+        let has_fleet = desktop && owner.fleet.server_status().await?.server_url.is_some();
         if parsed.expose_as_host {
             let trust = match enrollment.cert_sha256.as_deref() {
                 Some(pin) => ServerTrust::LeafSha256(decode_sha256_pin(pin)?),
                 None => ServerTrust::System,
             };
-            let companion_device = if !local || has_fleet {
+            let companion_device = if !desktop || has_fleet {
                 None
             } else {
                 Some(
@@ -292,7 +292,7 @@ pub(super) async fn join_maka_server(
                 Response::ServerJoined(value) => value?,
                 _ => return Err("unexpected Maka Server join response".into()),
             };
-            if let Some(device_token) = joined.device_token {
+            if desktop && let Some(device_token) = joined.device_token {
                 owner
                     .fleet
                     .adopt_server_membership(
@@ -305,15 +305,15 @@ pub(super) async fn join_maka_server(
                     .await?;
             }
         } else {
-            if !local {
-                return Err("Device enrollment requires a local client".into());
+            if !desktop {
+                return Err("Device enrollment requires the primary desktop Host".into());
             }
             if has_fleet {
                 return Err("Desktop is already connected to a Maka Server".into());
             }
             owner.fleet.enroll_server(enrollment).await?;
         }
-        if local {
+        if desktop {
             let _ = owner.fleet.refresh_directory().await;
         }
         Ok(())
@@ -333,7 +333,7 @@ pub(super) async fn leave_maka_server(
                 Response::ServerLeft(value) => value,
                 _ => Err("unexpected Maka Server leave response".into()),
             },
-            "fleet" if owner.client().is_local_owner().await => owner.fleet.leave_server().await,
+            "fleet" if owner.is_desktop_local_host().await => owner.fleet.leave_server().await,
             _ => Err(format!("invalid Maka Server role: {role}")),
         }
     })
@@ -412,7 +412,7 @@ pub(super) async fn control(
         match response {
             Response::RemoteAccessStatus(value) => to_value(DesktopRemoteAccessStatus {
                 status: value?,
-                fleet: if owner.client().is_local_owner().await {
+                fleet: if owner.is_desktop_local_host().await {
                     Some(owner.fleet.server_status().await?)
                 } else {
                     None

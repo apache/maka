@@ -767,19 +767,22 @@ function Computers({ owner }: Props) {
                       }
                     />
                     <If when={device().canSetAdmin}>
-                      <SettingsSwitch
-                        label={device().name + ' · ' + tr('Admin')}
-                        checked={device().hostAdmin}
-                        disabled={owner.serverDeviceAccessBusy() || !!owner.loadError()}
-                        onPress={() =>
-                          void owner.setServerDeviceAccess(
-                            roster().rosterId,
-                            device().peerId,
-                            'admin',
-                            !device().hostAdmin,
-                          )
-                        }
-                      />
+                      <View style={{ paddingLeft: 24 }}>
+                        <SettingsSwitch
+                          label={tr('Admin')}
+                          accessibilityLabel={device().name + ' · ' + tr('Admin')}
+                          checked={device().hostAdmin}
+                          disabled={owner.serverDeviceAccessBusy() || !!owner.loadError()}
+                          onPress={() =>
+                            void owner.setServerDeviceAccess(
+                              roster().rosterId,
+                              device().peerId,
+                              'admin',
+                              !device().hostAdmin,
+                            )
+                          }
+                        />
+                      </View>
                     </If>
                   </>
                 )}
@@ -939,7 +942,7 @@ function Join({ owner }: Props) {
               disabled={owner.joinBusy()}
               change={owner.setJoinDisplayName}
             />
-            <If when={!hostOnly() && (hasFleet() || owner.joinExposeAsHost())}>
+            <If when={owner.joinExposeAsHost()}>
               <SettingsSwitch
                 label={tr('Mirror local conversations')}
                 checked={!owner.joinNoMirror()}

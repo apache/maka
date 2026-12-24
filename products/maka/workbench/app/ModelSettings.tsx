@@ -207,27 +207,36 @@ export function ModelSettings(props: {
           sameValue(tool.instance.instance, item.instance.instance),
       );
   const management = signal<boolean | null>(null);
-  if (
-    runtime
-      .settings()
-      .some(
-        (item) =>
-          item.id === 'remote-access' && sameValue(item.instance.instance, props.context.instance),
-      )
-  ) {
+  effect(() => {
+    management.set(null);
+    if (!runtime.ready()) return;
+    if (
+      !runtime
+        .settings()
+        .some(
+          (item) =>
+            item.id === 'remote-access' &&
+            sameValue(item.instance.instance, props.context.instance),
+        )
+    ) {
+      management.set(false);
+      return;
+    }
+    let current = true;
     void props.canManageHost().then(
       (allowed) => {
-        if (alive) management.set(allowed);
+        if (current) management.set(allowed);
       },
       (error) => {
-        if (!alive) return;
+        if (!current) return;
         management.set(false);
-        operations.error.set(String(error));
+        console.warn('Could not check Host management permission:', error);
       },
     );
-  } else {
-    management.set(false);
-  }
+    return () => {
+      current = false;
+    };
+  });
   const pages = computed(() => {
     const localTarget = props.input.isLocalTarget?.() ?? true;
     const shown = runtime
