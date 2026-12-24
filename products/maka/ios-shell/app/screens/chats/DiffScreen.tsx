@@ -18,11 +18,13 @@
  */
 
 import {
+  announce,
   computed,
   effect,
   keymap,
   reduceMotion,
   safeAreaInsets,
+  screenReaderEnabled,
   signal,
   Text,
   View,
@@ -90,6 +92,17 @@ export function DiffScreen(props: {
     const insets = safeAreaInsets();
     const diffScroll = signal<DiffViewRef | undefined>(undefined);
     const copy = createTextCopy();
+    function rangeValue(range: Selection) {
+      const line = lines().label(range);
+      const text = lines().headText(range);
+      return range.side === 'old'
+        ? tr('Original, {line}: {text}', { line, text })
+        : tr('Updated, {line}: {text}', { line, text });
+    }
+    function copySelection() {
+      const range = selected();
+      if (range) void copy(lines().snippet(range), tr('Copied'));
+    }
     function move(delta: -1 | 1, extend: boolean) {
       const next = lines().move(selected(), delta, extend);
       if (!next) return;
@@ -98,6 +111,7 @@ export function DiffScreen(props: {
       const view = diffScroll();
       view?.setSelectedLines({ side, start, end });
       view?.revealLine(side, lines().revealLine(next), { path: props.file.path, animated: false });
+      if (screenReaderEnabled()) announce(rangeValue(next));
     }
     effect(() => {
       if (!props.canQuote || !props.active()) return;
@@ -116,10 +130,7 @@ export function DiffScreen(props: {
       if (!props.canQuote || !props.active() || !hasSelection()) return;
       return keymap.bind(
         {
-          'mod+c': () => {
-            const range = selected();
-            if (range) void copy(lines().snippet(range), tr('Copied'));
-          },
+          'mod+c': copySelection,
           'mod+enter': () => {
             const range = selected();
             if (range) quoteAndReturn(range);
@@ -128,9 +139,40 @@ export function DiffScreen(props: {
         { when: 'notEditing' },
       );
     });
+    const extendLabel = (delta: -1 | 1) =>
+      delta < 0 ? tr('Extend selection up') : tr('Extend selection down');
+    function lineActions() {
+      if (!props.canQuote || !props.active() || !lines().defaultQuote) return [];
+      const range = selected();
+      if (!range)
+        return [{ name: 'first', label: tr('Select first line'), run: () => move(1, false) }];
+      const actions = [];
+      for (const delta of [-1, 1] as const) {
+        if (lines().move(range, delta, false))
+          actions.push({
+            name: delta < 0 ? 'previous' : 'next',
+            label: delta < 0 ? tr('Previous line') : tr('Next line'),
+            run: () => move(delta, false),
+          });
+        if (lines().move(range, delta, true))
+          actions.push({
+            name: delta < 0 ? 'extendUp' : 'extendDown',
+            label: extendLabel(delta),
+            run: () => move(delta, true),
+          });
+      }
+      actions.push({ name: 'copy', label: tr('Copy'), run: copySelection });
+      if (!limitReached())
+        actions.push({
+          name: 'quote',
+          label: tr('Quote line to chat'),
+          run: () => quoteAndReturn(range),
+        });
+      return actions;
+    }
     const extendButton = (delta: -1 | 1) => (
       <Button
-        accessibilityLabel={delta < 0 ? tr('Extend selection up') : tr('Extend selection down')}
+        accessibilityLabel={extendLabel(delta)}
         disabled={!lines().move(selected(), delta, true)}
         style={{
           width: spacing.rowMinHeight,
@@ -223,6 +265,16 @@ export function DiffScreen(props: {
               }}
             >
               <Text
+                role="header"
+                accessibilityLabel={tr('Diff: {path}', { path: props.file.path })}
+                accessibilityState={{ selected: hasSelection() }}
+                accessibilityValue={selected() ? { text: rangeValue(selected()!) } : undefined}
+                accessibilityActions={lineActions().map(({ name, label }) => ({ name, label }))}
+                onAccessibilityAction={({ actionName }) =>
+                  lineActions()
+                    .find((action) => action.name === actionName)
+                    ?.run()
+                }
                 style={{
                   ...type.mono,
                   fontSize: 12,
