@@ -493,6 +493,8 @@ pub struct ViewProps {
     /// tree for focus, keys, hit testing and accessibility.
     #[doc(hidden)]
     pub beyond_root: bool,
+    #[doc(hidden)]
+    pub overlay_closing: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its

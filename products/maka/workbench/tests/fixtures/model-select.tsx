@@ -88,6 +88,8 @@ mount(() => {
   const managed = signal(0);
   let serial = 0;
   let catalog = CHOICES;
+  const policy = signal(CHOICES);
+  let holdRefresh = false;
   let publication = 0;
   let refreshing = true;
   let watchFailed = false;
@@ -95,6 +97,7 @@ mount(() => {
   cleanup(
     events.on('fixture.publish', (value: any) => {
       if (value.choices) catalog = value.choices;
+      holdRefresh = value.holdRefresh ?? false;
       refreshing = value.refreshing ?? false;
       watchFailed = value.watchFailed ?? false;
       publication += 1;
@@ -127,7 +130,7 @@ mount(() => {
   const details = (): ModelDetails => {
     const current = backend();
     if (!current) return { kind: 'unavailable', message: message('Choose model') };
-    const found = catalog.find((item) => selectionForChoice(current, item));
+    const found = policy().find((item) => selectionForChoice(current, item));
     return found
       ? { kind: 'ready', choice: found }
       : {
@@ -201,7 +204,18 @@ mount(() => {
             sessionId: 's1',
             backend,
             modelDetails: details,
-            refreshModel: async () => {},
+            refreshModel: async () => {
+              if (holdRefresh) {
+                holdRefresh = false;
+                await new Promise<void>((resolve) => {
+                  const unsubscribe = events.on('fixture.resolveRefresh', () => {
+                    unsubscribe();
+                    resolve();
+                  });
+                });
+              }
+              policy.set(catalog);
+            },
           }}
           instance={instance}
           current={() => true}

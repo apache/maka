@@ -131,6 +131,10 @@ export function ModelSelect(props: {
 }) {
   const owner = props.owner;
   let menu: ModelMenuHandle | null = null;
+  const mountedInstance = () => {
+    const instance = props.instance() ?? menu?.instance;
+    return instance === undefined ? [] : [instance];
+  };
   const changed = computed(() => {
     const instance = props.instance();
     return ({ open: next, reason }: { open: boolean; reason: string }) => {
@@ -248,10 +252,7 @@ export function ModelSelect(props: {
       <If when={props.running?.()}>
         <Text style={noteStyle()}>{tr('Model for queued and future messages')}</Text>
       </If>
-      <Each
-        of={props.instance() === null ? [] : [props.instance()!]}
-        key={(instance: number) => instance}
-      >
+      <Each of={mountedInstance()} key={(instance: number) => instance}>
         {(opening) => {
           const instance = opening();
           return (
@@ -381,7 +382,7 @@ function ModelMenu(props: {
   };
 
   effect(() => {
-    if (!searchFocused() && drillView() === null) return;
+    if (!props.current() || (!searchFocused() && drillView() === null)) return;
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('enter', activate, { when: 'always' }));
@@ -396,7 +397,7 @@ function ModelMenu(props: {
       query().length === 0 &&
       cascadeOpen() === null &&
       navEntries()[index()]?.kind === 'group';
-    if (!canOpenSub) return;
+    if (!props.current() || !canOpenSub) return;
     cleanup(
       keymap.bind(
         'right',
@@ -414,7 +415,7 @@ function ModelMenu(props: {
   effect(() => {
     const canCloseSub =
       drillView() !== null || (searchFocused() && query().length === 0 && cascadeOpen() !== null);
-    if (!canCloseSub) return;
+    if (!props.current() || !canCloseSub) return;
     cleanup(
       keymap.bind(
         'left',
@@ -444,11 +445,17 @@ function ModelMenu(props: {
     if (!valid(cascadeOpen())) openCascade(null);
     if (!valid(drillView())) openDrill(null);
   });
-  cleanup(() => {
-    alive = false;
-    generation += 1;
+  const stopWatching = () => {
     clearHoverTimer();
     void subscription?.close();
+    subscription = null;
+  };
+  effect(() => {
+    if (!props.current()) stopWatching();
+  });
+  cleanup(() => {
+    alive = false;
+    stopWatching();
   });
 
   const active = () => alive && props.current();
@@ -1491,7 +1498,7 @@ function ModelMenu(props: {
                     >
                       <If when={useCascade()} else={triggerRow()}>
                         <Popover
-                          open={isOpen()}
+                          open={props.current() && isOpen()}
                           onOpenChange={({ open: next, reason }) => {
                             if (!next && reason === 'cancel' && isOpen()) openCascade(null);
                           }}
@@ -1580,7 +1587,7 @@ function ModelMenu(props: {
             return (
               <If when={useCascade() && hasEffortControls()} else={effortRow()}>
                 <Popover
-                  open={isOpen()}
+                  open={props.current() && isOpen()}
                   onOpenChange={({ open: next, reason }) => {
                     if (!next && reason === 'cancel' && isOpen()) openCascade(null);
                   }}
@@ -1645,7 +1652,7 @@ function ModelMenu(props: {
             return (
               <If when={useCascade()} else={speedRow()}>
                 <Popover
-                  open={isOpen()}
+                  open={props.current() && isOpen()}
                   onOpenChange={({ open: next, reason }) => {
                     if (!next && reason === 'cancel' && isOpen()) openCascade(null);
                   }}
