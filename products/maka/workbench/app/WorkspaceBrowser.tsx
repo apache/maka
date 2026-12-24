@@ -75,6 +75,7 @@ import {
   menuRowStyle,
   raisedControlStyle,
   segmentedThumbStyle,
+  sidebarLabelStyle,
   sidebarSelectedRowStyle,
   sidebarSelectedUsesSheet,
   stateLayer,
@@ -172,6 +173,7 @@ import { sessionStatusCaption } from './sessionStatus';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   ownTitleBar,
+  PANEL_INSET,
   sidebarIconSize,
   sidebarRowHeight,
   TITLE_BAR_HEIGHT,
@@ -405,7 +407,7 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
-    fontSize: fontSizes.secondary,
+    ...sidebarLabelStyle,
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
     fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
@@ -1633,6 +1635,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         backgroundColor: C.chrome,
         padding: sidebarPadding,
         paddingTop: sidebarTopInset(),
+        paddingBottom: platform.idiom === 'terminal' ? sidebarPadding : PANEL_INSET,
         gap: 8,
       }}
     >
@@ -1718,7 +1721,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <Icon name="squarePen" size={sidebarIconSize()} color={C.secondary} />
           <Text
             style={[
-              { color: navText(), fontSize: fontSizes.secondary, flex: 1, minWidth: 0 },
+              { ...sidebarLabelStyle, color: navText(), flex: 1, minWidth: 0 },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -1774,10 +1777,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             when={platform.idiom === 'terminal'}
             else={
               <Text
-                style={[
-                  { color: navText(), flex: 1, fontSize: fontSizes.secondary },
-                  { numberOfLines: 1 },
-                ]}
+                style={[{ ...sidebarLabelStyle, color: navText(), flex: 1 }, { numberOfLines: 1 }]}
               >
                 {tr('Search conversations')}
               </Text>
@@ -1923,7 +1923,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 >
                   <Text
                     style={[
-                      { color: navText(), fontSize: fontSizes.secondary, flex: 1, minWidth: 0 },
+                      { ...sidebarLabelStyle, color: navText(), flex: 1, minWidth: 0 },
                       { numberOfLines: 1 },
                     ]}
                   >
@@ -2036,9 +2036,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="rooms" size={sidebarIconSize()} color={C.secondary} />
-            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.secondary }}>
-              {tr('Rooms')}
-            </Text>
+            <Text style={{ ...sidebarLabelStyle, color: navText(), flex: 1 }}>{tr('Rooms')}</Text>
           </Button>
         </If>
 
@@ -2109,7 +2107,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="mosaic" size={sidebarIconSize()} color={C.muted} />
-                <Text style={{ color: C.muted, flex: 1, fontSize: fontSizes.secondary }}>
+                <Text style={{ ...sidebarLabelStyle, color: C.muted, flex: 1 }}>
                   {tr('More features')}
                 </Text>
               </Button>
@@ -3014,8 +3012,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           <Text
                             style={[
                               {
-                                fontSize: fontSizes.secondary,
-                                lineHeight: 18,
+                                ...sidebarLabelStyle,
                                 fontWeight: fontWeights.medium,
                                 color: C.text,
                                 flex: 1,
@@ -3235,8 +3232,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 style={[
                                   projectRow()
                                     ? {
-                                        fontSize: fontSizes.secondary,
-                                        lineHeight: 18,
+                                        ...sidebarLabelStyle,
                                         fontWeight: fontWeights.medium,
                                         color: C.text,
                                         flex: 1,
@@ -3273,8 +3269,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             <Text
                               style={[
                                 {
-                                  fontSize: fontSizes.secondary,
-                                  lineHeight: 18,
+                                  ...sidebarLabelStyle,
                                   fontWeight: fontWeights.medium,
                                   color: C.text,
                                   flex: 1,
@@ -3913,6 +3908,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       flex: 1,
                                     }
                                   : {
+                                      ...sidebarLabelStyle,
                                       color: C.text,
                                       fontWeight: current() ? fontWeights.medium : undefined,
                                       flex: 1,
@@ -4261,9 +4257,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }
         >
           <Icon name="settings" size={sidebarIconSize()} color={C.secondary} />
-          <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
-            {tr('Settings')}
-          </Text>
+          <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>{tr('Settings')}</Text>
         </Button>
         <If when={platform.idiom !== 'terminal'}>
           <Button

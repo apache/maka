@@ -88,13 +88,17 @@ import {
   createTopChromeSidebar,
   inlineTitleBar,
   ownTitleBar,
+  panelTopInset,
   routeRootCreation,
+  sidebarIconSize,
+  sidebarRowHeight,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   sidebarShortcut,
   windowDrag,
   windowTitle,
 } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -129,6 +133,7 @@ import {
   quietActiveStyle,
   quietFocusStyle,
   radius,
+  sidebarLabelStyle,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
@@ -3494,9 +3499,15 @@ function App(
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      paddingHorizontal: 12,
+                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 16,
                       paddingTop:
-                        topChromeBar || (!topChromeBar && showSettingsComputerSwitcher()) ? 8 : 12,
+                        platform.idiom === 'terminal'
+                          ? 0
+                          : topChromeBar
+                            ? 0
+                            : showSettingsComputerSwitcher()
+                              ? 8
+                              : panelTopInset(),
                     }}
                   >
                     <Button
@@ -3505,17 +3516,27 @@ function App(
                       onPress={closeSettings}
                       style={{
                         ...controlStyle(),
+                        ...(platform.idiom === 'terminal'
+                          ? {
+                              minHeight: 16,
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: 0,
+                            }
+                          : {
+                              minHeight: sidebarRowHeight(),
+                              height: sidebarRowHeight(),
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: radius(CONTROL_RADIUS),
+                            }),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 8,
-                        paddingHorizontal: 8,
-                        paddingVertical: 6,
-                        borderRadius: radius(8),
                       }}
-                      focusStyle={quietFocusStyle()}
                     >
-                      <Icon name="back" color={C.secondary} />
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+                      <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
                         {tr('Back to app')}
                       </Text>
                     </Button>
@@ -3602,6 +3623,7 @@ function App(
                       opened: settingsOpened,
                       navigation: settingsNavigation,
                       close: closeSettings,
+                      sidebarWidth,
                       topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
                       isLocalTarget: () => ownerScope === 'local',
                       attach: (handle) => {

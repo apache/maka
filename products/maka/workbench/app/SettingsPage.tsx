@@ -37,6 +37,8 @@ import { Checkbox, Input, Select, Switch, Tab, Tabs } from 'nsh/base';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
+import { sidebarIconSize, sidebarRowHeight } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import { tr } from './locale';
 
 import {
@@ -1289,6 +1291,7 @@ export function SettingsSearch(props: {
   onFocus?: () => void;
   onBlur?: () => void;
   contained?: boolean;
+  sidebar?: boolean;
 }) {
   if (terminal) {
     return (
@@ -1327,8 +1330,8 @@ export function SettingsSearch(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        height: touch ? 36 : props.contained ? 28 : 30,
-        paddingHorizontal: 10,
+        height: props.sidebar ? sidebarRowHeight() : touch ? 36 : props.contained ? 28 : 30,
+        paddingHorizontal: props.sidebar ? 8 : 10,
         backgroundColor: focused()
           ? C.background
           : props.contained
@@ -1336,13 +1339,17 @@ export function SettingsSearch(props: {
             : C.surface,
         borderWidth: lineWidth(),
         borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
-        borderRadius: inputBorderRadius(),
+        borderRadius: props.sidebar ? radius(CONTROL_RADIUS) : inputBorderRadius(),
         ...controlShadow(),
         ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
     >
-      <Icon name="search" size={14} color={focused() ? C.text : C.muted} />
+      <Icon
+        name="search"
+        size={props.sidebar ? sidebarIconSize() : 14}
+        color={focused() ? C.text : C.muted}
+      />
       <Input
         ref={(node) => {
           input = node;

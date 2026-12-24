@@ -21,8 +21,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import './settingsTestHost.mjs';
 
-const { DEFAULT_SETTINGS_PAGE_ORDER, sortSettingsPages } = await import(
+const { DEFAULT_SETTINGS_PAGE_ORDER, groupSettingsPages, sortSettingsPages } = await import(
   '../app/settingsPageOrder.ts'
+);
+const { quickToolsSettings } = await import(
+  '../../../../packages/plugin-sdk/src/workbench-views.ts'
 );
 const { default: settingsPackage } = await import(
   '../../../../plugins/settings/settings/package.ts'
@@ -93,4 +96,63 @@ test('sorting leaves its input untouched', () => {
   const pages = Object.freeze([page('storage'), page('general')]);
   assert.deepEqual(ids(sortSettingsPages(pages, owner)), ['general', 'storage']);
   assert.deepEqual(ids(pages), ['storage', 'general']);
+});
+
+test('grouping places built-in pages, Quick tools, and plugin pages in their expected groups', () => {
+  const pages = [
+    page('remote-access'),
+    page(quickToolsSettings, ['maka', 'quick-tools']),
+    page('general', ['plugin-b']),
+    page('connections'),
+    page('general'),
+    page('storage'),
+    page('channels'),
+    page('zeta', ['plugin-a']),
+  ];
+  const groups = groupSettingsPages(pages, owner, quickToolsSettings);
+  assert.deepEqual(
+    groups.map((group) => ({ id: group.id, items: group.items })),
+    [
+      {
+        id: 'application',
+        items: [
+          page('general'),
+          page(quickToolsSettings, ['maka', 'quick-tools']),
+          page('storage'),
+        ],
+      },
+      {
+        id: 'agent',
+        items: [page('connections')],
+      },
+      {
+        id: 'connections',
+        items: [
+          page('channels'),
+          page('remote-access'),
+          page('general', ['plugin-b']),
+          page('zeta', ['plugin-a']),
+        ],
+      },
+    ],
+  );
+});
+
+test('grouping places Quick tools first in Application when General is absent', () => {
+  const pages = [page('storage'), page(quickToolsSettings, ['maka', 'quick-tools'])];
+  const groups = groupSettingsPages(pages, owner, quickToolsSettings);
+  assert.deepEqual(groups, [
+    {
+      id: 'application',
+      items: [page(quickToolsSettings, ['maka', 'quick-tools']), page('storage')],
+    },
+  ]);
+});
+
+test('grouping omits empty groups', () => {
+  const groups = groupSettingsPages([page('connections')], owner, quickToolsSettings);
+  assert.deepEqual(
+    groups.map((group) => group.id),
+    ['agent'],
+  );
 });
