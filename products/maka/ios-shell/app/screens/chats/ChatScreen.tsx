@@ -3043,7 +3043,11 @@ export function ChatScreen(
   const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
-        chatUnobstructed() && !dictation.active() && !composing() && !suggestions.visible(),
+        chatUnobstructed() &&
+        !computer() &&
+        !dictation.active() &&
+        !composing() &&
+        !suggestions.visible(),
       covered: props.covered,
       room: ctrl.isRoom()
         ? { pluginSpaceActive: roomSpace.pluginSpaceActive(), spacesOpen: roomSpace.spacesOpen() }

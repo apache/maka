@@ -71,6 +71,17 @@ impl KeymapState {
     }
 }
 
+fn is_text_input(responder: &objc2_ui_kit::UIResponder) -> bool {
+    // Selectable text accepts key input without being an editor.
+    <dyn objc2_ui_kit::UIKeyInput>::protocol().is_some_and(|p| responder.class().conforms_to(p))
+        && responder
+            .downcast_ref::<crate::native_view::NshView>()
+            .is_none()
+        && responder
+            .downcast_ref::<crate::selectable_view::AreaResponder>()
+            .is_none()
+}
+
 // UIKit can invoke a menu item after the focus or the mounted table changed.
 // Resolve both discovery and activation against the same live winners.
 fn shortcuts(
@@ -88,9 +99,7 @@ fn shortcuts(
     if responder.as_deref().is_some_and(crate::input::is_composing) {
         return;
     }
-    let editing = responder.is_some_and(|r| {
-        <dyn objc2_ui_kit::UIKeyInput>::protocol().is_some_and(|p| r.class().conforms_to(p))
-    });
+    let editing = responder.as_deref().is_some_and(|r| is_text_input(r));
     for (id, title) in table.titles() {
         let Some(binding) = table.bindings().iter().find(|b| b.id == *id) else {
             continue;
@@ -101,6 +110,7 @@ fn shortcuts(
         if !m.cmd
             || m.ctrl
             || m.alt
+            || (cfg!(feature = "dev") && stroke.reloads(nsh_core::platform::Os::Ios))
             || binding.repeat
             || table.find_at(ROOT_ID, stroke, editing, false, false) != KeyMatch::Fire(*id)
         {
@@ -505,14 +515,7 @@ pub(crate) fn root_began(target: &EventTarget, presses: &NSSet<UIPress>) -> bool
         {
             return false;
         }
-        Some(r) => {
-            let text = <dyn objc2_ui_kit::UIKeyInput>::protocol()
-                .is_some_and(|p| r.class().conforms_to(p));
-            // The app's own texts take keys only to select (`TextView`).
-            text && r.downcast_ref::<crate::native_view::NshView>().is_none()
-                && r.downcast_ref::<crate::selectable_view::AreaResponder>()
-                    .is_none()
-        }
+        Some(r) => is_text_input(r),
         None => false,
     };
     began(target, presses, editing, false)
