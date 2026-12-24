@@ -77,6 +77,8 @@ import {
   fontSizes,
   fontWeights,
   sectionHeaderTextStyle,
+  ViewSegmentGroup,
+  ViewSegment,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -1003,7 +1005,15 @@ const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   ...controlShadow(),
 });
 
-/** Two or three short choices shown side by side; each is a button named by its title. */
+export const settingsSegmentStyle = () =>
+  ({
+    ...controlStyle(),
+    ...(terminal ? {} : { minHeight: 28, paddingVertical: 4 }),
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    flexShrink: 0,
+  }) as const;
+
 export function SettingsSegmented(props: {
   label: string;
   description?: string;
@@ -1017,29 +1027,26 @@ export function SettingsSegmented(props: {
       label={props.label}
       description={props.description}
       trailing={
-        <View
+        <ViewSegmentGroup
+          accessibilityLabel={props.label}
           style={{
-            flexDirection: 'row',
-            gap: terminal ? 4 : 2,
             flexShrink: 1,
-            // A well the selected choice sits in, a white key lifted from it.
-            ...(terminal
-              ? {}
-              : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
+            ...(terminal ? { gap: 4, padding: 0, backgroundColor: 'transparent' } : {}),
           }}
         >
           <Each of={props.choices} key={(choice) => choice.value}>
             {(choice) => (
-              <SettingsButton
+              <ViewSegment
                 label={choice().title}
+                style={settingsSegmentStyle()}
+                textStyle={captionTextStyle}
                 selected={choice().value === props.value}
-                tone={choice().value === props.value ? undefined : 'quiet'}
                 disabled={props.disabled || choice().disabled}
                 onPress={() => props.change(choice().value)}
               />
             )}
           </Each>
-        </View>
+        </ViewSegmentGroup>
       }
     />
   );

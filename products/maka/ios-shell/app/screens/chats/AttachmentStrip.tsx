@@ -72,6 +72,8 @@ function status(item: DraftAttachment): string {
     }
   }
   switch (item.reason) {
+    case 'memory':
+      return tr('Memory full');
     case 'too_large':
       return tr('{name} exceeds 16 MiB', { name: item.info.name });
     case 'unconfirmed':
@@ -216,6 +218,10 @@ function AttachmentRow(props: {
   const label = () => item().info.name;
   const size = () => (item().info.bytes ? sizeLabel(item().info.bytes) : '');
   const detail = () => status(item());
+  const memoryFull = () => {
+    const entry = item();
+    return entry.kind === 'failed' && entry.reason === 'memory';
+  };
   const preview = () =>
     item().video?.thumbnail ??
     (isPreviewableImage(item().info.mimeType) ? item().local?.url : undefined);
@@ -315,8 +321,14 @@ function AttachmentRow(props: {
         >
           {label()}
         </Text>
-        <Text style={{ ...type.caption, color: token('glass-foreground'), numberOfLines: 1 }}>
-          {size() ? size() + ' · ' : ''}
+        <Text
+          style={{
+            ...type.caption,
+            color: token('glass-foreground'),
+            numberOfLines: memoryFull() ? undefined : 1,
+          }}
+        >
+          {!memoryFull() && size() ? size() + ' · ' : ''}
           {detail()}
         </Text>
       </View>
