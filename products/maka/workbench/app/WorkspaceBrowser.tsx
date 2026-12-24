@@ -66,6 +66,7 @@ import {
   controlDisabledStyle,
   floatingStyle,
   ink,
+  controlWellRadius,
   lineWidth,
   PILL,
   quietFocusStyle,
@@ -73,6 +74,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   raisedControlStyle,
+  segmentedThumbStyle,
   sidebarSelectedRowStyle,
   sidebarSelectedUsesSheet,
   stateLayer,
@@ -337,13 +339,13 @@ function ConversationSortSwitch(props: {
         minHeight: 24,
         padding: 2,
         gap: 2,
-        borderRadius: radius(PILL),
+        borderRadius: controlWellRadius(radius(PILL), 2),
         backgroundColor: ink(0.055),
       }}
       indicatorStyle={{
         top: 2,
         bottom: 2,
-        ...raisedControlStyle(),
+        ...segmentedThumbStyle(),
         borderRadius: radius(PILL),
       }}
     >

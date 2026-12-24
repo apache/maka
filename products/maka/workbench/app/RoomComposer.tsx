@@ -1586,7 +1586,7 @@ export function RoomComposer(props: {
                 disabled={!ready() || busy() || pending() !== null}
                 style={{
                   ...composerIconSlot,
-                  borderRadius: radius(6),
+                  borderRadius: radius(PILL),
                 }}
                 focusVisibleStyle={controlFocusStyle()}
               >
@@ -1600,7 +1600,7 @@ export function RoomComposer(props: {
               disabled={!ready() || busy() || pending() !== null}
               style={{
                 ...composerIconSlot,
-                borderRadius: radius(6),
+                borderRadius: radius(PILL),
                 backgroundColor: choosing() ? stateLayer('selected') : 'transparent',
               }}
               focusVisibleStyle={controlFocusStyle()}
@@ -1628,7 +1628,7 @@ export function RoomComposer(props: {
                   gap: 4,
                   height: isTouchIdiom() ? 34 : 26,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  borderRadius: radius(PILL),
                   backgroundColor: delivery() === 'queue' ? stateLayer('selected') : 'transparent',
                 }}
                 focusVisibleStyle={controlFocusStyle()}

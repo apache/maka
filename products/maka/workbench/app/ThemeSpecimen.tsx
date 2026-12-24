@@ -20,7 +20,7 @@
 import { Text, View } from 'nsh';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-import { darkBackground, lookChoice, type Look } from './look';
+import { controlWellRadius, darkBackground, lookChoice, type Look } from './look';
 import {
   codeTextStyle,
   fontSizes,
@@ -131,8 +131,13 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
     props.look,
     props.dark,
   );
-  const { sheetElevation, floatingElevation, raisedControlStyle, sidebarSelectedRowStyle } =
-    lookDepth(props.look, props.dark);
+  const {
+    sheetElevation,
+    floatingElevation,
+    raisedControlStyle,
+    segmentedThumbStyle,
+    sidebarSelectedRowStyle,
+  } = lookDepth(props.look, props.dark);
   const high = () => {
     const value = props.look();
     return !!value && lookChoice(value, 'contrast') === 'high';
@@ -209,7 +214,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
             style={{
               flexDirection: 'row',
               padding: 2,
-              borderRadius: radius(PILL),
+              borderRadius: controlWellRadius(radius(PILL), 2),
               backgroundColor: layer('hover'),
             }}
           >
@@ -219,7 +224,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
                 alignItems: 'center',
                 paddingVertical: 2,
                 borderRadius: radius(PILL),
-                ...raisedControlStyle(),
+                ...segmentedThumbStyle(),
               }}
             >
               {label(tr('Chat'), C.text)}

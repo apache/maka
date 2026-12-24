@@ -546,6 +546,11 @@ export const lookRadius = (look: Look, n: number) => {
   if (n >= PILL) return lookChoice(look, 'control-shape') === 'rounded' ? r : PILL;
   return scaledRadius(n, r);
 };
+/** Concentric outer well radius wrapping controls of `controlRadius` with `padding: inset`.
+ * Preserves `PILL` for pill looks, keeps `0` square for sharp looks, and adds `inset` for
+ * rounded-rectangle looks so `r_outer - r_inner === inset`. */
+export const controlWellRadius = (controlRadius: number, inset = 2) =>
+  controlRadius >= PILL ? PILL : controlRadius === 0 ? 0 : controlRadius + inset;
 
 /** The look's shadow in one appearance as CSS, its offsets and blur times `scale`; null for none. */
 export function lookShadow(value: Look, dark: boolean, scale = 1): string | null {

@@ -36,6 +36,7 @@ registerHooks({
 const {
   PILL,
   contrast,
+  controlWellRadius,
   defaultRuntimePalette,
   lookChoice,
   lookIds,
@@ -140,5 +141,33 @@ test('rounded control-shape is scoped to default preset without flipping pill pr
   for (const id of ['mono', 'morandi', 'contrast']) {
     assert.equal(lookChoice(presetLooks[id], 'control-shape'), 'pill', `${id} preserves pill`);
     assert.equal(lookRadius(presetLooks[id], PILL), PILL, `${id} radius stays pill`);
+  }
+});
+
+test('controlWellRadius keeps segmented wells concentric across rounded, pill, and sharp looks', () => {
+  const defaultControl = lookRadius(presetLooks.default, PILL);
+  assert.equal(controlWellRadius(defaultControl, 2), 10);
+  assert.equal(controlWellRadius(defaultControl, 3), 11);
+
+  for (const id of ['paper', 'blueprint']) {
+    assert.equal(controlWellRadius(lookRadius(presetLooks[id], PILL), 2), 4, id);
+  }
+  assert.equal(controlWellRadius(lookRadius(presetLooks.brutalist, PILL), 2), 8);
+
+  for (const id of ['bauhaus', 'terminal']) {
+    const sharpControl = lookRadius(presetLooks[id], PILL);
+    assert.equal(sharpControl, 0, id);
+    assert.equal(controlWellRadius(sharpControl, 2), 0, id);
+  }
+
+  const maxRounded = lookRadius(
+    withTheme(presetLooks.default, { radius: 20, 'control-shape': 'rounded' }),
+    PILL,
+  );
+  assert.equal(controlWellRadius(maxRounded, 2), 22);
+
+  for (const id of ['mono', 'morandi', 'contrast']) {
+    const pillControl = lookRadius(presetLooks[id], PILL);
+    assert.equal(controlWellRadius(pillControl, 2), PILL, `${id} well stays pill`);
   }
 });

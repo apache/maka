@@ -73,6 +73,7 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
+  controlWellRadius,
   ink,
   layered,
   PILL,
@@ -80,7 +81,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
-  raisedControlStyle,
+  segmentedThumbStyle,
   stateLayer,
   textTooltip,
   fontSizes,
@@ -668,7 +669,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               flexDirection: 'row',
               backgroundColor: ink(0.055),
               padding: 2,
-              borderRadius: radius(PILL),
+              borderRadius: controlWellRadius(radius(PILL), 2),
               gap: 2,
             }}
           >
@@ -682,7 +683,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 borderRadius: radius(PILL),
                 justifyContent: 'center',
                 backgroundColor: 'transparent',
-                ...(layout() === 'split' ? raisedControlStyle() : {}),
+                ...(layout() === 'split' ? segmentedThumbStyle() : {}),
               }}
               focusStyle={quietFocusStyle()}
             >
@@ -705,7 +706,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 borderRadius: radius(PILL),
                 justifyContent: 'center',
                 backgroundColor: 'transparent',
-                ...(layout() === 'unified' ? raisedControlStyle() : {}),
+                ...(layout() === 'unified' ? segmentedThumbStyle() : {}),
               }}
               focusStyle={quietFocusStyle()}
             >

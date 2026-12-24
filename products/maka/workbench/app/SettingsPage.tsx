@@ -47,6 +47,7 @@ import {
   controlDisabledStyle,
   controlFocusStyle,
   controlStyle,
+  controlWellRadius,
   dropdownMotionProps,
   filledActiveStyle,
   filledHoverStyle,
@@ -69,6 +70,7 @@ import {
   quietHoverStyle,
   radius,
   raisedShadow,
+  segmentedThumbStyle,
   controlShadow,
   SearchClearButton,
   sheetStyle,
@@ -1025,7 +1027,11 @@ export function SettingsSegmented(props: {
             // A well the selected choice sits in, a white key lifted from it.
             ...(terminal
               ? {}
-              : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
+              : {
+                  padding: 2,
+                  borderRadius: controlWellRadius(radius(PILL), 2),
+                  backgroundColor: ink(0.055),
+                }),
           }}
         >
           <Each of={props.choices} key={(choice) => choice.value}>
@@ -1034,6 +1040,7 @@ export function SettingsSegmented(props: {
                 label={choice().title}
                 selected={choice().value === props.value}
                 tone={choice().value === props.value ? undefined : 'quiet'}
+                style={choice().value === props.value ? segmentedThumbStyle() : undefined}
                 disabled={props.disabled || choice().disabled}
                 onPress={() => props.change(choice().value)}
               />
