@@ -73,6 +73,7 @@ pub(crate) fn register(components: &Components) {
         Rc::new(move |_| {
             Box::new(Mirror {
                 image: image_view(),
+                source: Default::default(),
                 viewers: viewers.clone(),
             })
         }),
@@ -103,8 +104,31 @@ impl FrameViews {
 }
 
 struct Mirror {
+    source: std::rc::Weak<FrameViews>,
     image: Retained<UIImageView>,
     viewers: Viewers,
+}
+
+impl Mirror {
+    fn detach(&mut self) {
+        // A replacement mirror may already own the slot during dismissal.
+        if let Some(views) = std::mem::take(&mut self.source).upgrade() {
+            let mut slot = views.mirror.borrow_mut();
+            if slot
+                .load()
+                .is_some_and(|current| std::ptr::eq(&*current, &*self.image))
+            {
+                *slot = Default::default();
+            }
+        }
+        self.image.setImage(None);
+    }
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 impl NativeComponent for Mirror {
@@ -113,7 +137,7 @@ impl NativeComponent for Mirror {
     }
 
     fn set_prop(&mut self, _: &str, value: Option<&Value>) {
-        self.image.setImage(None);
+        self.detach();
         let Some(id) = value.and_then(Value::as_u64) else {
             return;
         };
@@ -121,6 +145,7 @@ impl NativeComponent for Mirror {
         let Some(views) = viewers.get(&id) else {
             return;
         };
+        self.source = Rc::downgrade(views);
         if let Some(old) = views.mirror.replace((&self.image).into()).load() {
             old.setImage(None);
         }

@@ -2169,7 +2169,7 @@ mod tests {
             if expect_image {
                 assert!(event.uris.is_empty());
                 assert_eq!(event.files.len(), 1);
-                assert_eq!(event.files[0].data, bytes);
+                assert_eq!(event.files[0].data.bytes(), bytes);
             } else {
                 assert_eq!(event.uris, [uri.unwrap()]);
                 assert!(event.files.is_empty());
@@ -2272,7 +2272,7 @@ mod tests {
         ]));
         assert!(fallback.uris.is_empty());
         assert_eq!(fallback.files.len(), 1);
-        assert_eq!(fallback.files[0].data, b"inline");
+        assert_eq!(fallback.files[0].data.bytes(), b"inline");
 
         let icon_only = pasted(&board_of(&[
             ("public.file-url", missing_uri.as_bytes()),

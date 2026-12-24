@@ -83,3 +83,21 @@ test('folded work on a prompt keeps a subsequent failure out of the reply text',
   assert.deepEqual(turns[1].failures, [failure]);
   assert.deepEqual(turns[1].bodies, []);
 });
+
+test('Baka publications follow the last live segment once, without moving reply details', () => {
+  const imported = row('imported', '1');
+  Object.assign(imported.first, {
+    position: { kind: 'imported' },
+    importedTurn: '1',
+  });
+  const turns = groupHistoryTurns(
+    [row('before', '1'), row('steer', '1', 'user'), row('after', '1'), imported],
+    new Map([['1', [{ key: 'bot/7/3', text: 'Published' }]]]),
+  );
+  assert.deepEqual(
+    turns.map(({ key }) => key),
+    ['before', 'steer', 'after', 'bot/7/3', 'imported'],
+  );
+  assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
+  assert.equal(turns[3].botText, 'Published');
+});

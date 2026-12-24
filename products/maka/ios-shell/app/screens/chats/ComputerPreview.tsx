@@ -404,7 +404,18 @@ function Viewer(props: { source: Source }) {
             style={{ flex: 1, pointerEvents: 'none' }}
           />
           <If when={status() === 'waiting'}>
-            <View style={{ position: 'absolute', top: '50%', alignSelf: 'center' }}>
+            <View
+              style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                left: 0,
+                right: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+                pointerEvents: 'none',
+              }}
+            >
               <Text style={{ ...type.footnote, color: token('image-viewer-muted') }}>
                 {tr('Loading…')}
               </Text>

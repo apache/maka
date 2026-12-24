@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { dailyNoteIdForDate } from '../../../shared/dailyNote.ts';
 import type { WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   computeIncomingDiffHighlights,
@@ -36,6 +37,23 @@ export interface WorkspaceMarkdownFileTarget {
 export type DocTarget =
   | { readonly kind: 'personal'; readonly id: string }
   | { readonly kind: 'workspace'; readonly target: WorkspaceMarkdownFileTarget };
+
+export function renamedNoteId(id: string, title: string): string | null {
+  const prefix = id.slice(0, id.lastIndexOf('/') + 1);
+  const leaf = id.slice(prefix.length);
+  if (/^\d{4}-\d\d-\d\d$/.test(leaf) && id === dailyNoteIdForDate(leaf)) return id;
+  const clean = title.replace(/[/\\:<>"|?*\p{Cc}]+/gu, '-').replace(/^[.\s]+|[.\s]+$/g, '');
+  const encoder = new TextEncoder();
+  let remaining = Math.min(128, 512 - encoder.encode(prefix).length);
+  let name = '';
+  for (const ch of clean) {
+    remaining -= encoder.encode(ch).length;
+    if (remaining < 0) break;
+    name += ch;
+  }
+  name = name.replace(/[.\s]+$/g, '');
+  return name ? prefix + name : null;
+}
 
 export function docKeyOf(target: DocTarget): string {
   if (target.kind === 'personal') return `personal:${target.id}`;
@@ -69,6 +87,7 @@ export interface DraftVault {
   getTab(tabKey: string): RememberedTabEntry | undefined;
   setTab(tabKey: string, entry: RememberedTabEntry): void;
   deleteTab(tabKey: string): void;
+  forgetPersonal(ids: ReadonlySet<string>): void;
   trackPendingFlush(docKey: string, promise: Promise<unknown>): void;
   awaitPendingFlush(docKey: string): Promise<void>;
   migratePersonalId(fromId: string, toId: string): void;
@@ -267,6 +286,15 @@ export function createDraftVault(): DraftVault {
     getTab,
     setTab,
     deleteTab,
+    forgetPersonal(ids) {
+      for (const [tab, entry] of rememberedTabs) {
+        if (entry.target.kind === 'personal' && ids.has(entry.target.id)) deleteTab(tab);
+      }
+      for (const id of ids) {
+        const key = docKeyOf({ kind: 'personal', id });
+        if (drafts.has(key) || pendingFlushes.has(key)) clear(key);
+      }
+    },
     trackPendingFlush,
     awaitPendingFlush,
     migratePersonalId,
@@ -998,21 +1026,25 @@ export function createNotesDocSession(options: {
     }
   };
 
+  const closeDeletedDoc = (doc: LoadedDoc) => {
+    clearSaveTimer();
+    backend.vault().clear(doc.docKey);
+    doc.stopWatch();
+    current = null;
+    pendingExternal = null;
+    editor.paintHighlights(null);
+    editor.clear();
+  };
+
   const deleteCurrentPersonal = async (): Promise<boolean> => {
     const doc = current;
     if (!doc || doc.target.kind !== 'personal') return false;
     const deletingId = doc.target.id;
     try {
       await backend.deletePersonal(deletingId);
-      backend.vault().clear(doc.docKey);
-      if (!alive || current !== doc) return true;
-      clearSaveTimer();
-      doc.stopWatch();
-      current = null;
+      if (!alive || (current && current !== doc)) return true;
+      if (current === doc) closeDeletedDoc(doc);
       openError = null;
-      pendingExternal = null;
-      editor.paintHighlights(null);
-      editor.clear();
       emit();
       // If user already started opening another doc while delete was in flight, let it finish.
       if (opening !== null) return true;
@@ -1087,27 +1119,22 @@ export function createNotesDocSession(options: {
     }
   };
 
-  const handlePersonalWatchDeleted = (id: string) => {
-    backend.vault().clear(docKeyOf({ kind: 'personal', id }));
+  const handlePersonalWatchDeleted = (id: string, folder = false) => {
     if (!alive) return;
-    let changed = false;
-    if (opening?.target?.kind === 'personal' && opening.target.id === id) {
-      opening = null;
-      openError = t('This note was deleted.');
-      changed = true;
-    }
+    const removed = (target: DocTarget | null | undefined) =>
+      target?.kind === 'personal' && (folder ? target.id.startsWith(id + '/') : target.id === id);
+    const cancelled = removed(opening?.target);
+    if (cancelled) opening = null;
     const doc = current;
-    if (doc && doc.target.kind === 'personal' && doc.target.id === id) {
-      clearSaveTimer();
-      doc.stopWatch();
-      current = null;
-      pendingExternal = null;
-      openError = t('This note was deleted.');
-      editor.paintHighlights(null);
-      editor.clear();
-      changed = true;
+    const closed = doc && removed(doc.target);
+    if (closed) closeDeletedDoc(doc);
+    if (!closed && !cancelled) return;
+    openError = folder ? null : t('This note was deleted.');
+    emit();
+    if (folder && closed && !opening) {
+      const next = backend.firstPersonalId();
+      if (next) void openPersonal(next);
     }
-    if (changed) emit();
   };
 
   const resolveConflict = (acceptExternal: boolean) => {

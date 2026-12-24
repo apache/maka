@@ -70,6 +70,7 @@ import {
   fontSizes,
   fontWeights,
   ink,
+  controlWellRadius,
   inputBorderRadius,
   inputTextStyle,
   interactiveTransition,
@@ -80,6 +81,7 @@ import {
   PILL,
   radius,
   sectionHeaderTextStyle,
+  segmentedThumbStyle,
   selectedRowStyle,
   sheetStyle,
   singleLineText,
@@ -270,7 +272,7 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
         alignItems: 'center',
         gap: 2,
         padding: 2,
-        borderRadius: terminal ? radius(8) : radius(PILL),
+        borderRadius: terminal ? radius(8) : controlWellRadius(radius(PILL), 2),
         backgroundColor: terminal ? C.card : ink(0.055),
         alignSelf: 'flex-start',
       }}
@@ -289,8 +291,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
           borderRadius: terminal ? radius(6) : radius(PILL),
           flexDirection: 'row',
           alignItems: 'center',
-          backgroundColor: owner.toolFilter() === 'all' ? C.sheet : 'transparent',
-          ...(owner.toolFilter() === 'all' ? controlShadow() : {}),
+          backgroundColor: 'transparent',
+          ...(owner.toolFilter() === 'all' ? segmentedThumbStyle() : {}),
         }}
       >
         <Text
@@ -323,8 +325,8 @@ export function ImportSettings(props: { readonly owner: ImportSettingsOwner }) {
                 borderRadius: terminal ? radius(6) : radius(PILL),
                 flexDirection: 'row',
                 alignItems: 'center',
-                backgroundColor: active() ? C.sheet : 'transparent',
-                ...(active() ? controlShadow() : {}),
+                backgroundColor: 'transparent',
+                ...(active() ? segmentedThumbStyle() : {}),
               }}
             >
               <Text
