@@ -98,7 +98,7 @@
     "prompt_no_delegation": "No tocas directamente archivos locales, comandos, el navegador, la red ni MCP, y aquí no puedes delegar trabajo práctico; indícalo con claridad al usuario cuando una petición lo requiera (las habilidades son solo documentación y no otorgan permisos).",
     "prompt_notes": "Las notas personales (NoteSearch / NoteRead / NotePatch) son la memoria de trabajo a largo plazo que compartes con el usuario. Consúltalas primero si se trata de acuerdos previos o proyectos en curso, o si te falta contexto{recall}. Recoge en las notas correspondientes los avances que merezca la pena conservar entre sesiones, los objetivos a largo plazo, el material de consulta frecuente y los acuerdos. Sé breve, elimina cuanto antes la información obsoleta y omite las charlas ocasionales.",
     "prompt_recall": ". Usa Recall solo si necesitas las palabras exactas de una conversación anterior",
-    "prompt_scheduled_task": "Usa ScheduledTask para programar recordatorios, seguir cambios externos o esperar eventos posteriores.",
+    "prompt_scheduled_task": "Usa ScheduledTask para programar recordatorios, seguir cambios externos o esperar eventos posteriores. A diferencia del chat principal, los scripts en segundo plano pueden usar Shell, archivos, la red y MCP para comprobar condiciones a bajo coste.",
     "modality_image": "imágenes",
     "modality_audio": "audio",
     "modality_video": "vídeo",

@@ -98,7 +98,7 @@
     "prompt_no_delegation": "You can’t directly access local files, run commands, or use the browser, the network, or MCP. You cannot delegate work here either. Tell the user when a request requires hands-on work. Skills provide instructions only and grant no permissions.",
     "prompt_notes": "Personal notes (NoteSearch / NoteRead / NotePatch) are the long-term working memory you share with the user. Check them first for past agreements, ongoing projects, or missing context{recall}. Keep the relevant notes up to date with progress worth carrying across sessions, long-term goals, frequently used references, and agreements. Keep them concise, clear out stale information promptly, and skip one-off small talk.",
     "prompt_recall": ". Use Recall only when you need the exact wording of a past conversation",
-    "prompt_scheduled_task": "Use ScheduledTask to set reminders, monitor external changes, or wait for follow-up events.",
+    "prompt_scheduled_task": "Use ScheduledTask to set reminders, monitor external changes, or wait for follow-up events. Unlike the main chat, its background scripts can use Shell, files, the network and MCP to check conditions at low cost.",
     "modality_image": "images",
     "modality_audio": "audio",
     "modality_video": "video",

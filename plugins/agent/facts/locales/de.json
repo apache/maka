@@ -98,7 +98,7 @@
     "prompt_no_delegation": "Sie greifen nicht direkt auf lokale Dateien, Befehle, den Browser, das Netzwerk oder MCP zu und können praktische Arbeit hier nicht delegieren; sagen Sie es dem Benutzer offen, wenn eine Anfrage das erfordert (Skills sind reine Dokumentation und verleihen keine Berechtigungen).",
     "prompt_notes": "Persönliche Notizen (NoteSearch / NoteRead / NotePatch) sind Ihr gemeinsames Langzeitgedächtnis für die Arbeit mit dem Nutzer. Sehen Sie bei früheren Absprachen, laufenden Projekten oder fehlendem Kontext zuerst dort nach{recall}. Halten Sie Fortschritte, die über die Sitzung hinaus wichtig sind, langfristige Ziele, häufig benötigte Unterlagen und Absprachen in den passenden Notizen fest. Fassen Sie sich kurz, entfernen Sie veraltete Einträge zeitnah und lassen Sie beiläufige Plaudereien weg.",
     "prompt_recall": ". Verwenden Sie Recall nur, wenn Sie den genauen Wortlaut eines früheren Gesprächs brauchen",
-    "prompt_scheduled_task": "Nutzen Sie ScheduledTask für Erinnerungen zu festen Zeiten, um externe Änderungen im Blick zu behalten oder auf weitere Ereignisse zu warten.",
+    "prompt_scheduled_task": "Nutzen Sie ScheduledTask für Erinnerungen zu festen Zeiten, um externe Änderungen im Blick zu behalten oder auf weitere Ereignisse zu warten. Anders als der Hauptchat können Hintergrundskripte mit Shell, Dateien, Netzwerk und MCP kostengünstig Bedingungen prüfen.",
     "modality_image": "Bilder",
     "modality_audio": "Audio",
     "modality_video": "Video",
