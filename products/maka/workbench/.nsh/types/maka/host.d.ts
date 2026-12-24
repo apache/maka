@@ -2,6 +2,10 @@
 
 import type { Bounds, ComponentHostProps, JSX, Modifiers, Size, StyleProp, TextStyle, ViewRef } from "../nsh/types";
 
+export type AttachmentDialogStaged = { kind: 'unsupported' } | { kind: 'cancelled' } | { kind: 'files'; files: StagedFile[] };
+
+export type AttachmentDialogUpload = { kind: 'unsupported' } | { kind: 'cancelled' } | { kind: 'intake'; intake: UploadIntake };
+
 export interface Choice {
   id: string;
 }
@@ -346,6 +350,7 @@ export interface AttachmentPickerProps extends ComponentHostProps {
   uploadingLabel: string;
   textStyle: StyleProp<TextStyle>;
   borderColor: string;
+  buttonRadius?: number | null;
   visible?: boolean;
   disabled?: boolean;
   onStatus?: (event: unknown) => void;
@@ -555,6 +560,8 @@ export declare class ApplicationHost {
   setRecentModel(model: unknown): Promise<unknown>;
   /** Capture attachment input before a session exists. */
   stageIntake(input: ComposerIntake): Promise<StagedIntake>;
+  /** Open the native OS file picker and stage selected files before a session exists. */
+  pickStagedAttachments(): Promise<AttachmentDialogStaged>;
   assetUri(uri: string): string;
   get restored(): unknown;
   beginUiReload(): Promise<void>;
@@ -748,6 +755,8 @@ export declare class ScopedHost {
   saveDraft(expectedRevision: number, edit: unknown): Promise<unknown>;
   /** Admit attachment input under this editor's session owner. */
   beginIntake(input: ComposerIntake): UploadIntake;
+  /** Open the native OS file picker and begin uploading selected files under this session. */
+  pickAttachments(): Promise<AttachmentDialogUpload>;
   /** Upload a file that was selected before the session was created. */
   beginStagedUpload(file: StagedFile): UploadIntake;
   /** Observe original upload receipts, including work admitted by an older view. */

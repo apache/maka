@@ -1595,6 +1595,26 @@ export function createConversationUi(
     prefills.delete(sessionId);
     submission.set({ kind: 'preparing', attempt });
   };
+  const appendPendingFiles = (files: readonly StagedFile[]) => {
+    updatePending({
+      files: [
+        ...pendingFiles(),
+        ...files.map((file) => {
+          const metadata = file.metadata() as {
+            name: string;
+            bytes: number;
+          };
+          return {
+            id: file.id,
+            name: metadata.name,
+            bytes: metadata.bytes,
+            imageUri: file.imageUri(),
+            file,
+          };
+        }),
+      ],
+    });
+  };
   const stagePending = (input: ComposerIntake, onText?: (text: string) => void) => {
     const workspace = pendingWorkspace();
     if (!workspace || pendingFileBusy() || pendingSending()) return;
@@ -1610,24 +1630,7 @@ export function createConversationUi(
         if (staged.kind === 'text') {
           if (staged.text) onText?.(staged.text);
         } else {
-          updatePending({
-            files: [
-              ...pendingFiles(),
-              ...staged.files.map((file) => {
-                const metadata = file.metadata() as {
-                  name: string;
-                  bytes: number;
-                };
-                return {
-                  id: file.id,
-                  name: metadata.name,
-                  bytes: metadata.bytes,
-                  imageUri: file.imageUri(),
-                  file,
-                };
-              }),
-            ],
-          });
+          appendPendingFiles(staged.files);
         }
         pendingPicker.set(false);
         if (selected() === null && overlay() === null && (shell()?.visible() ?? false))
@@ -1636,6 +1639,42 @@ export function createConversationUi(
       .catch((reason) => {
         if (alive && pendingWorkspace() === workspace)
           error.set(errorText(reason, 'Could not attach the file.'));
+      })
+      .finally(() => {
+        if (alive) pendingIntake.set(null);
+      });
+    pendingIntake.set(intake);
+  };
+  const pickPendingFiles = () => {
+    const workspace = pendingWorkspace();
+    const generation = pendingDraftGeneration();
+    if (!workspace || pendingFileBusy() || pendingSending()) return;
+    const stillOwns = () =>
+      alive &&
+      selected() === null &&
+      pendingWorkspace() === workspace &&
+      pendingDraftGeneration() === generation;
+    const intake = host
+      .pickStagedAttachments()
+      .then((picked) => {
+        if (!stillOwns()) {
+          if (picked.kind === 'files') {
+            for (const file of picked.files) file.dispose();
+          }
+          return;
+        }
+        if (picked.kind === 'files') {
+          appendPendingFiles(picked.files);
+          pendingPicker.set(false);
+          if (overlay() === null && (shell()?.visible() ?? false)) focusComposer();
+        } else if (picked.kind === 'unsupported') {
+          pendingPicker.set(true);
+        } else if (overlay() === null && (shell()?.visible() ?? false)) {
+          focusComposer();
+        }
+      })
+      .catch((reason) => {
+        if (stillOwns()) error.set(errorText(reason, 'Could not attach the file.'));
       })
       .finally(() => {
         if (alive) pendingIntake.set(null);
@@ -1719,7 +1758,20 @@ export function createConversationUi(
       files: pendingFiles,
       picking: pendingPicker,
       openPicker: (open: boolean) => {
-        if (owns()) pendingPicker.set(open);
+        if (!owns()) return;
+        if (!open) {
+          pendingPicker.set(false);
+          return;
+        }
+        if (
+          platform.os === 'web' ||
+          platform.idiom === 'terminal' ||
+          typeof host.pickStagedAttachments !== 'function'
+        ) {
+          pendingPicker.set(true);
+          return;
+        }
+        pickPendingFiles();
       },
       removeFile: (id: string) => {
         if (!owns() || pendingSending()) return;

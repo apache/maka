@@ -27,7 +27,7 @@ import type { AttachmentDraft } from './attachmentDraft';
 import type { Host } from './host';
 import { immutableAsset } from './immutableAsset';
 import { renderText } from './text';
-import { C, inputTextStyle } from './ui';
+import { C, inputTextStyle, PILL, radius } from './ui';
 
 /** Keep the native upload owner and receipt lifecycle inside the session. */
 export function projectComposerAttachments(
@@ -57,6 +57,7 @@ export function projectComposerAttachments(
         {...input}
         textStyle={{ ...inputTextStyle, color: C.secondary }}
         borderColor={C.line}
+        buttonRadius={radius(PILL)}
         onStatus={draft.status}
       />
     ),

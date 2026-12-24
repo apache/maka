@@ -1741,6 +1741,15 @@ impl ApplicationHost {
         drop(this);
         uploads::stage_intake(owner, input).await
     }
+
+    /// Open the native OS file picker and stage selected files before a session exists.
+    pub async fn pick_staged_attachments(
+        this: Instance<Self>,
+    ) -> Result<uploads::DialogStaged, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        uploads::pick_staged(owner).await
+    }
     pub fn asset_uri(&self, uri: String) -> Result<String, String> {
         self.client.asset_uri(uri)
     }
@@ -2929,6 +2938,13 @@ impl ScopedHost {
     /// Admit attachment input under this editor's session owner.
     pub fn begin_intake(&self, input: uploads::IntakeInput) -> Instance<uploads::UploadIntake> {
         Instance::new(uploads::UploadIntake::begin(self.scope.clone(), input))
+    }
+
+    /// Open the native OS file picker and begin uploading selected files under this session.
+    pub async fn pick_attachments(this: Instance<Self>) -> Result<uploads::DialogUpload, String> {
+        let scope = this.with(|host| host.scope.clone());
+        drop(this);
+        uploads::pick_upload(scope).await
     }
 
     /// Upload a file that was selected before the session was created.
