@@ -61,7 +61,6 @@ import {
   InsetGroup,
   ScreenHeader,
 } from '../../ui';
-import { chatDrag } from './chatDrag';
 import { fileStroke } from './fileStroke';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
@@ -122,19 +121,15 @@ export function ProjectFilesScreen(props: {
   const dirLoading = signal(false);
   const dirError = signal<string | null>(null);
 
-  const available = computed(
-    () =>
-      canQuote &&
-      props.active() &&
-      current() &&
-      !!props.fileDragScope() &&
-      !(segment() === 1 && dirError()),
+  const canSelect = computed(
+    () => canQuote && props.active() && current() && !!props.fileDragScope() && !draft().sending,
   );
+  const available = computed(() => canSelect() && !(segment() === 1 && dirError()));
   const limitReached = () => draft().quotes.length >= quoteLimit;
   const hasFiles = computed(() =>
     segment() === 0
       ? diffFiles().some((file) => file.status !== 'deleted')
-      : dirEntries().some((entry) => entry.kind !== 'directory'),
+      : dirEntries().some((entry) => entry.kind === 'file'),
   );
   const selected = signal<string[] | null>(null);
   const editing = computed(() => selected() !== null);
@@ -178,9 +173,8 @@ export function ProjectFilesScreen(props: {
 
   effect(() => {
     segment();
-    currentDir();
     props.fileDragScope();
-    available();
+    canSelect();
     cancel();
   });
 
@@ -246,6 +240,7 @@ export function ProjectFilesScreen(props: {
 
   effect(() => {
     if (segment() === 1) {
+      stroke.cancel();
       void loadDirectory(currentDir());
     }
   });
@@ -253,19 +248,19 @@ export function ProjectFilesScreen(props: {
   const changesLabel = () =>
     diffFiles().length > 0 ? tr('Changes ({count})', { count: diffFiles().length }) : tr('Changes');
 
+  const quoteFile = (path: string) => {
+    if (!available() || !appendFileQuote(rootId, sessionId, path, 1)) return;
+    hapticNotification('success');
+    showToast(tr('Quoted {path}', { path: path.split('/').at(-1)! }));
+    props.onQuotedBackToChat();
+  };
+
   const enterDir = (entry: ReturnType<typeof dirEntries>[number]) => {
     if (stroke.suppressPress() || !props.active()) return;
-    if (editing()) {
-      if (entry.kind !== 'directory') toggle(entry.displayPath);
-      return;
+    if (entry.kind === 'file') {
+      return editing() ? toggle(entry.displayPath) : quoteFile(entry.displayPath);
     }
-    if (entry.kind !== 'directory') {
-      if (!available() || !appendFileQuote(rootId, sessionId, entry.displayPath, 1)) return;
-      hapticNotification('success');
-      showToast(tr('Quoted {path}', { path: entry.displayPath.split('/').at(-1)! }));
-      props.onQuotedBackToChat();
-      return;
-    }
+    if (entry.kind !== 'directory') return;
     hapticSelection();
     dirStack.update((s) => [...s, currentDir()]);
     currentDir.set(entry.path);
@@ -285,25 +280,29 @@ export function ProjectFilesScreen(props: {
     { id: 'name', label: tr('Copy name'), icon: 'doc.on.doc' },
   ]);
   const quotedKeys = computed(() => new Set(draft().quotes.map((q) => q.sourceKey)));
-  function fileActions(path: string, selectable: boolean) {
-    const actions = editing() ? [] : copyItems().map(({ id, label }) => ({ name: id, label }));
+  function fileMenu(path: string, selectable: boolean) {
+    const actions = editing() ? [] : [...copyItems()];
     if (selectable && checked(path)) {
-      actions.push({ name: 'deselect', label: tr('Deselect file') });
+      actions.push({ id: 'deselect', label: tr('Deselect file'), icon: 'minus.circle' });
     } else if (
       selectable &&
       available() &&
       !full() &&
       !quotedKeys().has(fileQuote(path).sourceKey)
     ) {
-      actions.push({ name: 'select', label: tr('Select file') });
+      if (!editing()) actions.unshift({ id: 'quote', label: tr('Quote'), icon: 'quote.bubble' });
+      actions.push({ id: 'select', label: tr('Select file'), icon: 'checkmark.circle' });
     }
     return actions;
   }
+  function fileActions(path: string, selectable: boolean) {
+    return fileMenu(path, selectable).map(({ id, label }) => ({ name: id, label }));
+  }
   function performFileAction(path: string, selectable: boolean, id: string) {
-    if (!props.active() || !fileActions(path, selectable).some((action) => action.name === id))
-      return;
+    if (!props.active() || !fileMenu(path, selectable).some((action) => action.id === id)) return;
     if (id === 'path') void copy(clipboardFilePath(path), tr('Copied'));
     else if (id === 'name') void copy(clipboardFilePath(path.split('/').at(-1)!), tr('Copied'));
+    else if (id === 'quote') quoteFile(path);
     else toggle(path);
   }
 
@@ -332,7 +331,6 @@ export function ProjectFilesScreen(props: {
     index: number;
     path: string;
     selectable: boolean;
-    drag?: (view: ViewRef) => void;
     children?: JSX.Element;
   }) {
     const mounted = signal<ViewRef>();
@@ -349,10 +347,7 @@ export function ProjectFilesScreen(props: {
     let shownPath: string | undefined;
     return (
       <View
-        ref={(view) => {
-          row.drag?.(view);
-          mounted.set(view);
-        }}
+        ref={(view) => mounted.set(view)}
         onTouchStartCapture={(event) => stroke.prepare(row.index, event)}
         onTouchEndCapture={stroke.touchEnd}
         onTouchCancelCapture={stroke.cancel}
@@ -368,7 +363,7 @@ export function ProjectFilesScreen(props: {
         <ContextMenu
           disabled={editing()}
           title={row.path}
-          items={copyItems()}
+          items={fileMenu(row.path, row.selectable)}
           onOpen={() => {
             shownPath = row.path;
           }}
@@ -631,7 +626,6 @@ export function ProjectFilesScreen(props: {
                   title={tr('Parent directory')}
                   subtitle={currentDirName()}
                   tone="primary"
-                  disabled={editing()}
                   onPress={goUpDir}
                 />
               </InsetGroup>
@@ -670,24 +664,11 @@ export function ProjectFilesScreen(props: {
                 <Each of={dirEntries()} key={(e) => e.path}>
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
-                    const drag = chatDrag(() => {
-                      const scope = props.fileDragScope();
-                      if (scope && isFile() && available() && !editing())
-                        return {
-                          scope,
-                          key: 'file:' + entry().path,
-                          event: () => {
-                            if (props.fileDragScope() === scope && available() && !editing())
-                              props.onQuotedBackToChat();
-                          },
-                        };
-                    });
                     return (
                       <FileRow
                         index={index()}
                         path={entry().displayPath}
-                        selectable={isFile()}
-                        drag={drag}
+                        selectable={entry().kind === 'file'}
                       >
                         <GroupRow
                           leading={
@@ -719,9 +700,9 @@ export function ProjectFilesScreen(props: {
                           divider={index() < dirEntries().length - 1}
                           onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
                           disabled={
-                            editing()
-                              ? !isFile()
-                              : isFile() && canQuote && (!available() || limitReached())
+                            isFile() &&
+                            (entry().kind !== 'file' ||
+                              (!editing() && canQuote && (!available() || limitReached())))
                           }
                         />
                       </FileRow>
