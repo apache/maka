@@ -370,6 +370,40 @@ mod tests {
         nsh_testing::Headless::start(config).unwrap()
     }
 
+    #[test]
+    fn dictation_sends_only_if_the_draft_quotes_are_unchanged() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+        for add_quote in [true, false] {
+            let mut app = start_export_fixture(
+                "inline-dictation.tsx",
+                (800.0, 640.0),
+                None,
+                Environment {
+                    os: Os::MacOs,
+                    idiom: Idiom::Desktop,
+                    ..Environment::default()
+                },
+            );
+            app.wait_for("role:button[Microphone]").unwrap();
+            app.press("role:button[Microphone]").unwrap();
+            app.wait_for("role:button[Transcribe and send]").unwrap();
+            app.press("role:button[Transcribe and send]").unwrap();
+            app.wait_for("text:Transcribing…").unwrap();
+            if add_quote {
+                app.press("role:button[Add forwarded quote]").unwrap();
+            }
+            app.press("role:button[Complete transcription]").unwrap();
+            app.wait_for("role:button[Microphone]").unwrap();
+            app.wait_for("text:周五下午开会").unwrap();
+            app.wait_for(if add_quote {
+                "text:Unsent"
+            } else {
+                "text:Sent: 周五下午开会"
+            })
+            .unwrap();
+        }
+    }
+
     fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
         use nsh_core::platform::{Environment, Os};
         use std::time::{Duration, SystemTime};

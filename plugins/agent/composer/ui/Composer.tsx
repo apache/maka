@@ -935,7 +935,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   editor,
                   selection,
                   draft: () => (owner ?? local!).draft(),
-                  active: props.active,
+                  quotes: owner?.quotes,
+                  active: () => props.active() && (!owner || owner.editable()),
                   send: (text, previous) => {
                     const target = owner ?? local!;
                     if (!props.active() || (props.session() ?? pending()) !== target) return;

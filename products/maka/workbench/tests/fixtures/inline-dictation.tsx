@@ -29,13 +29,15 @@ mount(() => {
   installWorkbenchLocaleCatalog();
   const draft = signal('周五开会');
   const sent = signal('');
-  let release: (() => void) | undefined;
+  const quotes = signal<{ text: string }[]>([]);
+  let release: ((ok: boolean) => void) | undefined;
   let failed = false;
   let failNext = false;
   const state = attachDictation(
     'fixture',
     {
       draft,
+      quotes,
       send: (text) => sent.set(text),
       selection: () => ({ start: 2, end: 2 }),
       active: () => true,
@@ -62,11 +64,11 @@ mount(() => {
       cancel() {},
       async finish() {
         if (!failed) {
-          await new Promise<void>((resolve) => {
+          const ok = await new Promise<boolean>((resolve) => {
             release = resolve;
           });
           failed = true;
-          throw new Error('Offline');
+          if (!ok) throw new Error('Offline');
         }
         if (failNext) {
           failNext = false;
@@ -79,8 +81,17 @@ mount(() => {
   const retry = () => dictationRetryStatus(state);
   return (
     <View>
-      <Button accessibilityLabel="Release transcription" onPress={() => release?.()}>
+      <Button accessibilityLabel="Release transcription" onPress={() => release?.(false)}>
         <Text>Release</Text>
+      </Button>
+      <Button
+        accessibilityLabel="Add forwarded quote"
+        onPress={() => quotes.set([{ text: 'Review' }])}
+      >
+        <Text>Add quote</Text>
+      </Button>
+      <Button accessibilityLabel="Complete transcription" onPress={() => release?.(true)}>
+        <Text>Complete</Text>
       </Button>
       <Button
         accessibilityLabel="Arm failure"
