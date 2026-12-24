@@ -245,7 +245,10 @@ import { workspaceSessions } from '../../../../products/maka/workbench/app/sessi
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
-import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
+import {
+  canDockPreview,
+  isCompactViewport,
+} from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -270,6 +273,7 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
+  stageShortcut,
   floatingSidebarDialogTop,
   ownTitleBar,
   PANEL_INSET,
@@ -4064,6 +4068,33 @@ export function createConversationUi(
       owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text) === 'sent'
     );
   };
+  if (!side && platform.idiom !== 'terminal') {
+    let restored = false;
+    effect(() => {
+      const sessionId = selected();
+      if (
+        !sessionId ||
+        !workspace() ||
+        !shell()?.visible() ||
+        reloading() ||
+        automationsOpen() ||
+        (isCompactViewport() && sidebarExpanded())
+      )
+        return;
+      if (!restored) {
+        restored = true;
+        untracked(() => {
+          if (canDockPreview() && sidebarPreferences.stage.value().open && !resources.shown())
+            resources.openLaunchpad({ sessionId });
+        });
+      }
+      if (overlay() || hasOpenModalSurface() || workspace()?.modalSuppressed()) return;
+      return keymap.bind(stageShortcut, () => resources.toggleStage({ sessionId }), {
+        when: 'always',
+        overFocused: true,
+      });
+    });
+  }
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
     confirmLeaveSession: (id: string, current?: () => boolean) =>
@@ -4090,6 +4121,7 @@ export function createConversationUi(
       }
       return 'loading';
     },
+    hide: () => workspace()?.hide(),
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,

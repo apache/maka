@@ -86,6 +86,7 @@ import {
   SIDE_CARD_Z_INDEX,
   WORKBENCH_CELL,
 } from './sideCardLayout';
+import { sidebarPreferences } from './sidebarPreferences';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
 import {
   createHoldRegistry,
@@ -405,7 +406,9 @@ export function Workbench(props: {
   card?(): { render(): JSX.Element; anchorTop?: number | null } | null;
   children: JSX.Element;
 }) {
-  const preferredPreviewWidth = signal(terminal ? 48 * CELL : 62 * CELL);
+  const terminalWidth = signal(48 * CELL);
+  const preferredPreviewWidth = () =>
+    terminal ? terminalWidth() : sidebarPreferences.stage.value().width;
   const fullscreen = () => props.previewFullscreen?.() ?? false;
   const card = () => props.card?.() ?? null;
   const layout = computed(() =>
@@ -660,32 +663,80 @@ export function Workbench(props: {
       )}
     </Each>
   );
+  const stageWidth = signal(preferredPreviewWidth());
+  // NSH scales minima against the previous group width until onLayout after an auto-collapse.
   const previewPanel = () => (
     <ResizablePanel
-      visible={preview() || previewOverlay()}
+      visible={preview()}
       size={fullscreen() ? undefined : preferredPreviewWidth()}
-      minSize={terminal ? PREVIEW_MIN : previewOverlay() ? 0 : SECOND_MIN}
-      onResize={({ size }) => {
-        if (!fullscreen()) preferredPreviewWidth.set(size);
-      }}
-      style={
-        previewOverlay()
-          ? {
-              ...cardStyle(),
-              position: 'absolute',
-              top: 0,
-              bottom: 0,
-              left: 0,
-              right: 0,
-              zIndex: 11,
-            }
-          : cardStyle()
+      minSize={terminal ? PREVIEW_MIN : SECOND_MIN}
+      maxSize={
+        terminal || !preview() || fullscreen()
+          ? undefined
+          : SECOND_MIN + usableWidth() - panesMin() - (browser() ? layout().navigationWidth : 0)
       }
+      onResize={({ size }) => {
+        if (terminal) terminalWidth.set(size);
+        else if (!fullscreen() && preview()) void sidebarPreferences.stage.set({ width: size });
+      }}
+      style={{ minHeight: 0, pointerEvents: terminal ? 'auto' : 'none' }}
     >
-      <If when={terminal ? preview() : props.previewShown()}>{props.preview(preview)}</If>
+      {terminal ? (
+        <If when={preview()}>{props.preview(preview)}</If>
+      ) : (
+        <View
+          style={{ flex: 1 }}
+          onLayout={({ bounds }) => {
+            if (!fullscreen() && bounds.size.width > 0) stageWidth.set(bounds.size.width);
+          }}
+        />
+      )}
     </ResizablePanel>
   );
-  const panes = () => panels(primaryPanel, sidePanels, previewPanel);
+  // Keep an edge in the flex row even while NSH removes the hidden resize panel.
+  // Its margins cancel the extra gap, so the edge follows the divider in the same layout pass.
+  const stageEdge = () => (
+    <View
+      disabled={!props.previewShown()}
+      accessibilityElementsHidden={!props.previewShown()}
+      style={{
+        ...(stageInRow()
+          ? { width: PANEL_INSET, marginHorizontal: -PANEL_INSET, flexShrink: 0 }
+          : {
+              position: 'absolute' as const,
+              top: 0,
+              bottom: 0,
+              [rtl() ? 'right' : 'left']:
+                props.previewShown() || motionless() ? 0 : available() + PANEL_INSET,
+              width: '100%' as const,
+              zIndex: fullscreen() ? 0 : 11,
+            }),
+        pointerEvents: props.previewShown() ? 'box-none' : 'none',
+        opacity: motionless() ? stageOpacity : 1,
+      }}
+    >
+      <If when={stageMounted()}>
+        <View
+          style={{
+            ...cardStyle(),
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            ...(stageInRow()
+              ? { [rtl() ? 'right' : 'left']: PANEL_INSET }
+              : { [rtl() ? 'left' : 'right']: 0 }),
+            width: stageDocked() && !fullscreen() ? stageWidth() : '100%',
+          }}
+        >
+          {props.preview(stageDocked)}
+        </View>
+      </If>
+    </View>
+  );
+  const panes = () =>
+    terminal
+      ? panels(primaryPanel, sidePanels, previewPanel)
+      : panels(primaryPanel, sidePanels, stageEdge, previewPanel);
   const panesMin = () =>
     centerMin() +
     (fullscreen() ? 0 : (visibleSideCount() + Number(preview())) * (SECOND_MIN + PANEL_INSET)) +
@@ -723,27 +774,38 @@ export function Workbench(props: {
     canDock: layout().canDock,
   });
   let lastLayout = untracked(paneLayout);
+  const stageMounted = signal(lastLayout.preview);
+  const stageOpacity = createAnimatedValue(lastLayout.preview ? 1 : 0);
+  const stageDocked = computed(() => fullscreen() || canDockPreview());
+  const stageInRow = () =>
+    stageDocked() && !fullscreen() && (!motionless() || props.previewShown());
   effect(() => {
     const from = lastLayout;
     const to = paneLayout();
     lastLayout = to;
-    // NSH animates every changed frame below this view, including panes being hidden or restored.
-    if (
-      !terminal &&
-      from.docked !== to.docked &&
-      from.canDock &&
-      to.canDock &&
-      from.fullscreen === to.fullscreen &&
-      from.preview === to.preview &&
-      from.sides === to.sides &&
-      !motionless() &&
-      (props.visible?.() ?? true)
-    ) {
+    if (terminal) return;
+    const toggleStage = from.preview !== to.preview;
+    const toggleSidebar = from.docked !== to.docked && from.canDock && to.canDock;
+    const direct =
+      from.fullscreen !== to.fullscreen || from.sides !== to.sides || !(props.visible?.() ?? true);
+    // The fullscreen composer and the primary pane change visibility in the same commit.
+    if (!direct && !motionless() && (toggleStage || toggleSidebar)) {
       pageFrame?.animateLayout({
         type: 'bezier',
         bezier: [0.32, 0.72, 0, 1],
         duration: dockDuration,
       });
+    }
+    if (from.fullscreen !== to.fullscreen || (toggleStage && direct)) {
+      stageOpacity.set(to.preview ? 1 : 0);
+      stageMounted.set(to.preview);
+    } else if (toggleStage) {
+      if (to.preview) stageMounted.set(true);
+      void stageOpacity
+        .timing(to.preview ? 1 : 0, { duration: motionless() ? 150 : dockDuration, easing: curve })
+        .then(({ finished }) => {
+          if (finished && !to.preview) stageMounted.set(false);
+        });
     }
   });
   effect(() => {
