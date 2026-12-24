@@ -19,6 +19,15 @@
 
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import {
+  assertHistoryAdvance,
+  earlierPages,
+  compareHistoryRows,
+  historyAddressKey,
+  sameHistoryField,
+  chunkEnd,
+  joinHistory,
+} from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
 import {
   canSubmitInteraction,
@@ -137,7 +146,7 @@ import {
 import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { conversationKey };
+export { compareHistoryRows, conversationKey, historyAddressKey };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
@@ -168,17 +177,6 @@ export const displayModelKey = (backend: AgentBackendPreference) =>
         backend.selection.settings.model ?? null,
       ]);
 
-export function compareHistoryRows(
-  a: Pick<AgentHistoryChunk, 'order'>,
-  b: Pick<AgentHistoryChunk, 'order'>,
-): number {
-  for (let i = 0; i < Math.min(a.order.path.length, b.order.path.length); i++) {
-    const order = a.order.path[i] - b.order.path[i];
-    if (order) return order;
-  }
-  return a.order.path.length - b.order.path.length || a.order.itemIndex - b.order.itemIndex;
-}
-
 export interface HistoryRow {
   key: string;
   first: AgentHistoryChunk;
@@ -186,17 +184,8 @@ export interface HistoryRow {
   text: string;
 }
 
-const chunkEnd = (chunk: AgentHistoryChunk) => chunk.offset + Buffer.byteLength(chunk.text, 'utf8');
 const historyOrderKey = (chunk: AgentHistoryChunk) =>
   chunk.order.path.join('/') + ':' + String(chunk.order.itemIndex);
-
-function sameHistoryField(a: AgentHistoryChunk, b: AgentHistoryChunk) {
-  return (
-    a.field === b.field &&
-    compareHistoryRows(a, b) === 0 &&
-    historyAddressKey(a.position) === historyAddressKey(b.position)
-  );
-}
 
 export function assembleHistoryRows(chunks: readonly AgentHistoryChunk[]): HistoryRow[] {
   return coalesceHistoryRows(
@@ -235,30 +224,6 @@ export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
     }
   }
   return merged;
-}
-
-export function historyAddressKey(position: HistoryRowAddress): string {
-  switch (position.kind) {
-    case 'live':
-      return JSON.stringify([position.kind, position.sequence, position.fact, position.itemIndex]);
-    case 'snapshot':
-      return JSON.stringify([
-        position.kind,
-        position.path,
-        position.snapshot,
-        position.sequence,
-        position.fact,
-        position.itemIndex,
-      ]);
-    case 'imported':
-      return JSON.stringify([
-        position.kind,
-        position.path,
-        position.snapshot,
-        position.messageOrdinal,
-        position.partOrdinal,
-      ]);
-  }
 }
 
 export function historyQuote(row: HistoryRow, text: string): QuoteRef {
@@ -306,18 +271,6 @@ function overlappingTail(existing: AgentHistoryChunk[], tail: AgentHistoryChunk[
   return false;
 }
 
-function checkFragmentSeam(older: AgentHistoryChunk | undefined, next: AgentHistoryChunk) {
-  if (
-    next.offset > 0 &&
-    (!older ||
-      !sameHistoryField(older, next) ||
-      older.offset >= next.offset ||
-      chunkEnd(older) !== next.offset)
-  ) {
-    throw new Error('Conversation history has a gap at the page boundary');
-  }
-}
-
 const projectionKey = (row: AgentHistoryChunk) =>
   row.position.kind === 'live' && row.runId ? row.runId : historyTurnKey(row);
 
@@ -335,40 +288,6 @@ function boundaryProjectionChanged(existing: AgentHistoryChunk[], tail: AgentHis
     if (row.finalOutput) final = false;
   }
   return folded || final;
-}
-
-function joinHistory(older: AgentHistoryChunk[], tail: AgentHistoryChunk[]) {
-  const first = tail[0];
-  if (!first) return older;
-  const prefix: AgentHistoryChunk[] = [];
-  for (const row of older) {
-    const order = compareHistoryRows(row, first);
-    if (order > 0 || (order === 0 && row.offset >= first.offset)) break;
-    if (order < 0) {
-      prefix.push(row);
-      continue;
-    }
-    if (!sameHistoryField(row, first)) break;
-    // The newer window owns row metadata, including on a prefix fetched
-    // before it. Only source data specific to the first fragment stays there.
-    const text =
-      chunkEnd(row) <= first.offset
-        ? row.text
-        : Buffer.from(row.text)
-            .subarray(0, first.offset - row.offset)
-            .toString('utf8');
-    prefix.push({
-      ...first,
-      offset: row.offset,
-      text,
-      attachments: row.attachments,
-      quotes: row.quotes,
-      citation: row.citation,
-      citationAnchor: row.citationAnchor,
-      hasReferences: row.hasReferences,
-    });
-  }
-  return [...prefix, ...tail];
 }
 
 type EarlierHistory =
@@ -408,8 +327,6 @@ function earlierTurnBoundary(head: AgentHistoryChunk | undefined) {
     return false;
   };
 }
-
-const maxEarlierPages = 24;
 
 export const quoteLimit = 16;
 
@@ -1256,10 +1173,6 @@ export function createConversationController(
     if (page.kind !== 'ready') throw new Error('Expected agent history', { cause: page.kind });
     return page;
   };
-  const assertHistoryAdvance = (current: unknown, next: unknown, count: number) => {
-    if (next != null && (!count || JSON.stringify(current) === JSON.stringify(next)))
-      throw new Error('Conversation history did not advance');
-  };
   const readBefore = async (
     head: AgentHistoryChunk | undefined,
     before: NonNullable<AgentPage['before']>,
@@ -1267,20 +1180,14 @@ export function createConversationController(
     current: () => boolean,
     enough: (chunks: AgentHistoryChunk[]) => boolean,
   ) => {
-    const pages: AgentHistoryChunk[][] = [];
-    let boundary = head;
-    let cursor: AgentPage['before'] = before;
-    for (let n = 0; n < maxEarlierPages && cursor != null; n++) {
-      const page = agentPage(await queryHistory({ kind: 'before', cursor }, through));
+    const pages = earlierPages(head, before, enough);
+    let step = pages.next();
+    while (!step.done) {
+      const page = agentPage(await queryHistory({ kind: 'before', cursor: step.value }, through));
       if (!current()) return;
-      assertHistoryAdvance(cursor, page.before, page.chunks.length);
-      if (boundary) checkFragmentSeam(page.chunks.at(-1), boundary);
-      pages.push(page.chunks);
-      boundary = page.chunks[0] ?? boundary;
-      cursor = page.before;
-      if (enough(page.chunks)) break;
+      step = pages.next(page);
     }
-    return { chunks: pages.reverse().flat(), before: cursor };
+    return step.value;
   };
 
   const readHistoryDetail = async (

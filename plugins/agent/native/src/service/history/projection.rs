@@ -225,8 +225,7 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
 
     let slice = &input[..input.len().min(16)];
     let mut used_json = 0usize;
-    let mut items: Vec<(String, bool, Option<String>, Option<&str>)> =
-        Vec::with_capacity(slice.len());
+    let mut items = Vec::with_capacity(slice.len());
     for quote in slice {
         let (text, text_json) = prefix_bounded(&quote.text, EXCERPT_RAW_LIMIT, EXCERPT_JSON_LIMIT);
         let truncated = text.len() < quote.text.len();
@@ -241,21 +240,48 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
                 used_json += label_json;
                 bounded
             });
-        items.push((
+        let mut preview = wire::HistoryQuote {
             text,
-            truncated,
             label,
-            quote.note.as_ref().map(|note| note.as_str()),
-        ));
+            truncated,
+            note: None,
+            source_message_id: None,
+            source_turn_id: None,
+            source_session_id: None,
+        };
+        // Never truncate an identity or drop just its session qualifier. Reserve
+        // 512 bytes per quote (28 KiB / 16 minus excerpt and label), keys included.
+        if quote.source_message_id.is_some() || quote.source_turn_id.is_some() {
+            let session = quote.source.as_ref().map(|s| &s.session_id);
+            let ids = [
+                quote.source_message_id.as_ref(),
+                quote.source_turn_id.as_ref(),
+                session,
+            ];
+            let bytes: usize = ids
+                .into_iter()
+                .flatten()
+                .map(|id| 24 + json_str_len(id))
+                .sum();
+            if bytes <= TOTAL_JSON_BUDGET / 16 - EXCERPT_JSON_LIMIT - LABEL_JSON_LIMIT {
+                used_json += bytes;
+                preview
+                    .source_message_id
+                    .clone_from(&quote.source_message_id);
+                preview.source_turn_id.clone_from(&quote.source_turn_id);
+                preview.source_session_id = session.cloned();
+            }
+        }
+        items.push(preview);
     }
 
     // Water-fill the remaining JSON budget across all notes so short notes fit
     // in full and long notes share the leftover space fairly.
     let mut note_budgets = vec![0usize; items.len()];
-    let mut pending: Vec<(usize, usize)> = items
+    let mut pending: Vec<(usize, usize)> = slice
         .iter()
         .enumerate()
-        .filter_map(|(i, (_, _, _, note))| note.map(|n| (i, json_str_len(n))))
+        .filter_map(|(i, q)| q.note.as_ref().map(|n| (i, json_str_len(n.as_str()))))
         .collect();
     pending.sort_by_key(|&(_, need)| need);
     let mut remaining = TOTAL_JSON_BUDGET.saturating_sub(used_json);
@@ -267,25 +293,17 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
         remaining = remaining.saturating_sub(grant);
     }
 
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (text, truncated, label, note))| {
-            let note = note.map(|raw| {
-                let (preview, _) = prefix_bounded(raw, usize::MAX, note_budgets[idx]);
-                wire::HistoryNote {
-                    truncated: preview.len() < raw.len(),
-                    text: preview,
-                }
+    for (idx, item) in items.iter_mut().enumerate() {
+        if let Some(note) = &slice[idx].note {
+            let raw = note.as_str();
+            let (preview, _) = prefix_bounded(raw, usize::MAX, note_budgets[idx]);
+            item.note = Some(wire::HistoryNote {
+                truncated: preview.len() < raw.len(),
+                text: preview,
             });
-            wire::HistoryQuote {
-                text,
-                label,
-                truncated,
-                note,
-            }
-        })
-        .collect()
+        }
+    }
+    items
 }
 
 fn user(
@@ -1303,4 +1321,31 @@ async fn project_activity(
         _ => {}
     }
     Ok(result)
+}
+
+#[test]
+fn quote_preview_never_detaches_a_message_from_its_session() {
+    let mut quote: maka_agent_facts::input::QuoteRef = serde_json::from_value(serde_json::json!({
+        "text": "excerpt",
+        "sourceMessageId": "message",
+        "sourceTurnId": "turn",
+        "source": {
+            "sessionId": "other",
+            "sessionName": "Other",
+            "capturedAt": 1,
+            "truncated": false
+        }
+    }))
+    .unwrap();
+    let preview = serde_json::to_value(quotes(std::slice::from_ref(&quote))).unwrap();
+    assert_eq!(preview[0]["sourceSessionId"], "other");
+    assert_eq!(preview[0]["sourceMessageId"], "message");
+    assert_eq!(preview[0]["sourceTurnId"], "turn");
+
+    quote.source.as_mut().unwrap().session_id = "\x01".repeat(256);
+    let preview = serde_json::to_value(quotes(&[quote])).unwrap();
+    assert_eq!(preview[0]["text"], "excerpt");
+    assert!(preview[0].get("sourceMessageId").is_none());
+    assert!(preview[0].get("sourceTurnId").is_none());
+    assert!(preview[0].get("sourceSessionId").is_none());
 }
