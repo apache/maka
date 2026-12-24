@@ -36,6 +36,7 @@ import {
   platform,
   reduceMotion,
   windowSize,
+  type GestureResponderEvent,
   type JSX,
   type ViewRef,
 } from 'nsh';
@@ -76,8 +77,9 @@ import {
   SECOND_WIDTH,
   BROWSER_MIN,
   CENTER_MIN,
-  computeFloatingSideCardFrame,
+  computeFloatingSideCardPlacement,
   computeFloatingSideCardWidth,
+  createSideCardDragController,
   DEFAULT_SIDEBAR_WIDTH,
   MOBILE_BREAKPOINT,
   PREVIEW_MIN,
@@ -85,8 +87,10 @@ import {
   SIDE_CARD_WIDTH,
   SIDE_CARD_Z_INDEX,
   WORKBENCH_CELL,
+  type FloatingSideCardPosition,
 } from './sideCardLayout';
 import { sidebarPreferences } from './sidebarPreferences';
+import { sideCardDragContext, type SideCardDragHandle } from './SideQuestionCard';
 import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
 import {
   createHoldRegistry,
@@ -403,7 +407,11 @@ export function Workbench(props: {
   sides?(): readonly { render(): JSX.Element }[];
   /** A side chat card floating along the selected conversation's right edge.
    * A stable object, so what it renders is mounted once. */
-  card?(): { render(): JSX.Element; anchorTop?: number | null } | null;
+  card?(): {
+    render(): JSX.Element;
+    anchorTop?: number | null;
+    hasConversation?(): boolean;
+  } | null;
   children: JSX.Element;
 }) {
   const terminalWidth = signal(48 * CELL);
@@ -450,7 +458,11 @@ export function Workbench(props: {
   const centerMin = () => Math.min(terminal ? CENTER_MIN : PAGE_MIN, Math.max(0, available()));
   const hoverPeekShown = () => Boolean(props.sidebarHover?.shown()) && !browser() && !fullscreen();
   const showFloatingComposer = () => fullscreen() && props.floatingComposer !== undefined;
-  const displayedCard = signal<{ render(): JSX.Element; anchorTop?: number | null } | null>(null);
+  const displayedCard = signal<{
+    render(): JSX.Element;
+    anchorTop?: number | null;
+    hasConversation?(): boolean;
+  } | null>(null);
   effect(() => {
     const next = card();
     if (next !== null) displayedCard.set(next);
@@ -458,6 +470,8 @@ export function Workbench(props: {
   const paneWidth = signal(0);
   const paneHeight = signal(0);
   const paneTop = signal(0);
+  const panelWidth = signal(0);
+  const panelHeight = signal(0);
   let paneRef: ViewRef | undefined;
   let measureSeq = 0;
   const measurePaneTop = () => {
@@ -500,6 +514,153 @@ export function Workbench(props: {
           backgroundColor: C.panel,
         };
   const overlayWidth = () => Math.min(SECOND_WIDTH, available());
+  const SideCardDragProvider = sideCardDragContext().Provider;
+  const sideCardVisible = () => !fullscreen() && !covered();
+  const floatingCard = () => (
+    <Presence
+      when={card() !== null}
+      onClose={() => {
+        if (card() === null) displayedCard.set(null);
+      }}
+      class={
+        terminal
+          ? undefined
+          : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+      }
+      startingClass={
+        terminal
+          ? undefined
+          : isCompactViewport()
+            ? 'opacity-0 translate-y-[12px]'
+            : 'opacity-0 translate-x-[16px] scale-[0.98]'
+      }
+      endingClass={
+        terminal
+          ? undefined
+          : isCompactViewport()
+            ? `opacity-0 translate-y-[10px] duration-${motion.overlayExit}`
+            : `opacity-0 translate-x-[12px] scale-[0.98] duration-${motion.overlayExit}`
+      }
+      style={[
+        {
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          zIndex: SIDE_CARD_Z_INDEX,
+          ...(sideCardVisible() ? {} : { display: 'none' }),
+        },
+        { pointerEvents: card() !== null && sideCardVisible() ? 'box-none' : 'none' },
+      ]}
+    >
+      <Each of={displayedCard() ? [displayedCard()!] : []} key={(shown) => shown}>
+        {(shown) => {
+          const customPosition = signal<FloatingSideCardPosition | null>(null);
+          const cardHeight = signal(0);
+          const dragging = signal(false);
+          const canDrag = () =>
+            !terminal && !isCompactViewport() && card() !== null && sideCardVisible();
+          const placementBounds = () => {
+            const containerWidth = panelWidth() > 0 ? panelWidth() : paneWidth();
+            const containerHeight = panelHeight() > 0 ? panelHeight() : paneHeight();
+            return {
+              containerWidth,
+              containerHeight,
+              containerTop: paneTop(),
+              defaultAnchorWidth: paneWidth() > 0 ? paneWidth() : containerWidth,
+              rtl: rtl(),
+              anchorTop: shown().anchorTop,
+              minTop: TITLE_BAR_HEIGHT + SIDE_CARD_EDGE_INSET,
+              cardWidth: effectiveCardWidth(),
+              cardHeight: cardHeight(),
+              hasConversation: shown().hasConversation?.() ?? false,
+            };
+          };
+          const placement = () =>
+            computeFloatingSideCardPlacement({
+              ...placementBounds(),
+              position: customPosition(),
+            });
+          const drag = createSideCardDragController({
+            canDrag,
+            getPlacement: () => untracked(placement),
+            getBounds: () => untracked(placementBounds),
+            getCustomPosition: () => untracked(customPosition),
+            setCustomPosition: customPosition.set,
+            setDragging: dragging.set,
+          });
+
+          effect(() => {
+            if (!canDrag() && untracked(dragging)) drag.cancel();
+          });
+          effect(() => {
+            if (dragging()) return keymap.bind('escape', drag.cancel, { when: 'always' });
+          });
+          cleanup(drag.dispose);
+
+          const dragHandle: SideCardDragHandle = {
+            enabled: canDrag,
+            dragging,
+            start: (event: GestureResponderEvent) => {
+              drag.start(event);
+            },
+            move: (event: GestureResponderEvent) => {
+              drag.move(event);
+            },
+            release: (event: GestureResponderEvent) => {
+              drag.release(event);
+            },
+            terminate: drag.terminate,
+          };
+
+          const floatingStyle = () => {
+            if (isCompactViewport()) {
+              return [
+                {
+                  position: 'absolute' as const,
+                  top: 0,
+                  right: 0,
+                  bottom: 0,
+                  left: 0,
+                  backgroundColor: C.panel,
+                  padding: SIDE_CARD_EDGE_INSET,
+                },
+                { pointerEvents: card() !== null ? ('auto' as const) : ('none' as const) },
+              ];
+            }
+            const current = placement();
+            return [
+              {
+                position: 'absolute' as const,
+                top: current.top,
+                ...(current.left !== null ? { left: current.left } : { end: SIDE_CARD_EDGE_INSET }),
+                bottom: current.bottom,
+                width: effectiveCardWidth(),
+                minHeight: 0,
+              },
+              { pointerEvents: card() !== null ? ('box-none' as const) : ('none' as const) },
+            ];
+          };
+
+          return (
+            <View style={floatingStyle()}>
+              <SideCardDragProvider value={dragHandle}>
+                <View
+                  onLayout={({ bounds }) => {
+                    if (bounds.size.height > 0) cardHeight.set(bounds.size.height);
+                  }}
+                  style={{ flexShrink: 1, minHeight: 0 }}
+                >
+                  {shown().render()}
+                </View>
+              </SideCardDragProvider>
+            </View>
+          );
+        }}
+      </Each>
+    </Presence>
+  );
   const primaryPanel = () => (
     <ResizablePanel visible={!fullscreen()} minSize={centerMin()} style={cardStyle()}>
       <View
@@ -522,86 +683,7 @@ export function Workbench(props: {
         }}
       >
         <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>{props.children}</View>
-        <Presence
-          when={card() !== null}
-          onClose={() => {
-            if (card() === null) displayedCard.set(null);
-          }}
-          class={
-            terminal
-              ? undefined
-              : `transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
-          }
-          startingClass={
-            terminal
-              ? undefined
-              : isCompactViewport()
-                ? 'opacity-0 translate-y-[12px]'
-                : 'opacity-0 translate-x-[16px] scale-[0.98]'
-          }
-          endingClass={
-            terminal
-              ? undefined
-              : isCompactViewport()
-                ? `opacity-0 translate-y-[10px] duration-${motion.overlayExit}`
-                : `opacity-0 translate-x-[12px] scale-[0.98] duration-${motion.overlayExit}`
-          }
-          style={[
-            {
-              position: 'absolute',
-              top: 0,
-              right: 0,
-              bottom: 0,
-              left: 0,
-              zIndex: SIDE_CARD_Z_INDEX,
-            },
-            { pointerEvents: card() !== null ? 'box-none' : 'none' },
-          ]}
-        >
-          <Each of={displayedCard() ? [displayedCard()!] : []} key={(shown) => shown}>
-            {(shown) => {
-              const frame = () =>
-                computeFloatingSideCardFrame({
-                  containerHeight: paneHeight(),
-                  containerTop: paneTop(),
-                  anchorTop: shown().anchorTop,
-                  minTop: TITLE_BAR_HEIGHT + SIDE_CARD_EDGE_INSET,
-                });
-              return (
-                <View
-                  style={
-                    isCompactViewport()
-                      ? [
-                          {
-                            position: 'absolute',
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                            left: 0,
-                            backgroundColor: C.panel,
-                            padding: SIDE_CARD_EDGE_INSET,
-                          },
-                          { pointerEvents: card() !== null ? 'auto' : 'none' },
-                        ]
-                      : [
-                          {
-                            position: 'absolute',
-                            top: frame().top,
-                            end: SIDE_CARD_EDGE_INSET,
-                            bottom: frame().bottom,
-                            width: effectiveCardWidth(),
-                            minHeight: 0,
-                          },
-                          { pointerEvents: card() !== null ? 'box-none' : 'none' },
-                        ]
-                  }
-                >
-                  {shown().render()}
-                </View>
-              );
-            }}
-          </Each>
-        </Presence>
+        {terminal ? floatingCard() : null}
       </View>
       <If when={sideOverlay() && !previewOverlay()}>
         <View
@@ -880,7 +962,12 @@ export function Workbench(props: {
           ref={(node) => {
             pageFrame = node;
           }}
+          onLayout={({ bounds }) => {
+            panelWidth.set(bounds.size.width);
+            panelHeight.set(bounds.size.height);
+          }}
           style={{
+            position: 'relative',
             flex: 1,
             minHeight: 0,
             direction: contentDirection(),
@@ -904,6 +991,7 @@ export function Workbench(props: {
           >
             {panes()}
           </ResizablePanelGroup>
+          {floatingCard()}
           <If when={showFloatingComposer()}>
             <View
               style={{

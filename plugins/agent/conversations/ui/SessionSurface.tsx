@@ -3823,16 +3823,7 @@ export function createConversationUi(
   effect(() => {
     if (composerSession()?.run() !== null) sideAttached.set(false);
   });
-  const sideSettled = () => {
-    const session = composerSession();
-    return (
-      session !== null &&
-      !session.empty() &&
-      session.run() === null &&
-      !session.recovering() &&
-      session.draft().trim() === ''
-    );
-  };
+  const sideSettled = () => handle()?.sideSettled?.() ?? false;
   const discardSide = async (card: ConversationCompact) => {
     const id = selected();
     if (id === null) return;
@@ -4941,7 +4932,9 @@ export function createConversationUi(
                   <SideReactions
                     followUp={(item) => {
                       const session = composerSession();
-                      if (session && !session.sendBlock()) session.submit({ text: item.message });
+                      if (!session || session.sendBlock()) return false;
+                      session.submit({ text: item.message });
+                      return true;
                     }}
                     attached={sideAttached}
                     attach={() => {

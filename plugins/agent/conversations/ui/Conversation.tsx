@@ -327,6 +327,10 @@ import {
   turnHasPosition as turnHasPositionAt,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
+  hasSettledSideAnswer,
+  isSideQuestionSettled,
+} from '../../../../products/maka/workbench/app/sideCardLayout';
+import {
   MessageRow,
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
@@ -543,6 +547,7 @@ export type ConversationHandle = Omit<
   stepSibling?(step: -1 | 1): void;
   /** The title its header shows, or null until the session metadata has loaded. */
   title(): string | null;
+  sideSettled?(): boolean;
   /** Latest user/assistant messages for the fullscreen floating mini-preview. */
   recentMessages?(): readonly { id: string; role: 'user' | 'assistant'; text: string }[];
   /** Current viewport visibility snapshot for Bot choice cards. */
@@ -7534,6 +7539,29 @@ export function Conversation(props: ConversationProps) {
     checkSend,
     dismissSend: dismissOriginal,
     recovering: () => !receiptsKnown() || sending() || autoSending(),
+    sideSettled: () =>
+      isSideQuestionSettled({
+        ready: ready(),
+        draftReady: draftReady(),
+        receiptsKnown: receiptsKnown(),
+        running: runId() !== null,
+        stopping: stopping(),
+        continuing: confirmingContinuation(),
+        sending: sending(),
+        autoSending: autoSending(),
+        opening: opening() !== null,
+        hasPendingAutoSend: autoSend() !== null,
+        hasActiveSends: activeSends().size > 0,
+        hasPendingMessages: pendingMessages().length > 0,
+        hasUnresolvedSends: unresolved().length > 0,
+        hasQueued: (queued()?.entries.length ?? 0) > 0,
+        freezeIdle: freezeState().kind === 'idle',
+        hasLiveRows: live().length > 0,
+        hasToolActivity: toolActivity().length > 0,
+        hasDraftContent:
+          draft().trim() !== '' || attachments.files().length > 0 || quotes().length > 0,
+        hasSettledAnswer: hasSettledSideAnswer(rows()),
+      }),
     stopping,
     execution,
     continuation,

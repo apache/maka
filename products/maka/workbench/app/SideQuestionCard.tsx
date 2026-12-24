@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  context,
   createAnimatedValue,
   effect,
   keymap,
@@ -27,6 +28,7 @@ import {
   Text,
   untracked,
   View,
+  type GestureResponderEvent,
   type InputRef,
   type JSX,
 } from 'nsh';
@@ -70,6 +72,34 @@ import {
 
 const INSET = 16;
 const MAX_INPUT_HEIGHT = 120;
+
+export interface SideCardDragHandle {
+  enabled(): boolean;
+  dragging(): boolean;
+  start(event: GestureResponderEvent): void;
+  move(event: GestureResponderEvent): void;
+  release(event: GestureResponderEvent): void;
+  terminate(): void;
+}
+
+type SideCardDragContext = ReturnType<typeof context<SideCardDragHandle | null>>;
+const SIDE_CARD_DRAG_CONTEXTS_KEY = Symbol.for('maka.workbench.sideCardDragContexts');
+type GlobalWithSideCardDragContexts = typeof globalThis & {
+  [SIDE_CARD_DRAG_CONTEXTS_KEY]?: WeakMap<typeof context, SideCardDragContext>;
+};
+// Plugin views bundle their own copy of this module in the same NSH runtime, while separate
+// app instances/HMR create distinct `context` functions; keying by `context` shares one provider
+// across bundles without reusing a disposed instance's reactive graph.
+export const sideCardDragContext = (): SideCardDragContext => {
+  const host = globalThis as GlobalWithSideCardDragContexts;
+  const contexts = (host[SIDE_CARD_DRAG_CONTEXTS_KEY] ??= new WeakMap());
+  let current = contexts.get(context);
+  if (!current) {
+    current = context<SideCardDragHandle | null>(null);
+    contexts.set(context, current);
+  }
+  return current;
+};
 
 /**
  * The card a side question stands in: one step above the panel it is beside.
@@ -191,9 +221,10 @@ export function SideAskCard(props: {
   const text = signal('');
   const asking = signal(false);
   const failure = signal('');
+  const drag = sideCardDragContext()();
   const focused = signal(false);
   effect(() => {
-    if (focused() && !hasOpenModalSurface())
+    if (focused() && !hasOpenModalSurface() && !(drag?.dragging() ?? false))
       return keymap.bind('escape', () => props.close(), { when: 'always' });
   });
   const ask = () => {
@@ -252,6 +283,9 @@ export function SideAskCard(props: {
 
 /** A side question card's first row: what it is, and the ways out of it. */
 export function SideHeader(props: { title(): string; expand?(): void; close(): void }) {
+  const drag = sideCardDragContext()();
+  const canDrag = () => drag?.enabled() ?? false;
+  const isDragging = () => drag?.dragging() ?? false;
   const label = () => props.title() || tr('Side question');
   const rise = createRiseMotion({
     distance: captionTextStyle.fontSize * STREAM_TOKENS.rise.distanceEm,
@@ -269,39 +303,59 @@ export function SideHeader(props: { title(): string; expand?(): void; close(): v
       style={{
         flexDirection: 'row',
         alignItems: 'center',
-        gap: 8,
         height: 40,
-        paddingLeft: 12,
         paddingRight: 4,
         borderBottomWidth: 1,
         borderBottomColor: C.lineSoft,
       }}
     >
-      <Icon name="ask" color={C.secondary} size={14} />
       <View
+        onStartShouldSetResponder={drag ? () => canDrag() : undefined}
+        onResponderTerminationRequest={drag ? () => false : undefined}
+        onResponderGrant={drag ? (event) => drag.start(event) : undefined}
+        onResponderMove={drag ? (event) => drag.move(event) : undefined}
+        onResponderRelease={drag ? (event) => drag.release(event) : undefined}
+        onResponderTerminate={drag ? () => drag.terminate() : undefined}
         style={{
           flex: 1,
           minWidth: 0,
-          opacity: rise.opacity,
-          transform: [{ translateY: rise.translateY }],
+          alignSelf: 'stretch',
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          paddingLeft: 12,
+          paddingRight: 8,
+          cursor: canDrag() ? (isDragging() ? 'grabbing' : 'grab') : undefined,
         }}
       >
-        <Text
+        <Icon name="ask" color={C.secondary} size={14} />
+        <View
           style={{
-            ...captionTextStyle,
-            fontWeight: fontWeights.medium,
-            color: C.secondary,
-            numberOfLines: 1,
-            textOverflow: 'ellipsis',
+            flex: 1,
+            minWidth: 0,
+            opacity: rise.opacity,
+            transform: [{ translateY: rise.translateY }],
           }}
         >
-          {label()}
-        </Text>
+          <Text
+            style={{
+              ...captionTextStyle,
+              fontWeight: fontWeights.medium,
+              color: C.secondary,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {label()}
+          </Text>
+        </View>
       </View>
-      <If when={props.expand !== undefined}>
-        <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
-      </If>
-      <IconButton label={tr('Close side question')} icon="close" onPress={props.close} />
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <If when={props.expand !== undefined}>
+          <IconButton label={tr('Open as a conversation')} icon="expand" onPress={props.expand!} />
+        </If>
+        <IconButton label={tr('Close side question')} icon="close" onPress={props.close} />
+      </View>
     </View>
   );
 }
@@ -397,13 +451,14 @@ function Reaction(props: {
  * ready follow-up, or settle where the side question goes.
  */
 export function SideReactions(props: {
-  followUp(item: SideFollowUp): void;
+  followUp(item: SideFollowUp): boolean | void;
   attach(): void;
   /** Whether the reference was put in the main draft. */
   attached(): boolean;
   resolve(): void;
   archive(): void;
 }) {
+  const sendingFollowUp = signal(false);
   return (
     <View
       style={{
@@ -424,9 +479,13 @@ export function SideReactions(props: {
         {(item) => (
           <Reaction
             labelled
+            disabled={sendingFollowUp()}
             emoji={item().emoji}
             label={item().label}
-            act={() => props.followUp(item())}
+            act={() => {
+              if (sendingFollowUp()) return;
+              if (props.followUp(item()) !== false) sendingFollowUp.set(true);
+            }}
           />
         )}
       </Each>

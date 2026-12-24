@@ -1196,6 +1196,7 @@ function App(
     anchorTop?: number;
     /** Its conversation, once the question is asked. */
     pane: Signal<SidePane | null>;
+    hasConversation(): boolean;
     render(): JSX.Element;
   };
   const sideCard = signal<SideCard | null>(null);
@@ -1359,10 +1360,12 @@ function App(
     if (!alive || blocked()) return;
     void closeSideCard().then((closed) => {
       if (!closed || !alive || blocked()) return;
+      const pane = signal<SidePane | null>(null);
       const card: SideCard = {
         parent: selected(),
         anchorTop: request.anchorTop,
-        pane: signal<SidePane | null>(null),
+        pane,
+        hasConversation: () => pane() !== null,
         // The card stays as its question becomes a conversation.
         render: () => (
           <SideCardFrame>
@@ -1458,6 +1461,7 @@ function App(
     sideCard.set({
       parent,
       pane: signal<SidePane | null>(pane),
+      hasConversation: () => true,
       render: () => <SideCardFrame>{pane.render()}</SideCardFrame>,
     });
     return true;
