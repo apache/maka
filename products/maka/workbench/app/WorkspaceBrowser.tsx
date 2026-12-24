@@ -168,10 +168,17 @@ import {
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import { ownTitleBar, sidebarRowHeight, TITLE_BAR_HEIGHT, PANEL_INSET, windowDrag } from './chrome';
+import { ownTitleBar, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
-import { ContextMenu, Menu, Popover, holdSidebarHover, inlineSidebarTitle } from './Workbench';
+import {
+  ContextMenu,
+  Menu,
+  Popover,
+  holdSidebarHover,
+  inlineSidebarTitle,
+  sidebarTopInset,
+} from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
@@ -1617,11 +1624,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         minHeight: 0,
         backgroundColor: C.chrome,
         padding: sidebarPadding,
-        paddingTop: inlineSidebarTitle()
-          ? 0
-          : platform.idiom === 'terminal'
-            ? sidebarPadding
-            : PANEL_INSET,
+        paddingTop: sidebarTopInset(),
         gap: 8,
       }}
     >
