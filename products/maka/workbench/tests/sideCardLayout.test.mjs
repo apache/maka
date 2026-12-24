@@ -369,8 +369,6 @@ test('computeFloatingSideCardPlacement defaults to conversation right edge and a
     anchorTop: 300,
     minTop,
     cardWidth: 376,
-    cardHeight: 160,
-    hasConversation: false,
   };
 
   assert.deepEqual(layout.computeFloatingSideCardPlacement(base), {
@@ -399,18 +397,9 @@ test('computeFloatingSideCardPlacement defaults to conversation right edge and a
     layout.computeFloatingSideCardPlacement({ ...base, position: { left: 9999, top: -50 } }),
     { left: 812, top: 60, bottom: 12, maxHeight: 728, custom: true },
   );
+  // Bottom clamping uniformly reserves SIDE_CARD_MIN_HEIGHT (280px) so short ask cards can grow without clipping.
   assert.deepEqual(
     layout.computeFloatingSideCardPlacement({ ...base, position: { left: -40, top: 999 } }),
-    { left: 12, top: 628, bottom: 12, maxHeight: 160, custom: true },
-  );
-
-  // Once the card hosts a conversation, bottom clamping reserves SIDE_CARD_MIN_HEIGHT (280px).
-  assert.deepEqual(
-    layout.computeFloatingSideCardPlacement({
-      ...base,
-      hasConversation: true,
-      position: { left: 12, top: 628 },
-    }),
     { left: 12, top: 508, bottom: 12, maxHeight: 280, custom: true },
   );
 
@@ -443,8 +432,6 @@ test('createSideCardDragController handles slop, clamping, resize re-drag, cance
     anchorTop: 240,
     minTop,
     cardWidth: 376,
-    cardHeight: 160,
-    hasConversation: false,
   });
   const getPlacement = () =>
     layout.computeFloatingSideCardPlacement({ ...getBounds(), position: customPosition });
@@ -517,105 +504,4 @@ test('createSideCardDragController handles slop, clamping, resize re-drag, cance
   controller.release({ pageX: 301, pageY: 221 });
   assert.equal(customPosition, null);
   assert.equal(getPlacement().custom, false);
-});
-
-test('hasSettledSideAnswer ignores inherited snapshot turns and requires an own assistant reply after the latest user turn', () => {
-  const snapshotRows = [
-    { role: 'user', field: 'body', position: { kind: 'snapshot' } },
-    { role: 'assistant', field: 'body', position: { kind: 'snapshot' } },
-  ];
-  assert.equal(layout.hasSettledSideAnswer(snapshotRows), false);
-
-  // First own user question committed before assistant run starts.
-  assert.equal(
-    layout.hasSettledSideAnswer([
-      ...snapshotRows,
-      { role: 'user', field: 'body', position: { kind: 'live' } },
-    ]),
-    false,
-  );
-
-  // Thinking alone is not a settled answer.
-  assert.equal(
-    layout.hasSettledSideAnswer([
-      ...snapshotRows,
-      { role: 'user', field: 'body', position: { kind: 'live' } },
-      { role: 'assistant', field: 'thinking', position: { kind: 'live' } },
-    ]),
-    false,
-  );
-
-  // Own assistant answer completes the turn.
-  const answered = [
-    ...snapshotRows,
-    { role: 'user', field: 'body', position: { kind: 'live' } },
-    { role: 'assistant', field: 'body', position: { kind: 'live' } },
-  ];
-  assert.equal(layout.hasSettledSideAnswer(answered), true);
-
-  // Follow-up user turn invalidates settled state until the new assistant answer arrives.
-  assert.equal(
-    layout.hasSettledSideAnswer([
-      ...answered,
-      { role: 'user', field: 'body', position: { kind: 'live' } },
-    ]),
-    false,
-  );
-  assert.equal(
-    layout.hasSettledSideAnswer([
-      ...answered,
-      { role: 'user', field: 'body', position: { kind: 'live' } },
-      { role: 'assistant', field: 'body', position: { kind: 'live' } },
-    ]),
-    true,
-  );
-});
-
-test('isSideQuestionSettled stays false through opening, in-flight confirmSend, and pending handoff windows', () => {
-  const settled = {
-    ready: true,
-    draftReady: true,
-    receiptsKnown: true,
-    running: false,
-    stopping: false,
-    continuing: false,
-    sending: false,
-    autoSending: false,
-    opening: false,
-    hasPendingAutoSend: false,
-    hasActiveSends: false,
-    hasPendingMessages: false,
-    hasUnresolvedSends: false,
-    hasQueued: false,
-    freezeIdle: true,
-    hasLiveRows: false,
-    hasToolActivity: false,
-    hasDraftContent: false,
-    hasSettledAnswer: true,
-  };
-  assert.equal(layout.isSideQuestionSettled(settled), true);
-
-  for (const patch of [
-    { ready: false },
-    { draftReady: false },
-    { receiptsKnown: false },
-    { running: true },
-    { stopping: true },
-    { continuing: true },
-    { sending: true },
-    { autoSending: true },
-    { opening: true },
-    { hasPendingAutoSend: true },
-    { hasActiveSends: true },
-    { hasPendingMessages: true },
-    { hasUnresolvedSends: true },
-    { hasQueued: true },
-    { freezeIdle: false },
-    { hasLiveRows: true },
-    { hasToolActivity: true },
-    { hasDraftContent: true },
-    { hasSettledAnswer: false },
-  ]) {
-    assert.equal(layout.isSideQuestionSettled({ ...settled, ...patch }), false);
-  }
 });

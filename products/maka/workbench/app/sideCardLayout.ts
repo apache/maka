@@ -61,7 +61,6 @@ export function insetLayout(width: number, sidebarWidth: number, sides: number, 
 
 export const SIDE_CARD_EDGE_INSET = 12;
 export const SIDE_CARD_MIN_HEIGHT = 280;
-export const SIDE_CARD_DRAG_MIN_HEIGHT = 120;
 /** Above the main conversation stream, below the hover sidebar (20) and modal dialogs. */
 export const SIDE_CARD_Z_INDEX = 10;
 
@@ -189,8 +188,6 @@ export interface FloatingSideCardPlacementInput extends FloatingSideCardFrameInp
   rtl?: boolean;
   cardWidth: number;
   position?: FloatingSideCardPosition | null;
-  cardHeight?: number;
-  hasConversation?: boolean;
 }
 
 export interface FloatingSideCardPlacement extends FloatingSideCardFrame {
@@ -248,16 +245,8 @@ export function computeFloatingSideCardPlacement(
     return { left, top: topFloor, bottom: inset, maxHeight: 0, custom: true };
   }
 
-  const hasMeasuredShortCard =
-    !input.hasConversation &&
-    input.cardHeight !== undefined &&
-    Number.isFinite(input.cardHeight) &&
-    input.cardHeight > 0;
-  const dragMinHeight = hasMeasuredShortCard
-    ? Math.min(minHeight, Math.max(SIDE_CARD_DRAG_MIN_HEIGHT, Math.round(input.cardHeight!)))
-    : minHeight;
   const usableHeight = Math.max(0, containerHeight - topFloor - inset);
-  const effectiveMinHeight = Math.min(dragMinHeight, usableHeight);
+  const effectiveMinHeight = Math.min(minHeight, usableHeight);
   const maxTop = Math.max(topFloor, containerHeight - inset - effectiveMinHeight);
   const top = Math.min(maxTop, Math.max(topFloor, Math.round(customPos.top)));
 
@@ -391,66 +380,4 @@ export function createSideCardDragController(options: SideCardDragControllerOpti
       options.setDragging(false);
     },
   };
-}
-
-export interface SideTranscriptRowLike {
-  role: string;
-  field?: string;
-  position?: { kind?: string };
-}
-
-export function hasSettledSideAnswer(rows: readonly SideTranscriptRowLike[]): boolean {
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (row.position?.kind === 'snapshot' || row.position?.kind === 'imported') continue;
-    if (row.role === 'user') return false;
-    if (row.role === 'assistant' && row.field !== 'thinking') return true;
-  }
-  return false;
-}
-
-export interface SideQuestionSettledInput {
-  ready: boolean;
-  draftReady: boolean;
-  receiptsKnown: boolean;
-  running: boolean;
-  stopping: boolean;
-  continuing: boolean;
-  sending: boolean;
-  autoSending: boolean;
-  opening: boolean;
-  hasPendingAutoSend: boolean;
-  hasActiveSends: boolean;
-  hasPendingMessages: boolean;
-  hasUnresolvedSends: boolean;
-  hasQueued: boolean;
-  freezeIdle: boolean;
-  hasLiveRows: boolean;
-  hasToolActivity: boolean;
-  hasDraftContent: boolean;
-  hasSettledAnswer: boolean;
-}
-
-export function isSideQuestionSettled(input: SideQuestionSettledInput): boolean {
-  return (
-    input.ready &&
-    input.draftReady &&
-    input.receiptsKnown &&
-    !input.running &&
-    !input.stopping &&
-    !input.continuing &&
-    !input.sending &&
-    !input.autoSending &&
-    !input.opening &&
-    !input.hasPendingAutoSend &&
-    !input.hasActiveSends &&
-    !input.hasPendingMessages &&
-    !input.hasUnresolvedSends &&
-    !input.hasQueued &&
-    input.freezeIdle &&
-    !input.hasLiveRows &&
-    !input.hasToolActivity &&
-    !input.hasDraftContent &&
-    input.hasSettledAnswer
-  );
 }

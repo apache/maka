@@ -4931,9 +4931,10 @@ export function createConversationUi(
                 <If when={sideSettled()}>
                   <SideReactions
                     followUp={(item) => {
-                      const session = composerSession();
-                      if (!session || session.sendBlock()) return false;
-                      session.submit({ text: item.message });
+                      const owner = handle();
+                      if (!owner || owner.sendBlock()) return false;
+                      if (owner.submitFollowUp) return owner.submitFollowUp(item.message);
+                      owner.submit({ text: item.message });
                       return true;
                     }}
                     attached={sideAttached}

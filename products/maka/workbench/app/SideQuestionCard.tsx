@@ -367,6 +367,7 @@ function Reaction(props: {
   /** The label stands beside the emoji; without it the tooltip carries it. */
   labelled?: boolean;
   disabled?: boolean;
+  onPressStart?(): boolean | void;
   act(): void;
 }) {
   const scale = createAnimatedValue(1);
@@ -379,7 +380,8 @@ function Reaction(props: {
     tilt.stop();
   });
   const press = () => {
-    if (timer !== undefined) return;
+    if (props.disabled || timer !== undefined) return;
+    if (props.onPressStart?.() === false) return;
     if (!motionEnabled()) return props.act();
     scale.stop();
     tilt.stop();
@@ -451,7 +453,7 @@ function Reaction(props: {
  * ready follow-up, or settle where the side question goes.
  */
 export function SideReactions(props: {
-  followUp(item: SideFollowUp): boolean | void;
+  followUp(item: SideFollowUp): Promise<boolean> | boolean | void;
   attach(): void;
   /** Whether the reference was put in the main draft. */
   attached(): boolean;
@@ -459,6 +461,33 @@ export function SideReactions(props: {
   archive(): void;
 }) {
   const sendingFollowUp = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const submitFollowUp = (item: SideFollowUp) => {
+    let outcome: Promise<boolean> | boolean | void;
+    try {
+      outcome = props.followUp(item);
+    } catch {
+      if (alive) sendingFollowUp.set(false);
+      return;
+    }
+    if (outcome === false) {
+      if (alive) sendingFollowUp.set(false);
+      return;
+    }
+    if (outcome !== undefined && typeof outcome !== 'boolean') {
+      void Promise.resolve(outcome).then(
+        (started) => {
+          if (alive && !started) sendingFollowUp.set(false);
+        },
+        () => {
+          if (alive) sendingFollowUp.set(false);
+        },
+      );
+    }
+  };
   return (
     <View
       style={{
@@ -482,10 +511,12 @@ export function SideReactions(props: {
             disabled={sendingFollowUp()}
             emoji={item().emoji}
             label={item().label}
-            act={() => {
-              if (sendingFollowUp()) return;
-              if (props.followUp(item()) !== false) sendingFollowUp.set(true);
+            onPressStart={() => {
+              if (sendingFollowUp()) return false;
+              sendingFollowUp.set(true);
+              return true;
             }}
+            act={() => submitFollowUp(item())}
           />
         )}
       </Each>

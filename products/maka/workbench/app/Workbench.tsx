@@ -410,7 +410,6 @@ export function Workbench(props: {
   card?(): {
     render(): JSX.Element;
     anchorTop?: number | null;
-    hasConversation?(): boolean;
   } | null;
   children: JSX.Element;
 }) {
@@ -461,7 +460,6 @@ export function Workbench(props: {
   const displayedCard = signal<{
     render(): JSX.Element;
     anchorTop?: number | null;
-    hasConversation?(): boolean;
   } | null>(null);
   effect(() => {
     const next = card();
@@ -557,7 +555,6 @@ export function Workbench(props: {
       <Each of={displayedCard() ? [displayedCard()!] : []} key={(shown) => shown}>
         {(shown) => {
           const customPosition = signal<FloatingSideCardPosition | null>(null);
-          const cardHeight = signal(0);
           const dragging = signal(false);
           const canDrag = () =>
             !terminal && !isCompactViewport() && card() !== null && sideCardVisible();
@@ -573,8 +570,6 @@ export function Workbench(props: {
               anchorTop: shown().anchorTop,
               minTop: TITLE_BAR_HEIGHT + SIDE_CARD_EDGE_INSET,
               cardWidth: effectiveCardWidth(),
-              cardHeight: cardHeight(),
-              hasConversation: shown().hasConversation?.() ?? false,
             };
           };
           const placement = () =>
@@ -645,16 +640,7 @@ export function Workbench(props: {
 
           return (
             <View style={floatingStyle()}>
-              <SideCardDragProvider value={dragHandle}>
-                <View
-                  onLayout={({ bounds }) => {
-                    if (bounds.size.height > 0) cardHeight.set(bounds.size.height);
-                  }}
-                  style={{ flexShrink: 1, minHeight: 0 }}
-                >
-                  {shown().render()}
-                </View>
-              </SideCardDragProvider>
+              <SideCardDragProvider value={dragHandle}>{shown().render()}</SideCardDragProvider>
             </View>
           );
         }}
