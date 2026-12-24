@@ -20,7 +20,7 @@
 import { tr } from './locale';
 import { Text, View } from 'nsh';
 import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
-import { Button as BaseButton, Menu, MenuItem, Presence, Tooltip } from 'nsh/base';
+import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
   cleanup,
   colorScheme,
@@ -1829,61 +1829,82 @@ export function SidebarToggle(props: {
   );
 }
 
-export function ViewSegmentGroup(props: { children: JSX.Element; accessibilityLabel?: string }) {
+export function ViewSegmentGroup(props: {
+  children: JSX.Element;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+}) {
+  const terminal = platform.idiom === 'terminal';
   return (
-    <View
-      role="tablist"
+    <Tabs
+      orientation="horizontal"
       accessibilityLabel={props.accessibilityLabel}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
         gap: 2,
         padding: 2,
-        borderRadius:
-          platform.idiom === 'terminal' ? radius(8) : controlWellRadius(radius(PILL), 2),
-        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
+        borderRadius: terminal ? radius(8) : controlWellRadius(radius(PILL), 2),
+        backgroundColor: terminal ? C.background : ink(0.055),
+        ...props.style,
+      }}
+      indicatorStyle={{
+        top: 2,
+        bottom: 2,
+        ...segmentedThumbStyle(),
+        borderRadius: radius(PILL),
       }}
     >
       {props.children}
-    </View>
+    </Tabs>
   );
 }
 
 export function ViewSegment(props: {
+  testID?: string;
   label: string;
   selected: boolean;
   disabled?: boolean;
   onPress: () => void;
+  style?: ViewStyle;
+  textStyle?: TextStyle;
 }) {
+  const terminal = platform.idiom === 'terminal';
   return (
-    <Button
-      role="tab"
+    <Tab
+      testID={props.testID}
       accessibilityLabel={props.label}
       selected={props.selected}
       disabled={props.disabled}
       onPress={props.onPress}
-      surface={props.selected ? 'bare' : 'quiet'}
+      hoverStyle={props.selected ? undefined : quietHoverStyle()}
+      activeStyle={props.selected ? undefined : quietActiveStyle()}
+      focusVisibleStyle={
+        terminal && props.selected ? { backgroundColor: C.pressed } : quietFocusStyle()
+      }
       disabledStyle={controlDisabledStyle}
       style={{
-        height: 24,
-        paddingHorizontal: 9,
-        borderRadius: platform.idiom === 'terminal' ? radius(6) : radius(PILL),
+        borderRadius: terminal ? radius(6) : radius(PILL),
         justifyContent: 'center',
-        ...(props.selected ? segmentedThumbStyle() : { backgroundColor: 'transparent' }),
+        backgroundColor: terminal && props.selected ? C.raised : 'transparent',
+        ...interactiveTransition(),
+        ...(props.style ?? { height: 24, paddingHorizontal: 9 }),
       }}
     >
       <Text
         style={{
-          fontSize: 12,
-          lineHeight: 16,
-          color: props.selected ? C.text : C.secondary,
-          fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
-          ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
+          color: terminal && props.disabled ? C.muted : props.selected ? C.text : C.secondary,
+          ...(props.textStyle ?? {
+            fontSize: 12,
+            lineHeight: 16,
+            fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+            ...(terminal ? {} : { transform: [{ translateY: -0.5 }] }),
+          }),
         }}
       >
         {props.label}
       </Text>
-    </Button>
+    </Tab>
   );
 }
 

@@ -30,7 +30,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { Input, Select } from 'nsh/base';
+import { Input, Select, Tabs } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {
@@ -67,6 +67,7 @@ import {
   selectedRowStyle,
   fontSizes,
   fontWeights,
+  ViewSegment,
 } from './ui';
 
 export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
@@ -429,29 +430,33 @@ export function RecallSearch(props: {
         }
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <Each of={[true, false]} key={(value) => String(value)}>
-            {(value) => (
-              <Button
-                accessibilityLabel={value() ? tr('This conversation') : tr('All conversations')}
-                selected={within() === value()}
-                disabled={opening()}
-                onPress={inputAction(widen, value())}
-                style={{ ...controlStyle(), paddingHorizontal: 10 }}
-                selectedStyle={selectedRowStyle()}
-                focusStyle={quietFocusStyle()}
-              >
-                <Text
-                  style={{
+          <Tabs
+            orientation="horizontal"
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+            indicatorStyle={{
+              top: 0,
+              bottom: 0,
+              borderRadius: controlStyle().borderRadius,
+              ...selectedRowStyle(),
+            }}
+          >
+            <Each of={[true, false]} key={(value) => String(value)}>
+              {(value) => (
+                <ViewSegment
+                  label={value() ? tr('This conversation') : tr('All conversations')}
+                  selected={within() === value()}
+                  disabled={opening()}
+                  onPress={inputAction(widen, value())}
+                  style={controlStyle()}
+                  textStyle={{
                     ...captionTextStyle,
                     fontWeight: within() === value() ? fontWeights.medium : undefined,
                     color: within() === value() ? C.text : C.muted,
                   }}
-                >
-                  {value() ? tr('This conversation') : tr('All conversations')}
-                </Text>
-              </Button>
-            )}
-          </Each>
+                />
+              )}
+            </Each>
+          </Tabs>
           <Text style={[{ ...captionTextStyle, flex: 1, color: C.muted }, { numberOfLines: 1 }]}>
             {within() ? '' : tr('Including archived conversations.')}
           </Text>
