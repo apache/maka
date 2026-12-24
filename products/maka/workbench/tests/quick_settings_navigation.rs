@@ -861,6 +861,9 @@ fn launcher_scopes_wire_library_calculator_alias_only_scopes_and_ime_guard() {
     clear_input(&mut app);
     app.type_text("text:24 * 7, 10 km to mi", "24 * 7").unwrap();
     app.wait_for("text:168").unwrap();
+    app.press("role:button[Calculator · Back]").unwrap();
+    app.wait_for("text:scoped:none").unwrap();
+    app.wait_for(r#"text:Use "calc" with…"#).unwrap();
 }
 
 #[test]

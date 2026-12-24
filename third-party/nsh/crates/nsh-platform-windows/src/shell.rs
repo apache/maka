@@ -1309,7 +1309,7 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
         SWP_NOZORDER | SWP_NOACTIVATE
     };
     // SAFETY: a plain call on a live window.
-    let _ = unsafe {
+    let resized = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -1320,6 +1320,9 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
             flags,
         )
     };
+    if resized.is_ok() && crate::window::held_placement(hwnd).is_some() {
+        crate::window::hold_placement(hwnd, crate::window_state::state(hwnd).map(|s| s.placement));
+    }
 }
 
 /// Flashes the window's taskbar button: until the user comes to it when
