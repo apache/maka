@@ -184,6 +184,7 @@ mount(() => (
     title="Maka"
     titleBar={mainWindowTitleBar()}
     minSize={WINDOW_MIN_SIZE}
+    defaultPosition="center"
     restoreBounds
     closeOnPress={false}
   >

@@ -142,6 +142,7 @@ function StartupProgressEntry() {
       title="Maka"
       titleBar={mainWindowTitleBar()}
       minSize={WINDOW_MIN_SIZE}
+      defaultPosition="center"
       onClosePress={() => shell.post('desktop.quit')}
       restoreBounds
     >

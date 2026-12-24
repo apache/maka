@@ -69,7 +69,21 @@ pub(crate) fn build_startup_config(
     runtime: Handle,
     exit_tx: mpsc::UnboundedSender<()>,
 ) -> (EngineConfig, HostChannel, oneshot::Receiver<()>) {
-    let config = maka_workbench::startup_configuration(runtime);
+    let mut config = maka_workbench::startup_configuration(runtime);
+    config.data_dir = match root.canonicalize().and_then(|root| {
+        let clients = root.join("clients");
+        Ok(clients.metadata()?.is_dir().then_some(clients))
+    }) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "maka-desktop-shell: startup storage at {}: {error}",
+                root.display()
+            );
+            None
+        }
+    };
     if let JsonValue::Object(map) = progress_payload(root, started, None) {
         config.host.set_params(map);
     }
@@ -171,6 +185,48 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn startup_centers_a_new_window_and_restores_the_saved_placement_on_reopen() {
+        use nsh_core::{
+            desktop::{WindowMode, WindowPlacement},
+            geometry::{bounds, point, px, size},
+            platform::{Idiom, Os},
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let clients = root.path().join("clients");
+        let open = || {
+            let (exit, _) = mpsc::unbounded_channel();
+            let (mut config, _, _) =
+                build_startup_config(root.path(), Instant::now(), runtime.handle().clone(), exit);
+            config.environment.os = Os::Windows;
+            config.environment.idiom = Idiom::Desktop;
+            config.viewport = size(px(1000.0), px(680.0));
+            let mut app = nsh_testing::Headless::start(config).unwrap();
+            app.wait_for("role:progressbar").unwrap();
+            let state = app.window_state("main").unwrap().unwrap();
+            app.press_window_close("main").unwrap();
+            state.placement
+        };
+        assert_eq!(open().bounds.origin, point(px(460.0), px(200.0)));
+        assert!(!clients.exists());
+
+        let saved = WindowPlacement::new(
+            WindowMode::Maximized,
+            bounds(point(px(80.0), px(120.0)), size(px(1100.0), px(720.0))),
+        );
+        std::fs::create_dir(&clients).unwrap();
+        let entries = json!({"nsh.window:main": serde_json::to_string(&saved).unwrap()});
+        std::fs::write(clients.join("storage.json"), entries.to_string()).unwrap();
+        assert_eq!(open(), saved);
+        assert_eq!(
+            open(),
+            saved,
+            "closing the startup view changed the placement"
+        );
+    }
 
     #[tokio::test]
     async fn await_with_progress_waits_for_view_ready_before_handoff() {
