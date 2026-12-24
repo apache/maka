@@ -34,6 +34,7 @@ import {
 
 const quoteLabel = (quote: QuoteRef) => quote.label || quote.source?.sessionName || '';
 const quoteKey = (quote: QuoteRef) =>
+  quote.transcript?.id ??
   `${quote.sourceMessageId ?? ''}\0${quote.sourceTurnId ?? ''}\0${quote.label ?? ''}\0${quote.source?.sessionId ?? ''}\0${quote.text}`;
 
 function DraftQuoteItem(props: {

@@ -347,6 +347,35 @@ export type CaptureTime = number;
  * Non-empty user comment attached to a quoted excerpt.
  */
 export type QuoteNote = string;
+export type ForwardedRole = 'user' | 'assistant';
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type FactId = string;
+export type RunId = string;
 /**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
@@ -1084,7 +1113,6 @@ export type ExternalTaskId = string;
  * Resolved canonical BCP 47 language tag (for example en, zh-CN, zh-TW, zh-HK, ja, ko, es, fr, de, pt-BR, ru, it).
  */
 export type Language = string;
-export type RunId = string;
 export type ExecutorSetupAction =
   | {
       kind: 'check';
@@ -3215,33 +3243,6 @@ export type RecallFactSource =
       end: number;
       [k: string]: unknown | undefined;
     };
-/**
- * An original row within the actual read capability supplied by the caller.
- * Marker paths are relative to that capability; none of these fields grants access.
- */
-export type HistoryRowAddress =
-  | {
-      kind: 'live';
-      sequence: number;
-      fact: FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'snapshot';
-      path: RunId[];
-      snapshot: string;
-      sequence: number;
-      fact: FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'imported';
-      path: RunId[];
-      snapshot: string;
-      messageOrdinal: number;
-      partOrdinal: number;
-    };
-export type FactId = string;
 /**
  * Safe declarative workspace access bound for a role.
  * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
@@ -5899,6 +5900,7 @@ export interface QuoteRef {
   sourceTurnId?: string | null;
   source?: SessionQuoteSource | null;
   note?: QuoteNote | null;
+  transcript?: ForwardedTranscript | null;
 }
 /**
  * Display provenance of an immutable excerpt, never authority to read its source.
@@ -5908,6 +5910,31 @@ export interface SessionQuoteSource {
   sessionName: string;
   capturedAt: CaptureTime;
   truncated: boolean;
+}
+export interface ForwardedTranscript {
+  id: string;
+  source: SessionQuoteSource;
+  /**
+   * @minItems 1
+   */
+  items: [ForwardedMessage, ...ForwardedMessage[]];
+}
+export interface ForwardedMessage {
+  role: ForwardedRole;
+  through: number;
+  position: HistoryRowAddress;
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  totalBytes: number;
+  text: string;
+  annotations?: ForwardedAnnotation[];
+}
+export interface ForwardedAnnotation {
+  id: string;
+  start: number;
+  end: number;
+  excerpt: string;
+  comment: QuoteNote;
 }
 /**
  * One complete editor revision, including the upload receipts it has handled.

@@ -17,31 +17,45 @@
  * under the License.
  */
 
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import { randomUUID } from 'crypto';
+import type { ForwardedMessage, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { OriginalMessage } from '../../../../products/maka/workbench/app/MessageCopy';
 import {
   canRegenerateFromText,
   hasCompleteBody,
   isReplyWithActions,
+  messageBytes,
   type Row,
 } from '../../../../products/maka/workbench/app/history.ts';
 import type { MessageKey } from '../../../../products/maka/workbench/app/locale';
-import { DRAFT_QUOTE_LIMIT } from './sendReceipt.ts';
+import { DRAFT_QUOTE_LIMIT, FORWARD_BYTES } from './sendReceipt.ts';
 
 export interface ForwardTarget {
   readonly sessionId: string;
   title(): string | null;
-  forwardDraftQuotes(quotes: readonly QuoteRef[]): Promise<'saved' | 'full'>;
+  forwardDraftQuotes(quote: QuoteRef): Promise<'saved' | 'full' | 'oversize'>;
   focus(): void;
 }
 
 export type SelectedItem = { kind: 'row'; rowId: string; row: Row } | { kind: 'bot' };
 type ForwardPreview =
-  | { kind: 'ready'; quotes: QuoteRef[] }
+  | { kind: 'ready'; quote: QuoteRef; preview: QuoteRef[] }
   | { kind: 'failed'; reason: MessageKey }
   | { kind: 'cancelled' };
 
-const FORWARD_BYTES = 64 * 1024;
+const PREVIEW_BYTES = 1024;
+
+function prefix(text: string, limit: number) {
+  let bytes = 0;
+  let end = 0;
+  for (const point of text) {
+    bytes += messageBytes(point);
+    if (bytes > limit) break;
+    end += point.length;
+  }
+  return text.slice(0, end);
+}
+
 const unsupported = {
   kind: 'failed',
   reason: 'Select only completed text messages without attachments or quotes.',
@@ -57,8 +71,9 @@ export async function prepareForward(
     capturedAt: number;
     user: string;
     assistant: string;
+    countLabel: string;
   },
-  read: (original: OriginalMessage) => Promise<string | null>,
+  read: (original: OriginalMessage, preview: boolean) => Promise<string | null>,
   current: () => boolean,
 ): Promise<ForwardPreview> {
   if (count > DRAFT_QUOTE_LIMIT) return { kind: 'failed', reason: 'Too many quotes' };
@@ -74,6 +89,8 @@ export async function prepareForward(
       !row.position ||
       row.field !== 'body' ||
       !row.totalBytes ||
+      !Number.isSafeInteger(row.totalBytes) ||
+      row.totalBytes < 0 ||
       (row.role === 'user'
         ? !canRegenerateFromText(row)
         : !isReplyWithActions(row) || row.attachments?.length)
@@ -81,42 +98,76 @@ export async function prepareForward(
       return unsupported;
 
     bytes += row.totalBytes;
-    if (bytes > FORWARD_BYTES)
-      return { kind: 'failed', reason: 'Selected text exceeds 64 KiB. Select fewer messages.' };
-    const original: OriginalMessage = {
+    const original = {
       sessionId: source.sessionId,
       key: item.rowId,
       role: row.role === 'user' ? 'user' : 'assistant',
       position: row.position,
       through: row.metadataThrough ?? source.through,
       totalBytes: row.totalBytes,
-    };
+    } satisfies OriginalMessage;
+    if (!Number.isSafeInteger(original.through) || original.through <= 0) return unsupported;
     messages.push({
       original,
-      body: hasCompleteBody(row) ? row.text : null,
+      row,
+      preview: false,
       messageId: row.messageId,
       turnId: row.turnId,
     });
   }
 
-  const quotes: QuoteRef[] = [];
-  for (const { original, body, messageId, turnId } of messages) {
+  if (bytes > FORWARD_BYTES) {
+    const largest = [...messages].sort((a, b) => b.original.totalBytes - a.original.totalBytes);
+    for (const entry of largest) {
+      if (bytes <= FORWARD_BYTES) break;
+      entry.preview = true;
+      bytes -= entry.original.totalBytes - PREVIEW_BYTES;
+    }
+  }
+
+  const forwarded: ForwardedMessage[] = [];
+  const preview: QuoteRef[] = [];
+  for (const { original, row, preview: limited, messageId, turnId } of messages) {
     if (!current()) return { kind: 'cancelled' };
-    const text = body ?? (await read(original));
-    if (!current() || text === null) return { kind: 'cancelled' };
-    if (!text.trim()) return unsupported;
-    quotes.push({
+    const body = hasCompleteBody(row) ? row.text : await read(original, limited);
+    if (!current() || body === null) return { kind: 'cancelled' };
+    const text = limited ? prefix(body, PREVIEW_BYTES) : body;
+    if (!text.trim() || (!limited && messageBytes(text) !== original.totalBytes))
+      return unsupported;
+    forwarded.push({
+      role: original.role,
+      through: original.through,
+      position: original.position,
+      totalBytes: original.totalBytes,
       text,
-      label: `${quotes.length + 1}. ${source[original.role]} · ${source.sessionName}`,
       ...(messageId ? { sourceMessageId: messageId } : {}),
       ...(turnId ? { sourceTurnId: turnId } : {}),
+    });
+    preview.push({
+      label: `${forwarded.length}. ${source[original.role]} · ${source.sessionName}`,
+      text: limited ? text + '…' : text,
+    });
+  }
+  const [first, ...rest] = forwarded;
+  if (!first) return unsupported;
+  const quote: QuoteRef = {
+    label: `${source.sessionName} · ${source.countLabel}`,
+    text: forwarded
+      .map((item) => {
+        const excerpt = prefix(item.text, 96);
+        return `${source[item.role]} · ${excerpt}${messageBytes(excerpt) < item.totalBytes ? '…' : ''}`;
+      })
+      .join('\n'),
+    transcript: {
+      id: randomUUID(),
       source: {
         sessionId: source.sessionId,
         sessionName: source.sessionName,
         capturedAt: source.capturedAt,
-        truncated: false,
+        truncated: messages.some((m) => m.preview),
       },
-    });
-  }
-  return { kind: 'ready', quotes };
+      items: [first, ...rest],
+    },
+  };
+  return { kind: 'ready', quote, preview };
 }

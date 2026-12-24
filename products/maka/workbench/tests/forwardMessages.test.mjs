@@ -20,7 +20,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareForward } from '../../../../plugins/agent/conversations/ui/forwardMessages.ts';
-import { appendDistinctDraftQuotes } from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
+import {
+  appendDistinctDraftQuotes,
+  draftQuoteLimit,
+  restoredDraftQuotes,
+  updateDraftQuoteNote,
+  upsertDraftQuote,
+} from '../../../../plugins/agent/conversations/ui/sendReceipt.ts';
 import { quoteFromSession } from '../app/sideQuestionAnchors.ts';
 
 const source = {
@@ -30,6 +36,7 @@ const source = {
   capturedAt: 1234,
   user: 'You',
   assistant: 'Assistant',
+  countLabel: '2 messages',
 };
 function item(id, text, extra = {}) {
   return {
@@ -70,27 +77,35 @@ test('a partial history window reads the selected body at its own fence, preserv
     current,
   );
   assert.equal(result.kind, 'ready');
-  const quotes = result.quotes;
+  const { quote, preview } = result;
+  const { items, source: provenance } = quote.transcript;
   assert.deepEqual(
-    quotes.map((q) => [q.sourceMessageId, q.label]),
+    items.map((q, i) => [q.sourceMessageId, preview[i].label]),
     [
       ['a', '1. You · Design'],
       ['b', '2. Assistant · Design'],
     ],
   );
-  for (const q of quotes) {
+  assert.deepEqual(
+    items.map((m) => [m.role, m.through, m.position]),
+    [
+      ['user', 15, a.row.position],
+      ['assistant', 21, b.row.position],
+    ],
+  );
+  for (const q of items) {
     assert.equal(q.text, body);
     assert.equal(q.sourceTurnId, 'turn');
-    assert.deepEqual(q.source, {
-      sessionId: 'A',
-      sessionName: 'Design',
-      capturedAt: 1234,
-      truncated: false,
-    });
-    assert.equal(quoteFromSession(q, 'B'), false);
   }
+  assert.deepEqual(provenance, {
+    sessionId: 'A',
+    sessionName: 'Design',
+    capturedAt: 1234,
+    truncated: false,
+  });
+  assert.equal(quoteFromSession(quote, 'B'), false);
   const prior = [{ text: 'prior', note: 'keep' }];
-  assert.deepEqual(appendDistinctDraftQuotes(prior, quotes, []), [...prior, ...quotes]);
+  assert.deepEqual(appendDistinctDraftQuotes(prior, [quote], []), [...prior, quote]);
 });
 
 test('ineligible or vanished rows reject the batch before any source read', async () => {
@@ -118,14 +133,50 @@ test('ineligible or vanished rows reject the batch before any source read', asyn
   );
 });
 
-test('the whole selection shares a UTF-8 byte budget, including unloaded tails', async () => {
+test('the whole selection fits in 64 KiB by previewing only the largest bodies at UTF-8 boundaries', async () => {
   const exact = item('a', '🧩'.repeat(16384));
-  assert.equal((await prepareForward([exact], 1, source, assert.fail, current)).kind, 'ready');
-  const next = item('b', 'b', { prefix: false });
-  assert.equal(
-    (await prepareForward([next, exact], 2, source, assert.fail, current)).kind,
-    'failed',
+  const full = await prepareForward([exact], 1, source, assert.fail, current);
+  assert.equal(full.quote.transcript.items[0].text, exact.row.text);
+  const next = item('b', 'b');
+  const limited = await prepareForward([next, exact], 2, source, assert.fail, current);
+  assert.equal(limited.kind, 'ready');
+  const [short, long] = limited.quote.transcript.items;
+  assert.equal(short.text, 'b');
+  assert.equal(long.text, '🧩'.repeat(256));
+  assert.equal(long.totalBytes, 65536);
+  assert.equal(limited.quote.transcript.source.truncated, true);
+  assert.equal(limited.preview[1].text, long.text + '…');
+  assert.equal(draftQuoteLimit([full.quote, limited.quote]), 'oversize');
+  const partial = item('c', '文'.repeat(30000), { prefix: false, text: 'tail' });
+  const result = await prepareForward(
+    [partial],
+    1,
+    source,
+    async (original, preview) => {
+      assert(preview);
+      assert.equal(original.totalBytes, 90000);
+      return '文'.repeat(400);
+    },
+    current,
   );
+  assert.equal(result.quote.transcript.items[0].text, '文'.repeat(341));
+});
+
+test('a retry preserves a newer card comment while a new forward has its own identity and limits', async () => {
+  const rows = [item('a', 'A'), item('b', 'B')];
+  const make = async () => (await prepareForward(rows, 2, source, assert.fail, current)).quote;
+  const first = await make(),
+    second = await make();
+  assert.notEqual(first.transcript.id, second.transcript.id);
+  assert.deepEqual(upsertDraftQuote([first], second, []).quotes, [first, second]);
+  const edited = updateDraftQuoteNote([first], 0, 'keep my edit', []);
+  assert.deepEqual(restoredDraftQuotes(edited, [first, second]), [...edited, second]);
+  const prior = Array.from({ length: 15 }, (_, i) => ({ text: String(i) }));
+  assert.equal(appendDistinctDraftQuotes(prior, [first], []).length, 16);
+  assert.equal(appendDistinctDraftQuotes(prior, [first], [second]), null);
+  const cards = await Promise.all(Array.from({ length: 8 }, make));
+  assert.equal(draftQuoteLimit(cards), null);
+  assert.equal(appendDistinctDraftQuotes(cards, [first], []), null);
 });
 
 test('cancelling while reading cannot expose a partial batch or continue with later rows', async () => {

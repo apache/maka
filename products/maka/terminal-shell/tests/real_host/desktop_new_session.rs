@@ -1892,6 +1892,22 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
 
 async fn open_forward_preview() -> (Fixture, Desktop) {
     let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let selected = mutate(
+        &client,
+        "selectBackend",
+        json!({
+            "sessionId":fixture.session,
+            "backend":{
+                "kind":"model",
+                "connectionId":fixture.selection["connectionId"],
+                "modelId":fixture.selection["modelId"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(selected["kind"], "committed", "{selected}");
+    client.close().await.unwrap();
     let desktop = Desktop::open_at(
         &fixture,
         &fixture.address,
@@ -1976,7 +1992,7 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
     desktop.press("Add to draft").await;
     desktop
         .until("retry did not append the selection", || {
-            (desktop.controls("Remove quote").len() == 3
+            (desktop.controls("Remove quote").len() == 2
                 && desktop.controls("Add to draft").is_empty())
             .then_some(())
         })
@@ -1988,17 +2004,19 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
         .unwrap()
         .unwrap();
     assert_eq!(saved.text, "NEWER_TEXT");
-    assert_eq!(saved.quotes.len(), 3);
+    assert_eq!(saved.quotes.len(), 2);
     assert_eq!(saved.quotes[0].text, "EXISTING_QUOTE");
-    assert_eq!(saved.quotes[1].text, "ORIGINAL_REQUIREMENT");
-    assert_eq!(saved.quotes[2].text, "PROPOSED_SOLUTION");
+    let card = saved.quotes[1].transcript.as_ref().unwrap();
+    assert_eq!(card.items.len(), 2);
+    assert_eq!(card.items[0].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(card.items[1].text, "PROPOSED_SOLUTION");
     assert_eq!(fixture.request_count(), 1);
     desktop.close().await;
     fixture.finish().await;
 }
 
 async fn desktop_forwards_selected_messages_to_an_open_draft() {
-    let (fixture, desktop) = open_forward_preview().await;
+    let (mut fixture, desktop) = open_forward_preview().await;
     if std::env::var_os("MAKA_UI_ARTIFACT_DIR").is_some() {
         desktop.control("Add to draft").await;
         desktop
@@ -2012,7 +2030,7 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
     desktop.press("Add to draft").await;
     desktop
         .until("forwarded quotes did not reach the other draft", || {
-            (desktop.controls("Remove quote").len() == 2
+            (desktop.controls("Remove quote").len() == 1
                 && desktop.controls("Add to draft").is_empty())
             .then_some(())
         })
@@ -2024,20 +2042,40 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
         .unwrap()
         .unwrap();
     assert_eq!(draft.text, "KEEP_EXISTING_DRAFT");
-    assert_eq!(draft.quotes.len(), 2);
-    assert_eq!(draft.quotes[0].text, "ORIGINAL_REQUIREMENT");
-    assert_eq!(draft.quotes[1].text, "PROPOSED_SOLUTION");
+    assert_eq!(draft.quotes.len(), 1);
+    let card = draft.quotes[0].transcript.as_ref().unwrap();
+    assert_eq!(card.items.len(), 2);
+    assert_eq!(card.items[0].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(card.items[1].text, "PROPOSED_SOLUTION");
     let source = desktop
         .sessions()
         .await
         .into_iter()
         .find(|s| s["id"] != fixture.session)
         .unwrap();
-    for quote in &draft.quotes {
-        assert_eq!(quote.source.as_ref().unwrap().session_id, source["id"]);
-    }
+    assert_eq!(card.source.session_id, source["id"]);
+    assert!(!card.source.truncated);
     assert_eq!(fixture.request_count(), 1);
     desktop.artifact("forward-messages-draft");
+    desktop.press("Send message").await;
+    let mut request = desktop.request(&mut fixture).await;
+    let content = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(content.contains("KEEP_EXISTING_DRAFT"));
+    assert_eq!(content.matches("<forwarded_transcript>").count(), 1);
+    assert_eq!(content.matches("<item>").count(), 2);
+    assert!(content.contains(r#""role":"user","text":"ORIGINAL_REQUIREMENT""#));
+    assert!(content.contains(r#""role":"assistant","text":"PROPOSED_SOLUTION""#));
+    assert!(!content.contains("SessionRead"));
+    request.delta("Acknowledged").await;
+    desktop.finish_turn(request).await;
     desktop.close().await;
     fixture.finish().await;
 }

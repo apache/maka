@@ -27,7 +27,7 @@ import { createTrajectoryRequests } from './trajectoryRequests';
 import { ConversationSelectionBar } from './ForwardMessagesDialog';
 import type { ForwardTarget } from './forwardMessages';
 import {
-  DRAFT_QUOTE_LIMIT,
+  draftQuoteLimit,
   appendDistinctDraftQuotes,
   updateDraftQuoteNote,
   upsertDraftQuote,
@@ -5469,8 +5469,13 @@ export function Conversation(props: ConversationProps) {
         sendError(targetId, new UiError('The draft could not be saved; it has not been sent.'));
         return false;
       }
-      if (restoredDraftQuotes(quotes(), sourceDraft.quotes).length > DRAFT_QUOTE_LIMIT)
-        throw new UiError('Too many quotes');
+      const limit = draftQuoteLimit(restoredDraftQuotes(quotes(), sourceDraft.quotes));
+      if (limit)
+        throw new UiError(
+          limit === 'full'
+            ? 'Too many quotes'
+            : 'Selected text exceeds 64 KiB. Select fewer messages.',
+        );
       restoringQuotes = sourceDraft.quotes ?? [];
       holding = true;
       try {
@@ -5546,7 +5551,13 @@ export function Conversation(props: ConversationProps) {
           },
           frozen.edit,
         );
-        if (merged.quotes.length > DRAFT_QUOTE_LIMIT) throw new UiError('Too many quotes');
+        const limit = draftQuoteLimit(merged.quotes);
+        if (limit)
+          throw new UiError(
+            limit === 'full'
+              ? 'Too many quotes'
+              : 'Selected text exceeds 64 KiB. Select fewer messages.',
+          );
         holding = false;
         heldDraft = null;
         attachments.restore(merged.attachments);
@@ -7409,8 +7420,9 @@ export function Conversation(props: ConversationProps) {
     await flushDraft();
     if (!canReceiveForward() || saveTask || pendingDraft)
       throw new UiError('This conversation action is no longer current.');
-    const next = appendDistinctDraftQuotes(quotes(), incoming, restoringQuotes);
-    if (!next) return 'full';
+    const next = restoredDraftQuotes(quotes(), [incoming]);
+    const limit = draftQuoteLimit(restoredDraftQuotes(next, restoringQuotes));
+    if (limit) return limit;
     savingForward.set(true);
     try {
       saveTask = persistDraft({ text: draft(), quotes: next, ...attachments.snapshot() }).catch(

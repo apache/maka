@@ -1230,6 +1230,8 @@ struct CapsuleManifest {
     /// Pre-upgrade annotated quote note persisted on `side_session_id` via `agent.send`.
     #[serde(default)]
     annotated_quote_note: Option<String>,
+    #[serde(default)]
+    forwarded_transcript: Option<Value>,
     room_id: String,
     room_pre_message: String,
     #[serde(default)]
@@ -3868,6 +3870,27 @@ async fn produce_capsule(
         assert_eq!(side["session"]["branch"]["side"], true, "{side}");
         let side_session_id = side["session"]["id"].as_str().unwrap().to_owned();
         let annotated_quote_note = format!("compat annotation note {nonce}");
+        let source_history = call(
+            &client, "agent", "history",
+            json!({"sessionId": primary_session_id, "view": "conversation",
+                "through": observed["through"], "position": {"kind": "tail"}}),
+            Attachments::new(),
+        ).await;
+        let body = format!("Pre-upgrade turn complete {nonce}.");
+        let row = source_history["chunks"].as_array().unwrap().iter()
+            .find(|row| row["role"] == "assistant" && row["text"] == body)
+            .expect("pre-upgrade assistant reply");
+        let forwarded_transcript = json!({
+            "id": Uuid::new_v4(),
+            "source": {"sessionId": primary_session_id, "sessionName": "Compatibility",
+                "capturedAt": 1, "truncated": false},
+            "items": [{
+                "role": "assistant", "position": row["position"], "through": source_history["through"],
+                "text": body, "totalBytes": body.len(),
+                "annotations": [{"id": Uuid::new_v4(), "start": 0, "end": 11,
+                    "excerpt": "Pre-upgrade", "comment": format!("forwarded note {nonce}")}]
+            }]
+        });
         let annotated_send = call(
             &client,
             "agent",
@@ -3878,6 +3901,8 @@ async fn produce_capsule(
                 "quotes": [{
                     "text": format!("compat quoted excerpt {nonce}"),
                     "note": annotated_quote_note
+                }, {
+                    "text": "Compatibility conversation", "transcript": forwarded_transcript
                 }]
             }),
             Attachments::new(),
@@ -4216,6 +4241,7 @@ async fn produce_capsule(
             forked_session_id,
             side_session_id: Some(side_session_id),
             annotated_quote_note: Some(annotated_quote_note),
+            forwarded_transcript: Some(forwarded_transcript),
             room_id,
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
@@ -6371,6 +6397,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             let mut saw_historical_provenance = false;
             let mut saw_continuation_provenance = false;
             let mut saw_continuation_source = false;
+            let mut saw_forwarded_transcript = false;
             for db in dbs {
                 let conn =
                     Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -6482,6 +6509,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                     .unwrap();
                 for (run, raw) in run_inputs {
                     let input: Value = serde_json::from_str(&raw).unwrap();
+                    if let Some(expected) = &manifest.forwarded_transcript {
+                        saw_forwarded_transcript |= input["content"]["quotes"].as_array()
+                            .is_some_and(|qs| qs.iter().any(|q| &q["transcript"] == expected));
+                    }
                     for source in input
                         .get("source_messages")
                         .and_then(Value::as_array)
@@ -6601,6 +6632,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert!(
                 saw_historical_provenance,
                 "historical capsule must retain readable RequestContextEvidence provenance across upgrade"
+            );
+            assert!(
+                manifest.forwarded_transcript.is_none() || saw_forwarded_transcript,
+                "pre-upgrade transcript, source coordinates or annotations changed"
             );
             assert!(
                 saw_continuation_source,

@@ -72,8 +72,9 @@ export function ConversationSelectionBar(props: {
         capturedAt: Date.now(),
         user: tr('You'),
         assistant: tr('Assistant'),
+        countLabel: tr('messageExport.cardMessageCount', { count: ids.size }),
       },
-      (original) => readOriginal(host, original, active),
+      (original, preview) => readOriginal(host, original, active, preview),
       active,
     );
   };
@@ -108,6 +109,7 @@ function ForwardMessagesDialog(props: {
   const initial = targets();
   const selected = signal<ForwardTarget | null>(initial.length === 1 ? initial[0] : null);
   const quotes = signal<QuoteRef[]>([]);
+  let card: QuoteRef | undefined;
   const error = createText();
   const state = signal<'loading' | 'ready' | 'saving' | 'failed'>('loading');
   let alive = true;
@@ -126,7 +128,8 @@ function ForwardMessagesDialog(props: {
         state.set('failed');
         return;
       }
-      quotes.set(result.quotes);
+      card = result.quote;
+      quotes.set(result.preview);
       state.set('ready');
     } catch (reason) {
       if (!alive) return;
@@ -142,14 +145,21 @@ function ForwardMessagesDialog(props: {
   };
   const submit = async () => {
     const target = destination();
-    if (!alive || !target || state() !== 'ready' || !props.targets().includes(target)) return;
+    if (!alive || !target || !card || state() !== 'ready' || !props.targets().includes(target))
+      return;
     state.set('saving');
     error.set('');
     try {
-      const result = await target.forwardDraftQuotes(quotes());
+      const result = await target.forwardDraftQuotes(card);
       if (!alive) return;
-      if (result === 'full') {
-        error.set(message('Too many quotes'));
+      if (result !== 'saved') {
+        error.set(
+          message(
+            result === 'full'
+              ? 'Too many quotes'
+              : 'Selected text exceeds 64 KiB. Select fewer messages.',
+          ),
+        );
         state.set('ready');
         return;
       }

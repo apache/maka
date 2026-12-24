@@ -59,11 +59,11 @@ const sameMessage = (left: OriginalMessage | null, right: OriginalMessage | null
     left.role === right.role &&
     sameHistoryRow(left.position, right.position));
 
-/** The whole original text of a message, read page by page; null once it is no longer current. */
 export async function readOriginal(
   host: ReturnType<typeof useHost>,
   original: OriginalMessage,
   current: () => boolean,
+  firstPageOnly = false,
 ): Promise<string | null> {
   let content = '';
   let offset = 0;
@@ -99,7 +99,7 @@ export async function readOriginal(
     total = source.totalBytes;
     content += source.text;
     offset = end;
-    if (offset === total) break;
+    if (firstPageOnly || offset === total) break;
   }
   return content;
 }

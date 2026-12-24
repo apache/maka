@@ -575,13 +575,17 @@ mount(() => {
     const destination = (name: string, existing: QuoteRef[]) => ({
       sessionId: name,
       title: () => name,
-      async forwardDraftQuotes(incoming: readonly QuoteRef[]): Promise<'saved' | 'full'> {
-        const next = appendDistinctDraftQuotes(existing, incoming, []);
+      async forwardDraftQuotes(incoming: QuoteRef): Promise<'saved' | 'full'> {
+        const next = appendDistinctDraftQuotes(existing, [incoming], []);
         if (!next) return 'full';
         await waitTick();
         existing = next;
-        const ids = existing.map((q) =>
-          q.source ? `${q.source.sessionId}/${q.sourceMessageId}` : q.text,
+        const ids = existing.flatMap((q) =>
+          q.transcript
+            ? q.transcript.items.map(
+                (m) => `${q.transcript!.source.sessionId}/${m.sourceMessageId}`,
+              )
+            : [q.text],
         );
         exportState.set(`${name}:${ids.join(',')}`);
         return 'saved';
@@ -591,7 +595,7 @@ mount(() => {
     const destinations = [
       destination(
         'Almost full',
-        Array.from({ length: 15 }, (_, n) => ({ text: String(n) })),
+        Array.from({ length: 16 }, (_, n) => ({ text: String(n) })),
       ),
       destination('Implementation', [{ text: 'prior' }]),
       {

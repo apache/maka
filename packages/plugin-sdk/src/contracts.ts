@@ -44269,6 +44269,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  transcript: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ForwardedTranscript',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -44303,6 +44313,199 @@ export const contracts: {
               QuoteNote: {
                 description: 'Non-empty user comment attached to a quoted excerpt.',
                 type: 'string',
+              },
+              ForwardedTranscript: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  source: {
+                    $ref: '#/$defs/SessionQuoteSource',
+                  },
+                  items: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ForwardedMessage',
+                    },
+                    minItems: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'source', 'items'],
+              },
+              ForwardedMessage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/ForwardedRole',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  position: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  annotations: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ForwardedAnnotation',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'through', 'position', 'totalBytes', 'text'],
+              },
+              ForwardedRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ForwardedAnnotation: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  start: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  end: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  excerpt: {
+                    type: 'string',
+                  },
+                  comment: {
+                    $ref: '#/$defs/QuoteNote',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'start', 'end', 'excerpt', 'comment'],
               },
               AgentQueueMessageMissingReason: {
                 type: 'string',
@@ -61108,6 +61311,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  transcript: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ForwardedTranscript',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text'],
@@ -61142,6 +61355,199 @@ export const contracts: {
               QuoteNote: {
                 description: 'Non-empty user comment attached to a quoted excerpt.',
                 type: 'string',
+              },
+              ForwardedTranscript: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  source: {
+                    $ref: '#/$defs/SessionQuoteSource',
+                  },
+                  items: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ForwardedMessage',
+                    },
+                    minItems: 1,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'source', 'items'],
+              },
+              ForwardedMessage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/ForwardedRole',
+                  },
+                  through: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  position: {
+                    $ref: '#/$defs/HistoryRowAddress',
+                  },
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  annotations: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/ForwardedAnnotation',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'through', 'position', 'totalBytes', 'text'],
+              },
+              ForwardedRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ForwardedAnnotation: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  start: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  end: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  excerpt: {
+                    type: 'string',
+                  },
+                  comment: {
+                    $ref: '#/$defs/QuoteNote',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'start', 'end', 'excerpt', 'comment'],
               },
               StageContextRef: {
                 description:
@@ -61196,10 +61602,6 @@ export const contracts: {
                     const: 'queue',
                   },
                 ],
-              },
-              RunId: {
-                type: 'string',
-                format: 'uuid',
               },
               AgentBackendPreference: {
                 description:

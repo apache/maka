@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 mod references;
 mod selections;
 mod sources;
+mod transcript;
 pub use references::{
     CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, NoteReference,
     QuoteNote, QuoteRef, RecommendedSkill, RecommendedTool, SessionQuoteSource, SessionReference,
@@ -34,6 +35,9 @@ pub use selections::{Selections, validate_selections};
 pub use sources::{
     SelectionSource, SelectionSources, has_unbound_selections, validate_selection_session,
     validate_selection_sources,
+};
+pub use transcript::{
+    ForwardedAnnotation, ForwardedMessage, ForwardedRole, ForwardedTranscript, validate_quotes,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +178,14 @@ impl MessageInput {
                     .flat_map(|reference| [reference.value.as_str(), reference.label.as_str()]),
             )
             .fold(0usize, |bytes, text| bytes.saturating_add(text.len()));
+        let bytes = bytes.saturating_add(
+            self.quotes
+                .iter()
+                .flatten()
+                .filter_map(|q| q.transcript.as_deref())
+                .map(ForwardedTranscript::text_bytes)
+                .fold(0usize, usize::saturating_add),
+        );
         let bytes = bytes.saturating_add(
             self.turn_recommendations
                 .as_ref()

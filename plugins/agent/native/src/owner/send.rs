@@ -601,7 +601,7 @@ impl Owner {
         operation: &maka_plugin_core::operation::RecoveryRef,
         parent: &maka_capabilities::call::Scope,
     ) -> Result<NativeMutation<SendResult>, String> {
-        if input.quotes.len() > 16 || input.quotes.iter().any(|q| q.text.trim().is_empty()) {
+        if maka_agent_facts::input::validate_quotes(&input.quotes).is_err() {
             return Err("agent_message_invalid".into());
         }
         let mut input = input;

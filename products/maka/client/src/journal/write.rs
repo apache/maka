@@ -328,9 +328,7 @@ async fn save_draft(
     let previous_quotes = previous.as_ref().map(|(_, quotes)| quotes.as_str());
     let quotes = match (edit.quotes, expected) {
         (Some(quotes), _) => {
-            if quotes.len() > 16 || quotes.iter().any(|quote| quote.text.trim().is_empty()) {
-                return Err("invalid draft quotes".into());
-            }
+            maka_agent_facts::input::validate_quotes(&quotes)?;
             quotes
         }
         (None, Some(_)) => previous_quotes
@@ -554,13 +552,17 @@ async fn restore_send(
         }
     }
     for quote in snapshot.draft.quotes {
-        if !quotes.contains(&quote) {
+        let present = match &quote.transcript {
+            Some(card) => quotes
+                .iter()
+                .any(|q| q.transcript.as_ref().is_some_and(|t| t.id == card.id)),
+            None => quotes.contains(&quote),
+        };
+        if !present {
             quotes.push(quote);
         }
     }
-    if quotes.len() > 16 {
-        return Err("restored draft exceeds the quote limit".into());
-    }
+    maka_agent_facts::input::validate_quotes(&quotes)?;
     let encoded_quotes = serde_json::to_string(&quotes).map_err(error)?;
     let next_reply_to = existing_reply_to.or(snapshot.draft.reply_to);
     let encoded_attachments = serde_json::to_string(&next_attachments).map_err(error)?;
