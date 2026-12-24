@@ -45,25 +45,11 @@ import {
   floatingStyle,
   fontSizes,
   fontWeights,
+  menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  menuSeparatorStyle,
 } from './ui';
-
-const hairlineSeparatorStyle = () => ({
-  height: 1,
-  backgroundColor: C.lineSoft,
-  marginVertical: 4,
-  marginHorizontal: 6,
-});
-const sectionLabelStyle = () => ({
-  fontSize: fontSizes.caption,
-  lineHeight: 16,
-  fontWeight: fontWeights.medium,
-  color: C.muted,
-  paddingHorizontal: 8,
-  paddingTop: 6,
-  paddingBottom: 2,
-});
 const optionRowStyle = () => ({
   ...menuRowStyle(),
   alignItems: 'flex-start' as const,
@@ -290,7 +276,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       <If when={owner.snapshot() !== null}>
         <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
           <View style={{ gap: 1 }}>
-            <Text style={sectionLabelStyle()}>{tr('Sandbox')}</Text>
+            <Text style={menuLabelStyle()}>{tr('Sandbox')}</Text>
             <Each<AgentWorkspaceAccess>
               of={accessChoices}
               key={(access: AgentWorkspaceAccess) => access}
@@ -352,7 +338,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 );
               }}
             </Each>
-            <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
             <Button
               disabled={disabled()}
               selected={asking()}
@@ -402,7 +388,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
               </View>
             </Button>
             <If when={owner.snapshot()?.host}>
-              <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+              <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
               <Each<'desktop' | 'browser'> of={['desktop', 'browser']} key={(name) => name}>
                 {(name) => {
                   const checked = () => owner.snapshot()?.host?.hostCapabilities?.[name()] === true;

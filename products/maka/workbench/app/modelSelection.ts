@@ -48,67 +48,11 @@ export const routeKey = (backend: ModelBackend): string =>
 export const sameRoute = (left: BackendIdentity, right: BackendIdentity): boolean =>
   left === null || right === null ? left === right : routeKey(left) === routeKey(right);
 
-export type ModelSourceGroup = {
-  readonly key: string;
-  readonly title: string;
-  readonly shortTitle: string;
-  readonly hostName: string | null;
-  readonly sample: ModelChoice;
-  readonly choices: ModelChoice[];
-};
-
-export const sourceGroupKey = (choice: ModelChoice): string =>
-  choice.selection.kind === 'model'
-    ? `model:${choice.hostRootId ?? ''}:${choice.selection.connectionId}`
-    : `executor:${choice.hostRootId ?? ''}:${(choice.selection.selection.settings.runtime ?? choice.selection.selection.executor).toLowerCase()}`;
-
-function preferDisplayName(current: string, candidate: string): string {
-  // Prefer the variant with intentional casing (e.g. "Native CLI · Codex" over "Native CLI · codex").
-  if (current.toLowerCase() !== candidate.toLowerCase()) return current;
-  const upperCount = (value: string) => {
-    let count = 0;
-    for (const ch of value) if (ch >= 'A' && ch <= 'Z') count += 1;
-    return count;
-  };
-  return upperCount(candidate) > upperCount(current) ? candidate : current;
-}
-
-export function groupModelChoices(choices: readonly ModelChoice[]): ModelSourceGroup[] {
-  const byKey = new Map<
-    string,
-    {
-      key: string;
-      sourceName: string;
-      hostName: string | null;
-      sample: ModelChoice;
-      choices: ModelChoice[];
-    }
-  >();
-  for (const choice of choices) {
-    const key = sourceGroupKey(choice);
-    const existing = byKey.get(key);
-    if (existing) {
-      existing.sourceName = preferDisplayName(existing.sourceName, choice.sourceName);
-      existing.choices.push(choice);
-    } else {
-      byKey.set(key, {
-        key,
-        sourceName: choice.sourceName,
-        hostName: choice.hostName ?? null,
-        sample: choice,
-        choices: [choice],
-      });
-    }
-  }
-  return [...byKey.values()].map((group) => ({
-    key: group.key,
-    title: group.hostName ? `${group.hostName} · ${group.sourceName}` : group.sourceName,
-    shortTitle: group.sourceName,
-    hostName: group.hostName,
-    sample: group.sample,
-    choices: group.choices,
-  }));
-}
+export {
+  groupModelChoices,
+  sourceGroupKey,
+  type ModelSourceGroup,
+} from './modelGroupingCore';
 
 export const availableSpeeds = (choice: ModelChoice | null) =>
   choice?.serviceTiers?.filter((tier) => tier.id !== 'default') ?? [];

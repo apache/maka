@@ -35,6 +35,7 @@ import {
   fontWeights,
   isTouchIdiom,
   menuRowStyle,
+  menuSeparatorStyle,
   quietFocusStyle,
   radius,
   singleLineText,
@@ -144,16 +145,7 @@ export function RecentWorkspaces(props: {
       }
       itemStyle={{ padding: 0 }}
       itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
-      renderGroup={() => (
-        <View
-          style={{
-            height: 1,
-            backgroundColor: C.lineSoft,
-            marginVertical: 4,
-            marginHorizontal: 6,
-          }}
-        />
-      )}
+      renderGroup={() => <View style={menuSeparatorStyle()} />}
       renderItem={(item) => {
         const isBrowse = item.value === 'browse';
         const isSelected = () => !isBrowse && item.value === props.path();

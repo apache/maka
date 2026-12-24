@@ -42,27 +42,13 @@ import {
   isTouchIdiom,
   lineWidth,
   menuDetailTextStyle,
+  menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  menuSeparatorStyle,
   radius,
   textTooltip,
 } from './ui';
-
-const hairlineSeparatorStyle = () => ({
-  height: 1,
-  backgroundColor: C.lineSoft,
-  marginVertical: 4,
-  marginHorizontal: 6,
-});
-const sectionLabelStyle = () => ({
-  fontSize: fontSizes.caption,
-  lineHeight: 16,
-  fontWeight: fontWeights.medium,
-  color: C.muted,
-  paddingHorizontal: 8,
-  paddingTop: 6,
-  paddingBottom: 2,
-});
 
 function roleReason(role: RoleSummary): string | null {
   switch (role.availability.kind) {
@@ -352,7 +338,7 @@ export function RoleSelect(props: {
                     ...menuRowStyle(),
                     minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
                     paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-                    borderRadius: radius(7),
+                    borderRadius: radius(8),
                   }}
                   focusVisibleStyle={menuRowHoverStyle()}
                 >
@@ -371,16 +357,16 @@ export function RoleSelect(props: {
                     {tr('None (keep settings)')}
                   </Text>
                 </Button>
-                <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+                <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
               </If>
 
               <If when={recentRoles().length > 0}>
-                <Text style={sectionLabelStyle()}>{tr('Recently used')}</Text>
+                <Text style={menuLabelStyle()}>{tr('Recently used')}</Text>
                 <Each of={recentRoles()} key={(r) => `recent:${r.location}:${r.slug}`}>
                   {(r) => renderRoleRow(r())}
                 </Each>
                 <If when={otherRoles().length > 0}>
-                  <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
                 </If>
               </If>
 
@@ -403,7 +389,7 @@ export function RoleSelect(props: {
             </View>
           </Scroll>
           <If when={props.createFromCurrent}>
-            <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
             <Button
               accessibilityLabel={tr('New role from current settings')}
               onPress={() => {
@@ -414,7 +400,7 @@ export function RoleSelect(props: {
                 ...menuRowStyle(),
                 minHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 30,
                 paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
-                borderRadius: radius(7),
+                borderRadius: radius(8),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 6,

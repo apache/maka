@@ -907,7 +907,7 @@ export const menuLabelStyle = () => ({
 });
 export const menuSeparatorStyle = () => ({
   height: 1,
-  backgroundColor: C.line,
+  backgroundColor: C.lineSoft,
   marginVertical: 4,
   marginHorizontal: 8,
 });

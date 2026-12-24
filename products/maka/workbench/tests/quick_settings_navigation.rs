@@ -151,6 +151,105 @@ fn model_picker_retry_queries_after_watch_failure() {
     app.wait_for("role:button[Use New model · Cloud]").unwrap();
 }
 
+#[test]
+fn model_picker_cascading_submenu_keyboard_and_search_caret() {
+    let mut app = fixture_app("tests/fixtures/model-select.tsx");
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "choices": [
+                {
+                    "label": "Alpha One", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-1"}
+                },
+                {
+                    "label": "Alpha Two", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-2"}
+                },
+                {
+                    "label": "Beta Solo", "sourceName": "Provider B", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pb", "modelId": "beta-1"}
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+    // Open Provider A cascading submenu with Right arrow, move down inside it, and select Alpha Two.
+    app.press_key("right").unwrap();
+    app.wait_for("role:button[Use Alpha One · Provider A]")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Selected:alpha-2").unwrap();
+
+    // Left arrow closes an open cascading submenu without falling through.
+    app.press_key("left").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+    app.wait_for("text:Keys:[]").unwrap();
+
+    // Typing a query unbinds Left/Right from ModelSelect so arrow keys pass through
+    // to the search input instead of being consumed by keymap bindings.
+    app.type_text("label:Search models and sources", "ab")
+        .unwrap();
+    app.wait_for(r#"text:Searches:["a","ab"]"#).unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for(r#"text:Keys:["left","right"]"#).unwrap();
+}
+
+#[test]
+fn model_picker_narrow_drill_view_keyboard_navigation() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/model-select.tsx",
+        Size::new(px(480.0), px(640.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+    app.wait_for("role:button[Choose model and effort]")
+        .unwrap();
+    app.send_host_event(
+        "fixture.publish",
+        serde_json::json!({
+            "choices": [
+                {
+                    "label": "Alpha One", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-1"}
+                },
+                {
+                    "label": "Alpha Two", "sourceName": "Provider A", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pa", "modelId": "alpha-2"}
+                },
+                {
+                    "label": "Beta Solo", "sourceName": "Provider B", "thinkingLevels": [],
+                    "selection": {"kind": "model", "connectionId": "pb", "modelId": "beta-1"}
+                }
+            ]
+        }),
+    )
+    .unwrap();
+    app.press("role:button[Choose model and effort]").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+    // In narrow viewport (<540px), Enter drills into Provider A; arrow keys & Enter keep working.
+    app.press_key("enter").unwrap();
+    app.wait_for("role:button[Back]").unwrap();
+    app.wait_for("role:button[Use Alpha Two · Provider A]")
+        .unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:Selected:alpha-2").unwrap();
+    // Left arrow returns from drillView back to the provider root list.
+    app.press_key("left").unwrap();
+    app.wait_for("role:button[Provider A]").unwrap();
+}
+
 fn sidebar_hover_app(os: Os) -> nsh_testing::Headless {
     let mut app = fixture_app_with(
         "tests/fixtures/sidebar-hover-peek.tsx",

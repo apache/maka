@@ -79,6 +79,7 @@ import {
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  menuSeparatorStyle,
   radius,
   SearchClearButton,
   shortcut,
@@ -104,12 +105,7 @@ type ModelOwner = Pick<
 >;
 
 const rowHeight = () => (platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 36 : 32);
-const hairlineSeparatorStyle = () => ({
-  height: 1,
-  backgroundColor: C.lineSoft,
-  marginVertical: 4,
-  marginHorizontal: 6,
-});
+const searchRowHeight = () => (platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 48 : 44);
 const metaTextStyle = () => ({
   fontSize: fontSizes.small,
   lineHeight: 16,
@@ -180,7 +176,7 @@ export function ModelSelect(props: {
       popupStyle={{
         ...floatingStyle(),
         width: Math.min(
-          platform.idiom === 'terminal' ? 420 : 284,
+          platform.idiom === 'terminal' ? 420 : 312,
           Math.max(0, windowSize().width - 16),
         ),
         maxHeight: Math.min(520, Math.max(0, windowSize().height - 16)),
@@ -299,6 +295,7 @@ function ModelMenu(props: {
   const page = signal<ModelsPage | null>(null);
   const choices = () => page()?.choices ?? [];
   const selected = signal(0);
+  const submenuIndex = signal(0);
   const keyboardNav = signal(false);
   const cascadeOpen = signal<string | null>(null);
   const drillView = signal<string | null>(null);
@@ -314,37 +311,119 @@ function ModelMenu(props: {
   let pageSearch = '';
   let watchedPage: ModelsPage | null = null;
   let subscription: { close(): Promise<void> } | null = null;
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
   const searchFocused = signal(false);
   let list: ListRef | undefined;
+  let groupList: ListRef | undefined;
+  let submenuList: ListRef | undefined;
 
   const useCascade = () =>
     platform.idiom !== 'terminal' && !isTouchIdiom() && windowSize().width >= 540;
+  const activeSub = () => drillView() ?? cascadeOpen();
+  const clearHoverTimer = () => {
+    if (hoverTimer !== null) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+  };
+  const initialSubmenuIndex = (target: string | null): number => {
+    if (!target) return 0;
+    if (target === 'effort') {
+      const choice = readyChoice();
+      if (!choice) return 0;
+      const current = effectiveThinkingLevel(owner.backend(), choice);
+      const idx = current ? choice.thinkingLevels.indexOf(current) : -1;
+      return idx >= 0 ? idx : 0;
+    }
+    if (target === 'speed') {
+      const current = serviceTier(owner.backend()) ?? '';
+      const options = ['', ...speeds().map((tier) => tier.id)];
+      const idx = options.indexOf(current);
+      return idx >= 0 ? idx : 0;
+    }
+    if (target.startsWith('group:')) {
+      const key = target.slice('group:'.length);
+      const group = groups().find((item) => item.key === key);
+      if (!group) return 0;
+      const idx = group.choices.findIndex(
+        (choice) => selectionForChoice(owner.backend(), choice) !== null,
+      );
+      return idx >= 0 ? idx : 0;
+    }
+    return 0;
+  };
+  const openCascade = (target: string | null) => {
+    clearHoverTimer();
+    batch(() => {
+      cascadeOpen.set(target);
+      if (target !== null) submenuIndex.set(initialSubmenuIndex(target));
+    });
+  };
+  const openDrill = (target: string | null) => {
+    clearHoverTimer();
+    batch(() => {
+      cascadeOpen.set(null);
+      drillView.set(target);
+      if (target !== null) {
+        submenuIndex.set(initialSubmenuIndex(target));
+        keyboardNav.set(true);
+      }
+    });
+  };
+  const scheduleCascade = (target: string | null) => {
+    clearHoverTimer();
+    if (!useCascade() || cascadeOpen() === target) return;
+    const delay = cascadeOpen() === null ? 30 : 100;
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      if (active() && useCascade()) openCascade(target);
+    }, delay);
+  };
 
   effect(() => {
-    if (!searchFocused()) return;
+    if (!searchFocused() && drillView() === null) return;
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('enter', activate, { when: 'always' }));
     cleanup(keymap.bind('escape', cancel, { when: 'always' }));
+  });
+  // Only bind Left/Right when search input is empty (or inside drillView) so caret
+  // movement inside the search box is never intercepted at the platform keymap layer.
+  effect(() => {
+    const canOpenSub =
+      drillView() === null &&
+      searchFocused() &&
+      query().length === 0 &&
+      cascadeOpen() === null &&
+      navEntries()[index()]?.kind === 'group';
+    if (!canOpenSub) return;
     cleanup(
       keymap.bind(
         'right',
         () => {
-          if (query().length > 0) return;
           const entry = navEntries()[index()];
           if (entry?.kind !== 'group') return;
-          if (useCascade()) cascadeOpen.set(entry.key);
-          else drillView.set(entry.key);
+          keyboardNav.set(true);
+          if (useCascade()) openCascade(entry.key);
+          else openDrill(entry.key);
         },
         { when: 'always' },
       ),
     );
+  });
+  effect(() => {
+    const canCloseSub =
+      drillView() !== null || (searchFocused() && query().length === 0 && cascadeOpen() !== null);
+    if (!canCloseSub) return;
     cleanup(
       keymap.bind(
         'left',
         () => {
-          if (query().length > 0) return;
-          if (cascadeOpen() !== null) cascadeOpen.set(null);
+          if (cascadeOpen() !== null) {
+            openCascade(null);
+            return;
+          }
+          if (drillView() !== null) openDrill(null);
         },
         { when: 'always' },
       ),
@@ -361,12 +440,14 @@ function ModelMenu(props: {
       }
       return false;
     };
-    if (!valid(cascadeOpen())) cascadeOpen.set(null);
-    if (!valid(drillView())) drillView.set(null);
+    if (!useCascade() && cascadeOpen() !== null) openCascade(null);
+    if (!valid(cascadeOpen())) openCascade(null);
+    if (!valid(drillView())) openDrill(null);
   });
   cleanup(() => {
     alive = false;
     generation += 1;
+    clearHoverTimer();
     void subscription?.close();
   });
 
@@ -445,6 +526,8 @@ function ModelMenu(props: {
     | { kind: 'group'; group: ModelSourceGroup; key: string };
   const routeId = (choice: ModelChoice) => routeKey(choice.selection);
   const groups = computed(() => groupModelChoices(choices()));
+  const groupKeys = computed(() => groups().map((group) => group.key));
+  const groupsByKey = computed(() => new Map(groups().map((group) => [group.key, group])));
   const searching = () => query().trim().length > 0;
   // Flat navigable choices are shown directly when searching or when there is a single provider.
   const flatChoices = computed(() =>
@@ -497,9 +580,7 @@ function ModelMenu(props: {
           const entry = navEntries()[index()];
           return entry?.kind === 'choice' ? entry.choice : undefined;
         };
-        // Drain all pages on unfiltered open (capped at 2048) so a large first provider
-        // never hides subsequent providers from the two-level group list.
-        const count = reset ? (search ? 64 : 2048) : 0;
+        const pageLimit = search ? 64 : 2048;
         let firstPage = reset && !search ? watchedPage : null;
         let previousPage = reset ? null : page();
         let changed = false;
@@ -513,7 +594,7 @@ function ModelMenu(props: {
                 'models',
                 previousPage?.next
                   ? { kind: 'continue', revision: previousPage.revision, cursor: previousPage.next }
-                  : { kind: 'start', query: search },
+                  : { kind: 'start', query: search, limit: pageLimit },
               ));
             firstPage = null;
             if (!active() || reading !== generation) break;
@@ -532,11 +613,8 @@ function ModelMenu(props: {
             refreshing.set(result.refreshing);
             if (
               nextPage.next &&
-              (nextPage.choices.length < count ||
-                (focused() &&
-                  !nextPage.choices.some((choice) =>
-                    sameRoute(focused()!.selection, choice.selection),
-                  )))
+              focused() &&
+              !nextPage.choices.some((choice) => sameRoute(focused()!.selection, choice.selection))
             ) {
               previousPage = nextPage;
               continue;
@@ -575,7 +653,7 @@ function ModelMenu(props: {
 
   void (async () => {
     try {
-      const opened = await host.subscribe('agent', 'watchModels', {});
+      const opened = await host.subscribe('agent', 'watchModels', { limit: 2048 });
       if (!active()) {
         await opened.close();
         return;
@@ -608,48 +686,134 @@ function ModelMenu(props: {
     if (active() && !pending()) void owner.refreshModel();
   };
   const index = () => Math.min(selected(), Math.max(0, navEntries().length - 1));
+  const currentSubmenuCount = (): number => {
+    const sub = activeSub();
+    if (!sub) return 0;
+    if (sub === 'effort') {
+      const choice = readyChoice();
+      if (!choice) return 0;
+      const hasReset =
+        choice.defaultThinkingLevel == null &&
+        thinkingLevel(selectionForChoice(owner.backend(), choice)) != null;
+      return choice.thinkingLevels.length + (hasReset ? 1 : 0);
+    }
+    if (sub === 'speed') return speeds().length + 1;
+    if (sub.startsWith('group:')) {
+      return groupsByKey().get(sub.slice('group:'.length))?.choices.length ?? 0;
+    }
+    return 0;
+  };
+  const clampedSubmenuIndex = () =>
+    Math.min(submenuIndex(), Math.max(0, currentSubmenuCount() - 1));
   // Snap scroll viewports to whole rows so the bottom edge never cuts a label in half.
-  const maxVisibleRows = (cap = 7, reserve = 240) => {
-    const itemH = rowHeight();
+  const maxVisibleRows = (cap = 7, reserve = 240, itemH = rowHeight()) => {
     const available = Math.max(itemH * 3, windowSize().height - reserve);
     return Math.max(3, Math.min(cap, Math.floor(available / itemH)));
   };
   const modelAction = (choice: ModelChoice) =>
     action(selectionForChoice(owner.backend(), choice) ?? choice.selection, choice.label);
   const move = (delta: number) => {
+    const sub = activeSub();
+    if (sub !== null) {
+      const total = currentSubmenuCount();
+      if (total === 0) return;
+      const next = Math.max(0, Math.min(total - 1, clampedSubmenuIndex() + delta));
+      batch(() => {
+        keyboardNav.set(true);
+        submenuIndex.set(next);
+      });
+      if (sub.startsWith('group:')) {
+        submenuList?.scrollToIndex({
+          index: next,
+          animated: false,
+          viewPosition: delta > 0 ? 1 : 0,
+        });
+      }
+      return;
+    }
     const total = navEntries().length;
     if (total === 0) return;
     const next = Math.max(0, Math.min(total - 1, index() + delta));
     batch(() => {
-      cascadeOpen.set(null);
+      openCascade(null);
       keyboardNav.set(true);
       selected.set(next);
     });
-    if (searching() || groups().length === 1) {
-      list?.scrollToIndex({ index: next, animated: false, viewPosition: delta > 0 ? 1 : 0 });
-      if (next >= total - 2) void loadModels();
-    }
+    const activeList = searching() || groups().length === 1 ? list : groupList;
+    activeList?.scrollToIndex({ index: next, animated: false, viewPosition: delta > 0 ? 1 : 0 });
+    if (next >= total - 2) void loadModels();
   };
   const activate = () => {
+    const sub = activeSub();
+    if (sub !== null) {
+      const idx = clampedSubmenuIndex();
+      if (sub.startsWith('group:')) {
+        const group = groupsByKey().get(sub.slice('group:'.length));
+        const choice = group?.choices[idx];
+        if (choice) void submit(modelAction(choice));
+        return;
+      }
+      if (sub === 'effort') {
+        const choice = readyChoice();
+        if (!choice) return;
+        const level = choice.thinkingLevels[idx];
+        if (level !== undefined) {
+          selectEffort({
+            ...action(
+              withThinkingLevel(
+                selectionForChoice(owner.backend(), choice) ?? choice.selection,
+                choice.defaultThinkingLevel === level ? null : level,
+              ),
+            ),
+            level,
+          });
+        } else if (
+          choice.defaultThinkingLevel == null &&
+          thinkingLevel(selectionForChoice(owner.backend(), choice)) != null
+        ) {
+          resetEffort(
+            action(
+              withThinkingLevel(
+                selectionForChoice(owner.backend(), choice) ?? choice.selection,
+                null,
+              ),
+            ),
+          );
+        }
+        if (drillView() !== null) openDrill(null);
+        return;
+      }
+      if (sub === 'speed') {
+        const current = owner.backend();
+        const tierId = idx === 0 ? '' : (speeds()[idx - 1]?.id ?? '');
+        if (current?.kind === 'model') {
+          void submit(action({ ...current, serviceTier: tierId || null }));
+        }
+        if (drillView() !== null) openDrill(null);
+        return;
+      }
+      return;
+    }
     const entry = navEntries()[index()];
     if (!entry) return;
     if (entry.kind === 'choice') {
       void submit(modelAction(entry.choice));
       return;
     }
-    if (useCascade()) cascadeOpen.set(cascadeOpen() === entry.key ? null : entry.key);
-    else drillView.set(entry.key);
+    keyboardNav.set(true);
+    if (useCascade()) openCascade(cascadeOpen() === entry.key ? null : entry.key);
+    else openDrill(entry.key);
   };
   const dismiss = () => {
     if (active()) props.close(props.instance);
   };
   const cancel = () => {
     if (cascadeOpen() !== null) {
-      cascadeOpen.set(null);
+      openCascade(null);
       return;
     }
     if (drillView() !== null) {
-      drillView.set(null);
+      openDrill(null);
       return;
     }
     dismiss();
@@ -667,23 +831,30 @@ function ModelMenu(props: {
     choice: () => ModelChoice,
     options: {
       showSource?: () => boolean;
+      twoLineSource?: () => boolean;
       showIcon?: () => boolean;
       keyboardIndex?: () => number;
+      highlighted?: () => boolean;
       onHoverRow?: () => void;
     } = {},
   ) => {
     const checked = () => selectionForChoice(owner.backend(), choice()) !== null;
     const highlighted = () =>
-      options.keyboardIndex !== undefined &&
-      keyboardNav() &&
-      navEntries()[index()]?.key === routeId(choice());
+      options.highlighted
+        ? options.highlighted()
+        : options.keyboardIndex !== undefined &&
+          keyboardNav() &&
+          activeSub() === null &&
+          navEntries()[index()]?.key === routeId(choice());
+    const stacked = () => Boolean(options.twoLineSource?.());
+    const itemHeight = () => (stacked() ? searchRowHeight() : rowHeight());
+    const sourceLabel = () =>
+      choice().hostName ? `${choice().hostName} · ${choice().sourceName}` : choice().sourceName;
     return (
       <Button
         accessibilityLabel={tr('Use {model} · {connection}', {
           model: choice().label,
-          connection: choice().hostName
-            ? `${choice().hostName} · ${choice().sourceName}`
-            : choice().sourceName,
+          connection: sourceLabel(),
         })}
         disabled={pending()}
         selected={checked()}
@@ -697,8 +868,8 @@ function ModelMenu(props: {
         onPress={inputAction(submit, modelAction(choice()))}
         style={{
           ...menuRowStyle(),
-          minHeight: rowHeight(),
-          height: rowHeight(),
+          minHeight: itemHeight(),
+          height: itemHeight(),
           paddingVertical: 0,
           borderRadius: radius(8),
           backgroundColor: highlighted() ? stateLayer('hover') : undefined,
@@ -709,35 +880,68 @@ function ModelMenu(props: {
         <If when={Boolean(options.showIcon?.())}>
           <ModelSourceIcon choice={choice()} size={15} />
         </If>
-        <Text
-          style={[
-            {
-              ...captionTextStyle,
-              fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
-              color: C.text,
-              flex: 1,
-              minWidth: 0,
-            },
-            singleLineText,
-          ]}
+        <If
+          when={stacked()}
+          else={
+            <>
+              <Text
+                style={[
+                  {
+                    ...captionTextStyle,
+                    fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
+                    color: C.text,
+                    flex: 1,
+                    minWidth: 0,
+                  },
+                  singleLineText,
+                ]}
+              >
+                {choice().label}
+              </Text>
+              <If when={Boolean(options.showSource?.())}>
+                <Text
+                  style={[
+                    {
+                      ...metaTextStyle(),
+                      flexShrink: 1,
+                      maxWidth: 108,
+                    },
+                    singleLineText,
+                  ]}
+                >
+                  {sourceLabel()}
+                </Text>
+              </If>
+            </>
+          }
         >
-          {choice().label}
-        </Text>
-        <If when={Boolean(options.showSource?.())}>
-          <Text
-            style={[
-              {
-                ...metaTextStyle(),
-                flexShrink: 1,
-                maxWidth: 96,
-              },
-              singleLineText,
-            ]}
-          >
-            {choice().hostName
-              ? `${choice().hostName} · ${choice().sourceName}`
-              : choice().sourceName}
-          </Text>
+          <View style={{ flex: 1, minWidth: 0, gap: platform.idiom === 'terminal' ? 0 : 1 }}>
+            <Text
+              style={[
+                {
+                  ...captionTextStyle,
+                  lineHeight: 16,
+                  fontWeight: checked() ? fontWeights.medium : fontWeights.regular,
+                  color: C.text,
+                },
+                singleLineText,
+              ]}
+            >
+              {choice().label}
+            </Text>
+            <Text
+              style={[
+                {
+                  fontSize: fontSizes.caption,
+                  lineHeight: platform.idiom === 'terminal' ? 16 : 14,
+                  color: C.muted,
+                },
+                singleLineText,
+              ]}
+            >
+              {sourceLabel()}
+            </Text>
+          </View>
         </If>
         <View
           style={[
@@ -754,6 +958,7 @@ function ModelMenu(props: {
   };
 
   const renderGroupChoices = (group: () => ModelSourceGroup) => {
+    const subKey = () => `group:${group().key}`;
     const groupIds = computed(() => group().choices.map(routeId));
     const groupById = computed(
       () => new Map(group().choices.map((choice) => [routeId(choice), choice])),
@@ -761,26 +966,39 @@ function ModelMenu(props: {
     const maxRows = () => maxVisibleRows(8, 64);
     const listHeight = () => Math.min(group().choices.length, maxRows()) * rowHeight();
     return (
-      <List
-        each={groupIds()}
-        estimatedItemSize={rowHeight()}
-        style={{
-          height: listHeight(),
-          minHeight: rowHeight(),
-          maxHeight: maxRows() * rowHeight(),
-          flexShrink: 1,
-        }}
-      >
-        {(id) => (
-          <Each<string> of={[id()]} key={(key: string) => key}>
-            {(key) => {
-              const initial = groupById().get(key());
-              if (!initial) return <View />;
-              return renderChoiceRow(() => groupById().get(key()) ?? initial);
-            }}
-          </Each>
-        )}
-      </List>
+      <View onMouseEnter={clearHoverTimer} style={{ minHeight: 0, flexShrink: 1 }}>
+        <List
+          ref={(node) => {
+            submenuList = node;
+          }}
+          each={groupIds()}
+          estimatedItemSize={rowHeight()}
+          style={{
+            height: listHeight(),
+            minHeight: rowHeight(),
+            maxHeight: maxRows() * rowHeight(),
+            flexShrink: 1,
+          }}
+        >
+          {(id, idx) => (
+            <Each<string> of={[id()]} key={(key: string) => key}>
+              {(key) => {
+                const initial = groupById().get(key());
+                if (!initial) return <View />;
+                return renderChoiceRow(() => groupById().get(key()) ?? initial, {
+                  highlighted: () =>
+                    keyboardNav() && activeSub() === subKey() && clampedSubmenuIndex() === idx(),
+                  onHoverRow: () => {
+                    clearHoverTimer();
+                    keyboardNav.set(false);
+                    submenuIndex.set(idx());
+                  },
+                });
+              }}
+            </Each>
+          )}
+        </List>
+      </View>
     );
   };
 
@@ -790,20 +1008,27 @@ function ModelMenu(props: {
       key={(choice: ModelChoice) => routeId(choice)}
     >
       {(item) => (
-        <View>
+        <View onMouseEnter={clearHoverTimer}>
           <Each<string> of={item().thinkingLevels} key={(level: string) => level}>
-            {(level) => {
+            {(level, idx) => {
               const checked = () => effectiveThinkingLevel(owner.backend(), item()) === level();
+              const highlighted = () =>
+                keyboardNav() && activeSub() === 'effort' && clampedSubmenuIndex() === idx();
               const label = () => effortLabel(level());
               return (
                 <Button
                   disabled={pending()}
                   accessibilityLabel={tr('Use effort {level}', { level: label() })}
                   selected={checked()}
+                  onMouseEnter={() => {
+                    clearHoverTimer();
+                    keyboardNav.set(false);
+                    submenuIndex.set(idx());
+                  }}
                   onPress={inputAction(
                     (request: EffortAction) => {
                       selectEffort(request);
-                      if (closeAfter) drillView.set(null);
+                      if (closeAfter) openDrill(null);
                     },
                     {
                       ...action(
@@ -821,6 +1046,7 @@ function ModelMenu(props: {
                     height: rowHeight(),
                     paddingVertical: 0,
                     borderRadius: radius(8),
+                    backgroundColor: highlighted() ? stateLayer('hover') : undefined,
                   }}
                   focusVisibleStyle={menuRowHoverStyle()}
                   disabledStyle={saving() ? controlDisabledStyle : undefined}
@@ -859,14 +1085,19 @@ function ModelMenu(props: {
               thinkingLevel(selectionForChoice(owner.backend(), item())) != null
             }
           >
-            <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+            <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
             <Button
               disabled={pending()}
               accessibilityLabel={tr('Use provider settings')}
+              onMouseEnter={() => {
+                clearHoverTimer();
+                keyboardNav.set(false);
+                submenuIndex.set(item().thinkingLevels.length);
+              }}
               onPress={inputAction(
                 (request: SelectionAction) => {
                   resetEffort(request);
-                  if (closeAfter) drillView.set(null);
+                  if (closeAfter) openDrill(null);
                 },
                 action(
                   withThinkingLevel(
@@ -881,6 +1112,12 @@ function ModelMenu(props: {
                 height: rowHeight(),
                 paddingVertical: 0,
                 borderRadius: radius(8),
+                backgroundColor:
+                  keyboardNav() &&
+                  activeSub() === 'effort' &&
+                  clampedSubmenuIndex() === item().thinkingLevels.length
+                    ? stateLayer('hover')
+                    : undefined,
               }}
               focusVisibleStyle={menuRowHoverStyle()}
               disabledStyle={saving() ? controlDisabledStyle : undefined}
@@ -901,7 +1138,7 @@ function ModelMenu(props: {
   );
 
   const renderSpeedItems = (closeAfter = false) => (
-    <View>
+    <View onMouseEnter={clearHoverTimer}>
       <Each
         of={[
           { value: '', title: tr('Default') },
@@ -909,17 +1146,24 @@ function ModelMenu(props: {
         ]}
         key={(choice) => choice.value}
       >
-        {(choice) => {
+        {(choice, idx) => {
           const checked = () => (serviceTier(owner.backend()) ?? '') === choice().value;
+          const highlighted = () =>
+            keyboardNav() && activeSub() === 'speed' && clampedSubmenuIndex() === idx();
           return (
             <Button
               disabled={pending()}
               selected={checked()}
               accessibilityLabel={choice().title}
+              onMouseEnter={() => {
+                clearHoverTimer();
+                keyboardNav.set(false);
+                submenuIndex.set(idx());
+              }}
               onPress={inputAction(
                 (request: SelectionAction | null) => {
                   if (request) void submit(request);
-                  if (closeAfter) drillView.set(null);
+                  if (closeAfter) openDrill(null);
                 },
                 (() => {
                   const current = owner.backend();
@@ -934,6 +1178,7 @@ function ModelMenu(props: {
                 height: rowHeight(),
                 paddingVertical: 0,
                 borderRadius: radius(8),
+                backgroundColor: highlighted() ? stateLayer('hover') : undefined,
               }}
               focusVisibleStyle={menuRowHoverStyle()}
               disabledStyle={saving() ? controlDisabledStyle : undefined}
@@ -973,7 +1218,7 @@ function ModelMenu(props: {
     <>
       <Button
         accessibilityLabel={tr('Back')}
-        onPress={() => drillView.set(null)}
+        onPress={() => openDrill(null)}
         style={{
           ...menuRowStyle(),
           minHeight: rowHeight(),
@@ -1000,7 +1245,7 @@ function ModelMenu(props: {
           {title}
         </Text>
       </Button>
-      <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+      <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
     </>
   );
 
@@ -1045,7 +1290,8 @@ function ModelMenu(props: {
         }
       >
         <View
-          onMouseEnter={() => cascadeOpen.set(null)}
+          onMouseEnter={() => scheduleCascade(null)}
+          onMouseLeave={clearHoverTimer}
           style={{
             ...menuRowStyle(),
             minHeight: rowHeight(),
@@ -1063,6 +1309,7 @@ function ModelMenu(props: {
             value={query()}
             readonly={saving()}
             onChange={({ value: text }) => {
+              clearHoverTimer();
               batch(() => {
                 query.set(text);
                 cascadeOpen.set(null);
@@ -1090,6 +1337,7 @@ function ModelMenu(props: {
             size={11}
             visible={query().length > 0}
             onPress={() => {
+              clearHoverTimer();
               batch(() => {
                 query.set('');
                 cascadeOpen.set(null);
@@ -1101,7 +1349,7 @@ function ModelMenu(props: {
             }}
           />
         </View>
-        <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
         <If when={searching() || groups().length === 1}>
           <If when={flatChoices().length > 0}>
             <List
@@ -1109,14 +1357,27 @@ function ModelMenu(props: {
               ref={(node) => {
                 list = node;
               }}
-              estimatedItemSize={rowHeight()}
+              estimatedItemSize={searching() ? searchRowHeight() : rowHeight()}
               onLoadMore={() => {
                 if (!error()) void loadModels();
               }}
               style={{
-                height: Math.min(flatChoices().length, maxVisibleRows(7, 220)) * rowHeight(),
-                minHeight: rowHeight(),
-                maxHeight: maxVisibleRows(7, 220) * rowHeight(),
+                height:
+                  Math.min(
+                    flatChoices().length,
+                    maxVisibleRows(
+                      searching() ? 6 : 7,
+                      220,
+                      searching() ? searchRowHeight() : rowHeight(),
+                    ),
+                  ) * (searching() ? searchRowHeight() : rowHeight()),
+                minHeight: searching() ? searchRowHeight() : rowHeight(),
+                maxHeight:
+                  maxVisibleRows(
+                    searching() ? 6 : 7,
+                    220,
+                    searching() ? searchRowHeight() : rowHeight(),
+                  ) * (searching() ? searchRowHeight() : rowHeight()),
                 flexShrink: 1,
               }}
             >
@@ -1126,10 +1387,10 @@ function ModelMenu(props: {
                     const initial = flatById().get(key());
                     if (!initial) return <View />;
                     return renderChoiceRow(() => flatById().get(key()) ?? initial, {
-                      showSource: searching,
+                      twoLineSource: searching,
                       showIcon: searching,
                       keyboardIndex: idx,
-                      onHoverRow: () => cascadeOpen.set(null),
+                      onHoverRow: () => scheduleCascade(null),
                     });
                   }}
                 </Each>
@@ -1138,20 +1399,34 @@ function ModelMenu(props: {
           </If>
         </If>
         <If when={!searching() && groups().length > 1}>
-          <Scroll
+          <List
+            ref={(node) => {
+              groupList = node;
+            }}
+            each={groupKeys()}
+            estimatedItemSize={rowHeight()}
+            onLoadMore={() => {
+              if (!error()) void loadModels();
+            }}
             style={{
+              height: Math.min(groups().length, maxVisibleRows(7, 220)) * rowHeight(),
+              minHeight: rowHeight(),
               maxHeight: maxVisibleRows(7, 220) * rowHeight(),
               flexShrink: 1,
             }}
           >
-            <View>
-              <Each<ModelSourceGroup> of={groups()} key={(group) => group.key}>
-                {(item, idx) => {
-                  const group = () => item();
+            {(groupKey, idx) => (
+              <Each<string> of={[groupKey()]} key={(key: string) => key}>
+                {(key) => {
+                  const initial = groupsByKey().get(key());
+                  if (!initial) return <View />;
+                  const group = () => groupsByKey().get(key()) ?? initial;
                   const subKey = () => `group:${group().key}`;
                   const isOpen = () => cascadeOpen() === subKey();
                   const highlighted = () =>
-                    keyboardNav() && navEntries()[index()]?.key === subKey();
+                    keyboardNav() &&
+                    activeSub() === null &&
+                    navEntries()[index()]?.key === subKey();
                   const containsActive = () =>
                     group().choices.some(
                       (choice) => selectionForChoice(owner.backend(), choice) !== null,
@@ -1163,13 +1438,14 @@ function ModelMenu(props: {
                       onMouseEnter={() => {
                         keyboardNav.set(false);
                         selected.set(idx());
-                        if (useCascade()) cascadeOpen.set(subKey());
+                        if (useCascade()) scheduleCascade(subKey());
                       }}
+                      onMouseLeave={clearHoverTimer}
                       onPress={() => {
                         if (useCascade()) {
-                          cascadeOpen.set(isOpen() ? null : subKey());
+                          openCascade(isOpen() ? null : subKey());
                         } else {
-                          drillView.set(subKey());
+                          openDrill(subKey());
                         }
                       }}
                       style={{
@@ -1210,14 +1486,14 @@ function ModelMenu(props: {
                         showSource: () => true,
                         showIcon: () => true,
                         keyboardIndex: idx,
-                        onHoverRow: () => cascadeOpen.set(null),
+                        onHoverRow: () => scheduleCascade(null),
                       })}
                     >
                       <If when={useCascade()} else={triggerRow()}>
                         <Popover
                           open={isOpen()}
                           onOpenChange={({ open: next, reason }) => {
-                            if (!next && reason === 'cancel' && isOpen()) cascadeOpen.set(null);
+                            if (!next && reason === 'cancel' && isOpen()) openCascade(null);
                           }}
                           closeOnPressOutside={false}
                           placement="right"
@@ -1227,7 +1503,7 @@ function ModelMenu(props: {
                           {...dropdownMotionProps('right', 'start')}
                           popupStyle={{
                             ...floatingStyle(),
-                            width: Math.min(256, Math.max(0, windowSize().width - 16)),
+                            width: Math.min(276, Math.max(0, windowSize().width - 16)),
                             maxHeight: Math.min(320, Math.max(0, windowSize().height - 16)),
                           }}
                           trigger={triggerRow()}
@@ -1239,8 +1515,8 @@ function ModelMenu(props: {
                   );
                 }}
               </Each>
-            </View>
-          </Scroll>
+            )}
+          </List>
         </If>
         <If
           when={
@@ -1256,7 +1532,7 @@ function ModelMenu(props: {
         >
           <Text style={noteStyle()}>{tr('No models match this search.')}</Text>
         </If>
-        <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
         <View accessibilityLabel={tr('Choose reasoning effort')}>
           {(() => {
             const isOpen = () => cascadeOpen() === 'effort';
@@ -1266,13 +1542,14 @@ function ModelMenu(props: {
                 disabled={pending() || !hasEffortControls()}
                 onMouseEnter={() => {
                   keyboardNav.set(false);
-                  if (useCascade() && hasEffortControls()) cascadeOpen.set('effort');
-                  else if (useCascade()) cascadeOpen.set(null);
+                  if (useCascade() && hasEffortControls()) scheduleCascade('effort');
+                  else if (useCascade()) scheduleCascade(null);
                 }}
+                onMouseLeave={clearHoverTimer}
                 onPress={() => {
                   if (!hasEffortControls()) return;
-                  if (useCascade()) cascadeOpen.set(isOpen() ? null : 'effort');
-                  else drillView.set('effort');
+                  if (useCascade()) openCascade(isOpen() ? null : 'effort');
+                  else openDrill('effort');
                 }}
                 style={{
                   ...menuRowStyle(),
@@ -1305,7 +1582,7 @@ function ModelMenu(props: {
                 <Popover
                   open={isOpen()}
                   onOpenChange={({ open: next, reason }) => {
-                    if (!next && reason === 'cancel' && isOpen()) cascadeOpen.set(null);
+                    if (!next && reason === 'cancel' && isOpen()) openCascade(null);
                   }}
                   closeOnPressOutside={false}
                   placement="right"
@@ -1335,11 +1612,12 @@ function ModelMenu(props: {
                 disabled={pending()}
                 onMouseEnter={() => {
                   keyboardNav.set(false);
-                  if (useCascade()) cascadeOpen.set('speed');
+                  if (useCascade()) scheduleCascade('speed');
                 }}
+                onMouseLeave={clearHoverTimer}
                 onPress={() => {
-                  if (useCascade()) cascadeOpen.set(isOpen() ? null : 'speed');
-                  else drillView.set('speed');
+                  if (useCascade()) openCascade(isOpen() ? null : 'speed');
+                  else openDrill('speed');
                 }}
                 style={{
                   ...menuRowStyle(),
@@ -1369,7 +1647,7 @@ function ModelMenu(props: {
                 <Popover
                   open={isOpen()}
                   onOpenChange={({ open: next, reason }) => {
-                    if (!next && reason === 'cancel' && isOpen()) cascadeOpen.set(null);
+                    if (!next && reason === 'cancel' && isOpen()) openCascade(null);
                   }}
                   closeOnPressOutside={false}
                   placement="right"
@@ -1390,11 +1668,12 @@ function ModelMenu(props: {
             );
           })()}
         </If>
-        <View style={[hairlineSeparatorStyle(), { pointerEvents: 'none' }]} />
+        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
         <Button
           disabled={pending()}
           accessibilityLabel={tr('Manage models')}
-          onMouseEnter={() => cascadeOpen.set(null)}
+          onMouseEnter={() => scheduleCascade(null)}
+          onMouseLeave={clearHoverTimer}
           onPress={inputAction(props.manage, null)}
           style={{
             ...menuRowStyle(),
