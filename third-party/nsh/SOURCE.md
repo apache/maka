@@ -112,6 +112,8 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   yield touches on selection handles and horizontally scrollable descendants.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
+  Titled keymap bindings expose discoverable UIKit Command shortcuts. The
+  active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just
   like insertion. Multiline replacements use UIKit’s own undo manager.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.

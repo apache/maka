@@ -739,6 +739,9 @@ export function ChatScreen(
   } & (
     | {
         mainChat?: ScopedSession;
+        onNewChat: () => void;
+        onShowChats: () => void;
+        onStepChat: (step: -1 | 1) => void;
         onBotRestarted: (item: ScopedSession) => void;
         onFamily: (target: FamilyTarget, zoomSource?: string) => void;
         onOpenProjectFiles: (item: ScopedSession, fileDragScope: () => string | undefined) => void;
@@ -3039,6 +3042,7 @@ export function ChatScreen(
     chatSearchKeyScope({
       unobstructed:
         chatUnobstructed() &&
+        !computer() &&
         !dictation.active() &&
         !composing() &&
         !suggestions.visible() &&
@@ -3050,10 +3054,26 @@ export function ChatScreen(
       focused,
     });
   effect(() => {
-    if (searching()) return;
-    const when = searchKeyScope(suggestions.focused());
+    if (props.pendingSide || searching()) return;
+    const editing = suggestions.focused();
+    const when = searchKeyScope(editing);
     if (!when) return;
-    cleanup(keymap.bind('mod+f', () => selectNavigationAction('search'), { when }));
+    cleanup(
+      keymap.bind('mod+f', () => selectNavigationAction('search'), {
+        when,
+        title: tr('Search in Chat'),
+      }),
+    );
+    cleanup(keymap.bind('escape', editing ? () => inputRef?.blur() : props.onBack, { when }));
+    if (editing) return;
+    const bind = (key: string, title: string, action: () => void) =>
+      cleanup(keymap.bind(key, action, { when: 'notEditing', title }));
+    bind('mod+j', tr('Message composer'), () => inputRef?.focus());
+    bind('mod+n', tr('New Chat'), props.onNewChat);
+    bind('mod+o', tr('Chats'), props.onShowChats);
+    const step = props.onStepChat;
+    bind('mod+shift+[', tr('Previous chat'), () => step(-1));
+    bind('mod+shift+]', tr('Next chat'), () => step(1));
   });
 
   const headerActions = () => (
@@ -3302,6 +3322,13 @@ export function ChatScreen(
         ? tr('Scroll to latest') + ' · ' + tr('New messages: {count}', { count: newMessages() })
         : tr('Scroll to latest');
     const jumpToLatest = () => scrollToBottom(!reduceMotion());
+    effect(() => {
+      if (!searchKeyScope(false) || searching() || !showLatest()) return;
+      return keymap.bind('mod+l', jumpToLatest, {
+        when: 'notEditing',
+        title: tr('Scroll to latest'),
+      });
+    });
 
     const showRoomPins = () =>
       !searching() && !compact() && !ctrl.roomWindow() && roomPins().length > 0;

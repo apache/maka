@@ -62,7 +62,6 @@ import {
   hostListStatus,
   hostStatusKind,
   hostStatusText,
-  isPairingModalOpen,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -142,7 +141,6 @@ import {
   type ChatSelection,
   createChatSelection,
 } from './ChatListSelectionBar';
-import { NewChatSheet } from './NewChatSheet';
 
 const projectPreviewLimit = 6;
 
@@ -1193,6 +1191,13 @@ function SessionSection(props: {
   );
 }
 
+export const canCompose = () =>
+  connectedHosts().some(
+    (c) =>
+      hasAgentEndpoint(c.connection) &&
+      (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
+  );
+
 const CatalogSearch = nativeComponent<
   { initialQuery: string; placeholder: string },
   { query: { value: string } }
@@ -1217,15 +1222,16 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
 
 export function ChatListScreen(props: {
   active: () => boolean;
-  shortcutsActive: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
+  onNewChat: () => void;
+  covered: boolean;
+  registerRows(rows: () => Iterable<ScopedSession>): () => void;
   onOpenMirror(rootId?: string): void;
   onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const insets = safeAreaInsets();
-  const newChatOpen = signal(false);
   const confirmingDelete = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
@@ -1299,9 +1305,8 @@ export function ChatListScreen(props: {
   const searchAvailable = () =>
     platform.os === 'ios' &&
     !selection.editingLayout() &&
-    !newChatOpen() &&
+    !props.covered &&
     !renamingItem() &&
-    !isPairingModalOpen() &&
     !confirmingDelete();
   const bottomPadding = () =>
     selection.editingLayout()
@@ -1364,6 +1369,7 @@ export function ChatListScreen(props: {
     }
     yield* recent;
   }
+  cleanup(props.registerRows(visibleRows));
   const choices = (limit?: number) => {
     const generations = new Map(
       connectedHosts()
@@ -1395,9 +1401,9 @@ export function ChatListScreen(props: {
   const clearHighlight = () => highlighted.set(undefined);
   const shortcutsEnabled = () =>
     props.active() &&
-    props.shortcutsActive() &&
+    lifecycle() === 'active' &&
     !confirmingDelete() &&
-    !newChatOpen() &&
+    !props.covered &&
     !renamingItem() &&
     !selection.editing() &&
     !selection.busy();
@@ -1476,12 +1482,6 @@ export function ChatListScreen(props: {
       : showingArchivedSessions()
         ? tr('Archived')
         : tr('Chats');
-  const canCompose = () =>
-    connectedHosts().some(
-      (c) =>
-        hasAgentEndpoint(c.connection) &&
-        (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
-    );
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
@@ -1586,7 +1586,7 @@ export function ChatListScreen(props: {
   const openNewChat = () => {
     selection.dismiss();
     catalogSearch?.command('detach');
-    newChatOpen.set(true);
+    props.onNewChat();
   };
   const openRename = (item: ScopedSession) => {
     catalogSearch?.command('detach');
@@ -1633,6 +1633,10 @@ export function ChatListScreen(props: {
           },
         ],
   );
+  effect(() => {
+    if (!shortcutsEnabled()) return;
+    return keymap.bind('mod+n', openNewChat, { when: 'notEditing', title: tr('New Chat') });
+  });
   const headerRightItems = computed(() => {
     if (selection.editingLayout())
       return [
@@ -2199,12 +2203,6 @@ export function ChatListScreen(props: {
             onHeight={barHeight.set}
           />
         </If>
-        <NewChatSheet
-          open={newChatOpen()}
-          onClose={() => newChatOpen.set(false)}
-          onCreated={(created) => props.onOpenSession(created)}
-        />
-
         {/* Rename Conversation Sheet */}
         <Sheet
           open={renamingItem() !== null}

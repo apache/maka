@@ -128,14 +128,14 @@ export function ChatSearchBar(props: {
   effect(() => {
     const when = keyScope();
     if (!when) return;
-    cleanup(keymap.bind('mod+f', () => field?.focus(), { when }));
+    cleanup(keymap.bind('mod+f', () => field?.focus(), { when, title: tr('Search in Chat') }));
     cleanup(keymap.bind('escape', props.onClose, { when }));
   });
   effect(() => {
     const when = keyScope();
     if (!when || !canMove()) return;
-    cleanup(keymap.bind('mod+g', () => move(1), { when }));
-    cleanup(keymap.bind('mod+shift+g', () => move(-1), { when }));
+    cleanup(keymap.bind('mod+g', () => move(1), { when, title: tr('Next match') }));
+    cleanup(keymap.bind('mod+shift+g', () => move(-1), { when, title: tr('Previous match') }));
   });
 
   const count = () =>
