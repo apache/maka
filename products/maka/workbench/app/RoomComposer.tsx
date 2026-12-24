@@ -1364,11 +1364,11 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(12) : {}),
+          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(18) : {}),
         }}
       >
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
-          <ComposerShelf inset={12}>
+          <ComposerShelf inset={18}>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1434,7 +1434,7 @@ export function RoomComposer(props: {
                   borderColor: editorFocused() ? C.line : C.lineSoft,
                   ...sheetElevation(),
                 }),
-            borderRadius: radius(20),
+            borderRadius: radius(18),
             paddingHorizontal: 12,
             paddingTop: 11,
             paddingBottom: 9,

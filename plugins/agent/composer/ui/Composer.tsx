@@ -349,7 +349,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
   // Crisp desktop composer corner radius shared with its inline detail strip.
-  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 12 : radius(20));
+  const COMPOSER_CORNER = 18;
+  const cardRadius = () =>
+    platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
   const noConnections = () => platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false);
   const pending = () => props.pending?.() ?? null;
@@ -854,9 +856,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </If>
       {props.request}
       <If when={props.session() !== null}>{props.aboveTray}</If>
-      <View style={{ flexShrink: 0, ...composerTrayStyle(14, hasShelf()) }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(COMPOSER_CORNER, hasShelf()) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
-          <ComposerShelf inset={14}>
+          <ComposerShelf inset={COMPOSER_CORNER}>
             <Each of={shelfStatuses()} key="index">
               {(item, index) => (
                 <ComposerShelfRow
