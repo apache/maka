@@ -93,6 +93,7 @@ function drainCleanups() {
 }
 
 const { createAttachmentDraft, projectUploadRow } = await import('../app/attachmentDraft.ts');
+const { createFileAccessError } = await import('../app/fileAccessError.ts');
 const { message, renderText } = await import('../app/text.ts');
 
 function createDraftForTest(findUpload = async () => null) {
@@ -238,4 +239,37 @@ test('a failed upload lookup replaces the permission failure together with its s
   } finally {
     drainCleanups();
   }
+});
+
+test('a denied file before the first message is recognized until its error is replaced', () => {
+  const error = createFileAccessError();
+  const deny = () =>
+    error.fail(new Error('selected_file_permission_denied'), 'Could not attach the file.');
+
+  deny();
+  assert.equal(error.permissionDenied(), true);
+  assert.equal(error().includes('selected_file_permission_denied'), false);
+
+  error.set('Another failure');
+  assert.equal(error.permissionDenied(), false);
+
+  deny();
+  error.fail(new Error('disk_full'), 'Could not attach the file.');
+  assert.equal(error.permissionDenied(), false);
+
+  deny();
+  error.set('');
+  assert.equal(error.permissionDenied(), false);
+});
+
+test('a new attempt drops a denied file error and leaves unrelated errors alone', () => {
+  const error = createFileAccessError();
+  error.fail(new Error('selected_file_permission_denied'), 'Could not attach the file.');
+  error.clearDenied();
+  assert.equal(error(), '');
+  assert.equal(error.permissionDenied(), false);
+
+  error.set('Another failure');
+  error.clearDenied();
+  assert.equal(error(), 'Another failure');
 });

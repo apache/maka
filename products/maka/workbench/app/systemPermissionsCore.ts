@@ -26,7 +26,20 @@ export const hasSystemPermissionsPage = (target: PermissionTarget) =>
   target.os === 'macos' && target.idiom !== 'terminal';
 
 export const offersSystemPermissions = (
-  row: { readonly permissionDenied?: boolean },
+  row: { readonly kind: string; readonly permissionDenied?: boolean },
   target: PermissionTarget,
   canOpen: boolean,
-) => row.permissionDenied === true && canOpen && hasSystemPermissionsPage(target);
+) =>
+  row.kind === 'failed' &&
+  row.permissionDenied === true &&
+  canOpen &&
+  hasSystemPermissionsPage(target);
+
+/** Settings live in the main window, so the launcher window has to give way first. */
+export async function revealFromLauncher(
+  launcher: { opened(): boolean; close(): Promise<boolean> },
+  reveal: () => void,
+): Promise<void> {
+  if (launcher.opened() && !(await launcher.close())) return;
+  reveal();
+}

@@ -69,6 +69,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { revealFromLauncher } from './systemPermissionsCore';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
@@ -2424,7 +2425,10 @@ function App(
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
-      shell.openSettings(undefined, 'system-permissions');
+      void revealFromLauncher({ opened: launcherOpened, close: closeLauncher }, () => {
+        shell.openSettings(undefined, 'system-permissions');
+        mainWindow?.focus();
+      });
     }),
   );
   cleanup(

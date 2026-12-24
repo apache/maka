@@ -20,19 +20,60 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { offersSystemPermissions } from '../app/systemPermissionsCore.ts';
+import { offersSystemPermissions, revealFromLauncher } from '../app/systemPermissionsCore.ts';
 
-const denied = { permissionDenied: true };
+const denied = { kind: 'failed', permissionDenied: true };
 const mac = { os: 'macos', idiom: 'desktop' };
 
 test('System Permissions is offered only for permission failures on a macOS desktop with an opener', () => {
   assert.equal(offersSystemPermissions(denied, mac, true), true);
   assert.equal(offersSystemPermissions(denied, mac, false), false);
-  assert.equal(offersSystemPermissions({}, mac, true), false);
-  assert.equal(offersSystemPermissions({ permissionDenied: false }, mac, true), false);
+  assert.equal(offersSystemPermissions({ kind: 'failed' }, mac, true), false);
+  assert.equal(
+    offersSystemPermissions({ kind: 'failed', permissionDenied: false }, mac, true),
+    false,
+  );
   assert.equal(offersSystemPermissions(denied, { os: 'macos', idiom: 'terminal' }, true), false);
   for (const os of ['windows', 'linux', 'web', 'ios'])
     assert.equal(offersSystemPermissions(denied, { os, idiom: 'desktop' }, true), false);
+});
+
+test('an upload that has not failed keeps its own status text and offers no permission action', () => {
+  for (const kind of ['reading', 'uploading', 'unknown'])
+    assert.equal(offersSystemPermissions({ kind, permissionDenied: true }, mac, true), false, kind);
+});
+
+test('settings open at once when the launcher is closed', () => {
+  const calls = [];
+  void revealFromLauncher({ opened: () => false, close: async () => calls.push('close') > 0 }, () =>
+    calls.push('reveal'),
+  );
+  assert.deepEqual(calls, ['reveal']);
+});
+
+test('settings wait for the launcher to close, and stay shut if it refuses', async () => {
+  for (const [closed, expected] of [
+    [true, ['close', 'reveal']],
+    [false, ['close']],
+  ]) {
+    const calls = [];
+    const closing = Promise.withResolvers();
+    const done = revealFromLauncher(
+      {
+        opened: () => true,
+        close: () => {
+          calls.push('close');
+          return closing.promise;
+        },
+      },
+      () => calls.push('reveal'),
+    );
+    await Promise.resolve();
+    assert.deepEqual(calls, ['close']);
+    closing.resolve(closed);
+    await done;
+    assert.deepEqual(calls, expected);
+  }
 });
 
 test('permission guidance names the settings labels each locale actually shows', () => {

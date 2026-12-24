@@ -131,6 +131,8 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
+import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
 import {
   createText,
   createTransientText,
@@ -488,7 +490,7 @@ export function createConversationUi(
     },
   });
   const browserFocus = signal(false);
-  const error = createText();
+  const error = createFileAccessError();
   const status = createTransientText();
   const switching = signal(false);
   const activeControls = signal<ReadonlySet<string>>(new Set());
@@ -825,7 +827,7 @@ export function createConversationUi(
     pendingReveal = null;
   });
   const report = (reason: unknown) => {
-    if (alive) error.set(errorText(reason, 'Could not update the conversation.'));
+    if (alive) error.fail(reason, 'Could not update the conversation.');
   };
   const checkWorkspace = async () => {
     const workspace = pendingWorkspace();
@@ -863,6 +865,10 @@ export function createConversationUi(
       untracked(() => {
         void checkWorkspace();
       });
+  });
+  effect(() => {
+    pendingWorkspace();
+    untracked(error.clearDenied);
   });
   let observedSession: string | null = null;
   let wasVisible = false;
@@ -1598,6 +1604,7 @@ export function createConversationUi(
   const stagePending = (input: ComposerIntake, onText?: (text: string) => void) => {
     const workspace = pendingWorkspace();
     if (!workspace || pendingFileBusy() || pendingSending()) return;
+    error.clearDenied();
     const intake = host
       .stageIntake(input)
       .then((staged) => {
@@ -1635,7 +1642,7 @@ export function createConversationUi(
       })
       .catch((reason) => {
         if (alive && pendingWorkspace() === workspace)
-          error.set(errorText(reason, 'Could not attach the file.'));
+          error.fail(reason, 'Could not attach the file.');
       })
       .finally(() => {
         if (alive) pendingIntake.set(null);
@@ -4271,6 +4278,22 @@ export function createConversationUi(
               onPress: () => current.retryAttachmentMetadata(),
             }
           : undefined;
+        if (
+          !current &&
+          error.permissionDenied() &&
+          hasSystemPermissionsPage(platform) &&
+          shell()?.openSettings
+        ) {
+          return {
+            tone: 'danger',
+            message: tr('permissionSettings.fileDenied'),
+            action: {
+              label: tr('desktopLeases.openSystemPermissions'),
+              onPress: () => shell()?.openSettings(undefined, 'system-permissions'),
+            },
+            onDismiss: () => error.set(''),
+          };
+        }
         if ((current?.connected() ?? true) && error()) {
           return {
             tone: 'danger',
