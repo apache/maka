@@ -1629,7 +1629,7 @@ async fn seed_automatic_memory(
     }
 }
 
-async fn wait_successful_script_check(client: &Client, task_id: &str) {
+async fn wait_successful_script_check(client: &Client, task_id: &str) -> u64 {
     tokio::time::timeout(Duration::from_secs(30), async {
         let mut first_due = None;
         loop {
@@ -1647,13 +1647,13 @@ async fn wait_successful_script_check(client: &Client, task_id: &str) {
             assert!(task["lastError"].is_null(), "{detail}");
             let next = task["nextFireAt"].as_i64().unwrap();
             if next > *first_due.get_or_insert(next) {
-                break;
+                break detail["detail"]["revision"].as_u64().unwrap();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("script did not complete its next check");
+    .expect("script did not complete its next check")
 }
 
 async fn recall_search_once(client: &Client, term: &str) -> Value {
@@ -4772,7 +4772,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
-        let (mut client, address) = host.ready().await.expect("Host ready");
+        let (mut client, mut address) = host.ready().await.expect("Host ready");
         if let Some(previous_revision) = manifest.legacy_pairing_revision {
             assert_eq!(client.publication().await.unwrap().source.revision, previous_revision + 1,
                 "cold startup did not replace the outdated bundled application");
@@ -4867,18 +4867,37 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 .values()
                 .any(|versions| versions.contains(&80));
             if sealed_with_codemode {
-                wait_successful_script_check(&client, id).await;
-            } else {
-                let detail = call(
+                let revision = wait_successful_script_check(&client, id).await;
+                let paused = call(
                     &client,
                     "agent",
-                    "schedules",
-                    json!({ "kind": "get", "taskId": id }),
+                    "schedule",
+                    json!({"kind":"pause", "taskId":id, "revision":revision}),
                     Attachments::new(),
                 )
                 .await;
-                let task = &detail["detail"]["task"];
-                assert_eq!(task["status"], "paused", "{detail}");
+                assert_eq!(paused["kind"], "committed", "{paused}");
+
+                // Pause prevents new checks but cannot join one already holding the workspace.
+                host.retire(&mut client, &address).await.expect("drain script checks");
+                host = Host::spawn_command(build_command(bin, &dirs), &dirs.root).unwrap();
+                (client, address) = host.ready().await.expect("reopen paused capsule");
+            }
+            let detail = call(
+                &client,
+                "agent",
+                "schedules",
+                json!({ "kind": "get", "taskId": id }),
+                Attachments::new(),
+            )
+            .await;
+            let task = &detail["detail"]["task"];
+            assert_eq!(task["status"], "paused", "{detail}");
+            if sealed_with_codemode {
+                assert_eq!(detail["detail"]["scriptState"], manifest.nonce, "{detail}");
+                assert_eq!(task["fireCount"], 0, "{detail}");
+                assert!(task["lastError"].is_null(), "{detail}");
+            } else {
                 assert!(
                     task["lastError"]
                         .as_str()
@@ -6635,11 +6654,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             .await
             .unwrap();
         assert_eq!(granted, manifest.host_peer_id.is_some());
+        assert!(!settings.is_host_admin(peer.clone(), COMPAT_PEER_GRANT.into()).await.unwrap());
         if granted {
             let devices = settings.list_host_peer_access().await.unwrap();
             let device = devices.iter().find(|device| device.peer_id == peer.as_str()).unwrap();
             assert!(device.label.is_empty() && device.created_at.is_empty());
+            settings.set_host_admin(peer.clone(), COMPAT_PEER_GRANT.into(), true).await.unwrap();
+            assert!(settings.is_host_admin(peer.clone(), COMPAT_PEER_GRANT.into()).await.unwrap());
             assert!(settings.revoke_host_peer_access(peer.clone()).await.unwrap());
+            assert!(!settings.is_host_admin(peer.clone(), COMPAT_PEER_GRANT.into()).await.unwrap());
         }
         let redeem = async |settings: &ConfigurationStore| {
                 settings

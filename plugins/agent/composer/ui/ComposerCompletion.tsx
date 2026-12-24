@@ -56,11 +56,15 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   floatingStyle,
+  fontSizes,
+  lineWidth,
   menuDetailTextStyle,
   menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  radius,
+  singleLineText,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
@@ -1525,17 +1529,25 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   focusVisibleStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
-                  <Icon name={row().icon} color={C.secondary} />
-                  <View style={{ flex: 1, minWidth: 0, flexDirection: 'row', gap: 8 }}>
+                  <Icon name={row().icon} size={14} color={C.secondary} />
+                  <View
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                  >
                     <Text
                       style={[
                         {
                           ...captionTextStyle,
                           color: C.text,
                           flexShrink: 0,
-                          maxWidth: row().detail ? '70%' : '100%',
+                          maxWidth: row().detail ? '62%' : '100%',
                         },
-                        { numberOfLines: 1 },
+                        singleLineText,
                       ]}
                     >
                       {row().title}
@@ -1543,8 +1555,14 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     <If when={row().detail}>
                       <Text
                         style={[
-                          { ...captionTextStyle, color: C.muted, flex: 1, minWidth: 0 },
-                          { numberOfLines: 1 },
+                          {
+                            fontSize: fontSizes.caption,
+                            lineHeight: 16,
+                            color: C.muted,
+                            flex: 1,
+                            minWidth: 0,
+                          },
+                          singleLineText,
                         ]}
                       >
                         {row().detail}
@@ -1552,10 +1570,31 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     </If>
                   </View>
                   <If when={row().shortcut}>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{row().shortcut}</Text>
+                    <View
+                      style={{
+                        paddingHorizontal: 5,
+                        paddingVertical: 1,
+                        borderRadius: radius(4),
+                        backgroundColor: C.card,
+                        borderWidth: lineWidth(),
+                        borderColor: C.lineSoft,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizes.micro,
+                          lineHeight: 14,
+                          color: C.muted,
+                        }}
+                      >
+                        {row().shortcut}
+                      </Text>
+                    </View>
                   </If>
                   <If when={state.opened()?.source === 'references' && state.index() === index()}>
-                    <Text style={{ ...menuDetailTextStyle, color: C.muted }}>↵</Text>
+                    <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                      ↵
+                    </Text>
                   </If>
                 </Button>
               </View>
