@@ -38,19 +38,24 @@ import {
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   controlsLeft,
   headerShowsSidebarToggle,
+  headerInsets,
+  sidebarShortcut,
+  sidebarRowHeight,
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
-  PANEL_INSET,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   windowDrag,
 } from './chrome';
 import { appearance } from './appearance';
 import {
+  contrast,
   darkBackground,
+  defaultRuntimePalette,
   lookChoice,
   lookElevation,
   lookRadius,
@@ -58,6 +63,7 @@ import {
   lookTokens,
   mix,
   PILL,
+  presetLooks,
   shapeValue,
   type Look,
   type LookTokens,
@@ -116,78 +122,57 @@ export function textTooltip(
 // surface in light and its darkest in dark; the sidebar sits one step toward the middle (about 2%
 // ink in light, 4% white in dark), and sheets, menus and fills step from the panel.
 const DARK = {
-  /** The content panel: the darkest surface. */
-  background: '#111418',
-  /** A sheet, a menu or a popover: about 5% white over the panel. */
-  surface: '#1d2025',
-  /** A fill on a sheet: inline code, a track, a badge. */
-  raised: '#21252b',
-  text: '#eef1f5',
-  secondary: '#c3c9d1',
-  muted: '#8e97a2',
-  accent: '#6cbcf0',
-  accentHover: '#9ad3f7',
-  /** The accent as text on the window's surfaces (links, a selected item's label). */
-  accentText: '#6cbcf0',
+  ...defaultRuntimePalette.dark,
+  accentHover: '#93c5fd',
   /** Text and icons on an accent fill. */
-  onAccent: '#0f1215',
+  onAccent: '#0d1016',
   /** The fill of the one action a view leads with (Send, a dialog's confirm): ink, not a hue. */
-  action: '#eef1f5',
+  action: '#eceff5',
   /** `action` hovered or pressed. */
-  actionHover: '#d3d9e1',
+  actionHover: '#d5dce7',
   /** Text and icons on an `action` fill. */
-  onAction: '#12161c',
+  onAction: '#11151d',
   /** Maka's own mark: the logo's blue. */
-  brand: '#47a3e2',
-  warning: '#e7b86b',
-  danger: '#f48a8a',
+  brand: '#60a5fa',
+  warning: '#fbbf24',
+  danger: '#f87171',
   /** Lines and state layers are the ink (`text`) at a fixed opacity, so one reads alike on every
-   * surface it crosses. `line` (9% in light, 11% in dark) frames a field or the panel's edge and
+   * surface it crosses. `line` (10% in light, 11% in dark) frames a field or the panel's edge and
    * marks a focused composer. */
-  line: '#eef1f51c',
+  line: '#eceff51c',
   /** The quiet line (6%, 7% in dark): what rests on the panel (a message, a tool's card, a menu)
    * and the rules that divide rows. */
-  lineSoft: '#eef1f512',
+  lineSoft: '#eceff511',
   /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
-  pressed: '#2b3037',
-  /** The sidebar's and title bar's fill. */
-  sidebar: '#1b1e22',
-  success: '#9bd5a5',
-  added: '#1d3326',
-  removed: '#3a2428',
+  pressed: '#2b3344',
+  success: '#4ade80',
+  added: '#1a3326',
+  removed: '#3a2228',
   /** Behind a dialog. */
   scrim: '#00000099',
   /** Under what floats: menus and popovers. */
   shadow: '#00000099',
   /** Light along a lifted surface's top edge. */
-  highlight: '#ffffff11',
+  highlight: '#ffffff0e',
 };
 const LIGHT: typeof DARK = {
-  background: '#ffffff',
-  surface: '#f3f5f7',
-  raised: '#e9ecf0',
-  text: '#12161c',
-  secondary: '#3d444e',
-  muted: '#5f6772',
-  accent: '#1a6aa8',
-  accentHover: '#155a90',
-  accentText: '#1a6aa8',
+  ...defaultRuntimePalette.light,
+  accentHover: '#1d4ed8',
   onAccent: '#ffffff',
-  action: '#12161c',
-  actionHover: '#2d343e',
+  action: '#141820',
+  actionHover: '#2a3140',
   onAction: '#ffffff',
-  brand: '#47a3e2',
-  warning: '#9a5b00',
-  danger: '#c43c3c',
-  line: '#12161c17',
-  lineSoft: '#12161c0f',
-  pressed: '#e0e4e9',
-  sidebar: '#f8f9fa',
-  success: '#1f7a3a',
+  brand: '#2563eb',
+  warning: '#b45309',
+  danger: '#b91c1c',
+  line: '#1418201a',
+  lineSoft: '#14182010',
+  pressed: '#dfe4eb',
+  success: '#15803d',
   added: '#e2f3e6',
   removed: '#fbe7e8',
   scrim: '#0c121c40',
-  shadow: '#0c121c29',
+  shadow: '#0c121c24',
   highlight: '#ffffff',
 };
 /** The default palette's colors in one appearance. */
@@ -222,7 +207,7 @@ export function lookShape(look: () => Look | null, dark?: boolean) {
     /** A corner of radius `n` in the default look, as this look draws it. */
     radius: (n: number) => {
       const value = shaped();
-      return value ? lookRadius(value, n) : n;
+      return value ? lookRadius(value, n) : lookRadius(presetLooks.default, n);
     },
     /** The width of the line around a control, a field or a card. */
     lineWidth: () => {
@@ -576,7 +561,7 @@ export const shortcut = (label: string, keystroke: string) =>
 export const controlStyle = () =>
   ({
     minHeight: isTouchIdiom() ? 36 : 32,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
     borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
@@ -793,10 +778,41 @@ export function lookDepth(look: () => Look | null, dark?: boolean) {
             : ring;
       return { backgroundColor: colors.sheet, boxShadow };
     },
+    /** A selected row resting on the sidebar chrome (`C.chrome`): crisp sheet surface when chrome
+     * and sheet have distinct luminance, falling back to a tinted selection layer on low-contrast
+     * dark flat or high-contrast presets (`mono`, `terminal`, `contrast`). */
+    sidebarSelectedRowStyle: () => {
+      if (terminal) return { backgroundColor: colors.raised };
+      const value = look();
+      const high = !!value && lookChoice(value, 'contrast') === 'high';
+      if (contrast(colors.sheet, colors.chrome) < SIDEBAR_SHEET_MIN_CONTRAST) {
+        return {
+          backgroundColor: inked(stateAlphaOf('selected', darkInk(), high)),
+          boxShadow: `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.06 : 0.055)}`,
+        };
+      }
+      const ring = `inset 0 0 0 1px ${high ? colors.line : inked(darkInk() ? 0.09 : 0.08)}`;
+      const own = controlShadow();
+      const boxShadow =
+        'boxShadow' in own
+          ? `${ring}, ${own.boxShadow}`
+          : lit()
+            ? darkInk()
+              ? `inset 0 1px 0 ${colors.highlight}, ${ring}`
+              : `${ring}, 0 1px 2px ${inked(0.06)}`
+            : ring;
+      return { backgroundColor: colors.sheet, boxShadow };
+    },
     /** The highlight along a field's top edge, null where the look draws none. */
     fieldHighlight: () => (terminal || !lit() ? null : darkInk() ? '#ffffff0d' : colors.highlight),
   };
 }
+/** Minimum luminance contrast between `sheet` and `chrome` required to use `sheet` as a distinct
+ * selected sidebar row fill instead of a translucent selection layer. */
+const SIDEBAR_SHEET_MIN_CONTRAST = 1.07;
+/** Whether the active look uses `C.sheet` (vs a translucent selection layer) for selected sidebar rows. */
+export const sidebarSelectedUsesSheet = () =>
+  platform.idiom !== 'terminal' && contrast(C.sheet, C.chrome) >= SIDEBAR_SHEET_MIN_CONTRAST;
 /** The elevation of the look in effect. */
 export const {
   topHighlightStyle,
@@ -804,6 +820,7 @@ export const {
   dialogElevation,
   sheetElevation,
   raisedControlStyle,
+  sidebarSelectedRowStyle,
   fieldHighlight,
 } = lookDepth(() => appearance.look());
 /** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
@@ -822,8 +839,8 @@ export { PILL };
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
  * Terminals draw their own composer. */
 export const COMPOSER_TRAY_INSET = 4;
-export const composerTrayStyle = (corner: number) =>
-  platform.idiom === 'terminal'
+export const composerTrayStyle = (corner: number, hasShelf = true) =>
+  platform.idiom === 'terminal' || !hasShelf
     ? {}
     : {
         backgroundColor: C.chrome,
@@ -834,17 +851,23 @@ export const composerTrayStyle = (corner: number) =>
         ...sheetElevation(),
       };
 /** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
- * pass `focused`. Where a look draws heavy lines (wider than a point, or high contrast) the tray's
- * line frames the field alone, so the two do not read as a double frame; focus still draws `line`. */
-export const composerFieldStyle = (focused = false) => ({
+ * pass `focused`. Standalone renders a full border + elevation (`lineSoft` at rest, `line` on focus);
+ * inside a tray, heavy-border/high-contrast looks let the tray's line frame the field at rest while
+ * focus still draws `line`. */
+export const composerFieldStyle = (focused = false, standalone = false) => ({
   backgroundColor: C.sheet,
   ...(lineWidth() > 1 || highContrast()
-    ? { borderWidth: 1, borderColor: focused ? C.line : 'transparent' }
+    ? {
+        borderWidth: standalone ? lineWidth() : 1,
+        borderColor: focused ? C.line : standalone ? C.lineSoft : 'transparent',
+      }
     : { borderWidth: lineWidth(), borderColor: focused ? C.line : C.lineSoft }),
-  ...(() => {
-    const highlight = fieldHighlight();
-    return highlight ? { boxShadow: `inset 0 1px 0 ${highlight}` } : {};
-  })(),
+  ...(standalone
+    ? sheetElevation()
+    : (() => {
+        const highlight = fieldHighlight();
+        return highlight ? { boxShadow: `inset 0 1px 0 ${highlight}` } : {};
+      })()),
 });
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
@@ -1691,6 +1714,8 @@ export function SidebarTitleRow(props: {
 
 /** Shows or hides the session browser; its icon previews the change on hover. */
 export function SidebarToggle(props: {
+  menu?: boolean;
+  buttonRef?: (node: ViewRef) => void;
   expanded: boolean;
   toggle(): void;
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
@@ -1712,16 +1737,22 @@ export function SidebarToggle(props: {
   return (
     <Button
       class="group/sidebar-toggle"
+      ref={(node) => props.buttonRef?.(node)}
+      testID="sidebar-toggle"
+      expanded={props.expanded}
       onPress={props.toggle}
       onMouseEnter={props.hover ? () => setHovered(true) : undefined}
       onMouseLeave={props.hover ? () => setHovered(false) : undefined}
       accessibilityLabel={label()}
-      tooltip={textTooltip(label, 'bottom')}
-      selected={props.expanded}
+      tooltip={textTooltip(
+        () => (platform.idiom === 'terminal' ? label() : shortcut(label(), sidebarShortcut)),
+        'bottom',
+      )}
       style={{
         ...controlStyle(),
-        width: isTouchIdiom() ? 36 : 32,
-        height: isTouchIdiom() ? 36 : 32,
+        borderRadius: radius(CONTROL_RADIUS),
+        width: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
+        height: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
         paddingHorizontal: 8,
         paddingVertical: 0,
         alignItems: 'center',
@@ -1734,17 +1765,28 @@ export function SidebarToggle(props: {
     >
       <View
         accessibilityElementsHidden
-        style={[{ width: 16, height: 16 }, { pointerEvents: 'none' }]}
+        style={[{ width: 18, height: 18 }, { pointerEvents: 'none' }]}
       >
         <View class="group-hover/sidebar-toggle:opacity-0">
-          <Icon name="sidebar" color={platform.idiom === 'terminal' ? C.secondary : C.muted} />
+          <Icon
+            name={props.menu && props.expanded ? 'close' : 'sidebar'}
+            size={18}
+            color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+          />
         </View>
         <View
           class="opacity-0 group-hover/sidebar-toggle:opacity-100"
           style={{ position: 'absolute', left: 0, top: 0 }}
         >
           <Icon
-            name={props.expanded ? 'sidebarCollapse' : 'sidebarExpand'}
+            name={
+              props.menu && props.expanded
+                ? 'close'
+                : props.expanded
+                  ? 'sidebarCollapse'
+                  : 'sidebarExpand'
+            }
+            size={18}
             color={platform.idiom === 'terminal' ? C.secondary : C.muted}
           />
         </View>
@@ -1838,7 +1880,24 @@ export function Header(props: {
   overflowItems?: JSX.Element;
 }) {
   const desktop = platform.idiom !== 'terminal';
-  const narrow = () => desktop && windowSize().width < 640;
+  const narrow = signal(false);
+  const largeControls = () => isTouchIdiom() || windowSize().width < 640;
+  const iconStyle = (size = largeControls() ? 36 : 28) => ({
+    ...controlStyle(),
+    width: size,
+    height: size,
+    minHeight: size,
+    flexShrink: 0,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    alignItems: 'center' as const,
+  });
+  const titleStyle = () => ({
+    ...(narrow() || !desktop ? { flex: 1 } : {}),
+    flexShrink: 1,
+    minWidth: 0,
+    overflow: 'hidden' as const,
+  });
   const hasOverflow = () =>
     Boolean(
       props.files ||
@@ -1856,28 +1915,24 @@ export function Header(props: {
         .at(-1) || path
     );
   };
-  const toggle = () => headerShowsSidebarToggle(props.browser);
-  // On macOS (inlineTitleBar), the panel is inset from the window's edges, so
-  // left traffic lights over it need only what reaches past that inset.
-  const paddingLeft = () =>
-    !desktop
-      ? 16
-      : toggle()
-        ? Math.max(8, controlsLeft(inlineTitleBar && !props.browser.navigationDocked) - PANEL_INSET)
-        : 16;
-  const paddingRight = () => (desktop ? 8 : 16);
+  const toggle = () => !desktop && headerShowsSidebarToggle(props.browser);
   return (
     <View
+      onLayout={({ bounds }) => narrow.set(desktop && bounds.size.width < 640)}
       accessibilityElementsHidden={props.browser.hidden}
       desktop={inlineTitleBar ? windowDrag : undefined}
       style={{
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
-        paddingLeft: paddingLeft(),
-        paddingRight: paddingRight(),
+        paddingLeft: 16,
+        paddingRight: desktop ? 8 : 16,
+        ...headerInsets(
+          !props.browser.navigationDocked && !props.browser.close,
+          !props.browser.previewDocked,
+        ),
         height: desktop
-          ? narrow() || isTouchIdiom()
+          ? largeControls()
             ? 44
             : topChromeBar
               ? PANEL_HEADER_HEIGHT
@@ -1916,11 +1971,11 @@ export function Header(props: {
         else={
           <Text
             style={[
-              desktop
-                ? narrow()
-                  ? { color: C.text, flex: 1, minWidth: 72, fontWeight: fontWeights.semibold }
-                  : { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: fontWeights.semibold }
-                : { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.medium },
+              {
+                ...titleStyle(),
+                color: C.text,
+                fontWeight: desktop ? fontWeights.semibold : fontWeights.medium,
+              },
               { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
@@ -1928,9 +1983,7 @@ export function Header(props: {
           </Text>
         }
       >
-        <View style={narrow() ? { flex: 1, minWidth: 72 } : { flexShrink: 1, minWidth: 0 }}>
-          {props.titleSlot}
-        </View>
+        <View style={titleStyle()}>{props.titleSlot}</View>
       </If>
       <If when={Boolean(props.subtitle) && !narrow()}>
         <Text
@@ -1996,6 +2049,7 @@ export function Header(props: {
             gap: desktop ? 4 : 6,
             maxWidth: 200,
             minWidth: 0,
+            overflow: 'hidden',
             flexShrink: 2,
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
@@ -2021,7 +2075,9 @@ export function Header(props: {
       <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
-      {props.actions}
+      <If when={Boolean(props.actions)}>
+        <View style={{ minWidth: 0, flexShrink: 1, overflow: 'hidden' }}>{props.actions}</View>
+      </If>
       <If when={narrow() && hasOverflow()}>
         <Menu
           offset={6}
@@ -2031,15 +2087,7 @@ export function Header(props: {
           trigger={
             <Button
               accessibilityLabel={tr('More')}
-              style={{
-                ...controlStyle(),
-                width: 36,
-                height: 36,
-                minHeight: 36,
-                paddingHorizontal: 0,
-                paddingVertical: 0,
-                alignItems: 'center',
-              }}
+              style={iconStyle()}
               hoverStyle={quietHoverStyle()}
               activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
@@ -2097,13 +2145,7 @@ export function Header(props: {
           selected={props.inspector!.open}
           onPress={props.inspector!.toggle}
           style={{
-            ...controlStyle(),
-            width: 28,
-            minHeight: 28,
-            height: 28,
-            paddingHorizontal: 0,
-            paddingVertical: 0,
-            alignItems: 'center',
+            ...iconStyle(28),
             backgroundColor: props.inspector!.open ? C.card : 'transparent',
           }}
           hoverStyle={quietHoverStyle()}
@@ -2127,13 +2169,7 @@ export function Header(props: {
           selected={props.stage!.open}
           onPress={props.stage!.toggle}
           style={{
-            ...controlStyle(),
-            width: narrow() || isTouchIdiom() ? 36 : 28,
-            minHeight: narrow() || isTouchIdiom() ? 36 : 28,
-            height: narrow() || isTouchIdiom() ? 36 : 28,
-            paddingHorizontal: 0,
-            paddingVertical: 0,
-            alignItems: 'center',
+            ...iconStyle(),
             backgroundColor: props.stage!.open ? C.card : 'transparent',
           }}
           hoverStyle={quietHoverStyle()}
@@ -2171,7 +2207,7 @@ export function Header(props: {
           onPress={props.browser.close}
           accessibilityLabel={tr('Close side pane')}
           tooltip={textTooltip(() => tr('Close side pane'), 'bottom')}
-          style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
+          style={iconStyle(isTouchIdiom() ? 36 : 32)}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}

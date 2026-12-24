@@ -333,7 +333,7 @@ async fn chat_controls_can_retry_after_prepare_failure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn confirmed_non_execution_returns_a_terminal_rejection() {
+async fn known_non_execution_is_retryable_after_confirm() {
     let (_dir, host, _app, mut events) =
         progress_fixture(PROGRESS_ACK_STALL_TIMEOUT, CHAT_MUTATION_TIMEOUT).await;
     let bridge = &host.bridge;

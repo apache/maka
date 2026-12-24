@@ -3029,7 +3029,7 @@ export function createConversationUi(
     if (!alive || !(shell()?.visible() ?? false) || overlay()) return;
     sidebarExpanded.set(false);
     browserFocus.set(false);
-    handle()?.focus();
+    if (!isCompactViewport()) handle()?.focus();
   };
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' ||
@@ -3045,6 +3045,16 @@ export function createConversationUi(
       return;
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
+    if (!current && platform.idiom !== 'terminal') {
+      if (shell()?.sidebarDocked() || isCompactViewport()) sidebarExpanded.set(!request.expanded);
+      else
+        overlay.set({
+          kind: 'sessions',
+          sessionId: request.sessionId,
+          instance: ++overlayInstance,
+        });
+      return;
+    }
     if (!request.expanded) {
       open({ kind: 'sessions', sessionId: request.sessionId });
       return;
@@ -3279,7 +3289,8 @@ export function createConversationUi(
     closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
-    if (side === null || side === 'opened-standalone') handle()?.focus();
+    if (isCompactViewport()) sidebarExpanded.set(false);
+    else if (side === null || side === 'opened-standalone') handle()?.focus();
     return true;
   };
   const selectBrowsed = async (
@@ -3520,6 +3531,7 @@ export function createConversationUi(
       await create(workspace, expectedSessionId, label);
     },
     newConversation: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'new', sessionId });
     },
     importConversation: (options) => {
@@ -3546,6 +3558,7 @@ export function createConversationUi(
     removeProject: startRemoveProject,
     projectActionBusy,
     openBot: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'bot', sessionId });
     },
     automationsActive: automationsOpen,
@@ -3566,7 +3579,13 @@ export function createConversationUi(
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
-    openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
+    openBeside: (sessionId) => {
+      const open = shell()?.openBeside;
+      if (!open) return;
+      const current = overlay();
+      if (current?.kind === 'sessions') closeOverlay(current.instance);
+      open(sessionId);
+    },
     unread: unreadSummary,
     rootUnread: rootUnreadSessions,
     unreadReady,
@@ -3585,9 +3604,9 @@ export function createConversationUi(
     const visible = shell()?.visible() ?? false;
     if (visible && docked && current?.kind === 'sessions') {
       closeOverlay(current.instance);
-      sidebarExpanded.set(true);
       browserFocus.set(true);
     } else if (
+      platform.idiom === 'terminal' &&
       visible &&
       width < previousWidth &&
       !docked &&
@@ -4116,6 +4135,9 @@ export function createConversationUi(
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
+          get sidebarDocked() {
+            return navigationDocked();
+          },
           get docked() {
             return input.docked;
           },
@@ -5248,7 +5270,10 @@ export function createConversationUi(
                             id: 'commands',
                             sessionId: current.sessionId,
                           })}
-                          browser={browserHeader(current.sessionId, true)}
+                          browser={{
+                            ...browserHeader(current.sessionId, true),
+                            close: () => closeOverlay(current.instance),
+                          }}
                         />
                       </View>
                       <View

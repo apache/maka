@@ -36,6 +36,8 @@ registerHooks({
 const {
   PILL,
   contrast,
+  defaultRuntimePalette,
+  lookChoice,
   lookIds,
   lookRadius,
   lookTokens,
@@ -50,6 +52,17 @@ const {
 const withTheme = (look, theme) => ({
   ...look,
   cssVars: { ...look.cssVars, theme: { ...look.cssVars.theme, ...theme } },
+});
+
+test('dark sidebars are lighter than the panel and below sheets', () => {
+  for (const id of lookIds) {
+    if (id === 'contrast') continue;
+    const look = presetLooks[id];
+    const { background, sidebar, surface } = lookTokens(look.cssVars.dark, look);
+    assert.ok(contrast(background, sidebar) >= 1.05, id);
+    assert.ok(contrast(sidebar, '#000000') > contrast(background, '#000000'), id);
+    assert.ok(contrast(surface, '#000000') > contrast(sidebar, '#000000'), id);
+  }
 });
 
 test('high contrast strengthens the lines and secondary text a preset picks', () => {
@@ -82,4 +95,50 @@ test('a choice reset with null in a theme block survives a restart', () => {
   assert.ok(sameLook(block.look, restored));
   const copied = readThemeBlock(JSON.parse(writeThemeBlock(restored)));
   assert.ok(sameLook(block.look, copied.look));
+});
+
+test('default runtime and derived palettes keep AA contrast across all surface layers and distinct sidebar chrome', () => {
+  for (const mode of ['light', 'dark']) {
+    const runtime = defaultRuntimePalette[mode];
+    const colors = presetLooks.default.cssVars[mode];
+    const derived = lookTokens(colors, presetLooks.default);
+
+    for (const [label, palette] of [
+      ['runtime', runtime],
+      ['derived', derived],
+    ]) {
+      assert.notEqual(
+        palette.sidebar,
+        palette.background,
+        `${mode} ${label} sidebar differs from background`,
+      );
+      const sheet = mode === 'dark' ? palette.surface : palette.background;
+      assert.ok(
+        contrast(sheet, palette.sidebar) >= 1.07,
+        `${mode} ${label} selected sheet contrasts with sidebar chrome`,
+      );
+      assert.ok(contrast(palette.text, palette.background) >= 10, `${mode} ${label} body contrast`);
+      for (const layer of ['background', 'surface', 'raised', 'sidebar']) {
+        assert.ok(
+          contrast(palette.muted, palette[layer]) >= 4.5,
+          `${mode} ${label} muted contrast on ${layer} (${palette[layer]})`,
+        );
+      }
+      for (const layer of ['background', 'surface']) {
+        assert.ok(
+          contrast(palette.accentText, palette[layer]) >= 4.5,
+          `${mode} ${label} accentText contrast on ${layer}`,
+        );
+      }
+    }
+  }
+});
+
+test('rounded control-shape is scoped to default preset without flipping pill presets', () => {
+  assert.equal(lookChoice(presetLooks.default, 'control-shape'), 'rounded');
+  assert.equal(lookRadius(presetLooks.default, PILL), 8);
+  for (const id of ['mono', 'morandi', 'contrast']) {
+    assert.equal(lookChoice(presetLooks[id], 'control-shape'), 'pill', `${id} preserves pill`);
+    assert.equal(lookRadius(presetLooks[id], PILL), PILL, `${id} radius stays pill`);
+  }
 });

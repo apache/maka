@@ -40,7 +40,7 @@ import { installWorkbenchLocaleCatalog } from './localeCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
-import { initializeSidebarPreferences } from './sidebarPreferences';
+import { initializeSidebarPreferences, sidebarPreferences } from './sidebarPreferences';
 import { initializeTrayMenuPreferences } from './trayMenuPreferences';
 import { Button, C, controlStyle, lineWidth, motion, quietFocusStyle, fontSizes } from './ui';
 import { DesktopLeaseDialog } from './DesktopLeaseDialog';
@@ -106,6 +106,7 @@ function Bootstrap() {
     appearanceInit,
     initializeComposerToolbar(),
     initializeSidebarPreferences(),
+    platform.idiom === 'terminal' ? undefined : sidebarPreferences.layout.load('desktop'),
     initializeTrayMenuPreferences(),
   ]).then(() => preferencesReady.set(true));
   const plugins = createPlugins(undefined, undefined, { preloadStartup: true });
