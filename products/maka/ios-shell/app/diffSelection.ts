@@ -49,10 +49,14 @@ export function diffLines(patch: string) {
     rows.push({ side, start, end: start, anchor: start });
   }
 
+  function headIndex({ anchor, start, end }: Selection) {
+    return anchor === start ? end : start;
+  }
+
   function move(current: Selection | null, delta: -1 | 1, extend: boolean) {
     if (!current) return rows[0];
-    const { side, anchor, start, end } = current;
-    const head = anchor === start ? end : start;
+    const { side, anchor } = current;
+    const head = headIndex(current);
     if (!extend) return rows[sides[side][head].row + delta];
     const target = head + delta;
     if (!sides[side][target]) return;
@@ -85,5 +89,8 @@ export function diffLines(patch: string) {
   }
 
   const defaultQuote = rows[sides.new[0]?.row ?? 0];
-  return { defaultQuote, move, label, snippet };
+  function revealLine(selection: Selection) {
+    return sides[selection.side][headIndex(selection)].number - 1;
+  }
+  return { defaultQuote, move, label, snippet, revealLine };
 }

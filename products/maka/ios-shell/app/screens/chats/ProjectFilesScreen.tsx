@@ -45,7 +45,8 @@ import {
   parseUnifiedDiffFiles,
   type ParsedDiffFile,
 } from '../../state/chat';
-import { fileQuote, selectFiles } from '../../state/fileQuotes';
+import { fileQuote } from '../../draftQuotes';
+import { selectFiles } from '../../state/fileQuotes';
 import { clipboardFilePath, formatFilePath } from '../../state/filePath';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
@@ -60,7 +61,7 @@ import {
   InsetGroup,
   ScreenHeader,
 } from '../../ui';
-import { chatDrag, dragScope } from './chatDrag';
+import { chatDrag } from './chatDrag';
 import { fileStroke } from './fileStroke';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
@@ -84,6 +85,7 @@ let nextDiffSource = 0;
 
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
+  fileDragScope: () => string | undefined;
   active: () => boolean;
   onBack: () => void;
   onOpenDiff: (file: ParsedDiffFile, zoomSource: string | undefined) => void;
@@ -92,11 +94,9 @@ export function ProjectFilesScreen(props: {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
   const canQuote = props.item.session.kind !== 'room' && !props.item.session.archived;
-  const scope = dragScope(rootId, sessionId);
   // Chats opened from a link need not be in the paged session list.
   const listed = !!findScopedSession(rootId, sessionId);
   const current = computed(() => {
-    if (!scope || scope !== dragScope(rootId, sessionId)) return false;
     const latest = findScopedSession(rootId, sessionId)?.session;
     if (!latest) return !listed;
     return (
@@ -127,14 +127,14 @@ export function ProjectFilesScreen(props: {
       canQuote &&
       props.active() &&
       current() &&
-      !draft().sending &&
+      !!props.fileDragScope() &&
       !(segment() === 1 && dirError()),
   );
   const limitReached = () => draft().quotes.length >= quoteLimit;
   const hasFiles = computed(() =>
     segment() === 0
       ? diffFiles().some((file) => file.status !== 'deleted')
-      : dirEntries().some((entry) => entry.kind === 'file'),
+      : dirEntries().some((entry) => entry.kind !== 'directory'),
   );
   const selected = signal<string[] | null>(null);
   const editing = computed(() => selected() !== null);
@@ -154,7 +154,7 @@ export function ProjectFilesScreen(props: {
     selected.set(next);
     hapticSelection();
   };
-  const stroke = fileStroke(() => available() && !full(), add);
+  const stroke = fileStroke(() => available() && !full(), editing, add);
   const cancel = () => {
     stroke.cancel();
     selected.set(null);
@@ -179,6 +179,7 @@ export function ProjectFilesScreen(props: {
   effect(() => {
     segment();
     currentDir();
+    props.fileDragScope();
     available();
     cancel();
   });
@@ -255,7 +256,7 @@ export function ProjectFilesScreen(props: {
   const enterDir = (entry: ReturnType<typeof dirEntries>[number]) => {
     if (stroke.suppressPress() || !props.active()) return;
     if (editing()) {
-      if (entry.kind === 'file') toggle(entry.displayPath);
+      if (entry.kind !== 'directory') toggle(entry.displayPath);
       return;
     }
     if (entry.kind !== 'directory') {
@@ -307,25 +308,35 @@ export function ProjectFilesScreen(props: {
     drag?: (view: ViewRef) => void;
     children?: JSX.Element;
   }) {
-    const index = row.index;
+    const mounted = signal<ViewRef>();
+    effect(() => {
+      const view = mounted();
+      const path = row.path;
+      if (!view || !row.selectable || !path) return;
+      const index = row.index;
+      stroke.rows.set(index, { view, path });
+      cleanup(() => {
+        if (stroke.rows.get(index)?.view === view) stroke.rows.delete(index);
+      });
+    });
     let shownPath: string | undefined;
-    cleanup(() => stroke.rows.delete(index));
     return (
       <View
         ref={(view) => {
           row.drag?.(view);
-          if (row.selectable) stroke.rows.set(index, { view, path: row.path });
+          mounted.set(view);
         }}
-        onStartShouldSetResponderCapture={(event) => stroke.capture(index, event)}
-        onResponderGrant={() => true}
-        onResponderMove={stroke.move}
-        onResponderStart={({ touches }) => {
-          if (touches.length !== 2) stroke.cancel();
-        }}
-        onResponderEnd={stroke.cancel}
+        onTouchStartCapture={(event) => stroke.prepare(row.index, event)}
+        onTouchEndCapture={stroke.touchEnd}
+        onTouchCancelCapture={stroke.cancel}
+        onMoveShouldSetResponderCapture={stroke.move}
+        onResponderGrant={stroke.grant}
+        onResponderMove={stroke.extend}
+        onResponderStart={stroke.cancel}
+        onResponderEnd={stroke.finish}
         onResponderReject={stroke.cancel}
         onResponderTerminate={stroke.cancel}
-        onResponderTerminationRequest={() => false}
+        onResponderTerminationRequest={stroke.canTerminate}
       >
         <ContextMenu
           disabled={editing()}
@@ -370,6 +381,7 @@ export function ProjectFilesScreen(props: {
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          onScrollDragStart={stroke.cancel}
           style={{ flex: 1 }}
           contentStyle={{
             flexGrow: 1,
@@ -625,12 +637,14 @@ export function ProjectFilesScreen(props: {
                   {(entry, index) => {
                     const isFile = () => entry().kind !== 'directory';
                     const drag = chatDrag(() => {
-                      if (scope && isFile() && available() && !editing() && !limitReached())
+                      const scope = props.fileDragScope();
+                      if (scope && isFile() && available() && !editing())
                         return {
                           scope,
                           key: 'file:' + entry().path,
                           event: () => {
-                            if (available() && !editing()) props.onQuotedBackToChat();
+                            if (props.fileDragScope() === scope && available() && !editing())
+                              props.onQuotedBackToChat();
                           },
                         };
                     });
@@ -638,7 +652,7 @@ export function ProjectFilesScreen(props: {
                       <FileRow
                         index={index()}
                         path={entry().displayPath}
-                        selectable={entry().kind === 'file'}
+                        selectable={isFile()}
                         drag={drag}
                       >
                         <GroupRow
@@ -661,7 +675,7 @@ export function ProjectFilesScreen(props: {
                           onPress={isFile() && !canQuote ? undefined : () => enterDir(entry())}
                           disabled={
                             editing()
-                              ? entry().kind !== 'file'
+                              ? !isFile()
                               : isFile() && canQuote && (!available() || limitReached())
                           }
                         />
@@ -679,6 +693,7 @@ export function ProjectFilesScreen(props: {
         <If when={editing()}>
           <View
             style={{
+              paddingTop: 8,
               paddingLeft: Math.max(spacing.pageX, insets().left),
               paddingRight: Math.max(spacing.pageX, insets().right),
               paddingBottom: insets().bottom,

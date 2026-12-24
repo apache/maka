@@ -44,7 +44,10 @@ import { createPlugins } from '../workbench/app/plugins/registry';
 import { PluginInstances, renderContribution } from '../workbench/app/plugins/RuntimeView';
 import { SidebarNavRow } from '../workbench/app/ComputerModals';
 import { SettingsButton } from '../workbench/app/SettingsPage';
-import { initializeSidebarPreferences } from '../workbench/app/sidebarPreferences';
+import {
+  initializeSidebarPreferences,
+  sidebarPreferences,
+} from '../workbench/app/sidebarPreferences';
 import {
   Button,
   C,
@@ -72,11 +75,16 @@ import { StorageView } from './src/views/StorageView';
 
 function WorkbenchSurface() {
   const plugins = createPlugins();
+  const account = webHostRuntime.whoami()!;
+  const ready = signal(false);
+  void sidebarPreferences.layout
+    .load(JSON.stringify([account.serverUrl, account.peerId ?? account.role]))
+    .then(() => ready.set(true));
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <PluginInstances plugins={plugins} />
       <Each
-        of={plugins.rootContribution() ? [plugins.rootContribution()!] : []}
+        of={ready() && plugins.rootContribution() ? [plugins.rootContribution()!] : []}
         key={(item) => item.key}
       >
         {(item) => renderContribution(plugins, item(), { sessionId: null })}

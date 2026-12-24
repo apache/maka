@@ -19,7 +19,6 @@
 
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
-import { fileQuote } from './fileQuotes';
 import { escapePathText, formatFilePath } from './filePath';
 import {
   canSubmitInteraction,
@@ -27,7 +26,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
-import { prepareQuote } from '../draftQuotes';
+import { fileQuote, prepareQuote } from '../draftQuotes';
 import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
@@ -787,13 +786,16 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, isBot = false) {
+function sendRejection(
+  result: Extract<AgentSendResult, { kind: 'rejected' }>,
+  isBot: () => boolean,
+) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
       return tr(
-        isBot
+        isBot()
           ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
@@ -910,7 +912,7 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
-  isBot = false,
+  isBot: () => boolean,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
@@ -937,7 +939,7 @@ onRecoveredSend((receipt) => {
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
-      isHostBotSession(receipt.rootId, receipt.sessionId),
+      () => isHostBotSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -2299,7 +2301,7 @@ export function createConversationController(
         send,
         startsRun,
         result,
-        isBot() || isHostBotSession(rootId, sessionId),
+        () => isBot() || isHostBotSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
         if (settle(terminal)) notifyFailure(terminal.detail);

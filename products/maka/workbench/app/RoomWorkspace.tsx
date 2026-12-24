@@ -92,6 +92,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   isTouchIdiom,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -101,8 +102,8 @@ import {
   radius,
   SearchClearButton,
   sectionHeaderTextStyle,
-  selectedRowStyle,
-  SidebarTitleRow,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
   SubtleNumber,
   textTooltip,
@@ -110,9 +111,10 @@ import {
   fontWeights,
   fontSizes,
 } from './ui';
-import { inlineTitleBar, topChromeBar } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
+import { PANEL_INSET, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
-import { ContextMenu, Input } from './Workbench';
+import { ContextMenu, Input, inlineSidebarTitle } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
@@ -815,11 +817,7 @@ export function createRoomWorkspace(options: {
   );
 
   let navigationScrollY = 0;
-  const navigationView = (
-    modeSwitch: JSX.Element,
-    pin?: () => void,
-    hover?: (entered: boolean, unmounted?: boolean) => void,
-  ) => {
+  const navigationView = (modeSwitch: JSX.Element) => {
     const searchHovered = signal(false);
     const searchFocused = signal(false);
     const listDockHeight = signal<number | null>(null);
@@ -832,13 +830,13 @@ export function createRoomWorkspace(options: {
             flex: 1,
             minHeight: 0,
             backgroundColor: C.chrome,
-            padding: 12,
-            paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
+            padding: platform.idiom === 'terminal' ? 12 : 16,
+            paddingTop: inlineSidebarTitle() ? 0 : platform.idiom === 'terminal' ? 12 : PANEL_INSET,
             gap: 8,
           }}
         >
-          <If when={inlineTitleBar && (options.browser().navigationDocked || Boolean(pin))}>
-            <SidebarTitleRow toggle={options.browser().toggle} pin={pin} hover={hover} />
+          <If when={inlineSidebarTitle()}>
+            <View desktop={windowDrag} style={{ height: TITLE_BAR_HEIGHT, flexShrink: 0 }} />
           </If>
           {modeSwitch}
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -856,8 +854,8 @@ export function createRoomWorkspace(options: {
                 alignItems: 'center',
                 gap: 7,
                 paddingHorizontal: 8,
-                height: 30,
-                borderRadius: radius(6),
+                height: sidebarRowHeight(),
+                borderRadius: radius(CONTROL_RADIUS),
                 borderWidth: 1,
                 ...(searchFocused() || searchQuery()
                   ? { borderColor: C.line, backgroundColor: C.sheet }
@@ -867,7 +865,7 @@ export function createRoomWorkspace(options: {
                     }),
               }}
             >
-              <Icon name="search" size={13} color={C.muted} />
+              <Icon name="search" size={18} color={C.muted} />
               <Input
                 ref={(node) => {
                   searchInput = node;
@@ -903,9 +901,9 @@ export function createRoomWorkspace(options: {
                   accessibilityLabel={tr('New room')}
                   tooltip={textTooltip(() => tr('New room'))}
                   style={{
-                    width: isTouchIdiom() ? 36 : 30,
-                    height: isTouchIdiom() ? 36 : 30,
-                    borderRadius: radius(6),
+                    width: sidebarRowHeight(),
+                    height: sidebarRowHeight(),
+                    borderRadius: radius(CONTROL_RADIUS),
                     alignItems: 'center',
                     justifyContent: 'center',
                     flexShrink: 0,
@@ -935,8 +933,8 @@ export function createRoomWorkspace(options: {
                 alignItems: 'center',
                 gap: 8,
                 paddingHorizontal: 8,
-                height: 32,
-                borderRadius: radius(8),
+                height: sidebarRowHeight(),
+                borderRadius: radius(CONTROL_RADIUS),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
@@ -1004,6 +1002,7 @@ export function createRoomWorkspace(options: {
                         <Button
                           accessibilityLabel={session().title}
                           selected={isActive()}
+                          accessibilityState={{ current: isActive() ? 'page' : undefined }}
                           onPress={() => void open(session().id)}
                           style={{
                             flexDirection: 'row',
@@ -1011,19 +1010,28 @@ export function createRoomWorkspace(options: {
                             gap: 9,
                             paddingHorizontal: 8,
                             paddingVertical: 6,
-                            minHeight: isRemote() ? 42 : 36,
-                            borderRadius: radius(6),
+                            minHeight: isRemote()
+                              ? Math.max(42, sidebarRowHeight())
+                              : sidebarRowHeight(),
+                            borderRadius: radius(CONTROL_RADIUS),
                             backgroundColor: 'transparent',
-                            ...(isActive() ? selectedRowStyle() : {}),
+                            ...(isActive() ? sidebarSelectedRowStyle() : {}),
                           }}
                           hoverStyle={{
                             backgroundColor: isActive()
                               ? platform.idiom === 'terminal'
                                 ? C.raised
-                                : stateLayer('selected')
+                                : sidebarSelectedUsesSheet()
+                                  ? layered(C.sheet, 'hover')
+                                  : stateLayer('selected')
                               : stateLayer('quiet'),
                           }}
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          activeStyle={{
+                            backgroundColor:
+                              isActive() && sidebarSelectedUsesSheet()
+                                ? layered(C.sheet, 'press')
+                                : stateLayer('press'),
+                          }}
                           focusStyle={quietFocusStyle()}
                         >
                           <View
@@ -1176,7 +1184,7 @@ export function createRoomWorkspace(options: {
               </If>
             </Scroll>
             <WhatsNewSidebarCard
-              eligible={() => options.browser().navigationDocked && !pin && options.visible()}
+              eligible={() => options.browser().navigationDocked && options.visible()}
               availableHeight={listDockHeight}
               availableWidth={listDockWidth}
             />
@@ -1190,6 +1198,7 @@ export function createRoomWorkspace(options: {
               }}
               style={{
                 ...controlStyle(),
+                minHeight: sidebarRowHeight(),
                 flex: 1,
                 flexDirection: 'row',
                 justifyContent: 'flex-start',
@@ -1200,7 +1209,7 @@ export function createRoomWorkspace(options: {
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="settings" size={14} color={C.muted} />
+              <Icon name="settings" size={18} color={C.muted} />
               <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>
                 {tr('Settings')}
               </Text>
@@ -1212,9 +1221,9 @@ export function createRoomWorkspace(options: {
                 tooltip={textTooltip(() => tr('Archived rooms'))}
                 onPress={() => roomFilter.set('archived')}
                 style={{
-                  width: isTouchIdiom() ? 36 : 30,
-                  height: isTouchIdiom() ? 36 : 30,
-                  borderRadius: radius(6),
+                  width: sidebarRowHeight(),
+                  height: sidebarRowHeight(),
+                  borderRadius: radius(CONTROL_RADIUS),
                   alignItems: 'center',
                   justifyContent: 'center',
                   flexShrink: 0,
@@ -1222,7 +1231,7 @@ export function createRoomWorkspace(options: {
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="archive" size={14} color={C.muted} />
+                <Icon name="archive" size={18} color={C.muted} />
               </Button>
             </If>
             <SidebarUpdateButton />

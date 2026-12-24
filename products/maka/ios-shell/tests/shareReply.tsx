@@ -155,7 +155,6 @@ mount(() => {
         details={{ label: 'Details', onSelect: () => status.set('details') }}
         bodies={bodies}
         actions={actions}
-        drag={() => {}}
         onQuote={() => false}
         share={{
           ...share,

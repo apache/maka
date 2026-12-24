@@ -19,7 +19,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileQuote, selectFiles } from '../app/state/fileQuotes.ts';
+import { fileQuote } from '../app/draftQuotes.ts';
+import { selectFiles } from '../app/state/fileQuotes.ts';
 
 test('overlapping strokes only spend remaining draft slots on distinct new paths', () => {
   const existing = [fileQuote('a.ts'), { sourceKey: 'message:one' }];
