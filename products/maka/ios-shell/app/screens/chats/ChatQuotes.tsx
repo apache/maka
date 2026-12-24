@@ -230,7 +230,7 @@ export function MessageBody(props: {
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
-  details: MessageDetailsAction;
+  details?: MessageDetailsAction;
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
@@ -287,7 +287,7 @@ export function MessageBody(props: {
                   disabled: !props.canQuote,
                   onSelect: quoteSelection,
                 },
-                { ...props.details, symbol: 'info.circle' },
+                ...(props.details ? [{ ...props.details, symbol: 'info.circle' }] : []),
                 ...(props.onSelectMessages
                   ? [
                       {
@@ -521,15 +521,6 @@ export function ReplyActions(props: {
           onSelect={select}
         />
       </View>
-      <If when={props.onAskSide}>
-        <Button
-          accessibilityLabel={tr('Ask Side Question')}
-          style={replyActionStyle}
-          onPress={() => props.onAskSide?.()}
-        >
-          <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
-        </Button>
-      </If>
       <If when={props.share}>
         {(share) => (
           <Button
