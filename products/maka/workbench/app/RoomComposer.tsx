@@ -1364,11 +1364,11 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(12) : {}),
+          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(18) : {}),
         }}
       >
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
-          <ComposerShelf inset={12}>
+          <ComposerShelf inset={18}>
             <If when={hasFailure()}>
               <ComposerShelfRow
                 tone="danger"
@@ -1434,10 +1434,10 @@ export function RoomComposer(props: {
                   borderColor: editorFocused() ? C.line : C.lineSoft,
                   ...sheetElevation(),
                 }),
-            borderRadius: radius(12),
-            paddingHorizontal: 14,
-            paddingTop: 12,
-            paddingBottom: 10,
+            borderRadius: radius(18),
+            paddingHorizontal: 12,
+            paddingTop: 11,
+            paddingBottom: 9,
             gap: 8,
           }}
         >
@@ -1546,7 +1546,7 @@ export function RoomComposer(props: {
             readonly={!ready() || busy() || pending() !== null}
             placeholder={tr('Message this room…')}
             autoFocus={false}
-            style={{ minHeight: 48, maxHeight: 200 }}
+            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200 }}
             onChange={({ value }) => {
               text.set(value);
               changed();

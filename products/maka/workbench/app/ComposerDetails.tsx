@@ -68,7 +68,7 @@ import {
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
-const composerCorner = 14;
+const composerCorner = 18;
 
 export function ComposerDetails(props: {
   session: Pick<

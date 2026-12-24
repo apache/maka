@@ -349,7 +349,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
   // Crisp desktop composer corner radius shared with its inline detail strip.
-  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 12 : radius(14));
+  const COMPOSER_CORNER = 18;
+  const cardRadius = () =>
+    platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
   const noConnections = () => platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false);
   const pending = () => props.pending?.() ?? null;
@@ -854,9 +856,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </If>
       {props.request}
       <If when={props.session() !== null}>{props.aboveTray}</If>
-      <View style={{ flexShrink: 0, ...composerTrayStyle(14, hasShelf()) }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(COMPOSER_CORNER, hasShelf()) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
-          <ComposerShelf inset={14}>
+          <ComposerShelf inset={COMPOSER_CORNER}>
             <Each of={shelfStatuses()} key="index">
               {(item, index) => (
                 <ComposerShelfRow
@@ -914,8 +916,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   paddingBottom: 8,
                   gap: 12,
                 }
-              : { padding: 8, gap: 8 }),
-            minHeight: hero() && !compact() ? 120 : undefined,
+              : { paddingHorizontal: 12, paddingTop: 11, paddingBottom: 9, gap: 8 }),
+            minHeight: hero() && !compact() ? 104 : undefined,
           }}
         >
           <Each
@@ -1029,10 +1031,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       platform.idiom === 'terminal'
                         ? { gap: 8 }
                         : {
-                            gap: 8,
+                            gap: 4,
                             flexGrow: 1,
-                            paddingHorizontal: 8,
-                            paddingTop: 4,
+                            paddingHorizontal: 4,
                           },
                       { pointerEvents: 'box-none' },
                     ]}
@@ -1057,39 +1058,131 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         remove={(id) => local?.removeFile(id)}
                       />
                       <If when={local?.picking()}>
-                        <Input
-                          accessibilityLabel={tr('Attachment path')}
-                          placeholder={tr('Absolute file path…')}
-                          style={{
-                            ...inputTextStyle,
-                            height: 32,
-                            paddingHorizontal: 8,
-                            borderWidth: lineWidth(),
-                            borderRadius: radius(6),
-                            borderColor: C.line,
-                            color: C.text,
-                            placeholderColor: C.muted,
-                          }}
-                          focusStyle={{ borderColor: C.accent }}
-                          autoFocus={!isTouchIdiom()}
-                          value={path()}
-                          onChange={({ value }) => path.set(value)}
-                          onSubmit={() => {
-                            if (path().trim())
-                              local?.intake({ kind: 'files', paths: [path().trim()] });
-                          }}
-                        />
-                        <Button
-                          accessibilityLabel={tr('Upload selected file')}
-                          disabled={!path().trim()}
-                          onPress={() => {
-                            if (path().trim())
-                              local?.intake({ kind: 'files', paths: [path().trim()] });
-                          }}
-                          style={controlStyle()}
-                        >
-                          <Text style={{ color: C.secondary }}>{tr('Upload selected file')}</Text>
-                        </Button>
+                        {(() => {
+                          const pickerFocused = signal(false);
+                          const isTerminal = platform.idiom === 'terminal';
+                          return (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: isTerminal ? 8 : 6,
+                                paddingLeft: isTerminal ? 8 : 10,
+                                paddingRight: 4,
+                                paddingVertical: isTerminal ? 0 : 4,
+                                borderRadius: radius(isTerminal ? 4 : 10),
+                                backgroundColor: isTerminal ? C.background : C.card,
+                                borderWidth: lineWidth(),
+                                borderColor: pickerFocused() ? C.accent : C.lineSoft,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: isTerminal ? 8 : 6,
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: isTerminal ? 120 : 140,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Icon
+                                  name="paperclip"
+                                  size={isTerminal ? 16 : 14}
+                                  color={C.muted}
+                                />
+                                <Input
+                                  accessibilityLabel={tr('Attachment path')}
+                                  placeholder={tr('Absolute file path…')}
+                                  onFocus={() => pickerFocused.set(true)}
+                                  onBlur={() => pickerFocused.set(false)}
+                                  style={{
+                                    ...captionTextStyle,
+                                    ...(isTouchIdiom() ? { fontSize: 16, lineHeight: 22 } : {}),
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
+                                    color: C.text,
+                                    placeholderColor: C.muted,
+                                  }}
+                                  autoFocus={!isTouchIdiom()}
+                                  value={path()}
+                                  onChange={({ value }) => path.set(value)}
+                                  onSubmit={() => {
+                                    if (path().trim())
+                                      local?.intake({ kind: 'files', paths: [path().trim()] });
+                                  }}
+                                />
+                              </View>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  marginLeft: 'auto',
+                                  maxWidth: '100%',
+                                  minWidth: 0,
+                                  flexShrink: 1,
+                                }}
+                              >
+                                <Button
+                                  surface="subtle"
+                                  accessibilityLabel={tr('Upload selected file')}
+                                  tooltip={textTooltip(() => tr('Upload selected file'))}
+                                  disabled={!path().trim()}
+                                  onPress={() => {
+                                    if (path().trim())
+                                      local?.intake({ kind: 'files', paths: [path().trim()] });
+                                  }}
+                                  style={{
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
+                                    paddingHorizontal: isTerminal ? 8 : 10,
+                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    borderWidth: lineWidth(),
+                                    borderColor: path().trim() ? C.line : C.lineSoft,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    maxWidth: '100%',
+                                    minWidth: 0,
+                                    flexShrink: 1,
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  <Text
+                                    style={[
+                                      {
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 16,
+                                        fontWeight: fontWeights.medium,
+                                        color: path().trim() ? C.text : C.muted,
+                                      },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
+                                  >
+                                    {tr('Upload selected file')}
+                                  </Text>
+                                </Button>
+                                <Button
+                                  accessibilityLabel={tr('Close attachment picker')}
+                                  tooltip={textTooltip(() => tr('Close picker'))}
+                                  onPress={() => local?.openPicker(false)}
+                                  style={{
+                                    width: isTerminal ? 24 : isTouchIdiom() ? 32 : 24,
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 24,
+                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
+                                </Button>
+                              </View>
+                            </View>
+                          );
+                        })()}
                       </If>
                     </If>
                     <View
@@ -1099,7 +1192,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             ? hero() && !compact()
                               ? 40
                               : 24
-                            : 2 * bodyTextStyle.lineHeight,
+                            : hero() && !compact()
+                              ? 2 * bodyTextStyle.lineHeight
+                              : bodyTextStyle.lineHeight,
                         maxHeight: compact() ? 64 : 144,
                       }}
                     >
