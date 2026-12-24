@@ -184,6 +184,39 @@ export function unreadPlacement(input: {
   return y > inset + tolerance ? 'below' : 'top';
 }
 
+/** Whether every row from `first` to `last` is laid out, so a distance across them is exact. */
+export function rowsLaidOut(
+  first: number,
+  last: number,
+  height: (index: number) => number | undefined,
+): boolean {
+  for (let row = first; row <= last; row++) if (height(row) === undefined) return false;
+  return true;
+}
+
+/**
+ * Whether the rows and the `padding` after them reach past the viewport's end; `false` means
+ * nothing is left to scroll to, `undefined` that a row in the viewport is not laid out yet.
+ */
+export function rowsPastViewport(input: {
+  count: number;
+  viewport: { index: number; offset: number; height: number };
+  height(index: number): number | undefined;
+  padding: number;
+  tolerance: number;
+}): boolean | undefined {
+  const { count, viewport, padding, tolerance } = input;
+  const end = viewport.height + tolerance;
+  let y = -viewport.offset;
+  for (let row = viewport.index; row < count; row++) {
+    if (y > end) return true;
+    const height = input.height(row);
+    if (height === undefined) return undefined;
+    y += height;
+  }
+  return y + padding > end;
+}
+
 function lastPosition<E>(
   sections: readonly (readonly E[])[],
   match: (entry: E) => boolean,

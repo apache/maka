@@ -25,6 +25,8 @@ import {
   roomOpenTarget,
   turnHeads,
   unreadAfter,
+  rowsLaidOut,
+  rowsPastViewport,
   unreadPlacement,
   unreadReplyTurn,
 } from '../app/timelineMarksCore.ts';
@@ -177,6 +179,40 @@ test('unreadPlacement tells a landed jump from one the end of the content stoppe
 
 test('unreadPlacement: an entry that left the list does not move the view', () => {
   assert.equal(placement(-1, [0, 100]), 'below');
+});
+
+const past = (viewport, heights) =>
+  rowsPastViewport({
+    count: heights.length,
+    viewport,
+    height: (index) => heights[index],
+    padding: 16,
+    tolerance: 1,
+  });
+
+test('a first reply that grew to fit is at the top with nothing left to scroll', () => {
+  const viewport = { index: 0, offset: -16, height: 332 };
+  // Its place alone reads as a landed jump; only the end of the rows tells it all fits.
+  assert.equal(placement(0, [0, -16], [300]), 'top');
+  assert.equal(past(viewport, [300]), false);
+  assert.equal(past(viewport, [900]), true);
+});
+
+test('rowsPastViewport: rows beyond the viewport need no layout, rows inside it do', () => {
+  assert.equal(past({ index: 0, offset: -16, height: 300 }, [900, undefined, undefined]), true);
+  assert.equal(past({ index: 0, offset: -16, height: 300 }, [100, undefined]), undefined);
+  // Scrolled to the end, and one row short of it.
+  assert.equal(past({ index: 1, offset: 616, height: 300 }, [80, 900]), false);
+  assert.equal(past({ index: 1, offset: 616, height: 300 }, [80, 900, 40]), true);
+});
+
+test('rowsLaidOut waits for the rows between the viewport and the unread entry', () => {
+  const heights = [100, undefined, 300];
+  const height = (index) => heights[index];
+  assert.equal(rowsLaidOut(0, 2, height), false);
+  heights[1] = 40;
+  assert.equal(rowsLaidOut(0, 2, height), true);
+  assert.equal(rowsLaidOut(2, 2, height), true);
 });
 
 test('resolveRoomVisit never moves a reader who was not at the end', () => {

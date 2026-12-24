@@ -267,6 +267,8 @@ import {
 import { dayKey } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
   dayMarks,
+  rowsLaidOut,
+  rowsPastViewport,
   turnHeads,
   unreadAfter,
   unreadPlacement,
@@ -678,6 +680,7 @@ const readingColumn = {
 const historyEndTolerance = 1;
 const historyFollowThreshold = 24;
 const ANCHOR_INSET = 12;
+const HISTORY_PADDING = 16;
 const PLACING_INTERVAL = 50;
 const PLACING_LOOKS = 20;
 
@@ -2497,7 +2500,9 @@ export function Conversation(props: ConversationProps) {
   // The user scrolling takes over from the jump to the New line.
   const stopPlacing = () => {
     const visit = chatVisit();
-    if (visit.phase === 'placing') chatVisit.set({ phase: 'reading', boundary: visit.boundary });
+    if (visit.phase !== 'placing') return;
+    placingInterrupted = true;
+    chatVisit.set({ phase: 'reading', boundary: visit.boundary });
   };
   const endReadVisit = () => {
     chatVisits++;
@@ -2639,6 +2644,8 @@ export function Conversation(props: ConversationProps) {
   };
   /** The New line, not the reader, paused following; sending resumes it. */
   let pausedAtUnread = false;
+  /** A gesture ended the placing; its first movement says whether the reader left the end. */
+  let placingInterrupted = false;
   /** Heights of the rows laid out now; the list only estimates the others. */
   const rowHeights = new Map<string, number>();
   const canOpenAtUnread = () =>
@@ -2655,23 +2662,37 @@ export function Conversation(props: ConversationProps) {
   const placeUnread = async (visit: Extract<ChatVisit, { phase: 'placing' }>) => {
     let jumped = false;
     let fits = false;
-    let previous: { index: number; offset: number } | null = null;
+    let previous: { index: number; offset: number; height: number } | null = null;
     for (let look = 0; look < PLACING_LOOKS; look++) {
-      const viewport = (await list?.measureScrollPosition().catch(() => null)) ?? null;
+      const [start, frame] = await Promise.all([
+        list?.measureScrollPosition().catch(() => null),
+        list?.measure().catch(() => null),
+      ]);
       // Leaving, sending or scrolling meanwhile has replaced the visit.
       if (!alive || chatVisit() !== visit) return;
       const anchor = unreadKey();
       if (anchor === undefined || (!jumped && !canOpenAtUnread())) break;
-      if (viewport) {
+      if (start && frame) {
+        const viewport = { ...start, height: frame.bounds.size.height };
         const keys = displayKeys();
+        const index = keys.indexOf(anchor);
+        const height = (row: number) => rowHeights.get(keys[row]!);
         const placement = unreadPlacement({
-          index: keys.indexOf(anchor),
+          index,
           viewport,
-          height: (index) => rowHeights.get(keys[index]!),
+          height,
           inset: ANCHOR_INSET,
           tolerance: historyFollowThreshold,
         });
-        fits = placement === 'below';
+        const past = rowsPastViewport({
+          count: keys.length,
+          viewport,
+          height,
+          padding: platform.idiom === 'terminal' && !props.compact ? 0 : HISTORY_PADDING,
+          tolerance: historyEndTolerance,
+        });
+        // A first row that fits also sits at the top, where nothing is left to scroll.
+        fits = placement === 'below' || past === false;
         if (!jumped && placement === 'above' && showAnchor(anchor, false)) {
           jumped = true;
           pausedAtUnread = true;
@@ -2679,7 +2700,9 @@ export function Conversation(props: ConversationProps) {
         } else if (
           previous?.index === viewport.index &&
           Math.abs(viewport.offset - previous.offset) < 1 &&
-          rowHeights.has(anchor)
+          previous.height === viewport.height &&
+          past !== undefined &&
+          rowsLaidOut(Math.min(viewport.index, index), index, height)
         )
           break;
         else previous = viewport;
@@ -2721,6 +2744,7 @@ export function Conversation(props: ConversationProps) {
     cancelScrollSave();
     if (clearBookmark && !props.compact) clearSessionReadingPosition(sessionId);
     pausedAtUnread = false;
+    placingInterrupted = false;
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
@@ -9006,7 +9030,7 @@ export function Conversation(props: ConversationProps) {
             flexShrink: 1,
             minHeight: 0,
           }}
-          contentStyle={{ paddingVertical: historyList().length ? 16 : 0 }}
+          contentStyle={{ paddingVertical: historyList().length ? HISTORY_PADDING : 0 }}
           loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
           onLoadMoreAtStart={prefetchOlder}
           onScrollDragStart={() => {
@@ -9036,9 +9060,16 @@ export function Conversation(props: ConversationProps) {
             historyMaxOffset = Math.max(0, event.contentSize.height - event.size.height);
             if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
             // Until the visit has settled, scrolling up means the user has picked a place.
-            if (scrolled && movement < 0 && !props.side && chatVisit().phase !== 'reading')
-              historyFollowPaused.set(true);
-            else if (scrolled && movement > 0) resumeHistoryAtEnd(historyOffset);
+            if (scrolled && movement < 0) {
+              pausedAtUnread = false;
+              if (
+                !props.side &&
+                (placingInterrupted || chatVisit().phase !== 'reading') &&
+                historyMaxOffset - historyOffset > historyEndTolerance
+              )
+                historyFollowPaused.set(true);
+            } else if (scrolled && movement > 0) resumeHistoryAtEnd(historyOffset);
+            if (scrolled && movement !== 0) placingInterrupted = false;
             selectionScrollTick.set(selectionScrollTick() + 1);
             changedReadExposure();
           }}
@@ -9432,7 +9463,7 @@ export function Conversation(props: ConversationProps) {
               contentStyle={{
                 paddingLeft: leftTurnRail() ? 0 : railInset(),
                 paddingRight: leftTurnRail() ? railInset() : 0,
-                paddingBottom: platform.idiom === 'terminal' ? 0 : 16,
+                paddingBottom: platform.idiom === 'terminal' ? 0 : HISTORY_PADDING,
               }}
               style={{ flex: 1, minHeight: 0 }}
               onScroll={(event) => {
