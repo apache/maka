@@ -3829,7 +3829,7 @@ export interface ContextMenuProps extends ComponentHostProps {
   /** iOS only, with `items`: what the system lifts beside the menu in place of the trigger (a message's or a document's content, a conversation's last lines). Made when a finger goes down on the trigger and laid out at its own size out of sight, then shown as a picture of how it looked when the menu opened; gone once the menu closed. Change `previewRevision` after changing its content to refresh the picture while it is shown. A press reports `onPreviewPress`. Without it, or when it is not laid out yet, the trigger lifts. Not used on the other platforms, nor for the secondary click's compact menu, which has no preview. */
   preview?: JSX.Element;
   /** iOS: change after the preview's content changes to refresh its picture. `onPreviewShow` is sent when the system requests the preview; `onPreviewHide` is sent when that opening ends. */
-  previewRevision?: number;
+  previewRevision?: number | null;
   /** The items, made on each opening. */
   children?: JSX.Element;
   /** It opened or closed (a secondary click or a held finger, a press outside or on the backdrop, Escape or back, an item chosen), with why: set `open` to follow it. */
