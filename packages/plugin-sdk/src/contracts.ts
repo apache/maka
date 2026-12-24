@@ -110507,6 +110507,10 @@ export const contracts: {
               path: {
                 type: 'string',
               },
+              recursive: {
+                type: 'boolean',
+                default: false,
+              },
             },
             required: ['path'],
             title: 'NotesDeleteFolderInput',
@@ -110955,6 +110959,9 @@ export const contracts: {
               },
               targetId: {
                 type: 'string',
+              },
+              title: {
+                type: ['string', 'null'],
               },
             },
             required: ['id', 'targetId'],
@@ -111666,6 +111673,26 @@ export const contracts: {
                   },
                 },
                 required: ['kind', 'fromId', 'toId', 'revision'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'folder_deleted',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  deletedIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                required: ['kind', 'path', 'deletedIds'],
               },
               {
                 type: 'object',
