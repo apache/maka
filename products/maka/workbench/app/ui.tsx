@@ -49,6 +49,7 @@ import {
   PANEL_HEADER_HEIGHT,
   TITLE_BAR_HEIGHT,
   topChromeBar,
+  windowTitleBarHeight,
   windowDrag,
 } from './chrome';
 import { appearance } from './appearance';
@@ -1720,6 +1721,7 @@ export function SidebarToggle(props: {
   toggle(): void;
   hover?: ((entered: boolean, unmounted?: boolean) => void) | undefined;
 }) {
+  const size = () => (platform.idiom === 'terminal' ? 32 : sidebarRowHeight());
   const label = () =>
     props.expanded ? tr('Collapse session browser') : tr('Expand session browser');
   let hovered = false;
@@ -1751,8 +1753,8 @@ export function SidebarToggle(props: {
       style={{
         ...controlStyle(),
         borderRadius: radius(CONTROL_RADIUS),
-        width: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
-        height: platform.idiom === 'terminal' ? 32 : sidebarRowHeight(),
+        width: size(),
+        height: topChromeBar ? windowTitleBarHeight() : size(),
         paddingHorizontal: 8,
         paddingVertical: 0,
         alignItems: 'center',

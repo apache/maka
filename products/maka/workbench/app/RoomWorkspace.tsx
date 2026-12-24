@@ -112,9 +112,9 @@ import {
   fontSizes,
 } from './ui';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import { PANEL_INSET, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import { sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
-import { ContextMenu, Input, inlineSidebarTitle } from './Workbench';
+import { ContextMenu, Input, inlineSidebarTitle, sidebarTopInset } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
@@ -831,7 +831,7 @@ export function createRoomWorkspace(options: {
             minHeight: 0,
             backgroundColor: C.chrome,
             padding: platform.idiom === 'terminal' ? 12 : 16,
-            paddingTop: inlineSidebarTitle() ? 0 : platform.idiom === 'terminal' ? 12 : PANEL_INSET,
+            paddingTop: sidebarTopInset(),
             gap: 8,
           }}
         >
