@@ -34,7 +34,6 @@ export function LinkPaste(props: { link: Signal<string>; disabled: boolean }) {
         disabled={props.disabled}
         style={{
           height: spacing.rowMinHeight,
-          marginHorizontal: spacing.pageX,
           marginVertical: 8,
         }}
         onStart={() => {

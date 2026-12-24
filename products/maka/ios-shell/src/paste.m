@@ -57,7 +57,7 @@ UIView *maka_pairing_paste(MakaPasteReply reply) NS_RETURNS_RETAINED {
         [NSString.readableTypeIdentifiersForItemProvider arrayByAddingObjectsFromArray:NSURL.readableTypeIdentifiersForItemProvider]];
     if (@available(iOS 16.0, *)) {
         UIPasteControlConfiguration *configuration = [UIPasteControlConfiguration new];
-        configuration.baseBackgroundColor = UIColor.systemGray5Color;
+        configuration.baseBackgroundColor = UIColor.systemGray4Color;
         configuration.baseForegroundColor = UIColor.labelColor;
         configuration.cornerStyle = UIButtonConfigurationCornerStyleMedium;
         UIPasteControl *control = [[UIPasteControl alloc] initWithConfiguration:configuration];

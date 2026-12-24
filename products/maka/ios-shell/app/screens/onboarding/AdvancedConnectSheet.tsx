@@ -184,7 +184,9 @@ export function AdvancedConnectSheet(props: { onTicketReady: () => void; ready?:
               }}
             />
           </View>
-          <LinkPaste link={uri} disabled={!isAdvancedSheetOpen() || isPairingBusy()} />
+          <View style={{ paddingHorizontal: spacing.pageX }}>
+            <LinkPaste link={uri} disabled={!isAdvancedSheetOpen() || isPairingBusy()} />
+          </View>
         </InsetGroup>
 
         <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 24 }}>
