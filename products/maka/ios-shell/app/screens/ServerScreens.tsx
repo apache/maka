@@ -46,6 +46,7 @@ import {
 } from '../state/hostPool';
 import { spacing, type } from '../theme/tokens';
 import { ActionButton, GroupRow, Icon, InsetGroup, ScreenHeader } from '../ui';
+import { LinkPaste } from '../ui/LinkPaste';
 
 function iosServerTheme(surface: 'grouped' | 'canvas' = 'grouped'): ServerUiTheme<JSX.Element> {
   return {
@@ -185,6 +186,7 @@ export function ServerEnrollmentScreen(props: {
             await configureServer(input);
             props.close();
           }}
+          renderLinkPaste={(link, busy) => <LinkPaste link={link} disabled={busy()} />}
           renderActions={(action) => (
             <ActionButton
               title={action.label}

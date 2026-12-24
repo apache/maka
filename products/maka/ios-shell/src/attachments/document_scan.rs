@@ -109,7 +109,12 @@ mod ios {
                     0 if !bytes.is_null() && (1..=MAX_BYTES).contains(&len) => {
                         // SAFETY: The reply borrows the finished PDF for this background call only.
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-                        Ok(Scan(Some(ImageData::new(bytes.to_vec()))))
+                        nsh_platform_ios::file_budget::reserve(len)
+                            .map(|charge| Scan(Some(ImageData::new(charge.hold(bytes.to_vec())))))
+                            .ok_or_else(|| {
+                                JsError::Error("Not enough attachment memory".into())
+                                    .with_code("memory")
+                            })
                     }
                     1 => Ok(Scan(None)),
                     3 => Err(failed().with_code("SCAN_TOO_LARGE")),

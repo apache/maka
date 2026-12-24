@@ -2879,6 +2879,10 @@ impl<M: TextEngine> Core<M> {
         let Some(state) = self.overlay(key) else {
             return frame.origin;
         };
+        let previous = self.nodes[key as usize].frame;
+        if state.closing && !previous.origin.x.0.is_nan() {
+            return previous.origin;
+        }
         let (config, Some(host)) = (state.config, state.host) else {
             return frame.origin;
         };

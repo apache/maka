@@ -191,9 +191,6 @@ impl NativeCallAccess for Call {
             Ok(reference.clone())
         })
     }
-    fn resources_only(&self) -> bool {
-        self.owner.settings.bot && self.owner.bot.is(&self.call.execution.session_id)
-    }
     fn authorize_session_read<'a>(
         &'a self,
         session_id: &'a str,

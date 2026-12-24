@@ -25,6 +25,8 @@ publish.workspace = true
 [dependencies]
 apply-patch.workspace = true
 base64 = "0.23.1"
+cap-fs-ext.workspace = true
+cap-std.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 maka-host-runtime.workspace = true

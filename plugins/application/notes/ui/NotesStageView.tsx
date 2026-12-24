@@ -29,7 +29,6 @@ import {
   untracked,
   View,
   type JSX,
-  type ViewRef,
 } from 'nsh';
 import {
   command,
@@ -126,10 +125,17 @@ import {
   type AggregatedNoteTask,
 } from '../../../shared/noteTasks.ts';
 import { buildNoteExportHtml, extractExportImageAssetUris } from './noteExport';
-import { formatNoteStatusLabel, NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
+import {
+  formatNoteStatusLabel,
+  NotesDocList,
+  NotesFullscreenSidebar,
+  type NotesDocListProps,
+  type TreeEdit,
+} from './NotesSidebar';
 import { NotesTasksView } from './NotesTasksView';
 import {
   createNotesDocSession,
+  renamedNoteId,
   type LoadedDoc,
   type NotesSessionSnapshot,
   type WorkspaceMarkdownFileTarget,
@@ -214,6 +220,8 @@ export function NotesStageView(props: {
   const stageMode = signal<'doc' | 'tasks'>('doc');
   const openingToday = signal(false);
   const switcherOpen = signal(false);
+  const treeEdit = signal<TreeEdit | null>(null);
+  const collapsedFolders = signal<ReadonlySet<string>>(new Set());
   const linksPopoverOpen = signal(false);
   const exportMenuOpen = signal(false);
   const sendMenuOpen = signal(false);
@@ -246,6 +254,7 @@ export function NotesStageView(props: {
   const askDraft = signal('');
   let pendingAskQuote: QuoteRef | null = null;
   let agentReviewDoc: LoadedDoc | null = null;
+  let localRenameRevision: string | null = null;
   const agentReviewHunks = signal<readonly NoteDiffHunk[]>([]);
   const agentReviewBefore = signal<string | null>(null);
   const agentReviewIndex = signal(0);
@@ -929,6 +938,7 @@ export function NotesStageView(props: {
           editor.setContent('', 'markdown');
           confirmDelete.set(false);
           propertiesExpanded.set(false);
+          sourceMode.set(false);
           outline.set([]);
           editorTick.set(editorTick() + 1);
         } finally {
@@ -941,6 +951,9 @@ export function NotesStageView(props: {
         dehydrateNoteAssets(serializeDocToMarkdown(editor.getJSON() as RichDocNode)),
       paintHighlights: paintReviewDecorations,
       onExternalApplied: (doc, beforeText, afterText) => {
+        const ownRename = doc.version === localRenameRevision;
+        localRenameRevision = null;
+        if (ownRename) return;
         const base =
           agentReviewDoc === doc && agentReviewBefore() !== null
             ? agentReviewBefore()!
@@ -968,6 +981,7 @@ export function NotesStageView(props: {
     onChange: (snapshot) => {
       const prevDoc = untracked(sessionState).doc;
       if (snapshot.doc !== prevDoc) {
+        localRenameRevision = null;
         if (agentReviewDoc !== null && snapshot.doc !== agentReviewDoc) {
           clearAgentReview();
         }
@@ -1073,67 +1087,38 @@ export function NotesStageView(props: {
     stageMode.set('tasks');
   };
 
-  const handleCreateFolder = async (path: string) => {
-    try {
-      await store.createFolder(path);
-    } catch (reason) {
-      if (alive) {
-        docSession.setError(
-          reason instanceof Error ? reason.message : tr('Unable to create folder.'),
-        );
-      }
+  const updateCollapsedFolders = (from: string, to?: string) => {
+    const next = new Set<string>();
+    for (const path of collapsedFolders()) {
+      if (path === from || path.startsWith(from + '/')) {
+        if (to) next.add(to + path.slice(from.length));
+      } else next.add(path);
     }
+    collapsedFolders.set(next);
   };
 
-  const handleDeleteFolder = async (path: string) => {
-    try {
-      await store.deleteFolder(path);
-    } catch (reason) {
-      if (alive) {
-        docSession.setError(
-          reason instanceof Error ? reason.message : tr('Unable to delete folder.'),
-        );
-      }
+  const handleMoveNote = async (id: string, targetId: string, title?: string) => {
+    const renaming = title && id === activePersonalId() ? docSession.current : null;
+    if (renaming && !(await docSession.flushSave())) {
+      throw new Error(renaming.error ?? tr('Unable to save note.'));
     }
+    const previousRevision = renaming?.version;
+    const moved = await store.moveNote(id, targetId, title);
+    if (!alive) return;
+    if (renaming && docSession.current === renaming && previousRevision !== moved.revision) {
+      if (renaming.version === moved.revision) clearAgentReview();
+      else localRenameRevision = moved.revision;
+    }
+    if (id === moved.id) docSession.handlePersonalWatchChanged(id, moved.revision);
+    else docSession.handlePersonalWatchMoved(id, moved.id, moved.revision);
   };
 
-  const handleMoveNote = async (id: string, targetFolder: string) => {
-    const leaf = id.split('/').at(-1) ?? id;
-    const cleanFolder = targetFolder.trim().replace(/^\/+|\/+$/g, '');
-    const targetId = cleanFolder ? `${cleanFolder}/${leaf}` : leaf;
-    if (targetId === id) return;
-    try {
-      const moved = await store.moveNote(id, targetId);
-      if (alive) {
-        docSession.handlePersonalWatchMoved(id, moved.id, moved.revision);
-      }
-    } catch (reason) {
-      if (alive) {
-        docSession.setError(reason instanceof Error ? reason.message : tr('Unable to save note.'));
-      }
-    }
-  };
-
-  const handleMoveFolder = async (fromPath: string, targetFolder: string) => {
-    const cleanFrom = fromPath.trim().replace(/^\/+|\/+$/g, '');
-    const cleanTarget = targetFolder.trim().replace(/^\/+|\/+$/g, '');
-    if (!cleanFrom) return;
-    const leaf = cleanFrom.split('/').at(-1) ?? cleanFrom;
-    const dstPath = cleanTarget ? `${cleanTarget}/${leaf}` : leaf;
-    if (dstPath === cleanFrom || dstPath.startsWith(`${cleanFrom}/`)) return;
-    try {
-      const out = await store.moveFolder(cleanFrom, dstPath);
-      if (alive) {
-        for (const moved of out.movedNotes) {
-          docSession.handlePersonalWatchMoved(moved.fromId, moved.toId, moved.revision);
-        }
-      }
-    } catch (reason) {
-      if (alive) {
-        docSession.setError(
-          reason instanceof Error ? reason.message : tr('Unable to create folder.'),
-        );
-      }
+  const handleMoveFolder = async (from: string, to: string) => {
+    const out = await store.moveFolder(from, to);
+    if (!alive) return;
+    updateCollapsedFolders(from, out.path);
+    for (const moved of out.movedNotes) {
+      docSession.handlePersonalWatchMoved(moved.fromId, moved.toId, moved.revision);
     }
   };
 
@@ -1970,7 +1955,11 @@ export function NotesStageView(props: {
       docSession.handlePersonalWatchChanged(event.id, event.revision);
     } else if (event.kind === 'moved') {
       docSession.handlePersonalWatchMoved(event.fromId, event.toId, event.revision);
+    } else if (event.kind === 'folder_deleted') {
+      updateCollapsedFolders(event.path);
+      docSession.handlePersonalWatchDeleted(event.path, true);
     } else if (event.kind === 'folder_moved') {
+      updateCollapsedFolders(event.fromPath, event.toPath);
       for (const moved of event.movedNotes) {
         docSession.handlePersonalWatchMoved(moved.fromId, moved.toId, moved.revision);
       }
@@ -2161,6 +2150,55 @@ export function NotesStageView(props: {
       onQuoteSelection: quoteSelectionToAgent,
     });
 
+  const tree: NotesDocListProps = {
+    notes: store.notes,
+    folders: store.folders,
+    workspaceDocs,
+    todayDate,
+    isTodaySelected: () => stageMode() === 'doc' && activePersonalId() === todayNoteId(),
+    isTasksSelected: () => stageMode() === 'tasks',
+    openTaskCount: visibleOpenTaskCount,
+    onOpenToday: () => void openTodayNote(),
+    onOpenTasks: () => void openTasksView(),
+    isPersonalSelected: (id) => stageMode() === 'doc' && activePersonalId() === id,
+    isWorkspaceSelected: (label) => stageMode() === 'doc' && workspaceTarget()?.title === label,
+    edit: treeEdit,
+    collapsed: collapsedFolders,
+    onCreateNew: (folder) => void createNewPersonalNote(tr('Untitled'), folder),
+    onCreateFolder: store.createFolder,
+    onDeleteFolder: async (path, recursive) => {
+      await store.deleteFolder(path, recursive);
+      if (!alive) return;
+      updateCollapsedFolders(path);
+      docSession.handlePersonalWatchDeleted(path, true);
+    },
+    onMoveFolder: handleMoveFolder,
+    onMoveNote: handleMoveNote,
+    onRenameNote: async (id, title) => {
+      const target = renamedNoteId(id, title);
+      if (!target) throw new Error(tr('Invalid file name.'));
+      await handleMoveNote(id, target, title);
+    },
+    onDeleteNote: async (id) => {
+      if (activePersonalId() === id) await docSession.deleteCurrentPersonal();
+      else await store.deleteNote(id);
+    },
+    onOpenPersonal: (id) => {
+      switcherOpen.set(false);
+      void openPersonalNote(id);
+    },
+    onOpenWorkspace: (file) =>
+      openCollectionItem({
+        key: 'ws:' + file.label,
+        scope: 'workspace',
+        title: file.title,
+        subtitle: file.label,
+        links: file.links,
+        workspacePath: file.path,
+        workspaceLabel: file.label,
+      }),
+  };
+
   const totalLinksCount = () => currentOutgoingLinks().length + currentBacklinks().length;
 
   return (
@@ -2183,6 +2221,9 @@ export function NotesStageView(props: {
           else={
             <Popover
               open={switcherOpen()}
+              closeOnEscape={!treeEdit()}
+              closeOnPressOutside={!treeEdit()}
+              onCancel={() => treeEdit.set(null)}
               onOpenChange={({ open }) => {
                 switcherOpen.set(open);
                 if (open) {
@@ -2241,66 +2282,7 @@ export function NotesStageView(props: {
                 </Button>
               }
             >
-              {(() => {
-                const switcherScrollViewport = signal<ViewRef | null>(null);
-                const switcherScrollTick = signal(0);
-                return (
-                  <Scroll
-                    ref={(node) => switcherScrollViewport.set(node)}
-                    onScroll={() => switcherScrollTick.set(switcherScrollTick() + 1)}
-                    style={{ maxHeight: 340 }}
-                  >
-                    <NotesDocList
-                      scrollViewport={switcherScrollViewport}
-                      scrollTick={switcherScrollTick}
-                      notes={store.notes}
-                      folders={store.folders}
-                      workspaceDocs={workspaceDocs}
-                      todayDate={todayDate}
-                      isTodaySelected={() =>
-                        stageMode() === 'doc' &&
-                        docMode() === 'personal' &&
-                        activePersonalId() === todayNoteId()
-                      }
-                      isTasksSelected={() => stageMode() === 'tasks'}
-                      openTaskCount={visibleOpenTaskCount}
-                      onOpenToday={() => void openTodayNote()}
-                      onOpenTasks={() => void openTasksView()}
-                      isPersonalSelected={(id) =>
-                        stageMode() === 'doc' &&
-                        docMode() === 'personal' &&
-                        activePersonalId() === id
-                      }
-                      isWorkspaceSelected={(label) =>
-                        stageMode() === 'doc' &&
-                        docMode() === 'workspace' &&
-                        workspaceTarget()?.title === label
-                      }
-                      onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
-                      onCreateFolder={handleCreateFolder}
-                      onDeleteFolder={handleDeleteFolder}
-                      onMoveNote={handleMoveNote}
-                      onMoveFolder={handleMoveFolder}
-                      onOpenPersonal={(id) => {
-                        switcherOpen.set(false);
-                        void openPersonalNote(id);
-                      }}
-                      onOpenWorkspace={(file) => {
-                        switcherOpen.set(false);
-                        openCollectionItem({
-                          key: `ws:${file.label}`,
-                          scope: 'workspace',
-                          title: file.title,
-                          subtitle: file.label,
-                          links: file.links,
-                          workspacePath: file.path,
-                          workspaceLabel: file.label,
-                        });
-                      }}
-                    />
-                  </Scroll>
-                );
-              })()}
+              <NotesDocList {...tree} />
             </Popover>
           }
         >
@@ -2951,50 +2933,10 @@ export function NotesStageView(props: {
         {/* Fullscreen Collapsible Sidebar */}
         <If when={stageProps.fullscreen() && sidebarOpen()}>
           <NotesFullscreenSidebar
-            notes={store.notes}
-            folders={store.folders}
-            workspaceDocs={workspaceDocs}
-            todayDate={todayDate}
-            isTodaySelected={() =>
-              stageMode() === 'doc' &&
-              docMode() === 'personal' &&
-              activePersonalId() === todayNoteId()
-            }
-            isTasksSelected={() => stageMode() === 'tasks'}
-            openTaskCount={visibleOpenTaskCount}
-            onOpenToday={() => void openTodayNote()}
-            onOpenTasks={() => void openTasksView()}
+            {...tree}
             outline={() => (stageMode() === 'doc' && !sourceMode() ? outline() : [])}
             outgoingLinks={() => (stageMode() === 'doc' ? currentOutgoingLinks() : [])}
             backlinks={() => (stageMode() === 'doc' ? currentBacklinks() : [])}
-            isPersonalSelected={(id) =>
-              stageMode() === 'doc' && docMode() === 'personal' && activePersonalId() === id
-            }
-            isWorkspaceSelected={(label) =>
-              stageMode() === 'doc' &&
-              docMode() === 'workspace' &&
-              workspaceTarget()?.title === label
-            }
-            onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
-            onCreateFolder={handleCreateFolder}
-            onDeleteFolder={handleDeleteFolder}
-            onMoveNote={handleMoveNote}
-            onMoveFolder={handleMoveFolder}
-            onOpenPersonal={(id) => {
-              switcherOpen.set(false);
-              void openPersonalNote(id);
-            }}
-            onOpenWorkspace={(file) =>
-              openCollectionItem({
-                key: `ws:${file.label}`,
-                scope: 'workspace',
-                title: file.title,
-                subtitle: file.label,
-                links: file.links,
-                workspacePath: file.path,
-                workspaceLabel: file.label,
-              })
-            }
             onJumpToHeading={jumpToHeading}
             onOpenWikiLink={openOrCreateWikiLink}
             onOpenBacklink={openCollectionItem}

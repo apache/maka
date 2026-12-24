@@ -84,9 +84,12 @@ mount(() => {
   const backend = signal<ModelBackend | null>(null);
   const instance = signal<number | null>(null);
   const searches = signal<string[]>([]);
+  const passthroughKeys = signal<string[]>([]);
   const managed = signal(0);
   let serial = 0;
   let catalog = CHOICES;
+  const policy = signal(CHOICES);
+  let holdRefresh = false;
   let publication = 0;
   let refreshing = true;
   let watchFailed = false;
@@ -94,6 +97,7 @@ mount(() => {
   cleanup(
     events.on('fixture.publish', (value: any) => {
       if (value.choices) catalog = value.choices;
+      holdRefresh = value.holdRefresh ?? false;
       refreshing = value.refreshing ?? false;
       watchFailed = value.watchFailed ?? false;
       publication += 1;
@@ -107,6 +111,8 @@ mount(() => {
   cleanup(
     keymap.bind(
       {
+        left: () => passthroughKeys.set([...passthroughKeys(), 'left']),
+        right: () => passthroughKeys.set([...passthroughKeys(), 'right']),
         f6: () => {
           holdSaves = true;
         },
@@ -124,7 +130,7 @@ mount(() => {
   const details = (): ModelDetails => {
     const current = backend();
     if (!current) return { kind: 'unavailable', message: message('Choose model') };
-    const found = catalog.find((item) => selectionForChoice(current, item));
+    const found = policy().find((item) => selectionForChoice(current, item));
     return found
       ? { kind: 'ready', choice: found }
       : {
@@ -190,6 +196,7 @@ mount(() => {
     <HostProvider value={host}>
       <View style={{ flex: 1, justifyContent: 'flex-end', padding: 16, gap: 8 }}>
         <Text>{`Searches:${JSON.stringify(searches())}`}</Text>
+        <Text>{`Keys:${JSON.stringify(passthroughKeys())}`}</Text>
         <Text>{managed() > 0 ? `Managed:${managed()}` : 'Idle'}</Text>
         <Text>{backend() ? `Selected:${backendName(backend()!)}` : 'No selection'}</Text>
         <ModelSelect
@@ -197,7 +204,18 @@ mount(() => {
             sessionId: 's1',
             backend,
             modelDetails: details,
-            refreshModel: async () => {},
+            refreshModel: async () => {
+              if (holdRefresh) {
+                holdRefresh = false;
+                await new Promise<void>((resolve) => {
+                  const unsubscribe = events.on('fixture.resolveRefresh', () => {
+                    unsubscribe();
+                    resolve();
+                  });
+                });
+              }
+              policy.set(catalog);
+            },
           }}
           instance={instance}
           current={() => true}

@@ -31,6 +31,7 @@ use nsh_core::{
     JsonValue,
     element::{self, Arg, JsHost, JsIn, JsOwned, JsValue, PropError, Ret, TsTypes},
     image::loader::MAX_BYTES,
+    platform::Idiom,
 };
 use std::{io::Write, rc::Rc, sync::Arc};
 use tokio::sync::{Mutex, mpsc, watch};
@@ -402,36 +403,49 @@ pub(super) fn AttachmentPicker(
             });
         });
     });
+    let idiom = element::idiom();
+    let is_terminal = matches!(idiom, Idiom::Terminal);
+    let is_touch = matches!(idiom, Idiom::Phone | Idiom::Pad);
+    let control_height = if is_terminal {
+        16.0
+    } else if is_touch {
+        32.0
+    } else {
+        26.0
+    };
     view()
         .inline_style(move || element::Style::from(props.text_style.get()))
         .child(when(props.visible, move || {
             let submit = begin.clone();
             let click = begin.clone();
             view()
-                .gap(px(8.0))
-                .child(text(move || props.path_label.get()))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
                 .child(
                     input()
                         .value(path)
                         .placeholder(move || props.path_placeholder.get())
                         .label(move || props.path_label.get())
-                        .auto_focus(true)
+                        .auto_focus(!is_touch)
                         .readonly(move || busy.get() || props.disabled.get())
                         .on_change(move |value: &str| path.set(value.to_owned()))
                         .on_submit(move |value: &str| {
                             path.set(value.to_owned());
                             submit();
                         })
-                        .h(px(32.0))
-                        .px_2()
-                        .border_1()
-                        .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                        .rounded_md(),
+                        .flex_1()
+                        .min_w(px(if is_terminal { 96.0 } else { 110.0 }))
+                        .h(px(control_height))
+                        .px_1(),
                 )
                 .child(
                     Button::element(ButtonProps {
                         disabled: Prop::bind(move || {
-                            busy.get() || props.disabled.get() || path.get().is_empty()
+                            busy.get() || props.disabled.get() || path.get().trim().is_empty()
                         }),
                         accessibility_label: Prop::bind(move || {
                             Some(props.upload_label.get().into())
@@ -443,18 +457,27 @@ pub(super) fn AttachmentPicker(
                             click();
                         }
                     })
-                    .child(text(move || {
-                        if busy.get() {
-                            props.uploading_label.get()
-                        } else {
-                            props.upload_label.get()
-                        }
-                    }))
-                    .px_3()
-                    .py_2()
+                    .child(
+                        text(move || {
+                            if busy.get() {
+                                props.uploading_label.get()
+                            } else {
+                                props.upload_label.get()
+                            }
+                        })
+                        .truncate(),
+                    )
+                    .flex_shrink(1.0)
+                    .max_w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h(px(control_height))
+                    .px(px(if is_terminal { 8.0 } else { 10.0 }))
+                    .items_center()
+                    .justify_center()
                     .border_1()
                     .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                    .rounded_md(),
+                    .rounded(px(if is_terminal { 4.0 } else { 9999.0 })),
                 )
         }))
 }

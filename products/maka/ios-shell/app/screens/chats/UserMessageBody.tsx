@@ -25,7 +25,8 @@ import {
 import { tr } from '../../locale';
 import { hapticSelection } from '../../state/preferences';
 import { type } from '../../theme/tokens';
-import { Button, Icon } from '../../ui';
+import { Button } from '../../ui';
+import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 
 export function UserMessageBody(props: {
   text(): string;
@@ -77,11 +78,7 @@ export function UserMessageBody(props: {
             borderRadius: 8,
           }}
         >
-          <Icon
-            name={expanded() ? 'chevronDown' : 'chevronRight'}
-            size={13}
-            color={token('tertiary-foreground')}
-          />
+          <DisclosureSymbol expanded={expanded()} />
           <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
             {expanded() ? tr('Show less') : tr('Show more')}
           </Text>
