@@ -84,13 +84,17 @@ pub(super) async fn reference(
 }
 
 pub(super) async fn image(node: NodeRef, image: ImageData) -> Result<(), JsError> {
+    // Materialize any lazily encoded bytes before hopping to UIKit.
+    let len = image.bytes().len();
+    if len == 0 {
+        return Ok(());
+    }
     run_on_main_thread(move || {
         let Some(view) = nsh_platform_ios::native_view(MainThreadMarker::new().unwrap(), node.0)
         else {
             return;
         };
-        let bytes = image.bytes();
-        let (ptr, len) = (bytes.as_ptr(), bytes.len());
+        let ptr = image.bytes().as_ptr();
         let keep_alive = RcBlock::new(move || {
             let _ = &image;
         });

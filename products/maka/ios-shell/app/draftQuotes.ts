@@ -20,6 +20,18 @@
 import type { QuoteRef } from './bridge';
 import { trimHostWhitespace } from './hostText.ts';
 
+export function fileQuote(
+  path: string,
+  line: number | string = 1,
+  snippet?: { side: 'old' | 'new'; text: string },
+) {
+  const label = path + ':' + String(line);
+  return {
+    sourceKey: 'file:' + (snippet?.side ?? '') + ':' + label,
+    reference: { label, text: snippet && trimHostWhitespace(snippet.text) ? snippet.text : label },
+  };
+}
+
 export function prepareQuote(reference: QuoteRef): QuoteRef | undefined {
   if (!trimHostWhitespace(reference.text)) return;
   const label = trimHostWhitespace(reference.label ?? '') || undefined;

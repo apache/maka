@@ -314,7 +314,7 @@ pub(crate) struct Destination {
     pub(crate) pending: Option<Arc<Pending>>,
 }
 
-fn read_file(
+pub(crate) fn read_file(
     path: &Path,
     name: String,
     limit: u64,
@@ -337,6 +337,9 @@ fn read_file(
     }
     // A provider can change the file after fstat. Never follow its growth
     // or deliver a prefix as if it were the full file.
+    let Some(reservation) = crate::file_budget::reserve(len as usize) else {
+        return Ok(PickedFile::too_large(name, "", len));
+    };
     let mut bytes = vec![0; len as usize];
     for chunk in bytes.chunks_mut(256 * 1024) {
         if !active() {
@@ -350,7 +353,7 @@ fn read_file(
     let mut picked = PickedFile::default();
     picked.name = name;
     picked.last_modified = meta.modified().ok();
-    picked.data = ImageData::new(bytes);
+    picked.data = ImageData::new(reservation.hold(bytes));
     Ok(picked)
 }
 

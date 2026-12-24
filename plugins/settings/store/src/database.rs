@@ -127,6 +127,11 @@ static MIGRATIONS: &[Migration] = &[
         "model share token limits",
         include_str!("../migrations/0017_model_share_token_limits.sql"),
     ),
+    Migration::sql(
+        18,
+        "explicit Host administrators",
+        include_str!("../migrations/0018_host_admin.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {
