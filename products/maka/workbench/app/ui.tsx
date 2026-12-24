@@ -547,7 +547,7 @@ export const captionTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
-/** Optical text style for single-line labels in sidebars and action buttons. */
+/** Optical text style for single-line sidebar row labels. */
 export const sidebarLabelStyle: TextStyle =
   platform.idiom === 'terminal'
     ? { fontSize: fontSizes.secondary, lineHeight: 16 }
@@ -1325,9 +1325,10 @@ export function ActionButton(props: {
         <If when={!props.iconOnly}>
           <Text
             style={{
-              ...sidebarLabelStyle,
+              ...captionTextStyle,
               flexShrink: 1,
               minWidth: 0,
+              lineHeight: terminal ? 16 : 20,
               fontWeight: primary() ? fontWeights.medium : undefined,
               color: fg(),
             }}

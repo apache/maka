@@ -3507,7 +3507,9 @@ function App(
                             ? 0
                             : showSettingsComputerSwitcher()
                               ? 8
-                              : panelTopInset(),
+                              : inlineTitleBar
+                                ? TITLE_BAR_HEIGHT
+                                : panelTopInset(),
                     }}
                   >
                     <Button

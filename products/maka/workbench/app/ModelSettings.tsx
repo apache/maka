@@ -968,15 +968,14 @@ export function ModelSettings(props: {
           minHeight: 0,
           margin: terminal ? 0 : PANEL_INSET,
           marginStart: terminal || rail() ? 0 : PANEL_INSET,
-          marginTop: terminal
-            ? 0
-            : topChromeBar
+          marginTop:
+            terminal || !rail()
               ? 0
-              : Boolean(props.input.topChrome?.())
-                ? PANEL_INSET
-                : rail()
-                  ? panelTopInset()
-                  : 0,
+              : topChromeBar
+                ? 0
+                : Boolean(props.input.topChrome?.())
+                  ? PANEL_INSET
+                  : panelTopInset(),
           ...(terminal && rail() ? { paddingLeft: 16 } : {}),
           ...(terminal
             ? {}
