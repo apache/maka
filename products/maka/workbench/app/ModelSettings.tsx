@@ -189,6 +189,7 @@ export function ModelSettings(props: {
   route: Signal<SettingsRoute | null>;
   defaultRoute: SettingsRoute;
   operations: SettingsOperations;
+  canManageHost(): Promise<boolean>;
 }) {
   const runtime = props.context.runtime;
   const operations = props.operations;
@@ -205,6 +206,28 @@ export function ModelSettings(props: {
           tool.declaration.contract === quickToolView.id &&
           sameValue(tool.instance.instance, item.instance.instance),
       );
+  const management = signal<boolean | null>(null);
+  if (
+    runtime
+      .settings()
+      .some(
+        (item) =>
+          item.id === 'remote-access' && sameValue(item.instance.instance, props.context.instance),
+      )
+  ) {
+    void props.canManageHost().then(
+      (allowed) => {
+        if (alive) management.set(allowed);
+      },
+      (error) => {
+        if (!alive) return;
+        management.set(false);
+        operations.error.set(String(error));
+      },
+    );
+  } else {
+    management.set(false);
+  }
   const pages = computed(() => {
     const localTarget = props.input.isLocalTarget?.() ?? true;
     const shown = runtime
@@ -213,10 +236,11 @@ export function ModelSettings(props: {
         (item) =>
           !quickTool(item) &&
           !isChannelSettingsContribution(item) &&
+          (item.id !== 'remote-access' ||
+            management() ||
+            !sameValue(item.instance.instance, props.context.instance)) &&
           (localTarget ||
-            (item.id !== 'remote-access' &&
-              item.id !== 'system-permissions' &&
-              item.id !== 'dictation') ||
+            (item.id !== 'system-permissions' && item.id !== 'dictation') ||
             !sameValue(item.instance.instance, props.context.instance)) &&
           (item.id !== 'dictation' ||
             !sameValue(item.instance.instance, props.context.instance) ||
@@ -244,6 +268,7 @@ export function ModelSettings(props: {
   effect(() => {
     if (!runtime.ready() || contributed()) return;
     const requested = props.route();
+    if (requested?.id === 'remote-access' && management() === null) return;
     const channelMatch = requested
       ? runtime
           .settings()

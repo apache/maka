@@ -1320,6 +1320,37 @@ impl ApplicationHost {
         maka_host_runtime::application::host::remote_access::normalize_relay_url(url)
     }
 
+    pub async fn can_manage_host(this: Instance<Self>) -> Result<bool, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            use maka_host_runtime::application::host::protocol::{Request, Response};
+            match owner.client().host_control(Request::CanManageHost).await? {
+                Response::CanManageHost(allowed) => Ok(allowed),
+                _ => Err("unexpected Host management response".into()),
+            }
+        })
+        .await
+    }
+
+    pub async fn set_host_admin(
+        this: Instance<Self>,
+        roster_id: String,
+        peer_id: String,
+        enabled: bool,
+    ) -> Result<JsonValue, String> {
+        let roster_id = uuid::Uuid::parse_str(&roster_id).map_err(|error| error.to_string())?;
+        remote_access::control(
+            this,
+            remote_access::Action::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            },
+        )
+        .await
+    }
+
     pub async fn remote_access_status(
         this: Instance<Self>,
         invite_id: Option<String>,
@@ -1335,8 +1366,11 @@ impl ApplicationHost {
         remote_access::update(this, config, tokens).await
     }
 
-    pub async fn prepare_device_pairing(this: Instance<Self>) -> Result<JsonValue, String> {
-        remote_access::control(this, remote_access::Action::Pair).await
+    pub async fn prepare_device_pairing(
+        this: Instance<Self>,
+        host_name: String,
+    ) -> Result<JsonValue, String> {
+        remote_access::control(this, remote_access::Action::Pair(host_name)).await
     }
 
     pub async fn list_paired_devices(this: Instance<Self>) -> Result<JsonValue, String> {

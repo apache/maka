@@ -18,7 +18,7 @@
  */
 
 import { Clipboard, openUrl, platform, signal } from 'nsh';
-import { host } from 'maka/host';
+import type { ApplicationHost } from 'maka/host';
 import type { ServerUpdateRequest, ServerUpdateStatus } from './ServerUpdates';
 import type { HostUpdateRequest, HostUpdateStatus } from './HostUpdates';
 import { tr } from './locale';
@@ -49,14 +49,21 @@ type Status = {
   roomPaths: PathSource[];
   cliOverrides: { relays: boolean; relayOnly: boolean };
   builtinStatus: BuiltinServerStatus;
-  fleet: FleetServerStatus;
+  fleet: FleetServerStatus | null;
   config: Config;
   localComputerName: string;
   peerId: string;
   serverDevices: {
     rosterId: string;
     error: string | null;
-    devices: { peerId: string; name: string; allowedOnHost: boolean; grantApplied: boolean }[];
+    devices: {
+      peerId: string;
+      name: string;
+      canSetAdmin: boolean;
+      hostAdmin: boolean;
+      allowedOnHost: boolean;
+      grantApplied: boolean;
+    }[];
   } | null;
   sas: { peerId: string; sas: string; at: number } | null;
   inviteState: 'pending' | 'expired' | 'consumed' | null;
@@ -201,7 +208,7 @@ export function builtinDraftUsesHttps(draft: BuiltinServerDraft): boolean {
   return draft.tlsMode !== 'http';
 }
 
-export function createRemoteAccessSettings() {
+export function createRemoteAccessSettings(host: ApplicationHost) {
   const status = signal<Status | null>(null);
   const devices = signal<Device[]>([]);
   const draft = signal<Draft | null>(null);
@@ -440,7 +447,7 @@ export function createRemoteAccessSettings() {
       status.set(live);
       loadError.set('');
       const builtinChanged = previous?.builtinStatus.instanceId !== builtin.instanceId;
-      const externalChanged = previous?.fleet.serverUrl !== live.fleet.serverUrl;
+      const externalChanged = previous?.fleet?.serverUrl !== live.fleet?.serverUrl;
       if (
         forceDirectory ||
         builtinChanged ||
@@ -450,8 +457,8 @@ export function createRemoteAccessSettings() {
         directoryFetchedAt = Date.now();
         if (builtinChanged) builtinDirectory.set(null);
         if (externalChanged) externalDirectory.set(null);
-        void refreshDirectory(run, 'builtin', builtin.state === 'running');
-        void refreshDirectory(run, 'external', !!live.fleet.serverUrl);
+        void refreshDirectory(run, 'builtin', !!live.fleet && builtin.state === 'running');
+        void refreshDirectory(run, 'external', !!live.fleet?.serverUrl);
       }
     } catch (error) {
       if (current()) loadError.set(String(error));
@@ -637,13 +644,19 @@ export function createRemoteAccessSettings() {
       )) as HostUpdateStatus;
     },
     serverDeviceAccessBusy,
-    async setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean) {
+    async setServerDeviceAccess(
+      rosterId: string,
+      peerId: string,
+      permission: 'access' | 'admin',
+      allowed: boolean,
+    ) {
       if (serverDeviceAccessBusy()) return;
       const run = generation;
       serverDeviceAccessBusy.set(true);
       joinError.set('');
       try {
-        await host.setServerDeviceAccess(rosterId, peerId, allowed);
+        if (permission === 'admin') await host.setHostAdmin(rosterId, peerId, allowed);
+        else await host.setServerDeviceAccess(rosterId, peerId, allowed);
         if (run === generation) await load(generation);
       } catch (cause) {
         if (run === generation) joinError.set(String(cause));
@@ -741,8 +754,8 @@ export function createRemoteAccessSettings() {
           certSha256: usingCode() ? joinPin().trim() || null : null,
           exposeAsHost:
             status()?.directoryRole === 'none' &&
-            (!!fleetServer()?.serverUrl || joinExposeAsHost()),
-          displayName: (joinDisplayName() ?? '').trim() || null,
+            (!fleetServer() || !!fleetServer()?.serverUrl || joinExposeAsHost()),
+          displayName: joinDisplayName()?.trim() || status()?.localComputerName,
           noMirror: joinNoMirror(),
           noConfigSync: joinNoConfigSync(),
           allowInsecureHttp: joinAllowInsecureHttp(),
@@ -1026,7 +1039,7 @@ export function createRemoteAccessSettings() {
       void perform(async (current) => {
         if (!canPair()) return;
         const requestedAt = Date.now();
-        const fresh = (await host.prepareDevicePairing()) as Invite;
+        const fresh = (await host.prepareDevicePairing(status()!.localComputerName)) as Invite;
         if (!current()) return;
         copied.set('');
         clock.set(Date.now());
@@ -1078,7 +1091,7 @@ export function createRemoteAccessSettings() {
     openBuiltinWebUrl(hash?: string) {
       // Prefer loopback HTTP URL on this machine so local Web Console & Storage open with
       // zero browser self-signed certificate warnings even in LAN HTTPS mode.
-      const url = builtinStatus()?.localWebUrl ?? builtinStatus()?.webUrl;
+      const url = (fleetServer() && builtinStatus()?.localWebUrl) ?? builtinStatus()?.webUrl;
       if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
         const target = hash ? url.replace(/#.*$/, '') + '#' + hash : url;
         void openUrl(target).catch((error) => builtinError.set(String(error)));
