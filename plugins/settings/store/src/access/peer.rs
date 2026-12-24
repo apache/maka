@@ -101,7 +101,7 @@ impl ConfigurationStore {
             tx.prepare_cached(
                 "INSERT INTO host_peer_access (peer_id, host_grant) VALUES (?, ?)
                  ON CONFLICT (peer_id) DO UPDATE SET
-                    host_grant = excluded.host_grant, directory_managed = 0
+                    host_grant = excluded.host_grant, host_admin = 0, directory_managed = 0
                  WHERE host_peer_access.host_grant <> excluded.host_grant OR directory_managed = 1",
             )?
             .execute(params![peer.as_str(), host_grant])?;
@@ -186,6 +186,30 @@ impl ConfigurationStore {
         .await
     }
 
+    pub async fn set_host_admin(
+        &self,
+        peer: PeerId,
+        deployment: String,
+        enabled: bool,
+    ) -> Result<()> {
+        self.transaction(TransactionMode::Immediate, move |tx| {
+            if tx.prepare_cached(
+                "UPDATE host_peer_access SET host_admin = ?3 WHERE peer_id = ?1 AND host_grant = ?2",
+            )?.execute(params![peer.as_str(), deployment, enabled])? == 0 {
+                return Err(invalid("device no longer has access to this Host"));
+            }
+            Ok(())
+        }).await
+    }
+
+    pub async fn is_host_admin(&self, peer: PeerId, deployment: String) -> Result<bool> {
+        self.transaction(TransactionMode::Deferred, move |tx| {
+            Ok(tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM host_peer_access WHERE peer_id = ?1 AND host_grant = ?2 AND host_admin = 1)",
+            )?.query_row(params![peer.as_str(), deployment], |row| row.get(0))?)
+        }).await
+    }
+
     pub async fn host_device_policies(
         &self,
         peers: Vec<String>,
@@ -195,7 +219,7 @@ impl ConfigurationStore {
             let peers = serde_json::to_string(&peers)?;
             Ok(tx
                 .prepare_cached(
-                    "SELECT device.value, block.peer_id IS NOT NULL, grant.peer_id IS NOT NULL
+                    "SELECT device.value, block.peer_id IS NOT NULL, grant.peer_id IS NOT NULL, coalesce(grant.host_admin, 0)
                  FROM json_each(?1) AS device
                  LEFT JOIN host_peer_local_revocations AS block ON block.peer_id = device.value
                  LEFT JOIN host_peer_access AS grant
@@ -209,6 +233,7 @@ impl ConfigurationStore {
                         HostDevicePolicy {
                             allowed_on_host: !blocked,
                             grant_applied: allowed,
+                            host_admin: row.get(3)?,
                         },
                     ))
                 })?
@@ -242,6 +267,12 @@ impl ConfigurationStore {
                     .map(PeerId::as_str)
                     .collect();
                 let peers = serde_json::to_string(&peers)?;
+                tx.prepare_cached(
+                    "UPDATE host_peer_access SET host_admin = 0
+                     WHERE directory_managed = 0 AND host_admin = 1
+                       AND peer_id NOT IN (SELECT value FROM json_each(?))",
+                )?
+                .execute([&peers])?;
                 removed = tx
                     .prepare_cached(
                         "DELETE FROM host_peer_access
@@ -252,7 +283,7 @@ impl ConfigurationStore {
                     .collect::<rusqlite::Result<_>>()?;
             }
             let mut update = tx.prepare_cached(
-                "UPDATE host_peer_access SET host_grant = ?2, directory_managed = 1
+                "UPDATE host_peer_access SET host_grant = ?2, directory_managed = 1, host_admin = 0
                  WHERE peer_id = ?1 AND (directory_managed = 1 OR ?3)
                    AND (host_grant <> ?2 OR directory_managed = 0)
                  RETURNING peer_id",
@@ -288,9 +319,15 @@ impl ConfigurationStore {
             let mut remove = tx.prepare_cached(
                 "DELETE FROM host_peer_access WHERE peer_id = ? AND directory_managed = 1",
             )?;
+            let mut clear_admin = tx.prepare_cached(
+                "UPDATE host_peer_access SET host_admin = 0
+                 WHERE peer_id = ? AND directory_managed = 0 AND host_admin = 1",
+            )?;
             for peer in revoked {
                 if remove.execute([peer.as_str()])? != 0 {
                     removed.push(peer);
+                } else {
+                    clear_admin.execute([peer.as_str()])?;
                 }
             }
             Ok(removed)
@@ -326,6 +363,7 @@ fn clear_local_revocation(db: &Connection, peer: &PeerId) -> rusqlite::Result<bo
 pub struct HostDevicePolicy {
     pub allowed_on_host: bool,
     pub grant_applied: bool,
+    pub host_admin: bool,
 }
 
 pub struct NewHostPeerPairingInvite {
@@ -454,7 +492,7 @@ impl ConfigurationStore {
                 "INSERT INTO host_peer_access (peer_id, host_grant, label, created_at, last_active_at)
                  VALUES (?1, ?2, ?3, ?4, ?4)
                  ON CONFLICT (peer_id) DO UPDATE SET
-                    host_grant = excluded.host_grant, label = excluded.label,
+                    host_grant = excluded.host_grant, host_admin = 0, label = excluded.label,
                     created_at = excluded.created_at, last_active_at = excluded.last_active_at,
                     directory_managed = 0",
             )?

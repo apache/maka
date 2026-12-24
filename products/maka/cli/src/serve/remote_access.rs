@@ -1706,7 +1706,8 @@ async fn sync_directory(
                                 != Some(host.root_id())
                     })
                     .map(|device| {
-                        PeerId::new(device.peer_id.into()).map(|id| (id, device.display_name))
+                        PeerId::new(device.peer_id.into())
+                            .map(|id| (id, (device.display_name, device.role)))
                     })
                     .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
                 let web_peer = if web {
