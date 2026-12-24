@@ -18,6 +18,13 @@
  */
 
 import * as policy from '../products/maka/ios-shell/app/state/attachmentPolicy.ts';
+import {
+  localFile,
+  releaseLocal,
+  takeExport,
+  uploadSource,
+} from '../products/maka/ios-shell/app/state/attachmentFiles.ts';
+import { openSync, readSync, closeSync, writeFileSync, truncateSync } from 'node:fs';
 import * as intake from '../products/maka/ios-shell/app/state/attachmentIntake.ts';
 import { PreviewSession } from '../products/maka/ios-shell/app/state/previewSession.ts';
 import { mkdtempDisposableSync, existsSync } from 'node:fs';
@@ -30,7 +37,6 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { compileFunction } from 'node:vm';
 import { transformSync } from 'esbuild';
-import * as documents from '../products/maka/ios-shell/app/state/documentPreview.ts';
 
 const file = new URL('../products/maka/ios-shell/app/state/attachmentPreview.ts', import.meta.url);
 const { code } = transformSync(readFileSync(file, 'utf8'), { loader: 'ts', format: 'cjs' });
@@ -442,49 +448,6 @@ test('recycling during a suspended Host call drops obsolete rows instead of queu
   ]);
 });
 
-function attachmentDraft({ upload, pickMedia, pickFiles, showToast }) {
-  const source = new URL('./attachments.ts', file);
-  const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'ts', format: 'cjs' });
-  const modules = {
-    './attachmentPolicy': policy,
-    './attachmentIntake': intake,
-    nsh: {
-      signal,
-      computed: (fn) => fn,
-      batch: (fn) => fn(),
-      host: { on() {} },
-      lifecycle: () => 'active',
-      cleanup() {},
-      effect: (fn) => fn(),
-      reduceMotion: () => true,
-      Picker: { pickFiles },
-    },
-    'maka/host': {
-      iosAttachments: {
-        scanAvailable: async () => false,
-        pickMedia,
-        upload,
-      },
-    },
-    '../locale': { tr: (s) => s },
-    './hostPool': { showToast },
-    './documentPreview': documents,
-  };
-  const mod = { exports: {} };
-  compileFunction(code, ['module', 'require'])(mod, (name) => modules[name]);
-  const { createAttachmentComposer, takeAttachmentSnapshot, conversationKey } = mod.exports;
-  const composer = createAttachmentComposer(
-    'host',
-    'chat',
-    () => true,
-    () => 1,
-    () => false,
-    () => undefined,
-  );
-  const snapshot = () => takeAttachmentSnapshot(conversationKey('host', 'chat'));
-  return { composer, snapshot };
-}
-
 const MiB = 1024 ** 2;
 
 function uploaded(entry, id) {
@@ -626,63 +589,85 @@ test('Markup rechecks the shared resident budget at save and removal restores ca
   for (const item of drafts.get('chat')) URL.revokeObjectURL(item.local.url);
 });
 
-test('a rejected movie blocks the draft until replaced by an uploaded video', async (t) => {
-  const clip = new Blob(['encoded movie'], { type: 'video/mp4' });
-  const encoded = Promise.withResolvers();
-  const media = {
-    name: 'ScreenRecording_01-02-2026 12-34-56_1.mp4',
-    video: true,
-    load: async () => ({ duration: 3, thumbnail: null }),
-    encode: async () => {
-      throw Object.assign(new Error('too large'), { code: 'too_large' });
-    },
-    dispose: t.mock.fn(),
-  };
-  const picks = [media, { ...media, encode: () => encoded.promise }];
-  const uploaded = { id: 'movie-id', name: media.name, mimeType: clip.type, bytes: clip.size };
-  const image = new File(['png'], '3.png', { type: 'image/png' });
-  const photo = { id: 'photo-id', name: image.name, mimeType: image.type, bytes: image.size };
-  const upload = t.mock.fn(async (_root, _generation, sessionId, _attempt, name, url) => {
-    const record = name === image.name ? photo : uploaded;
-    assert.equal(name, record.name);
-    assert.equal(await (await fetch(url)).text(), record === photo ? 'png' : 'encoded movie');
-    return { kind: 'uploaded', attachment: { ...record, sessionId } };
-  });
-  const { composer, snapshot } = attachmentDraft({
-    upload,
-    pickMedia: async () => [picks.shift()],
-    pickFiles: async () => [
-      {
-        file: null,
-        name: 'clip.mov',
-        type: 'video/quicktime',
-        size: 17 * 1024 ** 2,
-        status: 'tooLarge',
-      },
-      { name: image.name, type: image.type, size: image.size, file: image, status: 'read' },
-    ],
-  });
-  await composer.pick('files');
-  await upload.mock.calls[0].result;
-  assert.equal(snapshot(), null);
-  assert.equal(composer.items()[0].reason, 'too_large');
-  composer.remove(composer.items()[0].key);
-  assert.deepEqual(snapshot(), [photo]);
+function staged(name, mime) {
+  const dir = mkdtempDisposableSync(join(tmpdir(), 'staged-'));
+  const path = join(dir.path, name);
+  writeFileSync(path, 'encoded movie');
+  truncateSync(path, 80 * MiB);
+  return { path, file: { name, mime, size: 80 * MiB, dispose: dir.remove } };
+}
 
-  await composer.pick('photos');
-  await setImmediate();
-  assert.equal(snapshot(), null);
-  assert.equal(composer.items()[1].reason, 'too_large');
-  assert.equal(media.dispose.mock.callCount(), 1);
-  assert.equal(upload.mock.callCount(), 1);
-  const key = composer.items()[1].key;
-  composer.recover(key);
-  await setImmediate();
-  assert.equal(snapshot(), null);
-  encoded.resolve(clip);
-  await setImmediate();
-  await upload.mock.calls[1].result;
-  assert.deepEqual(snapshot(), [photo, uploaded]);
-  composer.remove(key);
-  composer.remove(composer.items()[0].key);
+test('retry retains the same staged snapshot without charging its bytes to resident images', async () => {
+  const { file, path } = staged('large.bin', 'application/octet-stream');
+  const local = localFile(file, 'files');
+  const info = { name: file.name, mimeType: file.mime, bytes: file.size };
+  const attempt = { key: 1, info, local, kind: 'uploading', phase: 'waiting', attempt: 'first' };
+  assert.equal(uploadSource(local), file);
+  const failed = intake.settleUpload(attempt, { kind: 'not_submitted' }, 'chat', 'files');
+  assert.equal(policy.snapshot([failed]), null);
+  assert.equal(failed.action, 'retry');
+  assert.equal(uploadSource(failed.local), file);
+  const fd = openSync(path, 'r');
+  const prefix = Buffer.alloc(13);
+  try {
+    assert.equal(readSync(fd, prefix), 13);
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(prefix.toString(), 'encoded movie');
+  const ready = uploaded(failed, 'large');
+  assert.deepEqual(policy.snapshot([ready]), [{ ...info, id: 'large' }]);
+  const image = new File(['img'], 'small.jpg', { type: 'image/jpeg' });
+  const photo = uploaded(policy.imageEntry({ blob: image, name: image.name }, 2), 'photo');
+  assert.equal(intake.availableBytes(new Map([['chat', [ready, photo]]])), 64 * MiB - image.size);
+  assert.equal(uploadSource(ready.local), file);
+  assert.equal(existsSync(path), true);
+  releaseLocal(ready.local);
+  releaseLocal(photo.local);
+  assert.equal(existsSync(path), false);
+  await assert.rejects(fetch(photo.local.url));
+});
+
+test('a rejected export blocks the draft until replacement; a late export cannot take its slot', async () => {
+  const image = new File(['png'], '3.png', { type: 'image/png' });
+  const photo = uploaded(policy.imageEntry({ blob: image, name: image.name }, 1), 'photo-id');
+  assert.equal(await (await fetch(uploadSource(photo.local))).text(), 'png');
+  const name = 'clip.mp4';
+  const info = { name, mimeType: 'video/mp4', bytes: 0 };
+  const capture = mkdtempDisposableSync(join(tmpdir(), 'capture-'));
+  const preparing = {
+    key: 2,
+    kind: 'preparing',
+    picker: 'photos',
+    media: { video: true, dispose: capture.remove },
+    info,
+  };
+  const rejected = intake.mediaFailure(
+    preparing,
+    info,
+    { duration: 3, thumbnail: null },
+    'too_large',
+  );
+  assert.equal(existsSync(capture.path), false);
+  assert.equal(rejected.reason, 'too_large');
+  assert.equal(rejected.action, 'pick');
+  const blocked = [photo, rejected];
+  assert.equal(policy.snapshot(blocked), null);
+  const pending = policy.putAttachment(blocked, { ...preparing, media: { video: true } }, 2);
+  assert.equal(policy.snapshot(pending), null);
+  const late = staged(name, 'video/mp4');
+  assert.equal(takeExport(late.file, false), false);
+  assert.equal(existsSync(late.path), false);
+  const { file, path } = staged(name, 'video/mp4');
+  assert.equal(takeExport(file, true), true);
+  const local = localFile(file, 'photos');
+  assert.equal(uploadSource(local), file);
+  const movie = uploaded({ key: 2, info: { ...info, bytes: file.size }, local }, 'movie-id');
+  assert.deepEqual(policy.snapshot(policy.putAttachment(pending, movie, 2)), [
+    photo.info,
+    { ...info, bytes: 80 * MiB, id: 'movie-id' },
+  ]);
+  releaseLocal(movie.local);
+  assert.equal(existsSync(path), false);
+  releaseLocal(photo.local);
 });

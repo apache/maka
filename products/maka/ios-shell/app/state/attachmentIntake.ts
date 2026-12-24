@@ -18,7 +18,7 @@
  */
 
 import type { PasteEvent } from 'nsh';
-import type { DraftAttachment, PickerKind, UploadResult } from './attachments';
+import type { AttachmentInfo, DraftAttachment, PickerKind, UploadResult } from './attachments';
 
 // NSH MAX_PICKED applies to a single provider batch, never to a draft.
 export const pickerBatch = 100;
@@ -62,6 +62,30 @@ export function prepareFailure(code: string | undefined, recording: boolean, loa
   if (recording && (code === 'too_large' || !loadedVideo)) return 'captureFailed';
   if (loadedVideo && code !== 'too_large') return 'encodeFailed';
   return code === 'too_large' ? 'too_large' : 'invalid_file';
+}
+
+export function mediaFailure(
+  entry: Extract<DraftAttachment, { kind: 'preparing' | 'encodeFailed' }>,
+  info: AttachmentInfo,
+  video: DraftAttachment['video'],
+  code: string | undefined,
+): DraftAttachment {
+  const { key, media, picker } = entry;
+  const reason = prepareFailure(code, picker === 'camera' && media.video, !!video);
+  if (reason === 'captureFailed') {
+    return {
+      key,
+      info,
+      video,
+      media,
+      picker: 'camera',
+      kind: reason,
+      tooLarge: code === 'too_large',
+    };
+  }
+  if (reason === 'encodeFailed') return { ...entry, video, kind: reason };
+  media.dispose();
+  return { key, info, kind: 'failed', reason, action: 'pick', picker };
 }
 
 export function reviewBatch(

@@ -1251,7 +1251,12 @@ export function ChatScreen(
   };
   const openDraftPreview = (item: DraftAttachment, zoomSource?: string) => {
     const draft = { info: item.info, draftKey: item.key, zoomSource };
-    if (item.local) {
+    if (item.local?.staged) {
+      void item.local.staged.present().catch((cause) => {
+        console.warn('Could not preview staged attachment', cause);
+        showToast(tr('Could not preview document'));
+      });
+    } else if (item.local) {
       openPreview({ ...draft, location: { kind: 'local', url: item.local.url } });
     } else if (item.kind === 'ready') {
       openPreview({

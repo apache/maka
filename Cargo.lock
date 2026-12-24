@@ -7788,6 +7788,7 @@ dependencies = [
  "dispatch2",
  "futures-util",
  "hex",
+ "libc",
  "log",
  "maka-agent-api",
  "maka-agent-facts",

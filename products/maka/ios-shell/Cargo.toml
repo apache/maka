@@ -31,6 +31,7 @@ path = "src/main.rs"
 base64 = "0.23.1"
 bytes = "1.11.1"
 hex.workspace = true
+libc.workspace = true
 log = "0.4.34"
 maka-operation-id.workspace = true
 maka-plugin-core.workspace = true
