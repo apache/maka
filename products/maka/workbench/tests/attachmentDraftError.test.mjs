@@ -96,14 +96,13 @@ function drainCleanups() {
   while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 }
 
-const { createAttachmentDraft } = await import('../app/attachmentDraft.ts');
+const { createAttachmentDraft, projectUploadRow } = await import('../app/attachmentDraft.ts');
+const { createFileAccessError } = await import('../app/fileAccessError.ts');
 const { message, renderText } = await import('../app/text.ts');
 
-function createDraftForTest() {
+function createDraftForTest(findUpload = async () => null, methods = {}) {
   const client = {
-    async findUpload() {
-      return null;
-    },
+    findUpload,
     watchUploads() {
       return {
         async next() {
@@ -112,6 +111,7 @@ function createDraftForTest() {
         close() {},
       };
     },
+    ...methods,
   };
   return createAttachmentDraft({
     sessionId: 'session-1',
@@ -146,6 +146,13 @@ test('attachmentDraft.status maps selected_file_permission_denied to localized g
     const rendered = renderText(row.error);
     assert.equal(rendered, expected);
     assert.equal(rendered.includes('selected_file_permission_denied'), false);
+    assert.deepEqual(projectUploadRow(row), {
+      id: 'op-perm',
+      name: 'wechat-export.pdf',
+      kind: 'failed',
+      error: expected,
+      permissionDenied: true,
+    });
   } finally {
     drainCleanups();
   }
@@ -176,6 +183,7 @@ test('attachmentDraft.status formats unknown error codes with fallback copy and 
     assert.ok(failedRow);
     assert.equal(failedRow.kind, 'failed');
     assert.equal(renderText(failedRow.error), 'Could not attach the file. unexpected_read_failure');
+    assert.equal('permissionDenied' in projectUploadRow(failedRow), false);
   } finally {
     drainCleanups();
   }
@@ -214,6 +222,61 @@ test('attachmentDraft.observeIntake formats failed file-status errors through er
   } finally {
     drainCleanups();
   }
+});
+
+test('a failed upload lookup replaces the permission failure together with its settings action', async () => {
+  const draft = createDraftForTest(async () => {
+    throw new Error('lookup_failed');
+  });
+  try {
+    draft.status({
+      operationId: 'op-lookup',
+      name: 'private.pdf',
+      kind: 'failed',
+      error: 'selected_file_permission_denied',
+    });
+    await flushMicrotasks();
+
+    const row = projectUploadRow(draft.rows().find((item) => item.id === 'op-lookup'));
+    assert.equal(row.kind, 'unknown');
+    assert.equal(row.error, 'Could not attach the file. lookup_failed');
+    assert.equal('permissionDenied' in row, false);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('a denied file before the first message is recognized until its error is replaced', () => {
+  const error = createFileAccessError();
+  const deny = () =>
+    error.fail(new Error('selected_file_permission_denied'), 'Could not attach the file.');
+
+  deny();
+  assert.equal(error.permissionDenied(), true);
+  assert.equal(error().includes('selected_file_permission_denied'), false);
+
+  error.set('Another failure');
+  assert.equal(error.permissionDenied(), false);
+
+  deny();
+  error.fail(new Error('disk_full'), 'Could not attach the file.');
+  assert.equal(error.permissionDenied(), false);
+
+  deny();
+  error.set('');
+  assert.equal(error.permissionDenied(), false);
+});
+
+test('a new attempt drops a denied file error and leaves unrelated errors alone', () => {
+  const error = createFileAccessError();
+  error.fail(new Error('selected_file_permission_denied'), 'Could not attach the file.');
+  error.clearDenied();
+  assert.equal(error(), '');
+  assert.equal(error.permissionDenied(), false);
+
+  error.set('Another failure');
+  error.clearDenied();
+  assert.equal(error(), 'Another failure');
 });
 
 test('attachmentDraft.open opens native file dialog on desktop, observes intake, and guards re-entry', async () => {
@@ -389,6 +452,42 @@ test('attachmentDraft.open handles cancel, rejection, and mid-dialog unmount cle
     });
     await flushMicrotasks();
     assert.equal(closed, true);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('a denied file picked in the native dialog keeps the settings action', async () => {
+  const draft = createDraftForTest(async () => null, {
+    async pickAttachments() {
+      const updates = [
+        {
+          operationId: 'op-dialog-denied',
+          name: 'private.pdf',
+          kind: 'failed',
+          error: 'selected_file_permission_denied',
+        },
+      ];
+      return {
+        kind: 'intake',
+        intake: {
+          async next() {
+            return updates.shift() ?? null;
+          },
+          close() {},
+        },
+      };
+    },
+  });
+  try {
+    draft.open({ owner: 'session-1', value: true });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const row = projectUploadRow(draft.rows().find((item) => item.id === 'op-dialog-denied'));
+    assert.equal(row.kind, 'failed');
+    assert.equal(row.permissionDenied, true);
+    assert.equal(row.error.includes('selected_file_permission_denied'), false);
   } finally {
     drainCleanups();
   }
