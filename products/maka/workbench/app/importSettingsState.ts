@@ -165,6 +165,7 @@ export function createImportSettings(
   const importing = signal(false);
   const openingSession = signal(false);
   const pickingFolder = signal(false);
+  let pickSeq = 0;
   const actionBusy = () => importing() || openingSession() || pickingFolder();
   const changedNotice = signal(false);
   const actionError = signal('');
@@ -729,6 +730,7 @@ export function createImportSettings(
   const loadSourcesAndCatalog = async (allowProbe: boolean) => {
     const myLoadGen = ++loadGeneration;
     batch(() => {
+      pickSeq += 1;
       importing.set(false);
       openingSession.set(false);
       pickingFolder.set(false);
@@ -1120,16 +1122,17 @@ export function createImportSettings(
   const openWorkspaceChooser = () => {
     if (actionBusy()) return;
     if (canUseNativeFolderPicker(host)) {
+      const seq = ++pickSeq;
       const myLoadGen = loadGeneration;
       pickingFolder.set(true);
       actionError.set('');
       void chooseNativeFolder(host.wslDistro)
         .then((path) => {
-          if (!path || !alive || myLoadGen !== loadGeneration) return;
+          if (!path || !alive || seq !== pickSeq || myLoadGen !== loadGeneration) return;
           setManualWorkspacePath(path);
         })
         .catch((reason) => {
-          if (alive && myLoadGen === loadGeneration) {
+          if (alive && seq === pickSeq && myLoadGen === loadGeneration) {
             actionError.set(
               renderText(
                 errorText(
@@ -1141,7 +1144,7 @@ export function createImportSettings(
           }
         })
         .finally(() => {
-          if (alive) pickingFolder.set(false);
+          if (alive && seq === pickSeq) pickingFolder.set(false);
         });
       return;
     }
@@ -1150,33 +1153,7 @@ export function createImportSettings(
 
   const openSourceChooser = (tool: ImportToolKind) => {
     if (busy() || loadingSources()) return;
-    if (canUseNativeFolderPicker(host)) {
-      const myLoadGen = loadGeneration;
-      pickingFolder.set(true);
-      sourceMutationError.set('');
-      void chooseNativeFolder(host.wslDistro)
-        .then((path) => {
-          if (!alive) return;
-          pickingFolder.set(false);
-          if (!path || myLoadGen !== loadGeneration) return;
-          void addSourceFolder(tool, path);
-        })
-        .catch((reason) => {
-          if (!alive) return;
-          pickingFolder.set(false);
-          if (myLoadGen === loadGeneration) {
-            sourceMutationError.set(
-              renderText(
-                errorText(
-                  reason,
-                  'This folder is unavailable or cannot be opened. Choose another location or retry.',
-                ),
-              ),
-            );
-          }
-        });
-      return;
-    }
+    // Native macOS/Linux dialogs hide dot-directories (~/.claude, ~/.codex) by default.
     pickerOverlay.set({ kind: 'source', tool, instance: ++pickerCounter });
   };
 
@@ -1267,6 +1244,7 @@ export function createImportSettings(
       pickerOverlay.set(null);
       managingSources.set(false);
       narrowStep.set('list');
+      pickSeq += 1;
       manualWorkspacePath.set(null);
       importing.set(false);
       openingSession.set(false);

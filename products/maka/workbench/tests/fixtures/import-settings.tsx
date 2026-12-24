@@ -39,6 +39,7 @@ function Fixture() {
   const openShouldFail = signal(true);
   const copyOpSummary = signal('copyOps:0');
   const wide = signal(false);
+  const localFolderPicker = signal(true);
 
   const seenCopyOperationIds: string[] = [];
   let copyAttempt = 0;
@@ -61,8 +62,11 @@ function Fixture() {
 
   const host = createHost({
     rootId: 'r_local',
+    get localFolderPicker() {
+      return localFolderPicker();
+    },
     async query(endpoint: string, method: string, input?: Record<string, unknown>) {
-      if (endpoint === 'agent' && method === 'importDirectories') {
+      if (endpoint === 'agent' && (method === 'importDirectories' || method === 'directories')) {
         return { kind: 'roots', roots: [] };
       }
       if (endpoint === 'agent' && method === 'projects') {
@@ -213,21 +217,6 @@ function Fixture() {
         session: { id: 'sess_imported_1' },
       };
     }
-    if (input.kind === 'save_source') {
-      sourceRevision += 1;
-      const next = {
-        id: `src_added_${sourceRevision}`,
-        name: input.name,
-        location: input.location,
-        path: input.location.path,
-      };
-      activeSources = [...activeSources, next];
-      return {
-        kind: 'sources',
-        revision: sourceRevision,
-        sources: activeSources,
-      };
-    }
     if (input.kind === 'remove_source') {
       sourceRevision += 1;
       activeSources = activeSources.filter((src) => src.id !== input.id);
@@ -295,6 +284,7 @@ function Fixture() {
               }}
             />
             <SettingsButton label="AllowOpen" onPress={() => openShouldFail.set(false)} />
+            <SettingsButton label="RemoteHost" onPress={() => localFolderPicker.set(false)} />
             <Text>{owner.title()}</Text>
             <Text>{'opened:' + openedSession()}</Text>
             <Text>{'closed:' + closedCount()}</Text>

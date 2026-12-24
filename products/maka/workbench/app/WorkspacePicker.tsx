@@ -46,7 +46,7 @@ import type { ListRef, Signal } from 'nsh';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
 import { useHost } from './host';
-import { chooseNativeFolder } from './nativeFolderPicker';
+import { canUseNativeFolderPicker, chooseNativeFolder } from './nativeFolderPicker';
 import type { RootClient } from './rootClient';
 import type {
   AgentDirectory,
@@ -66,7 +66,7 @@ import {
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
-import { dialogTop, ownTitleBar } from './chrome';
+import { dialogTop } from './chrome';
 import { dialogCardStyle, dialogMotionProps, WindowDialog } from './ModalDialog';
 
 type Location = {
@@ -114,7 +114,6 @@ export function WorkspacePicker(props: {
     props.target;
   const queryHost: RootClient['query'] = (...args) =>
     (activeTarget()?.query ?? host.query)(...args);
-  const localFilesystem = () => activeTarget()?.hostFs ?? host.localFolderPicker !== false;
   const picking = signal(false);
   const query = signal('');
   const selected = signal(0);
@@ -534,7 +533,7 @@ export function WorkspacePicker(props: {
                     {tr('Locations')}
                   </Text>
                 </Button>
-                <If when={ownTitleBar && localFilesystem()}>
+                <If when={canUseNativeFolderPicker(activeTarget() ?? host)}>
                   <View style={{ flex: 1 }} />
                   <Button
                     disabled={picking()}

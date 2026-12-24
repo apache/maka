@@ -385,6 +385,7 @@ export function createRoomWorkspace(options: {
   const choosingWorkspace = signal(false);
   const pickingWorkspace = signal(false);
   const createBusy = signal(false);
+  let pickSeq = 0;
   let autoSubmitWorkspace = false;
   const installedRoomSpaces = signal<InstalledRoomSpaceOption[]>([]);
   const createSpace = signal<InstalledRoomSpaceOption | null>(null);
@@ -532,6 +533,7 @@ export function createRoomWorkspace(options: {
       createWorkspace.set(null);
       createWorkspaceLabel.set('');
     }
+    pickSeq += 1;
     autoSubmitWorkspace = false;
     choosingWorkspace.set(false);
     pickingWorkspace.set(false);
@@ -583,11 +585,12 @@ export function createRoomWorkspace(options: {
   const openWorkspacePicker = async (submitAfter: boolean) => {
     if (!alive || !creating() || createBusy() || pickingWorkspace()) return;
     if (canUseNativeFolderPicker(host)) {
+      const seq = ++pickSeq;
       pickingWorkspace.set(true);
       error.set('');
       try {
         const path = await chooseNativeFolder(host.wslDistro);
-        if (!path || !alive || !creating()) return;
+        if (!path || !alive || seq !== pickSeq || !creating()) return;
         const ws: AgentWorkspaceSelection = { kind: 'directory', path };
         createWorkspace.set(ws);
         createWorkspaceLabel.set(workspaceTailName(path));
@@ -596,7 +599,7 @@ export function createRoomWorkspace(options: {
           await create(ws);
         }
       } catch (reason) {
-        if (alive && creating()) {
+        if (alive && seq === pickSeq && creating()) {
           error.set(
             renderText(
               errorText(
@@ -607,7 +610,7 @@ export function createRoomWorkspace(options: {
           );
         }
       } finally {
-        if (alive) pickingWorkspace.set(false);
+        if (alive && seq === pickSeq) pickingWorkspace.set(false);
       }
       return;
     }

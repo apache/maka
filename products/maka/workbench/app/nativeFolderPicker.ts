@@ -26,15 +26,23 @@ export type NativeFolderPickerTarget = {
   readonly wslDistro?: string | null;
 };
 
+let nativePickInFlight = false;
+
 export function canUseNativeFolderPicker(target?: NativeFolderPickerTarget | null): boolean {
-  if (!ownTitleBar) return false;
-  if (target?.hostFs !== undefined) return target.hostFs;
-  return target?.localFolderPicker !== false;
+  if (!ownTitleBar || !target) return false;
+  if (target.hostFs !== undefined) return target.hostFs;
+  return target.localFolderPicker !== false;
 }
 
-export function chooseNativeFolder(wslDistro?: string | null): Promise<string | null> {
+export async function chooseNativeFolder(wslDistro?: string | null): Promise<string | null> {
+  if (nativePickInFlight) return null;
+  nativePickInFlight = true;
   const folderParams = wslDistro ? { wslDistro } : {};
-  return shell.call('workspace.chooseFolder', folderParams, { timeout: 0 }) as Promise<
-    string | null
-  >;
+  try {
+    return (await shell.call('workspace.chooseFolder', folderParams, { timeout: 0 })) as
+      | string
+      | null;
+  } finally {
+    nativePickInFlight = false;
+  }
 }

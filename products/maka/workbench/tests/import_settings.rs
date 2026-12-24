@@ -199,24 +199,37 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
 }
 
 #[test]
-fn import_settings_uses_native_folder_picker_for_workspace_and_source_folders() {
-    let (mut app, picks) =
-        start_fixture(vec!["/workspace/native-target", "/Users/dev/.claude-extra"]);
+fn import_settings_native_workspace_picker_cancel_and_fallbacks() {
+    let (mut app, picks) = start_fixture(vec!["/workspace/native-target"]);
     app.wait_for("text:Refactor popover trigger").unwrap();
     app.wait_for("text:Settings view ready.").unwrap();
 
-    // Target workspace button invokes the OS native folder picker directly instead of WorkspacePicker.
     app.press("id:import-workspace-button").unwrap();
     app.wait_for("text:ws:/workspace/native-target").unwrap();
     assert_eq!(picks.load(Ordering::SeqCst), 1);
     assert!(!app.screen().shows("Choose workspace"));
 
-    // Adding a conversation source folder also invokes the OS native folder picker directly.
+    // Cancelling the native dialog (null) keeps the previous workspace and releases the picker lock.
+    app.press("id:import-workspace-button").unwrap();
+    app.wait_for("text:ws:/workspace/native-target").unwrap();
+    assert_eq!(picks.load(Ordering::SeqCst), 2);
+    assert!(app.screen().enabled("id:import-workspace-button").unwrap());
+
+    // Source folder picking stays on WorkspacePicker so dot-directories remain browsable.
     app.press("role:button[TargetSources]").unwrap();
     app.wait_for("text:Conversation sources").unwrap();
     app.press("role:button[Add folder…] >> nth=0").unwrap();
-    app.wait_for("text:/claude-extra/").unwrap();
-    assert!(app.screen().shows("/Users/dev/.claude-extra"));
+    app.wait_for("text:Add project").unwrap();
     assert_eq!(picks.load(Ordering::SeqCst), 2);
-    assert!(!app.screen().shows("Add project"));
+    app.press("role:button[Cancel]").unwrap();
+    app.wait_for_gone("text:Add project", Duration::from_secs(3))
+        .unwrap();
+
+    // Remote host (localFolderPicker: false) falls back to WorkspacePicker for target workspace.
+    app.press("role:button[TargetRoot]").unwrap();
+    app.wait_for("text:Refactor popover trigger").unwrap();
+    app.press("role:button[RemoteHost]").unwrap();
+    app.press("id:import-workspace-button").unwrap();
+    app.wait_for("text:Choose workspace").unwrap();
+    assert_eq!(picks.load(Ordering::SeqCst), 2);
 }
