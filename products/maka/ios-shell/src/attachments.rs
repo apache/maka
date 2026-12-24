@@ -18,6 +18,8 @@
  */
 
 mod document_scan;
+#[cfg(target_os = "ios")]
+mod drag;
 
 use crate::{
     bridge::AttachmentHost,
@@ -28,7 +30,8 @@ use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
     element::{
-        Arg, Instance, JsError, JsIn, JsKind, Later, PropError, Registry, System, TsTypes, blocking,
+        Arg, Callback, Instance, JsError, JsIn, JsKind, Later, NodeRef, PropError, Registry,
+        System, TsTypes, blocking,
     },
 };
 use nsh_extra::share::{self, ShareRequest};
@@ -250,6 +253,36 @@ struct UploadRequest {
 
 #[nsh_core::element::class]
 impl IosAttachments {
+    pub fn reference_drag(
+        &self,
+        node: NodeRef,
+        scope: String,
+        key: String,
+        event: Option<Callback<String>>,
+    ) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        {
+            Later::new(drag::reference(node, scope, key, event))
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = (node, scope, key, event);
+            Later::new(ready(Ok::<_, JsError>(())))
+        }
+    }
+
+    pub fn image_drag(&self, node: NodeRef, blob: PickedBlob) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        {
+            Later::new(drag::image(node, blob.0))
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = (node, blob);
+            Later::new(ready(Ok::<_, JsError>(())))
+        }
+    }
+
     pub fn pick_media(&self, camera: bool, limit: u32) -> Later<Vec<Instance<MediaPick>>> {
         Later::new(media::pick(camera, limit))
     }

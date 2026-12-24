@@ -18,7 +18,7 @@
  */
 
 import { startLiveActivityStore } from './state/liveActivity';
-import { closeCodeBlock, CodeBlockModal } from './CodeBlockModal';
+import { closeCodeBlock, codeBlockOpen, CodeBlockModal } from './CodeBlockModal';
 import {
   registerNotificationActions,
   hasAgentEndpoint,
@@ -166,8 +166,8 @@ type ChatsRoute =
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
-  | { name: 'files'; item: ScopedSession }
-  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
+  | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
+  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
 type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
@@ -306,6 +306,7 @@ function OnboardingFlow(props: { isModal: boolean; sheetReady?: () => boolean })
 function MainTabShell() {
   const activeTab = signal(0);
   const runningOpen = signal(false);
+  const choosingLinkHost = signal(0);
   const chatSelection = signal<Selection | null>(null);
   const selectingChats = () => activeTab() === 0 && chatSelection() !== null;
   let tabEpoch = 0;
@@ -553,6 +554,7 @@ function MainTabShell() {
     const implicit = !link.rootId && hosts.length === 1;
     const selected = signal(implicit ? paired[0]!.rootId : link.rootId);
     if (!selected()) {
+      choosingLinkHost.update((count) => count + 1);
       void AlertDialog.show({
         title: tr('Open Conversation'),
         presentation: 'actionSheet',
@@ -563,11 +565,19 @@ function MainTabShell() {
           })),
           { id: 'cancel', label: tr('Cancel'), role: 'cancel' },
         ],
-      }).then(({ action }) => {
-        if (currentDeepLink() !== link) return;
-        if (action && action !== 'cancel') selected.set(action);
-        else clearDeepLink();
-      }, fail);
+      }).then(
+        ({ action }) => {
+          choosingLinkHost.update((count) => count - 1);
+          if (currentDeepLink() !== link) return;
+          if (action && action !== 'cancel') selected.set(action);
+          else clearDeepLink();
+        },
+        (cause) => {
+          choosingLinkHost.update((count) => count - 1);
+          fail();
+          console.warn('Could not choose a computer', cause);
+        },
+      );
     }
     let openingGeneration: number | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -757,7 +767,7 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
-          covered={runningOpen()}
+          covered={runningOpen() || Boolean(choosingLinkHost())}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -780,16 +790,32 @@ function MainTabShell() {
           onOpenSideQuestion={(main, session, zoomSource) =>
             chatsNav.push(wireSide(main, session, zoomSource))
           }
-          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+          onOpenProjectFiles={(item, fileDragScope) =>
+            chatsNav.push({ name: 'files', item, fileDragScope })
+          }
         />
       );
     }
     if (route.name === 'files') {
       return (
         <ProjectFilesScreen
+          fileDragScope={route.fileDragScope}
+          active={() => {
+            const routes = chatsNav.routes();
+            const chat = routes.at(-2);
+            return (
+              activeTab() === 0 &&
+              routes.at(-1) === route &&
+              chat?.name === 'chat' &&
+              chat.item.rootId === route.item.rootId &&
+              chat.item.session.id === route.item.session.id
+            );
+          }}
           item={route.item}
           onBack={() => chatsNav.pop()}
-          onOpenDiff={(file) => chatsNav.push({ name: 'diff', item: route.item, file })}
+          onOpenDiff={(file, zoomSource) =>
+            chatsNav.push({ name: 'diff', item: route.item, file, zoomSource })
+          }
           onQuotedBackToChat={() => chatsNav.pop()}
         />
       );
@@ -797,10 +823,12 @@ function MainTabShell() {
     if (route.name === 'diff') {
       return (
         <DiffScreen
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           rootId={route.item.rootId}
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}
           file={route.file}
+          zoomSource={route.zoomSource}
           onBack={() => chatsNav.pop()}
           onQuotedBackToChat={() => chatsNav.pop(2)}
         />
@@ -809,6 +837,9 @@ function MainTabShell() {
     return (
       <ChatListScreen
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
+        shortcutsActive={() =>
+          !isPairingModalOpen() && !runningOpen() && !choosingLinkHost() && !codeBlockOpen()
+        }
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
         onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}

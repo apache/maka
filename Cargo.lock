@@ -7450,6 +7450,7 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "nsh-testing",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -7984,6 +7985,8 @@ version = "0.4.0"
 dependencies = [
  "apply-patch",
  "base64 0.23.1",
+ "cap-fs-ext",
+ "cap-std",
  "futures-util",
  "hex",
  "maka-host-runtime",

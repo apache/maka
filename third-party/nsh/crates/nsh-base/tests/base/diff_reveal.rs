@@ -38,6 +38,7 @@ struct HarnessProps {
     old: String,
     new: String,
     patch: Option<String>,
+    inset: EdgeInsets,
     layout: DiffLayout,
     annotations: Vec<DiffAnnotation>,
     /// A button `call-<i>` for each.
@@ -51,6 +52,7 @@ fn texts(old: &str, new: &str) -> HarnessProps {
         old: old.into(),
         new: new.into(),
         patch: None,
+        inset: EdgeInsets::default(),
         layout: DiffLayout::Split,
         annotations: Vec::new(),
         calls: Vec::new(),
@@ -120,6 +122,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         nsh_core::element::after_render(move || call(first.clone()));
     }
     let mut el = diff_view()
+        .content_inset(props.inset)
         .layout(props.layout)
         .annotations(props.annotations.clone())
         .render_annotation(|a: &DiffAnnotation| {
@@ -462,4 +465,27 @@ fn a_line_asked_for_before_the_first_layout_shows_once_laid_out() {
     // bottom at the view's.
     wait_scrolled(&mut app, 45.0 * 20.0 - 400.0);
     see(&mut app, "line 51");
+}
+
+#[test]
+fn nearest_keeps_both_edges_clear_of_floating_controls() {
+    let mut app = start(HarnessProps {
+        inset: EdgeInsets {
+            top: px(40.0),
+            bottom: px(60.0),
+            ..EdgeInsets::default()
+        },
+        calls: vec![
+            reveal(DiffSide::New, 15, nearest()),
+            reveal(DiffSide::Old, 1, nearest()),
+            reveal(DiffSide::Old, 0, nearest()),
+        ],
+        ..every_fifth()
+    });
+    see(&mut app, "Scrolled 0 2100");
+    app.press("id:call-0").unwrap();
+    wait_scrolled(&mut app, 20.0);
+    stays(&mut app, 1);
+    app.press("id:call-2").unwrap();
+    wait_scrolled(&mut app, 0.0);
 }

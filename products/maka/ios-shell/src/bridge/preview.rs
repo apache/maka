@@ -44,6 +44,8 @@ use objc2_ui_kit::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     rc::Rc,
     sync::{Arc, OnceLock, Weak},
     time::Duration,
@@ -60,12 +62,101 @@ pub(crate) fn install(host: &HostBridge) {
 }
 
 pub(crate) fn register(components: &Components) {
-    components.register("MakaComputerFrame", Rc::new(|cx| Box::new(Viewer::new(cx))));
+    let viewers = Viewers::default();
+    let sources = viewers.clone();
+    components.register(
+        "MakaComputerFrame",
+        Rc::new(move |cx| Box::new(Viewer::new(cx, sources.clone()))),
+    );
+    components.register(
+        "MakaComputerMirror",
+        Rc::new(move |_| {
+            Box::new(Mirror {
+                image: image_view(),
+                source: Default::default(),
+                viewers: viewers.clone(),
+            })
+        }),
+    );
+}
+
+fn image_view() -> Retained<UIImageView> {
+    let image = UIImageView::new(MainThreadMarker::new().expect("NSH iOS main thread"));
+    image.setContentMode(UIViewContentMode::ScaleAspectFit);
+    image
+}
+
+type Viewers = Rc<RefCell<HashMap<u64, Rc<FrameViews>>>>;
+
+struct FrameViews {
+    preview: Retained<UIImageView>,
+    mirror: RefCell<objc2::rc::Weak<UIImageView>>,
+}
+
+impl FrameViews {
+    // All clears, including the synchronous app-switcher clear, must reach both views.
+    fn display(&self, image: Option<&UIImage>) {
+        self.preview.setImage(image);
+        if let Some(mirror) = self.mirror.borrow().load() {
+            mirror.setImage(image);
+        }
+    }
+}
+
+struct Mirror {
+    source: std::rc::Weak<FrameViews>,
+    image: Retained<UIImageView>,
+    viewers: Viewers,
+}
+
+impl Mirror {
+    fn detach(&mut self) {
+        // A replacement mirror may already own the slot during dismissal.
+        if let Some(views) = std::mem::take(&mut self.source).upgrade() {
+            let mut slot = views.mirror.borrow_mut();
+            if slot
+                .load()
+                .is_some_and(|current| std::ptr::eq(&*current, &*self.image))
+            {
+                *slot = Default::default();
+            }
+        }
+        self.image.setImage(None);
+    }
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+impl NativeComponent for Mirror {
+    fn view(&self) -> &UIView {
+        &self.image
+    }
+
+    fn set_prop(&mut self, _: &str, value: Option<&Value>) {
+        self.detach();
+        let Some(id) = value.and_then(Value::as_u64) else {
+            return;
+        };
+        let viewers = self.viewers.borrow();
+        let Some(views) = viewers.get(&id) else {
+            return;
+        };
+        self.source = Rc::downgrade(views);
+        if let Some(old) = views.mirror.replace((&self.image).into()).load() {
+            old.setImage(None);
+        }
+        self.image.setImage(views.preview.image().as_deref());
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Source {
+    viewer_id: u64,
     root_id: RootId,
     generation: u64,
     stage_id: String,
@@ -74,19 +165,23 @@ struct Source {
 }
 
 struct Viewer {
-    image: Retained<UIImageView>,
+    views: Rc<FrameViews>,
+    viewers: Viewers,
+    viewer_id: Option<u64>,
     context: ComponentContext,
     stop: CancellationToken,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
 }
 
 impl Viewer {
-    fn new(context: ComponentContext) -> Self {
-        let mtm = MainThreadMarker::new().expect("NSH iOS main thread");
-        let image = UIImageView::new(mtm);
-        image.setContentMode(UIViewContentMode::ScaleAspectFit);
+    fn new(context: ComponentContext, viewers: Viewers) -> Self {
         Self {
-            image,
+            views: Rc::new(FrameViews {
+                preview: image_view(),
+                mirror: RefCell::default(),
+            }),
+            viewers,
+            viewer_id: None,
             context,
             stop: CancellationToken::new(),
             observers: vec![],
@@ -95,7 +190,11 @@ impl Viewer {
 
     fn clear(&mut self) {
         self.stop.cancel();
-        self.image.setImage(None);
+        self.views.display(None);
+        self.views.mirror.take();
+        if let Some(id) = self.viewer_id.take() {
+            self.viewers.borrow_mut().remove(&id);
+        }
         let center = NSNotificationCenter::defaultCenter();
         for observer in self.observers.drain(..) {
             // SAFETY: each token is owned by this view and registered on the default center.
@@ -112,7 +211,7 @@ impl Drop for Viewer {
 
 impl NativeComponent for Viewer {
     fn view(&self) -> &UIView {
-        &self.image
+        &self.views.preview
     }
 
     fn set_prop(&mut self, _: &str, value: Option<&Value>) {
@@ -127,8 +226,12 @@ impl NativeComponent for Viewer {
             self.context.emit("unavailable", json!({}));
             return;
         };
+        self.viewer_id = Some(source.viewer_id);
+        self.viewers
+            .borrow_mut()
+            .insert(source.viewer_id, self.views.clone());
         self.stop = CancellationToken::new();
-        let view = Arc::new(MainThreadBound::new(self.image.clone(), mtm));
+        let view = Arc::new(MainThreadBound::new(self.views.clone(), mtm));
         let clear = {
             let cx = self.context.clone();
             let stop = self.stop.clone();
@@ -139,7 +242,7 @@ impl NativeComponent for Viewer {
                 }
                 stop.cancel();
                 view.get(MainThreadMarker::new().expect("main queue"))
-                    .setImage(None);
+                    .display(None);
                 cx.emit("unavailable", json!({}));
             })
         };
@@ -170,7 +273,7 @@ impl NativeComponent for Viewer {
                 DispatchQueue::main().exec_async(move || {
                     if !stop.is_cancelled() {
                         view.get(MainThreadMarker::new().expect("main queue"))
-                            .setImage(None);
+                            .display(None);
                         cx.emit("unavailable", json!({}));
                     }
                 });
@@ -182,7 +285,7 @@ impl NativeComponent for Viewer {
 
 const INTERVAL: Duration = Duration::from_secs(1);
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-type ImageView = Arc<MainThreadBound<Retained<UIImageView>>>;
+type ImageView = Arc<MainThreadBound<Rc<FrameViews>>>;
 
 impl Target {
     fn owns(&self, value: &Value) -> bool {
@@ -312,11 +415,11 @@ async fn show(
         let view = view.get(MainThreadMarker::new().expect("main queue"));
         match update {
             Update::Stale => {
-                view.setImage(None);
+                view.display(None);
                 cx.emit("stale", json!({}));
             }
             Update::Frame { image, ready } => {
-                view.setImage(Some(&image));
+                view.display(Some(&image));
                 if ready {
                     cx.emit("ready", json!({}));
                 }

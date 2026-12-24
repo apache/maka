@@ -168,6 +168,39 @@ async fn notes_move_folder_routes_through_product_mutation_and_watch() {
             assert_eq!(empty_event["toPath"], "archive/empty_dst");
             assert_eq!(empty_event["movedNotes"].as_array().map(Vec::len), Some(0));
 
+            let renamed = run_notes_mutation(
+                &client,
+                "moveNote",
+                json!({"id":"archive/specs/one","targetId":"archive/specs/New","title":"New"}),
+            )
+            .await?;
+            assert_eq!(renamed["note"]["content"], "# New\n");
+            let event = next_watch_item(&mut watch, "moved").await?;
+            assert_eq!(event["kind"], "moved");
+            assert_eq!(event["toId"], "archive/specs/New");
+            assert_eq!(event["revision"], renamed["note"]["revision"]);
+
+            let deleted = run_notes_mutation(
+                &client,
+                "deleteFolder",
+                json!({"path":"archive","recursive":true}),
+            )
+            .await?;
+            assert_eq!(deleted["deleted"], true);
+            let event = next_watch_item(&mut watch, "folder_deleted").await?;
+            assert_eq!(event["kind"], "folder_deleted");
+            assert_eq!(event["path"], "archive");
+            let mut ids: Vec<String> =
+                serde_json::from_value(event["deletedIds"].clone()).map_err(|e| e.to_string())?;
+            ids.sort();
+            assert_eq!(ids, ["archive/specs/New", "archive/specs/two"]);
+            let after = phase(
+                "read after delete",
+                client.query("notes", "read", json!({"id":"archive/specs/New"})),
+            )
+            .await?;
+            assert!(after["note"].is_null());
+
             drop(watch);
             phase("close client", client.close()).await?;
             phase("quit Host", hosts[0].quit(&mut ready)).await?;

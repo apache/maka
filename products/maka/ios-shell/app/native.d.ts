@@ -49,6 +49,13 @@ declare module 'maka/host' {
   }
   export const iosAttachments: {
     pickFiles(limit: number, inlineBytes: number): Promise<(File | UploadFile)[]>;
+    referenceDrag(
+      view: import('nsh').ViewRef,
+      scope: string,
+      key: string,
+      event: ((key: string) => void) | undefined,
+    ): Promise<void>;
+    imageDrag(view: import('nsh').ViewRef, blobUrl: string): Promise<void>;
     pickMedia(camera: boolean, limit: number): Promise<MediaPick[]>;
     documentPreview(
       mimeType: string,

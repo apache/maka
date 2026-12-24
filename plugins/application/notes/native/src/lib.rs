@@ -25,6 +25,8 @@
 //! Service-to-Tool projection.
 
 use base64::Engine as _;
+use cap_fs_ext::DirExt as _;
+use cap_std::fs::Dir;
 use futures_util::future::BoxFuture;
 use maka_host_runtime::application::{
     Context, Handler, HandlerError, HandlerResult, HandlerValue, NativeActivation, NativeContext,
@@ -708,38 +710,45 @@ impl NotesStore {
         let dir = self.notes_dir.clone();
         let src_clone = src_id.clone();
         let dst_clone = dst_id.clone();
+        let retitling = input.title.is_some();
         let note = tokio::task::spawn_blocking(move || {
+            let mut note = read_sync(&dir, &src_clone)?
+                .note
+                .ok_or_else(|| format!("notes_not_found: {src_clone}"))?;
             let src_path = note_path(&dir, &src_clone);
-            if !src_path.is_file() {
-                return Err(format!("notes_not_found: {src_clone}"));
-            }
-            if src_clone == dst_clone {
-                return read_sync(&dir, &src_clone)?
-                    .note
-                    .ok_or_else(|| format!("notes_not_found: {src_clone}"));
-            }
-            let content =
-                fs::read_to_string(&src_path).map_err(|e| format!("notes_read_failed: {e}"))?;
-            let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
             let dst_path = note_path(&dir, &dst_clone);
-            if dst_path.exists() && !is_case_only_leaf_rename(&src_path, &dst_path) {
-                return Err(format!(
-                    "notes_already_exists: target note `{dst_clone}` already exists"
-                ));
+            let updated = input
+                .title
+                .as_deref()
+                .map(|title| retitle(&note.content, title))
+                .transpose()?;
+            if src_clone != dst_clone {
+                if dst_path
+                    .try_exists()
+                    .map_err(|e| format!("notes_stat_failed: {e}"))?
+                    && !is_case_only_leaf_rename(&src_path, &dst_path)
+                {
+                    return Err(format!(
+                        "notes_already_exists: target note {dst_clone} already exists"
+                    ));
+                }
+                if let Some(parent) = dst_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+                }
+                fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
             }
-            if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+            if let Some(content) = updated {
+                return write_note_sync(&dir, &dst_clone, &content).or_else(|error| {
+                    if src_clone != dst_clone {
+                        fs::rename(dst_path, src_path)
+                            .map_err(|e| format!("{error}; notes_move_rollback_failed: {e}"))?;
+                    }
+                    Err(error)
+                });
             }
-            fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
-            let title = extract_title(&content, "Untitled");
-            Ok::<_, String>(NoteDocument {
-                id: dst_clone.clone(),
-                title,
-                uri: note_uri(&dst_clone),
-                revision: revision_of(&content),
-                content,
-                updated_at: mtime_ms(&meta),
-            })
+            note.uri = note_uri(&dst_clone);
+            note.id = dst_clone;
+            Ok(note)
         })
         .await
         .map_err(|_| "notes_move_join_failed".to_owned())??;
@@ -749,6 +758,12 @@ impl NotesStore {
             let _ = self.events.send(WatchEvent::Moved {
                 from_id: src_id,
                 to_id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        } else if retitling {
+            self.invalidate_summary(&src_id);
+            let _ = self.events.send(WatchEvent::Changed {
+                id: src_id,
                 revision: note.revision.clone(),
             });
         }
@@ -906,7 +921,13 @@ impl NotesStore {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "notes_move_target_id_required".to_owned())?
                     .to_owned();
-                let out = self.move_note(MoveInput { id, target_id }).await?;
+                let out = self
+                    .move_note(MoveInput {
+                        id,
+                        target_id,
+                        title: None,
+                    })
+                    .await?;
                 Ok(WriteOutput::Moved { note: out.note })
             }
         }
@@ -927,21 +948,49 @@ impl NotesStore {
     }
 
     async fn delete_folder(&self, input: DeleteFolderInput) -> Result<DeleteFolderOutput, String> {
+        if input.recursive && input.path.trim_start().starts_with('/') {
+            return Err(format!("notes_invalid_folder: {}", input.path));
+        }
         let clean = normalize_folder_path(&input.path)?;
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
-        let path_clone = clean.clone();
-        let deleted = tokio::task::spawn_blocking(move || {
-            let target = folder_path(&dir, &path_clone);
-            match fs::remove_dir(&target) {
-                Ok(()) => Ok(true),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(err) => Err(format!("notes_folder_not_empty: {err}")),
+        let cache = self.summary_cache.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut target = Dir::open_ambient_dir(dir, cap_std::ambient_authority())
+                .map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+            for part in clean.split('/') {
+                target = match target.open_dir_nofollow(part) {
+                    Ok(child) => child,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(format!("notes_invalid_folder: {clean}: {e}")),
+                };
             }
+            let mut ids = Vec::new();
+            if input.recursive {
+                collect_folder_notes(&target, Some(&clean), &mut ids)?;
+                target
+                    .remove_open_dir_all()
+                    .map_err(|e| format!("notes_delete_failed: {e}"))?;
+                let mut cache = cache.lock().expect("notes summary cache poisoned");
+                for id in &ids {
+                    cache.remove(id);
+                }
+            } else {
+                target
+                    .remove_open_dir()
+                    .map_err(|e| format!("notes_folder_not_empty: {e}"))?;
+            }
+            Ok(Some((clean, ids)))
         })
         .await
         .map_err(|_| "notes_delete_folder_join_failed".to_owned())??;
-        Ok(DeleteFolderOutput { deleted })
+        let Some((path, deleted_ids)) = result else {
+            return Ok(DeleteFolderOutput { deleted: false });
+        };
+        let _ = self
+            .events
+            .send(WatchEvent::FolderDeleted { path, deleted_ids });
+        Ok(DeleteFolderOutput { deleted: true })
     }
 
     async fn move_folder(&self, input: MoveFolderInput) -> Result<MoveFolderOutput, String> {
@@ -1567,6 +1616,43 @@ fn folder_path(notes_dir: &Path, folder: &str) -> PathBuf {
         out.push(seg);
     }
     out
+}
+
+fn collect_folder_notes(
+    dir: &Dir,
+    prefix: Option<&str>,
+    ids: &mut Vec<String>,
+) -> Result<(), String> {
+    for entry in dir
+        .entries()
+        .map_err(|e| format!("notes_read_dir_failed: {e}"))?
+    {
+        let entry = entry.map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("notes_stat_failed: {e}"))?;
+        let name = entry.file_name();
+        if kind.is_symlink() {
+            return Err(format!("notes_invalid_folder: symlink {name:?}"));
+        }
+        let visible = prefix.zip(name.to_str().filter(|s| !s.starts_with('.')));
+        if kind.is_dir() {
+            let child = dir
+                .open_dir_nofollow(name.as_os_str())
+                .map_err(|e| format!("notes_read_dir_failed: {e}"))?;
+            let path = visible.map(|(parent, leaf)| format!("{parent}/{leaf}"));
+            collect_folder_notes(&child, path.as_deref(), ids)?;
+        } else if kind.is_file()
+            && let Some((parent, leaf)) = visible
+            && let Some(stem) = leaf.strip_suffix(".md")
+        {
+            let id = format!("{parent}/{stem}");
+            if validate_id(&id).is_ok() {
+                ids.push(id);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_asset_id(id: &str) -> Result<(), String> {
@@ -2912,6 +2998,62 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
     }
 }
 
+fn retitle(raw: &str, title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() || title.contains(['\n', '\r', '\0']) {
+        return Err("notes_invalid_title".into());
+    }
+    let (fm, body) = split_frontmatter(raw);
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut next = raw.to_owned();
+    let mut replaced = false;
+    if let Some(fm) = fm {
+        let mut start = raw.find('\n').unwrap() + 1;
+        let mut lines = fm.split_inclusive('\n');
+        while let Some(line) = lines.next() {
+            if line
+                .split_once(':')
+                .is_some_and(|(key, _)| key.trim_end().eq_ignore_ascii_case("title"))
+            {
+                let mut end = start + line.len();
+                for continuation in lines
+                    .take_while(|s| s.starts_with([' ', '\t']) && !s.trim_start().starts_with('#'))
+                {
+                    end += continuation.len();
+                }
+                let value = title.replace('\'', "''");
+                let suffix = &line[strip_yaml_inline_comment(line).len()..];
+                next.replace_range(start..end, &format!("title: '{value}'{suffix}"));
+                replaced = true;
+                break;
+            }
+            start += line.len();
+        }
+    }
+    if !replaced {
+        let offset = raw.len() - body.len();
+        let first = body.trim_start();
+        if first.starts_with("# ") || first.starts_with("#\t") {
+            let start = raw.len() - first.len();
+            next.replace_range(
+                start..start + first.lines().next().unwrap().len(),
+                &format!("# {title}"),
+            );
+        } else {
+            let gap = if fm.is_some() && !raw[..offset].ends_with('\n') {
+                eol
+            } else {
+                ""
+            };
+            next.insert_str(offset, &format!("{gap}# {title}{eol}{eol}"));
+        }
+    }
+    if next.len() > MAX_NOTE_BYTES {
+        return Err("notes_content_too_large".into());
+    }
+    Ok(next)
+}
+
 fn extract_title(raw: &str, fallback: &str) -> String {
     let parsed = parse_frontmatter(raw);
     if let Some(t) = parsed.title {
@@ -3107,6 +3249,135 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("notes_write_unexpected_fields"));
+    }
+
+    #[tokio::test]
+    async fn recursive_delete_is_scoped_and_publishes_the_removed_subtree() {
+        let (_guard, store) = test_store();
+        for id in ["a/b/c", "a/d", "ab/e"] {
+            write_note_sync(&store.notes_dir, id, "# note").unwrap();
+        }
+        let hidden = store.notes_dir.join("a/.hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("meta.md"), "# metadata").unwrap();
+        fs::write(store.notes_dir.join("a/._foo.md"), "metadata").unwrap();
+        let mut events = store.events.subscribe();
+        assert_eq!(
+            store
+                .list(ListInput { query: None })
+                .await
+                .unwrap()
+                .notes
+                .len(),
+            3
+        );
+        let input = serde_json::from_str(r#"{"path":"a"}"#).unwrap();
+        assert!(
+            store
+                .delete_folder(input)
+                .await
+                .unwrap_err()
+                .contains("notes_folder_not_empty")
+        );
+        let delete = |path: &str| {
+            store.delete_folder(DeleteFolderInput {
+                path: path.into(),
+                recursive: true,
+            })
+        };
+        for path in ["", "/", "..", "a/../ab", "/a", "assets", "ASSETS/sub"] {
+            assert!(delete(path).await.is_err());
+        }
+        #[cfg(unix)]
+        {
+            let link = store.notes_dir.join("a/link");
+            std::os::unix::fs::symlink(&store.notes_dir, &link).unwrap();
+            for path in ["a/link/ab", "a/link", "a"] {
+                assert!(delete(path).await.is_err());
+            }
+            let hidden_link = hidden.join("link");
+            fs::rename(link, &hidden_link).unwrap();
+            assert!(delete("a").await.is_err());
+            fs::remove_file(hidden_link).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let opaque = store
+                .notes_dir
+                .join("a")
+                .join(std::ffi::OsStr::from_bytes(b"\xff"));
+            fs::create_dir(&opaque).unwrap();
+            fs::write(opaque.join("other.md"), "# opaque").unwrap();
+        }
+        assert!(delete("a").await.unwrap().deleted);
+        assert!(!delete("a").await.unwrap().deleted);
+        assert!(!store.notes_dir.join("a").exists());
+        assert!(store.notes_dir.join("ab/e.md").is_file());
+        assert_eq!(
+            store
+                .summary_cache
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["ab/e"]
+        );
+        let WatchEvent::FolderDeleted {
+            path,
+            mut deleted_ids,
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected subtree deletion");
+        };
+        deleted_ids.sort();
+        assert_eq!(path, "a");
+        assert_eq!(deleted_ids, ["a/b/c", "a/d"]);
+        fs::create_dir(store.notes_dir.join("empty")).unwrap();
+        let empty = serde_json::from_str(r#"{"path":"empty"}"#).unwrap();
+        assert!(store.delete_folder(empty).await.unwrap().deleted);
+        assert!(!store.notes_dir.join("empty").exists());
+    }
+
+    #[tokio::test]
+    async fn rename_keeps_body_and_metadata_and_never_overwrites_another_note() {
+        let (_guard, store) = test_store();
+        let original = "\u{feff}---\r\ntags: [one]\r\ntitle: old # keep\r\n---\r\n# Body\r\n";
+        write_note_sync(&store.notes_dir, "a/id", original).unwrap();
+        write_note_sync(&store.notes_dir, "a/taken", "# Taken").unwrap();
+        let rename = |target: &str| {
+            store.move_note(MoveInput {
+                id: "a/id".into(),
+                target_id: target.into(),
+                title: Some("It's: new #1".into()),
+            })
+        };
+        assert!(
+            rename("a/taken")
+                .await
+                .unwrap_err()
+                .contains("notes_already_exists")
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir.join("a/id.md")).unwrap(),
+            original
+        );
+        assert_eq!(
+            fs::read_to_string(store.notes_dir.join("a/taken.md")).unwrap(),
+            "# Taken"
+        );
+        let doc = rename("a/new").await.unwrap().note;
+        assert_eq!(doc.title, "It's: new #1");
+        assert_eq!(
+            fs::read_to_string(store.notes_dir.join("a/new.md")).unwrap(),
+            "\u{feff}---\r\ntags: [one]\r\ntitle: 'It''s: new #1' # keep\r\n---\r\n# Body\r\n"
+        );
+        assert!(!store.notes_dir.join("a/id.md").exists());
+        assert_eq!(retitle("\n# Old\nText", "New").unwrap(), "\n# New\nText");
+        assert_eq!(
+            retitle("---\ntags: []\n---\nText", "New").unwrap(),
+            "---\ntags: []\n---\n# New\n\nText"
+        );
     }
 
     #[tokio::test]
@@ -3391,6 +3662,7 @@ mod tests {
         // Case-only note rename succeeds and updates the actual on-disk filename.
         let moved = store
             .move_note(MoveInput {
+                title: None,
                 id: "daily-plan".into(),
                 target_id: "Daily-Plan".into(),
             })
@@ -3411,6 +3683,7 @@ mod tests {
         // Moving onto a genuinely different existing note is still rejected.
         let err = store
             .move_note(MoveInput {
+                title: None,
                 id: "Daily-Plan".into(),
                 target_id: "other".into(),
             })

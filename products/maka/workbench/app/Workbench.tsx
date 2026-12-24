@@ -56,7 +56,10 @@ import {
   ownTitleBar,
   PANEL_INSET,
   TITLE_BAR_HEIGHT,
-  TOP_CHROME_HEIGHT,
+  isCompactViewport,
+  panelTopInset,
+  usableWidth,
+  windowTitleBarHeight,
   inlineTitleBar,
   windowDrag,
   controlsLeft,
@@ -92,10 +95,9 @@ import {
 
 const CELL = WORKBENCH_CELL;
 const terminal = platform.idiom === 'terminal';
-export { DEFAULT_SIDEBAR_WIDTH, MOBILE_BREAKPOINT, SIDE_CARD_WIDTH };
-const usableWidth = () => windowSize().width - safeArea().left - safeArea().right;
-export const isCompactViewport = () => usableWidth() < MOBILE_BREAKPOINT;
+export { DEFAULT_SIDEBAR_WIDTH, MOBILE_BREAKPOINT, SIDE_CARD_WIDTH, isCompactViewport };
 export const inlineSidebarTitle = () => inlineTitleBar && !isCompactViewport();
+export const sidebarTopInset = () => (inlineSidebarTitle() ? 0 : terminal ? 12 : panelTopInset());
 const GAP = platform.idiom === 'terminal' ? CELL : 0;
 const inset = () => (terminal ? 0 : PANEL_INSET);
 const available = () => usableWidth() - 2 * inset();
@@ -314,9 +316,7 @@ export function WorkbenchTitleBar(props: {
               zIndex: 40,
             }
           : { paddingTop: safeArea().top }),
-        height: inlineTitleBar
-          ? TITLE_BAR_HEIGHT
-          : (isCompactViewport() ? 44 : TOP_CHROME_HEIGHT) + safeArea().top,
+        height: windowTitleBarHeight() + (inlineTitleBar ? 0 : safeArea().top),
         flexShrink: 0,
         flexDirection: 'row',
         alignItems: 'center',
@@ -331,7 +331,7 @@ export function WorkbenchTitleBar(props: {
       }}
     >
       <If when={!inlineSidebarTitle()}>
-        <View style={{ width: 36, height: 36, alignItems: 'center', justifyContent: 'center' }}>
+        <View style={{ width: 36, alignItems: 'center', justifyContent: 'center' }}>
           <Image
             accessibilityElementsHidden
             src={brandMark}
@@ -823,6 +823,7 @@ export function Workbench(props: {
             minHeight: 0,
             direction: contentDirection(),
             margin: inset(),
+            marginTop: panelTopInset(),
             marginStart: browser() ? 0 : inset(),
           }}
         >

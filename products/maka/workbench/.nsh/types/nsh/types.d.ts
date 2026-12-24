@@ -912,6 +912,8 @@ export interface PanActivation {
   /** Only a finger that goes down within 20 points of this edge of the screen (the
    * window on desktops, the page on the web) starts it, moving away from the edge. */
   edge?: PanEdge;
+  /** iOS only: single finger; inset excludes both view edges, and min/max bound the value (points). */
+  swipeX?: { min: number; max: number; inset: number };
 }
 
 /** The way a finger moves (`PanActivation::direction`): toward the left edge, the right edge, the top or the bottom. */

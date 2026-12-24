@@ -735,11 +735,7 @@ impl TextView {
         let reach = {
             let text = self.ivars().text.borrow();
             let layout = self.ivars().layout.borrow();
-            let highlighted = self
-                .ivars()
-                .area_highlight
-                .get()
-                .is_some_and(|((a, b), _)| a < b);
+            let highlighted = self.has_area_highlight();
             match (text.as_ref(), layout.as_ref()) {
                 (Some(t), Some((_, content))) if t.no_wrap => Some((
                     (content.origin.x.0 + content.size.width.0) as CGFloat,
@@ -851,6 +847,13 @@ impl TextView {
         if on != self.ivars().selection.is_on() {
             self.set_selectable(on, color, false);
         }
+    }
+
+    pub(crate) fn has_area_highlight(&self) -> bool {
+        self.ivars()
+            .area_highlight
+            .get()
+            .is_some_and(|((a, b), _)| a < b)
     }
 
     /// Highlights a UTF-16 range in a color (the text's part of a
