@@ -75,6 +75,7 @@ import {
   isChannelSettingsContribution,
 } from './channelSettingsCore';
 import { parseImportSettingsPage } from './importConversationCore';
+import { sortSettingsPages } from './settingsPageOrder';
 import { filterSettings, resolveSettingsPage, type SearchDestination } from './settingsSearch';
 import {
   SettingsSearch,
@@ -258,9 +259,10 @@ export function ModelSettings(props: {
             !sameValue(item.instance.instance, props.context.instance) ||
             (platform.os === 'macos' && platform.idiom !== 'terminal')),
       );
+    const ordered = sortSettingsPages(shown, props.context.instance);
     return [
-      ...shown.filter((item) => item.id !== quickToolsSettings),
-      ...shown.filter((item) => item.id === quickToolsSettings),
+      ...ordered.filter((item) => item.id !== quickToolsSettings),
+      ...ordered.filter((item) => item.id === quickToolsSettings),
     ];
   });
   const contributed = computed(() => pages().find((item) => matches(item, props.route())));
