@@ -339,9 +339,9 @@ export function ProjectFilesScreen(props: {
     effect(() => {
       const view = mounted();
       const path = row.path;
-      if (!view || !row.selectable || !path) return;
+      if (!view) return;
       const index = row.index;
-      stroke.rows.set(index, { view, path });
+      stroke.rows.set(index, { view, path: row.selectable && path ? path : undefined });
       cleanup(() => {
         if (stroke.rows.get(index)?.view === view) stroke.rows.delete(index);
       });
@@ -358,7 +358,7 @@ export function ProjectFilesScreen(props: {
         onTouchCancelCapture={stroke.cancel}
         onMoveShouldSetResponderCapture={stroke.move}
         onResponderGrant={stroke.grant}
-        onResponderMove={stroke.extend}
+        onResponderMove={stroke.move}
         onResponderStart={stroke.cancel}
         onResponderEnd={stroke.finish}
         onResponderReject={stroke.cancel}
@@ -400,9 +400,17 @@ export function ProjectFilesScreen(props: {
 
   function ProjectContent() {
     const insets = safeAreaInsets();
+    cleanup(stroke.cancel);
     return (
       <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
         <Scroll
+          ref={(view) =>
+            stroke.attach(view, () => ({
+              top: insets().top,
+              bottom: editing() ? 0 : insets().bottom,
+            }))
+          }
+          onScroll={({ offset }) => stroke.scroll(offset.y)}
           onScrollDragStart={stroke.cancel}
           style={{ flex: 1 }}
           contentStyle={{
