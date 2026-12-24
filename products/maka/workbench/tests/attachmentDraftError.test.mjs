@@ -366,6 +366,12 @@ test('attachmentDraft.open handles cancel, rejection, and mid-dialog unmount cle
     await flushMicrotasks();
     assert.match(draft.notice(), /dialog unavailable/);
 
+    mode = 'cancelled';
+    draft.open({ owner: 'session-1', value: true });
+    await flushMicrotasks();
+    assert.equal(draft.notice(), '');
+    assert.equal(focusCalls, 2);
+
     mode = 'pending';
     let closed = false;
     draft.open({ owner: 'session-1', value: true });

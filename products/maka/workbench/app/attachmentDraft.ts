@@ -394,6 +394,7 @@ export function createAttachmentDraft(options: {
       }
       if (pickingDialog) return;
       pickingDialog = true;
+      notice.set('');
       void (async () => {
         try {
           const picked = await options.client.pickAttachments();

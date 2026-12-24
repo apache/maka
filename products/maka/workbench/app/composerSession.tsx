@@ -18,7 +18,7 @@
  */
 
 import { AttachmentPicker } from 'maka/host';
-import type { JSX } from 'nsh';
+import { platform, type JSX } from 'nsh';
 import type {
   ComposerAttachments,
   ComposerIntake,
@@ -57,7 +57,7 @@ export function projectComposerAttachments(
         {...input}
         textStyle={{ ...inputTextStyle, color: C.secondary }}
         borderColor={C.line}
-        buttonRadius={radius(PILL)}
+        buttonRadius={platform.idiom === 'terminal' ? radius(4) : radius(PILL)}
         onStatus={draft.status}
       />
     ),

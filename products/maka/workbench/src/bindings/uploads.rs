@@ -226,6 +226,8 @@ impl Ret for DialogStaged {
     }
 }
 
+// Matches the `!file_requests` error returned by `nsh-core/src/core/components.rs`;
+// if NSH changes this wording, unsupported-platform fallback detection will break.
 const NO_FILE_DIALOGS_ERROR: &str = "this platform has no file dialogs, file manager or trash";
 
 #[derive(Debug, PartialEq, Eq)]
