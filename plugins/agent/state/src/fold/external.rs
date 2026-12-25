@@ -421,7 +421,7 @@ impl RunView {
         }
         let closed_native = self.is_sealed_closed_native_external();
         !self.has_unsettled_recovery_except(
-            |_| false,
+            super::Tool::ended_unknown,
             |effect| effect.ended_unknown() || (closed_native && effect.is_host_interaction()),
             matches!(terminal, Terminal::Cancelled | Terminal::Failed),
         ) && self

@@ -704,7 +704,6 @@ fn session_is_eligible_for_freeze(
                 OR EXISTS(SELECT 1 FROM agent_queue_items WHERE session=?1 AND state='pending')
                 OR EXISTS(SELECT 1 FROM agent_runs WHERE owner=?2 AND session=?1 AND terminal IS NULL)
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND (a.pending=1 OR a.cleanup_pending=1)))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_approvals a WHERE a.run=r.run AND a.pending=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_steering s WHERE s.run=r.run AND s.admitted_fact IS NULL))
@@ -733,6 +732,10 @@ fn session_is_eligible_for_freeze(
                        WHERE e.run=b.run AND e.task=json_extract(b.body,'$.reason.task')
                          AND e.operation=json_extract(b.body,'$.reason.operation')
                          AND json_extract(e.body,'$.admitted')=0)))
+         UNION
+         SELECT r.run FROM agent_runs r
+         WHERE +r.owner=?2 AND r.session=?1
+           AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1)
          UNION
          SELECT r.run FROM agent_runs r
          WHERE +r.owner=?2 AND r.session=?1

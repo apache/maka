@@ -3525,3 +3525,456 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
     assert_eq!(protection_at_run4[0].run, run1);
     assert_eq!(protection_at_run4[0].cell, cell1);
 }
+
+#[tokio::test]
+async fn terminal_failed_ended_unknown_and_provider_tools_retire() {
+    use maka_plugin_core::operation::{OperationOutcome, OperationReply, Receipt, RecoveryRef};
+
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+
+    let make_ref = |contract: &str, export: &str, method: &str| -> RecoveryRef {
+        let digest = format!("sha256-{}", "d".repeat(64));
+        serde_json::from_value(json!({
+            "source": {"stateDomain": "d".repeat(64), "deployment": Uuid::new_v4(), "revision": 1},
+            "namespace": [Uuid::new_v4()],
+            "export": export,
+            "method": method,
+            "operation": Uuid::new_v4(),
+            "fingerprint": digest,
+            "recovery": "journal_v1",
+            "contract": {"name": contract, "version": 1, "transport": "remote", "digest": digest}
+        }))
+        .unwrap()
+    };
+
+    let admit_with_mcp = |session: &str, prompt: &str, mcp: &str, at_ms: u64| {
+        let fx = &fx;
+        let session = session.to_owned();
+        let prompt = prompt.to_owned();
+        let mcp = mcp.to_owned();
+        async move {
+            let input_text = MessageInput::from(prompt);
+            let msg = RootSourceMessage {
+                message: DeliveredMessage {
+                    message_id: format!("m-{}", Uuid::new_v4()),
+                    submitted_content_digest: input_text.content_digest().unwrap(),
+                    content: input_text.clone(),
+                    origin: None,
+                },
+                unprepared_content: input_text,
+                submitted_placement: Placement::CurrentTurn,
+                disposition: MessageDisposition::Steering,
+                submitted_intent: None,
+                from_channel: false,
+            };
+            let input = ContentBlob::json(&RunInput::Message {
+                content: msg.message.content.clone(),
+                request_fingerprint: None,
+                source_messages: vec![msg],
+            })
+            .unwrap();
+            let mut spec = fx.run_spec(&session, input.reference().clone());
+            spec.mcp_revision = Some(mcp);
+            let run = RunId::new();
+            let head = fx
+                .store
+                .admit(Admission::with_identity(
+                    run,
+                    spec,
+                    UnixMillis(at_ms as i64),
+                    vec![input, fx.empty.clone()],
+                ))
+                .await
+                .unwrap()
+                .head;
+            let claim = fx.store.claim(run).await.unwrap();
+            (run, head, claim)
+        }
+    };
+
+    struct ReadCatalogUnknown(RunId);
+    impl Query for ReadCatalogUnknown {
+        type Output = bool;
+        fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+            c.query_row(
+                "SELECT unknown_effects FROM agent_catalog_runs WHERE run=?1",
+                [self.0.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        }
+    }
+
+    struct IsArchived(String, String);
+    impl Query for IsArchived {
+        type Output = bool;
+        fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+            is_archived_sync(c, &self.0, &self.1)
+        }
+    }
+
+    let mut confirmed_run = None;
+    let mut confirmed_rev = 0;
+    for (idx, (session, cleanup, expect_retired)) in [
+        ("s_tool_ended_unknown", OperationCleanup::Confirmed, true),
+        (
+            "s_tool_unconfirmed_cleanup",
+            OperationCleanup::Unconfirmed,
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = t0 + (idx as u64) * 10_000;
+        let rev = fx.create_session(session, session, base).await;
+        let mcp = format!("mcp-{session}");
+        let (run, head, claim) =
+            admit_with_mcp(session, "Run computer tool", &mcp, base + 100).await;
+        let (_link, tool, mut changes, contents) =
+            fx.prepare_tool(run, "call_eval", "cua_repl", base + 100);
+        let op_ref = make_ref("maka.workspace.Computer", "computer", "evaluate");
+        let stamp = |offset| UnixMillis((base + 100 + offset) as i64);
+        changes.extend([
+            Change::new(
+                Fact::ToolOriginalBound {
+                    tool: tool.clone(),
+                    reference: op_ref.clone(),
+                },
+                stamp(80),
+            ),
+            Change::new(
+                Fact::OperationObserved {
+                    tool: tool.clone(),
+                    reply: OperationReply {
+                        reference: op_ref.clone(),
+                        receipt: Receipt::Recorded {
+                            outcome: OperationOutcome::Unknown {
+                                diagnostic: "tool effect outcome unknown: paste produced no change"
+                                    .into(),
+                            },
+                            cleanup,
+                        },
+                    },
+                },
+                stamp(90),
+            ),
+            Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::OperationUnknown {
+                        tool,
+                        reference: op_ref,
+                    },
+                },
+                stamp(100),
+            ),
+            Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Failed,
+                    diagnostic: Some("tool effect outcome unknown".into()),
+                },
+                stamp(110),
+            ),
+        ]);
+        fx.store
+            .append(&claim, head, changes, contents)
+            .await
+            .unwrap();
+
+        let frontier = fx.store.frontier(run).await.unwrap();
+        assert!(frontier.blocks_continuation(), "{session}");
+        assert_eq!(frontier.blocks_followup(), !expect_retired, "{session}");
+
+        let data = fx.root.data_writer().unwrap();
+        assert!(
+            data.query(ReadCatalogUnknown(run)).await.unwrap(),
+            "catalog display must preserve unknown_effects for {session}"
+        );
+
+        let observed = fx
+            .store
+            .session_quiescence(fx.owner.clone(), session.into())
+            .await
+            .unwrap();
+        let history = fx.history(session);
+        if expect_retired {
+            confirmed_run = Some(run);
+            confirmed_rev = rev;
+            assert_eq!(observed, SessionQuiescence::Quiescent, "{session}");
+            history
+                .fork_cut(ForkPosition::End)
+                .await
+                .expect("ended_unknown tool on failed run must allow fork");
+        } else {
+            assert_eq!(
+                observed,
+                SessionQuiescence::Busy(SessionObligation::Tool),
+                "{session}"
+            );
+            assert!(matches!(
+                history.fork_cut(ForkPosition::End).await,
+                Err(StoreError::InvalidTransition(reason))
+                    if reason == "fork source has unresolved original effects or cleanup"
+            ));
+        }
+    }
+
+    let provider_session = "s_tool_provider_unknown";
+    let provider_base = t0 + 30_000;
+    fx.create_session(provider_session, provider_session, provider_base)
+        .await;
+    let (provider_run, head, claim) = admit_with_mcp(
+        provider_session,
+        "Run provider search",
+        "mcp-s_tool_provider_unknown",
+        provider_base + 100,
+    )
+    .await;
+    let surface = ContentBlob::json(&CompositionSurface {
+        system_prompt: None,
+        tools: Vec::new(),
+        sources: Vec::new(),
+    })
+    .unwrap();
+    let step = StepId::new();
+    let req = ContentBlob::json(&step_spec(
+        step,
+        surface.reference().clone(),
+        fx.empty.reference().clone(),
+        fx.empty.reference().clone(),
+    ))
+    .unwrap();
+    let attempt = ModelAttemptId::new();
+    let pstamp = |offset| UnixMillis((provider_base + 100 + offset) as i64);
+    fx.store
+        .append(
+            &claim,
+            head,
+            vec![
+                Change::new(
+                    Fact::StepPrepared {
+                        step,
+                        request: req.reference().clone(),
+                        adjudications: vec![],
+                    },
+                    pstamp(10),
+                ),
+                Change::new(Fact::ModelAttemptPrepared { attempt, step }, pstamp(20)),
+                Change::new(
+                    Fact::ModelAttemptAdmitted {
+                        attempt,
+                        upstream: json!({}),
+                    },
+                    pstamp(30),
+                ),
+                Change::new(
+                    Fact::ModelObserved {
+                        attempt,
+                        index: 0,
+                        continuation: None,
+                        part: ModelPart::ToolCall {
+                            call: ModelToolCall {
+                                id: "call_web".into(),
+                                name: "web_search".into(),
+                                input: ToolInput::Json(json!({"query": "maka"})),
+                                provider_options: None,
+                                provider_executed: true,
+                            },
+                        },
+                    },
+                    pstamp(40),
+                ),
+                Change::new(
+                    Fact::ModelClosed {
+                        attempt,
+                        outcome: Outcome::Success,
+                        diagnostic: None,
+                        usage: ModelUsage::default(),
+                        protocol: json!({}),
+                    },
+                    pstamp(50),
+                ),
+                Change::new(
+                    Fact::ModelCleanupObserved {
+                        attempt,
+                        cleanup: OperationCleanup::Confirmed,
+                    },
+                    pstamp(55),
+                ),
+                Change::new(
+                    Fact::Blocked {
+                        blocker: BlockerId::new(),
+                        reason: BlockerKind::ProviderEffectUnknown {
+                            attempt,
+                            call: "call_web".into(),
+                        },
+                    },
+                    pstamp(60),
+                ),
+                Change::new(
+                    Fact::RunTerminated {
+                        terminal: Terminal::Failed,
+                        diagnostic: Some("provider tool outcome unknown".into()),
+                    },
+                    pstamp(70),
+                ),
+            ],
+            vec![surface, req],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.store
+            .session_quiescence(fx.owner.clone(), provider_session.into())
+            .await
+            .unwrap(),
+        SessionQuiescence::Quiescent
+    );
+    fx.history(provider_session)
+        .fork_cut(ForkPosition::End)
+        .await
+        .expect("sealed provider tool on failed run must allow fork");
+
+    let retained_mcp = fx
+        .store
+        .referenced_mcp_revisions(fx.owner.clone())
+        .await
+        .unwrap();
+    assert!(!retained_mcp.contains("mcp-s_tool_ended_unknown"));
+    assert!(retained_mcp.contains("mcp-s_tool_unconfirmed_cleanup"));
+    assert!(!retained_mcp.contains("mcp-s_tool_provider_unknown"));
+
+    let confirmed_run = confirmed_run.expect("confirmed run");
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let thaw_targets = [
+        ("s_tool_ended_unknown", confirmed_run),
+        (provider_session, provider_run),
+    ];
+    let mut pre_freeze = Vec::new();
+    for (session, target_run) in thaw_targets {
+        let history = fx.history(session);
+        let cut_before = history.capture().await.unwrap();
+        let page_before = history.page(&cut_before, 0, 100).await.unwrap();
+        let frontier_before = fx.store.frontier(target_run).await.unwrap();
+        pre_freeze.push((
+            session,
+            target_run,
+            cut_before,
+            page_before,
+            frontier_before,
+        ));
+    }
+
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    assert!(
+        data.query(IsArchived(
+            owner_json.clone(),
+            "s_tool_ended_unknown".into()
+        ))
+        .await
+        .unwrap()
+    );
+    assert!(
+        !data
+            .query(IsArchived(
+                owner_json.clone(),
+                "s_tool_unconfirmed_cleanup".into()
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(
+        data.query(IsArchived(owner_json.clone(), provider_session.into()))
+            .await
+            .unwrap()
+    );
+
+    for (session, target_run, cut_before, page_before, frontier_before) in pre_freeze {
+        let history = fx.history(session);
+        let cut_after = history.capture().await.unwrap();
+        assert_eq!(cut_after, cut_before, "{session}");
+        let page_after = history.page(&cut_after, 0, 100).await.unwrap();
+        assert_eq!(page_after.items.len(), page_before.items.len(), "{session}");
+        let frontier_after = fx.store.frontier(target_run).await.unwrap();
+        assert_eq!(frontier_after.tools, frontier_before.tools, "{session}");
+        assert_eq!(
+            frontier_after.terminal, frontier_before.terminal,
+            "{session}"
+        );
+        assert_eq!(
+            fx.store
+                .session_quiescence(fx.owner.clone(), session.into())
+                .await
+                .unwrap(),
+            SessionQuiescence::Quiescent,
+            "{session} must remain quiescent after thaw"
+        );
+    }
+
+    struct GuardedRemoval(maka_agent_state::SessionQuiescenceGuard);
+    impl Statement for GuardedRemoval {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, c: &Connection) -> Result<Prepared<()>, StoreError> {
+            self.0.validate(c)?;
+            Ok(Prepared {
+                value: (),
+                changed: false,
+                notification: Notification::default(),
+            })
+        }
+        fn committed((): ()) {}
+        fn isolated_rejection(error: &StoreError) -> bool {
+            matches!(error, StoreError::SessionBusy)
+        }
+    }
+
+    let guard_blocked = fx
+        .store
+        .quiescence_guard(fx.owner.clone(), "s_tool_unconfirmed_cleanup".into())
+        .unwrap();
+    let blocked_res = data.write(GuardedRemoval(guard_blocked)).await;
+    assert!(
+        matches!(blocked_res, Err(StoreError::SessionBusy)),
+        "expected SessionBusy, got {blocked_res:?}"
+    );
+
+    let guard_ok = fx
+        .store
+        .quiescence_guard(fx.owner.clone(), "s_tool_ended_unknown".into())
+        .unwrap();
+    data.write(GuardedRemoval(guard_ok))
+        .await
+        .expect("ended_unknown failed session must pass quiescence validation");
+
+    fx.append_completed_turn(
+        "s_tool_ended_unknown",
+        "Follow-up after ended_unknown tool",
+        "Recovered reply",
+        t0 + 2_000,
+    )
+    .await;
+    fx.history("s_tool_ended_unknown")
+        .fork_cut(ForkPosition::End)
+        .await
+        .expect("session with follow-up after ended_unknown failed run must remain forkable");
+
+    fx.root
+        .remove_session_family("s_tool_ended_unknown", confirmed_rev)
+        .await
+        .unwrap();
+    fx.store
+        .release_removed_session(fx.owner.clone(), "s_tool_ended_unknown".into())
+        .await
+        .unwrap();
+}

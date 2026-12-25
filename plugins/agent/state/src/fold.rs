@@ -247,6 +247,23 @@ impl Tool {
             .as_ref()
             .is_some_and(|accepted| accepted.outcome == AcceptedResult::OutcomeUnknown)
     }
+
+    pub fn ended_unknown(&self) -> bool {
+        !self.call.provider_executed
+            && self.original.is_some()
+            && matches!(
+                &self.receipt,
+                Some(Receipt::Recorded {
+                    outcome: OperationOutcome::Unknown { .. },
+                    cleanup: OperationCleanup::Confirmed,
+                })
+            )
+    }
+
+    pub(crate) fn retired_on_terminal(&self, terminal: Option<&Terminal>) -> bool {
+        matches!(terminal, Some(Terminal::Failed | Terminal::Cancelled))
+            && (self.ended_unknown() || self.call.provider_executed)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -616,16 +633,7 @@ impl RunView {
         let closed_native = self.closed_native_process();
         (self.terminal == Some(Terminal::Failed) || self.cancelled_by_risk)
             && self.has_unsettled_recovery_except(
-                |tool| {
-                    // A new turn does not reuse the original tool outcome.
-                    matches!(
-                        tool.receipt,
-                        Some(Receipt::Recorded {
-                            outcome: OperationOutcome::Unknown { .. },
-                            cleanup: OperationCleanup::Confirmed,
-                        })
-                    )
-                },
+                Tool::ended_unknown,
                 |effect| effect.ended_unknown() || (closed_native && effect.is_host_interaction()),
                 true,
             )
@@ -1934,23 +1942,14 @@ impl RunView {
                     let valid = match outcome {
                         AcceptedResult::ProviderOutcomeUnknown => self.provider_outcome_unknown(current),
                         AcceptedResult::OutcomeUnknown => {
-                            !current.call.provider_executed
-                                && match &current.original {
-                                    Some(_) => matches!(
-                                        &current.receipt,
-                                        Some(Receipt::Recorded {
-                                            outcome: OperationOutcome::Unknown { .. },
-                                            cleanup: OperationCleanup::Confirmed,
-                                        })
-                                    ),
-                                    None => {
-                                        self.original_cell(current).is_none()
-                                            && current.local_returned.as_ref().is_some_and(|returned| {
-                                                returned.settlement
-                                                    == maka_agent_facts::tool_call::ToolSettlement::Unknown
-                                            })
-                                    }
-                                }
+                            current.ended_unknown()
+                                || (!current.call.provider_executed
+                                    && current.original.is_none()
+                                    && self.original_cell(current).is_none()
+                                    && current.local_returned.as_ref().is_some_and(|returned| {
+                                        returned.settlement
+                                            == maka_agent_facts::tool_call::ToolSettlement::Unknown
+                                    }))
                         }
                         AcceptedResult::Succeeded => {
                             local.is_some_and(|returned| !returned.is_error)

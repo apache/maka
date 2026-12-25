@@ -312,7 +312,7 @@ pub(crate) fn observe(
     let owner = serde_json::to_string(owner)?;
     // Each check uses the existing session/run/pending indexes. Imported and
     // forked records are evidence, never local runtime obligations.
-    let checks = [
+    let before_tool = [
         (
             SessionObligation::QueuedInput,
             "SELECT EXISTS(SELECT 1 FROM agent_queue_items WHERE owner=?1 AND session=?2 AND state='pending' AND lane<>'held')",
@@ -329,10 +329,30 @@ pub(crate) fn observe(
             SessionObligation::Model,
             "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1))",
         ),
-        (
-            SessionObligation::Tool,
-            "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))",
-        ),
+    ];
+    for (obligation, sql) in before_tool {
+        let busy: bool = c
+            .prepare_cached(sql)?
+            .query_row(params![&owner, session], |r| r.get(0))?;
+        if busy {
+            return Ok(SessionQuiescence::Busy(obligation));
+        }
+    }
+    let mut pending_tools = c.prepare_cached(
+        "SELECT r.terminal, maka_content_text(t.body, t.body_encoding) FROM agent_runs r JOIN agent_tools t ON t.run=r.run WHERE +r.owner=?1 AND r.session=?2 AND r.local=1 AND t.pending=1",
+    )?;
+    let mut tool_rows = pending_tools.query(params![&owner, session])?;
+    while let Some(row) = tool_rows.next()? {
+        let terminal: Option<Terminal> = row
+            .get::<_, Option<String>>(0)?
+            .map(|body| serde_json::from_str(&body))
+            .transpose()?;
+        let tool: crate::fold::Tool = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if !tool.retired_on_terminal(terminal.as_ref()) {
+            return Ok(SessionQuiescence::Busy(SessionObligation::Tool));
+        }
+    }
+    let after_tool = [
         (
             SessionObligation::Wait,
             "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND json_extract(r.terminal,'$') IS NOT 'cancelled' AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))",
@@ -350,10 +370,10 @@ pub(crate) fn observe(
             "SELECT EXISTS(SELECT 1 FROM agent_cell_notifications n LEFT JOIN agent_runs r ON r.run=n.run WHERE n.session=?2 AND n.consumed_step IS NULL AND (n.run IS NULL OR (r.owner=?1 AND r.local=1 AND r.terminal IS NULL)))",
         ),
     ];
-    for (obligation, sql) in checks {
+    for (obligation, sql) in after_tool {
         let busy: bool = c
             .prepare_cached(sql)?
-            .query_row(params![owner, session], |r| r.get(0))?;
+            .query_row(params![&owner, session], |r| r.get(0))?;
         if busy {
             return Ok(SessionQuiescence::Busy(obligation));
         }

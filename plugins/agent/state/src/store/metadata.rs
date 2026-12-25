@@ -385,7 +385,10 @@ fn any_pending<T: DeserializeOwned>(
     Ok(false)
 }
 
-fn tool_needs_catalog(tool: Tool) -> bool {
+fn tool_needs_catalog(tool: Tool, terminal: &Terminal) -> bool {
+    if tool.retired_on_terminal(Some(terminal)) {
+        return false;
+    }
     if tool.accepted.is_some() {
         return fold::tool_pending(&tool);
     }
@@ -422,7 +425,7 @@ fn terminal_needs_catalog(
         c,
         run,
         "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND pending=1",
-        tool_needs_catalog,
+        |tool| tool_needs_catalog(tool, terminal),
     )? {
         return Ok(true);
     }

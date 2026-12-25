@@ -310,9 +310,10 @@ fn run_flags(view: &RunView) -> (bool, bool, bool) {
     (blocked, unknown, cleanup)
 }
 
-pub(crate) fn has_unknown_effects(view: &RunView, allow_closed_native_unobservable: bool) -> bool {
+pub(crate) fn has_unknown_effects(view: &RunView, allow_retired_terminal: bool) -> bool {
     view.tools.values().any(|t| {
         !t.outcome_unknown_accepted()
+            && !(allow_retired_terminal && t.retired_on_terminal(view.terminal.as_ref()))
             && matches!(
                 &t.receipt,
                 Some(
@@ -325,12 +326,32 @@ pub(crate) fn has_unknown_effects(view: &RunView, allow_closed_native_unobservab
     }) || view.blockers.values().any(|b| {
         b.resolved_by.is_none()
             && b.decision.is_none()
-            && match b.reason {
-                BlockerKind::OperationUnknown { .. }
-                | BlockerKind::ProviderEffectUnknown { .. }
-                | BlockerKind::OriginalAdmissionUnknown { .. } => true,
+            && match &b.reason {
+                BlockerKind::OperationUnknown { tool, reference } => {
+                    !(allow_retired_terminal
+                        && view
+                            .tools
+                            .get(&crate::fold::tool_key(tool))
+                            .is_some_and(|t| {
+                                t.original.as_ref() == Some(reference)
+                                    && t.retired_on_terminal(view.terminal.as_ref())
+                            }))
+                }
+                BlockerKind::ProviderEffectUnknown { attempt, call } => {
+                    !(allow_retired_terminal
+                        && view
+                            .tools
+                            .get(&crate::fold::tool_key(
+                                &maka_agent_facts::durable::ToolKey {
+                                    attempt: *attempt,
+                                    call: call.clone(),
+                                },
+                            ))
+                            .is_some_and(|t| t.retired_on_terminal(view.terminal.as_ref())))
+                }
+                BlockerKind::OriginalAdmissionUnknown { .. } => true,
                 BlockerKind::ExternalTaskUnobservable { .. } => {
-                    !(allow_closed_native_unobservable && view.closed_native_process())
+                    !(allow_retired_terminal && view.closed_native_process())
                 }
                 _ => false,
             }
