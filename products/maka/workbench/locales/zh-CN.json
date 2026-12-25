@@ -5022,5 +5022,7 @@
   "Use {path}": "使用 {path}",
   "Detected Git Bash": "检测到的 Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "未自动检测到 Git Bash，请输入 bash.exe 的路径。",
-  "Choose file…": "选择文件…"
+  "Choose file…": "选择文件…",
+  "This conversation format is not supported or the file is damaged.": "暂不支持该对话格式，或源文件已损坏。",
+  "This conversation source is currently unavailable.": "当前无法访问该对话来源。"
 }

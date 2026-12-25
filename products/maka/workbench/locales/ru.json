@@ -5022,5 +5022,7 @@
   "Use {path}": "Использовать {path}",
   "Detected Git Bash": "Обнаруженный Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "Не обнаружен автоматически. Введите путь к bash.exe.",
-  "Choose file…": "Выбрать файл…"
+  "Choose file…": "Выбрать файл…",
+  "This conversation format is not supported or the file is damaged.": "Этот формат диалога не поддерживается или файл повреждён.",
+  "This conversation source is currently unavailable.": "Этот источник диалогов сейчас недоступен."
 }
