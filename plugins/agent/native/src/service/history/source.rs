@@ -1468,7 +1468,7 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             continue;
         };
         let sender = match origin {
-            MessageOrigin::BotWorker { session_id }
+            MessageOrigin::BotWorker { session_id, .. }
             | MessageOrigin::DiscoveryReport { session_id }
             | MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {

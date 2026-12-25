@@ -161,6 +161,7 @@ fn binding() -> ModelBinding {
 fn worker() -> Option<MessageOrigin> {
     Some(MessageOrigin::BotWorker {
         session_id: "worker-1".into(),
+        run_id: None,
     })
 }
 
