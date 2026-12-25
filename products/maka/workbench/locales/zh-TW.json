@@ -2905,6 +2905,7 @@
   "SSH": "SSH",
   "SSH alias or user@host": "SSH 別名或 user@host",
   "SSH target": "SSH 目標",
+  "SVG preview cannot display embedded or linked images. Showing source.": "SVG 預覽無法顯示內嵌或外部連結的圖片，已切換至原始碼。",
   "Same directory": "目前目錄",
   "Sandbox": "沙箱",
   "Sandbox and approvals": "沙箱與審批",

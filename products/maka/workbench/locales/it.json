@@ -2905,6 +2905,7 @@
   "SSH": "SSH",
   "SSH alias or user@host": "Alias SSH o user@host",
   "SSH target": "Destinazione SSH",
+  "SVG preview cannot display embedded or linked images. Showing source.": "L’anteprima SVG non può mostrare immagini incorporate o collegate. Viene mostrato il codice sorgente.",
   "Same directory": "Stessa directory",
   "Sandbox": "Sandbox",
   "Sandbox and approvals": "Sandbox e approvazioni",
