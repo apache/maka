@@ -413,6 +413,7 @@ export function WorkspacePicker(props: {
                     {(item) => (
                       <SettingsButton
                         label={item().kind === 'local' ? tr('This computer') : item().name}
+                        selected={selectedTargetId() === item().rootId}
                         tone={selectedTargetId() === item().rootId ? undefined : 'quiet'}
                         style={
                           selectedTargetId() === item().rootId ? segmentedThumbStyle() : undefined

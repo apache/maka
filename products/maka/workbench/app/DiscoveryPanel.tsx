@@ -598,11 +598,13 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       }
     }
   };
+  const modal = useModalOpen(props.close);
   void watch();
   const change = async (action: 'trigger_now' | 'delete') => {
     const current = detail();
     const trigger = action === 'trigger_now';
-    if (!current || busy() || (trigger && triggering() !== null) || stale()) return;
+    if (!modal.open() || !current || busy() || (trigger && triggering() !== null) || stale())
+      return;
     const row = tasks().find((task) => task.id === current.task.id);
     if (row && pressedSwitch(row)) return;
     if (trigger) triggering.set(current.task.id);
@@ -653,7 +655,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     return true;
   };
   const toggle = async (plan: AgentScheduledSummary) => {
-    if (busy() || pressedSwitch(plan) || triggering() === plan.id) return;
+    if (!modal.open() || busy() || pressedSwitch(plan) || triggering() === plan.id) return;
     const active = plan.status !== 'active';
     switching.set(new Map(switching()).set(plan.id, { revision: plan.revision, active }));
     error.set('');
@@ -695,7 +697,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const save = async () => {
     const captured = basis(),
       preview = toolPreview();
-    if (!captured || !preview || busy() || unavailableEditTarget()) return;
+    if (!modal.open() || !captured || !preview || busy() || unavailableEditTarget()) return;
     const current = editingPlan(),
       id = current?.task.id;
     let input;
@@ -813,9 +815,8 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     return plan.pendingFire ? tr('Discovery next check pending') : time(plan.task.nextFireAt);
   };
   const worker = () => detail()?.investigation?.sessionId ?? last()?.sessionId;
-  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (busy()) return;
+    if (busy() || !modal.open()) return;
     if (deleting()) {
       deleting.set(false);
       return;
@@ -958,6 +959,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                         )}
                         checked={pressedSwitch(plan())?.active ?? plan().status === 'active'}
                         disabled={
+                          !modal.open() ||
                           busy() ||
                           triggering() === plan().id ||
                           (plan().status === 'paused' && !!plan().pendingFire)
@@ -1012,6 +1014,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                   label={tr('Run discovery now')}
                   onPress={() => void change('trigger_now')}
                   disabled={
+                    !modal.open() ||
                     busy() ||
                     triggering() !== null ||
                     stale() ||
@@ -1244,7 +1247,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             <SettingsButton
               label={tr('Delete')}
               tone="danger"
-              disabled={busy() || stale() || firing()}
+              disabled={!modal.open() || busy() || stale() || firing()}
               onPress={() => void change('delete')}
             />
           </If>
@@ -1255,7 +1258,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 label={tr('Cancel')}
                 tone="quiet"
                 onPress={cancel}
-                disabled={busy()}
+                disabled={!modal.open() || busy()}
               />
               <SettingsButton
                 label={tr(
@@ -1268,6 +1271,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 tone="primary"
                 onPress={() => void save()}
                 disabled={
+                  !modal.open() ||
                   busy() ||
                   loading() ||
                   !basis() ||

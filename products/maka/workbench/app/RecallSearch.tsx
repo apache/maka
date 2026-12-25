@@ -568,6 +568,9 @@ export function RecallSearch(props: {
         </View>
       )}
       disabled={opening()}
+      onOpenChange={({ open: isOpen, reason }) => {
+        if (!isOpen && reason === 'select') input?.focus();
+      }}
       onChange={({ value }) => {
         if (value === 'within') widen(true);
         else if (value === 'all') widen(false);
@@ -628,6 +631,9 @@ export function RecallSearch(props: {
         </View>
       )}
       disabled={opening()}
+      onOpenChange={({ open: isOpen, reason }) => {
+        if (!isOpen && reason === 'select') input?.focus();
+      }}
       onChange={({ value }) => {
         if (value === null || opening()) return;
         if (value === rootId()) {

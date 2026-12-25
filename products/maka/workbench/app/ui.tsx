@@ -566,6 +566,7 @@ export function AnimatedOverlay(props: {
     <If when={phase() !== 'closed' && lastAnchor() != null}>
       <Overlay
         anchor={props.anchor ?? lastAnchor()!}
+        closing={phase() === 'closing'}
         placement={props.placement}
         align={props.align}
         offset={props.offset}
