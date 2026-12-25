@@ -21,6 +21,14 @@ use crate::{
     Configuration, IMPLEMENTATION, NativeContext, configuration_schema, contract::*, workspace,
 };
 use futures_util::future::BoxFuture;
+
+#[inline(never)]
+pub(crate) fn box_future<'a, T, F>(make: impl FnOnce() -> F) -> BoxFuture<'a, T>
+where
+    F: std::future::Future<Output = T> + std::marker::Send + 'a,
+{
+    Box::pin(make())
+}
 use maka_agent_engine::{Engine, RunError};
 
 pub(crate) mod access;

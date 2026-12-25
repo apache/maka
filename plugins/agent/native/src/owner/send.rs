@@ -629,10 +629,7 @@ impl Owner {
             return Err("agent_room_message_required".into());
         }
         let key = self.send_key(operation, &input.session_id);
-        match self
-            .prepare_user_send(input, &key, operation, parent)
-            .await?
-        {
+        match box_future(|| self.prepare_user_send(input, &key, operation, parent)).await? {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
             PreparedSend::Ready { value, statement } => {
                 let revision = statement
@@ -674,15 +671,17 @@ impl Owner {
         message.stage_context = input.stage_context.take();
         let copy_prefix = format!("{}_send_att", self.operation_id(operation));
         let artifacts = self.durable.artifacts();
-        let (attachments, _, copies) = Box::pin(self.prepare_message_attachments(
-            &input.session_id,
-            std::mem::take(&mut input.attachments),
-            parent,
-            &copy_prefix,
-            now(),
-            &artifacts,
-            false,
-        ))
+        let (attachments, _, copies) = box_future(|| {
+            self.prepare_message_attachments(
+                &input.session_id,
+                std::mem::take(&mut input.attachments),
+                parent,
+                &copy_prefix,
+                now(),
+                &artifacts,
+                false,
+            )
+        })
         .await?;
         message.attachments = attachments;
         let prepared_copies = if copies.is_empty() {
@@ -702,7 +701,7 @@ impl Owner {
             None => None,
         };
         let mut prepared =
-            Box::pin(self.prepare_agent_send(input, message, origin, key, operation, parent))
+            box_future(|| self.prepare_agent_send(input, message, origin, key, operation, parent))
                 .await?;
         if let PreparedSend::Ready { statement, .. } = &mut prepared {
             statement.copies = prepared_copies;
@@ -848,9 +847,10 @@ impl Owner {
         } else {
             PinCapture::NewRun
         };
-        let mut basis = match self
-            .capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
-            .await
+        let mut basis = match box_future(|| {
+            self.capture_current_run(&id, backend, operation.fingerprint.clone(), pins, parent)
+        })
+        .await
         {
             Ok(basis) => basis,
             Err(error @ (CaptureError::ModelUnavailable | CaptureError::WorkspaceUnavailable)) => {
