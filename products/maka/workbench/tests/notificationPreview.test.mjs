@@ -46,6 +46,13 @@ test('formatNotificationPreview strips complete and truncated Markdown syntax', 
     ),
     'See Rust',
   );
+  assert.equal(
+    formatNotificationPreview(
+      'See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)/edit',
+    ),
+    'See Rust',
+  );
+  assert.equal(formatNotificationPreview('[![](https://img.png)](https://example.com)'), null);
   assert.equal(formatNotificationPreview('![](https://example.com/img.png'), null);
   assert.equal(formatNotificationPreview('查看 ![](https://example.com/img.png'), '查看');
   assert.equal(
@@ -56,9 +63,23 @@ test('formatNotificationPreview strips complete and truncated Markdown syntax', 
   assert.equal(formatNotificationPreview('```ts:app.ts const x = 1;'), 'const x = 1;');
   assert.equal(formatNotificationPreview('```ts\nconst x = 1;\n```'), 'const x = 1;');
   assert.equal(
+    formatNotificationPreview('```foo``` is a literal code span\n**bold** second line'),
+    'foo is a literal code span bold second line',
+  );
+  assert.equal(formatNotificationPreview('> ## Heading\n> > Nested quote'), 'Heading Nested quote');
+  assert.equal(
     formatNotificationPreview('***紧急*** 和 ~~旧方案 和 `未闭合代码'),
     '紧急 和 旧方案 和 未闭合代码',
   );
+});
+
+test('formatNotificationPreview stays linear on pathological unclosed links', () => {
+  const start = performance.now();
+  const a = formatNotificationPreview('[a](('.repeat(800), 40);
+  const b = formatNotificationPreview('![a](x'.repeat(680), 40);
+  const elapsed = performance.now() - start;
+  assert.ok(a && b);
+  assert.ok(elapsed < 250, `Expected linear-time parsing, took ${elapsed.toFixed(1)}ms`);
 });
 
 test('formatNotificationPreview preserves technical tokens, code spans, and identifiers', () => {

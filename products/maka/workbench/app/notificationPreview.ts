@@ -17,13 +17,18 @@
  * under the License.
  */
 
+import { closesFence, openingFence } from '../../../../plugins/shared/markdownFence.ts';
 import { markdownToPlainText } from './messageExport.ts';
 
 export const MAX_NOTIFICATION_PREVIEW_CHARS = 160;
 
-const URL_WITH_BALANCED_PARENS = '(?:\\([^)\\n]*\\)|[^)\\n])*';
+const URL_WITH_BALANCED_PARENS = '(?:\\([^()\\n]*\\)|[^()\\n])*';
 const IMAGE_RE = new RegExp(`!\\[([^\\]]*)\\]\\(${URL_WITH_BALANCED_PARENS}\\)`, 'g');
-const LINK_RE = new RegExp(`\\[([^\\]]+)\\]\\(${URL_WITH_BALANCED_PARENS}\\)`, 'g');
+const LINK_RE = new RegExp(`\\[([^\\]]*)\\]\\(${URL_WITH_BALANCED_PARENS}\\)`, 'g');
+const TRUNCATED_LINK_RE = new RegExp(
+  `!?\\[([^\\]]*)\\]\\(${URL_WITH_BALANCED_PARENS}(?:\\([^)\\n]*)?$`,
+  'g',
+);
 
 function truncatePreview(text: string, maxChars: number): string | null {
   if (maxChars <= 0) return null;
@@ -129,23 +134,19 @@ export function formatNotificationPreview(
     // Stash multiline fenced code block bodies so fence content survives verbatim.
     const lines = text.split('\n');
     const kept: string[] = [];
-    let fenceChar: '`' | '~' | null = null;
-    let fenceLen = 0;
+    let fence: string | null = null;
     for (const line of lines) {
-      if (fenceChar) {
-        const closing = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/);
-        if (closing && closing[1]![0] === fenceChar && closing[1]!.length >= fenceLen) {
-          fenceChar = null;
-          fenceLen = 0;
+      if (fence !== null) {
+        if (closesFence(line, fence)) {
+          fence = null;
         } else if (line.trim()) {
           kept.push(stash(line.trim()));
         }
         continue;
       }
-      const opening = line.match(/^ {0,3}(`{3,}|~{3,})/);
-      if (opening) {
-        fenceChar = opening[1]![0] as '`' | '~';
-        fenceLen = opening[1]!.length;
+      const marker = openingFence(line);
+      if (marker !== null) {
+        fence = marker;
         continue;
       }
       kept.push(line);
@@ -174,14 +175,14 @@ export function formatNotificationPreview(
   text = text
     .replace(IMAGE_RE, (_m, alt: string) => alt.trim())
     .replace(LINK_RE, (_m, label: string) => label.trim())
-    .replace(/!?\[([^\]]*)\]\([^)\n]*$/g, (_m, label: string) => label.trim());
+    .replace(TRUNCATED_LINK_RE, (_m, label: string) => label.trim());
 
   text = markdownToPlainText(text);
 
   // Strip dangling/unclosed Markdown markers that survive backend truncation.
   text = text
-    // Leading heading or blockquote markers surviving a single-line collapse.
-    .replace(/^(?:#{1,6}(?:\s+|$)|>\s*)+/, '')
+    // Leading heading or blockquote markers surviving a single-line collapse or nested quotes.
+    .replace(/^(?:#{1,6}(?:\s+|$)|>\s*)+/gm, '')
     // Unclosed bold/strikethrough delimiters (including spaceless CJK like `已修复**注意…`).
     .replace(/\*{2,3}|~~/g, '')
     // Unclosed double-underscore emphasis not attached to alphanumeric runs.
