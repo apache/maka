@@ -557,31 +557,17 @@ fn present_share(
     mtm: MainThreadMarker,
     file: Arc<StagedFile>,
     tx: oneshot::Sender<Result<(), JsError>>,
-    remaining_waits: u8,
+    allow_wait: bool,
 ) {
     let top = match find_presenter(mtm) {
         Ok(Presenter::Ready(top)) => top,
         Ok(Presenter::Dismissing { top, leaving }) => {
-            if remaining_waits == 0 {
-                let _ = tx.send(Err(error("Presentation in transition")));
-                return;
-            }
-            let pending = Rc::new(RefCell::new(Some((file, tx))));
-            let retry = |pending: &Rc<
-                RefCell<Option<(Arc<StagedFile>, oneshot::Sender<Result<(), JsError>>)>>,
-            >| {
-                let Some((file, tx)) = pending.borrow_mut().take() else {
-                    return;
-                };
-                DispatchQueue::main().exec_async(move || {
-                    let mtm = MainThreadMarker::new().expect("main queue");
-                    present_share(mtm, file, tx, remaining_waits - 1);
-                });
-            };
-            if let Some(coordinator) = leaving
-                .transitionCoordinator()
-                .or_else(|| top.transitionCoordinator())
+            if allow_wait
+                && let Some(coordinator) = leaving
+                    .transitionCoordinator()
+                    .or_else(|| top.transitionCoordinator())
             {
+                let pending = Rc::new(RefCell::new(Some((file, tx))));
                 let next = pending.clone();
                 let done = RcBlock::new(
                     move |_: NonNull<
@@ -592,15 +578,19 @@ fn present_share(
                         };
                         DispatchQueue::main().exec_async(move || {
                             let mtm = MainThreadMarker::new().expect("main queue");
-                            present_share(mtm, file, tx, remaining_waits - 1);
+                            present_share(mtm, file, tx, false);
                         });
                     },
                 );
                 if coordinator.animateAlongsideTransition_completion(None, Some(&done)) {
                     return;
                 }
+                if let Some((_, tx)) = pending.borrow_mut().take() {
+                    let _ = tx.send(Err(error("Presentation in transition")));
+                }
+                return;
             }
-            retry(&pending);
+            let _ = tx.send(Err(error("Presentation in transition")));
             return;
         }
         Err(err) => {
@@ -648,7 +638,7 @@ pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {
     let (tx, rx) = oneshot::channel();
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("main queue");
-        present_share(mtm, file, tx, 8);
+        present_share(mtm, file, tx, true);
     });
     rx.await.map_err(error)?
 }
