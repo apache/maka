@@ -646,7 +646,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -676,7 +676,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SLEEP.into(),
-                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action, after any SendUser, once nothing is left to do now. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
+                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action once nothing is left to do now: either after any SendUser, or with `reply` to publish your final messages and end the Turn in this step. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SleepInput))
                         .expect("sleep schema"),
                     output_schema: None,
@@ -1179,12 +1179,88 @@ struct DiscoveryDecision {
     reason: String,
 }
 
-/// `sleep` has no duration; an optional discovery decision settles with the Turn.
+/// `sleep` has no duration; an optional reply or discovery decision settles with the Turn.
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SleepInput {
-    /// Optionally record why a discovery was withheld while ending this Turn.
+    /// Optionally record why a discovery was withheld while ending this Turn, or
+    /// notify about it together with `reply`.
     discovery: Option<DiscoveryDecision>,
+    /// Optionally publish your final messages through the same durable outbox as
+    /// `SendUser`, then end the Turn in this step.
+    reply: Option<SleepReply>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SleepReply {
+    /// Idempotency key you choose for this reply; reuse it only to retry the same content.
+    #[schemars(length(min = 1))]
+    message_id: String,
+    /// One or more messages, shown to the user in order.
+    #[schemars(length(min = 1))]
+    messages: Vec<SendUserMessage>,
+}
+
+struct PreparedBotReply {
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    normalized_choices: Vec<Option<choices::NormalizedChoiceInput>>,
+    discovery: Option<DiscoveryDecision>,
+    fingerprint: String,
+}
+
+struct PublishedBotReply {
+    message_id: String,
+    count: u64,
+    duplicate: bool,
+}
+
+fn prepare_bot_reply(
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    discovery: Option<DiscoveryDecision>,
+    automation: bool,
+) -> Result<PreparedBotReply, ToolRejection> {
+    let message_id = message_id.trim().to_owned();
+    if message_id.is_empty() {
+        return Err(invalid("messageId must not be empty"));
+    }
+    if messages.is_empty() {
+        return Err(invalid("messages must not be empty"));
+    }
+    if messages.iter().any(|message| {
+        message.text.trim().is_empty()
+            && message.attachments.is_empty()
+            && message.choices.is_none()
+    }) {
+        return Err(invalid(
+            "every message needs non-empty text, at least one attachment, or choices",
+        ));
+    }
+    let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = messages
+        .iter()
+        .map(|message| {
+            message
+                .choices
+                .as_ref()
+                .map(choices::validate_and_normalize_choice)
+                .transpose()
+        })
+        .collect::<Result<_, _>>()
+        .map_err(invalid)?;
+    if automation && discovery.is_some() {
+        return Err(invalid("Discovery decisions require a live Bot turn"));
+    }
+    let fingerprint =
+        send_user_fingerprint(&messages, &normalized_choices, &discovery).map_err(invalid)?;
+    Ok(PreparedBotReply {
+        message_id,
+        messages,
+        normalized_choices,
+        discovery,
+        fingerprint,
+    })
 }
 
 impl ToolPreparer for Bot {
@@ -1289,6 +1365,19 @@ impl ToolPreparer for Bot {
             }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
+                let SleepInput { discovery, reply } = input;
+                let (reply, discovery) = match reply {
+                    Some(reply) => (
+                        Some(prepare_bot_reply(
+                            reply.message_id,
+                            reply.messages,
+                            discovery,
+                            context.execution.is_automation(),
+                        )?),
+                        None,
+                    ),
+                    None => (None, discovery),
+                };
                 owner
                     .check_bot_invocation(&context)
                     .await
@@ -1311,7 +1400,32 @@ impl ToolPreparer for Bot {
                                 "A message is about to reach you in this Turn. Read it and handle it before you sleep.".into(),
                             ));
                         }
-                        if let Some(decision) = input.discovery {
+                        if let Some(prepared) = reply {
+                            let published = owner
+                                .publish_bot_reply(context, prepared, SLEEP)
+                                .await?;
+                            let text = if published.duplicate {
+                                format!(
+                                    "Already sent: {} message(s) with messageId {}. Nothing was sent again. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count, published.message_id
+                                )
+                            } else {
+                                format!(
+                                    "Sent {} message(s) to the user. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count
+                                )
+                            };
+                            return Ok(ToolSuccess::projected(
+                                ToolOutput::Json(serde_json::json!({
+                                    "sleeping": true,
+                                    "messageId": published.message_id,
+                                    "count": published.count,
+                                    "duplicate": published.duplicate,
+                                })),
+                                DurableToolProjection::Text { text },
+                            ));
+                        }
+                        if let Some(decision) = discovery {
                             owner
                                 .record_discovery_decision(
                                     &context,
@@ -1332,42 +1446,12 @@ impl ToolPreparer for Bot {
                 .presented("maka.agent.Builtin@1/sleep".into()));
             }
             let input: SendUserInput = serde_json::from_value(input).map_err(invalid)?;
-            let message_id = input.message_id.trim().to_owned();
-            if message_id.is_empty() {
-                return Err(invalid("messageId must not be empty"));
-            }
-            if input.messages.is_empty() {
-                return Err(invalid("messages must not be empty"));
-            }
-            if input.messages.iter().any(|message| {
-                message.text.trim().is_empty()
-                    && message.attachments.is_empty()
-                    && message.choices.is_none()
-            }) {
-                return Err(invalid(
-                    "every message needs non-empty text, at least one attachment, or choices",
-                ));
-            }
-            let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = input
-                .messages
-                .iter()
-                .map(|message| {
-                    message
-                        .choices
-                        .as_ref()
-                        .map(choices::validate_and_normalize_choice)
-                        .transpose()
-                })
-                .collect::<Result<_, _>>()
-                .map_err(invalid)?;
-            let discovery = input.discovery;
-            if context.execution.is_automation() && discovery.is_some() {
-                return Err(invalid("Discovery decisions require a live Bot turn"));
-            }
-            let fingerprint =
-                send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
-                    .map_err(invalid)?;
-            let raw_messages = input.messages;
+            let prepared = prepare_bot_reply(
+                input.message_id,
+                input.messages,
+                input.discovery,
+                context.execution.is_automation(),
+            )?;
             // Checked here and again at execution: state can change in between.
             owner
                 .check_bot_invocation(&context)
@@ -1378,107 +1462,25 @@ impl ToolPreparer for Bot {
                     if cancellation.is_cancelled() {
                         return Err(ToolError::Failed("SendUser call cancelled".into()));
                     }
-                    let runs = owner.runs.lock().await;
-                    if runs.closing {
-                        return Err(ToolError::Failed("SendUser unavailable".into()));
-                    }
-                    let captured = owner.clone();
-                    let job = owner.workers.spawn(async move {
-                        captured
-                            .check_bot_invocation(&context)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let publication = if let Some(decision) = &discovery {
-                            if captured.bot.has_message(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)? {
-                                captured.bot.published_discovery(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)?
-                            } else {
-                                Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
-                            }
-                        } else { None };
-                        let proactive = context.execution.is_automation() || captured
-                            .is_proactive_bot_run(context.execution.run_id)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let appended = if let Some(count) = captured
-                            .bot
-                            .existing_call(&context.execution.session_id, &message_id, &fingerprint)
-                            .await?
-                        {
-                            Appended::Duplicate(count)
-                        } else {
-                            let at = now();
-                            let call_digest =
-                                call_key(&context.execution.session_id, &message_id);
-                            let mut recorded = Vec::with_capacity(raw_messages.len());
-                            let mut pending_copies = Vec::new();
-                            for (msg_index, (msg, choice)) in raw_messages
-                                .iter()
-                                .zip(normalized_choices.iter())
-                                .enumerate()
-                            {
-                                let (attachments, copies) = captured
-                                    .prepare_bot_outbox_attachments(
-                                        &context.execution.session_id,
-                                        &msg.attachments,
-                                        &call_digest,
-                                        msg_index,
-                                        at,
-                                    )
-                                    .await
-                                    .map_err(ToolError::Failed)?;
-                                pending_copies.extend(copies);
-                                recorded.push(RecordedBotMessage {
-                                    text: msg.text.clone(),
-                                    attachments,
-                                    choices: choice.clone(),
-                                });
-                            }
-                            let writer = captured
-                                .store
-                                .data_writer()
-                                .map_err(|e| ToolError::Failed(e.to_string()))?;
-                            captured
-                                .bot
-                                .append(
-                                    writer,
-                                    captured.durable.artifacts(),
-                                    pending_copies,
-                                    &context.execution.session_id,
-                                    &context.execution.turn_id,
-                                    proactive,
-                                    &message_id,
-                                    &fingerprint,
-                                    recorded,
-                                    at as i64,
-                                    publication,
-                                )
-                                .await?
-                        };
-                        let (count, duplicate) = match appended {
-                            Appended::Recorded(count) => (count, false),
-                            Appended::Duplicate(count) => (count, true),
-                        };
-                        if let Some(decision) = discovery {
-                            captured.record_discovery_decision(&context, &decision.record, &decision.reason, Some(&message_id)).await
-                                .map_err(|error| ToolError::OutcomeUnknown(format!("SendUser was recorded; discovery decision acknowledgement failed: {error}")))?;
-                        }
-                        let text = if duplicate {
-                            format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again.")
-                        } else {
-                            format!("Sent {count} message(s) to the user.")
-                        };
-                        Ok(ToolSuccess::projected(
-                            ToolOutput::Json(serde_json::json!({
-                                "messageId": message_id,
-                                "count": count,
-                                "duplicate": duplicate,
-                            })),
-                            DurableToolProjection::Text { text },
-                        ))
-                    });
-                    drop(runs);
-                    job.await
-                        .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+                    let published = owner
+                        .publish_bot_reply(context, prepared, SEND_USER)
+                        .await?;
+                    let text = if published.duplicate {
+                        format!(
+                            "Already sent: {} message(s) with messageId {}. Nothing was sent again.",
+                            published.count, published.message_id
+                        )
+                    } else {
+                        format!("Sent {} message(s) to the user.", published.count)
+                    };
+                    Ok(ToolSuccess::projected(
+                        ToolOutput::Json(serde_json::json!({
+                            "messageId": published.message_id,
+                            "count": published.count,
+                            "duplicate": published.duplicate,
+                        })),
+                        DurableToolProjection::Text { text },
+                    ))
                 })
             })
             .presented("maka.agent.Builtin@1/SendUser".into()))
@@ -1487,6 +1489,144 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
+    async fn publish_bot_reply(
+        self: &Arc<Self>,
+        context: ToolCallContext,
+        reply: PreparedBotReply,
+        tool: &'static str,
+    ) -> Result<PublishedBotReply, ToolError> {
+        let runs = self.runs.lock().await;
+        if runs.closing {
+            return Err(ToolError::Failed(format!("{tool} unavailable")));
+        }
+        let captured = self.clone();
+        let job = self.workers.spawn(async move {
+            let PreparedBotReply {
+                message_id,
+                messages: raw_messages,
+                normalized_choices,
+                discovery,
+                fingerprint,
+            } = reply;
+            captured
+                .check_bot_invocation(&context)
+                .await
+                .map_err(ToolError::Failed)?;
+            let publication = if let Some(decision) = &discovery {
+                if captured
+                    .bot
+                    .has_message(&context.execution.session_id, &message_id)
+                    .await
+                    .map_err(ToolError::Failed)?
+                {
+                    captured
+                        .bot
+                        .published_discovery(&context.execution.session_id, &message_id)
+                        .await
+                        .map_err(ToolError::Failed)?
+                } else {
+                    Some(
+                        captured
+                            .validate_discovery_decision(
+                                &context,
+                                &decision.record,
+                                &decision.reason,
+                            )
+                            .await?,
+                    )
+                }
+            } else {
+                None
+            };
+            let proactive = context.execution.is_automation()
+                || captured
+                    .is_proactive_bot_run(context.execution.run_id)
+                    .await
+                    .map_err(ToolError::Failed)?;
+            let appended = if let Some(count) = captured
+                .bot
+                .existing_call(&context.execution.session_id, &message_id, &fingerprint)
+                .await?
+            {
+                Appended::Duplicate(count)
+            } else {
+                let at = now();
+                let call_digest = call_key(&context.execution.session_id, &message_id);
+                let mut recorded = Vec::with_capacity(raw_messages.len());
+                let mut pending_copies = Vec::new();
+                for (msg_index, (msg, choice)) in raw_messages
+                    .iter()
+                    .zip(normalized_choices.iter())
+                    .enumerate()
+                {
+                    let (attachments, copies) = captured
+                        .prepare_bot_outbox_attachments(
+                            &context.execution.session_id,
+                            &msg.attachments,
+                            &call_digest,
+                            msg_index,
+                            at,
+                        )
+                        .await
+                        .map_err(ToolError::Failed)?;
+                    pending_copies.extend(copies);
+                    recorded.push(RecordedBotMessage {
+                        text: msg.text.clone(),
+                        attachments,
+                        choices: choice.clone(),
+                    });
+                }
+                let writer = captured
+                    .store
+                    .data_writer()
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
+                captured
+                    .bot
+                    .append(
+                        writer,
+                        captured.durable.artifacts(),
+                        pending_copies,
+                        &context.execution.session_id,
+                        &context.execution.turn_id,
+                        proactive,
+                        &message_id,
+                        &fingerprint,
+                        recorded,
+                        at as i64,
+                        publication,
+                    )
+                    .await?
+            };
+            let (count, duplicate) = match appended {
+                Appended::Recorded(count) => (count, false),
+                Appended::Duplicate(count) => (count, true),
+            };
+            if let Some(decision) = discovery {
+                captured
+                    .record_discovery_decision(
+                        &context,
+                        &decision.record,
+                        &decision.reason,
+                        Some(&message_id),
+                    )
+                    .await
+                    .map_err(|error| {
+                        ToolError::OutcomeUnknown(format!(
+                            "{tool} was recorded; discovery decision acknowledgement failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(PublishedBotReply {
+                message_id,
+                count,
+                duplicate,
+            })
+        });
+        drop(runs);
+        job.await
+            .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+    }
+
     pub(super) async fn is_proactive_bot_run(
         &self,
         run: maka_agent_facts::durable::RunId,
@@ -2283,7 +2423,7 @@ mod prompt_tests {
         for language in Language::all() {
             let prompt = bot_prompt(language, &full, None);
             let minimal = bot_prompt(language, &[], None);
-            for name in ["Baka", "Maka", SEND_USER, SLEEP] {
+            for name in ["Baka", "Maka", SEND_USER, SLEEP, "reply"] {
                 assert!(
                     prompt.contains(name) && minimal.contains(name),
                     "{language:?}: {name}"
@@ -2342,7 +2482,11 @@ mod prompt_tests {
         assert!(create.contains("其余输出都是内部过程。当前无事可做时"));
         assert!(!create.contains("SessionSend"));
         let send = bot_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
-        assert!(send.contains("；房间里的交流通过 SessionSend 回复，不要用 SendUser。"));
+        assert!(
+            send.contains(
+                "；房间里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
+            )
+        );
         for prompt in [create, send] {
             assert!(prompt.contains("当前也无法委派"));
             assert!(!prompt.contains("worker"));
@@ -3815,6 +3959,43 @@ mod prompt_tests {
         );
     }
 
+    #[test]
+    fn sleep_reply_validates_like_send_user_and_keeps_the_same_fingerprint() {
+        let text = |value: &str| SendUserMessage {
+            text: value.into(),
+            attachments: Vec::new(),
+            choices: None,
+        };
+        let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
+            .expect("valid sleep reply");
+        assert_eq!(prepared.message_id, "result-1");
+        assert_eq!(
+            prepared.fingerprint,
+            send_user_fingerprint(&[text("Hello")], &[None], &None).expect("SendUser fp")
+        );
+        assert!(prepare_bot_reply("  ".into(), vec![text("Hello")], None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), Vec::new(), None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), vec![text("  ")], None, false).is_err());
+        let discovery = Some(DiscoveryDecision {
+            record: "record-1".into(),
+            reason: "test".into(),
+        });
+        assert!(
+            prepare_bot_reply("result-1".into(), vec![text("Hello")], discovery, true).is_err()
+        );
+        let input: SleepInput = serde_json::from_value(serde_json::json!({
+            "reply": {"messageId": "final", "messages": [{"text": "Hello."}]}
+        }))
+        .expect("sleep reply input");
+        assert!(input.reply.is_some() && input.discovery.is_none());
+        assert!(
+            serde_json::from_value::<SleepInput>(serde_json::json!({
+                "reply": {"messageId": "final", "messages": [{"text": "Hello."}], "extra": true}
+            }))
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn bot_and_settings_tool_descriptions_own_their_contracts() {
         let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
@@ -3837,6 +4018,26 @@ mod prompt_tests {
             dismiss.definition.description.contains("SendUser"),
             "{}",
             dismiss.definition.description
+        );
+        let sleep = defs
+            .iter()
+            .find(|t| t.definition.name == SLEEP)
+            .expect("sleep registered");
+        assert!(
+            sleep.definition.description.contains("`reply`"),
+            "{}",
+            sleep.definition.description
+        );
+        assert_eq!(sleep.nesting, ToolNesting::DirectOnly);
+        assert_eq!(sleep.semantics, ToolSemantics::FinishTurn);
+        assert!(
+            sleep.definition.input_schema["properties"]["reply"].is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messageId"]
+                    .is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messages"]
+                    .is_object(),
+            "{}",
+            sleep.definition.input_schema
         );
 
         let settings_defs = settings_tools::declarations();
