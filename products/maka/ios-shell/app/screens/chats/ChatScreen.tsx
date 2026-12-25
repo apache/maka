@@ -138,7 +138,7 @@ import {
   type SideDraftSource,
   type SideDraftRequest,
 } from '../../state/sideQuestions';
-import { motion, spacing, type } from '../../theme/tokens';
+import { increaseContrast, motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
   ActionButton,
@@ -1230,7 +1230,8 @@ export function ChatScreen(
   const shareWorkspaceFile = async (path: string, expectedVersion?: string) => {
     const epoch = generation();
     if (epoch === undefined) return showToast(tr('Computer is offline'));
-    if (!props.active() || exporting()) return;
+    if (!props.active()) return;
+    if (exporting()) return showToast(tr('Wait for the current download to finish.'));
     const name = path.split('/').at(-1)!;
     const progress = signal(0);
     const job = { name, progress };
@@ -4720,12 +4721,55 @@ export function ChatScreen(
             </If>
             <If when={exporting()}>
               {(job) => (
-                <BannerNotice
-                  title={job().name}
-                  detail={tr('Loading…') + ' ' + job().progress() + '%'}
-                  actionLabel={tr('Cancel')}
-                  onAction={cancelExport}
-                />
+                <View
+                  testID="chat-export-progress"
+                  role="status"
+                  style={{
+                    backgroundColor: token('surface-elevated'),
+                    borderColor: token('border'),
+                    borderWidth: increaseContrast() ? 1 : spacing.hairline,
+                    borderRadius: spacing.panelRadius,
+                    borderCurve: 'continuous',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 12,
+                    paddingLeft: 14,
+                    paddingRight: 8,
+                    paddingVertical: 8,
+                  }}
+                >
+                  <View style={{ width: 24, alignItems: 'center', justifyContent: 'center' }}>
+                    <Icon name="file" size={18} color={token('primary')} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text
+                      style={{
+                        ...type.subheadlineMedium,
+                        color: token('foreground'),
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {job().name}
+                    </Text>
+                    <Text
+                      style={{
+                        ...type.footnote,
+                        color: token('muted-foreground'),
+                      }}
+                    >
+                      {tr('Loading…') + ' ' + job().progress() + '%'}
+                    </Text>
+                  </View>
+                  <ActionButton
+                    title={tr('Cancel')}
+                    variant="quiet"
+                    compact
+                    pill
+                    minHeight={spacing.rowMinHeight}
+                    onPress={cancelExport}
+                  />
+                </View>
               )}
             </If>
             <If when={showJumps()}>
@@ -5491,6 +5535,7 @@ export function ChatScreen(
           <AttachmentPreviewModal
             preview={attachmentPreview}
             onShareFile={shareWorkspaceFile}
+            exporting={exporting() !== null}
             draftAction={imageDraftAction()}
             markup={markupAction()}
             onRemove={

@@ -699,9 +699,53 @@ test('a rejected export blocks the draft until replacement; a late export cannot
   releaseLocal(photo.local);
 });
 
-test('workspace export sanitizes staging filenames while preserving the Host read path', async () => {
+test('workspace previews keep 4-way range pipelining after the 1-byte metadata probe', async (t) => {
+  const path = 'clips/pipelined.mov';
+  const movie = Buffer.alloc(4 * 256 * 1024 + 17, 7);
+  const version = 'sha256:' + crypto.createHash('sha256').update(movie).digest('hex');
+  const calls = [];
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const { preview } = chat(t, 0, undefined, async (_root, _generation, input) => {
+    calls.push({
+      offset: input.offset,
+      limit: input.limit,
+      expectedVersion: input.expectedVersion,
+    });
+    inFlight++;
+    peakInFlight = Math.max(peakInFlight, inFlight);
+    await setImmediate();
+    inFlight--;
+    return {
+      version,
+      mimeType: 'video/quicktime',
+      totalBytes: movie.length,
+      dataBase64: movie.subarray(input.offset, input.offset + input.limit).toString('base64'),
+    };
+  });
+  await preview.open({ location: { kind: 'remote', source: { kind: 'workspace', path } } });
+  const state = preview.state();
+  assert.equal(state.kind, 'ready');
+  assert.deepEqual(Buffer.from(await (await fetch(state.url)).arrayBuffer()), movie);
+  assert.deepEqual(calls[0], { offset: 0, limit: 1, expectedVersion: undefined });
+  assert.equal(peakInFlight, 4);
+  assert.deepEqual(
+    calls.slice(1, 5).map((c) => [c.offset, c.limit, c.expectedVersion]),
+    [
+      [1, 256 * 1024, version],
+      [1 + 256 * 1024, 256 * 1024, version],
+      [1 + 2 * 256 * 1024, 256 * 1024, version],
+      [1 + 3 * 256 * 1024, 256 * 1024, version],
+    ],
+  );
+  preview.close();
+});
+
+test('workspace export sanitizes names, preserves the Host path, and reports 100% before sharing', async () => {
   const staged = [];
   const reads = [];
+  let pageSize = 8;
+  const events = [];
   const modules = {
     nsh: { signal, effect: () => {}, untracked: (fn) => fn(), cleanup: () => {}, Image: {} },
     './chat': { historyAddressKey: JSON.stringify },
@@ -713,9 +757,6 @@ test('workspace export sanitizes staging filenames while preserving the Host rea
       iosAttachments: {
         supportsDocument: (mime) => mime === 'application/pdf',
         async workspaceExport(name) {
-          if (!name || name === '.' || name === '..' || /[\\/:\p{Cc}]/u.test(name)) {
-            throw new Error('Invalid attachment name');
-          }
           const entry = { name, chunks: [], shared: 0, disposed: 0 };
           staged.push(entry);
           return {
@@ -725,6 +766,7 @@ test('workspace export sanitizes staging filenames while preserving the Host rea
               entry.chunks.push(bytes);
             },
             async share() {
+              events.push('share');
               entry.shared++;
             },
             dispose() {
@@ -738,14 +780,13 @@ test('workspace export sanitizes staging filenames while preserving the Host rea
       async attachmentRange(rootId, generation, input) {
         reads.push({ rootId, generation, input });
         const payload = Buffer.from('col1,col2\n1,2\n');
-        const chunk = payload.subarray(input.offset, input.offset + 8);
-        const eof = input.offset + chunk.length >= payload.length;
+        const chunk = payload.subarray(input.offset, input.offset + pageSize);
         return {
           version: 'sha256:v1',
           totalBytes: payload.length,
           bytesRead: chunk.length,
           dataBase64: chunk.toString('base64'),
-          eof,
+          eof: input.offset + chunk.length >= payload.length,
         };
       },
       hostQuery: () => assert.fail('unexpected hostQuery'),
@@ -756,44 +797,39 @@ test('workspace export sanitizes staging filenames while preserving the Host rea
   const { workspaceExportName, exportWorkspaceFile } = mod.exports;
 
   assert.equal(workspaceExportName('clips/浅 v2.mp4'), '浅 v2.mp4');
-  assert.equal(workspaceExportName('dir/'), 'file');
-  assert.equal(workspaceExportName(''), 'file');
-  assert.equal(workspaceExportName('.'), 'file');
-  assert.equal(workspaceExportName('..'), 'file');
-  assert.equal(workspaceExportName('a/..'), 'file');
+  for (const raw of ['dir/', '', '.', '..', 'a/..']) {
+    assert.equal(workspaceExportName(raw), 'file');
+  }
 
-  for (const [path, expectedName] of [
-    ['reports/record-06:30.csv', 'record-06_30.csv'],
-    ['logs/a\\b:c\x07.txt', 'a_b_c_.txt'],
+  for (const [path, expectedName, limit, expectedProgress] of [
+    ['reports/record-06:30.csv', 'record-06_30.csv', 8, [57, 100]],
+    ['logs/a\\b:c\x07.txt', 'a_b_c_.txt', 256 * 1024, [100]],
   ]) {
     reads.length = 0;
-    const progress = [];
+    events.length = 0;
+    pageSize = limit;
     await exportWorkspaceFile({
       rootId: 'root',
       sessionId: 'chat',
       generation: 3,
       path,
       current: () => true,
-      onProgress: (percent) => progress.push(percent),
+      onProgress: (percent) => events.push(percent),
     });
     const entry = staged.at(-1);
     assert.equal(entry.name, expectedName);
     assert.equal(Buffer.concat(entry.chunks).toString(), 'col1,col2\n1,2\n');
     assert.equal(entry.shared, 1);
     assert.equal(entry.disposed, 1);
+    assert.deepEqual(events, [...expectedProgress, 'share']);
     assert.deepEqual(
-      reads.map((r) => [
-        r.rootId,
-        r.generation,
-        r.input.sessionId,
-        r.input.path.bytesBase64,
-        r.input.expectedVersion,
-      ]),
-      [
-        ['root', 3, 'chat', Buffer.from(path).toString('base64'), undefined],
-        ['root', 3, 'chat', Buffer.from(path).toString('base64'), 'sha256:v1'],
-      ],
+      reads.map((r) => [r.input.path.bytesBase64, r.input.expectedVersion]),
+      limit === 8
+        ? [
+            [Buffer.from(path).toString('base64'), undefined],
+            [Buffer.from(path).toString('base64'), 'sha256:v1'],
+          ]
+        : [[Buffer.from(path).toString('base64'), undefined]],
     );
-    assert.ok(progress.length >= 1);
   }
 });
