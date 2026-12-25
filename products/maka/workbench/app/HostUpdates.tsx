@@ -18,7 +18,7 @@
  */
 
 import { Scroll, Text, effect, signal } from 'nsh';
-import { DialogClose, DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
   SettingsButton,
@@ -124,14 +124,12 @@ export function HostUpdates({
       operation.set(null);
     }
   };
-  const modal = useModalOpen(close);
   const refresh = () => {
-    if (modal.open()) void run({ kind: 'status' });
+    void run({ kind: 'status' });
   };
   const cancel = () => {
-    if (!modal.open()) return;
     if (confirming()) confirming.set(null);
-    else modal.dismiss();
+    else close();
   };
   effect(() => {
     if (busy() || !pending()) return;
@@ -155,20 +153,18 @@ export function HostUpdates({
   };
   return (
     <ModalDialog
-      open={modal.open()}
       size="form"
       dismissOnBackdrop={!confirming()}
       accessibilityLabel={tr('Update {name}', { name: name })}
       onOpen={refresh}
       onCancel={cancel}
-      onClose={modal.onClose}
     >
       <DialogHeader
         title={name}
         detail={rootId.slice(0, 8) + '…' + rootId.slice(-4)}
         trailing={
           <If when={!confirming()}>
-            <DialogClose onPress={modal.dismiss} />
+            <DialogClose onPress={close} />
           </If>
         }
       />
@@ -203,9 +199,8 @@ export function HostUpdates({
                 <SettingsSwitch
                   label={tr('Automatically install nightly updates')}
                   checked={current().policy === 'nightly'}
-                  disabled={!modal.open() || busy() || pending()}
+                  disabled={busy() || pending()}
                   onPress={() => {
-                    if (!modal.open()) return;
                     void run({
                       kind: 'setPolicy',
                       target: current().target,
@@ -223,9 +218,8 @@ export function HostUpdates({
                         <SettingsButton
                           label={tr('Update')}
                           tone="primary"
-                          disabled={!modal.open() || busy()}
+                          disabled={busy()}
                           onPress={() => {
-                            if (!modal.open()) return;
                             confirming.set({
                               kind: 'apply',
                               target: current().target,
@@ -257,11 +251,7 @@ export function HostUpdates({
       </Scroll>
       <DialogFooter>
         <If when={!confirming()}>
-          <SettingsButton
-            label={tr('Refresh')}
-            disabled={!modal.open() || busy()}
-            onPress={refresh}
-          />
+          <SettingsButton label={tr('Refresh')} disabled={busy()} onPress={refresh} />
           <If when={status()}>
             {(current) => (
               <If
@@ -269,19 +259,15 @@ export function HostUpdates({
                 else={
                   <SettingsButton
                     label={tr('Check for updates')}
-                    disabled={!modal.open() || busy() || pending()}
-                    onPress={() => {
-                      if (modal.open()) void run({ kind: 'check' });
-                    }}
+                    disabled={busy() || pending()}
+                    onPress={() => void run({ kind: 'check' })}
                   />
                 }
               >
                 <SettingsButton
                   label={tr('Cancel update')}
-                  disabled={!modal.open() || busy()}
-                  onPress={() => {
-                    if (modal.open()) void run({ kind: 'cancel', target: current().target });
-                  }}
+                  disabled={busy()}
+                  onPress={() => void run({ kind: 'cancel', target: current().target })}
                 />
               </If>
             )}
@@ -290,19 +276,12 @@ export function HostUpdates({
         <If when={confirming()}>
           {(request) => (
             <>
-              <SettingsButton
-                label={tr('Cancel')}
-                tone="quiet"
-                disabled={!modal.open()}
-                onPress={cancel}
-              />
+              <SettingsButton label={tr('Cancel')} tone="quiet" onPress={cancel} />
               <SettingsButton
                 label={request().whenIdle ? tr('Update when idle') : tr('Update now')}
                 tone={request().whenIdle ? 'primary' : 'danger'}
-                disabled={!modal.open() || busy()}
-                onPress={() => {
-                  if (modal.open()) void run(request());
-                }}
+                disabled={busy()}
+                onPress={() => void run(request())}
               />
             </>
           )}

@@ -132,9 +132,9 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
     })
     .unwrap();
 
-    // At 600px container width (20px horizontal padding -> 560px body, ~539px list item).
+    // At 600px container width (20px horizontal padding -> 560px body, 4px list paddingLeft -> ~535px list item).
     let list_block = image_bounds(&app, "block-in-list");
-    assert_approx(list_block, (539.0, 359.0), "block-in-list");
+    assert_approx(list_block, (535.0, 357.0), "block-in-list");
     assert_approx(
         image_bounds(&app, "inline-in-list"),
         list_block,
@@ -183,7 +183,7 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
     })
     .unwrap();
     let narrow_list = image_bounds(&app, "block-in-list");
-    assert_approx(narrow_list, (339.0, 226.0), "narrow block-in-list");
+    assert_approx(narrow_list, (335.0, 223.0), "narrow block-in-list");
     assert_approx(
         image_bounds(&app, "inline-in-list"),
         narrow_list,

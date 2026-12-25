@@ -28,7 +28,7 @@ import {
   windowSize,
   type ListRef,
 } from 'nsh';
-import { DialogClose, DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import type { CatalogModelReference } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ModelAction, ModelSettingsOwner } from './settings';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/index.js';
@@ -118,12 +118,11 @@ function CatalogModelPicker(props: {
   let generation = 0;
   let list: ListRef | undefined;
   const searchFocused = signal(false);
-  const modal = useModalOpen(props.close);
   effect(() => {
     if (!searchFocused()) return;
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
-    cleanup(keymap.bind('escape', modal.dismiss, { when: 'always' }));
+    cleanup(keymap.bind('escape', props.close, { when: 'always' }));
   });
   cleanup(() => {
     alive = false;
@@ -154,9 +153,9 @@ function CatalogModelPicker(props: {
     }
   };
   const choose = (reference: CatalogModelReference) => {
-    if (!alive || !modal.open() || props.settings.busy()) return;
+    if (!alive || props.settings.busy()) return;
     props.settings.chooseCatalogModel({ ...props.request, reference });
-    modal.dismiss();
+    props.close();
   };
   const move = (delta: number) => {
     if (models().length === 0) return;
@@ -167,16 +166,14 @@ function CatalogModelPicker(props: {
   void search('');
   return (
     <ModalDialog
-      open={modal.open()}
       size="form"
       height={windowSize().height * 0.75}
       dismissOnBackdrop
-      onCancel={modal.dismiss}
-      onClose={modal.onClose}
+      onCancel={props.close}
     >
       <DialogHeader
         title={tr('Associate catalog model')}
-        trailing={<DialogClose onPress={modal.dismiss} />}
+        trailing={<DialogClose onPress={props.close} />}
       />
       <SettingsSearch
         label={tr('Search catalog models')}
