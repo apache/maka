@@ -2304,9 +2304,11 @@ export function ChatScreen(
     const range = suggestions.caret();
     return range && validSelection(text, range) ? roomMentionAt(text, range) : null;
   });
+  const dismissedMention = signal<ReturnType<typeof roomMentionAt>>(null);
   const mentionChoices = computed(() => {
-    const query = mention()?.query.toLowerCase();
-    if (query == null) return [];
+    const current = mention();
+    if (!current || current === dismissedMention()) return [];
+    const query = current.query.toLowerCase();
     const roster = members();
     return [...roster.values()].filter(
       (member) =>
@@ -3087,26 +3089,31 @@ export function ChatScreen(
             },
           ],
   }));
-  const searchKeyScope = (focused: boolean) =>
+  const composerKeyScope = (focused: boolean) =>
     chatSearchKeyScope({
       unobstructed:
         chatUnobstructed() &&
         !computer() &&
         !dictation.active() &&
         !composing() &&
-        !suggestions.visible() &&
-        !mentionChoices().length,
+        !suggestions.visible(),
       covered: props.covered,
       room: ctrl.isRoom()
         ? { pluginSpaceActive: roomSpace.pluginSpaceActive(), spacesOpen: roomSpace.spacesOpen() }
         : undefined,
       focused,
     });
+  const searchKeyScope = (focused: boolean) =>
+    mentionChoices().length ? undefined : composerKeyScope(focused);
   effect(() => {
     if (props.pendingSide || searching()) return;
     const editing = suggestions.focused();
-    const when = searchKeyScope(editing);
+    const when = composerKeyScope(editing);
     if (!when) return;
+    if (mentionChoices().length) {
+      const current = mention();
+      return keymap.bind('escape', () => dismissedMention.set(current), { when: 'always' });
+    }
     cleanup(
       keymap.bind('mod+f', () => selectNavigationAction('search'), {
         when,

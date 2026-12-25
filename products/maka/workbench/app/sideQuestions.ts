@@ -18,7 +18,7 @@
  */
 
 import type { AgentSession, HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameHistoryRow, type Row } from './history';
+import { sameHistoryRow } from './history';
 import { tr } from './locale';
 
 /** A side question to underline in the reply it was asked beside. */
@@ -70,22 +70,4 @@ export function sideQuestionsAt<T extends Pick<AgentSession, 'branch'>>(
     .reverse();
 }
 
-export function hasSettledSideAnswer(
-  rows: readonly Pick<Row, 'role' | 'field' | 'tool' | 'work' | 'sourceCitation' | 'position'>[],
-): boolean {
-  for (let i = rows.length - 1; i >= 0; i--) {
-    const row = rows[i];
-    if (row.position?.kind === 'snapshot' || row.position?.kind === 'imported') continue;
-    if (row.role === 'user') return false;
-    if (
-      row.role === 'assistant' &&
-      row.field === 'body' &&
-      !row.tool &&
-      !row.work &&
-      !row.sourceCitation
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+export { hasSettledSideAnswer } from './sideQuestionAnchors.ts';

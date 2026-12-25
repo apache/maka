@@ -157,6 +157,8 @@ export const suites = {
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'plugins/shared/userMessagePreview.ts',
+          'products/maka/workbench/app/agentLoader.ts',
+          'products/maka/workbench/app/botChoicesCore.ts',
           'products/maka/workbench/app/composerCommands.ts',
           'products/maka/workbench/app/history.ts',
           'products/maka/workbench/app/messageExportSelectionCore.ts',
@@ -167,6 +169,7 @@ export const suites = {
           'products/maka/workbench/app/scopedRoots.ts',
           'products/maka/workbench/app/skillMessageCore.ts',
           'products/maka/workbench/app/skillTokenText.ts',
+          'products/maka/workbench/app/streamPacing.ts',
           'products/maka/workbench/app/timelineMarksCore.ts',
         ],
         packages: ['maka-ios-shell'],
@@ -531,12 +534,25 @@ export const suites = {
       ].join(' | ') +
       ')',
   },
+  'harness-bench': {
+    workspace: 'root',
+    packages: ['maka-mock-ai'],
+    extraInputs: ['tools/harness-bench'],
+  },
 };
 
 export const workers = [
   {
     id: 'linux-checks',
-    suites: ['contracts', 'product', 'native-build', 'native', 'linux-desktop', 'bridge'],
+    suites: [
+      'contracts',
+      'product',
+      'native-build',
+      'native',
+      'linux-desktop',
+      'bridge',
+      'harness-bench',
+    ],
     runner: 'ubuntu-latest',
     workspace: 'root',
     dependencies: 'headless',

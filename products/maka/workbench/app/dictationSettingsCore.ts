@@ -787,6 +787,9 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   };
 }
 
+export const supportsDictationOnPlatform = (os: string, idiom: string): boolean =>
+  (os === 'macos' || os === 'windows') && idiom !== 'terminal';
+
 export function protocolSupportsModelAndHints(
   protocol: DictationProtocol | null | undefined,
 ): boolean {

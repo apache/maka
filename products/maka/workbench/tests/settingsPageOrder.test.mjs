@@ -19,16 +19,30 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
+import {
+  DEFAULT_SETTINGS_PAGE_ORDER,
+  groupSettingsPages,
+  sortSettingsPages,
+} from '../app/settingsPageOrder.ts';
 
-const { DEFAULT_SETTINGS_PAGE_ORDER, groupSettingsPages, sortSettingsPages } = await import(
-  '../app/settingsPageOrder.ts'
-);
-const { quickToolsSettings } = await import(
-  '../../../../packages/plugin-sdk/src/workbench-views.ts'
-);
-const { default: settingsPackage } = await import(
-  '../../../../plugins/settings/settings/package.ts'
+const bundled = await esbuild.build({
+  stdin: {
+    contents: [
+      "export { quickToolsSettings } from './packages/plugin-sdk/src/workbench-views.ts';",
+      "export { default as settingsPackage } from './plugins/settings/settings/package.ts';",
+    ].join('\n'),
+    resolveDir: fileURLToPath(new URL('../../../..', import.meta.url)),
+    loader: 'ts',
+  },
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'node',
+});
+const { quickToolsSettings, settingsPackage } = await import(
+  `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].contents).toString('base64')}`
 );
 
 const owner = ['maka', 'settings'];
