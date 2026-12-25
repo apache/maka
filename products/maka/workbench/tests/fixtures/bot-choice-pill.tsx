@@ -41,7 +41,10 @@ type Scenario =
   | 'prompt-worker-hidden-choice'
   | 'single-choice'
   | 'single-choice-below'
-  | 'all-visible';
+  | 'all-visible'
+  | 'three-workers'
+  | 'five-workers'
+  | 'many-workers-choice';
 
 const PINNED_TEMPLATES: readonly PromptTemplate[] = [
   {
@@ -59,6 +62,114 @@ const WORKERS: readonly ActiveWorker[] = [
     id: 'worker-1',
     title: 'Worker task',
     activity: 'working',
+  },
+];
+
+function workerProgress(
+  sessionId: string,
+  kind: NonNullable<ActiveWorker['progress']>['kind'],
+  detail = '',
+): NonNullable<ActiveWorker['progress']> {
+  return { sessionId, runId: `run-${sessionId}`, seq: 1, kind, detail };
+}
+
+const DYNAMIC_PROGRESS_STEPS: readonly {
+  activity: ActiveWorker['activity'];
+  progress?: ActiveWorker['progress'];
+}[] = [
+  { activity: 'working', progress: workerProgress('worker-alpha', 'thinking') },
+  {
+    activity: 'working',
+    progress: workerProgress(
+      'worker-alpha',
+      'edit',
+      'products/maka/workbench/app/BotWorkerPills.tsx',
+    ),
+  },
+  {
+    activity: 'working',
+    progress: workerProgress(
+      'worker-alpha',
+      'summary',
+      'Inspecting full-width layout metrics across desktop, touch, and terminal idioms',
+    ),
+  },
+  { activity: 'waiting', progress: workerProgress('worker-alpha', 'approval') },
+];
+
+function threeWorkers(step: number): readonly ActiveWorker[] {
+  const first = DYNAMIC_PROGRESS_STEPS[step % DYNAMIC_PROGRESS_STEPS.length]!;
+  return [
+    {
+      id: 'worker-alpha',
+      title: 'Auth audit: trace token refresh regression across background workers',
+      activity: first.activity,
+      progress: first.progress,
+    },
+    {
+      id: 'worker-beta',
+      title: 'UI polish: stabilize pill row height',
+      activity: 'working',
+      progress: workerProgress(
+        'worker-beta',
+        'edit',
+        'products/maka/workbench/app/BotWorkerPills.tsx',
+      ),
+    },
+    {
+      id: 'worker-gamma',
+      title: 'CI triage: verify failing test logs',
+      activity: 'working',
+      progress: workerProgress(
+        'worker-gamma',
+        'summary',
+        'Comparing failure logs from macOS and Linux runners with long verbose output',
+      ),
+    },
+  ];
+}
+
+const MANY_WORKERS: readonly ActiveWorker[] = [
+  {
+    id: 'mw-1',
+    title: 'Auth audit: trace token refresh',
+    activity: 'working',
+    progress: workerProgress('mw-1', 'thinking'),
+  },
+  {
+    id: 'mw-2',
+    title: 'UI polish: stabilize worker pill height across long dynamic updates',
+    activity: 'working',
+    progress: workerProgress('mw-2', 'edit', 'BotWorkerPills.tsx'),
+  },
+  {
+    id: 'mw-3',
+    title: 'Schema check: verify forward migration digest',
+    activity: 'waiting',
+    progress: workerProgress('mw-3', 'approval'),
+  },
+  {
+    id: 'mw-4',
+    title: 'Search index: benchmark FTS5 rebuild',
+    activity: 'working',
+    progress: workerProgress('mw-4', 'command', 'test'),
+  },
+  {
+    id: 'mw-5',
+    title: 'Docs sync: update architecture notes',
+    activity: 'working',
+    progress: workerProgress('mw-5', 'summary', 'Summarizing diff for final review checklist'),
+  },
+  {
+    id: 'mw-6',
+    title: 'Release prep: check package manifest',
+    activity: 'completed',
+  },
+  {
+    id: 'mw-7',
+    title: 'Seventh worker: hidden until expanded',
+    activity: 'working',
+    progress: workerProgress('mw-7', 'thinking'),
   },
 ];
 
@@ -123,6 +234,7 @@ mount(() => {
   const dismissedAll = signal(false);
   const lastFocusedKey = signal<string | null>(null);
   const viewportRow = signal<string>(initialViewportRow('all'));
+  const progressStep = signal(0);
 
   const switchScenario = (next: Scenario) => {
     scenario.set(next);
@@ -131,6 +243,7 @@ mount(() => {
     dismissedAll.set(false);
     lastFocusedKey.set(null);
     viewportRow.set(initialViewportRow(next));
+    progressStep.set(0);
   };
 
   const isBotSession = () => scenario() !== 'regular-session';
@@ -140,14 +253,24 @@ mount(() => {
     scenario() === 'prompt-worker-hidden-choice'
       ? PINNED_TEMPLATES
       : [];
-  const workers = () =>
-    scenario() === 'all' ||
-    scenario() === 'no-prompt' ||
-    scenario() === 'prompt-worker-hidden-choice'
+  const workers = () => {
+    if (scenario() === 'three-workers') return threeWorkers(progressStep());
+    if (scenario() === 'five-workers') return MANY_WORKERS.slice(0, 5);
+    if (scenario() === 'many-workers-choice') return MANY_WORKERS;
+    return scenario() === 'all' ||
+      scenario() === 'no-prompt' ||
+      scenario() === 'prompt-worker-hidden-choice'
       ? WORKERS
       : [];
+  };
   const openChoices = () => {
-    if (!isBotSession() || dismissedAll()) return [];
+    if (
+      !isBotSession() ||
+      dismissedAll() ||
+      scenario() === 'three-workers' ||
+      scenario() === 'five-workers'
+    )
+      return [];
     return scenario() === 'single-choice' || scenario() === 'single-choice-below'
       ? [CHOICE_1]
       : [CHOICE_1, CHOICE_2];
@@ -216,8 +339,32 @@ mount(() => {
         >
           <Text>all-visible</Text>
         </Button>
+        <Button
+          accessibilityLabel="Scenario three-workers"
+          onPress={() => switchScenario('three-workers')}
+        >
+          <Text>three-workers</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Scenario five-workers"
+          onPress={() => switchScenario('five-workers')}
+        >
+          <Text>five-workers</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Scenario many-workers-choice"
+          onPress={() => switchScenario('many-workers-choice')}
+        >
+          <Text>many-workers-choice</Text>
+        </Button>
+        <Button
+          accessibilityLabel="Cycle worker progress"
+          onPress={() => progressStep.set((progressStep() + 1) % DYNAMIC_PROGRESS_STEPS.length)}
+        >
+          <Text>cycle-progress</Text>
+        </Button>
       </View>
-      <Text>{`Jumped: ${lastJumped()} (#${jumpCount()}) | DismissedAll: #${dismissAllCount()}`}</Text>
+      <Text>{`Jumped: ${lastJumped()} (#${jumpCount()}) | DismissedAll: #${dismissAllCount()} | ProgressStep: ${progressStep()}`}</Text>
       <BotWorkerPills
         workers={workers}
         pinnedTemplates={pinnedTemplates}
