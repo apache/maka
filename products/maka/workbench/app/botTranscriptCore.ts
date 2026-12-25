@@ -23,6 +23,7 @@ import type {
   QuoteRef,
   AgentWorkerProgress,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { historyTurnKey, type Row } from './history.ts';
 import { isObservationCancelled } from './text-value.ts';
 
 type Query = (
@@ -796,6 +797,22 @@ export function resolveBotHiddenTailAnchorKey(
   return entries.length > 0 ? entries[entries.length - 1]!.key : null;
 }
 
+type BotActivity = 'awake' | 'slept';
+
+export function botTurnActivity(
+  rows: Iterable<Pick<Row, 'position' | 'turnId' | 'role' | 'tool' | 'work' | 'foldedWork'>>,
+) {
+  const activity = new Map<string, BotActivity>();
+  for (const row of rows) {
+    if (row.role === 'compaction') continue;
+    const key = historyTurnKey(row);
+    if (key === undefined || activity.get(key) === 'slept') continue;
+    const slept = row.tool?.call?.name === 'sleep' || row.work?.slept || row.foldedWork?.slept;
+    activity.set(key, slept ? 'slept' : 'awake');
+  }
+  return activity;
+}
+
 export type BotTurnEnding = 'running' | 'replied' | 'quiet' | 'unanswered' | 'other';
 export function botTurnEnding(turn: {
   /** The Turn has finished and is not the one running now. */
@@ -803,13 +820,13 @@ export function botTurnEnding(turn: {
   /** `completed`, `failed`, `aborted`, ... or null while unknown. */
   outcome: string | null;
   sent: boolean;
-  slept: boolean;
+  activity: BotActivity | undefined;
 }): BotTurnEnding {
   if (!turn.finished) return 'running';
   if (turn.sent) return 'replied';
   // A failure or a stop has its own row; only a completed Turn can be mistaken for silence.
-  if (turn.outcome !== 'completed') return 'other';
-  return turn.slept ? 'quiet' : 'unanswered';
+  if (turn.outcome !== 'completed' || !turn.activity) return 'other';
+  return turn.activity === 'slept' ? 'quiet' : 'unanswered';
 }
 
 /**

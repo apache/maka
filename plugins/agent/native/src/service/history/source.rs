@@ -499,6 +499,7 @@ async fn project_item(
             row.chunk.timing = cache.timing.clone();
             if let Some(work) = completed
                 && work.group.is_none()
+                && row.chunk.role != wire::Role::Compaction
             {
                 let run = item.recorded.run;
                 if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -1296,7 +1297,7 @@ pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
     text.truncate(text.trim_end().len());
     (!text.is_empty()).then_some(text)
 }
-fn summarize(members: Vec<Selected>) -> Option<Selected> {
+fn summarize(mut members: Vec<Selected>) -> Option<Selected> {
     enum Seat {
         Tool(usize),
         Thought,
@@ -1458,8 +1459,9 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     let mut reported_worker: Option<String> = None;
     let mut reported_attachments: Vec<wire::ReportedAttachment> = Vec::new();
     let mut seen_attachments = std::collections::BTreeSet::<(String, String)>::new();
-    for member in &members {
-        use maka_agent_facts::message::MessageOrigin;
+    use maka_agent_facts::message::MessageOrigin;
+    let mut non_room_input = None;
+    for (index, member) in members.iter().enumerate() {
         let chunk = &member.row.chunk;
         if chunk.role != wire::Role::User || chunk.field != wire::HistoryField::Body {
             continue;
@@ -1467,6 +1469,12 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         let Some(origin) = chunk.origin.as_ref() else {
             continue;
         };
+        if !matches!(
+            origin,
+            MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }
+        ) {
+            non_room_input.get_or_insert(index);
+        }
         let sender = match origin {
             MessageOrigin::BotWorker { session_id, .. }
             | MessageOrigin::DiscoveryReport { session_id }
@@ -1533,6 +1541,16 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         reported_worker,
         reported_attachments,
     };
+    let anchor = &members[first].row.chunk;
+    if let Some(input) = non_room_input
+        && matches!(anchor.position, wire::HistoryRowAddress::Snapshot { .. })
+        && matches!(
+            anchor.origin,
+            None | Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
+        )
+    {
+        members[first].row.chunk.origin = members[input].row.chunk.origin.take();
+    }
     let first = members.into_iter().nth(first)?;
     let mut chunk = first.row.chunk;
     chunk.text.clear();
