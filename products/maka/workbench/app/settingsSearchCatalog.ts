@@ -164,6 +164,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   dictation: [
     ['enable-dictation', 'Enable dictation', '语音 听写 voice speech'],
     ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
+    ['hold-input-to-dictate', 'Hold input to dictate', '按住 输入框 语音 听写 长按 hold'],
     ['microphone', 'Microphone', '麦克风'],
     ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],

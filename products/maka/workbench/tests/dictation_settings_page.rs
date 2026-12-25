@@ -1110,3 +1110,52 @@ fn proprietary_stt_connections_surface_model_hints_and_protocol_notes() {
         assert_eq!(guard.target_protocol, "volcengine_asr_flash");
     }
 }
+
+#[test]
+fn hold_input_to_dictate_defaults_off_and_toggles_when_enabled() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("hold-toggle:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    let hold_switch = "role:switch[Hold input to dictate]";
+    app.wait_for(hold_switch).unwrap();
+
+    // Off and disabled while dictation is off.
+    let initial = app.screen().accessibility_state(hold_switch).unwrap();
+    assert_eq!(initial.checked, Some(nsh_core::Checked::False));
+    assert!(initial.disabled);
+
+    // Enable dictation first: switch becomes interactive and remains off by default.
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Transcription").unwrap();
+    let enabled_before = app.screen().accessibility_state(hold_switch).unwrap();
+    assert_eq!(enabled_before.checked, Some(nsh_core::Checked::False));
+    assert!(!enabled_before.disabled);
+
+    // Toggle "Hold input to dictate" on and verify checked state flips to True.
+    app.press(hold_switch).unwrap();
+    app.wait_until(
+        "hold-input-to-dictate checked",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            screen
+                .accessibility_state(hold_switch)
+                .ok()
+                .and_then(|s| s.checked)
+                == Some(nsh_core::Checked::True)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(hold_switch)
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True)
+    );
+}

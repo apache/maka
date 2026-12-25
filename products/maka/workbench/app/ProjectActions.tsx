@@ -18,7 +18,8 @@
  */
 
 import { cleanup, signal, Text } from 'nsh';
-import { Input, MenuItem, MenuSeparator } from 'nsh/base';
+import { MenuItem, MenuSeparator } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
 import { Icon } from './Icon';

@@ -29,7 +29,8 @@ import {
   windowSize,
   type InputRef,
 } from 'nsh';
-import { Input, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { AgentImportPreviewItem } from '../../../../packages/plugin-sdk/src/index.js';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';

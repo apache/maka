@@ -29,7 +29,7 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import {
   buildChoiceRespondInput,
   canSubmitChoice,

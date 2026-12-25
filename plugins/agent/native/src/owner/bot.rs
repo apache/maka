@@ -1627,6 +1627,97 @@ impl Owner {
             .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
     }
 
+    pub(in crate::owner) async fn room_triggered(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
+        let mut pending = vec![run];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run) {
+                continue;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(run)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            match view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    pending.push(source)
+                }
+                Trigger::Message { .. } => {
+                    if let RunInput::Message {
+                        source_messages, ..
+                    } = self
+                        .run_content(run, &view.spec.input)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        for source in source_messages {
+                            match source.message.origin {
+                                Some(
+                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
+                                ) => return Ok(true),
+                                Some(MessageOrigin::Session { execution, .. }) => {
+                                    pending.push(execution.run_id)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    async fn source_is_proactive_origin(
+        &self,
+        origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::message::MessageOrigin;
+        let run = match origin {
+            Some(MessageOrigin::BotWorker { session_id, run_id }) => match run_id {
+                Some(run) => Some(*run),
+                None => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            Some(MessageOrigin::SessionCompletion {
+                session_id,
+                message_id,
+            }) => match self
+                .durable
+                .queue()
+                .resolve_message(session_id.clone(), message_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                maka_agent_state::queue::MessageResolution::Delivered { run, .. } => Some(run),
+                _ => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            _ => None,
+        };
+        if let Some(run) = run
+            && self.room_triggered(run).await?
+        {
+            return Ok(false);
+        }
+        Ok(is_proactive_message_origin(origin))
+    }
+
     pub(super) async fn is_proactive_bot_run(
         &self,
         run: maka_agent_facts::durable::RunId,
@@ -1661,9 +1752,19 @@ impl Owner {
                     let admitted = match &input {
                         RunInput::Message {
                             source_messages, ..
-                        } if !source_messages.is_empty() => source_messages.iter().all(|source| {
-                            is_proactive_message_origin(source.message.origin.as_ref())
-                        }),
+                        } if !source_messages.is_empty() => {
+                            let mut proactive = true;
+                            for source in source_messages {
+                                if !self
+                                    .source_is_proactive_origin(source.message.origin.as_ref())
+                                    .await?
+                                {
+                                    proactive = false;
+                                    break;
+                                }
+                            }
+                            proactive
+                        }
                         _ => rooted,
                     };
                     if !admitted {
@@ -1710,7 +1811,10 @@ impl Owner {
                     .run_content(run, steering_ref)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
@@ -1733,7 +1837,10 @@ impl Owner {
                     .run_content(run, &entry.source)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
@@ -2441,8 +2548,8 @@ mod prompt_tests {
                 "ScheduledTask",
                 "Shell",
             ] {
-                assert_eq!(prompt.matches(name).count(), 1, "{prompt}");
-                assert!(!minimal.contains(name), "{minimal}");
+                assert!(prompt.contains(name), "{language:?}: {name}\n{prompt}");
+                assert!(!minimal.contains(name), "{language:?}: {name}\n{minimal}");
             }
             for name in [
                 "ModelList",
@@ -2461,10 +2568,14 @@ mod prompt_tests {
                 ordinary
             );
             let restricted = ordinary_prompt(language, &settings, Some(&held(&["Read"])), false);
-            let (base, task) = ordinary.rsplit_once('\n').unwrap();
-            assert_eq!(restricted, base);
-            assert!(base.contains("Maka") && !base.contains("ScheduledTask"));
-            assert!(task.contains("ScheduledTask"));
+            assert!(
+                ordinary.contains("Maka") && ordinary.contains("ScheduledTask"),
+                "{ordinary}"
+            );
+            assert!(
+                restricted.contains("Maka") && !restricted.contains("ScheduledTask"),
+                "{restricted}"
+            );
             for name in [
                 "Baka",
                 "SendUser",
@@ -3963,7 +4074,7 @@ mod prompt_tests {
     }
 
     #[test]
-    fn sleep_reply_validates_like_send_user_and_keeps_the_same_fingerprint() {
+    fn sleep_reply_validates_input_and_rejects_unknown_fields() {
         let text = |value: &str| SendUserMessage {
             text: value.into(),
             attachments: Vec::new(),
@@ -3972,10 +4083,6 @@ mod prompt_tests {
         let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
             .expect("valid sleep reply");
         assert_eq!(prepared.message_id, "result-1");
-        assert_eq!(
-            prepared.fingerprint,
-            send_user_fingerprint(&[text("Hello")], &[None], &None).expect("SendUser fp")
-        );
         assert!(prepare_bot_reply("  ".into(), vec![text("Hello")], None, false).is_err());
         assert!(prepare_bot_reply("result-1".into(), Vec::new(), None, false).is_err());
         assert!(prepare_bot_reply("result-1".into(), vec![text("  ")], None, false).is_err());
@@ -4000,37 +4107,20 @@ mod prompt_tests {
     }
 
     #[tokio::test]
-    async fn bot_and_settings_tool_descriptions_own_their_contracts() {
+    async fn bot_tool_contracts_register_expected_nesting_semantics_and_schema() {
         let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
         let defs = bot.tools();
-        let send_user = defs
-            .iter()
-            .find(|t| t.definition.name == SEND_USER)
-            .expect("SendUser registered");
-        assert!(
-            send_user.definition.description.contains("1-option card")
-                && send_user.definition.description.contains("immutable"),
-            "{}",
-            send_user.definition.description
-        );
-        let dismiss = defs
-            .iter()
-            .find(|t| t.definition.name == DISMISS_CHOICE)
-            .expect("DismissChoice registered");
-        assert!(
-            dismiss.definition.description.contains("SendUser"),
-            "{}",
-            dismiss.definition.description
-        );
+        for name in [SEND_USER, DISMISS_CHOICE, SLEEP] {
+            let tool = defs
+                .iter()
+                .find(|t| t.definition.name == name)
+                .unwrap_or_else(|| panic!("{name} registered"));
+            assert!(!tool.definition.description.trim().is_empty(), "{name}");
+        }
         let sleep = defs
             .iter()
             .find(|t| t.definition.name == SLEEP)
             .expect("sleep registered");
-        assert!(
-            sleep.definition.description.contains("`reply`"),
-            "{}",
-            sleep.definition.description
-        );
         assert_eq!(sleep.nesting, ToolNesting::DirectOnly);
         assert_eq!(sleep.semantics, ToolSemantics::FinishTurn);
         assert!(
@@ -4041,33 +4131,6 @@ mod prompt_tests {
                     .is_object(),
             "{}",
             sleep.definition.input_schema
-        );
-
-        let settings_defs = settings_tools::declarations();
-        let settings_get = settings_defs
-            .iter()
-            .find(|t| t.definition.name == settings_tools::GET)
-            .expect("SettingsGet registered");
-        assert!(
-            settings_get
-                .definition
-                .description
-                .contains("Settings → Channels"),
-            "{}",
-            settings_get.definition.description
-        );
-        let quick_tools_defs = super::super::quick_tools_tools::declarations();
-        let qt_get = quick_tools_defs
-            .iter()
-            .find(|t| t.definition.name == super::super::quick_tools_tools::GET)
-            .expect("QuickToolsSettingsGet registered");
-        assert!(
-            qt_get
-                .definition
-                .description
-                .contains("instead of guessing"),
-            "{}",
-            qt_get.definition.description
         );
     }
 

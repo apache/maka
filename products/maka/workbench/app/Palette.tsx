@@ -19,7 +19,7 @@
 
 import { tr } from './locale';
 import { cleanup, computed, effect, platform, signal, Text, untracked, View, List } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { InputRef, ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
 import { Icon } from './Icon';

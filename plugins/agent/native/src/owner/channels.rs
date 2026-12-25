@@ -1553,53 +1553,6 @@ impl Owner {
         }
     }
 
-    async fn room_triggered(&self, run: maka_agent_facts::durable::RunId) -> Result<bool, String> {
-        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
-        let mut pending = vec![run];
-        let mut seen = BTreeSet::new();
-        while let Some(run) = pending.pop() {
-            if !seen.insert(run) {
-                continue;
-            }
-            let Some(view) = self
-                .durable
-                .find_run(run)
-                .await
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            match view.spec.trigger {
-                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
-                    pending.push(source)
-                }
-                Trigger::Message { .. } => {
-                    if let RunInput::Message {
-                        source_messages, ..
-                    } = self
-                        .run_content(run, &view.spec.input)
-                        .await
-                        .map_err(|e| e.to_string())?
-                    {
-                        for source in source_messages {
-                            match source.message.origin {
-                                Some(
-                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
-                                ) => return Ok(true),
-                                Some(MessageOrigin::Session { execution, .. }) => {
-                                    pending.push(execution.run_id)
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(false)
-    }
-
     async fn collect_channel_prompts(
         &self,
         account: &WorkerAccount,
@@ -2718,6 +2671,7 @@ mod tests {
         assert!(is_proactive_message_origin(Some(
             &MessageOrigin::BotWorker {
                 session_id: "w-1".into(),
+                run_id: None,
             }
         )));
         assert!(is_proactive_message_origin(Some(
@@ -4664,6 +4618,28 @@ mod tests {
             })
             .await
             .expect("Room worker question available on desktop");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let woke = script
+                        .recorded_requests
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|messages| {
+                            messages.iter().any(|(role, text)| {
+                                *role == NormalizedRole::User
+                                    && text.contains(r#""kind":"bot_worker""#)
+                                    && text.contains(r#""view":"status_only""#)
+                            })
+                        });
+                    if woke {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("Bot wake must observe the Room worker question");
             h.assert_quiet(ch, generation, "Room question leaked to IM")
                 .await;
             let reply=gateway_mutate(&services,"respond",json!({"sessionId":worker,"requestId":request_id,"answer":{"kind":"question","answers":[answer]}})).await;

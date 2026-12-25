@@ -5058,6 +5058,7 @@ export type MessageOrigin =
   | {
       kind: 'bot_worker';
       sessionId: string;
+      runId?: RunId | null;
     }
   | {
       kind: 'discovery_report';

@@ -18,7 +18,7 @@
  */
 
 import { Text, View, platform, signal } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';

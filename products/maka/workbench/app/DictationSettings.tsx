@@ -311,6 +311,19 @@ export function DictationSettings(props: {
               }
             />
           </SettingsAnchor>
+          <SettingsAnchor id="hold-input-to-dictate">
+            <SettingsSwitch
+              label={tr('Hold input to dictate')}
+              description={tr(
+                'Press and hold in any text field to record, then release to insert.',
+              )}
+              checked={dictation.holdToDictate()}
+              disabled={!dictation.enabled() || busy()}
+              onPress={() =>
+                void dictation.saveLocal('holdToDictate', String(!dictation.holdToDictate()))
+              }
+            />
+          </SettingsAnchor>
           <DictationMicrophoneSelect />
         </SettingsSection>
 

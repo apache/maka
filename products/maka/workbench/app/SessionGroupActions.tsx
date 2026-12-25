@@ -18,7 +18,8 @@
  */
 
 import { cleanup, signal, Text, View } from 'nsh';
-import { Input, MenuItem, MenuSeparator } from 'nsh/base';
+import { MenuItem, MenuSeparator } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';

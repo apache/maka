@@ -32,7 +32,7 @@ import {
   type InputRef,
   type JSX,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { hasOpenModalSurface } from './ModalDialog';
 import type { AgentSession, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import {

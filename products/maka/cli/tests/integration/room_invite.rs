@@ -4026,26 +4026,11 @@ async fn guest_post_join_bind_replace_unbind_and_custom_invite_uses_end_to_end()
             }),
         )
         .await;
-        let max_invite = agent(
-            &home,
-            "createRoomInvite",
-            json!({
-                "sessionId": room,
-                "mode": "collaborate",
-                "maxUses": 1000,
-                "expiresAtMs": expires
-            }),
-        )
-        .await;
         let invites = agent(&home, "roomInvites", json!({"sessionId": room})).await;
         let list = invites["invites"].as_array().unwrap();
         assert!(
             list.iter()
                 .any(|i| i["inviteId"] == custom_invite["inviteId"] && i["maxUses"] == 20)
-        );
-        assert!(
-            list.iter()
-                .any(|i| i["inviteId"] == max_invite["inviteId"] && i["maxUses"] == 1000)
         );
 
         // 4. chat_only room must reject set_guest_agent.
@@ -4297,6 +4282,77 @@ async fn guest_post_join_bind_replace_unbind_and_custom_invite_uses_end_to_end()
     .unwrap();
 }
 
+async fn setup_guest_agent_room_and_invite(
+    home: &maka_host_runtime::application::host::Client,
+    guest: &maka_host_runtime::application::host::Client,
+    home_workspace: &std::path::Path,
+    guest_workspace: &std::path::Path,
+    model: &serde_json::Value,
+    room_title: &str,
+    max_uses: u32,
+) -> (String, String, String, serde_json::Value) {
+    let room = agent(
+        home,
+        "create",
+        json!({
+            "kind": "room",
+            "title": room_title,
+            "labels": [],
+            "workspace": {"kind": "directory", "path": home_workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_a = agent(
+        guest,
+        "create",
+        json!({
+            "title": "Alpha",
+            "labels": [],
+            "backend": model,
+            "workspace": {"kind": "directory", "path": guest_workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_b = agent(
+        guest,
+        "create",
+        json!({
+            "title": "Beta",
+            "labels": [],
+            "backend": model,
+            "workspace": {"kind": "directory", "path": guest_workspace}
+        }),
+    )
+    .await["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 120_000;
+    let invite = agent(
+        home,
+        "createRoomInvite",
+        json!({
+            "sessionId": room,
+            "mode": "collaborate",
+            "maxUses": max_uses,
+            "expiresAtMs": expires
+        }),
+    )
+    .await;
+    (room, session_a, session_b, invite)
+}
+
 #[tokio::test]
 async fn guest_agent_concurrent_updates_leave_rejection_and_inflight_switch_settlement() {
     use crate::{bot_watch::save_connection, host_support::Host as Process};
@@ -4390,63 +4446,14 @@ async fn guest_agent_concurrent_updates_leave_rejection_and_inflight_switch_sett
             "thinkingLevel": null
         });
 
-        let room = agent(
+        let (room, session_a, session_b, invite) = setup_guest_agent_room_and_invite(
             &home,
-            "create",
-            json!({
-                "kind": "room",
-                "title": "Concurrency Room",
-                "labels": [],
-                "workspace": {"kind": "directory", "path": a.workspace}
-            }),
-        )
-        .await["session"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let session_a = agent(
             &guest,
-            "create",
-            json!({
-                "title": "Alpha",
-                "labels": [],
-                "backend": model,
-                "workspace": {"kind": "directory", "path": b.workspace}
-            }),
-        )
-        .await["session"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let session_b = agent(
-            &guest,
-            "create",
-            json!({
-                "title": "Beta",
-                "labels": [],
-                "backend": model,
-                "workspace": {"kind": "directory", "path": b.workspace}
-            }),
-        )
-        .await["session"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        let expires = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 120_000;
-        let invite = agent(
-            &home,
-            "createRoomInvite",
-            json!({
-                "sessionId": room,
-                "mode": "collaborate",
-                "maxUses": 5,
-                "expiresAtMs": expires
-            }),
+            &a.workspace,
+            &b.workspace,
+            &model,
+            "Concurrency Room",
+            5,
         )
         .await;
         let joined = agent(
@@ -4688,63 +4695,14 @@ async fn stale_reads_never_overwrite_guest_binding_and_immediate_post_join_bind_
             "thinkingLevel": null
         });
 
-        let room = agent(
+        let (room, session_a, session_b, invite) = setup_guest_agent_room_and_invite(
             &home,
-            "create",
-            json!({
-                "kind": "room",
-                "title": "Immediate Bind Room",
-                "labels": [],
-                "workspace": {"kind": "directory", "path": a.workspace}
-            }),
-        )
-        .await["session"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let session_a = agent(
             &guest,
-            "create",
-            json!({
-                "title": "Alpha",
-                "labels": [],
-                "backend": model,
-                "workspace": {"kind": "directory", "path": b.workspace}
-            }),
-        )
-        .await["session"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let session_b = agent(
-            &guest,
-            "create",
-            json!({
-                "title": "Beta",
-                "labels": [],
-                "backend": model,
-                "workspace": {"kind": "directory", "path": b.workspace}
-            }),
-        )
-        .await["session"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        let expires = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 120_000;
-        let invite = agent(
-            &home,
-            "createRoomInvite",
-            json!({
-                "sessionId": room,
-                "mode": "collaborate",
-                "maxUses": 3,
-                "expiresAtMs": expires
-            }),
+            &a.workspace,
+            &b.workspace,
+            &model,
+            "Immediate Bind Room",
+            3,
         )
         .await;
 

@@ -1093,3 +1093,48 @@ test('proprietary STT protocols echo saved model and save custom model without d
     assert.equal(savedTextDraft(prefs.status()).model, nextModel);
   }
 });
+
+test('holdToDictate defaults to false and persists locally under the dictation storage prefix', async () => {
+  const store = new Map();
+  const storage = {
+    async getItem(key) {
+      return store.get(key) ?? null;
+    },
+    async setItem(key, value) {
+      store.set(key, value);
+    },
+    async removeItem(key) {
+      store.delete(key);
+    },
+  };
+  const makePrefs = () =>
+    createDictationPreferences({
+      host: {
+        dictationStoragePrefix: () => 'dict:',
+        legacyDictationKey: () => false,
+        query: async () => ({
+          revision: 1,
+          policy: { target: null, allowLoopback: false, language: null, prompt: null },
+          choices: [],
+          resolved: null,
+        }),
+        settingsMutation: async () => ({ reply: { kind: 'committed', revision: 2 } }),
+      },
+      storage,
+      signal: makeSignal,
+      tr: (k) => k,
+      extractMutationValue: (reply) => reply,
+    });
+
+  const first = makePrefs();
+  await first.initialize();
+  assert.equal(first.holdToDictate(), false);
+
+  await first.saveLocal('holdToDictate', 'true');
+  assert.equal(first.holdToDictate(), true);
+  assert.equal(store.get('dict:holdToDictate'), 'true');
+
+  const reloaded = makePrefs();
+  await reloaded.initialize();
+  assert.equal(reloaded.holdToDictate(), true);
+});

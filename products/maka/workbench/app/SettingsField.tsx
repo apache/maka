@@ -29,7 +29,8 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { Input, Presence } from 'nsh/base';
+import { Presence } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { draftFieldFocus, settingsControlFill } from './SettingsPage';
 import {
   C,
@@ -161,6 +162,7 @@ export function SettingsField(
           onChange={({ value }) => props.change(value)}
           onCompositionChange={({ composing }) => props.composing?.(composing)}
           masked={props.masked}
+          holdToDictate={!props.masked}
           readonly={props.readonly || props.disabled}
           autoCapitalize="none"
           autoCorrect={false}
