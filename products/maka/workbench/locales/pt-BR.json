@@ -5030,6 +5030,10 @@
   "Choose file…": "Escolher arquivo…",
   "This conversation format is not supported or the file is damaged.": "Este formato de conversa não é compatível ou o arquivo está danificado.",
   "This conversation source is currently unavailable.": "Esta fonte de conversas está indisponível no momento.",
+  "Collapse task checklist": "Recolher lista de tarefas",
+  "Expand task checklist": "Expandir lista de tarefas",
+  "Hide task checklist": "Ocultar lista de tarefas",
+  "{completed}/{total} completed": "{completed}/{total} concluídas",
   "Hold input to dictate": "Segurar no campo para ditar",
   "Press and hold in any text field to record, then release to insert.": "Pressione e segure em qualquer campo de texto para gravar e solte para inserir.",
   "Release to insert · Esc to cancel": "Solte para inserir · Esc para cancelar"

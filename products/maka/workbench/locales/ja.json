@@ -5030,6 +5030,10 @@
   "Choose file…": "ファイルを選択…",
   "This conversation format is not supported or the file is damaged.": "この会話形式はサポートされていないか、ファイルが破損しています。",
   "This conversation source is currently unavailable.": "この会話ソースは現在利用できません。",
+  "Collapse task checklist": "タスクチェックリストを折りたたむ",
+  "Expand task checklist": "タスクチェックリストを展開",
+  "Hide task checklist": "タスクチェックリストを非表示",
+  "{completed}/{total} completed": "{completed}/{total} 完了",
   "Hold input to dictate": "入力欄を長押しして音声入力",
   "Press and hold in any text field to record, then release to insert.": "任意の入力欄を長押しして録音し、離すと文字起こしして挿入します。",
   "Release to insert · Esc to cancel": "離して挿入 · Esc でキャンセル"

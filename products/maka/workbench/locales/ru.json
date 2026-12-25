@@ -5030,6 +5030,10 @@
   "Choose file…": "Выбрать файл…",
   "This conversation format is not supported or the file is damaged.": "Этот формат диалога не поддерживается или файл повреждён.",
   "This conversation source is currently unavailable.": "Этот источник диалогов сейчас недоступен.",
+  "Collapse task checklist": "Свернуть список задач",
+  "Expand task checklist": "Развернуть список задач",
+  "Hide task checklist": "Скрыть список задач",
+  "{completed}/{total} completed": "Выполнено {completed}/{total}",
   "Hold input to dictate": "Удерживайте поле ввода для диктовки",
   "Press and hold in any text field to record, then release to insert.": "Нажмите и удерживайте в любом текстовом поле для записи, затем отпустите для вставки.",
   "Release to insert · Esc to cancel": "Отпустите для вставки · Esc для отмены"

@@ -5030,6 +5030,10 @@
   "Choose file…": "選擇檔案…",
   "This conversation format is not supported or the file is damaged.": "暫不支援該對話格式，或來源檔案已損壞。",
   "This conversation source is currently unavailable.": "目前無法存取該對話來源。",
+  "Collapse task checklist": "收合任務清單",
+  "Expand task checklist": "展開任務清單",
+  "Hide task checklist": "隱藏任務清單",
+  "{completed}/{total} completed": "已完成 {completed}/{total}",
   "Hold input to dictate": "按住輸入框語音輸入",
   "Press and hold in any text field to record, then release to insert.": "在任意輸入框中按住不放開始錄音，放開後自動轉寫並插入游標位置。",
   "Release to insert · Esc to cancel": "放開插入 · Esc 取消"

@@ -5030,6 +5030,10 @@
   "Choose file…": "Datei auswählen…",
   "This conversation format is not supported or the file is damaged.": "Dieses Unterhaltungsformat wird nicht unterstützt oder die Datei ist beschädigt.",
   "This conversation source is currently unavailable.": "Diese Unterhaltungsquelle ist derzeit nicht verfügbar.",
+  "Collapse task checklist": "Aufgabenliste einklappen",
+  "Expand task checklist": "Aufgabenliste aufklappen",
+  "Hide task checklist": "Aufgabenliste ausblenden",
+  "{completed}/{total} completed": "{completed}/{total} abgeschlossen",
   "Hold input to dictate": "Zum Diktieren Eingabefeld gedrückt halten",
   "Press and hold in any text field to record, then release to insert.": "In einem beliebigen Textfeld gedrückt halten zum Aufnehmen, zum Einfügen loslassen.",
   "Release to insert · Esc to cancel": "Zum Einfügen loslassen · Esc zum Abbrechen"
