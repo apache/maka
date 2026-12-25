@@ -1682,15 +1682,35 @@ impl Owner {
         origin: Option<&maka_agent_facts::message::MessageOrigin>,
     ) -> Result<bool, String> {
         use maka_agent_facts::message::MessageOrigin;
-        if let Some(
-            MessageOrigin::BotWorker { session_id }
-            | MessageOrigin::SessionCompletion { session_id, .. },
-        ) = origin
-            && let Some(run) = self
+        let run = match origin {
+            Some(MessageOrigin::BotWorker { session_id, run_id }) => match run_id {
+                Some(run) => Some(*run),
+                None => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            Some(MessageOrigin::SessionCompletion {
+                session_id,
+                message_id,
+            }) => match self
                 .durable
-                .latest_run(session_id.clone())
+                .queue()
+                .resolve_message(session_id.clone(), message_id.clone())
                 .await
                 .map_err(|error| error.to_string())?
+            {
+                maka_agent_state::queue::MessageResolution::Delivered { run, .. } => Some(run),
+                _ => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            _ => None,
+        };
+        if let Some(run) = run
             && self.room_triggered(run).await?
         {
             return Ok(false);

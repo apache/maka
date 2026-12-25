@@ -601,7 +601,7 @@ fn bot_turn_worker_metadata(
             continue;
         };
         let sender = match &origin {
-            maka_agent_facts::message::MessageOrigin::BotWorker { session_id }
+            maka_agent_facts::message::MessageOrigin::BotWorker { session_id, .. }
             | maka_agent_facts::message::MessageOrigin::DiscoveryReport { session_id }
             | maka_agent_facts::message::MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {

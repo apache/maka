@@ -30,7 +30,7 @@ use maka_event_log::root_store::completions::{Completion, RegisterCompletion};
 /// The longest a delegated task waits for its caller to answer a question or approval.
 const UNANSWERED_LIMIT: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CompletionRequest {
     source: maka_agent_facts::durable::ExecutionIdentity,
     #[serde(flatten)]
@@ -266,6 +266,7 @@ impl Notice {
     }
 }
 
+#[derive(Clone)]
 struct EligibleWatch {
     entry: Completion,
     request: CompletionRequest,
@@ -794,6 +795,11 @@ impl Owner {
                 .or_default()
                 .push((entry, request, resolution));
         }
+        let interaction_requests = self
+            .durable
+            .pending_interaction_requests(self.run_owner(), runs.clone())
+            .await
+            .map_err(|error| error.to_string())?;
         let states = self
             .durable
             .notification_states(self.run_owner(), runs)
@@ -802,7 +808,14 @@ impl Owner {
         for ((worker_session, recipient), pair_entries) in groups {
             // One invalid route must not prevent unrelated callers from receiving results.
             if let Err(error) = self
-                .deliver_pair_completions(&worker_session, &recipient, pair_entries, &states, now)
+                .deliver_pair_completions(
+                    &worker_session,
+                    &recipient,
+                    pair_entries,
+                    &states,
+                    &interaction_requests,
+                    now,
+                )
                 .await
             {
                 tracing::warn!(%error, "Session completion delivery deferred");
@@ -817,6 +830,7 @@ impl Owner {
         recipient: &str,
         entries: Vec<(Completion, CompletionRequest, MessageResolution)>,
         states: &BTreeMap<RunId, NotificationState>,
+        interaction_requests: &BTreeMap<RunId, Vec<String>>,
         now: u64,
     ) -> Result<(), String> {
         let _goal = self.goals.gate.lock().await;
@@ -912,11 +926,12 @@ impl Owner {
             .is_some();
         let mut buckets: BTreeMap<NoticeBucket, (Notice, Vec<EligibleWatch>)> = BTreeMap::new();
         for watch in eligible {
-            let classified = if !worker_exists {
-                Some((NoticeBucket::Unavailable, Notice::Unavailable))
+            let mut classified: Vec<(NoticeBucket, Notice)> = Vec::new();
+            if !worker_exists {
+                classified.push((NoticeBucket::Unavailable, Notice::Unavailable));
             } else {
                 match watch.resolution {
-                    MessageResolution::Cancelled => Some((
+                    MessageResolution::Cancelled => classified.push((
                         NoticeBucket::CancelledMessage(watch.entry.message_id.clone()),
                         Notice::Finished {
                             run: None,
@@ -928,8 +943,8 @@ impl Owner {
                             .get(&run)
                             .filter(|state| state.session_id == worker_session)
                             .ok_or("agent_completion_run_missing")?;
-                        match (&state.terminal, &state.attention) {
-                            (Some(terminal), _) => {
+                        match &state.terminal {
+                            Some(terminal) => {
                                 // The worker may have handed off since the batch read its resolution.
                                 let latest = self
                                     .durable
@@ -940,41 +955,55 @@ impl Owner {
                                     )
                                     .await
                                     .map_err(|error| error.to_string())?;
-                                if !matches!(latest, MessageResolution::Delivered { run: current, .. } if current == run)
+                                if matches!(latest, MessageResolution::Delivered { run: current, .. } if current == run)
                                 {
-                                    None
-                                } else {
-                                    Some((
+                                    classified.push((
                                         NoticeBucket::FinishedRun(run),
                                         Notice::Finished {
                                             run: Some(run),
                                             terminal: terminal.clone(),
                                         },
-                                    ))
+                                    ));
                                 }
                             }
-                            (None, Some(reason)) if !state.stopped => {
-                                let cause = AttentionCause::from(reason);
-                                Some((
-                                    NoticeBucket::AttentionRun {
-                                        run,
-                                        cause: cause.clone(),
-                                    },
-                                    Notice::Attention { run, cause },
-                                ))
+                            None if !state.stopped => {
+                                if let Some(requests) = interaction_requests
+                                    .get(&run)
+                                    .filter(|requests| !requests.is_empty())
+                                {
+                                    for request in requests {
+                                        let cause = AttentionCause::Interaction(request.clone());
+                                        classified.push((
+                                            NoticeBucket::AttentionRun {
+                                                run,
+                                                cause: cause.clone(),
+                                            },
+                                            Notice::Attention { run, cause },
+                                        ));
+                                    }
+                                } else if let Some(reason) = &state.attention {
+                                    let cause = AttentionCause::from(reason);
+                                    classified.push((
+                                        NoticeBucket::AttentionRun {
+                                            run,
+                                            cause: cause.clone(),
+                                        },
+                                        Notice::Attention { run, cause },
+                                    ));
+                                }
                             }
-                            _ => None,
+                            None => {}
                         }
                     }
-                    _ => None,
+                    _ => {}
                 }
-            };
-            if let Some((bucket_key, notice)) = classified {
+            }
+            for (bucket_key, notice) in classified {
                 buckets
                     .entry(bucket_key)
                     .or_insert_with(|| (notice, Vec::new()))
                     .1
-                    .push(watch);
+                    .push(watch.clone());
             }
         }
         for (_, (notice, watches)) in buckets {

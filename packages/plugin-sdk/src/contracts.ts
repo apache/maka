@@ -22701,7 +22701,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -22710,6 +22711,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -25063,7 +25074,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -25072,6 +25084,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -34091,7 +34113,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -34100,6 +34123,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -35452,7 +35485,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -35461,6 +35495,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -43989,7 +44033,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -43998,6 +44043,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -73328,7 +73383,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -73337,6 +73393,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,
@@ -75793,7 +75859,8 @@ export const contracts: {
                     required: ['kind', 'goalId', 'objective'],
                   },
                   {
-                    description: 'A worker conversation created by the Bot finished a run.',
+                    description:
+                      'A worker conversation created by the Bot finished a run or needs attention.',
                     type: 'object',
                     properties: {
                       kind: {
@@ -75802,6 +75869,16 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      runId: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/RunId',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
                       },
                     },
                     additionalProperties: false,

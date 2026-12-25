@@ -2651,6 +2651,7 @@ mod tests {
         assert!(is_proactive_message_origin(Some(
             &MessageOrigin::BotWorker {
                 session_id: "w-1".into(),
+                run_id: None,
             }
         )));
         assert!(is_proactive_message_origin(Some(

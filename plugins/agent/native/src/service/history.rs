@@ -3825,6 +3825,7 @@ mod readable_context_tail_tests {
             "worker report 1",
             Some(MessageOrigin::BotWorker {
                 session_id: "worker-1".into(),
+                run_id: None,
             }),
             28,
             true,
@@ -4062,6 +4063,7 @@ mod readable_context_tail_tests {
                     .clone(),
                 origin: Some(MessageOrigin::BotWorker {
                     session_id: "s_z_first".into(),
+                    run_id: None,
                 }),
             },
             unprepared_content: first_content.clone(),
@@ -4564,6 +4566,7 @@ mod readable_context_tail_tests {
                     "worker wakeup",
                     Some(MessageOrigin::BotWorker {
                         session_id: "s_cell_worker".into(),
+                        run_id: None,
                     }),
                     None,
                 )
@@ -4920,6 +4923,7 @@ mod readable_context_tail_tests {
                     "worker done",
                     Some(MessageOrigin::BotWorker {
                         session_id: "s_worker_commentary".into(),
+                        run_id: None,
                     }),
                     None,
                 )
@@ -5025,6 +5029,7 @@ mod readable_context_tail_tests {
                     "early commentary worker",
                     Some(MessageOrigin::BotWorker {
                         session_id: "s_worker_early".into(),
+                        run_id: None,
                     }),
                     None,
                 )

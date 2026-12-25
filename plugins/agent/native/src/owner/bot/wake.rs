@@ -356,8 +356,8 @@ impl Owner {
             let Some(requests) = pending_requests.get(&run) else {
                 continue;
             };
-            for (index, request) in requests.iter().enumerate() {
-                interaction_candidates.push((worker.clone(), run, request.clone(), index == 0));
+            for request in requests {
+                interaction_candidates.push((worker.clone(), run, request.clone()));
             }
         }
         if terminal_candidates.is_empty() && interaction_candidates.is_empty() {
@@ -464,6 +464,7 @@ impl Owner {
                     },
                     MessageOrigin::BotWorker {
                         session_id: worker.clone(),
+                        run_id: Some(run),
                     },
                 )
                 .await?
@@ -479,7 +480,8 @@ impl Owner {
                 outcome.needs_poll_retry = true;
             }
         }
-        for (worker, run, request, primary) in interaction_candidates {
+        let mut pending_by_worker: BTreeMap<String, Option<HashSet<String>>> = BTreeMap::new();
+        for (worker, run, request) in interaction_candidates {
             let identity =
                 crate::owner::completions::interaction_attention_identity(&worker, run, &request);
             if self
@@ -492,28 +494,38 @@ impl Owner {
             {
                 continue;
             }
-            // A matched completion watch owns the first pending interaction for its Run and
-            // delivers it as live caller steering; Bot wake must not enqueue a deferred copy first.
-            if primary
-                && interaction_completion_runs
-                    .get(&worker)
-                    .is_some_and(|runs| runs.contains(&run))
+            // A matching completion watch owns all attention for its Run and recipient, delivering
+            // each as live caller steering; Bot wake must not enqueue deferred copies first.
+            if interaction_completion_runs
+                .get(&worker)
+                .is_some_and(|runs| runs.contains(&run))
             {
                 outcome.awaiting_completions = true;
                 continue;
             }
-            let pending = match self.pending_interactions(&worker).await {
-                Ok(pending) => pending,
-                Err(error) => {
-                    tracing::debug!(%error, worker, "Bot worker interaction recheck deferred");
-                    outcome.needs_poll_retry = true;
-                    continue;
-                }
+            if !pending_by_worker.contains_key(&worker) {
+                let loaded = match self.pending_interactions(&worker).await {
+                    Ok(pending) => Some(
+                        pending
+                            .entries
+                            .into_iter()
+                            .map(|entry| entry.request_id)
+                            .collect(),
+                    ),
+                    Err(error) => {
+                        tracing::debug!(%error, worker, "Bot worker interaction recheck deferred");
+                        outcome.needs_poll_retry = true;
+                        None
+                    }
+                };
+                pending_by_worker.insert(worker.clone(), loaded);
+            }
+            let Some(pending) = pending_by_worker.get(&worker) else {
+                continue;
             };
             if !pending
-                .entries
-                .iter()
-                .any(|entry| entry.request_id == request)
+                .as_ref()
+                .is_some_and(|pending| pending.contains(&request))
             {
                 continue;
             }
@@ -544,6 +556,7 @@ impl Owner {
                     },
                     MessageOrigin::BotWorker {
                         session_id: worker.clone(),
+                        run_id: Some(run),
                     },
                 )
                 .await?
@@ -1547,6 +1560,101 @@ mod tests {
             run
         }
 
+        async fn admit_run_with_origin(
+            &self,
+            session: &str,
+            at: i64,
+            origin: Option<maka_agent_facts::message::MessageOrigin>,
+        ) -> RunId {
+            use maka_agent_facts::{
+                input::{DeliveredMessage, MessageInput},
+                message::{MessageDisposition, Placement as MessagePlacement, RootSourceMessage},
+            };
+
+            let resolved = self.owner.session(session).await.expect("resolve session");
+            let message: MessageInput = format!("wake test {at}").into();
+            let source_messages = origin
+                .map(|origin| RootSourceMessage {
+                    message: DeliveredMessage {
+                        message_id: format!("src_{at}_{}", Uuid::new_v4().simple()),
+                        origin: Some(origin),
+                        submitted_content_digest: message.content_digest().expect("digest"),
+                        content: message.clone(),
+                    },
+                    unprepared_content: message.clone(),
+                    submitted_placement: MessagePlacement::NextTurn,
+                    disposition: MessageDisposition::Followup,
+                    submitted_intent: None,
+                    from_channel: false,
+                })
+                .into_iter()
+                .collect();
+            let input = ContentBlob::json(&RunInput::Message {
+                content: "wake test".to_owned().into(),
+                request_fingerprint: None,
+                source_messages,
+            })
+            .expect("input blob");
+            let reference = input.reference().clone();
+            let spec = RunSpec {
+                schema_version: SCHEMA_VERSION,
+                session_id: session.into(),
+                owner: self.owner.run_owner(),
+                turn_id: Uuid::new_v4().to_string(),
+                origin: RunOrigin::Local,
+                trigger: Trigger::Message {
+                    message_id: format!("msg_{at}_{}", Uuid::new_v4().simple()),
+                },
+                workspace: resolved.configuration.workspace.path.clone(),
+                permission_basis: maka_sandbox::workspace::PermissionBasis {
+                    boundary_revision: 1,
+                    binding: resolved.configuration.binding,
+                },
+                permission_ceiling: maka_sandbox::Permissions {
+                    sandbox: maka_sandbox::Sandbox::Disabled,
+                    approval: maka_sandbox::Approval::Never,
+                },
+                host_capabilities: Default::default(),
+                network_approval_ceiling: None,
+                filesystem_approval_ceiling: None,
+                backend: BackendSpec::Model {
+                    binding: ModelBinding {
+                        host_root_id: None,
+                        connection_id: self.connection_id.clone(),
+                        connection_slug: "wake-fixture".into(),
+                        model: TEST_MODEL.into(),
+                    },
+                    descriptor: reference.clone(),
+                },
+                collaboration: CollaborationMode::Agent,
+                language: Language::EN,
+                tool_discovery: false,
+                allowed_tools: None,
+                mcp_revision: None,
+                compaction_prompt: None,
+                memory_projection: None,
+                memory_admission: Default::default(),
+                automatic_memory_epoch: None,
+                system_prompt: reference.clone(),
+                tool_selection: reference.clone(),
+                input: reference,
+                budget: Budget {
+                    tokens: None,
+                    retries: 0,
+                    deadline: None,
+                },
+                budget_basis: None,
+            };
+            let admission = Admission::new(spec, UnixMillis(at), vec![input]);
+            let run = admission.run();
+            self.owner
+                .durable
+                .admit(admission)
+                .await
+                .expect("admit run");
+            run
+        }
+
         async fn finish_run(&self, run: RunId, terminal: Terminal, at: i64) {
             let claim = self.owner.durable.claim(run).await.expect("claim run");
             let view = self.owner.durable.frontier(run).await.expect("frontier");
@@ -2527,7 +2635,8 @@ mod tests {
             .admit_queued_message(&worker, "req_queued", "msg_watch", 200)
             .await;
         fx.watch_worker(&worker, None).await;
-        fx.establish_question(&worker, run, "req_watch").await;
+        fx.establish_question(&worker, run, "req_watch_a").await;
+        fx.establish_question(&worker, run, "req_watch_b").await;
 
         let bot_resolved = fx.owner.session(&bot_id).await.expect("resolve bot");
         let bot_view = fx.owner.durable.frontier(bot_run).await.expect("bot view");
@@ -2553,11 +2662,14 @@ mod tests {
             )
             .await
             .expect("register completion");
-        let identity = RequestId(crate::owner::completions::interaction_attention_identity(
-            &worker,
-            run,
-            "req_watch",
-        ));
+        let identities: Vec<RequestId> = ["req_watch_a", "req_watch_b"]
+            .into_iter()
+            .map(|request| {
+                RequestId(crate::owner::completions::interaction_attention_identity(
+                    &worker, run, request,
+                ))
+            })
+            .collect();
 
         let outcome = fx.owner.wake_bot_pass().await.expect("wake pass");
         assert_eq!(
@@ -2566,36 +2678,40 @@ mod tests {
                 awaiting_completions: true,
                 needs_poll_retry: false,
             },
-            "matching completion watch must own the primary pending interaction"
+            "matching completion watch must own all pending interactions for its run"
         );
-        assert!(
-            fx.owner
-                .durable
-                .queue()
-                .entry(bot_id.clone(), identity.clone())
-                .await
-                .expect("queue")
-                .is_none(),
-            "Bot wake must not preempt a matching completion watch with a deferred copy"
-        );
+        for identity in &identities {
+            assert!(
+                fx.owner
+                    .durable
+                    .queue()
+                    .entry(bot_id.clone(), identity.clone())
+                    .await
+                    .expect("queue")
+                    .is_none(),
+                "Bot wake must not preempt a matching completion watch with a deferred copy"
+            );
+        }
 
         fx.owner
             .deliver_completions_at(1_001)
             .await
             .expect("deliver completions");
-        let queued = fx
-            .owner
-            .durable
-            .queue()
-            .entry(bot_id.clone(), identity)
-            .await
-            .expect("queue")
-            .expect("completion watch must enqueue attention");
-        assert_eq!(
-            queued.placement,
-            maka_agent_state::queue::Placement::Completion { caller: bot_run },
-            "an active Bot turn must receive completion attention as live steering"
-        );
+        for identity in &identities {
+            let queued = fx
+                .owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), identity.clone())
+                .await
+                .expect("queue")
+                .expect("completion watch must enqueue every parallel attention");
+            assert_eq!(
+                queued.placement,
+                maka_agent_state::queue::Placement::Completion { caller: bot_run },
+                "an active Bot turn must receive every parallel attention as live steering"
+            );
+        }
         let revision = fx
             .owner
             .durable
@@ -2615,7 +2731,7 @@ mod tests {
                 .expect("read queue")
                 .revision,
             revision,
-            "the delivered attention must not be enqueued twice"
+            "the delivered interactions must not be enqueued twice"
         );
         drop(gate);
         fx.close().await;
@@ -2672,6 +2788,79 @@ mod tests {
             queued.placement,
             maka_agent_state::queue::Placement::Followup,
             "only a matching run completion watch owns live steering"
+        );
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn room_worker_wake_stays_non_proactive_after_worker_starts_non_room_run() {
+        let fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let bot_id = fx.open_bot().await;
+        let worker = fx.session_id("w_room_then_normal");
+        fx.create_worker_from(&bot_id, &worker, "Worker", Some(&bot_id))
+            .await;
+        let room_origin = || MessageOrigin::RoomSpace {
+            room_id: "room".into(),
+            space_id: "space".into(),
+            seat_id: "seat".into(),
+        };
+        let room_run = fx
+            .admit_run_with_origin(&worker, 200, Some(room_origin()))
+            .await;
+        let normal_run = fx.admit_run_with_origin(&worker, 201, None).await;
+        let bot_wake_room = fx
+            .admit_run_with_origin(
+                &bot_id,
+                300,
+                Some(MessageOrigin::BotWorker {
+                    session_id: worker.clone(),
+                    run_id: Some(room_run),
+                }),
+            )
+            .await;
+        assert!(
+            !fx.owner
+                .is_proactive_bot_run(bot_wake_room)
+                .await
+                .expect("proactive check"),
+            "a delayed Room notice must stay non-proactive after the worker starts a normal run"
+        );
+        let bot_wake_normal = fx
+            .admit_run_with_origin(
+                &bot_id,
+                301,
+                Some(MessageOrigin::BotWorker {
+                    session_id: worker.clone(),
+                    run_id: Some(normal_run),
+                }),
+            )
+            .await;
+        assert!(
+            fx.owner
+                .is_proactive_bot_run(bot_wake_normal)
+                .await
+                .expect("proactive check")
+        );
+        fx.admit_run_with_origin(&worker, 202, Some(room_origin()))
+            .await;
+        let bot_wake_still_normal = fx
+            .admit_run_with_origin(
+                &bot_id,
+                302,
+                Some(MessageOrigin::BotWorker {
+                    session_id: worker.clone(),
+                    run_id: Some(normal_run),
+                }),
+            )
+            .await;
+        assert!(
+            fx.owner
+                .is_proactive_bot_run(bot_wake_still_normal)
+                .await
+                .expect("proactive check"),
+            "a later Room run must not silence an earlier normal worker notice"
         );
         drop(gate);
         fx.close().await;
