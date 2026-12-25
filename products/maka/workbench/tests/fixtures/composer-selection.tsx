@@ -39,9 +39,7 @@ mount(() => {
         }}
         value="abc"
         sourceOffset={0}
-        tokenColor="#ffffff"
-        tokenBackgroundColor="#000000"
-        tokenIcon=""
+        linkColor="#ffffff"
         captureKeys={[{ key: 'up' }]}
         style={{ height: 80 }}
         onFocus={() => focused.set(true)}

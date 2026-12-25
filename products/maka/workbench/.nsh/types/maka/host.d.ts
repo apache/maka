@@ -49,6 +49,11 @@ export interface ComposerPastedFiles {
   fallbackText?: string | null;
 }
 
+export interface ComposerReference {
+  name: string;
+  session?: ComposerSessionReference | null;
+}
+
 export interface ComposerReplacement {
   start: number;
   end: number;
@@ -325,13 +330,11 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
   value: string;
   valueCount?: number;
   readOnly?: boolean;
-  openSessionReferences?: boolean;
   pasteFiles?: boolean;
   placeholder?: string;
   accessibilityLabel?: string;
-  tokenColor: string;
-  tokenBackgroundColor: string;
-  tokenIcon: string;
+  linkColor: string;
+  renderReference?: (value: ComposerReference) => JSX.Element;
   captureKeys?: (ComposerKeyCapture)[];
   styles?: RichEditorStyles;
   sourceId?: string | null;
@@ -342,7 +345,6 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
   onCompositionChange?: (event: { composing: boolean }) => void;
   onSubmit?: (event: ComposerSubmit) => void;
   onKey?: (event: ComposerKey) => void;
-  onOpenSessionReference?: (event: ComposerSessionReference) => void;
   onFocus?: () => void;
   onBlur?: () => void;
   onPasteFiles?: (event: ComposerPastedFiles) => void;
