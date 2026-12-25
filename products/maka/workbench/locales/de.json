@@ -5055,5 +5055,9 @@
   "Hold input to dictate": "Zum Diktieren Eingabefeld gedrückt halten",
   "Press and hold in any text field to record, then release to insert.": "In einem beliebigen Textfeld gedrückt halten zum Aufnehmen, zum Einfügen loslassen.",
   "Release to insert · Esc to cancel": "Zum Einfügen loslassen · Esc zum Abbrechen",
-  "Used for permission checks and quick automatic decisions.": "Wird für Berechtigungsprüfungen und schnelle automatische Entscheidungen verwendet."
+  "Used for permission checks and quick automatic decisions.": "Wird für Berechtigungsprüfungen und schnelle automatische Entscheidungen verwendet.",
+  "Configured": "Konfiguriert",
+  "Verify ACP support": "ACP-Unterstützung prüfen",
+  "Verifying local ACP agents…": "Lokale ACP-Agents werden geprüft…",
+  "Verification starts each detected agent locally to complete the ACP handshake.": "Zur Überprüfung wird jeder erkannte Agent lokal gestartet, um den ACP-Handshake abzuschließen."
 }

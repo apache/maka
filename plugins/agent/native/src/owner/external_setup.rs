@@ -148,36 +148,90 @@ impl Owner {
 
     pub(crate) async fn external_acp_candidates(
         &self,
+        probe: bool,
         scope: &maka_capabilities::call::Scope,
     ) -> Result<maka_agent_api::external::ExternalAcpCandidates, String> {
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let mut ticket = scope
             .resources
             .reserve()
             .map_err(|error| error.to_string())?;
         ticket.start();
-        let cwd = match self.external_cwd().await? {
-            Some(cwd) => cwd,
-            None => self
-                .home
-                .as_deref()
-                .and_then(std::path::Path::to_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| ".".into()),
+        let outcome = if probe {
+            self.verified_acp_candidates(cwd, scope.cancellation.clone())
+                .await
+        } else {
+            crate::executor::external::acp_candidates(cwd, scope.cancellation.clone())
+                .await
+                .map(|candidates| crate::executor::external::AcpProbeOutcome {
+                    candidates,
+                    ..Default::default()
+                })
+                .map_err(|error| error.to_string())
         };
-        let result =
-            crate::executor::external::acp_candidates(cwd, scope.cancellation.clone()).await;
-        ticket.complete(
-            if matches!(
-                result,
-                Err(maka_agent_ports::executor::Error::CleanupUnconfirmed)
-            ) {
-                Err("ACP candidate probe cleanup is unconfirmed".into())
+        let cleanup_unconfirmed = match &outcome {
+            Ok(outcome) => outcome.cleanup_unconfirmed,
+            Err(_) => false,
+        };
+        let response = match outcome {
+            Ok(mut outcome) => {
+                crate::executor::external::mark_configured(
+                    &mut outcome.candidates,
+                    self.settings
+                        .external
+                        .iter()
+                        .flat_map(|configuration| configuration.acp_agents.values()),
+                );
+                if outcome.cleanup_unconfirmed && outcome.candidates.is_empty() {
+                    Err(maka_agent_ports::executor::Error::CleanupUnconfirmed.to_string())
+                } else if outcome.cancelled && !outcome.cleanup_unconfirmed {
+                    Err(maka_agent_ports::executor::Error::Cancelled.to_string())
+                } else {
+                    Ok(maka_agent_api::external::ExternalAcpCandidates {
+                        candidates: outcome.candidates,
+                    })
+                }
+            }
+            Err(error) => Err(error),
+        };
+        ticket.complete(if cleanup_unconfirmed {
+            Err("ACP candidate probe cleanup is unconfirmed".into())
+        } else {
+            Ok(())
+        });
+        response
+    }
+
+    async fn verified_acp_candidates(
+        &self,
+        cwd: String,
+        cancellation: CancellationToken,
+    ) -> Result<crate::executor::external::AcpProbeOutcome, String> {
+        let (generation, flight) = {
+            let mut slot = self.acp_probe.lock().await;
+            if let Some((generation, flight)) = slot.as_ref() {
+                (*generation, flight.clone())
             } else {
-                Ok(())
-            },
-        );
+                let generation = self
+                    .acp_probe_next
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                let flight =
+                    crate::executor::external::verified_candidates_flight(cwd, cancellation);
+                *slot = Some((generation, flight.clone()));
+                (generation, flight)
+            }
+        };
+        let result = flight.await;
+        {
+            let mut slot = self.acp_probe.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|(current, _)| *current == generation)
+            {
+                *slot = None;
+            }
+        }
         result
-            .map(|candidates| maka_agent_api::external::ExternalAcpCandidates { candidates })
-            .map_err(|error| error.to_string())
     }
 }
