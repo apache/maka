@@ -5033,5 +5033,8 @@
   "Collapse task checklist": "Aufgabenliste einklappen",
   "Expand task checklist": "Aufgabenliste aufklappen",
   "Hide task checklist": "Aufgabenliste ausblenden",
-  "{completed}/{total} completed": "{completed}/{total} abgeschlossen"
+  "{completed}/{total} completed": "{completed}/{total} abgeschlossen",
+  "3 days": "3 Tage",
+  "Auto-dismiss pending choices": "Offene Auswahlkarten automatisch schließen",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Schließt unbeantwortete Baka-Auswahlkarten nach diesem Zeitraum automatisch, ohne Baka zu wecken."
 }

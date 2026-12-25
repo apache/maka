@@ -63,6 +63,7 @@ function makePreferences(overrides = {}) {
     imageGeneration: { mode: 'auto' },
     imageGenerationChoices: [],
     imageGenerationResolved: null,
+    botChoiceAutoExpire: 'off',
     ...overrides,
   };
 }
@@ -612,6 +613,57 @@ test('shell editor tolerates preferences without Git Bash candidates', async () 
       executable: String.raw`C:\Program Files\Git\bin\bash.exe`,
     });
     assert.equal(general.editor()?.executable, '');
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('botChoiceAutoExpire commits valid thresholds and skips redundant same-value updates', async () => {
+  resetGlobals();
+  try {
+    let prefs = makePreferences({ revision: 4, botChoiceAutoExpire: 'off' });
+    const mutations = [];
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const operations = makeOperations();
+    operations.mutate = async (service, method, input) => {
+      mutations.push({ service, method, input });
+      if (service === 'settings' && method === 'updateAssistantPreferences') {
+        prefs = {
+          ...prefs,
+          revision: prefs.revision + 1,
+          botChoiceAutoExpire: input.mutation.value,
+        };
+        return { kind: 'committed', revision: prefs.revision };
+      }
+      throw new Error('unexpected mutation: ' + service + '.' + method);
+    };
+    const general = createGeneralSettings(host, operations, () => true);
+    general.activate();
+    await flush();
+
+    await general.botChoiceAutoExpire({ request: general.action(), value: 'off' });
+    assert.equal(mutations.length, 0);
+
+    await general.botChoiceAutoExpire({ request: general.action(), value: '3d' });
+    assert.equal(mutations.length, 1);
+    assert.deepEqual(mutations[0], {
+      service: 'settings',
+      method: 'updateAssistantPreferences',
+      input: {
+        expectedRevision: 4,
+        mutation: { kind: 'bot_choice_auto_expire', value: '3d' },
+      },
+    });
+    assert.equal(general.facts()?.botChoiceAutoExpire, '3d');
   } finally {
     drainCleanups();
   }

@@ -5033,5 +5033,8 @@
   "Collapse task checklist": "タスクチェックリストを折りたたむ",
   "Expand task checklist": "タスクチェックリストを展開",
   "Hide task checklist": "タスクチェックリストを非表示",
-  "{completed}/{total} completed": "{completed}/{total} 完了"
+  "{completed}/{total} completed": "{completed}/{total} 完了",
+  "3 days": "3 日間",
+  "Auto-dismiss pending choices": "未処理の選択を自動で閉じる",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "この期間を超えた未回答の Baka 選択カードを、Baka を起こさずに自動で閉じます。"
 }

@@ -5033,5 +5033,8 @@
   "Collapse task checklist": "Collapse task checklist",
   "Expand task checklist": "Expand task checklist",
   "Hide task checklist": "Hide task checklist",
-  "{completed}/{total} completed": "{completed}/{total} completed"
+  "{completed}/{total} completed": "{completed}/{total} completed",
+  "3 days": "3 days",
+  "Auto-dismiss pending choices": "Auto-dismiss pending choices",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Automatically close unanswered Baka choice cards after this period without waking Baka."
 }

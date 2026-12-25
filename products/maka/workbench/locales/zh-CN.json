@@ -5033,5 +5033,8 @@
   "Collapse task checklist": "收起任务清单",
   "Expand task checklist": "展开任务清单",
   "Hide task checklist": "隐藏任务清单",
-  "{completed}/{total} completed": "已完成 {completed}/{total}"
+  "{completed}/{total} completed": "已完成 {completed}/{total}",
+  "3 days": "3 天",
+  "Auto-dismiss pending choices": "自动关闭未处理选择",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "超过该时间未处理的 Baka 选择卡将自动关闭，不会唤醒 Baka。"
 }

@@ -5033,5 +5033,8 @@
   "Collapse task checklist": "Свернуть список задач",
   "Expand task checklist": "Развернуть список задач",
   "Hide task checklist": "Скрыть список задач",
-  "{completed}/{total} completed": "Выполнено {completed}/{total}"
+  "{completed}/{total} completed": "Выполнено {completed}/{total}",
+  "3 days": "3 дня",
+  "Auto-dismiss pending choices": "Автозакрытие ожидающих выборов",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Автоматически закрывает неотвеченные карточки выбора Baka по истечении этого срока, не пробуждая Baka."
 }
