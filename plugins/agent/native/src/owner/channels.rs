@@ -2914,6 +2914,9 @@ mod tests {
         if latest.contains(r#""kind":"room_space""#) {
             return TurnPlan::text("Observed").finish(FinishReason::Stop);
         }
+        if latest.contains(r#""kind":"bot_worker""#) && latest.contains(r#""view":"status_only""#) {
+            return tool_call(format!("sleep-attention-{n}"), "sleep", json!({}));
+        }
         if latest.contains("desktop steering")
             && last.is_some_and(|message| message.role == NormalizedRole::User)
         {

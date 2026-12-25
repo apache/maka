@@ -17,14 +17,15 @@
  * under the License.
  */
 
-//! Waking the Bot when a worker it created finishes a run. The worker stays an
-//! ordinary Session; the Bot only keeps a durable watch per worker so that each
-//! finished run is reported to it once, even across restarts.
+//! Waking the Bot when a worker it created finishes a run or waits on input. The
+//! worker stays an ordinary Session; the Bot only keeps a durable watch per worker
+//! so that each finished run or pending interaction is reported to it once, even
+//! across restarts.
 use super::*;
-use crate::owner::notifications::NotificationBackend;
+use crate::owner::notifications::{NotificationBackend, ReturnRoute};
 use maka_agent_facts::durable::{ExecutionIdentity, RunId, Terminal};
-use maka_agent_state::queue::RequestId;
-use std::collections::HashSet;
+use maka_agent_state::{NotificationAttention, queue::RequestId};
+use std::collections::{BTreeSet, HashSet};
 
 const WATCH_PREFIX: &str = "watch/";
 const POLL: Duration = Duration::from_secs(2);
@@ -203,12 +204,14 @@ impl Owner {
             let mut commits = owner.store.subscribe_topic(CommitTopic::BotWatches);
             let mut runs = owner.store.subscribe_topic(CommitTopic::RunFinished);
             let mut completions = owner.store.subscribe_topic(CommitTopic::MessageCompletions);
+            let mut interactions = owner.store.subscribe_topic(CommitTopic::Interactions);
             let mut registration = owner.bot_changes();
             let mut previous_error = None;
             loop {
                 commits.borrow_and_update();
                 runs.borrow_and_update();
                 completions.borrow_and_update();
+                interactions.borrow_and_update();
                 registration.borrow_and_update();
                 if stop.is_cancelled() {
                     return;
@@ -244,6 +247,7 @@ impl Owner {
                     result = commits.changed() => if result.is_err() { return; },
                     result = runs.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
                     result = completions.changed(), if outcome.awaiting_completions => if result.is_err() { return; },
+                    result = interactions.changed(), if owner.bot.session().is_some() => if result.is_err() { return; },
                     result = registration.changed() => if result.is_err() { return; },
                 }
                 // Coalesce a burst of completed worker runs.
@@ -322,42 +326,74 @@ impl Owner {
             .latest_runs(eligible_ids)
             .await
             .map_err(|e| e.to_string())?;
-        let candidates: Vec<_> = eligible
+        let mut terminal_candidates = Vec::new();
+        let mut active_candidates = Vec::new();
+        for (worker, revision, notified, title) in eligible {
+            let Some(latest) = latest_runs.get(&worker) else {
+                continue;
+            };
+            if notified == Some(latest.run) {
+                continue;
+            }
+            if let Some(terminal) = latest.terminal.clone() {
+                terminal_candidates.push((worker, revision, title, latest.run, terminal));
+            } else {
+                active_candidates.push((worker, title, latest.run));
+            }
+        }
+        let active_runs: BTreeSet<RunId> =
+            active_candidates.iter().map(|(_, _, run)| *run).collect();
+        let states = if active_runs.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.durable
+                .notification_states(self.run_owner(), active_runs)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let interaction_candidates: Vec<_> = active_candidates
             .into_iter()
-            .filter_map(|(worker, revision, notified, title)| {
-                let latest = latest_runs.get(&worker)?;
-                if notified == Some(latest.run) {
+            .filter_map(|(worker, _title, run)| {
+                let state = states.get(&run)?;
+                if state.session_id != worker {
                     return None;
                 }
-                let terminal = latest.terminal.clone()?;
-                Some((worker, revision, title, latest.run, terminal))
+                let Some(NotificationAttention::Interaction { request }) = &state.attention else {
+                    return None;
+                };
+                Some((worker, run, request.clone()))
             })
             .collect();
-        if candidates.is_empty() {
+        if terminal_candidates.is_empty() && interaction_candidates.is_empty() {
             return Ok(WakePassOutcome::default());
         }
-        let candidate_ids: Vec<String> = candidates
-            .iter()
-            .map(|(worker, ..)| worker.clone())
-            .collect();
-        let workers_with_completions = self
-            .store
-            .workers_with_message_completions(&self.prefix, candidate_ids, &bot)
-            .await
-            .map_err(|e| e.to_string())?;
-        let busy_workers: HashSet<String> = {
-            let runs = self.runs.lock().await;
-            candidates
+        let (workers_with_completions, busy_workers) = if terminal_candidates.is_empty() {
+            (BTreeSet::new(), HashSet::new())
+        } else {
+            let candidate_ids: Vec<String> = terminal_candidates
                 .iter()
-                .filter(|(worker, ..)| {
-                    !workers_with_completions.contains(worker) && runs.busy(worker)
-                })
                 .map(|(worker, ..)| worker.clone())
-                .collect()
+                .collect();
+            let workers_with_completions = self
+                .store
+                .workers_with_message_completions(&self.prefix, candidate_ids, &bot)
+                .await
+                .map_err(|e| e.to_string())?;
+            let busy_workers: HashSet<String> = {
+                let runs = self.runs.lock().await;
+                terminal_candidates
+                    .iter()
+                    .filter(|(worker, ..)| {
+                        !workers_with_completions.contains(worker) && runs.busy(worker)
+                    })
+                    .map(|(worker, ..)| worker.clone())
+                    .collect()
+            };
+            (workers_with_completions, busy_workers)
         };
         let mut outcome = WakePassOutcome::default();
         let mut unreadable = Vec::new();
-        for (worker, revision, title, run, terminal) in candidates {
+        for (worker, revision, title, run, terminal) in terminal_candidates {
             if workers_with_completions.contains(&worker) {
                 outcome.awaiting_completions = true;
                 continue;
@@ -394,56 +430,21 @@ impl Owner {
                 format!("bot-worker/{worker}/{run}").as_bytes(),
             ))[..32]
                 .to_owned();
-            let Some(bot_run) = self
-                .durable
-                .latest_run(bot.clone())
+            let (source, route) = match self
+                .bot_wake_source_and_route(&bot, &bot_session.configuration)
                 .await
-                .map_err(|e| e.to_string())?
-            else {
-                outcome.needs_poll_retry = true;
-                continue;
-            };
-            let bot_view = self
-                .durable
-                .frontier(bot_run)
-                .await
-                .map_err(|e| e.to_string())?;
-            let source = ExecutionIdentity {
-                session_id: bot.clone(),
-                turn_id: bot_view.spec.turn_id,
-                run_id: bot_run,
-            };
-            let run_label = run.to_string();
-            let backend = match bot_session.configuration.backend.as_ref() {
-                Some(preference) => NotificationBackend::from_preference(preference),
-                None => self
-                    .notification_target(bot_run, &bot_view.spec.backend)
-                    .await
-                    .map(|(backend, _)| backend),
-            };
-            let route = match backend {
-                Ok(backend) => {
-                    match self
-                        .resolve_notification_route(
-                            backend,
-                            &bot,
-                            bot_session.configuration.workspace.clone(),
-                            bot_session.configuration.binding,
-                        )
-                        .await
-                    {
-                        Ok(route) => route,
-                        Err(error) => {
-                            unreadable.push(format!("backend for {worker}: {error}"));
-                            continue;
-                        }
-                    }
+            {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    outcome.needs_poll_retry = true;
+                    continue;
                 }
                 Err(error) => {
                     unreadable.push(format!("backend for {worker}: {error}"));
                     continue;
                 }
             };
+            let run_label = run.to_string();
             let inline = self.run_result(&worker, run, &terminal).await.inline();
             let Some(admission) = self
                 .prepare_notification(
@@ -471,12 +472,119 @@ impl Owner {
                 outcome.needs_poll_retry = true;
             }
         }
+        for (worker, run, request) in interaction_candidates {
+            let identity =
+                crate::owner::completions::interaction_attention_identity(&worker, run, &request);
+            if self
+                .durable
+                .queue()
+                .entry_enqueued_at(bot.clone(), RequestId(identity.clone()))
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                continue;
+            }
+            let pending = match self.pending_interactions(&worker).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    tracing::debug!(%error, worker, "Bot worker interaction recheck deferred");
+                    outcome.needs_poll_retry = true;
+                    continue;
+                }
+            };
+            if !pending
+                .entries
+                .iter()
+                .any(|entry| entry.request_id == request)
+            {
+                continue;
+            }
+            let (source, route) = match self
+                .bot_wake_source_and_route(&bot, &bot_session.configuration)
+                .await
+            {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    outcome.needs_poll_retry = true;
+                    continue;
+                }
+                Err(error) => {
+                    unreadable.push(format!("backend for {worker}: {error}"));
+                    continue;
+                }
+            };
+            let run_label = run.to_string();
+            let Some(admission) = self
+                .prepare_notification(
+                    &source,
+                    &route,
+                    &identity,
+                    |language| {
+                        crate::owner::completions::interaction_attention_message(
+                            language, &worker, &request, &run_label,
+                        )
+                    },
+                    MessageOrigin::BotWorker {
+                        session_id: worker.clone(),
+                    },
+                )
+                .await?
+            else {
+                outcome.needs_poll_retry = true;
+                continue;
+            };
+            if !self.admit_notification(&admission).await? {
+                outcome.needs_poll_retry = true;
+            }
+        }
         // The caller reports a repeated error once.
         if unreadable.is_empty() {
             Ok(outcome)
         } else {
             Err(unreadable.join("\n"))
         }
+    }
+
+    async fn bot_wake_source_and_route(
+        &self,
+        bot: &str,
+        configuration: &maka_agent_api::session::ResolvedConfiguration,
+    ) -> Result<Option<(ExecutionIdentity, ReturnRoute)>, String> {
+        let Some(bot_run) = self
+            .durable
+            .latest_run(bot.to_owned())
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let bot_view = self
+            .durable
+            .frontier(bot_run)
+            .await
+            .map_err(|e| e.to_string())?;
+        let source = ExecutionIdentity {
+            session_id: bot.to_owned(),
+            turn_id: bot_view.spec.turn_id,
+            run_id: bot_run,
+        };
+        let backend = match configuration.backend.as_ref() {
+            Some(preference) => NotificationBackend::from_preference(preference),
+            None => self
+                .notification_target(bot_run, &bot_view.spec.backend)
+                .await
+                .map(|(backend, _)| backend),
+        }?;
+        let route = self
+            .resolve_notification_route(
+                backend,
+                bot,
+                configuration.workspace.clone(),
+                configuration.binding,
+            )
+            .await?;
+        Ok(Some((source, route)))
     }
 
     async fn remember(
@@ -1114,6 +1222,72 @@ mod tests {
                 ])
                 .await
                 .expect("commit watch");
+        }
+
+        async fn establish_question(&self, worker: &str, run: RunId, request_id: &str) {
+            use maka_agent_facts::interaction::{
+                InteractionQuestion, InteractionRecord, InteractionRequest, QuestionOption,
+            };
+            for attempt in 0..8 {
+                let claim = self.owner.durable.claim(run).await.expect("claim run");
+                let view = self.owner.durable.frontier(run).await.expect("frontier");
+                let record = InteractionRecord {
+                    execution: ExecutionIdentity {
+                        session_id: worker.to_owned(),
+                        turn_id: view.spec.turn_id.clone(),
+                        run_id: run,
+                    },
+                    request_id: request_id.to_owned(),
+                    created_at: 1_000,
+                    request: InteractionRequest::Question {
+                        tool_use_id: "tool_ask".into(),
+                        questions: vec![InteractionQuestion {
+                            question: "Approve?".into(),
+                            options: vec![
+                                QuestionOption {
+                                    label: "Yes".into(),
+                                    description: None,
+                                },
+                                QuestionOption {
+                                    label: "No".into(),
+                                    description: None,
+                                },
+                            ],
+                        }],
+                    },
+                    outcome: None,
+                };
+                match self
+                    .owner
+                    .durable
+                    .interactions()
+                    .establish(&claim, (&view).into(), record, None, vec![])
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(maka_event_log::StoreError::RevisionConflict { .. }) if attempt < 7 => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => panic!("establish question: {error}"),
+                }
+            }
+            panic!("establish question revision retries exhausted");
+        }
+
+        async fn answer_question(&self, worker: &str, request_id: &str) {
+            self.owner
+                .durable
+                .interactions()
+                .commit_outcome(
+                    worker,
+                    request_id,
+                    maka_agent_facts::interaction::InteractionOutcome::QuestionAnswer {
+                        answers: vec![Some("Yes".into())],
+                        committed_at: 1_001,
+                    },
+                )
+                .await
+                .expect("answer question");
         }
 
         async fn admit_run(&self, session: &str, at: i64) -> RunId {
@@ -1954,6 +2128,196 @@ mod tests {
         .expect("armed POLL retry must deliver notification after busy clears");
 
         fx.owner.runs.lock().await.preparing.remove(&w_running);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn wake_bot_pass_notifies_pending_interaction_once_and_skips_answered() {
+        let mut fx = WakeFixture::open().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        let bot_id = fx.open_bot().await;
+        let bot_run = fx.admit_run(&bot_id, 100).await;
+        fx.finish_run(bot_run, Terminal::Completed, 101).await;
+
+        let pending = fx.session_id("w_pending");
+        let answered = fx.session_id("w_answered");
+        fx.create_worker_from(&bot_id, &pending, "Pending", Some(&bot_id))
+            .await;
+        fx.create_worker_from(&bot_id, &answered, "Answered", Some(&bot_id))
+            .await;
+        let pending_run = fx.admit_run(&pending, 200).await;
+        let answered_run = fx.admit_run(&answered, 201).await;
+        fx.watch_worker(&pending, None).await;
+        fx.watch_worker(&answered, None).await;
+        fx.establish_question(&pending, pending_run, "req_pending")
+            .await;
+        fx.establish_question(&answered, answered_run, "req_answered")
+            .await;
+        fx.answer_question(&answered, "req_answered").await;
+
+        let outcome = fx.owner.wake_bot_pass().await.expect("wake pass");
+        assert_eq!(outcome, WakePassOutcome::default());
+        let identity = RequestId(crate::owner::completions::interaction_attention_identity(
+            &pending,
+            pending_run,
+            "req_pending",
+        ));
+        let queued = fx
+            .owner
+            .durable
+            .queue()
+            .entry(bot_id.clone(), identity.clone())
+            .await
+            .expect("queue")
+            .expect("pending interaction must wake the Bot");
+        let body = fx
+            .owner
+            .durable
+            .queue()
+            .content(
+                bot_id.clone(),
+                identity.clone(),
+                queued.request.source.clone(),
+            )
+            .await
+            .expect("notification content");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("SessionRespond"), "{body}");
+        assert!(body.contains("req_pending"), "{body}");
+        assert!(body.contains("bot_worker"), "{body}");
+        let answered_identity =
+            RequestId(crate::owner::completions::interaction_attention_identity(
+                &answered,
+                answered_run,
+                "req_answered",
+            ));
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), answered_identity)
+                .await
+                .expect("queue")
+                .is_none(),
+            "answered interaction must not notify the Bot"
+        );
+
+        let enqueued_at = fx
+            .owner
+            .durable
+            .queue()
+            .entry_enqueued_at(bot_id.clone(), identity.clone())
+            .await
+            .expect("enqueued_at")
+            .expect("queued interaction notice");
+        let revision = fx
+            .owner
+            .durable
+            .queue()
+            .read(bot_id.clone())
+            .await
+            .expect("read queue")
+            .revision;
+        let outcome = fx.owner.wake_bot_pass().await.expect("second wake pass");
+        assert_eq!(outcome, WakePassOutcome::default());
+        assert_eq!(
+            fx.owner
+                .durable
+                .queue()
+                .read(bot_id.clone())
+                .await
+                .expect("read queue")
+                .revision,
+            revision,
+            "the same pending interaction must not enqueue a second notice"
+        );
+        assert!(fx.owner.bot.has_watch(&pending).await.unwrap());
+        assert!(fx.owner.bot.has_watch(&answered).await.unwrap());
+
+        drop(gate);
+        fx.reopen_owner().await;
+        let gate = fx.owner.producer_gate.lock().await;
+        fx.owner.bot.load().await.expect("reload bot after restart");
+        let outcome = fx
+            .owner
+            .wake_bot_pass()
+            .await
+            .expect("wake pass after restart");
+        assert_eq!(outcome, WakePassOutcome::default());
+        assert_eq!(
+            fx.owner
+                .durable
+                .queue()
+                .entry_enqueued_at(bot_id.clone(), identity.clone())
+                .await
+                .expect("enqueued_at after restart"),
+            Some(enqueued_at),
+            "durable queue entry must prevent a repeat notice after restart"
+        );
+        drop(gate);
+        fx.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_bot_wake_reports_pending_interaction_before_run_finishes() {
+        let fx = WakeFixture::open().await;
+        let bot_id = fx.open_bot().await;
+        let bot_run = fx.admit_run(&bot_id, 100).await;
+        fx.finish_run(bot_run, Terminal::Completed, 101).await;
+        let worker = fx.session_id("w_interaction_event");
+        fx.create_worker_from(&bot_id, &worker, "Waiting", Some(&bot_id))
+            .await;
+        fx.watch_worker(&worker, None).await;
+        let run = fx.admit_run(&worker, 200).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let started = std::time::Instant::now();
+        fx.establish_question(&worker, run, "req_event").await;
+        let identity = RequestId(crate::owner::completions::interaction_attention_identity(
+            &worker,
+            run,
+            "req_event",
+        ));
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                if fx
+                    .owner
+                    .durable
+                    .queue()
+                    .entry(bot_id.clone(), identity.clone())
+                    .await
+                    .expect("queue entry")
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("pending interaction must wake start_bot_wake immediately");
+        assert!(
+            started.elapsed() < POLL,
+            "interaction-triggered wake took {:?}, expected < {POLL:?}",
+            started.elapsed()
+        );
+        let terminal_identity = RequestId(
+            hex::encode(Sha256::digest(
+                format!("bot-worker/{worker}/{run}").as_bytes(),
+            ))[..32]
+                .to_owned(),
+        );
+        assert!(
+            fx.owner
+                .durable
+                .queue()
+                .entry(bot_id.clone(), terminal_identity)
+                .await
+                .expect("queue entry")
+                .is_none(),
+            "an active run must not produce a terminal worker notification"
+        );
+
         fx.close().await;
     }
 }

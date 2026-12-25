@@ -153,6 +153,36 @@ fn claim_retract_command_id(recipient: &str, worker_session: &str, run: RunId) -
     FactId::try_from(Uuid::from_bytes(bytes)).expect("non-nil claim command id")
 }
 
+pub(super) fn interaction_attention_identity(
+    session_id: &str,
+    run: RunId,
+    request: &str,
+) -> String {
+    let key = format!("session-completion/{session_id}/{run}/interaction/{request}");
+    hex::encode(Sha256::digest(key.as_bytes()))[..32].to_owned()
+}
+
+pub(super) fn interaction_attention_message(
+    language: Language,
+    session_id: &str,
+    request: &str,
+    message_id: &str,
+) -> String {
+    let status_only = format!(
+        "SessionRead({})",
+        serde_json::json!({"sessionId": session_id, "view": "status_only"})
+    );
+    let respond = format!(
+        "SessionRespond({})",
+        serde_json::json!({"sessionId": session_id, "requestId": request})
+    );
+    maka_agent_facts::i18n::driver::delegated_task_needs_attention(
+        language,
+        &format!("{status_only} / {respond}"),
+        message_id,
+    )
+}
+
 impl Notice {
     /// Scoped per worker Run (rather than per `SessionSend` message) once a message has
     /// landed in a Run, so steering an active worker never fans out duplicate notifications.
@@ -167,7 +197,9 @@ impl Notice {
             Self::Unavailable => format!("session-completion/{session_id}/unavailable"),
             Self::Attention { run, cause } => {
                 let cause = match cause {
-                    AttentionCause::Interaction(request) => format!("interaction/{request}"),
+                    AttentionCause::Interaction(request) => {
+                        return interaction_attention_identity(session_id, *run, request);
+                    }
                     AttentionCause::Authority(blocker) => format!("authority/{blocker}"),
                 };
                 format!("session-completion/{session_id}/{run}/{cause}")
@@ -208,11 +240,9 @@ impl Notice {
                 );
                 let instruction = match cause {
                     AttentionCause::Interaction(request) => {
-                        let respond = format!(
-                            "SessionRespond({})",
-                            serde_json::json!({"sessionId": session_id, "requestId": request})
+                        return interaction_attention_message(
+                            language, session_id, request, message_id,
                         );
-                        format!("{status_only} / {respond}")
                     }
                     AttentionCause::Authority(blocker) => {
                         format!("{status_only} (blocker: {blocker})")
