@@ -124,6 +124,11 @@ fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mu
             | Inline::Subscript { content }
             | Inline::Small { content } => collect_inlines(content, container, next_leaf),
             Inline::Code { code } => container.push(code, None),
+            Inline::CodeMarked { content } => {
+                let mut text = String::new();
+                inline_text(content, &mut text);
+                container.push(&text, None);
+            }
             Inline::Keyboard { text } => container.push(text, None),
             Inline::Math { tex } => container.push(tex, None),
             Inline::Link { content, .. } | Inline::Mark { content, .. } => {
@@ -611,6 +616,7 @@ mod tests {
                 | Inline::Strikethrough { content }
                 | Inline::Underline { content }
                 | Inline::Highlight { content, .. }
+                | Inline::CodeMarked { content }
                 | Inline::SearchMatch { content, .. }
                 | Inline::TextStyle { content, .. }
                 | Inline::Superscript { content }

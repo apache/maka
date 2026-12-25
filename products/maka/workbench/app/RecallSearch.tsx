@@ -78,8 +78,16 @@ import {
   fontWeights,
 } from './ui';
 
-export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
-export type RecallTarget = ReturnType<typeof recallDestination>;
+export type RecallAnchor = {
+  messageId: string;
+  position: HistoryRowAddress;
+  through: number;
+  query?: string;
+  terms?: readonly string[];
+};
+export type RecallTarget = Omit<ReturnType<typeof recallDestination>, 'anchor'> & {
+  anchor?: RecallAnchor;
+};
 type Request = {
   rootId: string;
   id: number;
@@ -139,6 +147,7 @@ function excerptRuns(passage: AgentRecallPassage) {
 export function RecallSearch(props: {
   fleet?: WorkspaceBrowserFleet;
   initialRootId?: string;
+  initialQuery?: string;
   origin: string | null;
   /** Start in the origin conversation only; the dialog can widen the search. */
   within?: boolean;
@@ -163,7 +172,8 @@ export function RecallSearch(props: {
           title: root.rootId === fleet.localRootId ? tr('This computer') : root.name,
         })) ?? [],
   );
-  const query = signal('');
+  const initialQuery = props.initialQuery?.trim() ?? '';
+  const query = signal(initialQuery);
   const within = signal(props.within === true && origin !== null);
   const state = signal<SearchState>({ kind: 'empty' });
   const lastAnswer = signal<Answer | null>(null);
@@ -400,6 +410,7 @@ export function RecallSearch(props: {
       );
     }
   };
+  if (initialQuery) search(initialQuery, true);
   const failure = () => {
     const current = state();
     return current.kind === 'failed' ? current : null;
@@ -442,7 +453,20 @@ export function RecallSearch(props: {
     if (current.kind !== 'ready' || current.request.id !== selection.request) return;
     const result = results()[selection.index];
     if (!result) return;
-    await openTarget(recallDestination(current.request.rootId, result), selection.index);
+    const baseTarget = recallDestination(current.request.rootId, result);
+    const trimmedQuery = query().trim();
+    const target: RecallTarget =
+      baseTarget.anchor && (trimmedQuery || current.request.terms.length > 0)
+        ? {
+            ...baseTarget,
+            anchor: {
+              ...baseTarget.anchor,
+              query: trimmedQuery || current.request.terms.join(' '),
+              terms: [...current.request.terms],
+            },
+          }
+        : baseTarget;
+    await openTarget(target, selection.index);
   };
   const chooseRecent = async (ref: RecentRow['ref']) => {
     const rowIndex = recentRows().findIndex(

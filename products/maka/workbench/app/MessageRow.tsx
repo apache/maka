@@ -43,6 +43,12 @@ import {
 import type { MessageOrigin, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { InlineCitation } from './answerCitations';
 import { MarkdownBody } from './MarkdownBody';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+  type PreviewSearchHighlighter,
+} from './conversationFindCore';
 import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -77,6 +83,7 @@ import {
   raisedShadow,
   fontSizes,
   menuDetailTextStyle,
+  isDark,
 } from './ui';
 import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ToolActivity } from './toolActivity';
@@ -218,6 +225,8 @@ export function MessageRow({
   beside,
   citations,
   bindToc,
+  bindSearch,
+  highlightPreview,
   hasSources,
   openSources,
   highlighted,
@@ -264,6 +273,8 @@ export function MessageRow({
   localQuickReply?: boolean;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
   hasSources?(): boolean;
   openSources?(): void;
   highlighted?: () => boolean;
@@ -336,7 +347,15 @@ export function MessageRow({
         // A failure is a notice about the run, not an answer: one quiet line, with
         // no source view since its source is the same text.
         // On the desktop its mark sits over Retry's, and the text over Retry's label.
-        if (row().role === 'failure')
+        const plainSearch = bindSearch?.('plain');
+        const plainHighlight = plainSearch ? () => plainSearch.highlight() : undefined;
+        if (row().role === 'failure') {
+          const failureText = () => row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase());
+          const failureRuns = () => {
+            const active = plainHighlight?.();
+            if (!active || active.ranges.length === 0) return null;
+            return splitHighlightRuns(failureText(), active.ranges, active.current);
+          };
           return (
             <View style={{ gap: 4, paddingVertical: 4 }}>
               <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
@@ -358,7 +377,29 @@ export function MessageRow({
                   ]}
                 >
                   {/* Host reasons start in lower case: "model HTTP request failed …". */}
-                  {row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase())}
+                  <If when={failureRuns() !== null} else={failureText()}>
+                    <Each
+                      of={failureRuns() ?? []}
+                      key={(run) => `${run.offset}:${run.text.length}`}
+                    >
+                      {(run) => (
+                        <Text
+                          style={
+                            run().kind === 'plain'
+                              ? undefined
+                              : {
+                                  backgroundColor: searchMatchBackground(
+                                    isDark(),
+                                    run().kind === 'current',
+                                  ),
+                                }
+                          }
+                        >
+                          {run().text}
+                        </Text>
+                      )}
+                    </Each>
+                  </If>
                   {(repeats?.() ?? 1) > 1
                     ? ` · ${tr('Failed {count} times', { count: repeats!() })}`
                     : ''}
@@ -367,6 +408,7 @@ export function MessageRow({
               {failureActions?.(row)}
             </View>
           );
+        }
         const expanded = viewState?.expanded ?? signal(false),
           sourceMode = viewState?.sourceMode ?? signal(false);
         const ownsRow = (action: MessageRowToggle) => {
@@ -482,6 +524,7 @@ export function MessageRow({
               sessionId={sessionId}
               row={row}
               sourceId={sourceId()}
+              bindSearch={bindSearch}
               compact
               fullColor
               text={text}
@@ -573,7 +616,11 @@ export function MessageRow({
                           <Text
                             style={{ ...secondaryTextStyle, color: C.text, userSelect: 'text' }}
                           >
-                            <SourceText row={row} sourceId={sourceId()} />
+                            <SourceText
+                              row={row}
+                              sourceId={sourceId()}
+                              highlight={plainHighlight}
+                            />
                           </Text>
                         }
                       >
@@ -848,7 +895,11 @@ export function MessageRow({
                                   }
                                 >
                                   <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                    <SourceText row={row} sourceId={sourceId()} />
+                                    <SourceText
+                                      row={row}
+                                      sourceId={sourceId()}
+                                      highlight={plainHighlight}
+                                    />
                                   </Text>
                                 </View>
                               );
@@ -858,6 +909,7 @@ export function MessageRow({
                             <MarkdownBody
                               citations={citations}
                               bindToc={bindToc}
+                              bindSearch={bindSearch}
                               sessionId={sessionId}
                               row={row}
                               sourceId={sourceId()}
@@ -886,7 +938,11 @@ export function MessageRow({
                               }
                             >
                               <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                <SourceText row={row} sourceId={sourceId()} />
+                                <SourceText
+                                  row={row}
+                                  sourceId={sourceId()}
+                                  highlight={plainHighlight}
+                                />
                               </Text>
                             </View>
                           );
@@ -1074,7 +1130,36 @@ export function MessageRow({
                               { numberOfLines: 1, textOverflow: 'ellipsis' },
                             ]}
                           >
-                            {preview()}
+                            {(() => {
+                              const titleText = preview();
+                              const active = highlightPreview?.(titleText, rowKey(row()));
+                              if (!active || active.ranges.length === 0) return titleText;
+                              const runs = splitHighlightRuns(
+                                titleText,
+                                active.ranges,
+                                active.current,
+                              );
+                              return (
+                                <Each of={runs} key={(run) => `${run.offset}:${run.text.length}`}>
+                                  {(run) => (
+                                    <Text
+                                      style={
+                                        run().kind === 'plain'
+                                          ? undefined
+                                          : {
+                                              backgroundColor: searchMatchBackground(
+                                                isDark(),
+                                                run().kind === 'current',
+                                              ),
+                                            }
+                                      }
+                                    >
+                                      {run().text}
+                                    </Text>
+                                  )}
+                                </Each>
+                              );
+                            })()}
                           </Text>
                         </Disclosure>
                         <If when={streamingThought() !== null}>
@@ -1095,6 +1180,7 @@ export function MessageRow({
                               else={
                                 <MarkdownBody
                                   citations={citations}
+                                  bindSearch={bindSearch}
                                   sessionId={sessionId}
                                   row={row}
                                   sourceId={sourceId()}
@@ -1110,7 +1196,11 @@ export function MessageRow({
                                   { userSelect: 'text' },
                                 ]}
                               >
-                                <SourceText row={row} sourceId={sourceId()} />
+                                <SourceText
+                                  row={row}
+                                  sourceId={sourceId()}
+                                  highlight={plainHighlight}
+                                />
                               </Text>
                             </If>
                           </View>
@@ -1256,6 +1346,7 @@ export function MessageRow({
                             expanded={expanded}
                             menu={menu ? withMenu : undefined}
                             onCollapse={selection.clear}
+                            highlightPreview={highlightPreview}
                           >
                             <SkillMessage
                               row={row}
@@ -1267,6 +1358,7 @@ export function MessageRow({
                               userScroll={userScroll}
                               menu={menu ? withMenu : undefined}
                               selection={selection}
+                              bindSearch={bindSearch}
                             />
                           </UserMessageBody>
                         </View>

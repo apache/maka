@@ -139,6 +139,7 @@ export type RoomComposerHandle = {
   mention(id: string): void;
   reply(message: AgentRoomMessage): void;
   deliverPrompt(action: RoomComposerPromptAction): boolean;
+  focus(): void;
 };
 
 type MentionSection = 'all' | 'members' | 'roles' | 'rooms' | 'others';
@@ -432,6 +433,9 @@ export function RoomComposer(props: {
         editor()?.focus();
       }
       return true;
+    },
+    focus() {
+      editor()?.focus();
     },
   };
   let roleWatch: { close(): Promise<void> } | null = null;

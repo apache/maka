@@ -358,7 +358,7 @@ type OverlayTarget = {
       initialSessions?: readonly AgentSession[];
     }
   // `within`: the search starts in the open conversation only.
-  | { kind: 'search'; within?: boolean }
+  | { kind: 'search'; within?: boolean; initialQuery?: string }
   | { kind: 'models'; focusOnClose?: 'composer' }
   | { kind: 'settings'; model?: ModelSelection; page?: string }
   | {
@@ -2288,13 +2288,18 @@ export function createConversationUi(
     if (closeCommand(context)) open({ kind: 'search', sessionId: context.sessionId });
   };
   const commandFind = (context: ActionContext) => {
+    if (!closeCommand(context)) return;
+    const owner = handle();
+    if (owner?.openFind) {
+      owner.openFind();
+      return;
+    }
     // With no conversation open, Find searches them all.
-    if (closeCommand(context))
-      open({
-        kind: 'search',
-        sessionId: context.sessionId,
-        within: handle() !== null,
-      });
+    open({
+      kind: 'search',
+      sessionId: context.sessionId,
+      within: false,
+    });
   };
   const commandNew = (context: ActionContext) => {
     if (closeCommand(context)) newConversation(context.sessionId);
@@ -4988,6 +4993,14 @@ export function createConversationUi(
                 const renderConversation = (id: () => string) => (
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
+                    openRecall={(initialQuery) =>
+                      open({
+                        kind: 'search',
+                        sessionId: id(),
+                        within: false,
+                        initialQuery,
+                      })
+                    }
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
                     botHeaderSlot={
                       side || input.compact !== undefined
@@ -5735,6 +5748,7 @@ export function createConversationUi(
                   return (
                     <RecallSearch
                       fleet={effectiveFleet()}
+                      initialQuery={current.initialQuery}
                       origin={current.sessionId}
                       within={current.within}
                       open={(origin, target) =>

@@ -30,6 +30,7 @@ use nsh_core::element::AnyElement;
 pub(super) use self::syntect_highlighter::{built_in, highlighted_now};
 #[cfg(all(feature = "highlight", feature = "rich-editor"))]
 pub(crate) use self::syntect_highlighter::{tokens_later, tokens_now};
+use super::document::CodeSearchMatch;
 use crate::syntax::Token;
 
 /// Tokens of a block's code: byte ranges in order, not overlapping, on
@@ -56,7 +57,10 @@ pub(crate) async fn tokens_later(_: String, _: String) -> Option<Tokens> {
 
 /// No built-in highlighter without the feature: code blocks are plain.
 #[cfg(not(feature = "highlight"))]
-pub(super) fn built_in(_: &super::CodeBlock) -> Option<Vec<nsh_core::element::AnyElement>> {
+pub(super) fn built_in(
+    _: &super::CodeBlock,
+    _: impl Fn(nsh_core::element::Text, bool) -> nsh_core::element::Text + Clone + 'static,
+) -> Option<Vec<nsh_core::element::AnyElement>> {
     crate::syntax::warn_no_highlight();
     None
 }
@@ -70,20 +74,82 @@ pub(super) fn highlighted_now(_: &super::CodeBlock) -> Option<SharedTokens> {
 /// `code` in spans styled by its `tokens` (byte ranges of it, in order, not
 /// overlapping); what lies between them is plain.
 pub(super) fn spans(code: &str, tokens: &[(Range<usize>, Token)]) -> Vec<AnyElement> {
+    spans_with_matches(code, tokens, &[], |span, _| span)
+}
+
+/// `code` in spans styled by `tokens` and overlaid with `matches` via `mark`.
+pub(super) fn spans_with_matches(
+    code: &str,
+    tokens: &[(Range<usize>, Token)],
+    matches: &[CodeSearchMatch],
+    mark: impl Fn(nsh_core::element::Text, bool) -> nsh_core::element::Text,
+) -> Vec<AnyElement> {
     use nsh_core::prelude::{IntoElement, Styled, text};
-    let mut out = Vec::with_capacity(tokens.len() * 2 + 1);
+    let mut out = Vec::with_capacity(tokens.len() * 2 + matches.len() * 2 + 1);
+    let mut match_idx = 0usize;
+    let emit = |out: &mut Vec<AnyElement>,
+                start: usize,
+                end: usize,
+                token: Option<Token>,
+                match_idx: &mut usize| {
+        if start >= end {
+            return;
+        }
+        while *match_idx < matches.len() && matches[*match_idx].end <= start {
+            *match_idx += 1;
+        }
+        let mut cur = start;
+        let mut scan = *match_idx;
+        while scan < matches.len() && matches[scan].start < end {
+            let m = &matches[scan];
+            let m_start = cur.max(m.start);
+            let m_end = end.min(m.end);
+            if m_start > cur {
+                let mut span = text(code[cur..m_start].to_owned());
+                if let Some(tok) = token {
+                    *span.style() = tok.style();
+                }
+                out.push(span.into_element());
+            }
+            if m_end > m_start {
+                let mut span = text(code[m_start..m_end].to_owned());
+                if let Some(tok) = token {
+                    *span.style() = tok.style();
+                }
+                out.push(mark(span, m.current).into_element());
+                cur = m_end;
+            }
+            if m.end <= end {
+                scan += 1;
+            } else {
+                break;
+            }
+        }
+        *match_idx = scan;
+        if cur < end {
+            let mut span = text(code[cur..end].to_owned());
+            if let Some(tok) = token {
+                *span.style() = tok.style();
+            }
+            out.push(span.into_element());
+        }
+    };
     let mut at = 0;
     for (range, token) in tokens {
         if range.start > at {
-            out.push(text(code[at..range.start].to_owned()).into_element());
+            emit(&mut out, at, range.start, None, &mut match_idx);
         }
-        let mut span = text(code[range.clone()].to_owned());
-        *span.style() = token.style();
-        out.push(span.into_element());
+        emit(
+            &mut out,
+            range.start,
+            range.end,
+            Some(*token),
+            &mut match_idx,
+        );
         at = range.end;
     }
     if at < code.len() {
-        out.push(text(code[at..].to_owned()).into_element());
+        emit(&mut out, at, code.len(), None, &mut match_idx);
     }
     out
 }
@@ -210,7 +276,9 @@ mod syntect_highlighter {
         util::LinesWithEndings,
     };
 
-    use super::{SharedTokens, spans};
+    use super::SharedTokens;
+    #[cfg(test)]
+    use super::spans;
     use crate::{
         syntax::{Parse, find_syntax, loaded, plain, scope_token, syntaxes},
         text_view::CodeBlock,
@@ -283,24 +351,36 @@ mod syntect_highlighter {
     /// The spans of a code block highlighted by the built-in highlighter,
     /// or `None` for a block it leaves plain (no language, or one syntect
     /// does not know).
-    pub(in crate::text_view) fn built_in(code: &CodeBlock) -> Option<Vec<AnyElement>> {
+    pub(in crate::text_view) fn built_in(
+        code: &CodeBlock,
+        mark: impl Fn(nsh_core::element::Text, bool) -> nsh_core::element::Text + Clone + 'static,
+    ) -> Option<Vec<AnyElement>> {
         let language = code.language.as_deref()?.trim();
         if plain(language) {
             return None;
         }
         let partial = if loaded() {
             match now(find_syntax(language)?, &code.code) {
-                Ok(tokens) => return Some(spans(&code.code, &tokens)),
+                Ok(tokens) => {
+                    return Some(super::spans_with_matches(
+                        &code.code,
+                        &tokens,
+                        &code.search_matches,
+                        mark,
+                    ));
+                }
                 Err(partial) => partial,
             }
         } else {
             Tokens::new()
         };
         let source = code.code.clone();
+        let matches = code.search_matches.clone();
         let highlighted = signal(SharedTokens::from(partial));
         later(language.to_owned(), source.clone(), highlighted);
         Some(vec![dynamic(move || {
-            highlighted.with(|tokens| spans(&source, tokens))
+            highlighted
+                .with(|tokens| super::spans_with_matches(&source, tokens, &matches, mark.clone()))
         })])
     }
 

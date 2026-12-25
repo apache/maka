@@ -18,20 +18,55 @@
  */
 
 import { Text } from 'nsh';
+import {
+  searchMatchBackground,
+  splitSourceFragments,
+  type SegmentSearchHighlight,
+} from './conversationFindCore';
 import type { Row } from './history';
+import { isDark } from './ui';
 
 /** Canonical history and a live opening address the same original text. */
-export function SourceText(props: { row(): Row; sourceId: string }) {
+export function SourceText(props: {
+  row(): Row;
+  sourceId: string;
+  highlight?(): SegmentSearchHighlight | null;
+}) {
+  const fragments = () => props.row().fragments ?? [{ offset: 0, text: props.row().text }];
+  const slices = () => {
+    const active = props.highlight?.();
+    if (!active || active.ranges.length === 0) return null;
+    return splitSourceFragments(fragments(), active.ranges, active.current);
+  };
   return (
-    <Each
-      of={props.row().fragments ?? [{ offset: 0, text: props.row().text }]}
-      key={(fragment) => fragment.offset}
+    <If
+      when={slices() !== null}
+      else={
+        <Each of={fragments()} key={(fragment) => fragment.offset}>
+          {(fragment) => (
+            <Text textSource={{ id: props.sourceId, offset: fragment().offset }}>
+              {fragment().text}
+            </Text>
+          )}
+        </Each>
+      }
     >
-      {(fragment) => (
-        <Text textSource={{ id: props.sourceId, offset: fragment().offset }}>
-          {fragment().text}
-        </Text>
-      )}
-    </Each>
+      <Each of={slices() ?? []} key={(slice) => `${slice.offset}:${slice.text.length}`}>
+        {(slice) => (
+          <Text
+            textSource={{ id: props.sourceId, offset: slice().offset }}
+            style={
+              slice().kind === 'plain'
+                ? undefined
+                : {
+                    backgroundColor: searchMatchBackground(isDark(), slice().kind === 'current'),
+                  }
+            }
+          >
+            {slice().text}
+          </Text>
+        )}
+      </Each>
+    </If>
   );
 }

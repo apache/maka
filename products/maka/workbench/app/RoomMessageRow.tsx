@@ -37,6 +37,11 @@ import type { ImagePreview } from './ImageThumbnail';
 import { LoadingIndicator } from './Loading';
 import { DayDivider, NewDivider, type DayLabel } from './TimelineDividers';
 import { isCopyableLinkUrl, openInlineLinkContextMenu } from './LinkContextMenu';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+} from './conversationFindCore';
 import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
 import { RichInput } from './RichInput';
@@ -82,6 +87,7 @@ import {
   dropdownMotionProps,
   floatingStyle,
   inputTextStyle,
+  isDark,
   isTouchIdiom,
   lineWidth,
   menuRowHoverStyle,
@@ -108,6 +114,7 @@ export function RoomMessageRow(props: {
   isLive(): boolean;
   isHighlighted(): boolean;
   highlightTick(): number;
+  bindSearch?: BindSearchHighlight;
   isEditing(): boolean;
   isSavingEdit?(): boolean;
   editDraft(): string;
@@ -294,6 +301,7 @@ export function RoomMessageRow(props: {
             <MarkdownBody
               selectable={false}
               selection={selection}
+              bindSearch={props.bindSearch}
               row={() => ({
                 key: props.message().id + ':' + String(props.message().editedAt ?? 0),
                 messageId: props.message().id,
@@ -319,33 +327,84 @@ export function RoomMessageRow(props: {
                   : `${index}:m\0${segment.target}\0${segment.label}`
               }
             >
-              {(item) => {
-                const segment = item();
-                return segment.kind === 'text' ? (
-                  <Text>{segment.text}</Text>
-                ) : (
-                  <Text
-                    role="link"
-                    style={{
-                      color: C.accentText,
-                      textDecorationLine: 'underline',
-                      textDecorationColor: C.accentText + '66',
-                    }}
-                    onPress={() => void props.onOpenLink(segment.target, () => false)}
-                    onContextMenu={
-                      isCopyableLinkUrl(segment.target)
-                        ? (event) =>
-                            openInlineLinkContextMenu(event.pagePosition, {
-                              url: segment.target,
-                              onOpen: () => void props.onOpenLink(segment.target, () => false),
-                              selection,
-                              onError: props.onError,
-                            })
-                        : undefined
+              {(item, index) => {
+                const inlinePart = props.bindSearch?.(`inline:${index()}`);
+                const runsFor = (text: string) => {
+                  const active = inlinePart?.highlight();
+                  if (!active || active.ranges.length === 0) return null;
+                  return splitHighlightRuns(text, active.ranges, active.current);
+                };
+                const renderRuns = (text: string) => {
+                  const runs = runsFor(text);
+                  if (!runs) return text;
+                  return (
+                    <Each of={runs} key={(run) => `${run.offset}:${run.text.length}`}>
+                      {(run) => (
+                        <Text
+                          style={
+                            run().kind === 'plain'
+                              ? undefined
+                              : {
+                                  backgroundColor: searchMatchBackground(
+                                    isDark(),
+                                    run().kind === 'current',
+                                  ),
+                                }
+                          }
+                        >
+                          {run().text}
+                        </Text>
+                      )}
+                    </Each>
+                  );
+                };
+                return (
+                  <If
+                    when={item().kind === 'text'}
+                    else={
+                      <Text
+                        role="link"
+                        style={{
+                          color: C.accentText,
+                          textDecorationLine: 'underline',
+                          textDecorationColor: C.accentText + '66',
+                        }}
+                        onPress={() => {
+                          const seg = item();
+                          if (seg.kind !== 'text') void props.onOpenLink(seg.target, () => false);
+                        }}
+                        onContextMenu={
+                          (() => {
+                            const seg = item();
+                            return seg.kind !== 'text' && isCopyableLinkUrl(seg.target);
+                          })()
+                            ? (event) => {
+                                const seg = item();
+                                if (seg.kind === 'text') return;
+                                openInlineLinkContextMenu(event.pagePosition, {
+                                  url: seg.target,
+                                  onOpen: () => void props.onOpenLink(seg.target, () => false),
+                                  selection,
+                                  onError: props.onError,
+                                });
+                              }
+                            : undefined
+                        }
+                      >
+                        {(() => {
+                          const seg = item();
+                          return seg.kind === 'text' ? '' : renderRuns(seg.label);
+                        })()}
+                      </Text>
                     }
                   >
-                    {segment.label}
-                  </Text>
+                    <Text>
+                      {(() => {
+                        const seg = item();
+                        return seg.kind === 'text' ? renderRuns(seg.text) : '';
+                      })()}
+                    </Text>
+                  </If>
                 );
               }}
             </Each>

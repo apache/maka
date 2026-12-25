@@ -18,6 +18,11 @@
  */
 
 import { computed, Text, windowSize, type JSX, type Signal } from 'nsh';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type PreviewSearchHighlighter,
+} from './conversationFindCore';
 import { roomInvitation } from './RoomInviteCard';
 import { tr } from './locale';
 import {
@@ -26,6 +31,7 @@ import {
   captionTextStyle,
   controlStyle,
   DisclosureChevron,
+  isDark,
   readingTextStyle,
 } from './ui';
 import {
@@ -39,6 +45,7 @@ export function UserMessageBody(props: {
   children: JSX.Element;
   menu?(body: JSX.Element): JSX.Element;
   onCollapse?(): void;
+  highlightPreview?: PreviewSearchHighlighter;
 }) {
   const preview = computed(() =>
     userMessagePreview(
@@ -48,6 +55,13 @@ export function UserMessageBody(props: {
   );
   const expanded = () => props.expanded();
   const label = () => (expanded() ? tr('Collapse message') : tr('Expand message'));
+  const previewRuns = () => {
+    const text = preview();
+    if (!text) return null;
+    const active = props.highlightPreview?.(text);
+    if (!active || active.ranges.length === 0) return null;
+    return splitHighlightRuns(text, active.ranges, active.current);
+  };
   const previewBody = () => (
     <Text
       style={{
@@ -57,7 +71,23 @@ export function UserMessageBody(props: {
         textOverflow: 'ellipsis',
       }}
     >
-      {preview()}
+      <If when={previewRuns() !== null} else={preview()}>
+        <Each of={previewRuns() ?? []} key={(run) => `${run.offset}:${run.text.length}`}>
+          {(run) => (
+            <Text
+              style={
+                run().kind === 'plain'
+                  ? undefined
+                  : {
+                      backgroundColor: searchMatchBackground(isDark(), run().kind === 'current'),
+                    }
+              }
+            >
+              {run().text}
+            </Text>
+          )}
+        </Each>
+      </If>
     </Text>
   );
 

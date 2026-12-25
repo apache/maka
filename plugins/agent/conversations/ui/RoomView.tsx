@@ -83,6 +83,7 @@ export function RoomView(props: {
   renderAgentSide?: RoomSidePaneFactory;
   sideAskMode?: WorkspaceViewInput['selectionAskMode'];
   deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
+  registerFind?(handler: () => boolean): () => void;
 }) {
   const input = props.input;
   const selected = input.sessionId;
@@ -246,6 +247,14 @@ export function RoomView(props: {
     openLink: resources.openLink,
     openAttachment: resources.openAttachment,
   });
+  if (props.registerFind) {
+    const openFind = () => {
+      if (!input.visible() || input.blocked?.()) return false;
+      return rooms.openFind();
+    };
+    const unregister = props.registerFind(openFind);
+    cleanup(unregister);
+  }
   input.attach({
     title: rooms.title,
     overlays: () => (

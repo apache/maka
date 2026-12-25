@@ -139,3 +139,40 @@ fn empty_ranges_or_a_new_text_show_no_match() {
     app.wait_for("text:/A new text/").unwrap();
     wait(&mut app, "café", &[None]);
 }
+
+const CODE_DOC: &str = "Use `needle` here:\n\n```rust\nfn needle() {\n    let needle = 1;\n}\n```";
+
+#[component]
+fn FindInCode() -> impl IntoElement {
+    let ranges = signal(Vec::<TextViewRange>::new());
+    let current = signal(None::<u32>);
+    view()
+        .child(
+            view().w(px(320.0)).child(
+                text_view()
+                    .test_id("view")
+                    .markdown(Some(CODE_DOC.into()))
+                    .search_matches(move || ranges.get())
+                    .current_search_match(move || current.get()),
+            ),
+        )
+        .child(button("Find needle", move || {
+            ranges.set(ranges_of(CODE_DOC, "needle"));
+            current.set(Some(0));
+        }))
+        .child(button("Next code", move || current.set(Some(2))))
+}
+
+#[test]
+fn inline_code_and_fenced_code_blocks_draw_search_matches() {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<FindInCode>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("text:Find needle").unwrap();
+    wait(&mut app, "needle", &[Some(0.55), Some(0.25), Some(0.25)]);
+    app.press("text:Next code").unwrap();
+    wait(&mut app, "needle", &[Some(0.25), Some(0.25), Some(0.55)]);
+}
