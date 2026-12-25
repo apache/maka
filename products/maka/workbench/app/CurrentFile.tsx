@@ -1482,6 +1482,12 @@ function SourceEditorView(props: {
   const selections = signal<EditorSelection[]>([]);
   const flashRange = signal<EditorRange | null>(null);
   const hoverCard = signal<HoverCardState | null>(null);
+  const lastHover = signal<HoverCardState | null>(null);
+  effect(() => {
+    const current = hoverCard();
+    if (current !== null) lastHover.set(current);
+  });
+  const shownHover = () => hoverCard() ?? lastHover();
   const draftNote = signal<FileDraftNote | null>(null);
 
   let editorRef: EditorRef | undefined;
@@ -2257,119 +2263,109 @@ function SourceEditorView(props: {
         </ContextMenu>
       </If>
 
-      {(() => {
-        const lastHover = signal<ReturnType<typeof hoverCard>>(null);
-        effect(() => {
-          const current = hoverCard();
-          if (current !== null) lastHover.set(current);
-        });
-        const shown = () => hoverCard() ?? lastHover();
-        return (
-          <AnimatedOverlay
-            open={hoverCard() !== null && props.navigation !== undefined}
-            anchor={shown()?.anchor}
-            placement="top"
-            align="start"
-            offset={6}
-            margin={8}
-            onPressOutside={() => hoverCard.set(null)}
-            onCancel={() => hoverCard.set(null)}
-            onClosed={() => {
-              if (hoverCard() === null) lastHover.set(null);
+      <AnimatedOverlay
+        open={hoverCard() !== null && props.navigation !== undefined}
+        anchor={shownHover()?.anchor}
+        placement="top"
+        align="start"
+        offset={6}
+        margin={8}
+        onPressOutside={() => hoverCard.set(null)}
+        onCancel={() => hoverCard.set(null)}
+        onClosed={() => {
+          if (hoverCard() === null) lastHover.set(null);
+        }}
+      >
+        <If when={shownHover() !== null && props.navigation !== undefined}>
+          <View
+            onMouseEnter={() => {
+              pointerInHover = true;
+              clearTimeout(hoverTimer);
+            }}
+            onMouseLeave={() => {
+              pointerInHover = false;
+              scheduleCloseHover();
+            }}
+            style={{
+              ...floatingStyle(),
+              maxWidth: 420,
+              padding: 8,
+              gap: 6,
+              backgroundColor: C.card,
             }}
           >
-            <If when={shown() !== null && props.navigation !== undefined}>
-              <View
-                onMouseEnter={() => {
-                  pointerInHover = true;
-                  clearTimeout(hoverTimer);
+            <Scroll style={{ maxHeight: 180 }}>
+              <TextView
+                markdown={shownHover()!.markdown}
+                contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
+                styles={{
+                  root: { ...captionTextStyle, color: C.text },
+                  paragraph: captionTextStyle,
+                  link: { color: C.accentText },
+                  code: { color: C.text, backgroundColor: C.raised, borderRadius: radius(4) },
                 }}
-                onMouseLeave={() => {
-                  pointerInHover = false;
-                  scheduleCloseHover();
+              />
+            </Scroll>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                gap: 6,
+                borderTopWidth: 1,
+                borderTopColor: C.lineSoft,
+                paddingTop: 6,
+              }}
+            >
+              <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
+                {shownHover()!.backendLabel}
+              </Text>
+              <Button
+                onPress={() => {
+                  const pos = shownHover()!.position;
+                  hoverCard.set(null);
+                  void props.navigation!.goToDefinition(pos);
                 }}
                 style={{
-                  ...floatingStyle(),
-                  maxWidth: 420,
-                  padding: 8,
-                  gap: 6,
-                  backgroundColor: C.card,
+                  ...controlStyle(),
+                  minHeight: 24,
+                  height: 24,
+                  paddingHorizontal: 8,
+                  backgroundColor: C.cardRaised,
+                }}
+                surface="filled"
+                focusStyle={{
+                  backgroundColor: layered(C.cardRaised, 'hover'),
+                  borderColor: C.accent,
                 }}
               >
-                <Scroll style={{ maxHeight: 180 }}>
-                  <TextView
-                    markdown={shown()!.markdown}
-                    contextMenu={textViewLinkContextMenu({ canOpen: false })}
-                    onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
-                    styles={{
-                      root: { ...captionTextStyle, color: C.text },
-                      paragraph: captionTextStyle,
-                      link: { color: C.accentText },
-                      code: { color: C.text, backgroundColor: C.raised, borderRadius: radius(4) },
-                    }}
-                  />
-                </Scroll>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 6,
-                    borderTopWidth: 1,
-                    borderTopColor: C.lineSoft,
-                    paddingTop: 6,
-                  }}
-                >
-                  <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
-                    {shown()!.backendLabel}
-                  </Text>
-                  <Button
-                    onPress={() => {
-                      const pos = shown()!.position;
-                      hoverCard.set(null);
-                      void props.navigation!.goToDefinition(pos);
-                    }}
-                    style={{
-                      ...controlStyle(),
-                      minHeight: 24,
-                      height: 24,
-                      paddingHorizontal: 8,
-                      backgroundColor: C.cardRaised,
-                    }}
-                    surface="filled"
-                    focusStyle={{
-                      backgroundColor: layered(C.cardRaised, 'hover'),
-                      borderColor: C.accent,
-                    }}
-                  >
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Definition')}</Text>
-                  </Button>
-                  <Button
-                    onPress={() => {
-                      const pos = shown()!.position;
-                      hoverCard.set(null);
-                      void props.navigation!.findReferences(pos);
-                    }}
-                    style={{
-                      ...controlStyle(),
-                      minHeight: 24,
-                      height: 24,
-                      paddingHorizontal: 8,
-                      backgroundColor: C.cardRaised,
-                    }}
-                    surface="filled"
-                    focusStyle={{
-                      backgroundColor: layered(C.cardRaised, 'hover'),
-                      borderColor: C.accent,
-                    }}
-                  >
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{tr('References')}</Text>
-                  </Button>
-                </View>
-              </View>
-            </If>
-          </AnimatedOverlay>
-        );
-      })()}
+                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Definition')}</Text>
+              </Button>
+              <Button
+                onPress={() => {
+                  const pos = shownHover()!.position;
+                  hoverCard.set(null);
+                  void props.navigation!.findReferences(pos);
+                }}
+                style={{
+                  ...controlStyle(),
+                  minHeight: 24,
+                  height: 24,
+                  paddingHorizontal: 8,
+                  backgroundColor: C.cardRaised,
+                }}
+                surface="filled"
+                focusStyle={{
+                  backgroundColor: layered(C.cardRaised, 'hover'),
+                  borderColor: C.accent,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('References')}</Text>
+              </Button>
+            </View>
+          </View>
+        </If>
+      </AnimatedOverlay>
     </View>
   );
 }

@@ -29,6 +29,7 @@ import {
   Text,
   untracked,
   View,
+  windowSize,
 } from 'nsh';
 import { Input, Select } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
@@ -165,40 +166,71 @@ export function RecallSearch(props: {
   const within = signal(props.within === true && origin !== null);
   const state = signal<SearchState>({ kind: 'empty' });
   const lastAnswer = signal<Answer | null>(null);
-  const localRecent = signal<readonly RecentRow[]>([]);
+  const recentState = signal<{
+    rootId: string;
+    status: 'idle' | 'loading' | 'ready' | 'failed';
+    rows: readonly RecentRow[];
+    error: UiText;
+  }>({ rootId: '', status: 'idle', rows: [], error: '' });
   const selected = signal(0);
   const opening = signal(false);
   const openError = createText();
   let alive = true;
   let sequence = 0;
+  let recentSeq = 0;
   let wanted: Request | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let recentList: ListRef | undefined;
   let resultsList: ListRef | undefined;
   let input: InputRef | undefined;
   const searchFocused = signal(false);
-  void (async () => {
-    try {
-      const page = await host.query('agent', 'list', {
-        kind: 'agent',
-        filter: 'all',
-        rootsOnly: true,
-        position: { kind: 'start' },
-      });
-      if (!alive) return;
-      localRecent.set(
-        page.sessions
-          .filter((session) => !session.archived)
-          .slice(0, RECENT_LIMIT)
-          .map((session) => ({
-            ref: { rootId: host.rootId, sessionId: session.id, kind: 'agent' as const },
-            session,
-          })),
-      );
-    } catch {
-      // Fall back to the empty prompt if listing recent conversations fails.
-    }
-  })();
+  const loadRecent = (targetRoot: string) => {
+    if (!alive) return;
+    if (targetRoot !== host.rootId && !fleet?.recall) return;
+    const reqId = ++recentSeq;
+    recentState.set({ rootId: targetRoot, status: 'loading', rows: [], error: '' });
+    void (async () => {
+      try {
+        const source =
+          targetRoot === host.rootId ? host : await fleet!.recall!.resolveHost(targetRoot);
+        if (!alive || reqId !== recentSeq) return;
+        const page = await source.query('agent', 'list', {
+          kind: 'agent',
+          filter: 'all',
+          rootsOnly: true,
+          position: { kind: 'start' },
+        });
+        if (!alive || reqId !== recentSeq) return;
+        recentState.set({
+          rootId: targetRoot,
+          status: 'ready',
+          rows: page.sessions
+            .filter((session) => !session.archived)
+            .slice(0, RECENT_LIMIT)
+            .map((session) => ({
+              ref: { rootId: targetRoot, sessionId: session.id, kind: 'agent' as const },
+              session,
+            })),
+          error: '',
+        });
+      } catch (reason) {
+        if (!alive || reqId !== recentSeq) return;
+        recentState.set({
+          rootId: targetRoot,
+          status: 'failed',
+          rows: [],
+          error: errorText(reason, 'Could not load conversations.'),
+        });
+      }
+    })();
+  };
+  effect(() => {
+    const targetRoot = rootId();
+    if (state().kind !== 'empty' || within()) return;
+    const current = untracked(recentState);
+    if (current.rootId === targetRoot && current.status !== 'idle') return;
+    loadRecent(targetRoot);
+  });
   const release = (request: Request) => {
     if (!request.stream) return Promise.resolve();
     return (request.closing ??= request.stream.close().catch((reason) => {
@@ -236,18 +268,18 @@ export function RecallSearch(props: {
   });
   const results = () => answer()?.results ?? [];
   const recentRows = computed<readonly RecentRow[]>(() => {
-    const catalog = fleet?.catalog.merged().rows ?? [];
-    const targetRoot = rootId();
-    const fromCatalog = catalog
-      .filter((row) => row.ref.rootId === targetRoot && row.ref.kind === 'agent')
-      .slice(0, RECENT_LIMIT)
-      .map((row) => ({
-        ref: { rootId: row.ref.rootId, sessionId: row.ref.sessionId, kind: 'agent' as const },
-        session: row.session,
-      }));
-    if (fromCatalog.length > 0) return fromCatalog;
-    return targetRoot === host.rootId ? localRecent() : [];
+    const current = recentState();
+    return current.rootId === rootId() && current.status === 'ready' ? current.rows : [];
   });
+  const recentFailed = () => {
+    const current = recentState();
+    return (
+      state().kind === 'empty' &&
+      !within() &&
+      current.rootId === rootId() &&
+      current.status === 'failed'
+    );
+  };
   const showingRecent = () => state().kind === 'empty' && !within() && recentRows().length > 0;
   const rows = computed<Row[]>(() => {
     const current = displayAnswer();
@@ -312,10 +344,13 @@ export function RecallSearch(props: {
         resultsList?.scrollToIndex({ index: 0, animated: false });
     } catch (reason) {
       if (alive && wanted === request)
-        state.set({
-          kind: 'failed',
-          request,
-          error: errorText(reason, 'Could not search conversations.'),
+        batch(() => {
+          lastAnswer.set(null);
+          state.set({
+            kind: 'failed',
+            request,
+            error: errorText(reason, 'Could not search conversations.'),
+          });
         });
       await release(request);
     } finally {
@@ -408,15 +443,17 @@ export function RecallSearch(props: {
     if (!result) return;
     await openTarget(recallDestination(current.request.rootId, result), selection.index);
   };
-  const chooseRecent = async (rowIndex: number) => {
-    const row = recentRows()[rowIndex];
-    if (!row) return;
-    await openTarget({ ref: row.ref }, rowIndex);
+  const chooseRecent = async (ref: RecentRow['ref']) => {
+    const rowIndex = recentRows().findIndex(
+      (row) => row.ref.rootId === ref.rootId && row.ref.sessionId === ref.sessionId,
+    );
+    await openTarget({ ref }, rowIndex >= 0 ? rowIndex : 0);
   };
   const submit = () => {
     if (!untracked(open)) return;
     if (showingRecent()) {
-      void chooseRecent(index());
+      const row = recentRows()[index()];
+      if (row) void chooseRecent(row.ref);
       return;
     }
     const current = state();
@@ -437,19 +474,26 @@ export function RecallSearch(props: {
     if (untracked(open)) open.set(false);
   };
   const widen = (value: boolean) => {
-    if (!alive || opening() || within() === value) return;
+    if (!alive || opening()) return;
+    if (within() === value) {
+      input?.focus();
+      return;
+    }
     batch(() => {
       within.set(value);
       lastAnswer.set(null);
     });
     search(query());
-    // Typing, the arrows and Escape stay with the search field.
     input?.focus();
   };
   const terminal = platform.idiom === 'terminal';
   const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
   const now = Date.now();
   const canScope = () => origin !== null && rootId() === host.rootId;
+  const showComputerSelect = () =>
+    Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId);
+  const narrowBar = () =>
+    !terminal && (compact() || windowSize().width < 560) && (canScope() || showComputerSelect());
   const showImport = () =>
     Boolean(props.onImport) &&
     rootId() === host.rootId &&
@@ -475,6 +519,131 @@ export function RecallSearch(props: {
     borderWidth: lineWidth(),
     borderColor: C.lineSoft,
   });
+  const scopeSelect = () => (
+    <Select
+      accessibilityLabel={tr('Search conversation history')}
+      value={within() ? 'within' : 'all'}
+      items={[
+        { value: 'all', title: tr('All conversations') },
+        { value: 'within', title: tr('This conversation') },
+      ]}
+      offset={6}
+      {...dropdownMotionProps('bottom', 'start')}
+      popupStyle={{ ...floatingStyle(), minWidth: 184, padding: 4 }}
+      trigger={
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: touch ? 32 : 28,
+            paddingHorizontal: 10,
+            borderRadius: radius(PILL),
+            ...settingsControlSurfaceStyle(),
+          }}
+          hoverStyle={settingsControlHoverStyle()}
+          activeStyle={settingsControlActiveStyle()}
+          focusVisibleStyle={quietFocusStyle()}
+        >
+          <Text
+            style={{
+              fontSize: fontSizes.secondary,
+              lineHeight: 18,
+              fontWeight: fontWeights.medium,
+              color: C.text,
+            }}
+          >
+            {within() ? tr('This conversation') : tr('All conversations')}
+          </Text>
+          <Icon name="down" size={12} color={C.muted} />
+        </View>
+      }
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      renderItem={(item) => (
+        <View style={menuRowStyle()}>
+          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+          <If when={(within() ? 'within' : 'all') === item.value}>
+            <Icon name="check" color={C.accentText} size={14} />
+          </If>
+        </View>
+      )}
+      disabled={opening()}
+      onChange={({ value }) => {
+        if (value === 'within') widen(true);
+        else if (value === 'all') widen(false);
+        else input?.focus();
+      }}
+    />
+  );
+  const computerSelect = () => (
+    <Select
+      accessibilityLabel={tr('Computers')}
+      value={rootId()}
+      items={computers()}
+      style={{ flexShrink: 0 }}
+      offset={6}
+      {...dropdownMotionProps('bottom', narrowBar() ? 'start' : 'end')}
+      popupStyle={{ ...floatingStyle(), minWidth: 200, maxHeight: 280, padding: 4 }}
+      trigger={
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            height: touch ? 32 : 28,
+            paddingHorizontal: 8,
+            borderRadius: radius(PILL),
+            ...settingsControlSurfaceStyle(),
+          }}
+          hoverStyle={settingsControlHoverStyle()}
+          activeStyle={settingsControlActiveStyle()}
+          focusVisibleStyle={quietFocusStyle()}
+        >
+          <Icon
+            name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
+            color={C.muted}
+            size={13}
+          />
+          <Text
+            style={{
+              ...captionTextStyle,
+              color: C.text,
+              maxWidth: 110,
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
+          </Text>
+          <Icon name="down" color={C.muted} size={12} />
+        </View>
+      }
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+      renderItem={(item) => (
+        <View style={menuRowStyle()}>
+          <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
+          <If when={item.value === rootId()}>
+            <Icon name="check" color={C.accentText} size={14} />
+          </If>
+        </View>
+      )}
+      disabled={opening()}
+      onChange={({ value }) => {
+        if (value === null || opening()) return;
+        if (value === rootId()) {
+          input?.focus();
+          return;
+        }
+        batch(() => {
+          rootId.set(value);
+          within.set(false);
+          lastAnswer.set(null);
+          search(query(), true);
+        });
+        input?.focus();
+      }}
+    />
+  );
   return (
     <ModalDialog
       open={open()}
@@ -492,7 +661,6 @@ export function RecallSearch(props: {
         ...(terminal ? {} : { borderRadius: radius(16), overflow: 'hidden' }),
       }}
     >
-      {/* Single unified Spotlight search bar */}
       <View
         style={{
           flexDirection: 'row',
@@ -503,62 +671,10 @@ export function RecallSearch(props: {
         }}
       >
         <If
-          when={canScope()}
+          when={canScope() && !narrowBar()}
           else={<Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />}
         >
-          <Select
-            accessibilityLabel={tr('Search conversation history')}
-            value={within() ? 'within' : 'all'}
-            items={[
-              { value: 'all', title: tr('All conversations') },
-              { value: 'within', title: tr('This conversation') },
-            ]}
-            offset={6}
-            {...dropdownMotionProps('bottom', 'start')}
-            popupStyle={{ ...floatingStyle(), minWidth: 184, padding: 4 }}
-            trigger={
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  height: touch ? 32 : 28,
-                  paddingHorizontal: 10,
-                  borderRadius: radius(PILL),
-                  ...settingsControlSurfaceStyle(),
-                }}
-                hoverStyle={settingsControlHoverStyle()}
-                activeStyle={settingsControlActiveStyle()}
-                focusVisibleStyle={quietFocusStyle()}
-              >
-                <Text
-                  style={{
-                    fontSize: fontSizes.secondary,
-                    lineHeight: 18,
-                    fontWeight: fontWeights.medium,
-                    color: C.text,
-                  }}
-                >
-                  {within() ? tr('This conversation') : tr('All conversations')}
-                </Text>
-                <Icon name="down" size={12} color={C.muted} />
-              </View>
-            }
-            itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
-            renderItem={(item) => (
-              <View style={menuRowStyle()}>
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
-                <If when={(within() ? 'within' : 'all') === item.value}>
-                  <Icon name="check" color={C.accentText} size={14} />
-                </If>
-              </View>
-            )}
-            disabled={opening()}
-            onChange={({ value }) => {
-              if (value === 'within') widen(true);
-              else if (value === 'all') widen(false);
-            }}
-          />
+          {scopeSelect()}
         </If>
         <Input
           ref={(node) => {
@@ -599,73 +715,24 @@ export function RecallSearch(props: {
             input?.focus();
           }}
         />
-        <If when={Boolean(fleet?.recall) && (computers().length > 1 || rootId() !== host.rootId)}>
-          <Select
-            accessibilityLabel={tr('Computers')}
-            value={rootId()}
-            items={computers()}
-            style={{ flexShrink: 0 }}
-            offset={6}
-            {...dropdownMotionProps('bottom', 'end')}
-            popupStyle={{ ...floatingStyle(), minWidth: 200, maxHeight: 280, padding: 4 }}
-            trigger={
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 5,
-                  height: touch ? 32 : 28,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(PILL),
-                  ...settingsControlSurfaceStyle(),
-                }}
-                hoverStyle={settingsControlHoverStyle()}
-                activeStyle={settingsControlActiveStyle()}
-                focusVisibleStyle={quietFocusStyle()}
-              >
-                <Icon
-                  name={rootId() === fleet?.localRootId ? 'app' : 'globe'}
-                  color={C.muted}
-                  size={13}
-                />
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: C.text,
-                    maxWidth: 110,
-                    numberOfLines: 1,
-                    textOverflow: 'ellipsis',
-                  }}
-                >
-                  {computers().find((item) => item.value === rootId())?.title ?? tr('Offline')}
-                </Text>
-                <Icon name="down" color={C.muted} size={12} />
-              </View>
-            }
-            itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
-            renderItem={(item) => (
-              <View style={menuRowStyle()}>
-                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{item.title}</Text>
-                <If when={item.value === rootId()}>
-                  <Icon name="check" color={C.accentText} size={14} />
-                </If>
-              </View>
-            )}
-            disabled={opening()}
-            onChange={({ value }) => {
-              if (value === null || value === rootId() || opening()) return;
-              batch(() => {
-                rootId.set(value);
-                within.set(false);
-                lastAnswer.set(null);
-                search(query(), true);
-              });
-              input?.focus();
-            }}
-          />
-        </If>
+        <If when={showComputerSelect() && !narrowBar()}>{computerSelect()}</If>
         <DialogClose disabled={opening()} onPress={close} />
       </View>
+      <If when={narrowBar()}>
+        <View
+          style={{
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 6,
+            paddingHorizontal: 12,
+            paddingBottom: 8,
+          }}
+        >
+          <If when={canScope()}>{scopeSelect()}</If>
+          <If when={showComputerSelect()}>{computerSelect()}</If>
+        </View>
+      </If>
 
       <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
 
@@ -707,7 +774,7 @@ export function RecallSearch(props: {
               return (
                 <Button
                   accessibilityLabel={tr('Open conversation {title}', { title: title() })}
-                  onPress={() => void chooseRecent(rowIndex())}
+                  onPress={() => void chooseRecent(item().ref)}
                   disabled={opening()}
                   selected={isSelected()}
                   style={{
@@ -804,8 +871,17 @@ export function RecallSearch(props: {
         </View>
       </If>
 
-      {/* Compact empty state (when searching inside current conversation or no recent sessions) */}
-      <If when={state().kind === 'empty' && !showingRecent()}>
+      <If when={recentFailed()}>
+        <View style={{ paddingHorizontal: 12, paddingTop: 10 }}>
+          <InlineCallout
+            tone="danger"
+            message={renderText(recentState().error)}
+            action={{ label: tr('Retry'), onPress: () => loadRecent(rootId()) }}
+          />
+        </View>
+      </If>
+
+      <If when={state().kind === 'empty' && !showingRecent() && !recentFailed()}>
         <View
           style={{
             paddingVertical: terminal ? 12 : 28,
@@ -847,17 +923,8 @@ export function RecallSearch(props: {
           <LoadingIndicator size={16} color={C.muted} />
         </View>
       </If>
-      <If when={state().kind === 'failed' && rows().length > 0}>
-        <View style={{ paddingHorizontal: 12, paddingTop: 10 }}>
-          <InlineCallout
-            tone="danger"
-            message={failure() ? renderText(failure()!.error) : ''}
-            action={{ label: tr('Retry'), onPress: inputAction(retry, failure()?.request.id) }}
-          />
-        </View>
-      </If>
       <If
-        when={state().kind === 'failed' && rows().length === 0}
+        when={state().kind === 'failed'}
         else={
           <If when={state().kind === 'ready' || rows().length > 0}>
             <View style={{ padding: terminal ? 0 : 6, flexShrink: 1, minHeight: 0 }}>

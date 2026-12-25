@@ -23,10 +23,12 @@ import {
   fontSizes,
   fontWeights,
   captionTextStyle,
+  controlWellRadius,
+  ink,
   menuDetailTextStyle,
+  PILL,
   radius,
-  ViewSegment,
-  ViewSegmentGroup,
+  segmentedThumbStyle,
 } from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
@@ -391,22 +393,38 @@ export function WorkspacePicker(props: {
                 trailing={<DialogClose onPress={dismiss} />}
               />
               <If when={(props.targets?.length ?? 0) > 1}>
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
-                  <ViewSegmentGroup accessibilityLabel={tr('Computers')}>
-                    <Each of={props.targets ?? []} key={(item) => item.rootId}>
-                      {(item) => (
-                        <ViewSegment
-                          label={item().kind === 'local' ? tr('This computer') : item().name}
-                          selected={selectedTargetId() === item().rootId}
-                          onPress={() => {
-                            if (selectedTargetId() === item().rootId) return;
-                            selectedTargetId.set(item().rootId);
-                            navigate([]);
-                          }}
-                        />
-                      )}
-                    </Each>
-                  </ViewSegmentGroup>
+                <View
+                  accessibilityLabel={tr('Computers')}
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    gap: platform.idiom === 'terminal' ? 4 : 2,
+                    ...(platform.idiom === 'terminal'
+                      ? {}
+                      : {
+                          padding: 2,
+                          borderRadius: controlWellRadius(radius(PILL), 2),
+                          backgroundColor: ink(0.055),
+                          alignSelf: 'flex-start',
+                        }),
+                  }}
+                >
+                  <Each of={props.targets ?? []} key={(item) => item.rootId}>
+                    {(item) => (
+                      <SettingsButton
+                        label={item().kind === 'local' ? tr('This computer') : item().name}
+                        tone={selectedTargetId() === item().rootId ? undefined : 'quiet'}
+                        style={
+                          selectedTargetId() === item().rootId ? segmentedThumbStyle() : undefined
+                        }
+                        onPress={() => {
+                          if (selectedTargetId() === item().rootId) return;
+                          selectedTargetId.set(item().rootId);
+                          navigate([]);
+                        }}
+                      />
+                    )}
+                  </Each>
                 </View>
               </If>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>

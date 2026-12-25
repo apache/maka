@@ -124,8 +124,15 @@ export function HostUpdates({
       operation.set(null);
     }
   };
-  const refresh = () => void run({ kind: 'status' });
-  const cancel = () => (confirming() ? confirming.set(null) : close());
+  const modal = useModalOpen(close);
+  const refresh = () => {
+    if (modal.open()) void run({ kind: 'status' });
+  };
+  const cancel = () => {
+    if (!modal.open()) return;
+    if (confirming()) confirming.set(null);
+    else modal.dismiss();
+  };
   effect(() => {
     if (busy() || !pending()) return;
     const timer = setTimeout(refresh, 3000);
@@ -146,7 +153,6 @@ export function HostUpdates({
         return message() || undefined;
     }
   };
-  const modal = useModalOpen(close);
   return (
     <ModalDialog
       open={modal.open()}
@@ -154,13 +160,7 @@ export function HostUpdates({
       dismissOnBackdrop={!confirming()}
       accessibilityLabel={tr('Update {name}', { name: name })}
       onOpen={refresh}
-      onCancel={() => {
-        if (confirming()) {
-          cancel();
-        } else {
-          modal.dismiss();
-        }
-      }}
+      onCancel={cancel}
       onClose={modal.onClose}
     >
       <DialogHeader
@@ -203,14 +203,15 @@ export function HostUpdates({
                 <SettingsSwitch
                   label={tr('Automatically install nightly updates')}
                   checked={current().policy === 'nightly'}
-                  disabled={busy() || pending()}
-                  onPress={() =>
+                  disabled={!modal.open() || busy() || pending()}
+                  onPress={() => {
+                    if (!modal.open()) return;
                     void run({
                       kind: 'setPolicy',
                       target: current().target,
                       policy: current().policy === 'manual' ? 'nightly' : 'manual',
-                    })
-                  }
+                    });
+                  }}
                 />
               </If>
               <If when={current().availableVersion}>
@@ -222,15 +223,16 @@ export function HostUpdates({
                         <SettingsButton
                           label={tr('Update')}
                           tone="primary"
-                          disabled={busy()}
-                          onPress={() =>
+                          disabled={!modal.open() || busy()}
+                          onPress={() => {
+                            if (!modal.open()) return;
                             confirming.set({
                               kind: 'apply',
                               target: current().target,
                               version: version(),
                               whenIdle: true,
-                            })
-                          }
+                            });
+                          }}
                         />
                       </If>
                     }
@@ -255,7 +257,11 @@ export function HostUpdates({
       </Scroll>
       <DialogFooter>
         <If when={!confirming()}>
-          <SettingsButton label={tr('Refresh')} disabled={busy()} onPress={refresh} />
+          <SettingsButton
+            label={tr('Refresh')}
+            disabled={!modal.open() || busy()}
+            onPress={refresh}
+          />
           <If when={status()}>
             {(current) => (
               <If
@@ -263,15 +269,19 @@ export function HostUpdates({
                 else={
                   <SettingsButton
                     label={tr('Check for updates')}
-                    disabled={busy() || pending()}
-                    onPress={() => void run({ kind: 'check' })}
+                    disabled={!modal.open() || busy() || pending()}
+                    onPress={() => {
+                      if (modal.open()) void run({ kind: 'check' });
+                    }}
                   />
                 }
               >
                 <SettingsButton
                   label={tr('Cancel update')}
-                  disabled={busy()}
-                  onPress={() => void run({ kind: 'cancel', target: current().target })}
+                  disabled={!modal.open() || busy()}
+                  onPress={() => {
+                    if (modal.open()) void run({ kind: 'cancel', target: current().target });
+                  }}
                 />
               </If>
             )}
@@ -280,11 +290,19 @@ export function HostUpdates({
         <If when={confirming()}>
           {(request) => (
             <>
-              <SettingsButton label={tr('Cancel')} tone="quiet" onPress={cancel} />
+              <SettingsButton
+                label={tr('Cancel')}
+                tone="quiet"
+                disabled={!modal.open()}
+                onPress={cancel}
+              />
               <SettingsButton
                 label={request().whenIdle ? tr('Update when idle') : tr('Update now')}
                 tone={request().whenIdle ? 'primary' : 'danger'}
-                onPress={() => void run(request())}
+                disabled={!modal.open() || busy()}
+                onPress={() => {
+                  if (modal.open()) void run(request());
+                }}
               />
             </>
           )}

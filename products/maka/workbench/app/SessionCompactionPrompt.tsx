@@ -55,7 +55,8 @@ export function SessionCompactionPrompt(props: {
   cleanup(() => {
     alive = false;
   });
-  const current = () => alive && props.current();
+  const modal = useModalOpen(props.close);
+  const current = () => alive && props.current() && modal.open();
   const form = () => {
     const value = state();
     return 'form' in value ? value.form : null;
@@ -117,7 +118,6 @@ export function SessionCompactionPrompt(props: {
       form: { ...value.form, choice: { kind: 'inherited' } },
     });
   };
-  const modal = useModalOpen(props.close);
   const close = () => {
     if (current() && !pending() && !composing()) modal.dismiss();
   };
@@ -185,7 +185,7 @@ export function SessionCompactionPrompt(props: {
               label={tr('Use global settings')}
               tone="quiet"
               selected={value().choice.kind === 'inherited'}
-              disabled={pending()}
+              disabled={!modal.open() || pending()}
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
             />
@@ -195,6 +195,7 @@ export function SessionCompactionPrompt(props: {
         <If when={state().kind === 'failed' || state().kind === 'conflict'}>
           <SettingsButton
             label={state().kind === 'conflict' ? tr('Reload (discard edits)') : tr('Retry')}
+            disabled={!modal.open()}
             onPress={() => void load()}
           />
         </If>
@@ -202,14 +203,14 @@ export function SessionCompactionPrompt(props: {
           label={tr('Cancel')}
           accessibilityLabel={tr('Cancel conversation compaction prompt')}
           tone="quiet"
-          disabled={pending()}
+          disabled={!modal.open() || pending()}
           onPress={close}
         />
         <SettingsButton
           label={state().kind === 'saving' ? tr('Saving…') : tr('Save')}
           accessibilityLabel={tr('Save conversation compaction prompt')}
           tone="primary"
-          disabled={state().kind !== 'editing' || !dirty()}
+          disabled={!modal.open() || state().kind !== 'editing' || !dirty()}
           onPress={() => void save()}
         />
       </DialogFooter>

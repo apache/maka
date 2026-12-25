@@ -1872,8 +1872,12 @@ export function SettingsConfirm(props: {
   onCancel(): void;
 }) {
   const modal = useModalOpen(() => props.onCancel());
+  const closing = () => !modal.open();
   const cancel = () => {
-    if (!props.disabled) modal.dismiss();
+    if (!props.disabled && !closing()) modal.dismiss();
+  };
+  const confirm = () => {
+    if (!props.disabled && !props.confirmDisabled && !closing()) props.onConfirm();
   };
   return (
     <ModalDialog
@@ -1901,14 +1905,14 @@ export function SettingsConfirm(props: {
           accessibilityLabel={props.cancelAccessibilityLabel}
           tone="quiet"
           autoFocus
-          disabled={props.disabled}
+          disabled={props.disabled || closing()}
           onPress={cancel}
         />
         <SettingsButton
           label={props.confirm}
           tone={props.destructive ? 'danger' : 'primary'}
-          disabled={props.disabled || props.confirmDisabled}
-          onPress={props.onConfirm}
+          disabled={props.disabled || props.confirmDisabled || closing()}
+          onPress={confirm}
         />
       </DialogFooter>
     </ModalDialog>

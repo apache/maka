@@ -1614,7 +1614,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     </Text>
                   </View>
                 </If>
-                <If when={state.opened()?.source === 'references' && state.index() === index()}>
+                <If when={shownOpened()?.source === 'references' && state.index() === index()}>
                   <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
                     ↵
                   </Text>

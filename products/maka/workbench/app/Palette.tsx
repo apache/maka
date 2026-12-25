@@ -20,7 +20,7 @@
 import { tr } from './locale';
 import { cleanup, computed, effect, platform, signal, Text, untracked, View, List } from 'nsh';
 import { Input } from 'nsh/base';
-import type { ListRef, ViewStyle } from 'nsh';
+import type { InputRef, ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
 import { Icon } from './Icon';
 import type { CommandEntry } from './composerCommands';
@@ -87,6 +87,7 @@ export function Palette(props: {
   const byId = computed(() => new Map(matches().map((entry) => [entry.id, entry])));
   const ids = computed(() => matches().map((entry) => entry.id));
   let list: ListRef | undefined;
+  let input: InputRef | undefined;
   const move = (delta: number) => {
     const next = Math.max(0, Math.min(matches().length - 1, index() + delta));
     selected.set(next);
@@ -124,6 +125,9 @@ export function Palette(props: {
       >
         <Icon name="search" size={15} color={searchFocused() ? C.text : C.muted} />
         <Input
+          ref={(node) => {
+            input = node;
+          }}
           onFocus={() => searchFocused.set(true)}
           onBlur={() => searchFocused.set(false)}
           testID="palette-search"
@@ -156,6 +160,7 @@ export function Palette(props: {
             selected.set(0);
             query.set('');
             list?.scrollToIndex({ index: 0, animated: false });
+            input?.focus();
           }}
         />
       </View>

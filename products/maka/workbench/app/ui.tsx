@@ -463,10 +463,17 @@ function dropdownEnterOffset(placement: DropdownPlacement): string {
   return `-translate-y-[${px}px]`;
 }
 
-/**
- * Shared enter/exit motion props for Popover, Menu, ContextMenu, Select, and HoverCard.
- * Enters from the trigger side (250ms, scale 0.97 + 4px offset); exits quietly (150ms, scale 0.99).
- */
+function dropdownMotion(
+  placement: DropdownPlacement,
+  align: DropdownAlign,
+): { base: string; starting: string; ending: string } {
+  return {
+    base: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+    starting: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
+    ending: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+  };
+}
+
 export function dropdownMotionProps(
   placement: DropdownPlacement = 'bottom',
   align: DropdownAlign = 'start',
@@ -476,17 +483,14 @@ export function dropdownMotionProps(
   popupEndingClass?: string;
 } {
   if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
   return {
-    popupClass: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
-    popupStartingClass: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
-    popupEndingClass: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    popupClass: m.base,
+    popupStartingClass: m.starting,
+    popupEndingClass: m.ending,
   };
 }
 
-/**
- * Shared enter/exit motion props for `Presence`-wrapped `Overlay` surfaces, matching
- * `dropdownMotionProps` (250ms scale 0.97 + 4px slide in, 150ms scale 0.99 out).
- */
 export function overlayMotionProps(
   placement: DropdownPlacement = 'bottom',
   align: DropdownAlign = 'start',
@@ -496,17 +500,15 @@ export function overlayMotionProps(
   endingClass?: string;
 } {
   if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
   return {
-    class: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
-    startingClass: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
-    endingClass: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    class: m.base,
+    startingClass: m.starting,
+    endingClass: m.ending,
   };
 }
 
-/**
- * Anchored `Overlay` with unified dropdown enter/exit animation via `Presence`.
- * Keeps the overlay mounted on its last valid anchor through the 150ms exit transition.
- */
+/** Keeps an anchored `Overlay` mounted on its last valid anchor through exit, freezing input while closing. */
 export function AnimatedOverlay(props: {
   open: boolean;
   anchor: OverlayProps['anchor'] | null | undefined;
@@ -591,7 +593,7 @@ export function AnimatedOverlay(props: {
           class={anim().class}
           startingClass={anim().startingClass}
           endingClass={anim().endingClass}
-          style={props.style}
+          style={[props.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
           onClose={() => {
             if (untracked(phase) === 'closing') {
               phase.set('closed');
