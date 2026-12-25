@@ -55,6 +55,26 @@ import {
 } from './ui';
 
 /**
+ * Shared open/dismiss state for `ModalDialog` so closing plays the 150ms exit transition
+ * before notifying `onClosed` to unmount the dialog (instant on terminal).
+ */
+export function useModalOpen(onClosed: () => void) {
+  const open = signal(true);
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    onClosed();
+  };
+  const dismiss = () => {
+    if (!untracked(open)) return;
+    open.set(false);
+    if (platform.idiom === 'terminal') finish();
+  };
+  return { open, dismiss, onClose: finish };
+}
+
+/**
  * Shared enter/exit classes for modal dialogs and full-screen overlays.
  * Card scales 0.96 -> 1 with opacity (250ms in / 150ms out); empty on terminal.
  */
@@ -144,11 +164,15 @@ export function WindowDialog(
             endingClass={
               anim.endingClass == null ? undefined : `opacity-0 duration-${motion.overlayExit}`
             }
+            style={phase() === 'open' ? undefined : { pointerEvents: 'none' }}
           >
             <View
               testID={body.backdropTestID}
               class={`absolute inset-0 ${body.backdropClass ?? ''}`}
-              style={body.backdropStyle}
+              style={[
+                body.backdropStyle,
+                phase() === 'open' ? undefined : { pointerEvents: 'none' },
+              ]}
               focusable={false}
               accessibilityElementsHidden
               onPress={() => cancel({ reason: 'backdropPress' })}
@@ -158,7 +182,7 @@ export function WindowDialog(
         <Presence
           when={phase() === 'open'}
           class={`transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
-          style={body.style}
+          style={[body.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
           startingClass={anim.startingClass}
           endingClass={anim.endingClass}
           onClose={() => {
