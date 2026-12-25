@@ -64,6 +64,30 @@ pub fn strip_managed_request_headers(
     }
 }
 
+/// OpenCode Go rejects requests that do not carry a routing session.
+pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// Adds the stable session identity OpenCode Go needs for routing, without
+/// overriding a header the connection already configures.
+pub fn with_session_header(
+    provider: &str,
+    session: &str,
+    mut headers: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let session = session.trim();
+    if provider != "opencode-go"
+        || session.is_empty()
+        || session.chars().any(char::is_control)
+        || headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER))
+    {
+        return headers;
+    }
+    headers.insert(OPENCODE_SESSION_HEADER.into(), session.into());
+    headers
+}
+
 /// Catalog metadata and configured execution choices remain distinct: `info`
 /// contains model facts; thinking policy includes the user's overrides.
 pub struct ModelMetadata {

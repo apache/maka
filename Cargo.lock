@@ -8184,6 +8184,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
  "zstd 0.14.5",
 ]
 

@@ -40,6 +40,7 @@ tokio.workspace = true
 url = "2.5.9"
 base64 = "0.23.1"
 tokio-util.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 zstd.workspace = true
