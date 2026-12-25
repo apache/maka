@@ -331,7 +331,7 @@ mod lookup_tests {
         fn lookup_matches_longest_matching_rule(
             default in 0..3usize,
             wide in any::<bool>(),
-            rules in prop::collection::vec((0..10usize, any::<bool>(), 0..3usize), 0..40),
+            rules in prop::collection::vec((0..10usize, any::<bool>(), 0..3usize), 0..48),
         ) {
             let paths = ["", "a", "a/b", "a//b/", "a/b/c", "a/d", "ab", "A", "é", "e\u{301}"];
             let modes = [Access::Read, Access::Write, Access::Deny];
@@ -384,55 +384,11 @@ mod lookup_tests {
             }
         }
     }
-
-    #[test]
-    #[ignore = "manual release benchmark"]
-    fn benchmark_lookup() {
-        use std::{hint::black_box, time::Instant};
-
-        for size in [0usize, 2, 8, 32, 256, 1024] {
-            let mut policy = Policy::uniform(Access::Deny);
-            for i in 0..size / 2 {
-                let path = root().join(format!("work/{i:04}"));
-                policy.rules.push(Rule::subtree(&path, Access::Read));
-                policy.rules.push(Rule::exact(path, Access::Write));
-            }
-            let compiled = policy.compile().unwrap();
-            assert_eq!(compiled.policy().rules.len(), size);
-            let path = root().join(format!("work/{:04}", size / 4));
-            let child = path.join("src/file");
-            let miss = root().join("work/other/file");
-            let rule = Rule::subtree(&child, Access::Write);
-            let iterations = (32768 / size.max(1)).max(128);
-            for case in ["exact", "child", "miss", "inherited", "subtree"] {
-                let mut samples = [0; 7];
-                for sample in &mut samples {
-                    let start = Instant::now();
-                    for _ in 0..iterations {
-                        let result = match case {
-                            "exact" => compiled.access(black_box(&path)) == Access::Write,
-                            "child" => compiled.access(black_box(&child)) == Access::Read,
-                            "miss" => compiled.access(black_box(&miss)) == Access::Deny,
-                            "inherited" => {
-                                compiled.inherited_access(black_box(&rule)) == Access::Read
-                            }
-                            _ => compiled.permits_subtree(black_box(&path), Access::Read),
-                        };
-                        black_box(result);
-                    }
-                    *sample = start.elapsed().as_nanos() / iterations as u128;
-                }
-                samples.sort_unstable();
-                println!("rules={size} case={case} median_ns={}", samples[3]);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
 
     fn root() -> PathBuf {
         PathBuf::from(if cfg!(windows) { "C:/" } else { "/" })
@@ -464,76 +420,5 @@ mod tests {
                 Rule::subtree(private.join("cache"), Read),
             ]
         );
-    }
-
-    proptest! {
-        #[test]
-        fn compilation_preserves_unpruned_access(
-            default in 0..3usize,
-            entries in prop::collection::vec((0..8usize, any::<bool>(), 0..3usize), 0..48),
-        ) {
-            let paths = ["", "a", "a/b", "a//b/", "a/b/c", "a/d", "ab", "A"];
-            let access = [Access::Read, Access::Write, Access::Deny];
-            let mut policy = Policy::uniform(access[default]);
-            for (path, exact, mode) in entries {
-                let path = root().join(paths[path]);
-                policy.rules.push(if exact {
-                    Rule::exact(path, access[mode])
-                } else {
-                    Rule::subtree(path, access[mode])
-                });
-            }
-            let compiled = policy.compile().unwrap();
-            for name in paths {
-                let path = root().join(name);
-                for probe in [&path, &path.join("child")] {
-                    let expected = policy.rules.iter().filter(|rule| match rule.scope {
-                        Scope::Subtree => crate::path::within(probe, &rule.path),
-                        Scope::Exact => crate::path::compare(probe, &rule.path).is_eq(),
-                    }).max_by_key(|rule| (rule.path.components().count(), rule.scope, rule.access))
-                        .map_or(policy.default, |rule| rule.access);
-                    prop_assert_eq!(compiled.access(probe), expected, "{:?}", probe);
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "manual release benchmark"]
-    fn benchmark_policy_compile() {
-        use std::{hint::black_box, time::Instant};
-
-        for size in [0, 8, 32, 256, 1024] {
-            for nested in [false, true] {
-                let mut policy = Policy::uniform(Access::Deny);
-                for i in 0..size {
-                    let n = (i * 37) % size;
-                    let mut path =
-                        root().join(format!("work/{:04}", if nested { n / 8 } else { n }));
-                    let depth = if nested { n % 8 } else { 0 };
-                    for _ in 0..depth {
-                        path.push("src");
-                    }
-                    let mode = if depth % 2 == 0 {
-                        Access::Read
-                    } else {
-                        Access::Write
-                    };
-                    policy.rules.push(Rule::subtree(path, mode));
-                }
-                assert_eq!(policy.compile().unwrap().policy().rules.len(), size);
-                let iterations = (8192 / size.max(1).pow(2)).max(1);
-                let mut samples = [0; 7];
-                for sample in &mut samples {
-                    let start = Instant::now();
-                    for _ in 0..iterations {
-                        black_box(black_box(&policy).compile().unwrap());
-                    }
-                    *sample = start.elapsed().as_nanos() / iterations as u128;
-                }
-                samples.sort_unstable();
-                println!("rules={size} nested={nested} median_ns={}", samples[3]);
-            }
-        }
     }
 }
