@@ -86861,6 +86861,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -87286,6 +87291,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -87510,6 +87520,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -87886,6 +87901,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -88234,6 +88254,11 @@ export const contracts: {
               },
               ref: {
                 type: 'string',
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
               },
             },
             required: ['sessionId', 'ref'],
@@ -88653,6 +88678,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88865,6 +88895,11 @@ export const contracts: {
                   ref: {
                     type: 'string',
                   },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+                  },
                 },
                 required: ['sessionId', 'ref'],
               },
@@ -88948,6 +88983,10 @@ export const contracts: {
               },
               cwd: {
                 type: ['string', 'null'],
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description: 'Launch as a human-only terminal invisible to the model.',
               },
             },
             required: ['sessionId'],
@@ -89321,6 +89360,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -89683,6 +89727,11 @@ export const contracts: {
               ref: {
                 type: 'string',
               },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Optional visibility guard: when set, rejects resources outside that visibility scope.',
+              },
             },
             required: ['sessionId', 'ref'],
             title: 'TerminalTarget',
@@ -90035,6 +90084,11 @@ export const contracts: {
                 minimum: 0,
                 maximum: 9007199254740991,
                 default: 0,
+              },
+              humanOnly: {
+                type: ['boolean', 'null'],
+                description:
+                  'Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),\n`false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.',
               },
             },
             required: ['sessionId'],
@@ -90431,6 +90485,11 @@ export const contracts: {
                   },
                   ref: {
                     type: 'string',
+                  },
+                  humanOnly: {
+                    type: ['boolean', 'null'],
+                    description:
+                      'Optional visibility guard: when set, rejects resources outside that visibility scope.',
                   },
                 },
                 required: ['sessionId', 'ref'],
