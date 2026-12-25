@@ -1036,6 +1036,7 @@ class WebHostRuntime {
       openBrowser: (url: string) => openBrowserUrl(url),
       pdfViewerOrigin: () => getServerOrigin(),
       loadDiagramSvg: () => import('../../workbench/app/mermaid'),
+      loadSpecCore: () => import('../../workbench/app/spec/coreChunk'),
       diagramImage: async (svg: string) => svgToDataUri(svg),
       pathLabel: (path: unknown) => decodeWorkspacePathLabel(path),
       recentModel: async () => this.readRecentModel(resolveRoot()),
