@@ -261,8 +261,10 @@ pub struct PlotProps {
     pub align_ticks: Prop<bool>,
     /// The plot follows the pointer (`gpui-base`'s `Plot::interactive`;
     /// default true): it reports the row under it and shows the hover's
-    /// parts. It is also a stop of the keyboard focus whose keys move the
-    /// hover (Left / Right, Home / End, Escape), and screen readers'
+    /// parts. Off the desktops a finger dragged along the x axis scrubs it
+    /// until it lifts; a vertical swipe still scrolls. It is also a stop
+    /// of the keyboard focus whose keys move the hover (Left / Right,
+    /// Home / End, Escape), and screen readers'
     /// increment and decrement step through the rows. False draws the
     /// marks only (a sparkline in a list): no focus, and presses go to the
     /// views around it. Whether it offers the focus and the actions at all
@@ -352,7 +354,8 @@ pub enum PlotEvent {
     /// a `Treemap` under it (a leaf, or a group in its band or padding),
     /// or of a `RadialLine`'s row nearest to it by angle; `null` once it
     /// leaves the plot (or, over a pie, its slices; over a radial line,
-    /// its outer radius).
+    /// its outer radius). A finger scrubbing the plot reports the same, and
+    /// `null` once it lifts.
     #[args(index)]
     HoverChange(Option<u32>),
 }
@@ -373,6 +376,11 @@ pub enum ValueScale {
 /// (`alignTicks`: ai-chat's tick pitch): from 2 to 10 steps, as the plot's
 /// height allows.
 const ALIGNED_PITCH: Points = Points(32.0);
+
+/// How far a finger moves along x before it scrubs the plot, and across
+/// before it leaves the touches to the scroll view around it
+/// (`PanActivation::horizontal`).
+const SCRUB_SLOP: Points = Points(10.0);
 
 /// An axis of a plot's scales: x, y, or the second y scale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1269,10 +1277,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         }
     };
     // The hovered row's parts stay on it as the rows or the scales change
-    // (at once: a domain's move carries them with the marks). Over a
-    // radial mark or across, they follow the pointer instead.
+    // (at once: a domain's move carries them with the marks). If the row is
+    // gone or no longer placed, clear the hover so callers and overlays do not
+    // stay pinned to a stale out-of-range index.
     effect(move || {
+        let len = data.with(|rows| rows.len());
         rows_at.with(|_| ());
+        hits.with(|_| ());
         marks.with(|all| {
             for mark in all {
                 let _ = mark.points.try_get();
@@ -1281,13 +1292,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         let Some(index) = hovered.get_untracked() else {
             return;
         };
-        if hover_axis.get_untracked() != Axis::X || hits.with_untracked(|all| !all.is_empty()) {
+        let is_radial = hits.with_untracked(|all| !all.is_empty());
+        let at = rows_at
+            .with_untracked(|rows| rows.get(index as usize).copied())
+            .filter(|at| at.is_finite());
+        if (index as usize) >= len || (!is_radial && at.is_none()) {
+            untracked(move || follow(None, None, keyed.get()));
             return;
         }
-        let Some(at) = rows_at
-            .with_untracked(|rows| rows.get(index as usize).copied())
-            .filter(|at| at.is_finite())
-        else {
+        if hover_axis.get_untracked() != Axis::X || is_radial {
+            return;
+        }
+        let Some(at) = at else {
             return;
         };
         place.row_at(at);
@@ -1302,10 +1318,27 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         });
     });
     let interactive = props.interactive;
+    let root_ref = element_ref();
     // The keyboard (`keys.rs`): the same hover, a row at a time, while the
     // plot has the focus.
     let focused = signal(false);
     let pointer_over = stored(false);
+    // Turning interactive off clears any active hover and keyboard focus so
+    // callers receive `HoverChange(None)` and stale state does not linger.
+    effect(move || {
+        if !interactive.get() {
+            untracked(move || {
+                pointer_over.replace(false);
+                if focused.get() {
+                    focused.set(false);
+                    root_ref.blur();
+                }
+                if hovered.get().is_some() {
+                    follow(None, None, false);
+                }
+            });
+        }
+    });
     // Where a radial mark has row `i`'s slice: the parts go to its middle,
     // as the pointer there would put them.
     let radial = move || hits.with_untracked(|all| !all.is_empty());
@@ -1393,7 +1426,43 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let tooltip = props.tooltip_content;
     let a11y_value = props.accessibility_value;
 
+    // The row at `position` (in the plot) is hovered: the pointer's, or
+    // the finger scrubbing it.
+    let hover_at = move |position: Point<Points>| {
+        pointer_over.replace(true);
+        place.pointer_at(position.y.0);
+        // Over a radial mark: the slice under the pointer, if any.
+        let found = hits.with_untracked(|all| {
+            (!all.is_empty()).then(|| all.iter().rev().find_map(|h| (h.at)(position)))
+        });
+        if let Some(index) = found {
+            follow(index, Some(position.x.0), false);
+            return;
+        }
+        // Across (bands down the y axis): the rows are found along y,
+        // and the tooltip follows the pointer along x.
+        let across = hover_axis.get_untracked() == Axis::Y;
+        let at = match across {
+            true => {
+                cross.x.set(position.x.0);
+                place.row_at(position.x.0);
+                position.y.0
+            }
+            false => position.x.0,
+        };
+        let nearest = rows_sorted.with_untracked(|sorted| nearest_row(sorted, at));
+        follow(nearest, None, false);
+    };
+    // The pointer left, or the finger lifted (or a scroll view took it):
+    // the hover goes.
+    let hover_end = move || {
+        pointer_over.replace(false);
+        follow(None, None, false);
+    };
+    let scrubs = interactive.get_untracked() && !is_desktop();
+
     view()
+        .element_ref(&root_ref)
         .accessible(true)
         .role(AccessibilityRole::Image)
         .optional_label(props.accessibility_label)
@@ -1412,7 +1481,13 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             // Screen readers step through the rows as the arrow keys do.
             Some(actions) => root
                 .focusable(move || interactive.get())
-                .on_focus(move || focused.set(true))
+                .on_focus(move || {
+                    if !interactive.get_untracked() {
+                        root_ref.blur();
+                        return;
+                    }
+                    focused.set(true);
+                })
                 .on_blur(move || {
                     focused.set(false);
                     // The keys' hover goes with the focus; the pointer's
@@ -1438,38 +1513,34 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
             size.set(b.size);
             place.plot_is(b.size);
         })
-        // Hovering, not dragging: a drag leaves the hover where it was.
+        // Hovering, not dragging: a mouse drag leaves the hover where it
+        // was.
         .on_mouse_move(move |e: &MouseEvent| {
-            if !interactive.get_untracked() || e.pressed_button.is_some() {
-                return;
+            if interactive.get_untracked() && e.pressed_button.is_none() {
+                hover_at(e.position);
             }
-            pointer_over.replace(true);
-            place.pointer_at(e.position.y.0);
-            // Over a radial mark: the slice under the pointer, if any.
-            let found = hits.with_untracked(|all| {
-                (!all.is_empty()).then(|| all.iter().rev().find_map(|h| (h.at)(e.position)))
-            });
-            if let Some(index) = found {
-                follow(index, Some(e.position.x.0), false);
-                return;
-            }
-            // Across (bands down the y axis): the rows are found along y,
-            // and the tooltip follows the pointer along x.
-            let across = hover_axis.get_untracked() == Axis::Y;
-            let at = match across {
-                true => {
-                    cross.x.set(e.position.x.0);
-                    place.row_at(e.position.x.0);
-                    e.position.y.0
-                }
-                false => e.position.x.0,
-            };
-            let nearest = rows_sorted.with_untracked(|sorted| nearest_row(sorted, at));
-            follow(nearest, None, false);
         })
-        .on_mouse_leave(move |_: &MouseEvent| {
-            pointer_over.replace(false);
-            follow(None, None, false);
+        .on_mouse_leave(move |_: &MouseEvent| hover_end())
+        // A finger never hovers: it scrubs. On a touch device a drag along
+        // x that starts on the plot takes the touches (a vertical one still
+        // scrolls the scroll view around it) and the hover follows it until
+        // it lifts. Decided when the plot is made, as the focus is: a
+        // sparkline gates no pan, and the desktops' mouse drags stay the
+        // outer views'.
+        .when(scrubs, |root| {
+            root.claim_touches(
+                TouchClaim::on_pan(PanActivation::horizontal(SCRUB_SLOP, SCRUB_SLOP)).ask(
+                    move |request: &ClaimRequest| {
+                        if interactive.get_untracked() {
+                            request.claim();
+                        }
+                    },
+                ),
+            )
+            .on_responder_grant(move |e: &ResponderEvent| hover_at(e.location))
+            .on_responder_move(move |e: &ResponderEvent| hover_at(e.location))
+            .on_responder_release(move |_: &ResponderEvent| hover_end())
+            .on_responder_terminate(move |_: &ResponderEvent| hover_end())
         })
         .child(props.children)
         // The hover's parts, over the marks; they take no pointer, so the
@@ -1859,7 +1930,12 @@ fn nearest_row(sorted: &[(f32, u32)], at: f32) -> Option<u32> {
 
 /// A mark's layer: it fills the plot.
 fn layer() -> View {
-    view().absolute().inset(px(0.0))
+    // Through to the plot: a finger's touches land on it, so their
+    // locations are the plot's, as the pointer's are.
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .pointer_events(PointerEvents::BoxNone)
 }
 
 /// Room a mark's canvas keeps past the plot's edges for its strokes: a

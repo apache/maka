@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
-    ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, NodeId,
-    PayloadValue, ROOT_ID,
+    ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, NativeProps, NodeId,
+    PayloadValue, ROOT_ID, audio::AudioCommand,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
 
@@ -32,6 +32,19 @@ fn start(app: &str, pixel_ratio: f32) -> (Engine, Receiver<MountBatch>) {
 fn start_with(
     app: &str,
     pixel_ratio: f32,
+    ui_sets: Vec<nsh_core::element::Registry>,
+) -> (Engine, Receiver<MountBatch>) {
+    let environment = Environment {
+        pixel_ratio,
+        ..Environment::default()
+    };
+    start_in(app, environment, ui_sets)
+}
+
+/// [`start_with`] in `environment`.
+fn start_in(
+    app: &str,
+    environment: Environment,
     ui_sets: Vec<nsh_core::element::Registry>,
 ) -> (Engine, Receiver<MountBatch>) {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -59,10 +72,7 @@ fn start_with(
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
-        environment: Environment {
-            pixel_ratio,
-            ..Environment::default()
-        },
+        environment,
         ui_sets,
         // SAFETY: compiled just now by this runtime.
         ..EngineConfig::new(nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }))
@@ -402,36 +412,6 @@ fn inline_images(batch: &MountBatch) -> Vec<(String, Option<Vec<u8>>)> {
         .collect()
 }
 
-#[test]
-fn video_src_snapshots_live_blob_bytes_only() {
-    const APP: &str = r#"import { mount, View, Video } from "nsh";
-const bytes = new Blob([new Uint8Array([0, 1, 2, 3])]);
-const url = URL.createObjectURL(bytes.slice(1, 3, "video/mp4"));
-const revoked = URL.createObjectURL(bytes);
-URL.revokeObjectURL(revoked);
-mount(() => <View><Video src={url} /><Video src={revoked} /></View>);
-URL.revokeObjectURL(url);
-"#;
-    let (_engine, rx) = start(APP, 1.0);
-    let videos: Vec<_> = sent(&rx)
-        .into_iter()
-        .flat_map(|batch| batch.items)
-        .filter_map(|item| match item {
-            MountItem::NativeProps {
-                props: nsh_core::NativeProps::Video(v),
-                ..
-            } if v.source.is_some() => Some(v),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(videos.len(), 2);
-    let (mime, data) = videos[0].blob.as_ref().unwrap();
-    assert_eq!(&**mime, "video/mp4");
-    assert_eq!(data.bytes(), &[1, 2]);
-    assert!(videos[1].source.as_deref().unwrap().starts_with("blob:"));
-    assert!(videos[1].blob.is_none());
-}
-
 /// `blob:` URLs hand the platform their blob's bytes, shared, and keep
 /// them after the URL is revoked; `data:` URIs are decoded by the core and
 /// go by a short key, a digest of their bytes.
@@ -566,4 +546,99 @@ mount(() => <Text>{shown()}</Text>);
         shown.contains("is not an image whose header gives its size"),
         "{shown}"
     );
+}
+
+/// A video given a `blob:` URL or a `data:` URI is mounted with the path of
+/// a file of the bytes, though the URL is revoked right after it is set.
+#[test]
+fn videos_play_blob_urls_and_data_uris_from_files() {
+    const APP: &str = r#"import { mount, View, Video } from "nsh";
+
+const blob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "video/webm" });
+const url = URL.createObjectURL(blob);
+const size = { width: 40, height: 40 };
+
+mount(() => (
+  <View>
+    <Video src={url} style={size} />
+    <Video src="data:video/mp4;base64,BQYH" style={size} />
+  </View>
+));
+URL.revokeObjectURL(url);
+"#;
+    let (_engine, rx) = start(APP, 1.0);
+    let mut paths = std::collections::BTreeMap::new();
+    let deadline = std::time::Instant::now() + WAIT;
+    while paths.len() < 2 {
+        let batch = rx
+            .recv_deadline(deadline)
+            .expect("both videos get a source");
+        for item in batch.items {
+            if let MountItem::NativeProps {
+                id,
+                props: NativeProps::Video(video),
+            } = item
+                && let Some(source) = video.source
+            {
+                paths.insert(id, source.to_string());
+            }
+        }
+    }
+    let files: Vec<_> = paths
+        .values()
+        .map(|path| (path.rsplit('.').next(), std::fs::read(path).unwrap()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            (Some("webm"), vec![1, 2, 3, 4]),
+            (Some("mp4"), vec![5, 6, 7])
+        ]
+    );
+}
+
+/// A player of a `blob:` URL is opened on a file of its bytes, and a sound of
+/// one loads them, though the URL is revoked right after.
+#[test]
+fn blob_urls_play_as_audio_once_revoked() {
+    const APP: &str = r#"import { AudioPlayer, mount, Sound, View } from "nsh";
+
+const url = URL.createObjectURL(new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/wav" }));
+const player = new AudioPlayer(url);
+player.play();
+Sound.load(url);
+URL.revokeObjectURL(url);
+
+// The view's handler keeps the player: one collected is closed.
+mount(() => <View onPress={() => player.pause()} />);
+"#;
+    let environment = Environment {
+        audio: true,
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_in(APP, environment, Vec::new());
+    let (mut path, mut sound) = (None, None);
+    let deadline = std::time::Instant::now() + WAIT;
+    while path.is_none() || sound.is_none() {
+        let batch = rx
+            .recv_deadline(deadline)
+            .expect("the player and the sound reach the platform");
+        for item in batch.items {
+            match item {
+                MountItem::Command {
+                    command: Command::Audio(AudioCommand::Open { src, .. }),
+                    ..
+                } => path = Some(src),
+                MountItem::Command {
+                    command: Command::Audio(AudioCommand::Load { bytes, .. }),
+                    ..
+                } => sound = Some(bytes),
+                _ => {}
+            }
+        }
+    }
+    let path = path.unwrap();
+    assert!(path.ends_with(".wav"), "{path}");
+    assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3, 4]);
+    assert_eq!(&*sound.unwrap(), [1, 2, 3, 4]);
 }

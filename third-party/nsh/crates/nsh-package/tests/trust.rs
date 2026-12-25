@@ -483,3 +483,32 @@ fn keys_round_trip_through_base64() {
     assert_eq!(public.id().len(), 16);
     assert!(PublicKey::from_base64("not base64!").is_err());
 }
+
+/// A format 1 package as a released `nsh publish` (0.8.0) wrote it, with
+/// the root that certified its release key: it verifies through the trust
+/// model, its identity is the SHA-256 of its file, and its files read back.
+#[test]
+fn a_package_a_released_cli_wrote_still_verifies() {
+    let bytes = include_bytes!("fixtures/format-1.nshpkg");
+    let root = PublicKey::from_base64(include_str!("fixtures/format-1-root.pub")).unwrap();
+    let mut store = TrustStore::new();
+    store.add_root(root);
+    let verified = store.verify(bytes, "another runtime's").unwrap();
+    let sha256: String = <sha2::Sha256 as sha2::Digest>::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(verified.sha256, sha256);
+    assert_eq!(nsh_package::identity(bytes).unwrap(), sha256);
+    assert_eq!(nsh_package::decompress(bytes).unwrap(), bytes);
+    assert_eq!(verified.app.id, "com.example.format1");
+    assert_eq!(verified.app.build, 1);
+    assert!(verified.source.contains("format 1"), "{}", verified.source);
+    // Its bytecode is for the runtime that built it: the source runs here.
+    assert!(verified.bytecode().is_none());
+    assert_eq!(verified.assets.len(), 1);
+    assert_eq!(verified.assets[0].0, "dot.png");
+    assert!(verified.assets[0].1.starts_with(b"\x89PNG"));
+    assert!(verified.ignored.is_empty(), "{:?}", verified.ignored);
+    assert_eq!(verified.receipt().sha256, sha256);
+}

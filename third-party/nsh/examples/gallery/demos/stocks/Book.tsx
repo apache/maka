@@ -1,6 +1,6 @@
-import { Canvas, computed, effect, signal, Text, untracked, View } from "nsh";
-import { LayoutAnimation } from "nsh";
-import { colors, Legend, Press, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
+import { Canvas, computed, effect, LayoutAnimation, platform, signal, Text, untracked, View } from "nsh";
+import { Select } from "nsh/base";
+import { Chevron, colors, finish, focusRing, Legend, listboxProps, OptionRow, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
 import { compact, type Level, LEVELS, type Market, price, type Stock, toneOf } from "./market";
 import { alpha, Block, calm, grid, Head, hatch, SpringBar } from "./parts";
 
@@ -11,6 +11,10 @@ const SIZE_WIDTH = terminal ? 8 * TERMINAL_COLUMN : 64;
 const COLUMN_GAP = terminal ? TERMINAL_GAP : 10;
 /** Ticks either side of the mid price the depth chart spans. */
 const SPAN = LEVELS + 2;
+
+const levels = (count: number) => (count === 1 ? "1 level" : `${count} levels`);
+/** How many levels a side the book can show. */
+const DEPTHS = [1, 3, 5, LEVELS].map((count) => ({ value: String(count), title: levels(count) }));
 
 /** Sizes summed outward from the best price. */
 function cumulative(levels: Level[]) {
@@ -144,11 +148,12 @@ function LevelRow(props: { stock: Stock; level: () => Level | undefined; total: 
 }
 
 /**
- * Asks above bids, five levels or ten (the change animates the layout),
+ * Asks above bids, one to ten levels a side (the change animates the layout),
  * the bid / ask balance springing natively on top.
  */
-export function OrderBook(props: { market: Market; stock: Stock }) {
+export function OrderBook(props: { market: Market; stock: Stock; first?: boolean }) {
   const depth = signal(5);
+  const open = signal(false);
   const book = () => props.market.book();
   const shown = computed(() => Array.from({ length: depth() }, (_, i) => i));
   const sums = computed(() => ({ bids: cumulative(book().bids), asks: cumulative(book().asks) }), { equals: false });
@@ -168,24 +173,53 @@ export function OrderBook(props: { market: Market; stock: Stock }) {
     const b = book();
     return b.asks[0] && b.bids[0] ? b.asks[0].price - b.bids[0].price : 0;
   };
-  const toggle = () => {
+  const show = (count: number) => {
     LayoutAnimation.configureNext({
       duration: 360,
       update: { type: "spring", springDamping: 0.85 },
       create: { type: "easeInEaseOut", property: "opacity" },
       delete: { type: "easeInEaseOut", property: "opacity" },
     });
-    depth.set(depth() === 5 ? LEVELS : 5);
+    depth.set(count);
   };
   return (
     <Block
       title="Order book"
+      first={props.first}
       right={
-        <Press onPress={toggle} hitSlop={8} accessibilityLabel={depth() === 5 ? "Show ten levels" : "Show five levels"}>
-          <View style={{ height: terminal ? TERMINAL_ROW : 30, paddingHorizontal: terminal ? TERMINAL_COLUMN : 12, borderRadius: radius.control, justifyContent: "center", backgroundColor: colors.raised }}>
-            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{depth() === 5 ? "5 → 10" : "10 → 5"}</Text>
-          </View>
-        </Press>
+        <Select
+          items={DEPTHS}
+          value={String(depth())}
+          onChange={({ value }) => value && show(Number(value))}
+          onOpenChange={({ open: next }) => open.set(next)}
+          accessibilityLabel="Levels shown"
+          align="end"
+          {...listboxProps({ minWidth: 128 })}
+          trigger={
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                height: terminal ? TERMINAL_ROW : platform.desktop ? 26 : 32,
+                paddingHorizontal: terminal ? 0 : 9,
+                borderRadius: radius.control,
+                borderCurve: "continuous",
+                ...(terminal ? {} : { borderWidth: 1, borderColor: open() ? colors.faint : colors.border, backgroundColor: colors.raised, ...finish.raised }),
+              }}
+              hoverStyle={terminal ? undefined : { borderColor: colors.faint }}
+              activeStyle={{ opacity: 0.7 }}
+              focusVisibleStyle={focusRing()}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{levels(depth())}</Text>
+              {/* In the terminal, room for the select's own `▾`. */}
+              <If when={terminal} else={<Chevron open={open()} />}>
+                <View style={{ width: TERMINAL_COLUMN + 1 }} />
+              </If>
+            </View>
+          }
+          renderItem={(item) => <OptionRow item={item} />}
+        />
       }
     >
       <View style={{ gap: terminal ? 0 : 5 }}>
@@ -195,17 +229,17 @@ export function OrderBook(props: { market: Market; stock: Stock }) {
           </View>
         </If>
         <View style={{ flexDirection: "row" }}>
-          <Text style={{ flex: 1, fontSize: 12, color: colors.up, fontVariant: ["tabular-nums"] }}>BID {(share() * 100).toFixed(0)}%</Text>
+          <Text style={{ flex: 1, fontSize: 12, color: colors.up, fontVariant: ["tabular-nums"] }}>Bid {(share() * 100).toFixed(0)}%</Text>
           <Text style={{ fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>spread {price(spread(), props.stock)}</Text>
-          <Text style={{ flex: 1, textAlign: "right", fontSize: 12, color: colors.down, fontVariant: ["tabular-nums"] }}>{((1 - share()) * 100).toFixed(0)}% ASK</Text>
+          <Text style={{ flex: 1, textAlign: "right", fontSize: 12, color: colors.down, fontVariant: ["tabular-nums"] }}>{((1 - share()) * 100).toFixed(0)}% Ask</Text>
         </View>
       </View>
       <View style={{ marginTop: terminal ? TERMINAL_ROW : 0 }}>
         <View style={{ flexDirection: "row", gap: COLUMN_GAP, paddingBottom: terminal ? 0 : 4 }}>
-          <Head label="LVL" width={LEVEL_WIDTH} />
-          <Head label="PRICE" flex={1} />
-          <Head label="SIZE" width={SIZE_WIDTH} align="right" />
-          <Head label="TOTAL" width={SIZE_WIDTH} align="right" />
+          <Head label="Level" width={LEVEL_WIDTH} />
+          <Head label="Price" flex={1} />
+          <Head label="Size" width={SIZE_WIDTH} align="right" />
+          <Head label="Total" width={SIZE_WIDTH} align="right" />
         </View>
         <Each of={shown()}>
           {(i) => {

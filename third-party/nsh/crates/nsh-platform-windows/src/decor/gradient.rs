@@ -11,7 +11,8 @@
 //!
 //! Drawing allocates nothing of its own on repeated frames: stops are
 //! resolved into thread-local buffers, stop collections are kept by their
-//! content (the brush that holds one is cheap to make).
+//! content while recent passes use them ([`Kept`]; the brush that holds one
+//! is cheap to make).
 
 use std::{
     cell::RefCell,
@@ -56,11 +57,58 @@ struct Stops {
 /// Stop collections by content, made again when the device is.
 struct Collections {
     generation: u64,
-    map: FxHashMap<u64, ID2D1GradientStopCollection1>,
+    kept: Kept<ID2D1GradientStopCollection1>,
 }
 
-/// Most stop collections kept: a screen shows a few dozen gradients.
-const MAX_COLLECTIONS: usize = 256;
+/// What recent drawing passes used, by key.
+///
+/// Every stop collection holds a texture of its own (1024 x 1), which a
+/// driver rounds up to its allocation size, and a gradient whose colors
+/// change (a slider's track) needs a new one each frame. So what no recent
+/// pass used is dropped every few insertions; what the screen shows stays,
+/// up to [`Kept::MAX`].
+struct Kept<T> {
+    /// The value, and the last pass that used it.
+    map: FxHashMap<u64, (T, u64)>,
+    /// The length at which the next insertion sweeps.
+    sweep_at: usize,
+}
+
+impl<T: Clone> Kept<T> {
+    /// Insertions between two sweeps.
+    const SLACK: usize = 32;
+    /// How many passes ago a value may have been used last to stay: more
+    /// than one, since every window and popup draws passes of its own.
+    const PASSES: u64 = 8;
+    /// Most values kept, even when a single pass uses more.
+    const MAX: usize = 256;
+
+    fn new() -> Self {
+        Kept {
+            map: FxHashMap::default(),
+            sweep_at: Self::SLACK,
+        }
+    }
+
+    fn get(&mut self, key: u64, pass: u64) -> Option<T> {
+        self.map.get_mut(&key).map(|(value, used)| {
+            *used = pass;
+            value.clone()
+        })
+    }
+
+    fn insert(&mut self, key: u64, value: T, pass: u64) {
+        if self.map.len() >= self.sweep_at {
+            self.map
+                .retain(|_, (_, used)| pass.wrapping_sub(*used) < Self::PASSES);
+            if self.map.len() >= Self::MAX {
+                self.map.clear();
+            }
+            self.sweep_at = (self.map.len() + Self::SLACK).min(Self::MAX);
+        }
+        self.map.insert(key, (value, pass));
+    }
+}
 
 thread_local! {
     static STOPS: RefCell<Stops> = const {
@@ -208,7 +256,8 @@ pub(crate) fn linear_brush(
     })
 }
 
-/// The stop collection of `stops` (fitted to `0..=1`), kept by content.
+/// The stop collection of `stops` (fitted to `0..=1`), kept by content
+/// while passes use it ([`Kept`]).
 fn collection(
     cx: &DrawCx<'_>,
     stops: &[(Color, f32)],
@@ -227,14 +276,17 @@ fn collection(
         let mut cell = cell.borrow_mut();
         let cols = cell.get_or_insert_with(|| Collections {
             generation,
-            map: FxHashMap::default(),
+            kept: Kept::new(),
         });
         if cols.generation != generation {
-            cols.map.clear();
-            cols.generation = generation;
+            *cols = Collections {
+                generation,
+                kept: Kept::new(),
+            };
         }
-        if let Some(c) = cols.map.get(&key) {
-            return Some(c.clone());
+        let pass = cache::frame();
+        if let Some(c) = cols.kept.get(key, pass) {
+            return Some(c);
         }
         d2d.clear();
         d2d.extend(stops.iter().map(|&(c, p)| D2D1_GRADIENT_STOP {
@@ -254,10 +306,7 @@ fn collection(
         }
         .map_err(|err| log::debug!("decor: gradient stops not made: {err}"))
         .ok()?;
-        if cols.map.len() >= MAX_COLLECTIONS {
-            cols.map.clear();
-        }
-        cols.map.insert(key, made.clone());
+        cols.kept.insert(key, made.clone(), pass);
         Some(made)
     })
 }
@@ -540,6 +589,48 @@ mod tests {
     }
 
     #[test]
+    fn colors_that_change_every_pass_do_not_pile_up() {
+        let mut kept = Kept::new();
+        let mut most = 0;
+        for pass in 0..1000 {
+            // Two tracks change with the color, three gradients do not.
+            for key in [pass * 2 + 100, pass * 2 + 101, 0, 1, 2] {
+                if kept.get(key, pass).is_none() {
+                    assert!(key >= 100 || pass == 0, "{key} was dropped while in use");
+                    kept.insert(key, (), pass);
+                }
+            }
+            most = most.max(kept.map.len());
+        }
+        assert!(most <= 2 * Kept::<()>::SLACK, "{most} kept");
+    }
+
+    #[test]
+    fn a_screen_of_gradients_stays_kept() {
+        let mut kept = Kept::new();
+        let mut made = 0;
+        for pass in 0..100 {
+            // More than a sweep's slack, by two windows in turn.
+            for key in (pass % 2 * 1000)..(pass % 2 * 1000 + 100) {
+                if kept.get(key, pass).is_none() {
+                    made += 1;
+                    kept.insert(key, (), pass);
+                }
+            }
+        }
+        assert_eq!(made, 200);
+    }
+
+    #[test]
+    fn one_pass_keeps_no_more_than_the_most() {
+        let mut kept = Kept::new();
+        for key in 0..5000 {
+            kept.insert(key, (), 1);
+            assert!(kept.map.len() <= Kept::<()>::MAX);
+        }
+    }
+
+    #[test]
     fn linear_lines() {
         // `to right` over a wide box spans its width.
         let (a, b) = linear_line(deg(90.0), 200.0, 100.0);
@@ -557,7 +648,8 @@ mod tests {
 
     #[test]
     fn corner_angles_follow_the_box() {
-        // `to top right` of a square is 45°, of a wide box steeper.
+        // `to top right` of a square is 45°, of a wide box flatter: the line
+        // is perpendicular to the diagonal between the other two corners.
         let k = GradientKind::LinearCorner {
             right: true,
             bottom: false,
@@ -568,7 +660,7 @@ mod tests {
                 .to_degrees()
         };
         assert!(close(angle(100.0, 100.0), 45.0));
-        assert!(angle(200.0, 100.0) > 45.0);
+        assert!(angle(200.0, 100.0) < 45.0);
     }
 
     #[test]

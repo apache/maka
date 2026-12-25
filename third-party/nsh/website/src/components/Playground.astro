@@ -125,11 +125,13 @@ const t = zh
 </script>
 
 <style is:global>
+  /* The nav's width, so the page's edge lines up with the logo. */
   .playground {
-    max-width: 1440px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 2.25rem clamp(1rem, 3vw, 2.5rem) 2.5rem;
+    padding: 2.25rem 0 2.5rem;
   }
+  @media (max-width: 640px) { .playground { width: calc(100% - 2rem); } }
   .playground__head h1 { margin: 0; font-size: 1.75rem; letter-spacing: -0.02em; }
   .playground__head p { margin: 0.35rem 0 0; color: var(--muted-foreground); max-width: 46rem; }
   .playground__toolbar {
@@ -183,11 +185,9 @@ const t = zh
     align-items: center;
     padding: 0.35rem 0.75rem;
     border-bottom: 1px solid var(--line);
-    font-size: 0.72rem;
+    font-size: 0.8125rem;
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--faint);
+    color: var(--muted-foreground);
   }
   .playground__log {
     flex: 1;

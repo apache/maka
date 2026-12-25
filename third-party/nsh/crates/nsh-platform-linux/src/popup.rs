@@ -50,7 +50,7 @@ use crate::{surface::Surface, view::NshView};
 /// The popover is a transparent host for an overlay that draws its own
 /// frame. Keep user theme rules for ordinary popovers off this host, and
 /// leave the per-popup shadow above the reset.
-const POPUP_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+const POPUP_PRIORITY: u32 = crate::system::STYLE_PRIORITY + 2;
 
 /// The popover's own theme taken off: no frame, background, shadow, arrow
 /// or padding around what the overlay draws.

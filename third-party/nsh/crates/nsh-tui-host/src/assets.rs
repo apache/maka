@@ -2,6 +2,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use nsh_core::image::loader::AssetBase;
+
 pub(crate) struct Directory(pub(crate) PathBuf);
 
 impl nsh_engine::Assets for Directory {
@@ -24,5 +26,10 @@ impl nsh_engine::Assets for Directory {
             return Err(format!("asset outside bundle directory: {uri}"));
         }
         std::fs::read(path).map_err(|error| error.to_string())
+    }
+
+    /// `process.run("asset:/…")` finds the app's programs here.
+    fn base(&self) -> Option<AssetBase> {
+        Some(AssetBase::Directory(self.0.clone()))
     }
 }

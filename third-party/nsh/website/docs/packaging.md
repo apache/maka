@@ -414,10 +414,23 @@ others, for code of the app or an extension that calls Android itself: a bare na
 
 ```json
 {
-  "android": { "permissions": ["ACCESS_WIFI_STATE", "com.example.permission.READ_ORDERS"] }
+  "android": {
+    "permissions": [
+      "ACCESS_WIFI_STATE",
+      "com.example.permission.READ_ORDERS",
+      { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+      { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+    ]
+  }
 }
 ```
 
+An entry may be a string or an object with `name` and optional `<uses-permission>` attributes: `maxSdkVersion`
+(`android:maxSdkVersion`, a positive API level integer) and `usesPermissionFlags` (`android:usesPermissionFlags`, such as
+`"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
+SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
+(settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
@@ -885,8 +898,13 @@ Writes `.nsh/out/<name>_<version>_<arch>.deb` (Debian, Ubuntu) or `.nsh/out/<nam
 openSUSE), besides the directory and archive, with no other tool installed. `<name>` is the app's name in lower case;
 a pre-release version (`1.2.0-beta.1`) becomes `1.2.0~beta.1`, which both package managers sort before `1.2.0`. The
 package installs the app in `/usr/lib/<id>`, links its executable from `/usr/bin`, and installs the desktop entry, the
-256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 and WebKitGTK 6.0 (`libgtk-4-1`,
-`libwebkitgtk-6.0-4`; `gtk4`, `webkitgtk6.0`), which the package manager installs with it:
+256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4.14 or later (`libgtk-4-1`; `gtk4`), on the
+glibc the runner needs (`libc6`; `glibc`), and on WebKitGTK 6.0 when the app may make a web view or its `nsh.json`
+grants them ([`webview`](./sandbox-and-capabilities.md#webview)): `libwebkitgtk-6.0-4` in a `.deb`, and in an `.rpm` the
+library `libwebkitgtk-6.0.so.4`, whose package Fedora and openSUSE name differently. The package manager installs them
+with it. For a TSX app whose first web view may come later, in an [update over the air](./ota-updates.md), name
+`"webview"` in
+[`nsh.json`'s `features`](./project-structure.md#nshjson) if it declares no capabilities:
 
 ```sh
 sudo apt install ./counter_1.0.0_amd64.deb
@@ -943,12 +961,13 @@ nsh package --target linux
 #### Distribute it
 
 Upload `<Name>.tar.gz` to your site or a GitHub Release, and tell users which libraries to install. The runtime needs
-GTK 4, Pango and WebKitGTK 6.0:
+GTK 4 and Pango, and WebKitGTK 6.0 to show a web view:
 
 | Distribution | Install |
 |---|---|
 | Debian, Ubuntu | `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4` |
 | Fedora | `sudo dnf install gtk4 webkitgtk6.0` |
+| openSUSE | `sudo zypper install gtk4 libwebkitgtk-6_0-4` |
 | Arch | `sudo pacman -S gtk4 webkitgtk-6.0` |
 
 Installing for one user takes four steps, which an install script can run: unpack the directory somewhere stable, link
@@ -978,7 +997,7 @@ nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret
 | Problem | What to do |
 |---|---|
 | `error while loading shared libraries: libgtk-4.so.1` (or `libwebkitgtk-6.0.so.4`) | Install the runtime libraries above. |
-| `version 'GLIBC_2.39' not found` | The app was packaged on a newer distribution than the user's: package on an older one. |
+| `version 'GLIBC_2.41' not found` | The app was packaged on a newer distribution than the user's: package on an older one. |
 | The app does not show in the launcher | The desktop entry is not in `~/.local/share/applications`, or its `Exec` does not find the executable: link it onto the `PATH`. |
 | The launcher shows a generic icon, or a second icon while the app runs | The icon is not in an icon theme directory, or the desktop entry was renamed: keep the file name `<id>.desktop`, which `StartupWMClass` matches. |
 | `exec format error` | The archive was built for another processor: package on `x86_64` and `aarch64` separately. |
@@ -1490,6 +1509,46 @@ Only `icon.android` takes this form.
 
 Without an icon, the system shows its default.
 
+## Programs and other files
+
+A desktop app that comes with a helper program, such as a language server or a local service, lists it in `nsh.json`
+`assets`: the files and directories the app ships besides those it imports, relative to `nsh.json`. `macos`, `windows`
+and `linux` add the files only their packages need:
+
+```json
+{
+  "assets": ["worker/locales"],
+  "macos": { "assets": ["worker/macos"] },
+  "windows": { "assets": ["worker/windows"] },
+  "linux": { "assets": ["worker/linux"] }
+}
+```
+
+The app's code starts the program, by its `asset:/` URL:
+
+```tsx
+import process from "process";
+
+const program = process.platform === "windows" ? "worker.exe" : "worker";
+const worker = process.spawn(`asset:/worker/${process.platform}/${program}`);
+```
+
+What the app ships it may run: these programs need no [capability](./sandbox-and-capabilities.md).
+
+Build the files before `nsh package`. It copies them with the app's other assets, keeping each directory's layout, so
+the program finds its libraries and data relative to itself, and every package holds them: the archive, the installer
+and the [update](./app-updates.md) archive. A path that leaves the app's directory or does not exist stops the package, and an empty directory is left out.
+An [OTA update](./ota-updates.md) keeps the installed app's files; changing them takes a new app build.
+
+An `asset:/` URL names the file wherever the package put it, in an argument too
+([Processes](../modules/standard-modules.md#processes)). A Rust crate ships the files of its own `assets/` directory with [`registry.assets(assets!())`](./images-and-assets.md), under
+`asset:/@<package>/`.
+
+On macOS the files are in `Contents/Resources/nsh/assets/`. With `--sign`, `nsh package` signs every program, library,
+framework and helper app among them, a crate's included, before the app, with Hardened Runtime as notarization requires.
+Each keeps the entitlements it was signed with, so sign a program that needs some, such as a JavaScript runtime, with
+them first. For an [unsigned package](#unsigned-packages), sign them before the app yourself.
+
 ## Launch screen
 
 From the tap on the icon until the app's first frame, iOS shows the app's launch screen: the system's background
@@ -1510,6 +1569,9 @@ middle of the screen, the same in both appearances or one for each:
 - `background` is `#rrggbb` or `#rrggbbaa`, or an object with `light` and `dark`.
 - `image` is a PNG relative to `nsh.json`, or an object with `light` and `dark`. It is drawn for 3x screens: the
   system shows it at a third of its size in pixels, so a 288×288 PNG is 96×96 points, centered.
+
+On iOS and Android, an object needs both `light` and `dark`. NSH warns about extra keys and ignores only those keys.
+If either value is missing or invalid, NSH names it in the warning and skips that pair.
 
 Both are compiled into the app's asset catalog with its icon and named in `UILaunchScreen`, which the app no longer
 sets in `ios.infoPlist`. A launch screen that matches the app's first frame (its background, the same image in the
@@ -1580,6 +1642,10 @@ A packaged app logs its warnings, its errors and its `console.log` and `console.
 unified log on macOS and iOS, under the app's id (Console, or `log stream --predicate 'subsystem == "com.example.notes"'`),
 logcat on Android, the debugger's output on Windows, standard error on Linux and the browser console on the web. See
 [A packaged app's logs](./dev-server-and-debugging.md#a-packaged-apps-logs).
+
+Except on the web, errors in a TSX app's code are logged with positions in its bundle. `nsh package` writes the source
+map that turns them into yours next to the package, as `<Name>-<target>.map`; keep it with each release
+([Errors from a packaged app](./dev-server-and-debugging.md#errors-from-a-packaged-app)).
 
 ## Finding the runtime
 

@@ -108,7 +108,7 @@ fn more_button() -> impl IntoElement {
 
 浮层报告通常会关闭弹出层的操作，由你来决定是否关闭：
 
-- 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。
+- 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。右键单击不会：见[保留面板周围的右键菜单](#keep-the-context-menus-around-a-panel)。
 - 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给按键所在窗口中监听它的最上层浮层：应用自己的每个窗口各自关闭自己的浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
@@ -120,6 +120,95 @@ fn more_button() -> impl IntoElement {
   …
 </Overlay>
 ```
+
+<a id="keep-the-context-menus-around-a-panel"></a>
+
+### 保留面板周围的右键菜单
+
+打开的浮层监听 `onPressOutside` 时，在它外面单击右键，指针下方的视图收不到 `onContextMenu`。菜单需要这样：第一次单击只关闭菜单，不会打开别的东西。
+
+列表旁边的面板则不需要。如果希望单击一次右键就收起面板并打开该行的菜单，就不要用 `onPressOutside`，改为在面板周围的内容上监听：
+
+```tsx tabs
+import { Overlay, signal, Text, View } from "nsh";
+import { Menu } from "nsh/desktop";
+
+function Files(props: { names: string[] }) {
+  const open = signal(true);
+  const close = () => open.set(false);
+  return (
+    <View class="flex-1 flex-row">
+      <View class="flex-1" onTouchStartCapture={close} onContextMenu={close}>
+        <Each of={props.names}>
+          {(name) => (
+            <View
+              onContextMenu={(e) => {
+                close();
+                Menu.popup([{ label: `Rename ${name()}` }], e.pagePosition);
+              }}
+            >
+              <Text>{name()}</Text>
+            </View>
+          )}
+        </Each>
+      </View>
+      <If when={open()}>
+        <View class="w-64">
+          <Text>Details</Text>
+          <Overlay onCancel={close} />
+        </View>
+      </If>
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::{
+    TouchPhase,
+    element::{
+        TouchEvent,
+        desktop::{MenuItem, popup_menu_at},
+    },
+    prelude::*,
+};
+
+fn files(names: Vec<String>) -> impl IntoElement {
+    let open = signal(true);
+    view()
+        .flex_1()
+        .flex_row()
+        .child(
+            view()
+                .flex_1()
+                .on_touch(move |e: &TouchEvent| {
+                    if e.phase == TouchPhase::Start {
+                        open.set(false);
+                    }
+                })
+                .on_context_menu(move |_: &ContextMenuEvent| open.set(false))
+                .children(names.into_iter().map(move |name| {
+                    let rename = format!("Rename {name}");
+                    view()
+                        .on_context_menu(move |e: &ContextMenuEvent| {
+                            open.set(false);
+                            let _ = popup_menu_at(vec![MenuItem::new(rename.clone())], e.page_position);
+                        })
+                        .child(text(name))
+                })),
+        )
+        .child(when(move || open.get(), move || {
+            view()
+                .w(px(256.0))
+                .child(text("Details"))
+                .child(overlay().on_cancel(move || open.set(false)))
+        }))
+}
+```
+
+- `onTouchStartCapture`（Rust 中为 `.on_touch(..)`）会在手指或鼠标主键按下时触发，这次按压仍会传给该行。按下的位置在事件的 `pageX` 和 `pageY` 中。
+- 单击右键不产生触摸事件，只有最近的、监听 `onContextMenu` 的视图会收到它。因此每一行都要自己收起面板，内容视图上的处理函数则负责行以外的右键单击。
+- 空的浮层用来接收 Escape 和返回键。它没有监听 `onPressOutside`，所以不会拦下右键单击。
 
 <a id="props"></a>
 

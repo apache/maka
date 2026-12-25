@@ -264,6 +264,19 @@ view()
 
 在 iOS 上，文本元素不绘制渐变。
 
+### 渐变文字
+
+`backgroundClip: "text"` 只在所设文字的字形内部绘制背景；请设在 `Text` 本身，而不是外层容器上。文字颜色设为透明时，渐变就成了文字的颜色。Rust 中用 `.bg_clip_text()`，class 写法是 `bg-clip-text`：
+
+```tsx
+<Text style={{ color: "transparent", backgroundImage: "linear-gradient(90deg, #54aeff, #8250df)", backgroundClip: "text" }}>
+  Gradient
+</Text>
+<Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
+```
+
+GPUI 无法用渐变填充字形：文字以渐变的第一个可见颜色绘制，背后不画渐变框。Windows 只用最上层的渐变填充字形。终端里每个字符取渐变在其位置的颜色。
+
 ## 滤镜与混合
 
 | 属性 | 取值 | Rust |
@@ -455,7 +468,7 @@ view().origin_top_left().rotate(deg(30.0))
 
 Rust 的 `.perspective(..)` 是 CSS 的 `perspective` 属性，与 Tailwind 的 `perspective-*` 相同：它给视图的子视图景深；而 `transform` 中的 `perspective()` 函数作用于视图自身的变换。`transformOrigin` 接受关键字、百分比和长度（`"top left"`、`"50% 0"`、`[10, 20]`；Rust 中的 `.origin_top_left()`、`.transform_origin(..)`），默认为中心。变换不影响布局：兄弟视图的位置按视图未变换时计算。
 
-Android 不支持斜切（skew）变换。GPUI 无法旋转图片的像素：旋转或斜切的 `Image` 按自身尺寸正放绘制，中心位于原本的位置。
+Android 从 Android 10 起支持斜切（skew）变换。GPUI 无法旋转图片的像素：旋转或斜切的 `Image` 按自身尺寸正放绘制，中心位于原本的位置。
 
 ## 过渡
 
@@ -499,7 +512,7 @@ view()
 | `transitionDelay` | 同时长 | `.delay(100.0)` |
 | `transitionTimingFunction` | `"linear"`、`"ease"`、`"ease-in"`、`"ease-out"`、`"ease-in-out"`、`"cubic-bezier(x1, y1, x2, y2)"`、`"spring(stiffness, damping)"`、`"spring(stiffness, damping, mass)"` | `.ease_linear()`、`.ease_in()`、`.ease_out()`、`.ease_in_out()`、`.ease_bezier(x1, y1, x2, y2)`、`.ease_spring(Spring { .. })` |
 
-`y` 超出 0..1 的 `cubic-bezier()` 会越过目标再回来，与 CSS 一致（`"cubic-bezier(0.3, 1.25, 0.6, 1)"`）。`spring()` 则让过渡按弹簧的物理运动：刚度、阻尼（系数，不是阻尼比）和质量（省略时为 1），从静止开始。弹簧自己决定时长，持续到它稳定为止，因此不使用 `transitionDuration`；`"spring(620, 36)"` 越过目标约 4%，约 380 ms 稳定。对应的类是 `ease-spring-[620,36]`（带质量时为 `ease-spring-[620,36,1]`），弹出层的离开同样会等它的弹簧播放完毕。
+`y` 超出 0..1 的 `cubic-bezier()` 会越过目标再回来，与 CSS 一致（`"cubic-bezier(0.3, 1.25, 0.6, 1)"`）。`spring()` 则让过渡按弹簧的物理运动：刚度、阻尼（系数，不是阻尼比）和质量（省略时为 1），从静止开始。弹簧自己决定时长，持续到它稳定为止，因此不使用 `transitionDuration`；`"spring(620, 36)"` 越过目标约 4%，约 380 ms 稳定。对应的类是 `ease-spring-[620,36]`（带质量时为 `ease-spring-[620,36,1]`），弹出层的离开同样会等它的弹簧播放完毕。打断另一个弹簧的弹簧会保留当时的速度：半途被送回的面板先减速，再转向。
 
 ```tsx tabs
 <View class="transition-transform ease-spring-[620,36]" style={{ scale: open() ? 1 : 0.95 }} />

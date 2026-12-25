@@ -76,10 +76,9 @@ fn start(app: &str) -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// What happened since the last call: the texts shown and the newest table.

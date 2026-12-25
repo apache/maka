@@ -1,7 +1,7 @@
 ---
 // One App Stories card: the cover, the app's name, author and description,
 // publication date, its platforms, stars and links.
-import type { ShowcaseApp } from '../lib/showcases';
+import { servedName, type ShowcaseApp } from '../lib/showcases';
 import { url, type Lang } from '../lib/site';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
@@ -23,7 +23,7 @@ const stars = app.stars === null ? null : new Intl.NumberFormat('en', { notation
 
 <article class="app-card" data-app={app.id}>
   <a class:list={['app-card__shot', { 'app-card__shot--tall': app.tall.includes(app.previews[0]) }]} href={href} aria-label={app.name}>
-    <img src={url(`apps/${app.id}/${app.previews[0]}`)} alt={app.name} loading="lazy" decoding="async" />
+    <img src={url(`apps/${app.id}/${servedName(app, app.previews[0])}`)} alt={app.name} loading="lazy" decoding="async" />
   </a>
   <div class="app-card__body">
     <div class="app-card__header">

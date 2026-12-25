@@ -1,5 +1,5 @@
 import { type AnimatedValue, cleanup, computed, createAnimatedValue, createMotion, effect, type JSX, LayoutAnimation, Scroll, signal, Text, token, View } from "nsh";
-import { Button as BaseButton, Checkbox, Collapsible, Combobox, type DateMatcher, DatePicker, type DateRangePreset, NumberInput, OtpInput, type OtpInputRef, Progress, Radio, RadioGroup, Select, Slider, Switch, Tab, Tabs } from "nsh/base";
+import { Button as BaseButton, Checkbox, Collapsible, Combobox, type DateMatcher, DatePicker, type DateRangePreset, NumberInput, OtpInput, type OtpInputRef, Progress, Radio, RadioGroup, Select, ShortcutInput, Slider, Switch, Tab, Tabs } from "nsh/base";
 import { reduceMotion } from "nsh";
 import { keymap, platform, windowSize } from "nsh";
 import { Icon, type IconName } from "../icons";
@@ -594,7 +594,8 @@ export type Control =
   | "Progress"
   | "Slider"
   | "NumberInput"
-  | "OtpInput";
+  | "OtpInput"
+  | "ShortcutInput";
 
 /**
  * One of `nsh/base`'s controls (`Switch`, `Checkbox`, `Radio` and
@@ -626,6 +627,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           {...listRow({ first: props.first, disabled: () => props.disabled, style: { flexDirection: "row-reverse" } })}
           trackClass={look.trackClass}
           trackStyle={look.trackStyle}
+          thumbClass={look.thumbClass}
           thumbStyle={look.thumbStyle}
         >
           <RowDivider show={!props.first} />
@@ -700,6 +702,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           trackClass={look.trackClass}
           // Level with the icon's circle (32 high under the tile's 14 of padding).
           trackStyle={{ ...look.trackStyle, position: "absolute", top: cornerTop(14 + 16, look.trackStyle.height as number, 12), end: 12 }}
+          thumbClass={look.thumbClass}
           thumbStyle={look.thumbStyle}
         >
           <View style={{ width: 32, height: 32, marginBottom: 8, borderRadius: 16, alignItems: "center", justifyContent: "center", borderWidth: 1, ...choiceWell(), transform: [{ scale: pop }] }}>
@@ -708,7 +711,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <Icon name={props.icon} size={16} tint={colors.muted} />
             </View>
             <View style={{ ...centered, opacity: t }}>
-              <Icon name={props.icon} size={16} tint={colors.onAccent} />
+              <Icon name={props.icon} size={16} tint={colors.onLight} />
             </View>
           </View>
           <Text style={{ fontSize: size.label, fontWeight: "600", color: colors.text }}>{props.name}</Text>
@@ -1046,10 +1049,10 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 <View style={{ position: "absolute", top: cornerTop(14 + Math.round(size.label * 0.65), smallChoice, 10), right: 12 }}>
                   <RadioRing on={speed() === d().name} scale={0.8} disabled={d().disabled} />
                 </View>
-                <Text style={{ marginRight: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
+                <Text style={{ marginEnd: 20, fontSize: size.label, fontWeight: "600", color: colors.text }}>{d().name}</Text>
                 <Text style={{ fontSize: size.detail, color: colors.muted }}>{d().detail}</Text>
                 {/* At the tile's foot, so the prices line up across tiles whatever the details' lines. */}
-                <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.accent : colors.text, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
+                <Text style={{ marginTop: "auto", paddingTop: 8, fontSize: size.label, color: speed() === d().name ? colors.text : colors.muted, fontVariant: ["tabular-nums"] }}>{d().price}</Text>
               </Radio>
             )}
           </Each>
@@ -1119,7 +1122,9 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             on the selected tab and springs to the next one natively (gpui-kit's `spring_move`). */}
         <Tabs
           onLayout={({ bounds }) => sized.room.set(bounds.size.width)}
+          class={look.class}
           style={look.style}
+          indicatorClass={look.indicatorClass}
           indicatorStyle={look.indicatorStyle}
         >
           <Each of={SECTIONS}>
@@ -1302,7 +1307,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     );
   }
 
-  /** What the lists of the cards below share: as wide as the trigger with a pointer (wider with `minWidth`), a sheet on a phone. */
+  /** What the lists of the cards below share: at least as wide as the trigger with a pointer (or as `minWidth`), a sheet on a phone. */
   const listProps = (minWidth?: number) => ({
     offset: 4,
     margin: 8,
@@ -1355,7 +1360,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     return (
       <Card title="In a list header" subtitle="A sort menu over the rows it orders">
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingBottom: size.padding, borderBottomWidth: 1, borderColor: colors.line }}>
-          <Text style={{ flex: 1, fontSize: 11, fontWeight: "600", letterSpacing: 0.6, color: colors.faint }}>{`DOWNLOADS · ${DOWNLOADS.length}`}</Text>
+          <Text style={{ flex: 1, fontSize: 12, fontWeight: "500", color: colors.faint }}>{`${DOWNLOADS.length} downloads`}</Text>
           <Select
             items={order}
             value={sort()}
@@ -1441,7 +1446,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     /** One fact of the delivery: a label over its value, after a hairline but the first. */
     function Fact(props: { label: string; value: string; first?: boolean }) {
       return (
-        <View style={{ flex: 1, gap: 2, paddingLeft: props.first ? 0 : size.gap, borderLeftWidth: props.first ? 0 : 1, borderColor: colors.line }}>
+        <View style={{ flex: 1, gap: 2, paddingStart: props.first ? 0 : size.gap, borderStartWidth: props.first ? 0 : 1, borderColor: colors.line }}>
           <Text style={{ fontSize: size.detail, color: colors.muted }}>{props.label}</Text>
           <Text style={{ fontSize: size.label, fontWeight: "500", color: colors.text, fontVariant: ["tabular-nums"] }}>{props.value}</Text>
         </View>
@@ -1669,8 +1674,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <>
               {/* The faces overlap, each ringed in the field's color; a terminal's initials stand a Cell apart, then a gap. */}
               <If when={people().length}>
-                <View style={{ flexDirection: "row", marginRight: terminal ? TERMINAL_GAP : 6 }}>
-                  <Each of={people().slice(0, 3)}>{(v, i) => <View style={{ marginLeft: i() ? (terminal ? TERMINAL_COLUMN : -6) : 0 }}><Avatar name={person(v()).title} tone={person(v()).tone} size={pointer ? 20 : 24} ring on={colors.field} /></View>}</Each>
+                <View style={{ flexDirection: "row", marginEnd: terminal ? TERMINAL_GAP : 6 }}>
+                  <Each of={people().slice(0, 3)}>{(v, i) => <View style={{ marginStart: i() ? (terminal ? TERMINAL_COLUMN : -6) : 0 }}><Avatar name={person(v()).title} tone={person(v()).tone} size={pointer ? 20 : 24} ring on={colors.field} /></View>}</Each>
                 </View>
               </If>
               </>
@@ -1768,7 +1773,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
               <Chip
                 label={label(v())?.title ?? v()}
                 lead={
-                  <View style={{ paddingLeft: 7 }}>
+                  <View style={{ paddingStart: 7 }}>
                     <Dot color={toneColor(label(v())?.tone ?? "neutral")} />
                   </View>
                 }
@@ -1807,7 +1812,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           triggerButton={
             pointer && !terminal ? (
               <View testID="command-toggle">
-                <Kbd label={keymap.label("mod+k")} style={{ marginLeft: 6, marginRight: 2 }} />
+                <Kbd label={keymap.label("mod+k")} style={{ marginStart: 6, marginEnd: 2 }} />
               </View>
             ) : (
               <ComboToggle id="command-toggle" open={open()} />
@@ -1817,13 +1822,13 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             <>
               {/* A terminal shows no icons: the placeholder says what the field does. */}
               <If when={!terminal}>
-                <View style={{ marginRight: 8 }}><Icon name="search" size={size.check} tint={colors.faint} /></View>
+                <View style={{ marginEnd: 8 }}><Icon name="search" size={size.check} tint={colors.faint} /></View>
               </If>
             </>
           }
           suffix={
             <If when={pointer && terminal}>
-              <Text style={{ marginRight: TERMINAL_COLUMN, color: colors.muted }}>{keymap.label("mod+k")}</Text>
+              <Text style={{ marginEnd: TERMINAL_COLUMN, color: colors.muted }}>{keymap.label("mod+k")}</Text>
             </If>
           }
           empty={<ListboxEmpty label="No command matches" />}
@@ -2047,7 +2052,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     function End(props: { label: string; value: string | null }) {
       return (
         <View style={{ flex: 1, justifyContent: "center", gap: 1, paddingHorizontal: 12 }}>
-          <Text style={{ fontSize: 10, fontWeight: "600", letterSpacing: 0.6, color: colors.muted }}>{props.label.toUpperCase()}</Text>
+          <Text style={{ fontSize: 11, color: colors.muted }}>{props.label}</Text>
           <Text style={{ numberOfLines: 1, fontSize: size.label, color: props.value ? colors.text : colors.muted }}>{props.value ? dayTitle(props.value) : "Add a date"}</Text>
         </View>
       );
@@ -2082,21 +2087,20 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                 height: pointer ? 46 : 56,
                 borderRadius: radius.control,
                 borderWidth: 1,
-                borderColor: open() ? colors.faint : colors.border,
-                backgroundColor: colors.raised,
+                borderColor: open() ? colors.faint : colors.fieldBorder,
+                backgroundColor: colors.field,
                 // Room for the date picker's ` ▾ ` over the field's end in the terminal.
-                paddingRight: terminal ? 3 * TERMINAL_COLUMN : 0,
-                ...finish.raised,
+                paddingEnd: terminal ? 3 * TERMINAL_COLUMN : 0,
+                ...finish.field,
                 transitionProperty: "border-color",
                 transitionDuration: reduceMotion() ? 0 : 120,
               }}
-              hoverStyle={{ borderColor: colors.faint }}
               activeStyle={pressed}
               focusVisibleStyle={focusRing()}
             >
               {/* A date picker's trigger leads with the calendar, as `DateTrigger` does. */}
               <If when={!terminal}>
-                <View style={{ justifyContent: "center", paddingLeft: 12, marginRight: -4 }}>
+                <View style={{ justifyContent: "center", paddingStart: 12, marginEnd: -4 }}>
                   <Icon name="calendar" size={pointer ? 16 : 18} tint={colors.muted} />
                 </View>
               </If>
@@ -2203,7 +2207,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     // A new day's times settle in.
     const t = settleOn(day);
     const free = () => (day() ? SLOTS.filter((_, i) => !slotTaken(day()!, i)).length : 0);
-    /** A time's chip: raised while free, in the accent while chosen (faded), struck through while taken. */
+    /** A time's chip: raised while free, tinted with a strong edge while chosen, struck through while taken. */
     const chip = (on: boolean) => ({
       // A terminal's chips are as wide as their text, two Cells apart.
       width: terminal ? undefined : pointer ? 62 : ("31.5%" as const),
@@ -2212,8 +2216,8 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
       justifyContent: "center" as const,
       borderRadius: radius.control,
       borderWidth: 1,
-      borderColor: on ? colors.accent : colors.border,
-      backgroundColor: on ? tints.accent : colors.raised,
+      borderColor: on ? colors.text : colors.border,
+      backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
       boxShadow: on ? "none" : finish.raised.boxShadow,
       transitionProperty: "transform, border-color, background-color, box-shadow",
       transitionDuration: reduceMotion() ? 0 : 150,
@@ -2251,7 +2255,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                     last.set(`Slot: ${day()} ${s()}`);
                   }}
                   style={chip(slot() === s())}
-                  activeStyle={{ transform: [{ scale: 0.95 }] }}
+                  activeStyle={pressed}
                   hoverStyle={slot() === s() ? undefined : { borderColor: colors.faint }}
                   focusVisibleStyle={focusRing()}
                   disabledStyle={{ opacity: 0.5 }}
@@ -2261,7 +2265,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                       fontSize: size.detail,
                       fontWeight: "500",
                       fontVariant: ["tabular-nums"],
-                      color: slot() === s() ? colors.accent : colors.text,
+                      color: slot() === s() ? colors.text : colors.muted,
                       textDecorationLine: day() && slotTaken(day()!, i()) ? "line-through" : "none",
                     }}
                   >
@@ -2347,6 +2351,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                   {...listRow({ start: size.gap, style: { flexDirection: "row-reverse" } })}
                   trackClass={look.trackClass}
           trackStyle={look.trackStyle}
+                  thumbClass={look.thumbClass}
                   thumbStyle={look.thumbStyle}
                 >
                   <RowDivider show />
@@ -2456,6 +2461,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
         {/* As wide as their labels with a pointer; sharing the row on a touch screen. */}
         <View style={{ flexDirection: "row", gap: size.gap, marginTop: size.padding, alignSelf: pointer ? "flex-start" : "stretch" }}>
           <Button
+            variant="secondary"
             label={running() ? "Pause" : sent() >= 100 ? "Send again" : "Send"}
             size={size.switch}
             flex={pointer ? undefined : 1}
@@ -2540,6 +2546,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
         </View>
         <View style={{ flexDirection: "row", marginTop: size.padding, alignSelf: pointer ? "flex-start" : "stretch" }}>
           <Button
+            variant="secondary"
             label={running() ? "Uploading…" : all() ? "Upload again" : "Upload all"}
             size={size.switch}
             flex={pointer ? undefined : 1}
@@ -2572,14 +2579,14 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             justifyContent: "center",
             borderWidth: 1,
             ...choiceWell(),
-            borderColor: props.current ? colors.accent : colors.fieldBorder,
+            borderColor: props.current ? colors.text : colors.fieldBorder,
             transform: [{ scale: pop }],
           }}
         >
           <ChoiceLight on={done} radius={DOT / 2} />
           <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent, opacity: current }} />
           <View style={{ ...centered, opacity: done }}>
-            <Icon name="check" size={10} tint={colors.onAccent} weight={MARK_WEIGHT} />
+            <Icon name="check" size={10} tint={colors.onLight} weight={MARK_WEIGHT} />
           </View>
         </View>
       );
@@ -2794,7 +2801,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
   const bandWell = (db: number) => {
     const at = ((db + 12) / 24) * 100;
     const [lo, hi] = [Math.min(50, at), Math.max(50, at)];
-    const [well, lit] = [colors.track, colors.accentFill];
+    const [well, lit] = [colors.track, colors.light];
     return {
       ...sliderLook({ vertical: true }).indicatorStyle,
       backgroundImage: db === 0 ? "none" : `linear-gradient(0deg, ${well} ${lo}%, ${lit} ${lo}%, ${lit} ${hi}%, ${well} ${hi}%)`,
@@ -3504,6 +3511,59 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     );
   }
 
+  function Shortcuts() {
+    // The keystroke text `ShortcutInput` records: Command on Apple's systems, Control elsewhere.
+    const mod = platform.os === "macos" || platform.os === "ios" ? "cmd" : "ctrl";
+    const DEFAULTS: [string, string, string][] = [
+      ["New Tab", "Opens an empty tab", `${mod}+t`],
+      ["Close Tab", "Closes the tab in front", `${mod}+w`],
+      ["Command Palette", "Searches every command", `${mod}+shift+p`],
+      ["Toggle Full Screen", "Fills the screen with the window", "f11"],
+    ];
+    const keys = signal(DEFAULTS.map(([, , key]) => key));
+    const changed = () => keys().some((key, i) => key !== DEFAULTS[i][2]);
+    const shortcutClass = [
+      pointer ? "h-8 min-w-28 rounded-[7px] px-2.5" : "h-11 min-w-32 rounded-lg px-3",
+      "items-center justify-center border border-input bg-background dark:bg-input/30 text-[13px] text-foreground",
+      "focus:border-ring focus:bg-accent data-empty:text-muted-foreground disabled:opacity-50",
+    ].join(" ");
+    return (
+      <Card icon="system" title="Keyboard shortcuts" subtitle={pointer ? "Click a shortcut and press new keys; Backspace clears it, Escape keeps it" : "With a hardware keyboard: tap a shortcut and press new keys"}>
+        <View>
+          {DEFAULTS.map(([label, detail], i) => (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: size.gap, paddingVertical: 8 }}>
+              <RowDivider show={i > 0} />
+              <RowLabel label={label} detail={detail} />
+              <ShortcutInput
+                value={keys()[i]}
+                onChange={({ value }) => {
+                  keys.set(keys().map((key, j) => (j === i ? value : key)));
+                  last.set(`${label}: ${value || "none"}`);
+                }}
+                onFocus={() => last.set(`${label}: recording`)}
+                placeholder="Record"
+                accessibilityLabel={label}
+                class={shortcutClass}
+              />
+            </View>
+          ))}
+          <View style={{ flexDirection: "row", paddingTop: size.gap }}>
+            <Button
+              label="Restore defaults"
+              variant="secondary"
+              size={size.switch}
+              disabled={!changed()}
+              onPress={() => {
+                keys.set(DEFAULTS.map(([, , key]) => key));
+                last.set("Shortcuts: defaults");
+              }}
+            />
+          </View>
+        </View>
+      </Card>
+    );
+  }
+
   function Last() {
     return (
       <Card icon="system" title="Last event">
@@ -3525,6 +3585,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
     Slider: [Levels, Equalizer],
     NumberInput: [Quantities, Cart, Units],
     OtpInput: [Verify, SignIn, Pin, EmailCode],
+    ShortcutInput: [Shortcuts],
   };
   // `firsts`: the first card of each named control on one page, above one last event (the TUI host's acceptance tests).
   const shown = props.firsts ? props.firsts.map((control) => cards[control][0]) : cards[props.show];
@@ -3543,3 +3604,4 @@ export const ProgressDemo = () => <Controls show="Progress" />;
 export const SliderDemo = () => <Controls show="Slider" />;
 export const NumberInputDemo = () => <Controls show="NumberInput" />;
 export const OtpInputDemo = () => <Controls show="OtpInput" />;
+export const ShortcutInputDemo = () => <Controls show="ShortcutInput" />;

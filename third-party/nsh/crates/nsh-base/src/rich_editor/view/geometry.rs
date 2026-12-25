@@ -9,10 +9,14 @@
 //! Document positions and visual places stay apart: a position at a line
 //! wrap is two places, which the selection's affinity tells apart.
 
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use nsh_core::{TextGeometry, TextLine, TextLineBreak, TextPosition, prelude::*};
 
+use super::controller::BlockItem;
 use crate::rich_editor::state::Affinity;
 
 /// The block id of the document itself (its children's parent).
@@ -24,8 +28,9 @@ pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }
 
-/// The side of the run an input method's composition is drawn as: after
-/// every widget at the caret's position.
+/// The side of the run an input method's composition is drawn as. It is drawn
+/// where its text will be: after the views that stick before the caret's
+/// position, before the others.
 pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
 
 /// A stretch of a textblock's content and of its rendered text.
@@ -138,6 +143,16 @@ pub(crate) struct Geometry {
     /// content slot: its block, measured in the block's box); `None` for a
     /// frame in the content box.
     pub(crate) frames: rustc_hash::FxHashMap<u64, (Option<u64>, Bounds<Points>)>,
+    /// The room each top-level block takes, as the window of a long document
+    /// counts it ([`Geometry::measure_blocks`]); kept while it is unmounted.
+    pub(crate) block_rooms: RefCell<rustc_hash::FxHashMap<u64, BlockRoom>>,
+    /// The spacer above the blocks mounted of a long document.
+    pub(crate) upper_spacer: Cell<UpperSpacer>,
+    /// The frames are the last layout's, and what they say about the space
+    /// above the first block mounted was not taken yet.
+    pub(crate) lead_laid_out: Cell<bool>,
+    /// The space above a long document's first block.
+    pub(crate) top_lead: Cell<f32>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
@@ -237,7 +252,210 @@ pub(crate) enum Hit {
     Node(usize),
 }
 
+/// The room a top-level block takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlockRoom {
+    pub(crate) height: f32,
+    /// From its top to the next block's.
+    pub(crate) pitch: f32,
+    /// The space above it when it is the first one mounted, below the upper
+    /// spacer: its own margin and the gap, without the margin below the
+    /// block before it. `None` until it was the first.
+    pub(crate) lead: Option<f32>,
+    /// The next block had no frame: `pitch` is worked out from the others.
+    guessed: bool,
+}
+
+/// The spacer above the blocks mounted.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct UpperSpacer {
+    /// The block it ends at.
+    pub(crate) first: u64,
+    /// The height it was given for that.
+    pub(crate) asked: f32,
+    /// The height it was last laid out with.
+    pub(crate) laid_out: f32,
+}
+
+/// The spaces two blocks can have between them. A larger one is no margin:
+/// the frames are from layouts with other spacers. Far down a document, the
+/// frames of blocks that touch overlap by what an `f32` cannot tell.
+const GAPS: std::ops::Range<f32> = -0.5..200.0;
+
+impl BlockRoom {
+    /// A room whose pitch is not from two frames.
+    pub(super) fn guess(height: f32, pitch: f32) -> Self {
+        Self {
+            height,
+            pitch,
+            lead: None,
+            guessed: true,
+        }
+    }
+
+    /// The space below it, where two frames told it.
+    pub(super) fn space_below(&self) -> Option<f32> {
+        (!self.guessed).then(|| (self.pitch - self.height).max(0.0))
+    }
+}
+
 impl Geometry {
+    /// Notes the room the top-level blocks `mounted` take, by their frames.
+    ///
+    /// Frames are rounded to device pixels where they are, so a block's
+    /// height and pitch vary by a pixel with its position, and that is up to
+    /// the spacer before it, worked out from the pitches. Following them
+    /// would move the blocks to round once more, without end, so a change by
+    /// rounding is not taken. The blocks that enter and leave the window
+    /// together, `step` of them, are noted together: pitches from one layout
+    /// add up to the way it had between them, whatever each was rounded to,
+    /// so the spacer that takes their place is as high within a pixel.
+    ///
+    /// `at_start`: the document's first block is mounted, with no spacer
+    /// above it.
+    pub(super) fn measure_blocks(
+        &self,
+        mounted: &[BlockItem],
+        at_start: bool,
+        step: usize,
+        pixel_ratio: f32,
+    ) {
+        let mut known_rooms = self.block_rooms.borrow_mut();
+        let frames: Vec<Option<(f32, f32)>> = mounted
+            .iter()
+            .map(|item| match self.frames.get(&item.id) {
+                Some((Some(DOC), b)) => Some((b.origin.y.0, b.size.height.0)),
+                _ => None,
+            })
+            .collect();
+        // Each block's height and pitch now, the pitch where the next block
+        // has a frame too.
+        let rooms: Vec<Option<(f32, Option<f32>)>> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| {
+                let (top, height) = (*frame)?;
+                let pitch = frames
+                    .get(i + 1)
+                    .copied()
+                    .flatten()
+                    .map(|(next, _)| next - top)
+                    .filter(|pitch| GAPS.contains(&(pitch - height)));
+                Some((height, pitch))
+            })
+            .collect();
+        let (gaps, count) = rooms
+            .iter()
+            .flatten()
+            .filter_map(|&(height, pitch)| Some(pitch? - height))
+            .fold((0.0f32, 0usize), |(sum, n), gap| (sum + gap, n + 1));
+        let gap = if count > 0 { gaps / count as f32 } else { 0.0 };
+
+        // Two roundings of one length are at most a pixel apart.
+        let differs = |by: f32| (by * pixel_ratio).abs() > 1.5;
+
+        // The space between the blocks changed (a style, not an edit of one
+        // block): the blocks not mounted have the new one too. By rounding,
+        // pitches change to both sides and nothing in all. Where the heights
+        // changed as well (a text zoom), only the spaces tell, and rounding
+        // can change every one of them by the same pixel, but by no more.
+        let (mut by_pitch, mut by_space) = (Vec::new(), Vec::new());
+        for (item, room) in mounted.iter().zip(&rooms) {
+            if let &Some((height, Some(pitch))) = room
+                && let Some(known) = known_rooms.get(&item.id).filter(|known| !known.guessed)
+            {
+                let (taller, by) = (height - known.height, pitch - known.pitch);
+                match differs(taller) {
+                    true => by_space.push(by - taller),
+                    false => by_pitch.push(by),
+                }
+            }
+        }
+        let (mut shifts, rounding) = match by_pitch.len() >= step / 2 {
+            true => (by_pitch, 0.25),
+            false => (by_space, 1.05),
+        };
+        let count = shifts.len();
+        shifts.sort_by(f32::total_cmp);
+        let median = shifts.get(count / 2).copied().unwrap_or_default();
+        // One block with another neighbour than before does not count.
+        shifts.retain(|by| !differs(by - median));
+        let shift = shifts.iter().sum::<f32>() / shifts.len().max(1) as f32;
+        let along = shifts
+            .iter()
+            .filter(|by| **by * shift.signum() * pixel_ratio > 0.25)
+            .count();
+        if count >= step / 2 && along * 4 > count * 3 && (shift * pixel_ratio).abs() > rounding {
+            for room in known_rooms.values_mut() {
+                room.pitch += shift;
+                room.lead = room.lead.map(|lead| lead + shift);
+            }
+        }
+
+        for (items, rooms) in mounted.chunks(step).zip(rooms.chunks(step)) {
+            let mut drift = 0.0f32;
+            let changed = items.iter().zip(rooms).any(|(item, room)| {
+                let &Some((height, pitch)) = room else {
+                    return false;
+                };
+                let Some(known) = known_rooms.get(&item.id) else {
+                    return true;
+                };
+                let by = pitch.map_or(0.0, |pitch| pitch - known.pitch);
+                drift += by;
+                differs(height - known.height) || differs(by) || known.guessed && pitch.is_some()
+            });
+            if !changed && !differs(drift) {
+                continue;
+            }
+            for (item, room) in items.iter().zip(rooms) {
+                let &Some((height, pitch)) = room else {
+                    continue;
+                };
+                let known = known_rooms.get(&item.id);
+                let room = match (pitch, known) {
+                    (Some(pitch), _) => BlockRoom {
+                        height,
+                        pitch,
+                        lead: known.and_then(|known| known.lead),
+                        guessed: false,
+                    },
+                    (None, Some(known)) if !differs(height - known.height) => continue,
+                    (None, _) => BlockRoom {
+                        lead: known.and_then(|known| known.lead),
+                        ..BlockRoom::guess(height, height + gap)
+                    },
+                };
+                known_rooms.insert(item.id, room);
+            }
+        }
+
+        // An edit or a scroll works the window out before it is laid out: its
+        // first block then has a frame below another spacer or other blocks.
+        if !self.lead_laid_out.take() {
+            return;
+        }
+        let (Some(first), Some(&Some((top, _)))) = (mounted.first(), frames.first()) else {
+            return;
+        };
+        if at_start {
+            if GAPS.contains(&top) && differs(top - self.top_lead.get()) {
+                self.top_lead.set(top);
+            }
+            return;
+        }
+        let spacer = self.upper_spacer.get();
+        let lead = top - spacer.laid_out;
+        if spacer.first == first.id
+            && !differs(spacer.asked - spacer.laid_out)
+            && GAPS.contains(&lead)
+            && let Some(room) = known_rooms.get_mut(&first.id)
+            && room.lead.is_none_or(|known| differs(lead - known))
+        {
+            room.lead = Some(lead);
+        }
+    }
+
     /// Textblock `g`'s first content position, with the shifts since.
     pub(crate) fn start(&self, g: &TextGeo) -> usize {
         self.shifts.at(g.start, g.epoch)
@@ -413,7 +631,8 @@ impl Geometry {
     /// and descender less their own gap, as gpui-kit's input draws 0.85 of
     /// a normal line), centred in the line, rather than the whole line box
     /// [`Self::caret_rect`] gives. While an input method composes at
-    /// `pos`, after the composed text, as a native text view draws it.
+    /// `pos`, after the composed text and on its line, as a native text
+    /// view draws it: where the next character wraps, not at that one.
     pub(crate) fn caret_glyph_rect(
         &self,
         pos: usize,
@@ -421,10 +640,10 @@ impl Geometry {
     ) -> Option<Bounds<Points>> {
         let id = self.text_at(pos)?;
         let (origin, geo) = self.text_box(id)?;
-        let t = geo
-            .map
-            .past_composition(pos - self.start(geo))
-            .unwrap_or_else(|| self.text_offset(geo, pos));
+        let (t, affinity) = match geo.map.past_composition(pos - self.start(geo)) {
+            Some(t) => (t, Affinity::Upstream),
+            None => (self.text_offset(geo, pos), affinity),
+        };
         let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);

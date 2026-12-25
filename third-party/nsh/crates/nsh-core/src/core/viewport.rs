@@ -181,6 +181,9 @@ impl<M: TextEngine> Core<M> {
             if issued {
                 scroll.target = None;
             }
+            if let Some(landing) = scroll.landing.as_mut() {
+                landing.applied(applied);
+            }
             if !scroll.pending.is_empty() {
                 let prev_main = list::replay_clamped(
                     if horizontal { old.0 } else { old.1 },

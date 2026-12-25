@@ -193,8 +193,8 @@ in a bottom padding or margin. See [forms and the keyboard](../docs/forms-and-ke
 
 ## Right to left
 
-Horizontal scroll views start at the right end in right-to-left layouts and keep their distance from it as the content
-changes; their children are mirrored.
+Horizontal scroll views start at the right end in right-to-left layouts, or at their `contentOffset`, and keep their
+distance from the right end as the content changes; their children are mirrored. Offsets count from the left.
 
 ## Platform notes
 

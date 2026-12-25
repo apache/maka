@@ -1750,11 +1750,11 @@ impl Cx {
     }
 
     /// `tex` typeset, when it can be now.
-    fn formula(&self, tex: &str, display: bool, size: f32) -> Option<AnyElement> {
+    fn formula(&self, tex: &str, display: bool) -> Option<AnyElement> {
         if !super::formula::ready(self.math_loaded) {
             return None;
         }
-        super::formula::formula(tex, display, size)
+        super::formula::formula(tex, display)
     }
 
     /// What a press on a link to `url` does: reported, and opened outside
@@ -3242,10 +3242,13 @@ impl Cx {
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
                 // (#2121).
-                None if let Some(formula) = self.formula(tex, true, BODY_SIZE * 1.1) => self
-                    .attachment(
-                        self.part(
-                            scroll().horizontal().scrollbar(false).child(
+                None if let Some(formula) = self.formula(tex, true) => self.attachment(
+                    self.part(
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .text_size(relative(1.1))
+                            .child(
                                 view()
                                     .flex_row()
                                     .justify_center()
@@ -3254,11 +3257,11 @@ impl Cx {
                                     .label(tex.clone())
                                     .child(formula),
                             ),
-                            Part::MathBlock,
-                        )
-                        .into_element(),
-                        source,
-                    ),
+                        Part::MathBlock,
+                    )
+                    .into_element(),
+                    source,
+                ),
                 // TeX it cannot read: in a box as a code block's, as gpui-kit
                 // shows a formula it has no renderer for.
                 None => self
@@ -4421,7 +4424,7 @@ impl Cx {
                         .into_element(),
                     // Typeset in the line, its middle on the text's; a copy
                     // of the text keeps its source in place.
-                    None => match self.formula(tex, false, BODY_SIZE) {
+                    None => match self.formula(tex, false) {
                         Some(formula) => self
                             .part(
                                 view()

@@ -95,6 +95,10 @@ impl<M: TextEngine> Core<M> {
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
+        // Once the rounds made the views of a hot update.
+        if self.hot_focus.is_some() && self.keep_hot_focus() {
+            self.commit_round(&mut commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
@@ -126,6 +130,7 @@ impl<M: TextEngine> Core<M> {
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
+        self.ready_focused();
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -317,6 +322,9 @@ impl<M: TextEngine> Core<M> {
         // Platforms animate the frames, insertions and removals that follow
         // in the batch; ops may already have queued some.
         self.sync_env();
+        if !self.font_sized_pending.is_empty() {
+            self.sync_font_sized_canvases();
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
@@ -406,6 +414,7 @@ impl<M: TextEngine> Core<M> {
             self.send_fitted();
         }
         self.lap(Phase::Layout);
+        self.flush_input_content_sizes();
         self.flush_text();
         self.lap(Phase::Text);
         // What this turn's status bar settings add up to, once.
@@ -454,14 +463,24 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // Presses a component passes on, onto this commit's layout.
+        // An input there takes the focus and the caret instead, as under a
+        // pointer: its native view edits the press, not `onPress`.
         for (id, press, answer) in std::mem::take(&mut self.components.presses) {
             let target = self.press_target(id, press.page_position);
-            if let Some((node, position)) = target {
-                self.events.push(crate::element::JsEvent::Event(
-                    node,
-                    EventKind::Press,
-                    EventPayload::Press(crate::PressEvent { position, ..press }),
-                ));
+            match target {
+                Some(PressTarget::Press(node, position)) => {
+                    self.events.push(crate::element::JsEvent::Event(
+                        node,
+                        EventKind::Press,
+                        EventPayload::Press(crate::PressEvent { position, ..press }),
+                    ));
+                }
+                Some(PressTarget::Input(node, position)) => {
+                    self.commands.push((node, Command::FocusInPlace));
+                    self.commands
+                        .push((node, Command::SetSelectionAt(position)));
+                }
+                None => {}
             }
             answer.borrow_mut().deliver(target.is_some());
         }
@@ -530,6 +549,8 @@ impl<M: TextEngine> Core<M> {
         }
         // On laid out views; dropped for views that were never shown.
         let mut kept = Vec::new();
+        // The views a `ScrollBy` of this batch asked something of.
+        let mut by_asked: Vec<Key> = Vec::new();
         for (id, mut command) in std::mem::take(&mut self.commands) {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
@@ -607,6 +628,13 @@ impl<M: TextEngine> Core<M> {
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }
+            }
+            if let Command::Notification(crate::notifications::NotificationCommand::Show {
+                notification,
+                ..
+            }) = &mut command
+            {
+                self.resolve_notification_icon(notification);
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -702,7 +730,8 @@ impl<M: TextEngine> Core<M> {
                 Command::Load(load)
                     if !self
                         .access
-                        .allows_webview_with(&load.src, self.web_origin(key)) =>
+                        .allows_webview_with(&load.src, self.web_origin(key))
+                        && !self.serves_web_url(key, &load.src) =>
                 {
                     self.deny(not_granted("the web page", &load.src, "webview.hosts"));
                     continue;
@@ -755,6 +784,22 @@ impl<M: TextEngine> Core<M> {
                     };
                 }
                 Command::ScrollToIndex { .. } => continue,
+                // The view's own anchoring path (`ask_outer`) moves it:
+                // platforms keep a drag or a glide through it and never see
+                // the command. A list ignores it: it anchors its own rows.
+                Command::ScrollBy { x, y } => {
+                    let node = &self.nodes[key as usize];
+                    if node.kind == Kind::Scroll
+                        && let Some(scroll) = node.scroll.as_ref()
+                    {
+                        let by = if scroll.horizontal { x.0 } else { y.0 };
+                        if by != 0.0 {
+                            self.ask_outer(key, None, by);
+                            by_asked.push(key);
+                        }
+                    }
+                    continue;
+                }
                 _ => {}
             }
             // Platforms count the scrolls they applied, in mount order.
@@ -774,6 +819,17 @@ impl<M: TextEngine> Core<M> {
                     {
                         self.edge_released(key);
                     }
+                    // What a `ScrollBy` asked of the view before this command goes
+                    // out before it (an edge asked waits for the end of the
+                    // commit). A batch without one sends in the order it had.
+                    if by_asked.contains(&key)
+                        && !self.nodes[key as usize]
+                            .scroll
+                            .as_ref()
+                            .is_some_and(|s| s.asked.is_some_and(|a| a.key))
+                    {
+                        self.send_outer_scroll(key);
+                    }
                     self.scroll_issued(
                         key,
                         PendingScroll::To {
@@ -781,8 +837,12 @@ impl<M: TextEngine> Core<M> {
                             animated,
                         },
                     );
-                    if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
+                    let node = &mut self.nodes[key as usize];
+                    let ends = node.events.contains(EventKind::ScrollEnd);
+                    if let Some(scroll) = node.scroll.as_mut() {
                         scroll.target = Some((scroll.issued, (x.0, y.0)));
+                        scroll.landing = ends
+                            .then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                     }
                 } else if let Some(list) = self.nodes[key as usize].list.as_mut()
                     && !list.parent

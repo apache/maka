@@ -145,7 +145,7 @@ export function ImageViewer(props: { image: TextViewImage | null; onClose: () =>
           </View>
         ) : null}
         <View style={{ position: "absolute", top: safeArea().top + 12, right: safeArea().right + 12 }}>
-          <Press onPress={props.onClose} accessibilityLabel="Close" scale={0.9} hitSlop={8}>
+          <Press onPress={props.onClose} accessibilityLabel="Close" hitSlop={8}>
             <View style={{ width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(255,255,255,0.16)" }}>
               <View style={{ position: "absolute", width: 16, height: 2, borderRadius: 1, backgroundColor: "#ffffff", transform: "rotate(45deg)" }} />
               <View style={{ position: "absolute", width: 16, height: 2, borderRadius: 1, backgroundColor: "#ffffff", transform: "rotate(-45deg)" }} />

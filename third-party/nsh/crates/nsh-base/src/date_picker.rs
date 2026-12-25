@@ -921,7 +921,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                     // End) move between the presets, Return / Space
                     // chooses one (WAI-ARIA's dialog has every control in
                     // the tab sequence).
-                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical));
+                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical), None);
                     let buttons = presets
                         .into_iter()
                         .map(|p| {
@@ -1098,7 +1098,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                 })
         },
     );
-    let dropdown = popup::dropdown(anchor, width, true, None, frame, presence, content);
+    let dropdown = popup::dropdown(anchor, width, None, frame, presence, content);
     match terminal {
         // The app's trigger with the terminal's marks over its band's end
         // (`trigger_marks`), as a `Select`'s; dimmed with it.

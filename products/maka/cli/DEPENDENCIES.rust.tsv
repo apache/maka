@@ -709,25 +709,25 @@ noq@1.7.0		X										X
 normpath@1.5.2		X										X							
 notify-types@2.3.1		X										X							
 notify@9.0.1								X											
-nsh-base@0.10.0		X																	
-nsh-bundler@0.10.0		X																	
-nsh-core@0.10.0		X																	
-nsh-engine@0.10.0		X																	
-nsh-extra@0.10.0		X																	
-nsh-gpu@0.10.0		X																	
-nsh-i18n@0.10.0		X																	
-nsh-js@0.10.0		X																	
-nsh-macros@0.10.0		X																	
-nsh-package@0.10.0		X																	
-nsh-platform-apple@0.10.0		X																	
-nsh-platform-ios@0.10.0		X																	
-nsh-platform-linux@0.10.0		X																	
-nsh-platform-macos@0.10.0		X																	
-nsh-platform-tui@0.10.0		X																	
-nsh-platform-windows@0.10.0		X																	
+nsh-base@0.11.0		X																	
+nsh-bundler@0.11.0		X																	
+nsh-core@0.11.0		X																	
+nsh-engine@0.11.0		X																	
+nsh-extra@0.11.0		X																	
+nsh-gpu@0.11.0		X																	
+nsh-i18n@0.11.0		X																	
+nsh-js@0.11.0		X																	
+nsh-macros@0.11.0		X																	
+nsh-package@0.11.0		X																	
+nsh-platform-apple@0.11.0		X																	
+nsh-platform-ios@0.11.0		X																	
+nsh-platform-linux@0.11.0		X																	
+nsh-platform-macos@0.11.0		X																	
+nsh-platform-tui@0.11.0		X																	
+nsh-platform-windows@0.11.0		X																	
 nsh-system-controls@0.2.0		X																	
-nsh-terminal@0.10.0		X																	
-nsh-updater@0.10.0		X																	
+nsh-terminal@0.11.0		X																	
+nsh-updater@0.11.0		X																	
 nu-ansi-term@0.50.3												X							
 num_enum_derive@0.7.6		X			X							X							
 num_enum@0.7.6		X			X							X							

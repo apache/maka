@@ -8,7 +8,10 @@
 //! disk. Every change is handed to the
 //! backend, which writes it where it may block (the file backend on a
 //! thread of its own). A value the backend refuses at once (the browser's
-//! `localStorage`) is not kept, as one past the quota. What another writer
+//! `localStorage`) is not kept, as one past the quota. The promises of TS
+//! changes settle once the backend has the change on the device
+//! ([`StorageBackend::flush`]); one it could not write stays in memory,
+//! where others may have read it already. What another writer
 //! changes in the backend's entries (another browser tab of the app) the
 //! platform hands in ([`changed_elsewhere`]). Every app has its storage:
 //! what the host decides is where it is kept. The quota is checked here, in
@@ -23,6 +26,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -56,6 +60,14 @@ pub trait StorageBackend: Send + Sync {
     /// the entries stay as they were); a removal stays done in memory
     /// (logged), as the app asked.
     fn write(&self, change: StorageChange) -> Result<(), String>;
+    /// Waits until every change written before the call is on the device,
+    /// or fails with the error that keeps one of them off it. TS changes
+    /// wait for this. Start the work in the call, not at the first poll.
+    /// The default is for a backend whose [`write`](Self::write) returns
+    /// once the change is kept: there is nothing to wait for.
+    fn flush(&self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// Names the backend only, so that platforms' options holding one can
@@ -88,7 +100,8 @@ impl Storage {
 
     /// Sets `key` to `value` (TS: `setItem`); fails when the storage would
     /// grow past [`QUOTA`] or the device refuses the value (the browser's
-    /// own quota, storage the user blocked), keeping what it held.
+    /// own quota, storage the user blocked), keeping what it held. The disk
+    /// is written after this returns, where an error is logged.
     pub fn set_item(key: impl Into<String>, value: impl Into<String>) -> Result<(), StorageFull> {
         crate::element::with_storage(|s| s.set(key.into(), value.into()))
     }
@@ -348,6 +361,20 @@ impl Store {
     /// Removes every entry.
     pub(crate) fn clear(&self) {
         self.entries().clear(self.view)
+    }
+
+    /// Waits until every change made so far is on the device
+    /// ([`StorageBackend::flush`]), asked now: the future only waits.
+    pub(crate) fn flush(&self) -> impl Future<Output = std::io::Result<()>> + use<> {
+        // Asked without the entries' lock, which other cores wait for.
+        let backend = self.entries().backend.clone();
+        let kept = backend.map(|backend| backend.flush());
+        async move {
+            match kept {
+                Some(kept) => kept.await,
+                None => Ok(()),
+            }
+        }
     }
 
     /// Watches the changes made to the entries elsewhere: by other cores,
@@ -965,7 +992,7 @@ mod tests {
         let flag = Arc::new(Flag(Default::default()));
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut next = Box::pin(watch.next());
+        let mut next = std::pin::pin!(watch.next());
         assert!(next.as_mut().poll(&mut cx).is_pending());
         // Written on another thread, as another window's engine does.
         std::thread::spawn(move || writing.set("k".into(), "v".into()).unwrap())

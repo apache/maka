@@ -12,6 +12,7 @@ import android.graphics.Shader;
 import android.os.Build;
 import android.view.PointerIcon;
 import android.view.View;
+import android.animation.Animator;
 import android.animation.TimeInterpolator;
 import android.view.animation.PathInterpolator;
 import java.nio.ByteBuffer;
@@ -28,6 +29,8 @@ final class Effects {
     Decor.Gradient[] gradients = new Decor.Gradient[0];
     /** `maskImage`, top layer first. */
     Decor.Gradient[] masks = new Decor.Gradient[0];
+    /** `backgroundClip: "text"` (`Decor.clipText`). */
+    boolean clipText;
     Filters filters, backdrop;
     int blend;
     float outlineWidth, outlineOffset;
@@ -37,14 +40,17 @@ final class Effects {
     static final class Track {
         final int properties;
         final float duration, delay;
+        final boolean spring;
+        final float[] params;
         final TimeInterpolator easing;
 
         Track(ByteBuffer b) {
             properties = b.getInt();
             duration = b.getFloat();
             delay = b.getFloat();
-            boolean spring = b.getInt() == 1;
+            spring = b.getInt() == 1;
             float x1 = b.getFloat(), y1 = b.getFloat(), x2 = b.getFloat(), y2 = b.getFloat();
+            params = new float[] {x1, y1, x2, y2};
             easing = spring ? spring(x1, y1, x2, duration) : new PathInterpolator(x1, y1, x2, y2);
         }
 
@@ -52,6 +58,14 @@ final class Effects {
             if (ms < delay) return 0;
             if (ms >= delay + duration) return 1;
             return easing.getInterpolation((ms - delay) / duration);
+        }
+
+        AnimatorTween transition(Animator running, float[] from, float[] to, int[] fromColors, int[] toColors) {
+            Spring s = spring ? Spring.physical(params[0], params[1], params[2], duration) : null;
+            PathInterpolator curve = spring ? null : new PathInterpolator(params[0], params[1], params[2], params[3]);
+            AnimatorTween tween = new AnimatorTween(curve, s, from, to, fromColors, toColors);
+            tween.takeOver(AnimatorTween.of(running), delay > 0);
+            return tween;
         }
     }
 
@@ -161,6 +175,7 @@ final class Effects {
         }
         e.gradients = gradients(b, density);
         e.masks = gradients(b, density);
+        e.clipText = b.getInt() != 0;
         e.filters = filters(b, density);
         e.backdrop = filters(b, density);
         e.blend = b.getInt();

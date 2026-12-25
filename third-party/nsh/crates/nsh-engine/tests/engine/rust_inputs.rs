@@ -189,6 +189,7 @@ fn start_root(root: Root, os: nsh_core::platform::Os) -> (Engine, Receiver<Mount
     let mut config = EngineConfig::new(root);
     config.environment.os = os;
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut seen = Seen::default();
     seen.drain(&rx);
     (engine, rx, seen)

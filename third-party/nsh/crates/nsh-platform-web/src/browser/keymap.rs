@@ -9,9 +9,12 @@ use nsh_core::{
     platform::Os,
 };
 
-use super::{bindings::Bindings, values::Value};
+use super::{
+    bindings::Bindings,
+    values::{Args, Value},
+};
 
-pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, PropError> {
+pub(super) fn call(host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
     let apple = args.index(1)?.truthy();
     if op == 450 {
         let text = args

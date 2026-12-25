@@ -200,6 +200,7 @@ fn js_events<M: TextEngine>(c: &mut Core<M>) -> Vec<(NodeId, EventKind, EventPay
                     serde_json::json!({ "prop": prop, "key": key.as_str() }),
                 ),
                 JsEvent::Rows(ids) => native(ROOT_ID, "$rows", serde_json::json!(ids)),
+                JsEvent::Typed { .. } => return None,
                 JsEvent::Reply { call, result } => native(
                     ROOT_ID,
                     "$return",
@@ -1907,6 +1908,8 @@ fn nearest_into_view() -> Op {
 }
 
 /// Components that run once: their views mounted with bindings.
+#[cfg(not(target_arch = "wasm32"))]
+mod videos;
 mod views;
 
 mod rust_desktop;
@@ -4052,6 +4055,8 @@ mod download_decisions;
 
 mod reconciliation_cleanup;
 
+mod renewed_views;
+
 mod component_host;
 
 mod host_children;
@@ -5567,6 +5572,7 @@ fn row_around_max_width_text(
 }
 
 mod animation;
+mod controlled_inputs;
 mod events;
 mod focus;
 mod hero_links;
@@ -5580,6 +5586,7 @@ mod overlays;
 mod scroll;
 mod shared_crossfade;
 mod shared_layout;
+mod shared_motion;
 mod shared_scope;
 mod styles;
 mod text_1;

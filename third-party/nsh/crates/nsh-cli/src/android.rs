@@ -17,9 +17,12 @@ use serde::Deserialize;
 use crate::apple::{Color, LaunchScreen, Themed};
 
 mod class_file;
+mod dev_route;
 mod libraries;
 mod library_manifest;
 mod library_resources;
+
+pub(crate) use dev_route::{Cleartext, DevRoute};
 
 /// The Android package name derived from the app's top-level `id`.
 pub(crate) fn derive_application_id(id: &str) -> anyhow::Result<String> {
@@ -203,7 +206,7 @@ impl Sdk {
             let include = include.display().to_string().replace('\\', "/");
             extra.push_str(&format!(" -idirafter \"{include}\""));
         }
-        let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = crate::rust_app::cargo_command();
         cmd.env(format!("CC_{env_triple}"), &clang)
             .env(format!("CXX_{env_triple}"), &clangxx)
             .env(format!("AR_{env_triple}"), bin.join("llvm-ar"))
@@ -333,11 +336,8 @@ pub(crate) struct Apk<'a> {
     pub(crate) activity: &'a str,
     /// Development builds: debuggable, uncompressed native libraries.
     pub(crate) dev: bool,
-    /// Plain HTTP is allowed to any host (`android:usesCleartextTraffic`):
-    /// apps whose `nsh.json` sets `android.usesCleartextTraffic`. When false
-    /// on the development host (`DevActivity`), plain HTTP is limited to
-    /// `127.0.0.1` via [`DEV_NETWORK_SECURITY_CONFIG`].
-    pub(crate) cleartext: bool,
+    /// Android's network security policy for plain HTTP.
+    pub(crate) cleartext: Cleartext,
     /// The app's data may leave the device: Android's default, and the
     /// development host's. Off (`nsh.json` `android.allowBackup`), the
     /// manifest has `android:allowBackup="false"`, which keeps the data out
@@ -381,7 +381,12 @@ pub(crate) struct Apk<'a> {
     pub(crate) library_cache: &'a Path,
     /// The permissions the app declares itself (nsh.json
     /// `android.permissions`), in full: declared after NSH's, each once.
-    pub(crate) permissions: &'a [String],
+    pub(crate) permissions: &'a [crate::package::AndroidPermission],
+    /// Canonical names of permissions in `permissions` that came from crates'
+    /// `[package.metadata.nsh.android]` rather than the app's own `nsh.json`,
+    /// mapped to their owning crate. Entries absent from this map have
+    /// explicit app provenance and take precedence over AAR libraries.
+    pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -395,8 +400,10 @@ pub(crate) struct Apk<'a> {
     pub(crate) schemes: &'a [String],
     /// The MIME types of the files the app opens (nsh.json `fileTypes`,
     /// their `mimeTypes`, each once): one `SEND` and one `SEND_MULTIPLE`
-    /// intent filter, so the app is in the share sheet for them, and the
-    /// accepted types `AppActivity` checks a share against. Empty: none.
+    /// intent filter, so the app is in the share sheet for them, one
+    /// `VIEW` filter of `content:` URIs, so it is in Open with for them,
+    /// and the accepted types `AppActivity` checks a share or an opened
+    /// file against. Empty: none.
     pub(crate) share_mime_types: &'a [String],
     /// Web links that open the app (nsh.json `links`): an intent filter
     /// Android verifies (App Links) for each, with its host and paths.
@@ -747,13 +754,11 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
-    // The network security config the development host names when plain HTTP
-    // is limited to the dev server on 127.0.0.1.
-    if dev_host_loopback_only(apk) {
+    if let Cleartext::Dev(route) = apk.cleartext {
         let dir = work.join("res").join("xml");
         fs::create_dir_all(&dir)?;
         let path = dir.join("nsh_dev_network_security.xml");
-        fs::write(&path, DEV_NETWORK_SECURITY_CONFIG)?;
+        fs::write(&path, route.network_security_config())?;
         flat.extend(compile_resources(
             sdk,
             &[path],
@@ -1141,26 +1146,6 @@ fn data_extraction_rules(apk: &Apk<'_>) -> bool {
     !apk.backup && apk.target_sdk >= 31
 }
 
-/// The network security config of the development host (`DevActivity`) when
-/// `nsh.json` does not set `android.usesCleartextTraffic`: plain HTTP is
-/// blocked by default and allowed only to `127.0.0.1`, where `adb reverse`
-/// forwards the dev server.
-const DEV_NETWORK_SECURITY_CONFIG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain>127.0.0.1</domain>
-    </domain-config>
-</network-security-config>
-"#;
-
-/// Whether the manifest names [`DEV_NETWORK_SECURITY_CONFIG`]
-/// (`res/xml/nsh_dev_network_security.xml`): the development host
-/// (`DevActivity`) without global cleartext traffic enabled.
-fn dev_host_loopback_only(apk: &Apk<'_>) -> bool {
-    apk.activity == "com.longbridge.nsh.DevActivity" && !apk.cleartext
-}
-
 /// The size of the launch screen's image, which must be a PNG (it is copied
 /// into the package as one).
 fn png_size(path: &Path) -> anyhow::Result<(u32, u32)> {
@@ -1225,13 +1210,14 @@ fn receiver_permission(package: &str) -> String {
     format!("{package}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
 }
 
-/// The permissions NSH declares: its own, then the app's
-/// (`android.permissions`), each once.
-fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
+/// The permissions NSH's own runtime features declare unconditionally.
+fn nsh_builtin_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    use crate::package::AndroidPermission;
+
     // `ACCESS_NETWORK_STATE`: the default network's callback (`network()`).
     let mut permissions = vec![
-        "android.permission.INTERNET".to_owned(),
-        "android.permission.ACCESS_NETWORK_STATE".to_owned(),
+        AndroidPermission::new("android.permission.INTERNET"),
+        AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
     ];
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
@@ -1240,12 +1226,59 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
         (apk.request_install_packages, "REQUEST_INSTALL_PACKAGES"),
     ] {
         if declared {
-            permissions.push(format!("android.permission.{name}"));
+            permissions.push(AndroidPermission::new(format!("android.permission.{name}")));
         }
     }
-    for name in apk.permissions {
-        if !permissions.contains(name) {
-            permissions.push(name.clone());
+    permissions
+}
+
+/// Permissions with NSH built-in or explicit app (`nsh.json`) provenance:
+/// these stay as declared and override crates and AAR libraries.
+fn fixed_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    let mut permissions = nsh_builtin_permissions(apk);
+    for permission in apk.permissions {
+        let from_crate = apk
+            .permission_owners
+            .is_some_and(|owners| owners.contains_key(&permission.name));
+        if !from_crate && !permissions.iter().any(|have| have.name == permission.name) {
+            permissions.push(permission.clone());
+        }
+    }
+    permissions
+}
+
+/// Permissions contributed by crates (not NSH built-ins and not overridden by
+/// the app's `nsh.json`), paired with their owning crate name.
+fn crate_permissions<'a>(
+    apk: &'a Apk<'a>,
+) -> Vec<(&'a crate::package::AndroidPermission, &'a str)> {
+    let Some(owners) = apk.permission_owners else {
+        return Vec::new();
+    };
+    let fixed = fixed_permissions(apk);
+    let mut out = Vec::new();
+    for permission in apk.permissions {
+        if let Some(owner) = owners.get(&permission.name)
+            && !fixed.iter().any(|have| have.name == permission.name)
+            && !out
+                .iter()
+                .any(|(have, _): &(&crate::package::AndroidPermission, &str)| {
+                    have.name == permission.name
+                })
+        {
+            out.push((permission, owner.as_str()));
+        }
+    }
+    out
+}
+
+/// The permissions NSH declares: its own, then the app's and crates'
+/// (`android.permissions`), each once.
+fn declared_permissions(apk: &Apk<'_>) -> Vec<crate::package::AndroidPermission> {
+    let mut permissions = nsh_builtin_permissions(apk);
+    for permission in apk.permissions {
+        if !permissions.iter().any(|have| have.name == permission.name) {
+            permissions.push(permission.clone());
         }
     }
     permissions
@@ -1265,12 +1298,10 @@ fn manifest_xml(
         }
         None => "",
     };
-    let cleartext = if apk.cleartext {
-        r#" android:usesCleartextTraffic="true""#
-    } else if dev_host_loopback_only(apk) {
-        r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#
-    } else {
-        ""
+    let cleartext = match apk.cleartext {
+        Cleartext::Default => "",
+        Cleartext::Any => r#" android:usesCleartextTraffic="true""#,
+        Cleartext::Dev(_) => r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#,
     };
     let backup = if apk.backup {
         ""
@@ -1292,11 +1323,36 @@ fn manifest_xml(
     } else {
         format!("@string/{LABEL_RESOURCE}")
     };
-    // NSH's own, then the app's (`android.permissions`), then the
-    // libraries'.
-    let permissions: String = declared_permissions(apk)
+    // NSH's own and explicit app (`nsh.json`) permissions first; when AAR
+    // libraries are merged, crate permissions participate in `additions.top`
+    // so dependency bounds widen and flag conflicts are checked consistently.
+    let initial_permissions = if additions.merged_crate_permissions {
+        fixed_permissions(apk)
+    } else {
+        declared_permissions(apk)
+    };
+    let permissions: String = initial_permissions
         .iter()
-        .map(|name| format!("\n    <uses-permission android:name=\"{name}\" />"))
+        .map(|permission| {
+            let mut xml = format!(
+                "\n    <uses-permission android:name=\"{}\"",
+                xml_attribute(&permission.name)
+            );
+            if let Some(max_sdk) = permission.max_sdk_version {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(" android:maxSdkVersion=\"{max_sdk}\""),
+                );
+            }
+            if let Some(flags) = &permission.uses_permission_flags {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut xml,
+                    format_args!(" android:usesPermissionFlags=\"{}\"", xml_attribute(flags)),
+                );
+            }
+            xml.push_str(" />");
+            xml
+        })
         .collect();
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
@@ -1358,9 +1414,12 @@ fn manifest_xml(
             )
         })
         .collect();
-    // Files shared to the app (the share sheet): the types its `fileTypes`
-    // name by MIME type. A filter's `data` are alternatives, so one filter
-    // serves them all.
+    // Files shared to the app (the share sheet) and opened with it (a file
+    // manager's, a mail app's or Downloads' Open with: `VIEW` of a
+    // `content:` URI): the types its `fileTypes` name by MIME type. A
+    // filter's `data` are alternatives, so one filter serves them all; the
+    // `content` scheme keeps `file:` paths, which Android forbids handing
+    // to other apps, out of `VIEW`.
     let shares: String = if apk.share_mime_types.is_empty() {
         String::new()
     } else {
@@ -1374,11 +1433,12 @@ fn manifest_xml(
                 )
             })
             .collect();
-        ["SEND", "SEND_MULTIPLE"]
+        let content = "\n                <data android:scheme=\"content\" />";
+        [("SEND", ""), ("SEND_MULTIPLE", ""), ("VIEW", content)]
             .iter()
-            .map(|action| {
+            .map(|(action, scheme)| {
                 format!(
-                    "\n            <intent-filter>\n                <action android:name=\"android.intent.action.{action}\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />{data}\n            </intent-filter>"
+                    "\n            <intent-filter>\n                <action android:name=\"android.intent.action.{action}\" />\n                <category android:name=\"android.intent.category.DEFAULT\" />{scheme}{data}\n            </intent-filter>"
                 )
             })
             .collect()
@@ -2434,7 +2494,9 @@ mod tests {
         // Even if a merged/app permission declares REQUEST_INSTALL_PACKAGES
         // (e.g. an AAB build whose dependency requests it), UpdateApkProvider
         // stays omitted so direct-APK self-update remains gated off.
-        let explicit = vec!["android.permission.REQUEST_INSTALL_PACKAGES".to_owned()];
+        let explicit = vec![crate::package::AndroidPermission::new(
+            "android.permission.REQUEST_INSTALL_PACKAGES",
+        )];
         let merged_only = super::Apk {
             request_install_packages: false,
             permissions: &explicit,
@@ -2783,7 +2845,7 @@ mod tests {
             screen_orientation: None,
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
-            cleartext: false,
+            cleartext: super::Cleartext::Default,
             backup: true,
             extract_native_libs: None,
             notifications,
@@ -2794,6 +2856,7 @@ mod tests {
             library_cache: std::path::Path::new("."),
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
+            permission_owners: None,
             queries: &[],
             application: &[],
             schemes: &[],
@@ -2971,7 +3034,7 @@ mod tests {
     }
 
     #[test]
-    fn mime_types_of_file_types_open_the_share_sheet() {
+    fn mime_types_of_file_types_open_the_share_sheet_and_open_with() {
         let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Images", "extensions": ["png"], "mimeTypes": ["image/png"] },
             { "name": "Documents", "extensions": ["pdf"], "mimeTypes": ["application/pdf", "image/png"] },
@@ -2993,7 +3056,21 @@ mod tests {
         assert_eq!(filters.len(), 2, "{manifest}");
         assert!(filters[0].contains(r#"android.intent.action.SEND" />"#));
         assert!(filters[1].contains(r#"android.intent.action.SEND_MULTIPLE" />"#));
-        for filter in &filters {
+        // Open with: `VIEW` of the same types, `content:` URIs only.
+        let views: Vec<&str> = manifest
+            .split("<intent-filter>")
+            .skip(1)
+            .map(|rest| rest.split("</intent-filter>").next().unwrap())
+            .filter(|filter| filter.contains("android.intent.action.VIEW"))
+            .collect();
+        assert_eq!(views.len(), 1, "{manifest}");
+        assert!(views[0].contains(r#"<data android:scheme="content" />"#));
+        assert!(
+            !views[0].contains("android:scheme=\"file\""),
+            "{}",
+            views[0]
+        );
+        for filter in filters.iter().chain(&views) {
             assert!(
                 filter.contains(r#"<category android:name="android.intent.category.DEFAULT" />"#)
             );
@@ -3022,6 +3099,7 @@ mod tests {
                 ..apk(false, false)
             });
             assert!(!none.contains("action.SEND"), "{none}");
+            assert!(!none.contains("action.VIEW"), "{none}");
             assert!(!none.contains("SHARE_MIME_TYPES"), "{none}");
             assert!(!none.contains("singleTask"), "{none}");
         }
@@ -3617,11 +3695,11 @@ mod tests {
     #[test]
     fn an_app_declares_the_permissions_it_lists_once() {
         let listed = [
-            "android.permission.READ_CONTACTS".to_owned(),
-            "android.permission.ACCESS_NETWORK_STATE".to_owned(),
-            "android.permission.POST_NOTIFICATIONS".to_owned(),
-            "com.example.permission.READ".to_owned(),
-            "android.permission.INTERNET".to_owned(),
+            crate::package::AndroidPermission::new("android.permission.READ_CONTACTS"),
+            crate::package::AndroidPermission::new("android.permission.ACCESS_NETWORK_STATE"),
+            crate::package::AndroidPermission::new("android.permission.POST_NOTIFICATIONS"),
+            crate::package::AndroidPermission::new("com.example.permission.READ"),
+            crate::package::AndroidPermission::new("android.permission.INTERNET"),
         ];
         let manifest = manifest_of(&super::Apk {
             permissions: &listed,
@@ -3668,6 +3746,84 @@ mod tests {
     }
 
     #[test]
+    fn manifest_emits_permission_xml_attributes_and_escapes_values() {
+        use crate::package::AndroidPermission;
+
+        let listed = [
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: None,
+            },
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            AndroidPermission {
+                name: "android.permission.NEARBY_WIFI_DEVICES".into(),
+                max_sdk_version: Some(34),
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
+            // NSH's built-in INTERNET stays unconditional even if listed with attributes.
+            AndroidPermission {
+                name: "android.permission.INTERNET".into(),
+                max_sdk_version: Some(30),
+                uses_permission_flags: Some("neverForLocation".into()),
+            },
+            // Defense-in-depth XML escaping if an AndroidPermission is constructed directly.
+            AndroidPermission {
+                name: "com.example.A&B".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("a\"<>&'b".into()),
+            },
+        ];
+        let manifest = manifest_of(&super::Apk {
+            permissions: &listed,
+            ..apk(false, false)
+        });
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:maxSdkVersion="34" android:usesPermissionFlags="neverForLocation" />"#
+            ),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />"#
+            ),
+            "{manifest}"
+        );
+        assert_eq!(
+            manifest
+                .matches(r#"<uses-permission android:name="android.permission.INTERNET" />"#)
+                .count(),
+            1,
+            "{manifest}"
+        );
+        assert!(!manifest.contains(r#"android.permission.INTERNET" android:maxSdkVersion"#));
+        assert!(
+            manifest.contains(
+                r#"<uses-permission android:name="com.example.A&amp;B" android:usesPermissionFlags="a&quot;&lt;&gt;&amp;&apos;b" />"#
+            ),
+            "{manifest}"
+        );
+    }
+
+    #[test]
     fn the_crates_add_queries_and_components() {
         let queries = [
             r#"<intent><action android:name="android.media.action.IMAGE_CAPTURE"/></intent>"#
@@ -3711,12 +3867,11 @@ mod tests {
             let manifest = manifest_of(&packaged);
             assert!(!manifest.contains(cleartext), "{manifest}");
             assert!(!manifest.contains(network_security), "{manifest}");
-            assert!(!super::dev_host_loopback_only(&packaged));
         }
 
         // Packaged AppActivity with cleartext emits usesCleartextTraffic only.
         let allowed = super::Apk {
-            cleartext: true,
+            cleartext: super::Cleartext::Any,
             ..apk(false, false)
         };
         let manifest = manifest_of(&allowed);
@@ -3725,7 +3880,6 @@ mod tests {
         let at = manifest.find(cleartext).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
         assert!(!manifest.contains(network_security), "{manifest}");
-        assert!(!super::dev_host_loopback_only(&allowed));
     }
 
     #[test]
@@ -3736,7 +3890,7 @@ mod tests {
         let loopback = super::Apk {
             activity: "com.longbridge.nsh.DevActivity",
             dev: true,
-            cleartext: false,
+            cleartext: super::Cleartext::Dev(super::DevRoute::Reverse),
             ..apk(false, false)
         };
         let manifest = manifest_of(&loopback);
@@ -3745,10 +3899,9 @@ mod tests {
         let at = manifest.find(network_security).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
         assert!(!manifest.contains("usesCleartextTraffic"), "{manifest}");
-        assert!(super::dev_host_loopback_only(&loopback));
 
         // The generated XML blocks cleartext by default and permits 127.0.0.1.
-        let xml = super::DEV_NETWORK_SECURITY_CONFIG;
+        let xml = super::DevRoute::Reverse.network_security_config();
         assert!(
             xml.contains(r#"<base-config cleartextTrafficPermitted="false" />"#),
             "{xml}"
@@ -3758,6 +3911,7 @@ mod tests {
             "{xml}"
         );
         assert!(xml.contains("<domain>127.0.0.1</domain>"), "{xml}");
+        assert!(!xml.contains("10.0.2.2"), "{xml}");
         // Placed in `work/res/xml/`, so `library_resources::generated` protects
         // it from AAR collisions.
         let (values, defined) =
@@ -3776,7 +3930,7 @@ mod tests {
         // Opting in via `android.usesCleartextTraffic` switches to global
         // cleartext and omits the loopback-only network security config.
         let allowed = super::Apk {
-            cleartext: true,
+            cleartext: super::Cleartext::Any,
             ..loopback
         };
         let manifest = manifest_of(&allowed);
@@ -3785,7 +3939,6 @@ mod tests {
         let at = manifest.find(cleartext).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
         assert!(!manifest.contains("networkSecurityConfig"), "{manifest}");
-        assert!(!super::dev_host_loopback_only(&allowed));
     }
 
     #[test]

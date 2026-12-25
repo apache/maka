@@ -344,9 +344,10 @@ if (found) {
 ## Extensions
 
 An app whose `nsh.json` declares `"extensions"` (the API it offers its add-ons and the roots that sign them) runs
-extension packages on top of its own code; `nsh/extensions` lists and activates them. These functions keep them up to
-date, with the rules of OTA packages: each extension has its own downloaded, on-trial and installed builds, and a new
-build runs from the app's next start (extensions do not unload).
+extension packages on top of its own code; `nsh/extensions` lists, activates, installs and removes them. These functions
+keep them up to date, with the rules of OTA packages: each extension has its own downloaded, on-trial and installed
+builds. A build downloaded with `downloadExtension` runs from the next start, or immediately without restarting when
+activated via `Extensions.install(id)`.
 
 ### checkForExtension
 

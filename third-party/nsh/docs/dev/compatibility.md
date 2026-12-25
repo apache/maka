@@ -21,7 +21,7 @@ No release is recorded yet, 0.3.0 through 0.8.0 included: the first one recorded
 | Behavior: defaults, units, event payloads, the order of callbacks | everywhere | an app relies on what it saw when it was written |
 | Failures: whether a call throws or rejects, the error's class and `code` (and `permission` / `resource` of `ERR_ACCESS_DENIED`) | `nsh_core::element::codes`, each call (`docs/dev/api-naming.md` "Failures") | an app catches and branches on them; error messages are for people and may change, so no app may depend on their text |
 | The TypeScript declarations (`.nsh/types`) | generated (`crates/nsh-js/src/declarations.rs`) | an old app's source must still type-check and build when its team fixes a bug |
-| The package format (`.nshpkg`) and its signatures | `crates/nsh-package` | a package signed for an earlier release still verifies; it carries its JS source, which runs when its bytecode is not this runtime's (`BYTECODE_VERSION` may change freely) |
+| The package format (`.nshpkg`) and its signatures | `crates/nsh-package` | a package signed for an earlier release still verifies (format 1 stays readable for good; a newer format is written only for packages whose minimum runtime reads it); it carries its JS source, which runs when its bytecode is not this runtime's (`BYTECODE_VERSION` may change freely) |
 
 The standard catalog also imports `buffer`, `crypto`, `path`, `url` and `zlib` from quickjs-stdlib. That project
 owns their API, declarations and exhaustive compatibility tests, including its `Buffer` and cryptography globals.
