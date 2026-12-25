@@ -525,14 +525,16 @@ export const suites = {
     cargoArgs: ['--locked', '-p', 'maka-computer-use', '--lib', '--features', 'native-desktop'],
     targetArgs: ['--lib'],
     filter:
-      'package(=maka-computer-use) & kind(lib) & (' +
+      '(package(=maka-computer-use) & kind(lib) & (' +
       [
         'test(browser::steps::tests::)',
         'test(macos::tcc::tests::)',
         'test(system_permission::process::tests::)',
         'test(desktop::worker::tests::)',
+        'test(desktop::goal::tests::)',
+        'test(desktop::work_tests::)',
       ].join(' | ') +
-      ')',
+      ')) | (package(=maka-desktop-script) & kind(lib))',
   },
   'harness-bench': {
     workspace: 'root',
@@ -614,6 +616,8 @@ export const workers = [
       'maka-terminal-shell',
       '-p',
       'maka-computer-use',
+      '-p',
+      'maka-desktop-script',
       '-p',
       'maka-python-runtime',
       '-p',
