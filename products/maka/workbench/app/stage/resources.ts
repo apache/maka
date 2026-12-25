@@ -63,8 +63,12 @@ import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
 import {
+  canOpenTerminalSection,
+  canOpenWorkspaceResource,
+  isHumanOnlyTerminalScope,
   isWorkspaceStageContribution,
   parseStageUriTarget,
+  resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
 import {
@@ -410,6 +414,19 @@ export function createResources(
 
   const workspaceToolsHidden = (sessionId: string | null) =>
     sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false);
+
+  const terminalBackingFor = (sessionId: string | null) =>
+    resolveTerminalBackingSession(sessionId, options.sessions(), options.hideWorkspaceTools);
+
+  const terminalBackingSession = computed(() => terminalBackingFor(session()));
+
+  const humanOnlyTerminal = computed(() =>
+    isHumanOnlyTerminalScope(session(), workspaceToolsHidden(session())),
+  );
+
+  const canOpenHumanQuickTerminal = (sessionId: string | null) =>
+    isHumanOnlyTerminalScope(sessionId, workspaceToolsHidden(sessionId)) &&
+    canOpenTerminalSection(sessionId, terminalBackingFor(sessionId));
 
   const reveal = () => {
     if (!shown()) {
@@ -916,8 +933,12 @@ export function createResources(
   };
 
   const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
-    if (target.sessionId === null && target.kind !== 'launchpad') return;
-    if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
+    if (target.kind === 'terminals') {
+      if (!canOpenTerminalSection(target.sessionId, terminalBackingFor(target.sessionId))) return;
+    } else {
+      if (target.sessionId === null && target.kind !== 'launchpad') return;
+      if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
+    }
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
     if (deferSelectionLeave(() => inventory(target))) return;
@@ -1131,7 +1152,8 @@ export function createResources(
     )
       return;
     if (target.section === 'terminals') {
-      if (target.sessionId !== null) terminals.requestCloseAll(target.sessionId);
+      const terminalSession = terminalBackingFor(target.sessionId);
+      if (terminalSession !== null) terminals.requestCloseAll(terminalSession);
     } else removeSection(target.section);
   };
 
@@ -1520,15 +1542,16 @@ export function createResources(
   };
 
   const terminals = createTerminals(host, {
-    sessionId: session,
+    sessionId: terminalBackingSession,
     sessions: options.sessions,
     active: () => {
       const section = active();
       return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
     },
     keepAlive: () => shown() && openSections().includes('terminals'),
+    humanOnly: humanOnlyTerminal,
     empty: (id) => {
-      if (session() === id) removeSection('terminals');
+      if (terminalBackingSession() === id) removeSection('terminals');
     },
     report: options.report,
   });
@@ -1547,7 +1570,8 @@ export function createResources(
     line?: number,
     column?: number,
   ) => {
-    if (!admits(sessionId)) return;
+    if (!admits(sessionId) || !canOpenWorkspaceResource(sessionId, options.hideWorkspaceTools))
+      return;
     const resolved = resolveTerminalFileTarget(target, cwd, options.directory(sessionId));
     if (!resolved) return;
     const anchor: WorkspaceFileAnchor | undefined =
@@ -1583,9 +1607,11 @@ export function createResources(
     void terminals.openShellInDir(cwd);
   };
 
-  const toggleTerminal = (sessionId: string) => {
-    if (!admits(sessionId)) return;
-    if (shown() && session() === sessionId && active() === 'terminals') {
+  const toggleTerminal = (sessionId: string | null) => {
+    const targetScope = scopeForSession(sessionId);
+    if (!admitsScope(targetScope)) return;
+    if (!canOpenTerminalSection(sessionId, terminalBackingFor(sessionId))) return;
+    if (shown() && sameScope(scope(), targetScope) && active() === 'terminals') {
       const onlyTerminal =
         openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
       if (onlyTerminal) {
@@ -1709,6 +1735,8 @@ export function createResources(
     },
     runtime: options.runtime ?? null,
     hideWorkspaceTools: workspaceToolsHidden,
+    humanOnlyTerminal,
+    canOpenHumanQuickTerminal,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
     openPluginStageInScope,

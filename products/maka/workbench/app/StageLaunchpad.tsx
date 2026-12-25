@@ -70,7 +70,8 @@ import type { WorkspaceFileTarget } from './workspaceFileState';
 
 export function StageLaunchpad(props: {
   sessionId: string | null;
-  hideWorkspaceTools?: boolean;
+  hideWorkspaceTools?: boolean | (() => boolean);
+  canOpenHumanQuickTerminal?: boolean | (() => boolean);
   reviewStore: ReviewStore;
   openTerminals(): void;
   openAgentTerminals(): void;
@@ -101,8 +102,16 @@ export function StageLaunchpad(props: {
     loadSeq += 1;
   });
 
+  const workspaceToolsHidden = () =>
+    typeof props.hideWorkspaceTools === 'function'
+      ? props.hideWorkspaceTools()
+      : Boolean(props.hideWorkspaceTools);
+  const quickTerminalAllowed = () =>
+    typeof props.canOpenHumanQuickTerminal === 'function'
+      ? props.canOpenHumanQuickTerminal()
+      : Boolean(props.canOpenHumanQuickTerminal);
   const workspaceAllowed = () =>
-    isLaunchpadWorkspaceAllowed(props.sessionId, props.hideWorkspaceTools);
+    isLaunchpadWorkspaceAllowed(props.sessionId, workspaceToolsHidden());
 
   effect(() => {
     const sid = props.sessionId;
@@ -315,34 +324,59 @@ export function StageLaunchpad(props: {
     }
   };
 
-  const newCards = () => {
+  type LaunchpadCard = {
+    id: string;
+    icon: Parameters<typeof Icon>[0]['name'];
+    label: string;
+    detail?: string;
+    tooltip?: string;
+    action: () => void;
+  };
+
+  const newCards = (): LaunchpadCard[] => {
     const allowWorkspace = workspaceAllowed();
+    const quickTerminalCards: LaunchpadCard[] =
+      !allowWorkspace && quickTerminalAllowed() && platform.os !== 'web'
+        ? [
+            {
+              id: 'root-quick-terminal',
+              icon: 'terminal',
+              label: tr('Quick terminal'),
+              detail: tr('Local only'),
+              tooltip: tr('Only visible to you on this device'),
+              action: props.openTerminals,
+            },
+          ]
+        : [];
     const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace);
     if (declared.length > 0) {
-      return declared.map((item) => {
-        const label =
-          item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID && item.id === 'terminals'
-            ? tr('Terminal')
-            : item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID &&
-                item.id === 'agent-terminals'
-              ? tr('Agent commands')
-              : item.declaration.kind === 'stage'
-                ? displayText(item.declaration.title)
-                : item.id;
-        return {
-          id: `stage:${item.key}`,
-          icon: resolveStageCardIcon(
-            item.declaration.kind === 'stage' ? item.declaration.icon : null,
-          ),
-          label,
-          action: () =>
-            props.openPluginStage?.(item, {
-              freshTab: item.declaration.kind === 'stage' && !item.declaration.singleton,
-            }),
-        };
-      });
+      return [
+        ...quickTerminalCards,
+        ...declared.map((item): LaunchpadCard => {
+          const label =
+            item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID && item.id === 'terminals'
+              ? tr('Terminal')
+              : item.instance.package?.id === WORKSPACE_FILES_PACKAGE_ID &&
+                  item.id === 'agent-terminals'
+                ? tr('Agent commands')
+                : item.declaration.kind === 'stage'
+                  ? displayText(item.declaration.title)
+                  : item.id;
+          return {
+            id: `stage:${item.key}`,
+            icon: resolveStageCardIcon(
+              item.declaration.kind === 'stage' ? item.declaration.icon : null,
+            ),
+            label,
+            action: () =>
+              props.openPluginStage?.(item, {
+                freshTab: item.declaration.kind === 'stage' && !item.declaration.singleton,
+              }),
+          };
+        }),
+      ];
     }
-    if (!allowWorkspace) return [];
+    if (!allowWorkspace) return quickTerminalCards;
     return [
       ...(platform.os === 'web'
         ? []
@@ -665,7 +699,10 @@ export function StageLaunchpad(props: {
             <Each of={newCards()} key={(card) => card.id}>
               {(card) => (
                 <Button
-                  accessibilityLabel={card().label}
+                  accessibilityLabel={
+                    card().detail ? `${card().label} · ${card().detail}` : card().label
+                  }
+                  tooltip={card().tooltip ? textTooltip(() => card().tooltip!) : undefined}
                   onPress={card().action}
                   style={{
                     width: wide() ? '23.5%' : '48.5%',
@@ -681,11 +718,23 @@ export function StageLaunchpad(props: {
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name={card().icon} size={16} color={C.secondary} />
-                  <Text
-                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
-                  >
-                    {card().label}
-                  </Text>
+                  <View style={{ gap: 2, width: '100%', minWidth: 0 }}>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {card().label}
+                    </Text>
+                    <If when={Boolean(card().detail)}>
+                      <Text
+                        style={[{ ...menuDetailTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                      >
+                        {card().detail!}
+                      </Text>
+                    </If>
+                  </View>
                 </Button>
               )}
             </Each>

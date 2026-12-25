@@ -104,7 +104,6 @@ export function bindStageShortcuts(
         () => {
           if (options?.active && !options.active()) return;
           const sid = options?.sessionId ? options.sessionId() : null;
-          if (!sid) return;
           resources.toggleTerminal(sid);
         },
         { when: 'always', overFocused: true },
@@ -236,7 +235,13 @@ export function ResourcePane(props: {
       case 'files':
         return { icon: 'folder', label: tr('Files'), a11y: tr('Browse files') };
       case 'terminals':
-        return { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
+        return resources.humanOnlyTerminal()
+          ? {
+              icon: 'terminal',
+              label: tr('Quick terminal'),
+              a11y: tr('Quick terminal (local only)'),
+            }
+          : { icon: 'terminal', label: tr('Terminal'), a11y: tr('Terminal') };
       case 'agent-terminals':
         return { icon: 'app', label: tr('Agent commands'), a11y: tr('Agent commands') };
     }
@@ -945,7 +950,8 @@ export function ResourcePane(props: {
       <If when={resources.active() === 'launchpad'}>
         <StageLaunchpad
           sessionId={sessionId}
-          hideWorkspaceTools={resources.hideWorkspaceTools(sessionId)}
+          hideWorkspaceTools={() => resources.hideWorkspaceTools(sessionId)}
+          canOpenHumanQuickTerminal={() => resources.canOpenHumanQuickTerminal(sessionId)}
           reviewStore={resources.reviewStore}
           openTerminals={showTerminals('terminals')}
           openAgentTerminals={showTerminals('agent-terminals')}
@@ -1006,20 +1012,22 @@ export function ResourcePane(props: {
         >
           <PersonalTerminals
             model={resources.terminals}
-            cwd={resources.directory()}
+            cwd={() => (resources.humanOnlyTerminal() ? undefined : resources.directory())}
             active={personal}
-            openFile={(target, cwd, line, column) => {
-              if (sessionId !== null) {
-                resources.openTerminalFile(sessionId, target, cwd, line, column);
-              }
-            }}
-            askAgent={
-              sessionId !== null && resources.canPrompt()
-                ? (quote) => {
-                    resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
-                  }
-                : undefined
+            humanOnly={resources.humanOnlyTerminal}
+            canAskAgent={() =>
+              !resources.humanOnlyTerminal() && sessionId !== null && resources.canPrompt()
             }
+            openFile={(target, cwd, line, column) => {
+              if (resources.humanOnlyTerminal() || sessionId === null) return;
+              resources.openTerminalFile(sessionId, target, cwd, line, column);
+            }}
+            askAgent={(quote) => {
+              if (resources.humanOnlyTerminal() || sessionId === null || !resources.canPrompt()) {
+                return;
+              }
+              resources.deliverPrompt(sessionId, { quotes: [quote] }, 'insert');
+            }}
           />
         </View>
       </If>

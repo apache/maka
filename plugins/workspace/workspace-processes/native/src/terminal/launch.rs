@@ -78,6 +78,7 @@ impl Processes {
         .await?;
         let workspace = captured.workspace;
         let requested_cwd = input.cwd;
+        let human_only = input.human_only.unwrap_or(false);
         let (command, source, pty, launch_cwd) =
             tokio::task::spawn_blocking(move || match input.command {
                 Some(source) => {
@@ -87,27 +88,12 @@ impl Processes {
                         .command_pipes(&source)
                         .map(|command| (command, source, false, cwd))
                 }
-                None => {
-                    let base = captured.executor.cwd().to_path_buf();
-                    let requested = requested_cwd
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|raw| resolve_requested_cwd(raw, &base));
-                    if let Some(candidate) = requested
-                        && let Ok((canonical, source, command)) =
-                            captured.executor.interactive_pty_in(&candidate)
-                    {
-                        let cwd_str = canonical.to_string_lossy().into_owned();
-                        Ok((command, source, true, cwd_str))
-                    } else {
-                        let cwd_str = base.to_string_lossy().into_owned();
-                        captured
-                            .executor
-                            .interactive_pty()
-                            .map(|(source, command)| (command, source, true, cwd_str))
-                    }
-                }
+                None => launch_interactive_pty(
+                    &captured.executor,
+                    requested_cwd.as_deref(),
+                    human_only,
+                    user_home_dir().as_deref(),
+                ),
             })
             .await
             .map_err(failed)??;
@@ -140,11 +126,7 @@ impl Processes {
             session_id: input.session_id,
             source_work_id: None,
             correlation: serde_json::json!({"operationId": origin}),
-            visibility: if pty {
-                ShellVisibility::Model
-            } else {
-                ShellVisibility::User
-            },
+            visibility: terminal_visibility(pty, human_only),
             permissions: ShellPermissions {
                 basis: configuration.permission_basis(),
                 sandbox,
@@ -200,18 +182,103 @@ impl Processes {
     }
 }
 
-fn resolve_requested_cwd(raw: &str, base: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn terminal_visibility(pty: bool, human_only: bool) -> ShellVisibility {
+    if pty && !human_only {
+        ShellVisibility::Model
+    } else {
+        ShellVisibility::User
+    }
+}
+
+fn user_home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(std::path::PathBuf::from(profile));
+        }
+        let drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+        let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+        let mut combined = std::ffi::OsString::from(drive);
+        combined.push(path);
+        return Some(std::path::PathBuf::from(combined));
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+}
+
+fn launch_interactive_pty(
+    executor: &maka_process::ShellExecutor,
+    requested_cwd: Option<&str>,
+    human_only: bool,
+    home: Option<&std::path::Path>,
+) -> Result<(maka_process::Command, String, bool, String), ToolError> {
+    let base = executor.cwd().to_path_buf();
+    let target_cwd = resolve_terminal_launch_cwd(requested_cwd, &base, human_only, home)?;
+    if human_only {
+        let candidate = target_cwd
+            .ok_or_else(|| failed("Quick terminal requires an available target directory"))?;
+        let (canonical, source, command) =
+            executor.interactive_pty_in(&candidate).map_err(|err| {
+                failed(format!(
+                    "Quick terminal directory unavailable ({}): {err}",
+                    candidate.display()
+                ))
+            })?;
+        let cwd_str = canonical.to_string_lossy().into_owned();
+        return Ok((command, source, true, cwd_str));
+    }
+    if let Some(candidate) = target_cwd
+        && let Ok((canonical, source, command)) = executor.interactive_pty_in(&candidate)
+    {
+        let cwd_str = canonical.to_string_lossy().into_owned();
+        return Ok((command, source, true, cwd_str));
+    }
+    let cwd_str = base.to_string_lossy().into_owned();
+    executor
+        .interactive_pty()
+        .map(|(source, command)| (command, source, true, cwd_str))
+        .map_err(Into::into)
+}
+
+fn resolve_terminal_launch_cwd(
+    requested_cwd: Option<&str>,
+    base: &std::path::Path,
+    human_only: bool,
+    home: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>, ToolError> {
+    let trimmed = requested_cwd.map(str::trim).filter(|s| !s.is_empty());
+    if !human_only {
+        return Ok(trimmed.map(|raw| resolve_requested_cwd(raw, base)));
+    }
+    if let Some(raw) = trimmed {
+        let normalized = normalize_requested_path(raw);
+        if normalized.is_absolute() {
+            return Ok(Some(normalized));
+        }
+        let home = home.ok_or_else(|| {
+            failed("Quick terminal requires a home directory to resolve a relative path")
+        })?;
+        return Ok(Some(home.join(normalized)));
+    }
+    let home = home.ok_or_else(|| failed("Quick terminal requires an available home directory"))?;
+    Ok(Some(home.to_path_buf()))
+}
+
+fn normalize_requested_path(raw: &str) -> std::path::PathBuf {
     #[cfg(windows)]
     let normalized = normalize_windows_shell_cwd(raw);
     #[cfg(windows)]
     let raw = normalized.as_deref().unwrap_or(raw);
+    std::path::PathBuf::from(raw)
+}
 
-    let p = std::path::Path::new(raw);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
-    }
+fn resolve_requested_cwd(raw: &str, base: &std::path::Path) -> std::path::PathBuf {
+    let p = normalize_requested_path(raw);
+    if p.is_absolute() { p } else { base.join(p) }
 }
 
 #[cfg(any(windows, test))]
@@ -249,5 +316,72 @@ mod tests {
         assert_eq!(normalize_windows_shell_cwd("/d/").as_deref(), Some("D:\\"));
         assert_eq!(normalize_windows_shell_cwd("/tmp/maka"), None);
         assert_eq!(normalize_windows_shell_cwd("C:\\Users\\dev\\maka"), None);
+    }
+
+    #[test]
+    fn human_only_pty_always_uses_user_visibility() {
+        assert_eq!(terminal_visibility(true, true), ShellVisibility::User);
+        assert_eq!(terminal_visibility(false, true), ShellVisibility::User);
+        assert_eq!(terminal_visibility(false, false), ShellVisibility::User);
+        assert_eq!(terminal_visibility(true, false), ShellVisibility::Model);
+    }
+
+    #[test]
+    fn human_only_terminal_defaults_cwd_to_home_and_fails_closed_without_fallback() {
+        let base = std::path::Path::new("/workspace/project");
+        let home = std::path::Path::new("/Users/alice");
+
+        assert_eq!(
+            resolve_terminal_launch_cwd(None, base, true, Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(
+            resolve_terminal_launch_cwd(Some("   "), base, true, Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(
+            resolve_terminal_launch_cwd(Some("repos/maka"), base, true, Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/Users/alice/repos/maka"))
+        );
+        assert_eq!(
+            resolve_terminal_launch_cwd(Some("/tmp/custom"), base, true, Some(home)).unwrap(),
+            Some(std::path::PathBuf::from("/tmp/custom"))
+        );
+        assert_eq!(
+            resolve_terminal_launch_cwd(Some("/tmp/custom"), base, true, None).unwrap(),
+            Some(std::path::PathBuf::from("/tmp/custom"))
+        );
+        assert!(matches!(
+            resolve_terminal_launch_cwd(None, base, true, None),
+            Err(ToolError::Failed(_))
+        ));
+        assert!(matches!(
+            resolve_terminal_launch_cwd(Some("relative/dir"), base, true, None),
+            Err(ToolError::Failed(_))
+        ));
+        assert_eq!(
+            resolve_terminal_launch_cwd(None, base, false, Some(home)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn human_only_terminal_rejects_nonexistent_explicit_cwd_instead_of_falling_back() {
+        let executor = maka_process::ShellExecutor::new(
+            std::env::current_dir().unwrap(),
+            maka_sandbox::Sandbox::Disabled,
+        )
+        .unwrap();
+        let missing = std::env::temp_dir().join(format!(
+            "maka-nonexistent-quick-terminal-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let missing_str = missing.to_string_lossy().into_owned();
+        let result = launch_interactive_pty(&executor, Some(&missing_str), true, None);
+        assert!(
+            matches!(result, Err(ToolError::Failed(ref msg)) if msg.contains("Quick terminal directory unavailable")),
+            "expected explicit error for nonexistent human_only cwd, got: {:?}",
+            result.err()
+        );
     }
 }
