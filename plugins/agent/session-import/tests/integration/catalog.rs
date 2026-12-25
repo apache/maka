@@ -1051,3 +1051,154 @@ async fn claude_desktop_catalog_discovers_local_agent_mode_sessions_and_applies_
 
     owner.finish().await.unwrap();
 }
+
+#[tokio::test]
+async fn codex_catalog_skips_imported_session_placeholder_title_and_keeps_forked_rollouts() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_path = directory.path().canonicalize().unwrap();
+
+    write(directory.path(), "state_5.sqlite", b"sqlite", 5_000);
+    write(
+        directory.path(),
+        "sessions/2026/08/rollout-2026-08-19-old1.jsonl",
+        &rollout("old1", Some("/work/sssa-guardrail"), "Real preview title"),
+        10_000,
+    );
+    write(
+        directory.path(),
+        "sessions/2026/08/rollout-2026-08-19-old2.jsonl",
+        &rollout(
+            "old2",
+            Some("/work/sssa-guardrail"),
+            "From first user message",
+        ),
+        20_000,
+    );
+
+    let call_owner = owner();
+    let dir_root = ReadRoot::open(directory.path()).await.unwrap();
+    let dir_view = dir_root.bind_scope(&call_owner);
+    let db = MockCodexDbSource {
+        view: dir_view,
+        rows: vec![
+            vec![
+                database::Cell::Text("old1".into()),
+                database::Cell::Text(
+                    root_path
+                        .join("sessions/2026/08/rollout-2026-08-19-old1.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                database::Cell::Text("/work/sssa-guardrail".into()),
+                database::Cell::Null,
+                database::Cell::Text("Imported session".into()),
+                database::Cell::Text("Real preview title".into()),
+                database::Cell::Text("Fallback first prompt".into()),
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Integer(1_760_000_000),
+                database::Cell::Integer(0),
+                database::Cell::Text("cli".into()),
+            ],
+            vec![
+                database::Cell::Text("old2".into()),
+                database::Cell::Text(
+                    root_path
+                        .join("sessions/2026/08/rollout-2026-08-19-old2.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                database::Cell::Text("/work/sssa-guardrail".into()),
+                database::Cell::Null,
+                database::Cell::Text("  imported   session  ".into()),
+                database::Cell::Text("".into()),
+                database::Cell::Text("From first user message".into()),
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Integer(1_760_000_010),
+                database::Cell::Integer(0),
+                database::Cell::Text("cli".into()),
+            ],
+        ],
+    };
+
+    let page = catalog::codex(
+        &db,
+        root_path.to_string_lossy().into_owned(),
+        catalog::Query {
+            cwd: None,
+            text: String::new(),
+            include_archived: false,
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].id, "old2");
+    assert_eq!(page.entries[0].title, "From first user message");
+    assert_eq!(page.entries[1].id, "old1");
+    assert_eq!(page.entries[1].title, "Real preview title");
+
+    // Filesystem fallback keeps forked sessions with ancestor session_meta rows.
+    let fs_dir = tempfile::tempdir().unwrap();
+    let forked = [
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "fork-child",
+                "forked_from_id": "fork-parent",
+                "cwd": "/work/fork",
+                "source": "cli"
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "fork-parent",
+                "cwd": "/work/parent",
+                "source": "cli"
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "user_message",
+                "message": "Forked rollout prompt"
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    write(
+        fs_dir.path(),
+        "sessions/2026/08/rollout-2026-08-19-fork-child.jsonl",
+        forked.as_bytes(),
+        30_000,
+    );
+    let fs_root = ReadRoot::open(fs_dir.path()).await.unwrap();
+    let fs_view = fs_root.bind_scope(&call_owner);
+    let fs_page = catalog::list(
+        &fs_view,
+        catalog::Format::Codex,
+        catalog::Query {
+            cwd: None,
+            text: String::new(),
+            include_archived: false,
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs_page.entries.len(), 1);
+    assert_eq!(fs_page.entries[0].id, "fork-child");
+    assert_eq!(fs_page.entries[0].title, "Forked rollout prompt");
+    assert_eq!(fs_page.entries[0].cwd.as_deref(), Some("/work/fork"));
+}

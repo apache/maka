@@ -690,3 +690,31 @@ export async function probeDefaultImportSources(
 
   return { revision, sources, probed: true };
 }
+
+export type ImportPreviewFailureKey =
+  | 'This conversation format is not supported or the file is damaged.'
+  | 'This conversation source is currently unavailable.'
+  | 'Could not load conversation preview.';
+
+export function describeImportPreviewFailure(page: {
+  readonly kind: string;
+  readonly detail?: string | null;
+}): { readonly key: ImportPreviewFailureKey; readonly detail: string } {
+  const detail = typeof page.detail === 'string' ? page.detail.trim() : '';
+  if (page.kind === 'invalid') {
+    return {
+      key: 'This conversation format is not supported or the file is damaged.',
+      detail,
+    };
+  }
+  if (page.kind === 'unavailable') {
+    return {
+      key: 'This conversation source is currently unavailable.',
+      detail,
+    };
+  }
+  return {
+    key: 'Could not load conversation preview.',
+    detail,
+  };
+}

@@ -5022,5 +5022,7 @@
   "Use {path}": "{path} を使用",
   "Detected Git Bash": "検出された Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "自動検出されませんでした。bash.exe のパスを入力してください。",
-  "Choose file…": "ファイルを選択…"
+  "Choose file…": "ファイルを選択…",
+  "This conversation format is not supported or the file is damaged.": "この会話形式はサポートされていないか、ファイルが破損しています。",
+  "This conversation source is currently unavailable.": "この会話ソースは現在利用できません。"
 }

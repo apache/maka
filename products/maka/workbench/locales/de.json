@@ -5022,5 +5022,7 @@
   "Use {path}": "{path} verwenden",
   "Detected Git Bash": "Erkanntes Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "Nicht automatisch erkannt. Gib den Pfad zu bash.exe ein.",
-  "Choose file…": "Datei auswählen…"
+  "Choose file…": "Datei auswählen…",
+  "This conversation format is not supported or the file is damaged.": "Dieses Unterhaltungsformat wird nicht unterstützt oder die Datei ist beschädigt.",
+  "This conversation source is currently unavailable.": "Diese Unterhaltungsquelle ist derzeit nicht verfügbar."
 }
