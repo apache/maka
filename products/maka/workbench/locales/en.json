@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "Not detected automatically. Enter the path to bash.exe.",
   "Choose file…": "Choose file…",
   "This conversation format is not supported or the file is damaged.": "This conversation format is not supported or the file is damaged.",
-  "This conversation source is currently unavailable.": "This conversation source is currently unavailable."
+  "This conversation source is currently unavailable.": "This conversation source is currently unavailable.",
+  "Collapse task checklist": "Collapse task checklist",
+  "Expand task checklist": "Expand task checklist",
+  "Hide task checklist": "Hide task checklist",
+  "{completed}/{total} completed": "{completed}/{total} completed"
 }
