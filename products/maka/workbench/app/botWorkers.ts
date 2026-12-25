@@ -163,5 +163,5 @@ export function createBotWorkers(
       }
     })();
   });
-  return { sessions, progress, receipts };
+  return { sessions, activeSessions, progress, receipts };
 }
