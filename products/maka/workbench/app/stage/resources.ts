@@ -438,6 +438,8 @@ export function createResources(
       localHost: localHost(),
     });
 
+  const terminalSectionAllowed = computed(() => scope() !== null && canOpenTerminalFor(session()));
+
   const canOpenHumanQuickTerminal = (sessionId: string | null) =>
     isHumanOnlyTerminalScope(sessionId, workspaceToolsHidden(sessionId)) &&
     canOpenTerminalFor(sessionId);
@@ -1567,14 +1569,26 @@ export function createResources(
     sessions: terminalSessions,
     active: () => {
       const section = active();
-      return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
+      if (!shown()) return null;
+      if (section === 'terminals') return terminalSectionAllowed() ? 'terminals' : null;
+      if (section === 'agent-terminals')
+        return !workspaceToolsHidden(session()) ? 'agent-terminals' : null;
+      return null;
     },
-    keepAlive: () => shown() && openSections().includes('terminals'),
+    keepAlive: () => shown() && openSections().includes('terminals') && terminalSectionAllowed(),
     humanOnly: humanOnlyTerminal,
     empty: (id) => {
       if (terminalBackingSession() === id) removeSection('terminals');
     },
     report: options.report,
+  });
+
+  effect(() => {
+    const currentScope = scope();
+    const allowed = terminalSectionAllowed();
+    const sections = openSections();
+    if (!currentScope || allowed || !sections.includes('terminals')) return;
+    untracked(() => removeSection('terminals'));
   });
 
   const encodeUtf8Base64 = (text: string): string => {
@@ -1623,7 +1637,7 @@ export function createResources(
   };
 
   const openShellInDir = (sessionId: string, cwd: string) => {
-    if (!admits(sessionId)) return;
+    if (!admits(sessionId) || !canOpenTerminalFor(sessionId)) return;
     inventory({ sessionId, kind: 'terminals' });
     void terminals.openShellInDir(cwd);
   };

@@ -133,6 +133,8 @@ mount(() => {
   const localHost = signal(true);
   const startLog = signal('start:none');
   const watchLog = signal('watch:none');
+  const watchOpen = signal(0);
+  const controlLog = signal('control:none');
   const stopLog = signal('stop:none');
 
   const shells: ResourceUpdate[] = [
@@ -184,12 +186,18 @@ mount(() => {
     async subscribe(service: string, method: string, input: any) {
       if (service === 'terminal' && method === 'watchList') {
         watchLog.set(`watch:${input.sessionId}:${String(input.humanOnly)}`);
+        watchOpen.set(watchOpen() + 1);
+        let closed = false;
         const s = makeStream(filteredPage(input.sessionId, input.humanOnly));
         const push = () => s.emit(filteredPage(input.sessionId, input.humanOnly));
         listListeners.add(push);
         return {
           ...s,
           async close() {
+            if (!closed) {
+              closed = true;
+              watchOpen.set(Math.max(0, watchOpen() - 1));
+            }
             listListeners.delete(push);
             await s.close();
           },
@@ -280,6 +288,37 @@ mount(() => {
               },
             };
           }
+          if (method === 'control') {
+            const ref = input.controller.target.ref;
+            const humanOnly = Boolean(input.controller.target.humanOnly);
+            if (typeof input.input === 'string' && input.input.length > 0) {
+              const rendered = input.input.replace(/\r/g, '<CR>');
+              controlLog.set(`control:${ref}:human=${humanOnly}:${rendered}`);
+            } else if (Array.isArray(input.actions) && input.actions.length > 0) {
+              const summary = input.actions
+                .map((action: { type: string; key?: string; text?: string }) =>
+                  action.type === 'text' ? (action.text ?? '') : (action.key ?? action.type),
+                )
+                .join(',');
+              controlLog.set(`control:${ref}:human=${humanOnly}:${summary}`);
+            }
+            return {
+              reply: {
+                receipt: {
+                  kind: 'recorded',
+                  outcome: {
+                    kind: 'returned',
+                    result: {
+                      value: completed({
+                        sequence: input.sequence,
+                        controllerId: input.controller.controllerId,
+                      }),
+                    },
+                  },
+                },
+              },
+            };
+          }
           if (method === 'release') {
             return {
               reply: {
@@ -295,14 +334,7 @@ mount(() => {
               },
             };
           }
-          return {
-            reply: {
-              receipt: {
-                kind: 'recorded',
-                outcome: { kind: 'returned', result: { value: completed({}) } },
-              },
-            },
-          };
+          throw new Error(`Unexpected terminal mutation: ${method}`);
         },
       };
     },
@@ -459,21 +491,13 @@ mount(() => {
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>Toggle Root Term</Text>
               </Button>
-              <Button
-                accessibilityLabel="action:closeRootTerminals"
-                onPress={() => resources.closeSection({ sessionId: null, section: 'terminals' })}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderRadius: radius(8),
-                  backgroundColor: C.card,
-                }}
-              >
-                <Text style={{ ...captionTextStyle, color: C.text }}>Close Root Term</Text>
-              </Button>
             </View>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{startLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{watchLog()}</Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {`watch-open:${watchOpen()}`}
+            </Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{controlLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>{stopLog()}</Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
               {`sections:${resources.openSections().join(',')}`}
