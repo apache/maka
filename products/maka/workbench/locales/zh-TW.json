@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "未自動偵測到 Git Bash，請輸入 bash.exe 的路徑。",
   "Choose file…": "選擇檔案…",
   "This conversation format is not supported or the file is damaged.": "暫不支援該對話格式，或來源檔案已損壞。",
-  "This conversation source is currently unavailable.": "目前無法存取該對話來源。"
+  "This conversation source is currently unavailable.": "目前無法存取該對話來源。",
+  "Collapse task checklist": "收合任務清單",
+  "Expand task checklist": "展開任務清單",
+  "Hide task checklist": "隱藏任務清單",
+  "{completed}/{total} completed": "已完成 {completed}/{total}"
 }

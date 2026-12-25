@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "Não detectado automaticamente. Informe o caminho para bash.exe.",
   "Choose file…": "Escolher arquivo…",
   "This conversation format is not supported or the file is damaged.": "Este formato de conversa não é compatível ou o arquivo está danificado.",
-  "This conversation source is currently unavailable.": "Esta fonte de conversas está indisponível no momento."
+  "This conversation source is currently unavailable.": "Esta fonte de conversas está indisponível no momento.",
+  "Collapse task checklist": "Recolher lista de tarefas",
+  "Expand task checklist": "Expandir lista de tarefas",
+  "Hide task checklist": "Ocultar lista de tarefas",
+  "{completed}/{total} completed": "{completed}/{total} concluídas"
 }
