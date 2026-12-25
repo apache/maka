@@ -19,7 +19,7 @@
 
 import { cleanup, inputAction, signal, Text, View } from 'nsh';
 import { LoadingState } from './Loading';
-import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsEditor } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { useHost } from './host';
@@ -62,8 +62,7 @@ export function SessionSystemPrompt(props: {
   cleanup(() => {
     alive = false;
   });
-  const modal = useModalOpen(props.close);
-  const current = () => alive && props.current() && modal.open();
+  const current = () => alive && props.current();
   const form = () => {
     const value = state();
     return 'form' in value ? value.form : null;
@@ -117,7 +116,7 @@ export function SessionSystemPrompt(props: {
     state.set({ ...value, form: { ...value.form, draft: '' } });
   };
   const close = () => {
-    if (current() && !pending() && !composing()) modal.dismiss();
+    if (current() && !pending() && !composing()) props.close();
   };
   const save = async () => {
     const value = state();
@@ -130,7 +129,7 @@ export function SessionSystemPrompt(props: {
         session: { ...target, revision: value.form.revision },
         prompt: normalizePrompt(value.form.draft),
       });
-      if (current()) modal.dismiss();
+      if (current()) props.close();
     } catch (reason) {
       if (!current()) return;
       error.set(errorText(reason, 'Could not save session prompt.'));
@@ -142,13 +141,7 @@ export function SessionSystemPrompt(props: {
   };
   void load();
   return (
-    <ModalDialog
-      open={modal.open()}
-      size="editor"
-      height={800}
-      onCancel={close}
-      onClose={modal.onClose}
-    >
+    <ModalDialog size="editor" height={800} onCancel={close}>
       <View style={{ gap: 8 }}>
         <DialogHeader title={tr('Session prompt')} />
         <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
@@ -182,7 +175,7 @@ export function SessionSystemPrompt(props: {
             <SettingsButton
               label={tr('Clear')}
               tone="quiet"
-              disabled={!modal.open() || pending() || value().draft.length === 0}
+              disabled={pending() || value().draft.length === 0}
               accessibilityLabel={tr('Clear session prompt')}
               onPress={inputAction(clear, null)}
             />
@@ -192,7 +185,6 @@ export function SessionSystemPrompt(props: {
         <If when={state().kind === 'failed' || state().kind === 'conflict'}>
           <SettingsButton
             label={state().kind === 'conflict' ? tr('Reload (discard edits)') : tr('Retry')}
-            disabled={!modal.open()}
             onPress={() => void load()}
           />
         </If>
@@ -200,14 +192,14 @@ export function SessionSystemPrompt(props: {
           label={tr('Cancel')}
           accessibilityLabel={tr('Cancel session prompt')}
           tone="quiet"
-          disabled={!modal.open() || pending()}
+          disabled={pending()}
           onPress={close}
         />
         <SettingsButton
           label={state().kind === 'saving' ? tr('Saving…') : tr('Save')}
           accessibilityLabel={tr('Save session prompt')}
           tone="primary"
-          disabled={!modal.open() || state().kind !== 'editing' || !dirty()}
+          disabled={state().kind !== 'editing' || !dirty()}
           onPress={() => void save()}
         />
       </DialogFooter>

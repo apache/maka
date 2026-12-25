@@ -22,6 +22,7 @@ import {
   Clipboard,
   cleanup,
   effect,
+  Overlay,
   inputAction,
   keymap,
   openUrl,
@@ -31,7 +32,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import { TextView, type TextViewVisibleBlocksEvent } from 'nsh/base';
+import { Presence, TextView, type TextViewVisibleBlocksEvent } from 'nsh/base';
 import {
   buildDocxQuote,
   docxQuoteRanges,
@@ -51,7 +52,6 @@ import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import {
   ActionButton,
-  AnimatedOverlay,
   Button,
   bodyTextStyle,
   C,
@@ -62,6 +62,7 @@ import {
   fontWeights,
   isDark,
   lineWidth,
+  overlayMotionProps,
   radius,
   readingTextStyle,
   textTooltip,
@@ -327,17 +328,26 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
       </View>
     ),
     floating: () => (
-      <AnimatedOverlay
-        open={canOpen() && floatingBounds() != null}
-        anchor={floatingBounds()}
-        placement="top"
-        align="center"
-        offset={8}
-        margin={8}
-        onCancel={reset}
-      >
-        {button(true)}
-      </AnimatedOverlay>
+      <If when={canOpen() ? floatingBounds() : null}>
+        {(bounds) => {
+          const anim = overlayMotionProps('top', 'center');
+          return (
+            <Overlay
+              anchor={bounds()}
+              placement="top"
+              align="center"
+              offset={8}
+              margin={8}
+              onCancel={reset}
+              style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
+            >
+              <Presence when class={anim.class} startingClass={anim.startingClass}>
+                {button(true)}
+              </Presence>
+            </Overlay>
+          );
+        }}
+      </If>
     ),
   };
 }

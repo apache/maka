@@ -21,7 +21,7 @@ import { Text, View, platform, signal } from 'nsh';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
-import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { HeroMark } from './QuickBar';
 import { tr } from './locale';
 import { modalInputStyle } from './SettingsField';
@@ -348,16 +348,15 @@ export function ConnectComputer(props: {
     color: C.secondary,
   });
 
-  const modal = useModalOpen(props.close);
   const connect = async () => {
     const input = request();
-    if (!input || busy() || !modal.open()) return;
+    if (!input || busy()) return;
     busy.set(true);
     failure.set('');
     try {
       await props.connect(input);
       bearer.set('');
-      modal.dismiss();
+      props.close();
     } catch (reason) {
       failure.set(renderText(errorText(reason, 'Could not connect to the computer.')));
     } finally {
@@ -366,12 +365,10 @@ export function ConnectComputer(props: {
   };
   return (
     <ModalDialog
-      open={modal.open()}
       size="form"
       onCancel={() => {
-        if (!busy()) modal.dismiss();
+        if (!busy()) props.close();
       }}
-      onClose={modal.onClose}
     >
       <DialogHeader title={tr('Connect computer')} />
       <If when={props.sshAvailable}>
@@ -493,12 +490,7 @@ export function ConnectComputer(props: {
         </Text>
       </If>
       <DialogFooter>
-        <SettingsButton
-          label={tr('Cancel')}
-          tone="quiet"
-          disabled={busy()}
-          onPress={modal.dismiss}
-        />
+        <SettingsButton label={tr('Cancel')} tone="quiet" disabled={busy()} onPress={props.close} />
         <SettingsButton
           label={busy() ? tr('Connecting…') : tr('Connect computer')}
           tone="primary"

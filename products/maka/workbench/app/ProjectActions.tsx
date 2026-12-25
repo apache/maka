@@ -24,7 +24,7 @@ import type { AgentProject, AgentSession } from '../../../../packages/plugin-sdk
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import {
   listActiveGroupSessions,
   removeSidebarProject,
@@ -159,20 +159,19 @@ export function ProjectRenameDialog(props: {
     alive = false;
   });
 
-  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (!saving()) modal.dismiss();
+    if (!saving()) props.close();
   };
 
   const submit = async () => {
-    if (!alive || !modal.open() || saving() || props.blocked?.() || !name().trim()) return;
+    if (!alive || saving() || props.blocked?.() || !name().trim()) return;
     saving.set(true);
     error.set('');
     try {
       const updated = await renameProject(host, props.project, name());
       if (!alive) return;
       await props.renamed(updated);
-      if (alive) modal.dismiss();
+      if (alive) props.close();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not rename the project.'));
     } finally {
@@ -182,7 +181,7 @@ export function ProjectRenameDialog(props: {
   };
 
   return (
-    <ModalDialog open={modal.open()} size="form" onCancel={cancel} onClose={modal.onClose}>
+    <ModalDialog size="form" onCancel={cancel}>
       <DialogHeader title={tr('Rename project')} />
       <Input
         ref={(node) => {
@@ -254,15 +253,13 @@ export function ProjectRemoveDialog(props: {
     })();
   }
 
-  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (!removing()) modal.dismiss();
+    if (!removing()) props.close();
   };
 
   const confirm = async () => {
     const active = sessions();
-    if (!alive || !modal.open() || removing() || loading() || active === null || props.blocked?.())
-      return;
+    if (!alive || removing() || loading() || active === null || props.blocked?.()) return;
     removing.set(true);
     error.set('');
     const archivedSessions: string[] = [];
@@ -278,7 +275,7 @@ export function ProjectRemoveDialog(props: {
       });
       if (!alive) return;
       await props.removed(result);
-      if (alive) modal.dismiss();
+      if (alive) props.close();
     } catch (reason) {
       if (archivedSessions.length > 0 && alive) {
         // Drop confirmed archives before refreshing so retrying never replays stale revisions,
@@ -322,13 +319,11 @@ export function ProjectRemoveDialog(props: {
 
   return (
     <ModalDialog
-      open={modal.open()}
       size="alert"
       role="alertdialog"
       accessibilityLabel={title()}
       accessibilityDescription={detail()}
       onCancel={cancel}
-      onClose={modal.onClose}
     >
       <DialogHeader title={title()} detail={detail()} />
       <If when={renderText(error())}>

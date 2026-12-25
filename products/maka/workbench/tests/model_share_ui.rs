@@ -108,7 +108,7 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
     assert!(app.shows("Shared · All models"));
     assert!(!app.shows("Shared from Alice Mac"));
 
-    // Opening Update share link renders the themed URI input against dark C.background.
+    // Opening Update share link renders the themed URI input with dark settingsControlFill (C.raised).
     app.press("role:button[Update link]").unwrap();
     app.wait_for("text:Update share link").unwrap();
     let uri_style = app
@@ -116,7 +116,7 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
         .view_style("label:Share link")
         .unwrap()
         .expect("connect URI input style");
-    assert_eq!(uri_style.background_color, Some(0x1115_1dff));
+    assert_eq!(uri_style.background_color, Some(0x242a_37ff));
     app.press("role:button[Cancel]").unwrap();
     app.wait_for_gone("text:Update share link", Duration::from_secs(3))
         .unwrap();
@@ -131,7 +131,7 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
         .view_style("label:Note (optional)")
         .unwrap()
         .expect("note input style");
-    assert_eq!(note_style.background_color, Some(0x1115_1dff));
+    assert_eq!(note_style.background_color, Some(0x242a_37ff));
 
     // Choose models expands GPT-5; Hide models collapses it cleanly.
     app.press("role:button[Choose models]").unwrap();
@@ -149,7 +149,7 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
         .unwrap();
 
     // Selecting All external agents surfaces the explicit security warning callout.
-    app.press("role:button[All]").unwrap();
+    app.press("role:tab[All]").unwrap();
     app.wait_for(
         "text:External agents run on your computer using your signed-in CLI accounts and quotas.",
     )

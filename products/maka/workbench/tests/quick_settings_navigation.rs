@@ -427,6 +427,7 @@ fn external_deployment_toggle_closes_open_tool_settings_and_syncs_switch() {
     app.wait_for("text:disabled:").unwrap();
 
     app.press_key("down").unwrap();
+    app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Beta One").unwrap();
 
@@ -443,6 +444,7 @@ fn clicking_record_and_clear_shortcut_keeps_command_arrow_and_enter_navigation()
     let mut app = quick_settings_app();
     app.wait_for("text:Alpha").unwrap();
 
+    app.press_key("down").unwrap();
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Beta One").unwrap();
@@ -464,6 +466,9 @@ fn sub_plugin_page_keeps_arrows_and_enter_without_command_settings_hijack() {
     let mut app = quick_settings_app();
     app.wait_for("text:Alpha").unwrap();
 
+    app.press_key("enter").unwrap();
+    assert!(!app.shows("Alpha One"));
+    app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Alpha One").unwrap();
     app.wait_for("text:Alpha plugin preferences").unwrap();
@@ -502,6 +507,7 @@ fn empty_to_populated_tool_list_claims_focus_for_arrow_navigation() {
     app.press_key("f7").unwrap();
     app.wait_for("text:Alpha").unwrap();
 
+    app.press_key("down").unwrap();
     app.press_key("down").unwrap();
     app.press_key("enter").unwrap();
     app.wait_for("text:Beta One").unwrap();
