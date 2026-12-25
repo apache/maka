@@ -81,6 +81,26 @@ use uuid::Uuid;
 
 const MS_PER_DAY: u64 = 86_400_000;
 
+struct InterruptedCellSpec<'a> {
+    session: &'a str,
+    prompt: &'a str,
+    call: &'a str,
+    terminal: Terminal,
+    settlement: Option<ToolSettlement>,
+    queue_final_notice: bool,
+    at_ms: u64,
+}
+
+struct ExternalEffectSpec<'a> {
+    session: &'a str,
+    prompt: &'a str,
+    admitted: bool,
+    terminal: Terminal,
+    with_unknown_blocker: bool,
+    close_task: bool,
+    at_ms: u64,
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: Arc<RootStore>,
@@ -1126,16 +1146,16 @@ impl Fixture {
         )
     }
 
-    async fn append_interrupted_cell_run(
-        &self,
-        session: &str,
-        prompt: &str,
-        call: &str,
-        terminal: Terminal,
-        settlement: Option<ToolSettlement>,
-        queue_final_notice: bool,
-        at_ms: u64,
-    ) -> RunId {
+    async fn append_interrupted_cell_run(&self, spec: InterruptedCellSpec<'_>) -> RunId {
+        let InterruptedCellSpec {
+            session,
+            prompt,
+            call,
+            terminal,
+            settlement,
+            queue_final_notice,
+            at_ms,
+        } = spec;
         let (run, head, claim) = self.admit_message(session, prompt, at_ms).await;
         let (link, tool, mut changes, mut contents) = self.prepare_tool(run, call, "exec", at_ms);
         let owner = CellOwner::Agent {
@@ -1340,15 +1360,15 @@ async fn interrupted_cell_fork_allows_settled_cancelled_or_failed_runs_and_block
             .await;
         let prompt = format!("Settled interrupted cell ({suffix})");
         let run = fx
-            .append_interrupted_cell_run(
-                &settled_src,
-                &prompt,
-                &format!("call-settled-{suffix}"),
-                terminal.clone(),
-                Some(ToolSettlement::Returned),
-                true,
-                t0 + 100,
-            )
+            .append_interrupted_cell_run(InterruptedCellSpec {
+                session: &settled_src,
+                prompt: &prompt,
+                call: &format!("call-settled-{suffix}"),
+                terminal: terminal.clone(),
+                settlement: Some(ToolSettlement::Returned),
+                queue_final_notice: true,
+                at_ms: t0 + 100,
+            })
             .await;
 
         let settled_history = fx.history(&settled_src);
@@ -1385,15 +1405,15 @@ async fn interrupted_cell_fork_allows_settled_cancelled_or_failed_runs_and_block
             let blocked_rev = fx
                 .create_session(&blocked_src, "Blocked Source", t0 + 2_000)
                 .await;
-            fx.append_interrupted_cell_run(
-                &blocked_src,
-                &format!("Unsettled cell ({suffix}, {label})"),
-                &format!("call-{label}-{suffix}"),
-                terminal.clone(),
+            fx.append_interrupted_cell_run(InterruptedCellSpec {
+                session: &blocked_src,
+                prompt: &format!("Unsettled cell ({suffix}, {label})"),
+                call: &format!("call-{label}-{suffix}"),
+                terminal: terminal.clone(),
                 settlement,
-                false,
-                t0 + 2_100,
-            )
+                queue_final_notice: false,
+                at_ms: t0 + 2_100,
+            })
             .await;
 
             let blocked_history = fx.history(&blocked_src);
@@ -1508,14 +1528,17 @@ impl Fixture {
 
     async fn append_external_effect_run(
         &self,
-        session: &str,
-        prompt: &str,
-        admitted: bool,
-        terminal: Terminal,
-        with_unknown_blocker: bool,
-        close_task: bool,
-        at_ms: u64,
+        spec: ExternalEffectSpec<'_>,
     ) -> (RunId, ExternalEffectKey) {
+        let ExternalEffectSpec {
+            session,
+            prompt,
+            admitted,
+            terminal,
+            with_unknown_blocker,
+            close_task,
+            at_ms,
+        } = spec;
         let (run, turn_id, head, claim) = self.admit_external_run(session, prompt, at_ms).await;
         let task = ExternalTaskId::new();
         let operation = Uuid::new_v4();
@@ -1679,15 +1702,15 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
     let _side_rev = fx.create_session(side, "Side Question", t0 + 1_000).await;
 
     let (interrupted_run, unadmitted_key) = fx
-        .append_external_effect_run(
-            src,
-            "Interrupted turn",
-            false,
-            Terminal::Cancelled,
-            false,
-            true,
-            t0 + 100,
-        )
+        .append_external_effect_run(ExternalEffectSpec {
+            session: src,
+            prompt: "Interrupted turn",
+            admitted: false,
+            terminal: Terminal::Cancelled,
+            with_unknown_blocker: false,
+            close_task: true,
+            at_ms: t0 + 100,
+        })
         .await;
     let row = fx
         .root
@@ -1760,15 +1783,15 @@ async fn unadmitted_prepared_external_effect_allows_quiescence_and_side_fork_whi
         .create_session(blocked, "Admitted Unsettled Source", t0 + 4_000)
         .await;
     let (blocked_run, admitted_key) = fx
-        .append_external_effect_run(
-            blocked,
-            "Admitted unsettled turn",
-            true,
-            Terminal::Cancelled,
-            false,
-            true,
-            t0 + 4_100,
-        )
+        .append_external_effect_run(ExternalEffectSpec {
+            session: blocked,
+            prompt: "Admitted unsettled turn",
+            admitted: true,
+            terminal: Terminal::Cancelled,
+            with_unknown_blocker: false,
+            close_task: true,
+            at_ms: t0 + 4_100,
+        })
         .await;
     let blocked_row = fx
         .root
@@ -1928,15 +1951,15 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
     fx.create_session(unadmitted_session, "Historical Unadmitted Blocker", t0)
         .await;
     let (unadmitted_run, _) = fx
-        .append_external_effect_run(
-            unadmitted_session,
-            "failed with blocker",
-            false,
-            Terminal::Failed,
-            true,
-            true,
-            t0 + 100,
-        )
+        .append_external_effect_run(ExternalEffectSpec {
+            session: unadmitted_session,
+            prompt: "failed with blocker",
+            admitted: false,
+            terminal: Terminal::Failed,
+            with_unknown_blocker: true,
+            close_task: true,
+            at_ms: t0 + 100,
+        })
         .await;
     let unadmitted_view = fx.store.frontier(unadmitted_run).await.unwrap();
     assert!(!unadmitted_view.blocks_followup());
@@ -1953,15 +1976,15 @@ async fn historical_external_effect_unknown_blocker_unblocks_unadmitted_and_bloc
     fx.create_session(admitted_session, "Historical Admitted Blocker", t0 + 2_000)
         .await;
     let (admitted_run, _) = fx
-        .append_external_effect_run(
-            admitted_session,
-            "failed with blocker",
-            true,
-            Terminal::Failed,
-            true,
-            true,
-            t0 + 2_100,
-        )
+        .append_external_effect_run(ExternalEffectSpec {
+            session: admitted_session,
+            prompt: "failed with blocker",
+            admitted: true,
+            terminal: Terminal::Failed,
+            with_unknown_blocker: true,
+            close_task: true,
+            at_ms: t0 + 2_100,
+        })
         .await;
     let admitted_view = fx.store.frontier(admitted_run).await.unwrap();
     assert!(admitted_view.blocks_followup());
@@ -2041,15 +2064,15 @@ async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_an
     let _dst_rev = fx.create_session(dst, "Forked Target", t0 + 500).await;
 
     let (failed_run, _) = fx
-        .append_external_effect_run(
-            src,
-            "legacy_unclosed_unadmitted_prompt",
-            false,
-            Terminal::Failed,
-            true,
-            false,
-            t0 + 100,
-        )
+        .append_external_effect_run(ExternalEffectSpec {
+            session: src,
+            prompt: "legacy_unclosed_unadmitted_prompt",
+            admitted: false,
+            terminal: Terminal::Failed,
+            with_unknown_blocker: true,
+            close_task: false,
+            at_ms: t0 + 100,
+        })
         .await;
 
     let frontier = fx.store.frontier(failed_run).await.unwrap();
@@ -2108,15 +2131,15 @@ async fn historical_unclosed_failed_run_with_unadmitted_blocker_replays_reads_an
         .create_session(blocked, "Historical Unclosed Admitted Source", t0 + 3_000)
         .await;
     let (blocked_run, _) = fx
-        .append_external_effect_run(
-            blocked,
-            "legacy_unclosed_admitted_prompt",
-            true,
-            Terminal::Failed,
-            true,
-            false,
-            t0 + 3_100,
-        )
+        .append_external_effect_run(ExternalEffectSpec {
+            session: blocked,
+            prompt: "legacy_unclosed_admitted_prompt",
+            admitted: true,
+            terminal: Terminal::Failed,
+            with_unknown_blocker: true,
+            close_task: false,
+            at_ms: t0 + 3_100,
+        })
         .await;
     let blocked_frontier = fx.store.frontier(blocked_run).await.unwrap();
     assert_eq!(blocked_frontier.terminal, Some(Terminal::Failed));

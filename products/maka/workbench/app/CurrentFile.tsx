@@ -28,7 +28,6 @@ import {
   type InputRef,
   inputAction,
   keymap,
-  Overlay,
   platform,
   Scroll,
   signal,
@@ -85,6 +84,7 @@ import {
   type UiText,
 } from './text';
 import {
+  AnimatedOverlay,
   Button,
   bodyTextStyle,
   C,
@@ -1482,6 +1482,12 @@ function SourceEditorView(props: {
   const selections = signal<EditorSelection[]>([]);
   const flashRange = signal<EditorRange | null>(null);
   const hoverCard = signal<HoverCardState | null>(null);
+  const lastHover = signal<HoverCardState | null>(null);
+  effect(() => {
+    const current = hoverCard();
+    if (current !== null) lastHover.set(current);
+  });
+  const shownHover = () => hoverCard() ?? lastHover();
   const draftNote = signal<FileDraftNote | null>(null);
 
   let editorRef: EditorRef | undefined;
@@ -2257,16 +2263,20 @@ function SourceEditorView(props: {
         </ContextMenu>
       </If>
 
-      <If when={hoverCard() !== null && props.navigation !== undefined}>
-        <Overlay
-          anchor={hoverCard()!.anchor}
-          placement="top"
-          align="start"
-          offset={6}
-          margin={8}
-          onPressOutside={() => hoverCard.set(null)}
-          onCancel={() => hoverCard.set(null)}
-        >
+      <AnimatedOverlay
+        open={hoverCard() !== null && props.navigation !== undefined}
+        anchor={shownHover()?.anchor}
+        placement="top"
+        align="start"
+        offset={6}
+        margin={8}
+        onPressOutside={() => hoverCard.set(null)}
+        onCancel={() => hoverCard.set(null)}
+        onClosed={() => {
+          if (hoverCard() === null) lastHover.set(null);
+        }}
+      >
+        <If when={shownHover() !== null && props.navigation !== undefined}>
           <View
             onMouseEnter={() => {
               pointerInHover = true;
@@ -2286,7 +2296,7 @@ function SourceEditorView(props: {
           >
             <Scroll style={{ maxHeight: 180 }}>
               <TextView
-                markdown={hoverCard()!.markdown}
+                markdown={shownHover()!.markdown}
                 contextMenu={textViewLinkContextMenu({ canOpen: false })}
                 onContextMenuSelect={(event) => handleTextViewLinkContextMenuSelect(event)}
                 styles={{
@@ -2308,11 +2318,11 @@ function SourceEditorView(props: {
               }}
             >
               <Text style={{ ...captionTextStyle, flex: 1, color: C.muted }}>
-                {hoverCard()!.backendLabel}
+                {shownHover()!.backendLabel}
               </Text>
               <Button
                 onPress={() => {
-                  const pos = hoverCard()!.position;
+                  const pos = shownHover()!.position;
                   hoverCard.set(null);
                   void props.navigation!.goToDefinition(pos);
                 }}
@@ -2333,7 +2343,7 @@ function SourceEditorView(props: {
               </Button>
               <Button
                 onPress={() => {
-                  const pos = hoverCard()!.position;
+                  const pos = shownHover()!.position;
                   hoverCard.set(null);
                   void props.navigation!.findReferences(pos);
                 }}
@@ -2354,8 +2364,8 @@ function SourceEditorView(props: {
               </Button>
             </View>
           </View>
-        </Overlay>
-      </If>
+        </If>
+      </AnimatedOverlay>
     </View>
   );
 }

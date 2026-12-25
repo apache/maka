@@ -7095,17 +7095,6 @@ pub(crate) fn clear_selected() {
     }
 }
 
-pub(crate) fn clear_surface(surface: &crate::surface::Surface) {
-    let selected = SELECTED.with_borrow(|s| {
-        s.as_ref()
-            .filter(|(key, _)| *key == surface.key())
-            .map(|(_, v)| v.clone())
-    });
-    if let Some(view) = selected {
-        select(surface.key(), &view, None);
-    }
-}
-
 /// Drops any TLS selection owned by `surface_key` when that surface stops or
 /// drops so a removed text view (and its cached D2D shadow effect) cannot
 /// outlive its surface.

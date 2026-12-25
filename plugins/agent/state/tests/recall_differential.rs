@@ -3230,7 +3230,8 @@ async fn v108_repack_reclaims_zombie_blocks_from_legacy_v107_databases() {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let zombie_candidates: Vec<(i64, String, i64, i64, Option<i64>, Vec<u8>)> = c
+        type ZombieCandidateRow = (i64, String, i64, i64, Option<i64>, Vec<u8>);
+        let zombie_candidates: Vec<ZombieCandidateRow> = c
             .prepare(
                 r#"SELECT b.id, b.run, b.tag, b.encoding, b.logical_bytes, b.payload
                    FROM agent_recall_blocks b

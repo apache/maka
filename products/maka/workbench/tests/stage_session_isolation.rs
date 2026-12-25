@@ -706,7 +706,13 @@ fn pdf_asks_in_the_preview_dialog_and_keeps_the_quote_when_redocked() {
     app.set_viewport(Size::new(px(720.), px(900.))).unwrap();
     app.press("role:button[Open PDF in Workbench]").unwrap();
     pdf_bridge::ready(&mut app);
-    pdf_bridge::post(&mut app, pdf_bridge::selection(1, 1, 2));
+    let range = serde_json::json!({
+        "start": {"run": 12, "offset": 0, "left": "22.41%", "top": "63.33%"},
+        "end": {"run": 12, "offset": 22, "left": "22.41%", "top": "63.33%"}
+    });
+    let mut selection = pdf_bridge::selection(1, 1, 2);
+    selection["range"] = range.clone();
+    pdf_bridge::post(&mut app, selection);
     app.press("role:button[Ask about selected text in shared.pdf · Page 2]")
         .unwrap();
     app.type_text("label:Ask about this text…", "Keep this")
@@ -724,8 +730,13 @@ fn pdf_asks_in_the_preview_dialog_and_keeps_the_quote_when_redocked() {
         app.wait_for("text:Quoted · shared.pdf · Page 2").unwrap();
         app.wait_for("text:Keep this").unwrap();
     }
+    app.clear_commands();
     app.press("role:button[Add to draft]").unwrap();
     app.wait_for("text:session-a:shared.pdf · Page 2").unwrap();
+    pdf_bridge::wait_command(
+        &mut app,
+        serde_json::json!({"type":"release","docId":1,"seq":1}),
+    );
 }
 
 #[test]

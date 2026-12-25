@@ -230,7 +230,7 @@ mod tests {
             Some("maka://model/test-ticket".into()),
         )
         .expect("connectModelShare with ticket should succeed");
-        assert!(attached.get("secret").is_none());
+        assert!(!attached.contains_key("secret"));
         let resource = attached.get("ticket").expect("ticket attachment present");
         assert_eq!(
             resource.read(0..resource.bytes()).unwrap(),

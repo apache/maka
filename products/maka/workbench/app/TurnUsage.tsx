@@ -45,7 +45,7 @@ import {
   quietFocusStyle,
   radius,
 } from './ui';
-import { DialogClose, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
 
 type Reading =
   | { kind: 'loading'; checked: number }
@@ -321,20 +321,19 @@ export function TurnUsage(props: {
   const showReportedCard = () =>
     reportedRows().length > 0 &&
     (!!props.reported || reading().kind !== 'ready' || attempts().length === 0);
+  const modal = useModalOpen(props.close);
   return (
     <ModalDialog
+      open={modal.open()}
       size="form"
       dismissOnBackdrop
-      onCancel={props.close}
-      style={{
-        padding: platform.idiom === 'terminal' ? 8 : 16,
-        gap: platform.idiom === 'terminal' ? 8 : 10,
-        borderRadius: radius(16),
-      }}
+      onCancel={modal.dismiss}
+      onClose={modal.onClose}
+      style={platform.idiom === 'terminal' ? { padding: 8, gap: 8 } : undefined}
     >
       <DialogHeader
         title={props.reported ? tr('Turn usage') : tr('Main model usage')}
-        trailing={<DialogClose onPress={props.close} />}
+        trailing={<DialogClose onPress={modal.dismiss} />}
       />
       <Scroll style={{ flexShrink: 1, minHeight: 0 }}>
         <View style={{ gap: 8 }}>

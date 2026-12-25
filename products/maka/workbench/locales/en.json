@@ -5030,6 +5030,10 @@
   "Choose file…": "Choose file…",
   "This conversation format is not supported or the file is damaged.": "This conversation format is not supported or the file is damaged.",
   "This conversation source is currently unavailable.": "This conversation source is currently unavailable.",
+  "Collapse task checklist": "Collapse task checklist",
+  "Expand task checklist": "Expand task checklist",
+  "Hide task checklist": "Hide task checklist",
+  "{completed}/{total} completed": "{completed}/{total} completed",
   "3 days": "3 days",
   "Auto-dismiss pending choices": "Auto-dismiss pending choices",
   "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Automatically close unanswered Baka choice cards after this period without waking Baka."

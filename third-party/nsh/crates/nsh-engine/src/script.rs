@@ -47,6 +47,7 @@ pub(crate) struct SystemConfig {
     /// come near (`EngineConfig::content_culling`).
     #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) lazy_rows: bool,
+    #[cfg(feature = "js-core")]
     pub(crate) embedded: bool,
 }
 
@@ -853,10 +854,11 @@ mod imp {
         }
 
         pub(crate) fn notify_ready(&self) {
-            if self.loaded_ok && self.host.fatal().is_none() {
-                if let Some(cb) = self.on_ready.borrow_mut().take() {
-                    cb();
-                }
+            if self.loaded_ok
+                && self.host.fatal().is_none()
+                && let Some(cb) = self.on_ready.borrow_mut().take()
+            {
+                cb();
             }
         }
 

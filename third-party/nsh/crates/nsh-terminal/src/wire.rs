@@ -63,7 +63,7 @@ pub(crate) fn png_region(rgba: &[u8], width: u32, height: u32, opaque: bool) -> 
             .and_then(|n| n.checked_mul(3))
             .ok_or_else(|| anyhow::anyhow!("terminal RGB size overflow"))?;
         rgb.try_reserve_exact(rgb_len)?;
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             rgb.extend_from_slice(&px[..3]);
         }
         PngEncoder::new_with_quality(&mut output, CompressionType::Fast, FilterType::Sub)

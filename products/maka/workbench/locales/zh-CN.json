@@ -5030,6 +5030,10 @@
   "Choose file…": "选择文件…",
   "This conversation format is not supported or the file is damaged.": "暂不支持该对话格式，或源文件已损坏。",
   "This conversation source is currently unavailable.": "当前无法访问该对话来源。",
+  "Collapse task checklist": "收起任务清单",
+  "Expand task checklist": "展开任务清单",
+  "Hide task checklist": "隐藏任务清单",
+  "{completed}/{total} completed": "已完成 {completed}/{total}",
   "3 days": "3 天",
   "Auto-dismiss pending choices": "自动关闭未处理选择",
   "Automatically close unanswered Baka choice cards after this period without waking Baka.": "超过该时间未处理的 Baka 选择卡将自动关闭，不会唤醒 Baka。"

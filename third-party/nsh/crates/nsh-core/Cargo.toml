@@ -153,7 +153,7 @@ nsh-updater = { workspace = true, optional = true }
 # initializes it over JNI (nsh-platform-android).
 rustls-platform-verifier = { workspace = true, optional = true }
 
-[target.'cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 # `process`'s children on Windows: their jobs (`runtime/process.rs`); the

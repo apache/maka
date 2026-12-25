@@ -550,7 +550,7 @@ fn match_explicit_option_token<'a>(
 }
 
 fn is_numeric_selector_token(token: &str) -> bool {
-    let normalized = token.replace('、', ",").replace('，', ",");
+    let normalized = token.replace(['、', '，'], ",");
     let parts: Vec<&str> = normalized.split(',').collect();
     !parts.is_empty()
         && parts.iter().all(|part| {
@@ -560,7 +560,7 @@ fn is_numeric_selector_token(token: &str) -> bool {
 }
 
 fn parse_option_list_token(prompt: &BotChoicePrompt, token: &str) -> Option<Vec<String>> {
-    let normalized = token.replace('、', ",").replace('，', ",");
+    let normalized = token.replace(['、', '，'], ",");
     let parts: Vec<&str> = normalized.split(',').collect();
     if parts.is_empty() || parts.iter().any(|part| part.trim().is_empty()) {
         return None;
@@ -613,7 +613,7 @@ pub(in crate::owner) fn parse_bot_choice_im_selection(
     }
 
     // 2. Full comma-separated list of explicit option numbers/ids (allowing spaces like "1, 2").
-    let comma_compact = trimmed.replace('、', ",").replace('，', ",");
+    let comma_compact = trimmed.replace(['、', '，'], ",");
     if comma_compact.contains(',') {
         if let Some(ids) = parse_option_list_token(prompt, &comma_compact) {
             if matches!(prompt.mode, BotChoiceMode::Single) && ids.len() > 1 {
@@ -776,9 +776,11 @@ pub(in crate::owner) fn format_bot_choice_im_invalid(
 
 /// Per-(session, sequence) weak mutex map serializing concurrent choice submissions
 /// without retaining entries once in-flight calls finish.
+type BotChoiceGuardMap = HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
 pub(super) struct BotChoiceLocks {
-    guards: StdMutex<HashMap<(String, u64), StdWeak<tokio::sync::Mutex<()>>>>,
+    guards: StdMutex<BotChoiceGuardMap>,
 }
 
 impl BotChoiceLocks {

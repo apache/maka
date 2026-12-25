@@ -18,6 +18,7 @@
  */
 
 mod interactive;
+mod spec_fallback;
 
 pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
 
@@ -60,6 +61,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const BRIDGE_FALLBACK_POLL: Duration = Duration::from_secs(5);
+
+struct BotChoiceReply<'a> {
+    session_id: &'a str,
+    sequence: u64,
+    choice_id: &'a str,
+    selected_option_ids: &'a [String],
+    note: Option<&'a str>,
+    inbox_operation_id: Uuid,
+}
 
 fn derive_upload_operation_id(inbox_operation_id: Uuid, index: usize) -> Uuid {
     let mut hasher = Sha256::new();
@@ -990,9 +1000,10 @@ impl Owner {
                 }
             }
         }
+        let channel_text = spec_fallback::format_channel_text(&chunk.text);
         let body = super::bot::combine_bot_message_text_and_choices(
             chunk.sequence,
-            &chunk.text,
+            &channel_text,
             chunk.choices.as_ref(),
         );
         let text = combine_text_and_notes(&body, &degraded_notes);
@@ -1676,8 +1687,8 @@ impl Owner {
                     if !stored.archived
                         && stored.configuration.parent_session_id.as_deref() == Some(bot.as_str())
                     {
-                        let title = (!stored.configuration.title.trim().is_empty())
-                            .then(|| stored.configuration.title);
+                        let raw_title = stored.configuration.title;
+                        let title = (!raw_title.trim().is_empty()).then_some(raw_title);
                         worker_titles.insert(worker, title);
                     }
                 }
@@ -1956,14 +1967,17 @@ impl Owner {
 
     async fn channel_respond_bot_choice(
         &self,
-        session_id: &str,
-        sequence: u64,
-        choice_id: &str,
-        selected_option_ids: &[String],
-        note: Option<&str>,
-        inbox_operation_id: Uuid,
+        reply: BotChoiceReply<'_>,
         stop: &CancellationToken,
     ) -> Result<crate::contract::BotChoiceRespondResult, BackendError> {
+        let BotChoiceReply {
+            session_id,
+            sequence,
+            choice_id,
+            selected_option_ids,
+            note,
+            inbox_operation_id,
+        } = reply;
         let mut payload = json!({
             "sessionId": session_id,
             "sequence": sequence,
@@ -2273,12 +2287,14 @@ impl Owner {
                                         };
                                         match self
                                             .channel_respond_bot_choice(
-                                                &bot_session,
-                                                cmd.sequence,
-                                                &prompt.id,
-                                                &selected_option_ids,
-                                                note.as_deref(),
-                                                pending.operation_id,
+                                                BotChoiceReply {
+                                                    session_id: &bot_session,
+                                                    sequence: cmd.sequence,
+                                                    choice_id: &prompt.id,
+                                                    selected_option_ids: &selected_option_ids,
+                                                    note: note.as_deref(),
+                                                    inbox_operation_id: pending.operation_id,
+                                                },
                                                 stop,
                                             )
                                             .await
@@ -3121,7 +3137,14 @@ mod tests {
         if latest.contains("need approval") {
             return tool_call(format!("confirm-single-{n}"), "SessionList", json!({}));
         }
-        for title in ["alpha", "beta", "steered", "clean", "choice_proactive"] {
+        for title in [
+            "alpha",
+            "beta",
+            "steered",
+            "clean",
+            "choice_proactive",
+            "spec_proactive",
+        ] {
             if latest.contains(&format!("compute worker {title}")) {
                 return TurnPlan::text(format!("worker {title} computed"))
                     .with_usage(Usage::new(24, 8))
@@ -3262,6 +3285,20 @@ mod tests {
                 script.hold().await;
                 return tool_call(format!("list-step1-{n}"), "SessionList", json!({}));
             }
+            if latest.contains("worker spec_proactive computed") {
+                let text = concat!(
+                    "定时任务报告：\n\n",
+                    "```spec\n",
+                    "{\"op\":\"add\",\"path\":\"/root\",\"value\":\"tabs\"}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/tabs\",\"value\":{\"type\":\"Tabs\",\"props\":{\"defaultValue\":\"summary\",\"tabs\":[{\"label\":\"摘要\",\"value\":\"summary\"},{\"label\":\"进度\",\"value\":\"progress\"}]},\"children\":[\"t_sum\",\"t_prog\"]}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/t_sum\",\"value\":{\"type\":\"TabContent\",\"props\":{\"value\":\"summary\"},\"children\":[\"sum_txt\"]}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/sum_txt\",\"value\":{\"type\":\"Text\",\"props\":{\"text\":\"全部批处理任务已完成\"}}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/t_prog\",\"value\":{\"type\":\"TabContent\",\"props\":{\"value\":\"progress\"},\"children\":[\"bar\"]}}\n",
+                    "{\"op\":\"add\",\"path\":\"/elements/bar\",\"value\":{\"type\":\"ProgressBar\",\"props\":{\"label\":\"归档进度\",\"progress\":8,\"total\":10}}}\n",
+                    "```"
+                );
+                return send_user(n, "proactive-spec", &[text]);
+            }
             if latest.contains("worker choice_proactive computed") {
                 return tool_call(
                     format!("send-proactive-choice-{n}"),
@@ -3306,6 +3343,46 @@ mod tests {
                         "text": "echoed media back",
                         "attachments": [att_ref],
                     }],
+                }),
+            );
+        }
+        if latest.contains("send spec dashboard") {
+            let text = concat!(
+                "集群巡检完成：\n\n",
+                "```spec\n",
+                "{\"op\":\"add\",\"path\":\"/root\",\"value\":\"dash\"}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/dash\",\"value\":{\"type\":\"Stack\",\"children\":[\"grid\",\"card\",\"tbl\"]}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/grid\",\"value\":{\"type\":\"Grid\",\"props\":{\"columns\":2},\"children\":[\"m1\",\"m2\"]}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/m1\",\"value\":{\"type\":\"Metric\",\"props\":{\"label\":\"活跃会话\",\"value\":{\"$state\":\"/sessions\"},\"change\":\"+12%\",\"trend\":\"up\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/m2\",\"value\":{\"type\":\"Metric\",\"props\":{\"label\":\"P95 延迟\",\"value\":\"42 ms\",\"trend\":\"down\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/card\",\"value\":{\"type\":\"Card\",\"props\":{\"title\":\"核心服务\"},\"children\":[\"st1\",\"st2\"]}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/st1\",\"value\":{\"type\":\"StatusLine\",\"props\":{\"label\":\"Gateway\",\"status\":\"success\",\"detail\":\"OK\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/st2\",\"value\":{\"type\":\"StatusLine\",\"props\":{\"label\":\"Worker\",\"status\":\"warning\",\"detail\":\"42 queued\"}}}\n",
+                "{\"op\":\"add\",\"path\":\"/elements/tbl\",\"value\":{\"type\":\"Table\",\"props\":{\"columns\":[\"Node\",\"State\"],\"rows\":[[\"us-1\",\"Ready\"],[\"ap-1\",\"Warm\"]]}}}\n",
+                "{\"op\":\"add\",\"path\":\"/state/sessions\",\"value\":128}\n",
+                "```\n\n",
+                "```json\n",
+                "{\"raw\": true}\n",
+                "```"
+            );
+            return tool_call(
+                format!("send-spec-dashboard-{n}"),
+                "SendUser",
+                json!({
+                    "messageId": format!("spec-dash-{n}"),
+                    "messages": [{
+                        "text": text,
+                        "choices": {
+                            "id": "dash_action",
+                            "prompt": "Scale worker pool?",
+                            "mode": "single",
+                            "allowOther": false,
+                            "options": [
+                                { "id": "scale", "label": "Scale to 4" },
+                                { "id": "keep", "label": "Keep current" }
+                            ]
+                        }
+                    }]
                 }),
             );
         }
@@ -8468,7 +8545,109 @@ mod tests {
             json!({ "sessionId": bot, "after": 0, "limit": 0 }),
         )
         .await;
-        assert!(outbox["openChoices"].as_array().map_or(true, Vec::is_empty));
+        assert!(outbox["openChoices"].as_array().is_none_or(Vec::is_empty));
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_channel_bridge_degrades_spec_blocks_for_channels_without_mutating_bot_outbox()
+     {
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let _ = script.backend.set(h.backend.clone());
+        let (host, services) = h.open_host().await;
+        let bot = open_bot(&services).await;
+        let (ch, generation) = h.add_account().await;
+        h.pair(ch, "im", PairingDecision::Approved, Some(true))
+            .await;
+
+        // 1. Reply path: composite spec dashboard + verbatim json fence + inline choice card
+        let seq = h
+            .accepted(ch, generation, "im", "send spec dashboard", "tok-spec-1")
+            .await;
+        let items = h.wait_completed(ch, generation, &[seq]).await;
+        assert_eq!(items.len(), 1);
+        let channel_text = &items[0].text;
+        assert!(channel_text.contains("集群巡检完成："), "{channel_text}");
+        assert!(!channel_text.contains("```spec"), "{channel_text}");
+        assert!(!channel_text.contains("\"op\":\"add\""), "{channel_text}");
+        assert!(
+            channel_text.contains("- 活跃会话: 128 (+12% ↑)"),
+            "{channel_text}"
+        );
+        assert!(
+            channel_text.contains("- P95 延迟: 42 ms (↓)"),
+            "{channel_text}"
+        );
+        assert!(channel_text.contains("[核心服务]"), "{channel_text}");
+        assert!(channel_text.contains("✓ Gateway: OK"), "{channel_text}");
+        assert!(
+            channel_text.contains("⚠ Worker: 42 queued"),
+            "{channel_text}"
+        );
+        assert!(
+            channel_text
+                .contains("| Node | State |\n| --- | --- |\n| us-1 | Ready |\n| ap-1 | Warm |"),
+            "{channel_text}"
+        );
+        assert!(
+            channel_text.contains("```json\n{\"raw\": true}\n```"),
+            "non-spec fenced block must remain verbatim: {channel_text}"
+        );
+        assert!(
+            channel_text.contains("[Decision D1 / dash_action] Scale worker pool? (Single choice)"),
+            "{channel_text}"
+        );
+        h.ack(ch, generation, items[0].id, None).await;
+        h.ack_feedback(ch, generation, seq).await;
+
+        // 2. Proactive push path: Tabs + TabContent + ProgressBar degraded cleanly
+        h.send(&services, &bot, "spawn worker spec_proactive").await;
+        let pushed = h
+            .wait_pull(ch, generation, |items, _| !items.is_empty())
+            .await;
+        assert_eq!(pushed.len(), 1, "{pushed:?}");
+        assert_eq!(pushed[0].inbox_sequence, None);
+        let proactive_text = &pushed[0].text;
+        assert!(
+            proactive_text.contains("定时任务报告："),
+            "{proactive_text}"
+        );
+        assert!(!proactive_text.contains("```spec"), "{proactive_text}");
+        assert!(
+            !proactive_text.contains("\"op\":\"add\""),
+            "{proactive_text}"
+        );
+        assert!(
+            proactive_text.contains("### 摘要\n全部批处理任务已完成"),
+            "{proactive_text}"
+        );
+        assert!(
+            proactive_text.contains("### 进度\n归档进度: [████████░░] 80% (8/10)"),
+            "{proactive_text}"
+        );
+
+        // 3. Native Bot outbox (used by Desktop / TUI) retains the untouched original spec blocks
+        let outbox = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 20 }),
+        )
+        .await;
+        let messages = outbox["messages"]
+            .as_array()
+            .expect("botOutbox messages array");
+        assert!(
+            messages.iter().any(|m| {
+                m["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("```spec") && t.contains("\"op\":\"add\""))
+            }),
+            "native Bot outbox must keep raw spec block untouched: {outbox}"
+        );
 
         retire(&host).await;
         h.finish(mock).await;

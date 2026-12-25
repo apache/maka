@@ -593,7 +593,7 @@ fn message_row_historical_zero_animation_and_live_entrance() {
         let mut map = sink.lock().unwrap();
         for item in &batch.items {
             if let nsh_core::MountItem::AnimationBindings { id, bindings } = item {
-                map.insert(*id, bindings.iter().map(|(prop, _)| prop.clone()).collect());
+                map.insert(*id, bindings.iter().map(|(prop, _)| *prop).collect());
             }
         }
     });
