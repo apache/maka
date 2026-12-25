@@ -1627,6 +1627,77 @@ impl Owner {
             .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
     }
 
+    pub(in crate::owner) async fn room_triggered(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
+        let mut pending = vec![run];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run) {
+                continue;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(run)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            match view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    pending.push(source)
+                }
+                Trigger::Message { .. } => {
+                    if let RunInput::Message {
+                        source_messages, ..
+                    } = self
+                        .run_content(run, &view.spec.input)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        for source in source_messages {
+                            match source.message.origin {
+                                Some(
+                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
+                                ) => return Ok(true),
+                                Some(MessageOrigin::Session { execution, .. }) => {
+                                    pending.push(execution.run_id)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    async fn source_is_proactive_origin(
+        &self,
+        origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::message::MessageOrigin;
+        if let Some(
+            MessageOrigin::BotWorker { session_id }
+            | MessageOrigin::SessionCompletion { session_id, .. },
+        ) = origin
+            && let Some(run) = self
+                .durable
+                .latest_run(session_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            && self.room_triggered(run).await?
+        {
+            return Ok(false);
+        }
+        Ok(is_proactive_message_origin(origin))
+    }
+
     pub(super) async fn is_proactive_bot_run(
         &self,
         run: maka_agent_facts::durable::RunId,
@@ -1661,9 +1732,19 @@ impl Owner {
                     let admitted = match &input {
                         RunInput::Message {
                             source_messages, ..
-                        } if !source_messages.is_empty() => source_messages.iter().all(|source| {
-                            is_proactive_message_origin(source.message.origin.as_ref())
-                        }),
+                        } if !source_messages.is_empty() => {
+                            let mut proactive = true;
+                            for source in source_messages {
+                                if !self
+                                    .source_is_proactive_origin(source.message.origin.as_ref())
+                                    .await?
+                                {
+                                    proactive = false;
+                                    break;
+                                }
+                            }
+                            proactive
+                        }
                         _ => rooted,
                     };
                     if !admitted {
@@ -1710,7 +1791,10 @@ impl Owner {
                     .run_content(run, steering_ref)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
@@ -1733,7 +1817,10 @@ impl Owner {
                     .run_content(run, &entry.source)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }

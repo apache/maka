@@ -544,10 +544,12 @@ impl Owner {
             let mut changes = owner.store.subscribe_topic(CommitTopic::MessageCompletions);
             let mut queue = owner.store.subscribe_topic(CommitTopic::Queue);
             let mut runs = owner.store.subscribe_topic(CommitTopic::RunFinished);
+            let mut interactions = owner.store.subscribe_topic(CommitTopic::Interactions);
             loop {
                 changes.borrow_and_update();
                 queue.borrow_and_update();
                 runs.borrow_and_update();
+                interactions.borrow_and_update();
                 if stop.is_cancelled() {
                     return;
                 }
@@ -568,6 +570,7 @@ impl Owner {
                     result = changes.changed() => if result.is_err() { return; },
                     result = queue.changed(), if pending => if result.is_err() { return; },
                     result = runs.changed(), if pending => if result.is_err() { return; },
+                    result = interactions.changed(), if pending => if result.is_err() { return; },
                 }
                 tokio::select! {
                     () = stop.cancelled() => return,
