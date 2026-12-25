@@ -186,7 +186,8 @@ impl Owner {
         scope: &Scope,
         operation: &RecoveryRef,
         dispatch: OperationDispatchScope,
-        deltas: Arc<DeltaBuffer>,
+        attempt: Option<std::num::NonZeroU32>,
+        delta: impl Fn(&str) + std::marker::Send + Sync + 'static,
     ) -> Result<SampleOutput, String> {
         if input.messages.is_empty() {
             return Err("agent_sample_input_invalid".into());
@@ -342,14 +343,14 @@ impl Owner {
                         final_answer_only: false,
                         reference: Box::new(operation),
                         scope: Box::new(dispatch),
-                        attempt: None,
+                        attempt,
                         purpose: maka_agent_facts::context::ModelPurpose::Main,
                         execution,
                         binding,
                         session_id: accounting_session,
                     },
                     quote,
-                    |chunk| deltas.push(chunk),
+                    delta,
                 );
                 tokio::pin!(generation);
                 let result = tokio::select! {

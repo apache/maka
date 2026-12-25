@@ -77,6 +77,12 @@ fn format_step_target(target: &Value) -> Option<String> {
 pub(super) fn title(method: &str, input: &Value) -> maka_agent_facts::display::Text {
     use maka_agent_facts::i18n::tool_title as t;
     let is_browser = method == "browser";
+    if let Some(goal) = input["goal"]
+        .as_str()
+        .and_then(maka_agent_facts::display::Text::single_line)
+    {
+        return goal;
+    }
     let steps = input["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let target = summarize_target(method, input);
 

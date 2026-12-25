@@ -33,6 +33,9 @@ pub enum DesktopTarget {
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopRequest {
+    /// The whole desktop task as the person asked for it, unchanged. Runs it to its end and returns the answer. macOS only; pass nothing else with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.
     pub target: Option<DesktopTarget>,
     /// Latest observation ID from a prior reply; aborts with stale_observation if the target changed.

@@ -22,6 +22,7 @@ mod access;
 mod browser_access;
 mod browser_files;
 mod effects;
+mod goal;
 mod safety;
 
 mod preview;
@@ -183,13 +184,24 @@ impl Computer {
             }
             let mut value = if name == "desktop" {
                 let request: api::DesktopRequest = serde_json::from_value(input).map_err(failed)?;
-                let required = maka_computer_use::system_permission::required(&request);
+                let work = maka_computer_use::desktop::Work::parse(request)?;
+                let required = work.permissions();
                 if !required.is_empty() && maka_computer_use::system_permission::supported() {
                     system_permission::ensure(self, &call, basis, required, &operation, &cancel)
                         .await?;
                 }
+                let model = Arc::new(goal::Model {
+                    call: call.clone(),
+                    context: context.clone(),
+                });
                 native
-                    .desktop(self.configuration.desktop, request, safety, cancel.clone())
+                    .work(
+                        self.configuration.desktop,
+                        work,
+                        model,
+                        safety,
+                        cancel.clone(),
+                    )
                     .await?
             } else {
                 use maka_computer_use as cua;
