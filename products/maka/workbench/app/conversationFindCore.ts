@@ -1,0 +1,496 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+export interface FindTextRange {
+  start: number;
+  end: number;
+}
+
+export type FindMatchMode = 'literal' | 'terms';
+
+export interface SegmentSearchHighlight {
+  readonly ranges: readonly FindTextRange[];
+  readonly current: number | null;
+}
+
+export interface SearchHighlightPartBinding {
+  /** Stable ranges for this part; does not depend on active match stepping. */
+  ranges(): readonly FindTextRange[];
+  /** Local index of the active match within this part, or null. */
+  current(): number | null;
+  /** Combined highlight snapshot for plain-text inline renderers. */
+  highlight(): SegmentSearchHighlight | null;
+  onRef(ref: { revealRange(range: FindTextRange): void } | null | undefined): void;
+  dispose(): void;
+}
+
+export type BindSearchHighlight = (segmentKey: string) => SearchHighlightPartBinding;
+
+export type PreviewSearchHighlighter = (
+  previewText: string,
+  ownerKey?: string,
+) => SegmentSearchHighlight | null;
+
+export interface HighlightRun {
+  readonly text: string;
+  readonly kind: 'plain' | 'match' | 'current';
+  /** UTF-16 offset relative to the input string. */
+  readonly offset: number;
+}
+
+export interface SearchableSegment {
+  readonly entryKey: string;
+  readonly ownerKey?: string;
+  readonly rowId?: string;
+  readonly segmentKey: string;
+  readonly ranges: readonly FindTextRange[];
+}
+
+export interface ConversationFindMatch {
+  readonly globalIndex: number;
+  readonly entryKey: string;
+  readonly ownerKey: string;
+  readonly rowId?: string;
+  readonly segmentKey: string;
+  readonly localIndex: number;
+  readonly range: FindTextRange;
+}
+
+export interface ConversationFindIndex {
+  readonly matches: readonly ConversationFindMatch[];
+  readonly byPart: ReadonlyMap<string, readonly FindTextRange[]>;
+}
+
+export interface RemoteFindMatch<TTarget = unknown> {
+  readonly key: string;
+  readonly placement: 'before' | 'after';
+  readonly target: TTarget;
+}
+
+export type UnifiedFindItem<TTarget = unknown> =
+  | { readonly kind: 'loaded'; readonly match: ConversationFindMatch }
+  | { readonly kind: 'remote'; readonly remote: RemoteFindMatch<TTarget> };
+
+export const EMPTY_FIND_RANGES: readonly FindTextRange[] = Object.freeze([]);
+
+export function searchPartKey(entryKey: string, segmentKey: string): string {
+  return `${entryKey}\0${segmentKey}`;
+}
+
+/**
+ * Case-insensitive non-overlapping UTF-16 ranges of `query` inside `text`.
+ * Returns an empty array when `query` is empty or whitespace-only.
+ */
+export function findLiteralRanges(text: string, query: string): FindTextRange[] {
+  if (!text || !query || !query.trim()) return [];
+  const needle = query.toLowerCase();
+  const haystack = text.toLowerCase();
+  if (haystack.length !== text.length) {
+    return findCaseInsensitiveFallback(text, needle);
+  }
+  const ranges: FindTextRange[] = [];
+  let at = haystack.indexOf(needle, 0);
+  while (at >= 0) {
+    ranges.push({ start: at, end: at + needle.length });
+    at = haystack.indexOf(needle, at + needle.length);
+  }
+  return ranges;
+}
+
+/**
+ * Case-insensitive non-overlapping UTF-16 ranges matching any of `terms`.
+ * Earlier-starting and longer matches win when terms overlap.
+ */
+export function findTermRanges(text: string, terms: readonly string[]): FindTextRange[] {
+  if (!text || terms.length === 0) return [];
+  const normalized = Array.from(
+    new Set(terms.map((term) => term.trim()).filter((term) => term.length > 0)),
+  );
+  if (normalized.length === 0) return [];
+  if (normalized.length === 1) return findLiteralRanges(text, normalized[0]!);
+
+  const candidates: FindTextRange[] = [];
+  for (const term of normalized) {
+    for (const range of findLiteralRanges(text, term)) {
+      candidates.push(range);
+    }
+  }
+  if (candidates.length <= 1) return candidates;
+  candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged: FindTextRange[] = [];
+  let cursor = 0;
+  for (const candidate of candidates) {
+    if (candidate.start < cursor) continue;
+    merged.push(candidate);
+    cursor = candidate.end;
+  }
+  return merged;
+}
+
+/**
+ * Finds keyword ranges in `text` according to `mode`.
+ * In `terms` mode (from multi-word recall queries), prefers exact phrase matches
+ * when present in `text`, otherwise highlights each individual term.
+ */
+export function findQueryRanges(
+  text: string,
+  query: string,
+  mode: FindMatchMode = 'literal',
+  terms?: readonly string[],
+): FindTextRange[] {
+  if (!text) return [];
+  if (mode === 'literal') return findLiteralRanges(text, query);
+  const literal = findLiteralRanges(text, query.trim());
+  if (literal.length > 0) return literal;
+  const effectiveTerms =
+    terms && terms.length > 0
+      ? terms
+      : query
+          .trim()
+          .split(/\s+/)
+          .filter((item) => item.length > 0);
+  return findTermRanges(text, effectiveTerms);
+}
+
+/**
+ * Preserves original UTF-16 code-point boundaries when `toLowerCase()` changes
+ * code-unit length (for example U+0130 Turkish dotted capital I -> "i\u0307").
+ */
+function findCaseInsensitiveFallback(text: string, lowerNeedle: string): FindTextRange[] {
+  if (!lowerNeedle) return [];
+  let lower = '';
+  const unitStartToOriginal: number[] = [];
+  const unitEndToOriginal: number[] = [];
+  for (let i = 0; i < text.length; ) {
+    const code = text.codePointAt(i)!;
+    const width = code > 0xffff ? 2 : 1;
+    const folded = text.slice(i, i + width).toLowerCase();
+    for (let j = 0; j < folded.length; j += 1) {
+      unitStartToOriginal.push(i);
+      unitEndToOriginal.push(i + width);
+    }
+    lower += folded;
+    i += width;
+  }
+
+  const ranges: FindTextRange[] = [];
+  let lastOriginalEnd = 0;
+  let at = lower.indexOf(lowerNeedle, 0);
+  while (at >= 0) {
+    const endAt = at + lowerNeedle.length;
+    const start = unitStartToOriginal[at]!;
+    const end = unitEndToOriginal[endAt - 1] ?? text.length;
+    if (end > start && start >= lastOriginalEnd) {
+      ranges.push({ start, end });
+      lastOriginalEnd = end;
+    }
+    at = lower.indexOf(lowerNeedle, endAt);
+  }
+  return ranges;
+}
+
+export function splitHighlightRuns(
+  text: string,
+  ranges: readonly FindTextRange[],
+  currentLocalIndex: number | null,
+): HighlightRun[] {
+  if (!text) return [];
+  if (ranges.length === 0) return [{ text, kind: 'plain', offset: 0 }];
+  const runs: HighlightRun[] = [];
+  let cursor = 0;
+  for (let index = 0; index < ranges.length; index += 1) {
+    const range = ranges[index]!;
+    const start = Math.max(cursor, Math.min(text.length, range.start));
+    const end = Math.max(start, Math.min(text.length, range.end));
+    if (start > cursor) {
+      runs.push({ text: text.slice(cursor, start), kind: 'plain', offset: cursor });
+    }
+    if (end > start) {
+      runs.push({
+        text: text.slice(start, end),
+        kind: index === currentLocalIndex ? 'current' : 'match',
+        offset: start,
+      });
+      cursor = end;
+    }
+  }
+  if (cursor < text.length) {
+    runs.push({ text: text.slice(cursor), kind: 'plain', offset: cursor });
+  }
+  return runs;
+}
+
+export interface SourceFragmentSlice {
+  readonly offset: number;
+  readonly text: string;
+  readonly kind: 'plain' | 'match' | 'current';
+}
+
+/**
+ * Splits SourceText fragments against ranges indexed in the concatenated
+ * fragment text, preserving each slice's `textSource` offset.
+ */
+export function splitSourceFragments(
+  fragments: readonly { readonly offset: number; readonly text: string }[],
+  ranges: readonly FindTextRange[],
+  currentLocalIndex: number | null,
+): SourceFragmentSlice[] {
+  if (fragments.length === 0) return [];
+  if (ranges.length === 0) {
+    return fragments.map((fragment) => ({
+      offset: fragment.offset,
+      text: fragment.text,
+      kind: 'plain',
+    }));
+  }
+  const out: SourceFragmentSlice[] = [];
+  let textCursor = 0;
+  let rangeIndex = 0;
+  for (const fragment of fragments) {
+    const fragStart = textCursor;
+    const fragEnd = fragStart + fragment.text.length;
+    while (rangeIndex < ranges.length && ranges[rangeIndex]!.end <= fragStart) {
+      rangeIndex += 1;
+    }
+    let localCursor = 0;
+    let scan = rangeIndex;
+    while (scan < ranges.length && ranges[scan]!.start < fragEnd) {
+      const range = ranges[scan]!;
+      const relStart = Math.max(localCursor, range.start - fragStart);
+      const relEnd = Math.min(fragment.text.length, range.end - fragStart);
+      if (relStart > localCursor) {
+        out.push({
+          offset: fragment.offset + localCursor,
+          text: fragment.text.slice(localCursor, relStart),
+          kind: 'plain',
+        });
+      }
+      if (relEnd > relStart) {
+        out.push({
+          offset: fragment.offset + relStart,
+          text: fragment.text.slice(relStart, relEnd),
+          kind: scan === currentLocalIndex ? 'current' : 'match',
+        });
+        localCursor = relEnd;
+      }
+      if (range.end <= fragEnd) scan += 1;
+      else break;
+    }
+    if (localCursor < fragment.text.length) {
+      out.push({
+        offset: fragment.offset + localCursor,
+        text: fragment.text.slice(localCursor),
+        kind: 'plain',
+      });
+    }
+    textCursor = fragEnd;
+  }
+  return out;
+}
+
+export function buildConversationFindIndex(
+  segments: readonly SearchableSegment[],
+): ConversationFindIndex {
+  const matches: ConversationFindMatch[] = [];
+  const byPart = new Map<string, readonly FindTextRange[]>();
+  for (const segment of segments) {
+    if (segment.ranges.length === 0) continue;
+    const ownerKey = segment.ownerKey ?? segment.entryKey;
+    byPart.set(searchPartKey(ownerKey, segment.segmentKey), segment.ranges);
+    for (let localIndex = 0; localIndex < segment.ranges.length; localIndex += 1) {
+      matches.push({
+        globalIndex: matches.length,
+        entryKey: segment.entryKey,
+        ownerKey,
+        rowId: segment.rowId,
+        segmentKey: segment.segmentKey,
+        localIndex,
+        range: segment.ranges[localIndex]!,
+      });
+    }
+  }
+  return { matches, byPart };
+}
+
+export function buildUnifiedFindItems<TTarget>(
+  loaded: readonly ConversationFindMatch[],
+  remote: readonly RemoteFindMatch<TTarget>[],
+): UnifiedFindItem<TTarget>[] {
+  const before: UnifiedFindItem<TTarget>[] = [];
+  const after: UnifiedFindItem<TTarget>[] = [];
+  for (const item of remote) {
+    if (item.placement === 'before') before.push({ kind: 'remote', remote: item });
+    else after.push({ kind: 'remote', remote: item });
+  }
+  const middle: UnifiedFindItem<TTarget>[] = loaded.map((match) => ({ kind: 'loaded', match }));
+  return [...before, ...middle, ...after];
+}
+
+export function rangesForPart(
+  index: ConversationFindIndex | null,
+  ownerKey: string,
+  segmentKey: string,
+): readonly FindTextRange[] {
+  if (!index) return EMPTY_FIND_RANGES;
+  return index.byPart.get(searchPartKey(ownerKey, segmentKey)) ?? EMPTY_FIND_RANGES;
+}
+
+export function currentForPart(
+  activeMatch: ConversationFindMatch | null,
+  ownerKey: string,
+  segmentKey: string,
+): number | null {
+  if (!activeMatch) return null;
+  return activeMatch.ownerKey === ownerKey && activeMatch.segmentKey === segmentKey
+    ? activeMatch.localIndex
+    : null;
+}
+
+export function highlightForPart(
+  index: ConversationFindIndex | null,
+  activeMatch: ConversationFindMatch | null,
+  ownerKey: string,
+  segmentKey: string,
+): SegmentSearchHighlight | null {
+  const ranges = rangesForPart(index, ownerKey, segmentKey);
+  if (ranges.length === 0) return null;
+  return { ranges, current: currentForPart(activeMatch, ownerKey, segmentKey) };
+}
+
+export function stepFindMatchIndex(current: number, total: number, delta: -1 | 1): number {
+  if (total <= 0) return -1;
+  if (current < 0 || current >= total) return delta > 0 ? 0 : total - 1;
+  return (current + delta + total) % total;
+}
+
+export function resolveActiveFindIndex<TTarget>(options: {
+  items: readonly UnifiedFindItem<TTarget>[];
+  previous: ConversationFindMatch | null;
+  preferredEntryKey?: string | null;
+  preferredRowId?: string | null;
+  preferredRemoteKey?: string | null;
+  preferLastInPreferred?: boolean;
+}): number {
+  const {
+    items,
+    previous,
+    preferredEntryKey,
+    preferredRowId,
+    preferredRemoteKey,
+    preferLastInPreferred,
+  } = options;
+  if (items.length === 0) return -1;
+
+  const findPreferred = (predicate: (item: UnifiedFindItem<TTarget>) => boolean) => {
+    if (preferLastInPreferred) {
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        if (predicate(items[i]!)) return i;
+      }
+      return -1;
+    }
+    return items.findIndex(predicate);
+  };
+
+  if (preferredRowId) {
+    const byRow = findPreferred(
+      (item) => item.kind === 'loaded' && item.match.rowId === preferredRowId,
+    );
+    if (byRow >= 0) return byRow;
+  }
+  if (preferredEntryKey) {
+    const byEntry = findPreferred(
+      (item) => item.kind === 'loaded' && item.match.entryKey === preferredEntryKey,
+    );
+    if (byEntry >= 0) return byEntry;
+  }
+  if (preferredRemoteKey) {
+    const byRemote = items.findIndex(
+      (item) => item.kind === 'remote' && item.remote.key === preferredRemoteKey,
+    );
+    if (byRemote >= 0) return byRemote;
+  }
+  if (previous) {
+    const exact = items.findIndex(
+      (item) =>
+        item.kind === 'loaded' &&
+        item.match.entryKey === previous.entryKey &&
+        item.match.ownerKey === previous.ownerKey &&
+        item.match.segmentKey === previous.segmentKey &&
+        item.match.range.start === previous.range.start &&
+        item.match.range.end === previous.range.end,
+    );
+    if (exact >= 0) return exact;
+    const sameSegment = items.findIndex(
+      (item) =>
+        item.kind === 'loaded' &&
+        item.match.entryKey === previous.entryKey &&
+        item.match.ownerKey === previous.ownerKey &&
+        item.match.segmentKey === previous.segmentKey &&
+        item.match.localIndex === previous.localIndex,
+    );
+    if (sameSegment >= 0) return sameSegment;
+    const sameEntry = items.findIndex(
+      (item) => item.kind === 'loaded' && item.match.entryKey === previous.entryKey,
+    );
+    if (sameEntry >= 0) return sameEntry;
+  }
+  const firstLoaded = items.findIndex((item) => item.kind === 'loaded');
+  return firstLoaded >= 0 ? firstLoaded : 0;
+}
+
+/**
+ * Matches NSH TextView's built-in amber highlight palette (`SEARCH_MATCH`) so
+ * plain-text messages and Markdown TextViews share one visual language.
+ */
+export function searchMatchBackground(dark: boolean, current: boolean): string {
+  if (dark) return current ? 'rgba(217, 119, 6, 0.55)' : 'rgba(217, 119, 6, 0.25)';
+  return current ? 'rgba(251, 191, 36, 0.55)' : 'rgba(251, 191, 36, 0.25)';
+}
+
+/** Bounded LRU cache for parsed Markdown plain text, bypassing unstable streaming prefixes. */
+export class BoundedPlainTextCache {
+  private readonly entries = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 512) {
+    this.maxEntries = maxEntries;
+  }
+
+  getOrCompute(key: string, cacheable: boolean, compute: () => string): string {
+    if (!cacheable) return compute();
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      this.entries.delete(key);
+      this.entries.set(key, existing);
+      return existing;
+    }
+    const value = compute();
+    if (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+    this.entries.set(key, value);
+    return value;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}

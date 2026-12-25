@@ -10,15 +10,16 @@
 //! (blocks apart by blank lines, list items and table rows by line breaks,
 //! cells by tabs), in UTF-16 code units, so the ranges are those of
 //! `TextView.plainText` (and of the copy of the whole document, which
-//! adds the list markers). A range inside a code block, a formula, an
-//! image's alt text or a custom node counts but is not drawn. Blocks no
+//! adds the list markers). Ranges inside inline code and fenced code blocks
+//! are marked as well; a range inside a formula, an image's alt text or a
+//! custom node counts but is not drawn. Blocks no
 //! range touches keep their allocation, so their rows are not made again,
 //! and moving the current match only remakes the two blocks it leaves and
 //! enters: their spans keep their ends, and only a color changes.
 
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
-use super::document::{Block, CustomNode, Document, Inline};
+use super::document::{Block, CodeBlock, CodeSearchMatch, CustomNode, Document, Inline};
 #[cfg(test)]
 use super::markdown::{Parsed, SharedBlock};
 
@@ -232,6 +233,7 @@ fn inline_units(inline: &Inline) -> u32 {
         | Inline::Strikethrough { content }
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
+        | Inline::CodeMarked { content }
         | Inline::SearchMatch { content, .. }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
@@ -398,7 +400,16 @@ impl Marker {
                     self.blocks(children, 2);
                 }
             }
-            // Code, formulas, rules and custom nodes count, unmarked.
+            Block::CodeBlock(code) => {
+                let trimmed_len = units(code.code.trim_end_matches('\n'));
+                if !code.content.is_empty() && inlines_units(&code.content) == trimmed_len {
+                    code.search_matches.clear();
+                    self.inlines(&mut code.content);
+                } else {
+                    self.code_block(code);
+                }
+            }
+            // Formulas, rules and custom nodes count, unmarked.
             other => self.cursor += block_units(other),
         }
     }
@@ -409,6 +420,10 @@ impl Marker {
         for mut inline in inlines.drain(..) {
             if let Inline::Text { text } = inline {
                 self.text(text, &mut out);
+                continue;
+            }
+            if let Inline::Code { code } = inline {
+                self.inline_code(code, &mut out);
                 continue;
             }
             match &mut inline {
@@ -423,9 +438,10 @@ impl Marker {
                 | Inline::Superscript { content }
                 | Inline::Subscript { content }
                 | Inline::Small { content }
+                | Inline::CodeMarked { content }
                 | Inline::Link { content, .. } => self.inlines(content),
-                // Code spans, formulas, images, breaks, footnote numbers and
-                // custom nodes count, unmarked.
+                // Formulas, images, breaks, footnote numbers and custom nodes
+                // count, unmarked.
                 other => self.cursor += inline_units(other),
             }
             out.push(inline);
@@ -495,6 +511,75 @@ impl Marker {
             });
         }
     }
+
+    fn inline_code(&mut self, code: String, out: &mut Vec<Inline>) {
+        if code.is_empty() {
+            out.push(Inline::Code { code });
+            return;
+        }
+        let len = units(&code);
+        self.advance_to(self.cursor);
+        if !self.touches(len) {
+            self.cursor += len;
+            out.push(Inline::Code { code });
+            return;
+        }
+        let mut content = Vec::new();
+        self.text(code, &mut content);
+        out.push(Inline::CodeMarked { content });
+    }
+
+    fn code_block(&mut self, code: &mut CodeBlock) {
+        code.search_matches.clear();
+        let text = code.code.trim_end_matches('\n');
+        if text.is_empty() {
+            return;
+        }
+        let ascii = text.is_ascii();
+        let len = if ascii {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        } as u32;
+        let from = self.cursor;
+        self.advance_to(from);
+        let touched = self.touches(len);
+        let to = from + len;
+        self.cursor = to;
+        if !touched {
+            return;
+        }
+        let (mut done, mut bytes) = (0, ByteCursor::default());
+        while let Some(&(start, end, index)) = self.ranges.get(self.next) {
+            if start >= to {
+                break;
+            }
+            let (rel_start, rel_end) = (start.saturating_sub(from), (end - from).min(len));
+            let (a, b) = if ascii {
+                (rel_start as usize, rel_end as usize)
+            } else {
+                (
+                    bytes.at(text, rel_start, false),
+                    bytes.at(text, rel_end, true),
+                )
+            };
+            let a = a.max(done);
+            if a < b {
+                code.search_matches.push(CodeSearchMatch {
+                    start: a,
+                    end: b,
+                    index,
+                    current: self.current == Some(index),
+                });
+                done = b;
+            }
+            if end <= to {
+                self.next += 1;
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -523,6 +608,7 @@ mod tests {
                     }
                     Inline::Strong { content }
                     | Inline::Emphasis { content }
+                    | Inline::CodeMarked { content }
                     | Inline::Link { content, .. } => walk(content, out),
                     _ => {}
                 }
@@ -539,6 +625,15 @@ mod tests {
                     .for_each(|b| block(b, out)),
                 Block::Blockquote { children, .. } => children.iter().for_each(|b| block(b, out)),
                 Block::Table(t) => t.all_rows().flatten().for_each(|c| walk(&c.content, out)),
+                Block::CodeBlock(code) => {
+                    if !code.content.is_empty() {
+                        walk(&code.content, out);
+                    } else {
+                        for m in &code.search_matches {
+                            out.push((m.index, m.current, code.code[m.start..m.end].to_owned()));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -976,5 +1071,76 @@ mod tests {
         for at in 0..=total + 5 {
             assert_eq!(block_at(&doc, at), reference_block_at(at), "at={at}");
         }
+    }
+
+    #[test]
+    fn inline_code_and_fenced_code_blocks_are_marked() {
+        let doc = parsed(
+            "Call `find_needle()` before:\n\n```rust\nfn find_needle() {\n    let find_needle = 1;\n}\n```",
+        );
+        let ranges = find(&doc, "find_needle");
+        assert_eq!(ranges.len(), 3, "{ranges:?}");
+        let marked = mark(&doc, &ranges, Some(1));
+        assert_eq!(
+            matches(&marked),
+            vec![
+                (0, false, "find_needle".to_owned()),
+                (1, true, "find_needle".to_owned()),
+                (2, false, "find_needle".to_owned()),
+            ]
+        );
+        assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+    }
+
+    #[test]
+    fn code_block_with_mismatched_content_keeps_subsequent_offsets_aligned() {
+        use crate::text_view::document::{CodeBlock, Document};
+        let mut doc = Document {
+            blocks: vec![
+                Block::CodeBlock(CodeBlock {
+                    code: "let needle = 1;".into(),
+                    content: vec![Inline::text("stale")],
+                    ..CodeBlock::default()
+                }),
+                Block::Paragraph {
+                    content: vec![Inline::text("after needle")],
+                    align: Default::default(),
+                },
+            ],
+            ..Document::default()
+        };
+        let plain = doc.plain_text();
+        let ranges: Vec<TextViewRange> = plain
+            .match_indices("needle")
+            .map(|(at, m)| {
+                let start = units(&plain[..at]);
+                TextViewRange::new(start, start + units(m))
+            })
+            .collect();
+        assert_eq!(ranges.len(), 2);
+        mark_document(&mut doc, &ranges, Some(1));
+        let Block::CodeBlock(code) = &doc.blocks[0] else {
+            panic!("expected code block");
+        };
+        assert_eq!(code.search_matches.len(), 1);
+        assert_eq!(
+            &code.code[code.search_matches[0].start..code.search_matches[0].end],
+            "needle"
+        );
+        let Block::Paragraph { content, .. } = &doc.blocks[1] else {
+            panic!("expected paragraph");
+        };
+        let mut marked_para = Vec::new();
+        for inline in content {
+            if let Inline::SearchMatch {
+                content, current, ..
+            } = inline
+            {
+                let mut text = String::new();
+                crate::text_view::document::inline_text(content, &mut text);
+                marked_para.push((*current, text));
+            }
+        }
+        assert_eq!(marked_para, vec![(true, "needle".to_owned())]);
     }
 }

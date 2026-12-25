@@ -49,6 +49,12 @@ import type {
 import type { InlineCitation } from './answerCitations';
 import { MarkdownBody } from './MarkdownBody';
 import type { SpecRetryControl } from './spec/session';
+import {
+  searchMatchBackground,
+  splitHighlightRuns,
+  type BindSearchHighlight,
+  type PreviewSearchHighlighter,
+} from './conversationFindCore';
 import type { BindTextViewToc } from './turnToc';
 import { SourceText } from './SourceText';
 import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './CompactReplyFooter';
@@ -86,6 +92,7 @@ import {
   raisedShadow,
   fontSizes,
   menuDetailTextStyle,
+  isDark,
 } from './ui';
 import { HistoryAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ToolActivity } from './toolActivity';
@@ -259,6 +266,8 @@ export function MessageRow(props: {
   localQuickReply?: boolean;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
   hasSources?(): boolean;
   sourcesOpen?(): boolean;
   openSources?(): void;
@@ -378,6 +387,18 @@ export function MessageRow(props: {
     return 'standard';
   });
 
+  const plainSearch = computed(() => {
+    const bound = props.bindSearch?.('plain');
+    if (bound) cleanup(() => bound.dispose());
+    return bound;
+  });
+  const plainHighlight = () => plainSearch()?.highlight() ?? null;
+  const failureText = () => row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase());
+  const failureRuns = () => {
+    const active = plainHighlight();
+    if (!active || active.ranges.length === 0) return null;
+    return splitHighlightRuns(failureText(), active.ranges, active.current);
+  };
   const fallbackExpanded = signal(false);
   const fallbackSourceMode = signal(false);
   const expanded = () => (props.viewState?.expanded ?? fallbackExpanded)();
@@ -541,6 +562,7 @@ export function MessageRow(props: {
         row={row}
         sourceId={sourceId()}
         galleryOwner={props.galleryOwner}
+        bindSearch={props.bindSearch}
         compact
         fullColor
         text={text}
@@ -630,7 +652,7 @@ export function MessageRow(props: {
                   when={sender() || row().origin?.kind === 'cross_root'}
                   else={
                     <Text style={{ ...secondaryTextStyle, color: C.text, userSelect: 'text' }}>
-                      <SourceText row={row} sourceId={sourceId()} />
+                      <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
                     </Text>
                   }
                 >
@@ -933,7 +955,7 @@ export function MessageRow(props: {
                               }
                             >
                               <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                <SourceText row={row} sourceId={sourceId()} />
+                                <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
                               </Text>
                             </View>
                           );
@@ -944,6 +966,7 @@ export function MessageRow(props: {
                           retrySpec={props.retrySpec}
                           citations={citations}
                           bindToc={props.bindToc}
+                          bindSearch={props.bindSearch}
                           sessionId={props.sessionId}
                           row={row}
                           sourceId={sourceId()}
@@ -979,7 +1002,7 @@ export function MessageRow(props: {
                           }
                         >
                           <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                            <SourceText row={row} sourceId={sourceId()} />
+                            <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
                           </Text>
                         </View>
                       );
@@ -1170,7 +1193,36 @@ export function MessageRow(props: {
                           { numberOfLines: 1, textOverflow: 'ellipsis' },
                         ]}
                       >
-                        {preview()}
+                        {(() => {
+                          const titleText = preview();
+                          const active = props.highlightPreview?.(titleText, rowKey(row()));
+                          if (!active || active.ranges.length === 0) return titleText;
+                          const runs = splitHighlightRuns(
+                            titleText,
+                            active.ranges,
+                            active.current,
+                          );
+                          return (
+                            <Each of={runs} key={(run) => `${run.offset}:${run.text.length}`}>
+                              {(run) => (
+                                <Text
+                                  style={
+                                    run().kind === 'plain'
+                                      ? undefined
+                                      : {
+                                          backgroundColor: searchMatchBackground(
+                                            isDark(),
+                                            run().kind === 'current',
+                                          ),
+                                        }
+                                  }
+                                >
+                                  {run().text}
+                                </Text>
+                              )}
+                            </Each>
+                          );
+                        })()}
                       </Text>
                     </Disclosure>
                     <If when={streamingThought() !== null}>
@@ -1192,6 +1244,7 @@ export function MessageRow(props: {
                             <MarkdownBody
                               retrySpec={props.retrySpec}
                               citations={citations}
+                              bindSearch={props.bindSearch}
                               sessionId={props.sessionId}
                               row={row}
                               sourceId={sourceId()}
@@ -1207,7 +1260,7 @@ export function MessageRow(props: {
                               { userSelect: 'text' },
                             ]}
                           >
-                            <SourceText row={row} sourceId={sourceId()} />
+                            <SourceText row={row} sourceId={sourceId()} highlight={plainHighlight} />
                           </Text>
                         </If>
                       </View>
@@ -1404,6 +1457,7 @@ export function MessageRow(props: {
                           if (!open) selection.clear();
                           props.onOpen?.(open);
                         }}
+                        highlightPreview={props.highlightPreview}
                       >
                         <SkillMessage
                           row={row}
@@ -1417,6 +1471,7 @@ export function MessageRow(props: {
                           userScroll={userScroll}
                           menu={menu ? withMenu : undefined}
                           selection={selection}
+                          bindSearch={props.bindSearch}
                         />
                       </UserMessageBody>
                     </View>
@@ -1617,7 +1672,29 @@ export function MessageRow(props: {
                     ]}
                   >
                     {/* Host reasons start in lower case: "model HTTP request failed …". */}
-                    {row().text.replace(/^[a-z]/, (letter) => letter.toUpperCase())}
+                    <If when={failureRuns() !== null} else={failureText()}>
+                      <Each
+                        of={failureRuns() ?? []}
+                        key={(run) => `${run.offset}:${run.text.length}`}
+                      >
+                        {(run) => (
+                          <Text
+                            style={
+                              run().kind === 'plain'
+                                ? undefined
+                                : {
+                                    backgroundColor: searchMatchBackground(
+                                      isDark(),
+                                      run().kind === 'current',
+                                    ),
+                                  }
+                            }
+                          >
+                            {run().text}
+                          </Text>
+                        )}
+                      </Each>
+                    </If>
                     {(repeats?.() ?? 1) > 1
                       ? ` · ${tr('Failed {count} times', { count: repeats!() })}`
                       : ''}

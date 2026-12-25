@@ -1,0 +1,239 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  BoundedPlainTextCache,
+  buildConversationFindIndex,
+  buildUnifiedFindItems,
+  currentForPart,
+  findLiteralRanges,
+  findQueryRanges,
+  findTermRanges,
+  highlightForPart,
+  rangesForPart,
+  resolveActiveFindIndex,
+  searchMatchBackground,
+  splitHighlightRuns,
+  splitSourceFragments,
+  stepFindMatchIndex,
+} from '../app/conversationFindCore.ts';
+import { userMessagePreview } from '../../../../plugins/shared/userMessagePreview.ts';
+
+test('findLiteralRanges finds case-insensitive non-overlapping UTF-16 ranges including CJK and emoji', () => {
+  assert.deepEqual(findLiteralRanges('Hello hello HELLO', 'hello'), [
+    { start: 0, end: 5 },
+    { start: 6, end: 11 },
+    { start: 12, end: 17 },
+  ]);
+  assert.deepEqual(findLiteralRanges('aaaa', 'aa'), [
+    { start: 0, end: 2 },
+    { start: 2, end: 4 },
+  ]);
+  assert.deepEqual(findLiteralRanges('hello', '   '), []);
+
+  const mixed = '🚀 你好 Maka，你好！';
+  const ranges = findLiteralRanges(mixed, '你好');
+  assert.equal(ranges.length, 2);
+  assert.equal(mixed.slice(ranges[0].start, ranges[0].end), '你好');
+  assert.equal(mixed.slice(ranges[1].start, ranges[1].end), '你好');
+});
+
+test('findLiteralRanges preserves full original code points when case folding expands length', () => {
+  const turkish = 'İSTANBUL cafe';
+  const cafeRanges = findLiteralRanges(turkish, 'cafe');
+  assert.equal(cafeRanges.length, 1);
+  assert.equal(turkish.slice(cafeRanges[0].start, cafeRanges[0].end), 'cafe');
+
+  // Matching the base "i" prefix of U+0130 ("i\u0307") must cover the full "İ" code point.
+  const dottedRanges = findLiteralRanges('aİb', 'ai');
+  assert.deepEqual(dottedRanges, [{ start: 0, end: 2 }]);
+  assert.equal('aİb'.slice(dottedRanges[0].start, dottedRanges[0].end), 'aİ');
+
+  const singleDotted = findLiteralRanges('İ', 'i');
+  assert.deepEqual(singleDotted, [{ start: 0, end: 1 }]);
+});
+
+test('findTermRanges and findQueryRanges handle multi-term recall queries', () => {
+  const text = 'Alpha talks to beta and alpha again.';
+  assert.deepEqual(
+    findTermRanges(text, ['alpha', 'beta']).map((r) => text.slice(r.start, r.end)),
+    ['Alpha', 'beta', 'alpha'],
+  );
+
+  // Overlapping terms prefer earlier-starting, then longer match.
+  const overlapText = 'foobar foo';
+  assert.deepEqual(
+    findTermRanges(overlapText, ['foo', 'foobar']).map((r) => overlapText.slice(r.start, r.end)),
+    ['foobar', 'foo'],
+  );
+
+  // In terms mode, prefer literal phrase when present; fall back to individual terms otherwise.
+  const phraseText = 'hello world and hello';
+  assert.deepEqual(
+    findQueryRanges(phraseText, 'hello world', 'terms', ['hello', 'world']).map((r) =>
+      phraseText.slice(r.start, r.end),
+    ),
+    ['hello world'],
+  );
+  const splitText = 'hello there, world!';
+  assert.deepEqual(
+    findQueryRanges(splitText, 'hello world', 'terms', ['hello', 'world']).map((r) =>
+      splitText.slice(r.start, r.end),
+    ),
+    ['hello', 'world'],
+  );
+});
+
+test('splitHighlightRuns and splitSourceFragments preserve text and textSource offsets', () => {
+  const text = 'Find foo and FOO here';
+  const ranges = findLiteralRanges(text, 'foo');
+  const runs = splitHighlightRuns(text, ranges, 1);
+  assert.deepEqual(runs, [
+    { text: 'Find ', kind: 'plain', offset: 0 },
+    { text: 'foo', kind: 'match', offset: 5 },
+    { text: ' and ', kind: 'plain', offset: 8 },
+    { text: 'FOO', kind: 'current', offset: 13 },
+    { text: ' here', kind: 'plain', offset: 16 },
+  ]);
+
+  const fragments = [
+    { offset: 100, text: 'Find fo' },
+    { offset: 107, text: 'o and FOO here' },
+  ];
+  const slices = splitSourceFragments(fragments, ranges, 1);
+  assert.deepEqual(slices, [
+    { offset: 100, text: 'Find ', kind: 'plain' },
+    { offset: 105, text: 'fo', kind: 'match' },
+    { offset: 107, text: 'o', kind: 'match' },
+    { offset: 108, text: ' and ', kind: 'plain' },
+    { offset: 113, text: 'FOO', kind: 'current' },
+    { offset: 116, text: ' here', kind: 'plain' },
+  ]);
+});
+
+test('buildConversationFindIndex separates stable ranges from active match stepping and merges remote hits', () => {
+  const index = buildConversationFindIndex([
+    {
+      entryKey: 'row-1',
+      rowId: 'row-1',
+      segmentKey: 'markdown',
+      ranges: [
+        { start: 0, end: 4 },
+        { start: 10, end: 14 },
+      ],
+    },
+    {
+      entryKey: 'group-1',
+      ownerKey: 'inner-row-2',
+      rowId: 'inner-row-2',
+      segmentKey: 'plain',
+      ranges: [{ start: 3, end: 7 }],
+    },
+  ]);
+
+  // rangesForPart returns the exact cached array reference independent of active stepping.
+  const rangesA = rangesForPart(index, 'row-1', 'markdown');
+  const rangesB = rangesForPart(index, 'row-1', 'markdown');
+  assert.equal(rangesA, rangesB);
+  assert.equal(currentForPart(index.matches[1], 'row-1', 'markdown'), 1);
+  assert.equal(currentForPart(index.matches[2], 'row-1', 'markdown'), null);
+
+  const unified = buildUnifiedFindItems(index.matches, [
+    { key: 'old-1', placement: 'before', target: { id: 'old-1' } },
+    { key: 'new-1', placement: 'after', target: { id: 'new-1' } },
+  ]);
+  assert.equal(unified.length, 5);
+  assert.equal(unified[0].kind, 'remote');
+  assert.equal(unified[1].kind, 'loaded');
+  assert.equal(unified[4].kind, 'remote');
+
+  // Default initial resolution prefers the first loaded match when available.
+  assert.equal(resolveActiveFindIndex({ items: unified, previous: null }), 1);
+  // Stepping backward into a preferred loaded row selects its last match when requested.
+  assert.equal(
+    resolveActiveFindIndex({
+      items: unified,
+      previous: null,
+      preferredRowId: 'row-1',
+      preferLastInPreferred: true,
+    }),
+    2,
+  );
+  assert.equal(
+    resolveActiveFindIndex({
+      items: unified,
+      previous: index.matches[1],
+    }),
+    2,
+  );
+
+  assert.equal(stepFindMatchIndex(0, 5, 1), 1);
+  assert.equal(stepFindMatchIndex(4, 5, 1), 0);
+  assert.equal(stepFindMatchIndex(0, 5, -1), 4);
+  assert.equal(stepFindMatchIndex(-1, 0, 1), -1);
+
+  assert.deepEqual(highlightForPart(index, index.matches[2], 'inner-row-2', 'plain'), {
+    ranges: [{ start: 3, end: 7 }],
+    current: 0,
+  });
+  assert.equal(highlightForPart(index, index.matches[2], 'missing', 'plain'), null);
+
+  assert.notEqual(searchMatchBackground(false, false), searchMatchBackground(false, true));
+  assert.notEqual(searchMatchBackground(true, false), searchMatchBackground(true, true));
+});
+
+test('BoundedPlainTextCache skips uncacheable streaming prefixes and evicts LRU entries', () => {
+  const cache = new BoundedPlainTextCache(2);
+  let calls = 0;
+  const compute = (label) => () => {
+    calls += 1;
+    return label;
+  };
+
+  assert.equal(cache.getOrCompute('stream', false, compute('v1')), 'v1');
+  assert.equal(cache.getOrCompute('stream', false, compute('v2')), 'v2');
+  assert.equal(calls, 2);
+
+  assert.equal(cache.getOrCompute('a', true, compute('A')), 'A');
+  assert.equal(cache.getOrCompute('b', true, compute('B')), 'B');
+  // Touch 'a' so 'b' becomes least-recently used.
+  assert.equal(cache.getOrCompute('a', true, compute('A-again')), 'A');
+  assert.equal(calls, 4);
+
+  // Inserting 'c' evicts 'b', keeping 'a'.
+  assert.equal(cache.getOrCompute('c', true, compute('C')), 'C');
+  assert.equal(cache.getOrCompute('a', true, compute('A-miss')), 'A');
+  assert.equal(calls, 5);
+  assert.equal(cache.getOrCompute('b', true, compute('B-recomputed')), 'B-recomputed');
+  assert.equal(calls, 6);
+});
+
+test('matching directly against userMessagePreview aligns highlights after link stripping and CRLF', () => {
+  const raw =
+    'See [documentation](https://example.com/very/long/path) for needle details.\r\n' +
+    'line 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6';
+  const preview = userMessagePreview(raw);
+  assert.ok(preview);
+  const ranges = findQueryRanges(preview, 'needle');
+  assert.equal(ranges.length, 1);
+  assert.equal(preview.slice(ranges[0].start, ranges[0].end), 'needle');
+});

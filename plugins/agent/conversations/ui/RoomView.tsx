@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, computed, platform, signal, type JSX } from 'nsh';
+import { batch, cleanup, computed, platform, signal, type JSX } from 'nsh';
 import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { ModelSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import type {
@@ -80,6 +80,7 @@ export function RoomView(props: {
   renderSide?: RoomSidePaneFactory;
   sideAskMode?: WorkspaceViewInput['selectionAskMode'];
   deliverSidePrompt?: (sessionId: string, action: RoomComposerPromptAction) => boolean;
+  registerFind?(handler: () => boolean): () => void;
 }) {
   const input = props.input;
   const selected = input.sessionId;
@@ -236,6 +237,14 @@ export function RoomView(props: {
     openLink: resources.openLink,
     openAttachment: resources.openAttachment,
   });
+  if (props.registerFind) {
+    const openFind = () => {
+      if (!input.visible() || input.blocked?.()) return false;
+      return rooms.openFind();
+    };
+    const unregister = props.registerFind(openFind);
+    cleanup(unregister);
+  }
   const sidePanes = computed(() => {
     const id = sideId();
     const factory = props.renderSide;
