@@ -525,3 +525,41 @@ pub struct EnabledPatch {
     )]
     pub enabled: Option<bool>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "BotChoiceAutoExpire")]
+pub enum BotChoiceAutoExpire {
+    #[default]
+    Off,
+    #[serde(rename = "24h")]
+    After24h,
+    #[serde(rename = "3d")]
+    After3d,
+    #[serde(rename = "7d")]
+    After7d,
+}
+
+impl BotChoiceAutoExpire {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Off)
+    }
+
+    pub fn ttl_ms(self) -> Option<i64> {
+        match self {
+            Self::Off => None,
+            Self::After24h => Some(24 * 60 * 60 * 1_000),
+            Self::After3d => Some(3 * 24 * 60 * 60 * 1_000),
+            Self::After7d => Some(7 * 24 * 60 * 60 * 1_000),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::After24h => "24h",
+            Self::After3d => "3d",
+            Self::After7d => "7d",
+        }
+    }
+}

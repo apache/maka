@@ -20,6 +20,7 @@
 export const WORKSPACE_FILES_PACKAGE_ID = 'maka.agent.workspace-files';
 
 export interface LaunchpadStageContributionLike {
+  readonly id?: string;
   readonly declaration: {
     readonly kind: string;
     readonly launchpad?: boolean;
@@ -42,13 +43,18 @@ export function isLaunchpadWorkspaceAllowed(
 export function filterLaunchpadStages<T extends LaunchpadStageContributionLike>(
   stages: readonly T[],
   workspaceAllowed: boolean,
+  options?: { readonly allowInteractiveTerminal?: boolean },
 ): T[] {
+  const allowInteractiveTerminal = options?.allowInteractiveTerminal ?? true;
   return stages
     .filter(
       (item) =>
         item.declaration.kind === 'stage' &&
         item.declaration.launchpad &&
-        (workspaceAllowed || item.instance.package?.id !== WORKSPACE_FILES_PACKAGE_ID),
+        (workspaceAllowed || item.instance.package?.id !== WORKSPACE_FILES_PACKAGE_ID) &&
+        (allowInteractiveTerminal ||
+          item.instance.package?.id !== WORKSPACE_FILES_PACKAGE_ID ||
+          item.id !== 'terminals'),
     )
     .slice()
     .sort((a, b) => {

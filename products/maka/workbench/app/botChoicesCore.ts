@@ -18,7 +18,7 @@
  */
 
 export type BotChoiceMode = 'single' | 'multi';
-export type BotChoiceDismissActor = 'bot' | 'user';
+export type BotChoiceDismissActor = 'bot' | 'user' | 'system';
 
 export interface BotChoiceOptionLike {
   readonly id: string;
@@ -120,7 +120,11 @@ export type BotChoiceErrorMessageKey =
 export function isBotChoiceDismissed(
   resolution: BotChoiceResolutionLike | null | undefined,
 ): boolean {
-  return resolution?.dismissedBy === 'bot' || resolution?.dismissedBy === 'user';
+  return (
+    resolution?.dismissedBy === 'bot' ||
+    resolution?.dismissedBy === 'user' ||
+    resolution?.dismissedBy === 'system'
+  );
 }
 
 export function isSingleActionChoice(prompt: BotChoicePromptLike): boolean {

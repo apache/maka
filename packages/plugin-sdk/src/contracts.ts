@@ -3332,7 +3332,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentBotOpenChoice: {
                 description:
@@ -14208,7 +14208,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
             },
           },
@@ -36819,7 +36819,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentBotOpenChoice: {
                 description:
@@ -50990,7 +50990,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentSendRejection: {
                 type: 'string',
@@ -76261,7 +76261,7 @@ export const contracts: {
               AgentBotChoiceDismissActor: {
                 description: 'Who dismissed an open Bot choice card without submitting a choice.',
                 type: 'string',
-                enum: ['bot', 'user'],
+                enum: ['bot', 'user', 'system'],
               },
               AgentBotOpenChoice: {
                 description:
@@ -90660,6 +90660,10 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
+              botChoiceAutoExpire: {
+                $ref: '#/$defs/BotChoiceAutoExpire',
+                default: 'off',
+              },
             },
             additionalProperties: false,
             required: [
@@ -90685,6 +90689,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
+              'botChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -91036,6 +91041,10 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              BotChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -99457,6 +99466,20 @@ export const contracts: {
                     additionalProperties: false,
                     required: ['kind', 'value'],
                   },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'bot_choice_auto_expire',
+                      },
+                      value: {
+                        $ref: '#/$defs/BotChoiceAutoExpire',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'value'],
+                  },
                 ],
               },
               MessagePredictionSettings: {
@@ -99775,6 +99798,10 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              BotChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },
@@ -102876,6 +102903,10 @@ export const contracts: {
               dictation: {
                 $ref: '#/$defs/DictationPolicy',
               },
+              botChoiceAutoExpire: {
+                $ref: '#/$defs/BotChoiceAutoExpire',
+                default: 'off',
+              },
             },
             additionalProperties: false,
             required: [
@@ -102901,6 +102932,7 @@ export const contracts: {
               'storageLifecycle',
               'remoteModelSharing',
               'dictation',
+              'botChoiceAutoExpire',
             ],
             $defs: {
               MessagePredictionSettings: {
@@ -103252,6 +103284,10 @@ export const contracts: {
                   'dashscope_asr',
                   'volcengine_asr_flash',
                 ],
+              },
+              BotChoiceAutoExpire: {
+                type: 'string',
+                enum: ['off', '24h', '3d', '7d'],
               },
             },
           },

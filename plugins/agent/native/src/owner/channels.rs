@@ -2171,12 +2171,16 @@ impl Owner {
                     if !collides_active_interactive {
                         self.bot.load().await.map_err(|error| error.to_string())?;
                         let matched_card = match self.bot.session() {
-                            Some(bot_session) => self
-                                .bot
-                                .outbox_message(&bot_session, cmd.sequence)
-                                .await?
-                                .and_then(|msg| msg.choices)
-                                .map(|prompt| (bot_session, prompt)),
+                            Some(bot_session) => {
+                                let _ = self
+                                    .sweep_expired_bot_choices_for_session(&bot_session)
+                                    .await?;
+                                self.bot
+                                    .outbox_message(&bot_session, cmd.sequence)
+                                    .await?
+                                    .and_then(|msg| msg.choices)
+                                    .map(|prompt| (bot_session, prompt))
+                            }
                             None => None,
                         };
                         if let Some((bot_session, prompt)) = matched_card {
@@ -8643,6 +8647,311 @@ mod tests {
                     .is_some_and(|t| t.contains("```spec") && t.contains("\"op\":\"add\""))
             }),
             "native Bot outbox must keep raw spec block untouched: {outbox}"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_auto_expire_policy_change_sweeps_without_waking_bot() {
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let old_at = now_ms - 30 * 60 * 60 * 1_000;
+        let fresh_at = now_ms - 5 * 60 * 1_000;
+        let mk_prompt = |id: &str| crate::contract::BotChoicePrompt {
+            id: id.into(),
+            prompt: format!("Decision {id}"),
+            mode: crate::contract::BotChoiceMode::Single,
+            options: vec![crate::contract::BotChoiceOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+        };
+        let prefix = bot
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"))
+            .expect("bot session prefix");
+        let storage = maka_host_runtime::storage::Storage::new(
+            h.store.clone(),
+            prefix,
+            maka_plugin_core::storage::Namespace::new(
+                "maka.bot",
+                maka_plugin_core::scope::Scope::Profile,
+            )
+            .unwrap(),
+        );
+        let data = h.store.data_writer().unwrap();
+        let mut mutations = Vec::new();
+        for (seq, id, at) in [(1u64, "old_card", old_at), (2u64, "fresh_card", fresh_at)] {
+            mutations.push(maka_plugin_core::storage::Mutation {
+                key: format!("outbox/{bot}/message/{seq:020}"),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(
+                    serde_json::to_value(crate::contract::BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(mk_prompt(id)),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(maka_plugin_core::storage::Mutation {
+            key: format!("outbox/{bot}/head"),
+            expected_revision: None,
+            data: maka_plugin_core::storage::Data::Present(json!({ "through": 2 })),
+        });
+        data.write(storage.prepare_statement(mutations, &data).unwrap())
+            .await
+            .unwrap();
+
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let before = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(
+            before["openChoices"].as_array().unwrap().len(),
+            2,
+            "{before}"
+        );
+        assert_eq!(script.calls.load(Ordering::SeqCst), calls_before);
+
+        let mut bot_changes = owner.bot_changes();
+        bot_changes.borrow_and_update();
+
+        let rev = h.config.runtime_policy().await.unwrap().revision;
+        assert_eq!(
+            h.config
+                .set_bot_choice_auto_expire(rev, BotChoiceAutoExpire::After24h)
+                .await
+                .unwrap(),
+            maka_agent_facts::configuration::policy::RuntimePolicyMutationResult::Committed {
+                revision: rev + 1
+            }
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let persisted = loop {
+            if let Some(msg) = owner.bot.outbox_message(&bot, 1).await.unwrap()
+                && msg
+                    .choices
+                    .as_ref()
+                    .and_then(|c| c.resolution.as_ref())
+                    .is_some()
+            {
+                break msg;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "expected background watcher to persist expired card without lazy botOutbox sweep"
+            );
+            tokio::time::timeout(remaining, bot_changes.changed())
+                .await
+                .expect("expected bot_changes notification from background expiry watcher")
+                .expect("bot_changes channel closed");
+        };
+        let persisted_res = persisted
+            .choices
+            .as_ref()
+            .and_then(|c| c.resolution.as_ref())
+            .expect("persisted resolution");
+        assert_eq!(
+            persisted_res.dismissed_by,
+            Some(crate::contract::BotChoiceDismissActor::System)
+        );
+        assert_eq!(persisted_res.note.as_deref(), Some("Expired after 24h"));
+        assert_eq!(persisted_res.message_id, None);
+        assert_eq!(persisted_res.turn_id, None);
+
+        let after = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(after["openChoices"].as_array().unwrap().len(), 1, "{after}");
+        assert_eq!(after["openChoices"][0]["sequence"], 2);
+        assert_eq!(after["openChoices"][0]["choices"]["id"], "fresh_card");
+        let expired_msg = &after["messages"][0];
+        assert_eq!(expired_msg["sequence"], 1);
+        assert_eq!(
+            expired_msg["choices"]["resolution"]["dismissedBy"],
+            "system"
+        );
+        assert_eq!(
+            expired_msg["choices"]["resolution"]["note"],
+            "Expired after 24h"
+        );
+        assert!(expired_msg["choices"]["resolution"]["messageId"].is_null());
+        assert!(expired_msg["choices"]["resolution"]["turnId"].is_null());
+
+        let rev_after = after["choiceResolution"]["revision"].as_u64().unwrap();
+        let again = gateway_query(
+            &services,
+            "botOutbox",
+            json!({ "sessionId": bot, "after": 0, "limit": 10 }),
+        )
+        .await;
+        assert_eq!(
+            again["choiceResolution"]["revision"].as_u64(),
+            Some(rev_after)
+        );
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before,
+            "auto-expiring choices must never wake the Bot"
+        );
+
+        retire(&host).await;
+        h.finish(mock).await;
+    }
+
+    #[tokio::test]
+    async fn real_owner_bot_choice_respond_rejects_expired_card_without_waking_bot() {
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let script = Arc::new(Script::default());
+        let mock = start_mock(script.clone()).await;
+        let h = Harness::new(&mock).await;
+        let rev = h.config.runtime_policy().await.unwrap().revision;
+        assert_eq!(
+            h.config
+                .set_bot_choice_auto_expire(rev, BotChoiceAutoExpire::After24h)
+                .await
+                .unwrap(),
+            maka_agent_facts::configuration::policy::RuntimePolicyMutationResult::Committed {
+                revision: rev + 1
+            }
+        );
+        let (host, services, owner) = h.open_host_with_owner().await;
+        let bot = open_bot(&services).await;
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let old_at = now_ms - 30 * 60 * 60 * 1_000;
+        let prefix = bot
+            .rsplit_once('_')
+            .map(|(head, _)| format!("{head}_"))
+            .expect("bot session prefix");
+        let storage = maka_host_runtime::storage::Storage::new(
+            h.store.clone(),
+            prefix,
+            maka_plugin_core::storage::Namespace::new(
+                "maka.bot",
+                maka_plugin_core::scope::Scope::Profile,
+            )
+            .unwrap(),
+        );
+        let data = h.store.data_writer().unwrap();
+        let prompt = crate::contract::BotChoicePrompt {
+            id: "stale_card".into(),
+            prompt: "Stale decision".into(),
+            mode: crate::contract::BotChoiceMode::Single,
+            options: vec![crate::contract::BotChoiceOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+                description: None,
+            }],
+            allow_other: false,
+            resolution: None,
+        };
+        let mutations = vec![
+            maka_plugin_core::storage::Mutation {
+                key: format!("outbox/{bot}/message/{:020}", 1u64),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(
+                    serde_json::to_value(crate::contract::BotMessage {
+                        discovery: None,
+                        sequence: 1,
+                        message_id: "m-1".into(),
+                        index: 0,
+                        text: "Stale msg".into(),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at: old_at,
+                        turn_id: Some("turn-1".into()),
+                    })
+                    .unwrap(),
+                ),
+            },
+            maka_plugin_core::storage::Mutation {
+                key: format!("outbox/{bot}/head"),
+                expected_revision: None,
+                data: maka_plugin_core::storage::Data::Present(json!({ "through": 1 })),
+            },
+        ];
+        data.write(storage.prepare_statement(mutations, &data).unwrap())
+            .await
+            .unwrap();
+
+        let before_msg = owner.bot.outbox_message(&bot, 1).await.unwrap().unwrap();
+        assert!(before_msg.choices.unwrap().resolution.is_none());
+
+        let calls_before = script.calls.load(Ordering::SeqCst);
+        let response = gateway_mutate(
+            &services,
+            "respondBotChoice",
+            json!({
+                "sessionId": bot,
+                "sequence": 1,
+                "choiceId": "stale_card",
+                "selectedOptionIds": ["yes"],
+            }),
+        )
+        .await;
+        assert_eq!(response["kind"], "already_resolved", "{response}");
+        assert_eq!(response["sequence"], 1);
+        assert_eq!(response["choiceId"], "stale_card");
+        assert_eq!(response["resolution"]["dismissedBy"], "system");
+        assert_eq!(response["resolution"]["note"], "Expired after 24h");
+        assert!(response["resolution"]["messageId"].is_null());
+        assert!(response["resolution"]["turnId"].is_null());
+        assert!(response["choiceResolutionRevision"].as_u64().is_some());
+
+        let persisted = owner.bot.outbox_message(&bot, 1).await.unwrap().unwrap();
+        let persisted_res = persisted
+            .choices
+            .unwrap()
+            .resolution
+            .expect("expired card should be persisted as dismissed");
+        assert_eq!(
+            persisted_res.dismissed_by,
+            Some(crate::contract::BotChoiceDismissActor::System)
+        );
+        assert_eq!(persisted_res.note.as_deref(), Some("Expired after 24h"));
+        assert!(owner.bot.open_choices(&bot).await.unwrap().is_empty());
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            script.calls.load(Ordering::SeqCst),
+            calls_before,
+            "responding to an expired card must never enqueue a message or wake the Bot"
         );
 
         retire(&host).await;

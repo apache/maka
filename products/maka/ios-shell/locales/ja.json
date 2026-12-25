@@ -1077,5 +1077,6 @@
   "Running {detail}": "{detail} を実行中",
   "Editing {detail}": "{detail} を編集中",
   "Reading {detail}": "{detail} を読み取り中",
-  "Worker running": "処理中"
+  "Worker running": "処理中",
+  "Expired": "期限切れ"
 }
