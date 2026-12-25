@@ -1100,6 +1100,8 @@ hybrid-array@0.4.15 (MIT OR Apache-2.0); authors declared by package: RustCrypto
 inout@0.2.5 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 keccak@0.2.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 md-5@0.11.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
+ml-kem@0.3.7 (Apache-2.0 OR MIT)
+module-lattice@0.2.7 (Apache-2.0 OR MIT)
 p256@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 p384@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers, Frank Denis <github@pureftpd.org>
 p521@0.14.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1161,6 +1163,8 @@ https://crates.io/api/v1/crates/hybrid-array/0.4.15/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/inout/0.2.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/keccak/0.2.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/md-5/0.11.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ml-kem/0.3.7/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/module-lattice/0.2.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p256/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p384/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p521/0.14.1/download :: LICENSE-APACHE
@@ -1697,9 +1701,9 @@ Apache License
 
 ================================================================================
 
-ahash@0.8.12 (MIT OR Apache-2.0); authors declared by package: Tom Kaitchuck <Tom.Kaitchuck@gmail.com>
+ahash@0.8.17 (MIT OR Apache-2.0); authors declared by package: Tom Kaitchuck <Tom.Kaitchuck@gmail.com>
 
-https://crates.io/api/v1/crates/ahash/0.8.12/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/ahash/0.8.17/download :: LICENSE-MIT
 
 Copyright (c) 2018 Tom Kaitchuck
 
@@ -1729,7 +1733,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-ahash@0.8.12 (MIT OR Apache-2.0); authors declared by package: Tom Kaitchuck <Tom.Kaitchuck@gmail.com>
+ahash@0.8.17 (MIT OR Apache-2.0); authors declared by package: Tom Kaitchuck <Tom.Kaitchuck@gmail.com>
 ambient-authority@0.0.2 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 arc-swap@1.9.3 (MIT OR Apache-2.0); authors declared by package: Michal 'vorner' Vaner <vorner@vorner.cz>
 arrayvec@0.7.8 (MIT OR Apache-2.0); authors declared by package: bluss
@@ -1801,7 +1805,6 @@ flate2@1.1.11 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <a
 fnv@1.0.7 (Apache-2.0 / MIT); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 form_urlencoded@1.2.3 (MIT OR Apache-2.0); authors declared by package: The rust-url developers
 fraction@0.15.4 (MIT OR Apache-2.0); authors declared by package: dnsl48 <dnsl48@gmail.com>
-fraction@0.17.0 (MIT OR Apache-2.0); authors declared by package: dnsl48 <dnsl48@gmail.com>
 fs-err@2.11.0 (MIT/Apache-2.0); authors declared by package: Andrew Hickman <andrew.hickman1@sky.com>
 fs-set-times@0.20.3 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 fs2@0.4.3 (MIT/Apache-2.0); authors declared by package: Dan Burkert <dan@danburkert.com>
@@ -1970,7 +1973,7 @@ x509-parser@0.18.1 (MIT OR Apache-2.0); authors declared by package: Pierre Chif
 xml5ever@0.18.1 (MIT OR Apache-2.0); authors declared by package: The xml5ever project developers
 yasna@0.6.0 (MIT OR Apache-2.0); authors declared by package: Masaki Hara <ackie.h.gmai@gmail.com>
 
-https://crates.io/api/v1/crates/ahash/0.8.12/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ahash/0.8.17/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ambient-authority/0.0.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/arc-swap/1.9.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/arrayvec/0.7.8/download :: LICENSE-APACHE
@@ -2040,7 +2043,6 @@ https://crates.io/api/v1/crates/flate2/1.1.11/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fnv/1.0.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/form_urlencoded/1.2.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fraction/0.15.4/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/fraction/0.17.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fs-err/2.11.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fs-set-times/0.20.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fs2/0.4.3/download :: LICENSE-APACHE
@@ -8589,7 +8591,6 @@ DEALINGS IN THE SOFTWARE.
 bitflags@1.3.2 (MIT/Apache-2.0); authors declared by package: The Rust Project Developers
 bitflags@2.13.2 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers
 fraction@0.15.4 (MIT OR Apache-2.0); authors declared by package: dnsl48 <dnsl48@gmail.com>
-fraction@0.17.0 (MIT OR Apache-2.0); authors declared by package: dnsl48 <dnsl48@gmail.com>
 glob@0.3.4 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers
 log@0.4.35 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers
 num-bigint@0.4.8 (MIT OR Apache-2.0); authors declared by package: The Rust Project Developers
@@ -8609,7 +8610,6 @@ relative-path@2.0.3 (MIT OR Apache-2.0); authors declared by package: John-John 
 https://crates.io/api/v1/crates/bitflags/1.3.2/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/bitflags/2.13.2/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/fraction/0.15.4/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/fraction/0.17.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/glob/0.3.4/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/log/0.4.35/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/num-bigint/0.4.8/download :: LICENSE-MIT
@@ -10035,13 +10035,15 @@ library.
 
 ================================================================================
 
-calamine@0.40.0 (MIT); authors declared by package: Johann Tuffe <tafia973@gmail.com>
+calamine@0.41.0 (MIT); authors declared by package: Johann Tuffe <tafia973@gmail.com>
 quick-xml@0.41.0 (MIT)
 quick-xml@0.42.0 (MIT)
+quick-xml@0.43.0 (MIT)
 
-https://crates.io/api/v1/crates/calamine/0.40.0/download :: LICENSE-MIT.md
+https://crates.io/api/v1/crates/calamine/0.41.0/download :: LICENSE-MIT.md
 https://crates.io/api/v1/crates/quick-xml/0.41.0/download :: LICENSE-MIT.md
 https://crates.io/api/v1/crates/quick-xml/0.42.0/download :: LICENSE-MIT.md
+https://crates.io/api/v1/crates/quick-xml/0.43.0/download :: LICENSE-MIT.md
 
 The MIT License (MIT)
 
@@ -13762,8 +13764,10 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 
 crypto-common@0.2.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
+kem@0.3.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
 https://crates.io/api/v1/crates/crypto-common/0.2.2/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/kem/0.3.0/download :: LICENSE-MIT
 
 Copyright (c) 2021-2026 RustCrypto Developers
 
@@ -17774,11 +17778,13 @@ fancy-regex@0.14.0 (MIT); authors declared by package: Raph Levien <raph@google.
 fancy-regex@0.16.2 (MIT); authors declared by package: Raph Levien <raph@google.com>, Robin Stocker <robin@nibor.org>, Keith Hall <keith.hall@available.systems>
 fancy-regex@0.18.0 (MIT); authors declared by package: Raph Levien <raph@google.com>, Robin Stocker <robin@nibor.org>, Keith Hall <keith.hall@available.systems>
 fancy-regex@0.20.2 (MIT); authors declared by package: Raph Levien <raph@google.com>, Robin Stocker <robin@nibor.org>, Keith Hall <keith.hall@available.systems>
+fancy-regex@0.21.0 (MIT); authors declared by package: Raph Levien <raph@google.com>, Robin Stocker <robin@nibor.org>, Keith Hall <keith.hall@available.systems>
 
 https://crates.io/api/v1/crates/fancy-regex/0.14.0/download :: LICENSE
 https://crates.io/api/v1/crates/fancy-regex/0.16.2/download :: LICENSE
 https://crates.io/api/v1/crates/fancy-regex/0.18.0/download :: LICENSE
 https://crates.io/api/v1/crates/fancy-regex/0.20.2/download :: LICENSE
+https://crates.io/api/v1/crates/fancy-regex/0.21.0/download :: LICENSE
 
 The MIT License
 
@@ -23209,12 +23215,12 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 
-iroh-base@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
-iroh-dns@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-base@1.7.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-dns@1.7.0 (MIT OR Apache-2.0); authors declared by package: n0 team
 n0-dns-resolver@0.1.1 (MIT OR Apache-2.0); authors declared by package: n0 team
 
 https://crates.io/api/v1/crates/n0-dns-resolver/0.1.1/download :: LICENSE-APACHE
-https://raw.githubusercontent.com/n0-computer/iroh/9432590936f1bb9b7ad6d3933d5584c0da1478fd/LICENSE-APACHE
+https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-APACHE
 
 Apache License
                         Version 2.0, January 2004
@@ -23420,12 +23426,12 @@ limitations under the License.
 
 ================================================================================
 
-iroh-base@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
-iroh-dns@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-base@1.7.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-dns@1.7.0 (MIT OR Apache-2.0); authors declared by package: n0 team
 n0-dns-resolver@0.1.1 (MIT OR Apache-2.0); authors declared by package: n0 team
 
 https://crates.io/api/v1/crates/n0-dns-resolver/0.1.1/download :: LICENSE-MIT
-https://raw.githubusercontent.com/n0-computer/iroh/9432590936f1bb9b7ad6d3933d5584c0da1478fd/LICENSE-MIT
+https://raw.githubusercontent.com/n0-computer/iroh/21eba9a79aacee3542db5ca2e820c8414e36f26f/LICENSE-MIT
 
 Copyright 2025 N0, INC.
 
@@ -23711,9 +23717,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-iroh-relay@1.6.0 (MIT OR Apache-2.0); authors declared by package: n0 team
+iroh-relay@1.7.0 (MIT OR Apache-2.0); authors declared by package: n0 team
 
-https://crates.io/api/v1/crates/iroh-relay/1.6.0/download :: LICENSE-BSD3
+https://crates.io/api/v1/crates/iroh-relay/1.7.0/download :: LICENSE-BSD3
 
 Parts of the code has been derived from tailscale, which is under the following license.
 
@@ -23748,9 +23754,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 
-iroh@1.6.0 (MIT OR Apache-2.0); authors declared by package: dignifiedquire <me@dignifiedquire.com>, n0 team
+iroh@1.7.0 (MIT OR Apache-2.0); authors declared by package: dignifiedquire <me@dignifiedquire.com>, n0 team
 
-https://crates.io/api/v1/crates/iroh/1.6.0/download :: LICENSE-BSD3
+https://crates.io/api/v1/crates/iroh/1.7.0/download :: LICENSE-BSD3
 
 Parts of the code has been derived from tailscale, which is under the following license.
 Specifically the following files are most relevant
@@ -23915,20 +23921,21 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
+jsonschema-graph@0.67.0 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
 jsonschema-regex@0.46.10 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
-jsonschema-regex@0.63.1 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
-jsonschema-value@0.63.1 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
+jsonschema-regex@0.67.0 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
+jsonschema-value@0.67.0 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
 jsonschema@0.46.10 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
-jsonschema@0.63.1 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
+jsonschema@0.67.0 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
 referencing@0.46.10 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
-referencing@0.63.1 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
+referencing@0.67.0 (MIT); authors declared by package: Dmitry Dygalo <dmitry@dygalo.dev>
 
 https://crates.io/api/v1/crates/jsonschema/0.46.10/download :: LICENSE
-https://crates.io/api/v1/crates/jsonschema/0.63.1/download :: LICENSE
+https://crates.io/api/v1/crates/jsonschema/0.67.0/download :: LICENSE
 https://crates.io/api/v1/crates/referencing/0.46.10/download :: LICENSE
-https://crates.io/api/v1/crates/referencing/0.63.1/download :: LICENSE
+https://crates.io/api/v1/crates/referencing/0.67.0/download :: LICENSE
 https://raw.githubusercontent.com/Stranger6667/jsonschema/ecaeceac2340908a8fbf71404442296bd1536520/LICENSE
-https://raw.githubusercontent.com/Stranger6667/jsonschema/fe0cbd3546801b24ab9dc2ff423cbc8b1f6e8a1e/LICENSE
+https://raw.githubusercontent.com/Stranger6667/jsonschema/fbaca1d845dd9a5e74c61c6c87546c6fbe01bc0b/LICENSE
 
 MIT License
 
@@ -24222,6 +24229,26 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+================================================================================
+
+kem@0.3.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+
+https://crates.io/api/v1/crates/kem/0.3.0/download :: LICENSE-APACHE
+
+Copyright 2021 RustCrypto Developers
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
 
 ================================================================================
 
@@ -26672,6 +26699,34 @@ THE SOFTWARE.
 
 ================================================================================
 
+ml-kem@0.3.7 (Apache-2.0 OR MIT)
+module-lattice@0.2.7 (Apache-2.0 OR MIT)
+
+https://crates.io/api/v1/crates/ml-kem/0.3.7/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/module-lattice/0.2.7/download :: LICENSE-MIT
+
+Copyright (c) 2024-2026 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+================================================================================
+
 monty-alloc@1.7.0 (MIT); authors declared by package: Samuel Colvin <samuel@pydantic.dev>
 monty-macros@1.7.0 (MIT); authors declared by package: Samuel Colvin <samuel@pydantic.dev>
 monty-types@1.7.0 (MIT); authors declared by package: Samuel Colvin <samuel@pydantic.dev>
@@ -27250,14 +27305,11 @@ msvc_spectre_libs@0.1.3 (MIT OR Apache-2.0)
 mxc-sdk@1.3.0 (MIT)
 windows-collections@0.2.0 (MIT OR Apache-2.0)
 windows-collections@0.3.2 (MIT OR Apache-2.0)
-windows-core@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.61.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.62.2 (MIT OR Apache-2.0)
 windows-future@0.2.1 (MIT OR Apache-2.0)
 windows-future@0.3.2 (MIT OR Apache-2.0)
-windows-implement@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-implement@0.60.2 (MIT OR Apache-2.0)
-windows-interface@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-interface@0.59.3 (MIT OR Apache-2.0)
 windows-link@0.1.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-link@0.101.0 (MIT OR Apache-2.0)
@@ -27265,10 +27317,8 @@ windows-link@0.2.1 (MIT OR Apache-2.0)
 windows-numerics@0.2.0 (MIT OR Apache-2.0)
 windows-numerics@0.3.1 (MIT OR Apache-2.0)
 windows-registry@0.6.1 (MIT OR Apache-2.0)
-windows-result@0.2.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.3.4 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.4.1 (MIT OR Apache-2.0)
-windows-strings@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.4.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.5.1 (MIT OR Apache-2.0)
 windows-sys@0.101.0 (MIT OR Apache-2.0)
@@ -27277,7 +27327,6 @@ windows-sys@0.61.2 (MIT OR Apache-2.0)
 windows-targets@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.2.1 (MIT OR Apache-2.0)
-windows@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.61.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.62.2 (MIT OR Apache-2.0)
 windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
@@ -27285,14 +27334,11 @@ windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Mic
 https://crates.io/api/v1/crates/msvc_spectre_libs/0.1.3/download :: LICENSE
 https://crates.io/api/v1/crates/windows-collections/0.2.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-collections/0.3.2/download :: license-mit
-https://crates.io/api/v1/crates/windows-core/0.58.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-core/0.61.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-core/0.62.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-future/0.2.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-future/0.3.2/download :: license-mit
-https://crates.io/api/v1/crates/windows-implement/0.58.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-implement/0.60.2/download :: license-mit
-https://crates.io/api/v1/crates/windows-interface/0.58.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-interface/0.59.3/download :: license-mit
 https://crates.io/api/v1/crates/windows-link/0.1.3/download :: license-mit
 https://crates.io/api/v1/crates/windows-link/0.101.0/download :: license-mit
@@ -27300,10 +27346,8 @@ https://crates.io/api/v1/crates/windows-link/0.2.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-numerics/0.2.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-numerics/0.3.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-registry/0.6.1/download :: license-mit
-https://crates.io/api/v1/crates/windows-result/0.2.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-result/0.3.4/download :: license-mit
 https://crates.io/api/v1/crates/windows-result/0.4.1/download :: license-mit
-https://crates.io/api/v1/crates/windows-strings/0.1.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.4.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.5.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-sys/0.101.0/download :: license-mit
@@ -27312,7 +27356,6 @@ https://crates.io/api/v1/crates/windows-sys/0.61.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-targets/0.52.6/download :: license-mit
 https://crates.io/api/v1/crates/windows-threading/0.1.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-threading/0.2.1/download :: license-mit
-https://crates.io/api/v1/crates/windows/0.58.0/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.61.3/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.62.2/download :: license-mit
 https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download :: license-mit
@@ -42030,9 +42073,9 @@ limitations under the License.
 
 ================================================================================
 
-rmcp@3.11.0 (Apache-2.0)
+rmcp@3.17.0 (Apache-2.0)
 
-https://crates.io/api/v1/crates/rmcp/3.11.0/download :: LICENSE
+https://crates.io/api/v1/crates/rmcp/3.17.0/download :: LICENSE
 
 The MCP project is undergoing a licensing transition from the MIT License to the Apache License, Version 2.0 ("Apache-2.0"). All new code and specification contributions to the project are licensed under Apache-2.0. Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
 
@@ -51712,14 +51755,11 @@ SOFTWARE.
 
 windows-collections@0.2.0 (MIT OR Apache-2.0)
 windows-collections@0.3.2 (MIT OR Apache-2.0)
-windows-core@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.61.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.62.2 (MIT OR Apache-2.0)
 windows-future@0.2.1 (MIT OR Apache-2.0)
 windows-future@0.3.2 (MIT OR Apache-2.0)
-windows-implement@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-implement@0.60.2 (MIT OR Apache-2.0)
-windows-interface@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-interface@0.59.3 (MIT OR Apache-2.0)
 windows-link@0.1.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-link@0.101.0 (MIT OR Apache-2.0)
@@ -51727,10 +51767,8 @@ windows-link@0.2.1 (MIT OR Apache-2.0)
 windows-numerics@0.2.0 (MIT OR Apache-2.0)
 windows-numerics@0.3.1 (MIT OR Apache-2.0)
 windows-registry@0.6.1 (MIT OR Apache-2.0)
-windows-result@0.2.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.3.4 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.4.1 (MIT OR Apache-2.0)
-windows-strings@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.4.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.5.1 (MIT OR Apache-2.0)
 windows-sys@0.101.0 (MIT OR Apache-2.0)
@@ -51739,21 +51777,17 @@ windows-sys@0.61.2 (MIT OR Apache-2.0)
 windows-targets@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.2.1 (MIT OR Apache-2.0)
-windows@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.61.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.62.2 (MIT OR Apache-2.0)
 windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 
 https://crates.io/api/v1/crates/windows-collections/0.2.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-collections/0.3.2/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-core/0.58.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-core/0.61.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-core/0.62.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-future/0.2.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-future/0.3.2/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-implement/0.58.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-implement/0.60.2/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-interface/0.58.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-interface/0.59.3/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-link/0.1.3/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-link/0.101.0/download :: license-apache-2.0
@@ -51761,10 +51795,8 @@ https://crates.io/api/v1/crates/windows-link/0.2.1/download :: license-apache-2.
 https://crates.io/api/v1/crates/windows-numerics/0.2.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-numerics/0.3.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-registry/0.6.1/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-result/0.2.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-result/0.3.4/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-result/0.4.1/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-strings/0.1.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-strings/0.4.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-strings/0.5.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-sys/0.101.0/download :: license-apache-2.0
@@ -51773,7 +51805,6 @@ https://crates.io/api/v1/crates/windows-sys/0.61.2/download :: license-apache-2.
 https://crates.io/api/v1/crates/windows-targets/0.52.6/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-threading/0.1.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-threading/0.2.1/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows/0.58.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.61.3/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.62.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download :: license-apache-2.0
