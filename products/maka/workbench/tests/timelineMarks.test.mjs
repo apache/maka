@@ -20,13 +20,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  INITIAL_UNREAD_PLACING,
+  cancelPlacingVisit,
+  clearReadVisitState,
+  compactScrollEndState,
+  compactScrollIntentCancelsPlacing,
   dayMarks,
+  endReadVisitState,
   resolveRoomVisit,
   roomOpenTarget,
-  turnHeads,
-  unreadAfter,
   rowsLaidOut,
   rowsPastViewport,
+  stepUnreadPlacing,
+  stopPlacingVisit,
+  turnHeads,
+  unreadAfter,
   unreadPlacement,
   unreadReplyTurn,
 } from '../app/timelineMarksCore.ts';
@@ -265,4 +273,216 @@ test('dayMarks respects explicit timeZone across UTC midnight', () => {
   ];
   assert.deepEqual([...dayMarks(sections, true, 'UTC').keys()], ['a', 'b']);
   assert.deepEqual([...dayMarks(sections, true, 'America/New_York').keys()], ['a']);
+});
+
+const stepPlacing = (state, overrides) => {
+  const heights = overrides.heights ?? [];
+  return stepUnreadPlacing(state, {
+    index: overrides.index,
+    canOpen: overrides.canOpen ?? true,
+    viewport: overrides.viewport,
+    count: overrides.count ?? heights.length,
+    height: (row) => heights[row],
+    inset: 12,
+    tolerance: 24,
+    padding: 16,
+    endTolerance: 1,
+  });
+};
+
+test('stepUnreadPlacing never leaks pre-jump tail fits into post-jump resume', () => {
+  // At the tail before jumping, rowsPastViewport is false, yet the unread reply starts above.
+  const jump = stepPlacing(INITIAL_UNREAD_PLACING, {
+    index: 3,
+    viewport: { index: 3, offset: 616, height: 300 },
+    heights: [100, 100, 100, 900],
+  });
+  assert.equal(jump.kind, 'jump');
+  assert.equal(jump.state.jumped, true);
+  assert.equal(jump.state.fits, false);
+
+  // If the anchor disappears or the viewport goes unmeasured after jumping, never resume to bottom.
+  const unmeasured = stepPlacing(jump.state, {
+    index: 3,
+    canOpen: false,
+    viewport: null,
+    heights: [100, 100, 100, 900],
+  });
+  assert.equal(unmeasured.kind, 'wait');
+  assert.equal(unmeasured.state.fits, false);
+
+  const vanished = stepPlacing(jump.state, {
+    index: -1,
+    canOpen: false,
+    viewport: { index: 3, offset: 0, height: 300 },
+    heights: [100, 100, 100, 900],
+  });
+  assert.deepEqual(vanished, { kind: 'done', resumeFollowing: false });
+});
+
+test('stepUnreadPlacing ignores post-jump placement below when unread rows still extend past viewport', () => {
+  const jumped = { jumped: true, fits: false, previous: null };
+  // Row 2 (visible in the 12pt inset) grew taller and pushed row 3 past inset + tolerance,
+  // while row 3 still extends far beyond the 300pt viewport.
+  const first = stepPlacing(jumped, {
+    index: 3,
+    canOpen: false,
+    viewport: { index: 2, offset: 50, height: 300 },
+    heights: [100, 100, 150, 900],
+  });
+  assert.equal(first.kind, 'wait');
+  assert.equal(first.state.fits, false);
+
+  const settled = stepPlacing(first.state, {
+    index: 3,
+    canOpen: false,
+    viewport: { index: 2, offset: 50, height: 300 },
+    heights: [100, 100, 150, 900],
+  });
+  assert.deepEqual(settled, { kind: 'done', resumeFollowing: false });
+});
+
+test('stepUnreadPlacing resumes following only when post-jump content genuinely fits', () => {
+  const jumped = { jumped: true, fits: false, previous: null };
+  const first = stepPlacing(jumped, {
+    index: 0,
+    canOpen: false,
+    viewport: { index: 0, offset: -16, height: 332 },
+    heights: [300],
+  });
+  assert.equal(first.kind, 'wait');
+  assert.equal(first.state.fits, true);
+
+  // An early anchor loss or null measurement after a transient fits=true must not resume.
+  const vanished = stepPlacing(first.state, {
+    index: -1,
+    canOpen: false,
+    viewport: { index: 0, offset: -16, height: 332 },
+    heights: [300],
+  });
+  assert.deepEqual(vanished, { kind: 'done', resumeFollowing: false });
+
+  const unmeasured = stepPlacing(first.state, {
+    index: 0,
+    canOpen: false,
+    viewport: null,
+    heights: [300],
+  });
+  assert.equal(unmeasured.kind, 'wait');
+  assert.equal(unmeasured.state.fits, false);
+
+  // Two agreeing post-jump measurements with past === false resume following.
+  const settled = stepPlacing(first.state, {
+    index: 0,
+    canOpen: false,
+    viewport: { index: 0, offset: -16, height: 332 },
+    heights: [300],
+  });
+  assert.deepEqual(settled, { kind: 'done', resumeFollowing: true });
+});
+
+test('stepUnreadPlacing exits immediately when anchor is missing or opening is disallowed', () => {
+  const missingPreJump = stepPlacing(INITIAL_UNREAD_PLACING, {
+    index: -1,
+    viewport: { index: 0, offset: 0, height: 300 },
+    heights: [100, 100],
+  });
+  assert.deepEqual(missingPreJump, { kind: 'done', resumeFollowing: false });
+
+  const blockedPreJump = stepPlacing(INITIAL_UNREAD_PLACING, {
+    index: 1,
+    canOpen: false,
+    viewport: { index: 1, offset: 500, height: 300 },
+    heights: [100, 900],
+  });
+  assert.deepEqual(blockedPreJump, { kind: 'done', resumeFollowing: false });
+});
+
+test('cancelPlacingVisit and clearReadVisitState exit placing without setting scroll interruption', () => {
+  const boundary = { kind: 'after', rowId: 'r-1' };
+  const placing = {
+    visit: { phase: 'placing', boundary },
+    ticket: 3,
+    interrupted: false,
+  };
+
+  // Explicit navigation (jumpLatest, navigateTurn, ToC, Recall, chooseReading) cancels placing
+  // cleanly while preserving the New line boundary and keeping interrupted false.
+  const cancelled = cancelPlacingVisit(placing);
+  assert.deepEqual(cancelled, {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: false,
+  });
+  assert.notEqual(cancelled.visit, placing.visit);
+
+  // Sending (including sendExternalPrompt) clears the visit and bumps the ticket.
+  const cleared = clearReadVisitState(placing);
+  assert.deepEqual(cleared, {
+    visit: { phase: 'reading', boundary: null },
+    ticket: 4,
+    interrupted: false,
+  });
+
+  // Clearing while capturing invalidates the in-flight capture ticket; away stays away.
+  const clearedCapture = clearReadVisitState({
+    visit: { phase: 'capturing' },
+    ticket: 5,
+    interrupted: true,
+  });
+  assert.deepEqual(clearedCapture, {
+    visit: { phase: 'reading', boundary: null },
+    ticket: 6,
+    interrupted: false,
+  });
+  const clearedAway = clearReadVisitState({
+    visit: { phase: 'away' },
+    ticket: 6,
+    interrupted: true,
+  });
+  assert.deepEqual(clearedAway, {
+    visit: { phase: 'away' },
+    ticket: 6,
+    interrupted: false,
+  });
+
+  // User scroll gesture stops placing and marks interrupted=true; leaving clears it.
+  const stopped = stopPlacingVisit(placing);
+  assert.deepEqual(stopped, {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: true,
+  });
+  assert.deepEqual(endReadVisitState(stopped), {
+    visit: { phase: 'away' },
+    ticket: 4,
+    interrupted: false,
+  });
+});
+
+test('compact scroll helpers clear sticky placingInterrupted on 0-delta end and downward wheel', () => {
+  // 0-delta drag or bottom-edge scroll returning to idle clears interrupted.
+  assert.deepEqual(compactScrollEndState('dragging', 400, 400, true), {
+    scrollInput: 'idle',
+    interrupted: false,
+  });
+  // Pending movement still arriving preserves interrupted until onScroll runs.
+  assert.deepEqual(compactScrollEndState('dragging', 350, 400, true), {
+    scrollInput: 'pending',
+    interrupted: true,
+  });
+  // Already idle stays idle and cleared.
+  assert.deepEqual(compactScrollEndState('idle', 400, 400, true), {
+    scrollInput: 'idle',
+    interrupted: false,
+  });
+
+  // End intent and non-drag downward wheel cancel placing without sticking interrupted.
+  assert.equal(compactScrollIntentCancelsPlacing('end', undefined, 'idle'), true);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', 16, 'idle'), true);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', 16, 'dragging'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', -16, 'idle'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', 0, 'idle'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('scroll', undefined, 'idle'), false);
+  assert.equal(compactScrollIntentCancelsPlacing('start', undefined, 'idle'), false);
 });

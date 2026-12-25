@@ -264,17 +264,24 @@ import {
   dayLabel,
   NewDivider,
 } from '../../../../products/maka/workbench/app/TimelineDividers';
-import { dayKey } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
+  INITIAL_UNREAD_PLACING,
+  cancelPlacingVisit,
+  clearReadVisitState,
+  compactScrollEndState,
+  compactScrollIntentCancelsPlacing,
+  dayKey,
   dayMarks,
-  rowsLaidOut,
-  rowsPastViewport,
+  endReadVisitState,
+  stepUnreadPlacing,
+  stopPlacingVisit,
   turnHeads,
   unreadAfter,
-  unreadPlacement,
   unreadReplyTurn,
+  type PlacingControl,
   type ReadBoundary,
   type TurnHead,
+  type UnreadVisitPhase,
 } from '../../../../products/maka/workbench/app/timelineMarksCore';
 import {
   botTurnEnding,
@@ -689,12 +696,7 @@ type ChatReadPosition =
   | { kind: 'start' }
   | { kind: 'reply'; through: number; latest: number };
 type ChatBoundary = ReadBoundary | { kind: 'reply'; through: number; latest: number };
-type ChatVisit =
-  | { phase: 'away' }
-  | { phase: 'capturing' }
-  | { phase: 'settling'; raw: ChatReadPosition }
-  | { phase: 'placing'; boundary: ChatBoundary }
-  | { phase: 'reading'; boundary: ChatBoundary | null };
+type ChatVisit = UnreadVisitPhase<ChatReadPosition, ChatBoundary>;
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
@@ -2497,17 +2499,25 @@ export function Conversation(props: ConversationProps) {
       (visit.phase === 'settling' && visit.raw.kind !== 'reply')
     );
   };
-  // The user scrolling takes over from the jump to the New line.
-  const stopPlacing = () => {
-    const visit = chatVisit();
-    if (visit.phase !== 'placing') return;
-    placingInterrupted = true;
-    chatVisit.set({ phase: 'reading', boundary: visit.boundary });
+  const applyPlacingControl = (
+    next: (
+      control: PlacingControl<ChatReadPosition, ChatBoundary>,
+    ) => PlacingControl<ChatReadPosition, ChatBoundary>,
+  ) => {
+    const current: PlacingControl<ChatReadPosition, ChatBoundary> = {
+      visit: chatVisit(),
+      ticket: chatVisits,
+      interrupted: placingInterrupted,
+    };
+    const updated = next(current);
+    chatVisits = updated.ticket;
+    placingInterrupted = updated.interrupted;
+    if (updated.visit !== current.visit) chatVisit.set(updated.visit);
   };
-  const endReadVisit = () => {
-    chatVisits++;
-    chatVisit.set({ phase: 'away' });
-  };
+  const stopPlacing = () => applyPlacingControl(stopPlacingVisit);
+  const cancelPlacing = () => applyPlacingControl(cancelPlacingVisit);
+  const clearReadVisit = () => applyPlacingControl(clearReadVisitState);
+  const endReadVisit = () => applyPlacingControl(endReadVisitState);
   let list: ListRef | undefined;
   const scrollToTurn = (turnKey: string) => {
     const index =
@@ -2549,6 +2559,7 @@ export function Conversation(props: ConversationProps) {
   };
   const selectTrajectoryRange = (selection: TrajectorySelection | null) => {
     cancelPendingRestore();
+    cancelPlacing();
     batch(() => {
       trajectoryRange.set(selection);
       if (selection) historyFollowPaused.set(true);
@@ -2575,6 +2586,7 @@ export function Conversation(props: ConversationProps) {
     const entry = trajectoryByKey().get(key);
     if (!entry) return;
     cancelPendingRestore();
+    cancelPlacing();
     batch(() => {
       trajectoryQuery.set('');
       if (trajectoryResolvedRange() !== null) {
@@ -2604,6 +2616,7 @@ export function Conversation(props: ConversationProps) {
     if (!currentRow(rowId)) return;
     cancelPendingRestore();
     cancelNavigation();
+    cancelPlacing();
     batch(() => {
       innerReader.set(null);
       reading.set('trajectory');
@@ -2660,9 +2673,8 @@ export function Conversation(props: ConversationProps) {
   // starts is only known once two looks agree. Jump as soon as it is above; the read
   // acknowledgements wait for the end of this.
   const placeUnread = async (visit: Extract<ChatVisit, { phase: 'placing' }>) => {
-    let jumped = false;
-    let fits = false;
-    let previous: { index: number; offset: number; height: number } | null = null;
+    let state = INITIAL_UNREAD_PLACING;
+    let resumeFollowing = false;
     for (let look = 0; look < PLACING_LOOKS; look++) {
       const [start, frame] = await Promise.all([
         list?.measureScrollPosition().catch(() => null),
@@ -2671,48 +2683,39 @@ export function Conversation(props: ConversationProps) {
       // Leaving, sending or scrolling meanwhile has replaced the visit.
       if (!alive || chatVisit() !== visit) return;
       const anchor = unreadKey();
-      if (anchor === undefined || (!jumped && !canOpenAtUnread())) break;
-      if (start && frame) {
-        const viewport = { ...start, height: frame.bounds.size.height };
-        const keys = displayKeys();
-        const index = keys.indexOf(anchor);
-        const height = (row: number) => rowHeights.get(keys[row]!);
-        const placement = unreadPlacement({
-          index,
-          viewport,
-          height,
-          inset: ANCHOR_INSET,
-          tolerance: historyFollowThreshold,
-        });
-        const past = rowsPastViewport({
-          count: keys.length,
-          viewport,
-          height,
-          padding: platform.idiom === 'terminal' && !props.compact ? 0 : HISTORY_PADDING,
-          tolerance: historyEndTolerance,
-        });
-        // A first row that fits also sits at the top, where nothing is left to scroll.
-        fits = placement === 'below' || past === false;
-        if (!jumped && placement === 'above' && showAnchor(anchor, false)) {
-          jumped = true;
-          pausedAtUnread = true;
-          previous = null;
-        } else if (
-          previous?.index === viewport.index &&
-          Math.abs(viewport.offset - previous.offset) < 1 &&
-          previous.height === viewport.height &&
-          past !== undefined &&
-          rowsLaidOut(Math.min(viewport.index, index), index, height)
-        )
-          break;
-        else previous = viewport;
+      const keys = anchor === undefined ? [] : displayKeys();
+      const index = anchor === undefined ? -1 : keys.indexOf(anchor);
+      const step = stepUnreadPlacing(state, {
+        index,
+        canOpen: canOpenAtUnread(),
+        viewport: start && frame ? { ...start, height: frame.bounds.size.height } : null,
+        count: keys.length,
+        height: (row) => rowHeights.get(keys[row]!),
+        inset: ANCHOR_INSET,
+        tolerance: historyFollowThreshold,
+        padding: platform.idiom === 'terminal' && !props.compact ? 0 : HISTORY_PADDING,
+        endTolerance: historyEndTolerance,
+      });
+      if (step.kind === 'done') {
+        resumeFollowing = step.resumeFollowing;
+        break;
       }
+      if (step.kind === 'jump') {
+        if (!anchor || !showAnchor(anchor, false)) {
+          resumeFollowing = false;
+          break;
+        }
+        state = step.state;
+        pausedAtUnread = true;
+      } else {
+        state = step.state;
+      }
+      resumeFollowing = state.jumped && state.fits;
       await new Promise((resolve) => setTimeout(resolve, PLACING_INTERVAL));
       if (!alive || chatVisit() !== visit) return;
     }
-    // Everything unread fits after all: the jump stopped at the end, so keep following it.
-    if (jumped && fits) resumeHistoryFollowing();
-    chatVisit.set({ phase: 'reading', boundary: visit.boundary });
+    if (resumeFollowing) resumeHistoryFollowing();
+    if (chatVisit() === visit) chatVisit.set({ phase: 'reading', boundary: visit.boundary });
   };
   // Once history and, in Bot Chat, the unread replies are on screen, open at the New line when it
   // sits above what the list shows at its end. A saved reading position wins.
@@ -2742,9 +2745,9 @@ export function Conversation(props: ConversationProps) {
   const resumeHistoryFollowing = (animated = false, clearBookmark = true) => {
     cancelPendingRestore();
     cancelScrollSave();
+    cancelPlacing();
     if (clearBookmark && !props.compact) clearSessionReadingPosition(sessionId);
     pausedAtUnread = false;
-    placingInterrupted = false;
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.
@@ -4313,6 +4316,7 @@ export function Conversation(props: ConversationProps) {
   const navigateStart = async () => {
     if (!alive) return;
     cancelPendingRestore();
+    cancelPlacing();
     const target: HistoryNavigation = { kind: 'start' };
     historyDestination = {
       position: { kind: 'start' },
@@ -4406,6 +4410,7 @@ export function Conversation(props: ConversationProps) {
     if (!alive) throw new UiError('This conversation is closed.');
     if (!current()) throw new UiError('History navigation was cancelled.');
     cancelPendingRestore();
+    cancelPlacing();
     const target: HistoryNavigation = { kind: 'message', anchor };
     const destination = {
       position: {
@@ -4493,6 +4498,7 @@ export function Conversation(props: ConversationProps) {
     if (mode === 'scrub' && (reading() !== 'chat' || key === null)) return;
     cancelPendingRestore();
     cancelNavigation();
+    cancelPlacing();
     turnToc.cancelPendingJump();
     if (key !== null && !chapter) {
       if (reading() === 'trajectory') jumpTrajectoryTurn(item.turnKey);
@@ -5283,10 +5289,7 @@ export function Conversation(props: ConversationProps) {
       );
       return;
     }
-    if (chatVisit().phase !== 'away') {
-      chatVisits++;
-      chatVisit.set({ phase: 'reading', boundary: null });
-    }
+    clearReadVisit();
     if (pausedAtUnread && atHistoryTail()) resumeHistoryFollowing();
     try {
       const capturedQuotes = quotes();
@@ -5810,6 +5813,7 @@ export function Conversation(props: ConversationProps) {
     cancelPendingChoiceJump();
     cancelPendingRestore();
     cancelNavigation();
+    cancelPlacing();
     batch(() => {
       innerReader.set(null);
       reading.set(mode);
@@ -5898,6 +5902,7 @@ export function Conversation(props: ConversationProps) {
       edit: externalEdit,
       selection: selected,
     };
+    clearReadVisit();
     pendingDraft = externalEdit;
     heldDraft = savedComposerEdit;
     holding = true;
@@ -5914,7 +5919,7 @@ export function Conversation(props: ConversationProps) {
       if (failure.kind === 'reported') notice.set(failure.reason);
       return failure.kind;
     }
-    if (props.compact) resumeHistoryFollowing();
+    if (props.compact || (pausedAtUnread && atHistoryTail())) resumeHistoryFollowing();
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
@@ -6782,6 +6787,7 @@ export function Conversation(props: ConversationProps) {
       }
       cancelPendingRestore();
       cancelNavigation();
+      cancelPlacing();
       turnToc.cancelPendingJump();
       const seq = ++assetJumpSeq;
       const isCurrent = () => alive && seq === assetJumpSeq;
@@ -6850,6 +6856,7 @@ export function Conversation(props: ConversationProps) {
     }
     cancelPendingRestore();
     cancelNavigation();
+    cancelPlacing();
     turnToc.cancelPendingJump();
     const seq = ++assetJumpSeq;
     const isCurrent = () => alive && seq === assetJumpSeq;
@@ -7194,6 +7201,7 @@ export function Conversation(props: ConversationProps) {
     cancelPendingChoiceJump();
     cancelPendingRestore();
     cancelNavigation();
+    cancelPlacing();
     turnToc.cancelPendingJump();
     const switchingFromTrajectory = reading() !== 'chat';
     if (switchingFromTrajectory) reading.set('chat');
@@ -7651,6 +7659,7 @@ export function Conversation(props: ConversationProps) {
     stepSibling,
     focusActivity(turnId) {
       cancelNavigation();
+      cancelPlacing();
       if (reading() === 'trajectory') {
         const target = turnId ?? runTurn();
         if (target !== null) jumpTrajectoryTurn(target);
@@ -7723,6 +7732,7 @@ export function Conversation(props: ConversationProps) {
       if (!alive) return;
       cancelPendingRestore();
       cancelScrollSave();
+      cancelPlacing();
       if (!props.compact) clearSessionReadingPosition(sessionId);
       const showLatest = (animated = false) => {
         if (reading() === 'trajectory' && trajectoryRange() !== null) selectTrajectoryRange(null);
@@ -8207,6 +8217,7 @@ export function Conversation(props: ConversationProps) {
     onBeforeJump: () => {
       cancelPendingRestore();
       cancelNavigation();
+      cancelPlacing();
       historyScrollInput = 'idle';
       batch(() => {
         historyFollowPaused.set(true);
@@ -9038,11 +9049,19 @@ export function Conversation(props: ConversationProps) {
             historyScrollInput = 'dragging';
           }}
           onScrollEnd={({ offset }) => {
-            if (historyScrollInput !== 'idle')
-              historyScrollInput = offset.y === historyOffset ? 'idle' : 'pending';
+            const next = compactScrollEndState(
+              historyScrollInput,
+              offset.y,
+              historyOffset,
+              placingInterrupted,
+            );
+            historyScrollInput = next.scrollInput;
+            placingInterrupted = next.interrupted;
           }}
           onScrollIntent={({ intent, delta }) => {
-            stopPlacing();
+            if (compactScrollIntentCancelsPlacing(intent, delta, historyScrollInput))
+              cancelPlacing();
+            else stopPlacing();
             if (intent === 'end' && atHistoryTail()) resumeHistoryFollowing();
             else if (intent === 'scroll') {
               if (historyScrollInput !== 'dragging') historyScrollInput = 'pending';

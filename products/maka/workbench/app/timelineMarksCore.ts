@@ -217,6 +217,152 @@ export function rowsPastViewport(input: {
   return y + padding > end;
 }
 
+export type PlacingViewport = { index: number; offset: number; height: number };
+
+export type UnreadPlacingState = {
+  readonly jumped: boolean;
+  readonly fits: boolean;
+  readonly previous: PlacingViewport | null;
+};
+
+export const INITIAL_UNREAD_PLACING: UnreadPlacingState = {
+  jumped: false,
+  fits: false,
+  previous: null,
+};
+
+export type UnreadPlacingStep =
+  | { kind: 'jump'; state: UnreadPlacingState }
+  | { kind: 'wait'; state: UnreadPlacingState }
+  | { kind: 'done'; resumeFollowing: boolean };
+
+export function stepUnreadPlacing(
+  state: UnreadPlacingState,
+  input: {
+    index: number;
+    canOpen: boolean;
+    viewport: PlacingViewport | null;
+    count: number;
+    height(index: number): number | undefined;
+    inset: number;
+    tolerance: number;
+    padding: number;
+    endTolerance: number;
+  },
+): UnreadPlacingStep {
+  if (input.index < 0 || (!state.jumped && !input.canOpen)) {
+    return { kind: 'done', resumeFollowing: false };
+  }
+  if (input.viewport === null) {
+    return {
+      kind: 'wait',
+      state: { jumped: state.jumped, fits: false, previous: null },
+    };
+  }
+  const { index, viewport, count, height, inset, tolerance, padding, endTolerance } = input;
+  const placement = unreadPlacement({ index, viewport, height, inset, tolerance });
+  const past = rowsPastViewport({
+    count,
+    viewport,
+    height,
+    padding,
+    tolerance: endTolerance,
+  });
+  if (!state.jumped && placement === 'above') {
+    return { kind: 'jump', state: { jumped: true, fits: false, previous: null } };
+  }
+  const fits = state.jumped && past === false;
+  if (
+    state.previous !== null &&
+    state.previous.index === viewport.index &&
+    Math.abs(viewport.offset - state.previous.offset) < 1 &&
+    state.previous.height === viewport.height &&
+    past !== undefined &&
+    rowsLaidOut(Math.min(viewport.index, index), index, height)
+  ) {
+    return { kind: 'done', resumeFollowing: fits };
+  }
+  return { kind: 'wait', state: { jumped: state.jumped, fits, previous: viewport } };
+}
+
+export type UnreadVisitPhase<R, B> =
+  | { phase: 'away' }
+  | { phase: 'capturing' }
+  | { phase: 'settling'; raw: R }
+  | { phase: 'placing'; boundary: B }
+  | { phase: 'reading'; boundary: B | null };
+
+export type PlacingControl<R, B> = {
+  readonly visit: UnreadVisitPhase<R, B>;
+  readonly ticket: number;
+  readonly interrupted: boolean;
+};
+
+export function stopPlacingVisit<R, B>(control: PlacingControl<R, B>): PlacingControl<R, B> {
+  if (control.visit.phase !== 'placing') return control;
+  return {
+    visit: { phase: 'reading', boundary: control.visit.boundary },
+    ticket: control.ticket,
+    interrupted: true,
+  };
+}
+
+export function cancelPlacingVisit<R, B>(control: PlacingControl<R, B>): PlacingControl<R, B> {
+  if (control.visit.phase === 'placing') {
+    return {
+      visit: { phase: 'reading', boundary: control.visit.boundary },
+      ticket: control.ticket,
+      interrupted: false,
+    };
+  }
+  return control.interrupted ? { ...control, interrupted: false } : control;
+}
+
+export function clearReadVisitState<R, B>(control: PlacingControl<R, B>): PlacingControl<R, B> {
+  if (control.visit.phase === 'away') {
+    return control.interrupted ? { ...control, interrupted: false } : control;
+  }
+  return {
+    visit: { phase: 'reading', boundary: null },
+    ticket: control.ticket + 1,
+    interrupted: false,
+  };
+}
+
+export function endReadVisitState<R, B>(control: PlacingControl<R, B>): PlacingControl<R, B> {
+  return {
+    visit: { phase: 'away' },
+    ticket: control.ticket + 1,
+    interrupted: false,
+  };
+}
+
+export type CompactScrollInput = 'idle' | 'dragging' | 'pending';
+
+export function compactScrollEndState(
+  scrollInput: CompactScrollInput,
+  offsetY: number,
+  historyOffset: number,
+  interrupted: boolean,
+): { scrollInput: CompactScrollInput; interrupted: boolean } {
+  const nextInput: CompactScrollInput =
+    scrollInput === 'idle' ? 'idle' : offsetY === historyOffset ? 'idle' : 'pending';
+  return {
+    scrollInput: nextInput,
+    interrupted: nextInput === 'idle' ? false : interrupted,
+  };
+}
+
+export function compactScrollIntentCancelsPlacing(
+  intent: 'start' | 'end' | 'scroll',
+  delta: number | undefined,
+  scrollInput: CompactScrollInput,
+): boolean {
+  return (
+    intent === 'end' || (intent === 'scroll' && scrollInput !== 'dragging' && (delta ?? 0) > 0)
+  );
+}
+
 function lastPosition<E>(
   sections: readonly (readonly E[])[],
   match: (entry: E) => boolean,
