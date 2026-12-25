@@ -168,7 +168,7 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"] }
 imagesize = { version = "=0.15.0", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-jsonschema = { version = "0.63.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 libc = "0.2.192"
 libsqlite3-sys = "0.40.0"
 maka-acp = { path = "products/maka/acp" }
