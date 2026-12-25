@@ -669,6 +669,104 @@ export function createBotChoiceDispatcher(
 
 export type BotChoiceDispatcher = ReturnType<typeof createBotChoiceDispatcher>;
 
+export const BOT_CHOICE_DISMISS_ALL_CONFIRM_MS = 4000;
+const BOT_CHOICE_DISMISS_ALL_CONCURRENCY = 4;
+
+export interface BotChoiceDismissAllSettledItem {
+  readonly sequence: number;
+  readonly choiceId: string;
+  readonly turnId?: string | null;
+  readonly resolution: BotChoiceResolutionLike;
+}
+
+export interface BotChoiceDismissAllResult {
+  readonly total: number;
+  readonly dismissed: number;
+  readonly alreadyResolved: number;
+  readonly failed: number;
+  readonly settled: readonly BotChoiceDismissAllSettledItem[];
+  readonly firstError: unknown;
+}
+
+export async function dismissAllBotChoices(params: {
+  sessionId: string;
+  openChoices: readonly BotOpenChoiceLike[];
+  dispatcher: Pick<BotChoiceDispatcher, 'dismiss'>;
+  concurrency?: number;
+  onSettled?: (item: BotOpenChoiceLike, resolution: BotChoiceResolutionLike) => void;
+}): Promise<BotChoiceDismissAllResult> {
+  const targets = params.openChoices.filter((item) => !item.choices.resolution);
+  if (targets.length === 0 || !params.sessionId.trim()) {
+    return {
+      total: 0,
+      dismissed: 0,
+      alreadyResolved: 0,
+      failed: 0,
+      settled: [],
+      firstError: null,
+    };
+  }
+  const concurrency = Math.max(
+    1,
+    Math.min(targets.length, Math.trunc(params.concurrency ?? BOT_CHOICE_DISMISS_ALL_CONCURRENCY)),
+  );
+  let cursor = 0;
+  let dismissed = 0;
+  let alreadyResolved = 0;
+  let failed = 0;
+  let hasFailed = false;
+  let firstError: unknown = null;
+  const settled: BotChoiceDismissAllSettledItem[] = [];
+
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const item = targets[cursor++]!;
+      try {
+        const result = await params.dispatcher.dismiss({
+          sessionId: params.sessionId,
+          sequence: item.sequence,
+          choiceId: item.choices.id,
+        });
+        if (result.kind === 'dismissed') {
+          dismissed += 1;
+          settled.push({
+            sequence: result.sequence,
+            choiceId: result.choiceId,
+            turnId: item.turnId,
+            resolution: result.resolution,
+          });
+          params.onSettled?.(item, result.resolution);
+        } else if (result.kind === 'already_resolved') {
+          alreadyResolved += 1;
+          settled.push({
+            sequence: result.sequence,
+            choiceId: result.choiceId,
+            turnId: item.turnId,
+            resolution: result.resolution,
+          });
+          params.onSettled?.(item, result.resolution);
+        }
+      } catch (error) {
+        failed += 1;
+        if (!hasFailed) {
+          hasFailed = true;
+          firstError = error;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return {
+    total: targets.length,
+    dismissed,
+    alreadyResolved,
+    failed,
+    settled,
+    firstError,
+  };
+}
+
 export function botChoiceItemKey(sequence: number, choiceId: string): string {
   return `${sequence}:${choiceId}`;
 }
@@ -796,6 +894,27 @@ export function computeChoiceScrollOffset(input: ChoiceScrollOffsetInput): numbe
   return clampedLow;
 }
 
+export type BotChoiceViewportPlacement = 'above' | 'visible' | 'below';
+
+export function classifyChoiceCardViewportPlacement(
+  card: VerticalRectLike,
+  viewport: VerticalRectLike,
+  minVisiblePx = 28,
+): BotChoiceViewportPlacement {
+  if (isChoiceCardRectVisible(card, viewport, minVisiblePx)) return 'visible';
+  if (
+    !Number.isFinite(card.top) ||
+    !Number.isFinite(card.height) ||
+    !Number.isFinite(viewport.top) ||
+    !Number.isFinite(viewport.height)
+  ) {
+    return 'above';
+  }
+  const cardCenter = card.top + card.height / 2;
+  const viewportCenter = viewport.top + viewport.height / 2;
+  return cardCenter < viewportCenter ? 'above' : 'below';
+}
+
 export interface BotChoiceVisibilitySnapshot {
   /** True when the Chat reading pane is active (false in Trajectory view). */
   readonly inChatView: boolean;
@@ -803,11 +922,91 @@ export interface BotChoiceVisibilitySnapshot {
   readonly loadedEntryKeys: ReadonlySet<string>;
   /** Row keys currently viewable inside the conversation List viewport. */
   readonly visibleRowKeys: ReadonlySet<string>;
+  /** Timeline-ordered loaded entry keys (oldest -> newest) for above/below row placement. */
+  readonly orderedEntryKeys?: readonly string[];
+  /** Per-card measured viewport placement (`sequence:choiceId` -> above/visible/below). */
+  readonly measuredCardPlacement?: ReadonlyMap<string, BotChoiceViewportPlacement>;
   /**
    * Optional per-card measured viewport visibility (`sequence:choiceId` -> visible).
-   * Overrides coarse row visibility when present so tall multi-message turns stay accurate.
+   * Used when `measuredCardPlacement` is absent.
    */
   readonly measuredCardVisibility?: ReadonlyMap<string, boolean>;
+}
+
+interface ViewportRowRange {
+  readonly firstVisibleIdx: number;
+  readonly lastVisibleIdx: number;
+  readonly entryIndex: ReadonlyMap<string, number>;
+}
+
+function buildViewportRowRange(
+  open: readonly BotOpenChoiceLike[],
+  snapshot: BotChoiceVisibilitySnapshot,
+): ViewportRowRange | null {
+  const ordered = snapshot.orderedEntryKeys;
+  if (!ordered || ordered.length === 0 || snapshot.visibleRowKeys.size === 0) return null;
+  const needed = new Set<string>();
+  for (const item of open) {
+    const turnId = item.turnId?.trim();
+    if (turnId) needed.add(botChoiceEntryKey(turnId));
+  }
+  let firstVisibleIdx = -1;
+  let lastVisibleIdx = -1;
+  const entryIndex = new Map<string, number>();
+  for (let i = 0; i < ordered.length; i += 1) {
+    const key = ordered[i]!;
+    if (snapshot.visibleRowKeys.has(key)) {
+      if (firstVisibleIdx === -1) firstVisibleIdx = i;
+      lastVisibleIdx = i;
+    }
+    if (needed.has(key) && !entryIndex.has(key)) {
+      entryIndex.set(key, i);
+    }
+  }
+  if (firstVisibleIdx === -1) return null;
+  return { firstVisibleIdx, lastVisibleIdx, entryIndex };
+}
+
+function resolvePlacementWithRange(
+  item: BotOpenChoiceLike,
+  snapshot: BotChoiceVisibilitySnapshot,
+  rowRange: ViewportRowRange | null,
+): BotChoiceViewportPlacement {
+  if (item.choices.resolution) return 'visible';
+  if (!snapshot.inChatView) return 'above';
+  const turnId = item.turnId?.trim();
+  if (!turnId) return 'above';
+  const entryKey = botChoiceEntryKey(turnId);
+  if (!snapshot.loadedEntryKeys.has(entryKey)) return 'above';
+  const cardKey = botChoiceItemKey(item.sequence, item.choices.id);
+  const measuredPlacement = snapshot.measuredCardPlacement?.get(cardKey);
+  if (snapshot.visibleRowKeys.has(entryKey)) {
+    if (measuredPlacement) return measuredPlacement;
+    if (snapshot.measuredCardVisibility?.has(cardKey)) {
+      return snapshot.measuredCardVisibility.get(cardKey)! ? 'visible' : 'above';
+    }
+    return 'visible';
+  }
+  if (measuredPlacement === 'above' || measuredPlacement === 'below') {
+    return measuredPlacement;
+  }
+  if (rowRange) {
+    const idx = rowRange.entryIndex.get(entryKey);
+    if (idx !== undefined) {
+      if (idx < rowRange.firstVisibleIdx) return 'above';
+      if (idx > rowRange.lastVisibleIdx) return 'below';
+      return idx <= (rowRange.firstVisibleIdx + rowRange.lastVisibleIdx) / 2 ? 'above' : 'below';
+    }
+  }
+  return 'above';
+}
+
+export function resolveOpenChoiceViewportPlacement(
+  item: BotOpenChoiceLike,
+  snapshot: BotChoiceVisibilitySnapshot,
+): BotChoiceViewportPlacement {
+  const rowRange = buildViewportRowRange([item], snapshot);
+  return resolvePlacementWithRange(item, snapshot, rowRange);
 }
 
 /**
@@ -818,18 +1017,7 @@ export function isOpenChoiceVisibleInViewport(
   item: BotOpenChoiceLike,
   snapshot: BotChoiceVisibilitySnapshot,
 ): boolean {
-  if (item.choices.resolution) return true;
-  if (!snapshot.inChatView) return false;
-  const turnId = item.turnId?.trim();
-  if (!turnId) return false;
-  const entryKey = botChoiceEntryKey(turnId);
-  if (!snapshot.loadedEntryKeys.has(entryKey)) return false;
-  if (!snapshot.visibleRowKeys.has(entryKey)) return false;
-  const cardKey = botChoiceItemKey(item.sequence, item.choices.id);
-  if (snapshot.measuredCardVisibility?.has(cardKey)) {
-    return snapshot.measuredCardVisibility.get(cardKey)!;
-  }
-  return true;
+  return resolveOpenChoiceViewportPlacement(item, snapshot) === 'visible';
 }
 
 export interface BotChoiceViewportStripState {
@@ -841,6 +1029,16 @@ export interface BotChoiceViewportStripState {
   readonly offViewportChoices: readonly BotOpenChoiceLike[];
   /** Number of open choices currently outside the viewport. */
   readonly offViewportCount: number;
+  /** Open choices positioned above the current viewport (timeline order; last is nearest). */
+  readonly aboveChoices: readonly BotOpenChoiceLike[];
+  /** Open choices positioned below the current viewport (timeline order; first is nearest). */
+  readonly belowChoices: readonly BotOpenChoiceLike[];
+  /** Open choices currently visible inside the viewport (timeline order). */
+  readonly visibleChoices: readonly BotOpenChoiceLike[];
+  /** Nearest target when stepping upward (↑), or null at the top boundary. */
+  readonly prevTarget: BotOpenChoiceLike | null;
+  /** Nearest target when stepping downward (↓), or null at the bottom boundary. */
+  readonly nextTarget: BotOpenChoiceLike | null;
   /** Off-viewport choice highlighted in the strip summary and targeted on strip click. */
   readonly activeChoice: BotOpenChoiceLike | null;
   /** Collapsed single-line prompt summary for `activeChoice`. */
@@ -849,30 +1047,83 @@ export interface BotChoiceViewportStripState {
   readonly activeIsColdHistory: boolean;
 }
 
+function resolveStripDirectionalTarget(
+  orderedOpen: readonly BotOpenChoiceLike[],
+  aboveChoices: readonly BotOpenChoiceLike[],
+  visibleChoices: readonly BotOpenChoiceLike[],
+  belowChoices: readonly BotOpenChoiceLike[],
+  focusedKey: string | null,
+  direction: -1 | 1,
+): BotOpenChoiceLike | null {
+  if (focusedKey !== null && visibleChoices.length > 0) {
+    const isFocusedVisible = visibleChoices.some(
+      (item) => botChoiceItemKey(item.sequence, item.choices.id) === focusedKey,
+    );
+    if (isFocusedVisible) {
+      const idx = orderedOpen.findIndex(
+        (item) => botChoiceItemKey(item.sequence, item.choices.id) === focusedKey,
+      );
+      if (idx >= 0) {
+        const nextIdx = idx + direction;
+        return nextIdx >= 0 && nextIdx < orderedOpen.length ? orderedOpen[nextIdx]! : null;
+      }
+    }
+  }
+  return direction === -1
+    ? (aboveChoices[aboveChoices.length - 1] ?? null)
+    : (belowChoices[0] ?? null);
+}
+
 export function deriveBotChoiceViewportStrip(
   openChoices: readonly BotOpenChoiceLike[],
   snapshot: BotChoiceVisibilitySnapshot,
   preferredKey: string | null = null,
 ): BotChoiceViewportStripState {
-  const open = openChoices.filter((item) => !item.choices.resolution);
+  const open = openChoices
+    .filter((item) => !item.choices.resolution)
+    .sort((a, b) => a.sequence - b.sequence);
   if (open.length === 0) {
     return {
       visible: false,
       openCount: 0,
       offViewportChoices: [],
       offViewportCount: 0,
+      aboveChoices: [],
+      belowChoices: [],
+      visibleChoices: [],
+      prevTarget: null,
+      nextTarget: null,
       activeChoice: null,
       summary: '',
       activeIsColdHistory: false,
     };
   }
-  const offViewportChoices = open.filter((item) => !isOpenChoiceVisibleInViewport(item, snapshot));
+  const rowRange = buildViewportRowRange(open, snapshot);
+  const aboveChoices: BotOpenChoiceLike[] = [];
+  const visibleChoices: BotOpenChoiceLike[] = [];
+  const belowChoices: BotOpenChoiceLike[] = [];
+  const offViewportChoices: BotOpenChoiceLike[] = [];
+  for (const item of open) {
+    const placement = resolvePlacementWithRange(item, snapshot, rowRange);
+    if (placement === 'visible') {
+      visibleChoices.push(item);
+    } else {
+      offViewportChoices.push(item);
+      if (placement === 'above') aboveChoices.push(item);
+      else belowChoices.push(item);
+    }
+  }
   if (offViewportChoices.length === 0) {
     return {
       visible: false,
       openCount: open.length,
       offViewportChoices: [],
       offViewportCount: 0,
+      aboveChoices: [],
+      belowChoices: [],
+      visibleChoices,
+      prevTarget: null,
+      nextTarget: null,
       activeChoice: null,
       summary: '',
       activeIsColdHistory: false,
@@ -884,14 +1135,36 @@ export function deriveBotChoiceViewportStrip(
           (item) => botChoiceItemKey(item.sequence, item.choices.id) === preferredKey,
         ) ?? null)
       : null;
-  const activeChoice = preferred ?? offViewportChoices[0]!;
+  const activeChoice =
+    preferred ?? aboveChoices[aboveChoices.length - 1] ?? belowChoices[0] ?? offViewportChoices[0]!;
   const turnId = activeChoice.turnId?.trim();
   const activeIsColdHistory = !turnId || !snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnId));
+  const prevTarget = resolveStripDirectionalTarget(
+    open,
+    aboveChoices,
+    visibleChoices,
+    belowChoices,
+    preferredKey,
+    -1,
+  );
+  const nextTarget = resolveStripDirectionalTarget(
+    open,
+    aboveChoices,
+    visibleChoices,
+    belowChoices,
+    preferredKey,
+    1,
+  );
   return {
     visible: true,
     openCount: open.length,
     offViewportChoices,
     offViewportCount: offViewportChoices.length,
+    aboveChoices,
+    belowChoices,
+    visibleChoices,
+    prevTarget,
+    nextTarget,
     activeChoice,
     summary: collapseSingleLine(activeChoice.choices.prompt),
     activeIsColdHistory,
@@ -899,11 +1172,8 @@ export function deriveBotChoiceViewportStrip(
 }
 
 /**
- * Resolves the jump target when pressing ↑ (-1) or ↓ (+1) on the viewport strip.
- * - If only 1 choice is off-viewport, jumps directly to it so neither arrow is ever a dead click.
- * - If the user already jumped to a card, steps cyclically from that card through open choices.
- * - Otherwise ↑ jumps to the latest off-viewport choice (closest upward from the bottom) and
- *   ↓ jumps to the earliest off-viewport choice.
+ * Resolves the viewport-relative jump target when pressing ↑ (-1) or ↓ (+1) on the strip.
+ * Never wraps across top/bottom boundaries; returns null when no open choice exists in that direction.
  */
 export function resolveBotChoiceStripStepTarget(
   strip: BotChoiceViewportStripState,
@@ -912,19 +1182,15 @@ export function resolveBotChoiceStripStepTarget(
   direction: -1 | 1,
 ): BotOpenChoiceLike | null {
   if (!strip.visible || strip.offViewportChoices.length === 0) return null;
-  if (strip.offViewportChoices.length === 1) {
-    return strip.offViewportChoices[0]!;
-  }
-  const open = openChoices.filter((item) => !item.choices.resolution);
-  if (lastFocusedKey !== null) {
-    const idx = open.findIndex(
-      (item) => botChoiceItemKey(item.sequence, item.choices.id) === lastFocusedKey,
-    );
-    if (idx >= 0) {
-      return open[(idx + direction + open.length) % open.length]!;
-    }
-  }
-  return direction === -1
-    ? strip.offViewportChoices[strip.offViewportChoices.length - 1]!
-    : strip.offViewportChoices[0]!;
+  const open = openChoices
+    .filter((item) => !item.choices.resolution)
+    .sort((a, b) => a.sequence - b.sequence);
+  return resolveStripDirectionalTarget(
+    open,
+    strip.aboveChoices,
+    strip.visibleChoices,
+    strip.belowChoices,
+    lastFocusedKey,
+    direction,
+  );
 }

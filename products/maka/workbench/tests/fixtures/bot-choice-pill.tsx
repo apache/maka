@@ -39,6 +39,7 @@ type Scenario =
   | 'choice-only'
   | 'prompt-worker-hidden-choice'
   | 'single-choice'
+  | 'single-choice-below'
   | 'all-visible';
 
 const PINNED_TEMPLATES: readonly PromptTemplate[] = [
@@ -47,9 +48,7 @@ const PINNED_TEMPLATES: readonly PromptTemplate[] = [
     name: 'review',
     title: 'Prompt template',
     content: 'Review current diff',
-    pinned: true,
     pinAction: 'insert',
-    createdAt: 1,
     updatedAt: 1,
   },
 ];
@@ -59,13 +58,13 @@ const WORKERS: readonly ActiveWorker[] = [
     id: 'worker-1',
     title: 'Worker task',
     activity: 'working',
-    startedAt: 1,
   },
 ];
 
 const CHOICE_1: BotOpenChoiceLike = {
   sequence: 10,
   turnId: 'turn-1',
+  at: 1000,
   choices: {
     id: 'D10',
     prompt: 'Pick rollout strategy',
@@ -80,6 +79,7 @@ const CHOICE_1: BotOpenChoiceLike = {
 const CHOICE_2: BotOpenChoiceLike = {
   sequence: 12,
   turnId: 'turn-2',
+  at: 2000,
   choices: {
     id: 'D12',
     prompt: 'Approve budget',
@@ -91,29 +91,45 @@ const CHOICE_2: BotOpenChoiceLike = {
   },
 };
 
-const ALL_OFF_SNAPSHOT: BotChoiceVisibilitySnapshot = {
-  inChatView: true,
-  loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
-  visibleRowKeys: new Set(),
-};
+const ORDERED_KEYS: readonly string[] = [
+  botChoiceEntryKey('turn-head'),
+  botChoiceEntryKey('turn-1'),
+  botChoiceEntryKey('turn-mid'),
+  botChoiceEntryKey('turn-2'),
+  botChoiceEntryKey('turn-tail'),
+];
+
+const LOADED_KEYS: ReadonlySet<string> = new Set(ORDERED_KEYS);
 
 const ALL_VISIBLE_SNAPSHOT: BotChoiceVisibilitySnapshot = {
   inChatView: true,
-  loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+  loadedEntryKeys: LOADED_KEYS,
+  orderedEntryKeys: ORDERED_KEYS,
   visibleRowKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
 };
+
+function initialViewportRow(next: Scenario): string {
+  if (next === 'single-choice') return botChoiceEntryKey('turn-tail');
+  if (next === 'single-choice-below') return botChoiceEntryKey('turn-head');
+  return botChoiceEntryKey('turn-mid');
+}
 
 mount(() => {
   const scenario = signal<Scenario>('all');
   const lastJumped = signal('none');
   const jumpCount = signal(0);
+  const dismissAllCount = signal(0);
+  const dismissedAll = signal(false);
   const lastFocusedKey = signal<string | null>(null);
+  const viewportRow = signal<string>(initialViewportRow('all'));
 
   const switchScenario = (next: Scenario) => {
     scenario.set(next);
     lastJumped.set('none');
     jumpCount.set(0);
+    dismissedAll.set(false);
     lastFocusedKey.set(null);
+    viewportRow.set(initialViewportRow(next));
   };
 
   const pinnedTemplates = () =>
@@ -128,11 +144,23 @@ mount(() => {
     scenario() === 'prompt-worker-hidden-choice'
       ? WORKERS
       : [];
-  const openChoices = () => (scenario() === 'single-choice' ? [CHOICE_1] : [CHOICE_1, CHOICE_2]);
-  const visibility = () =>
-    scenario() === 'all-visible' || scenario() === 'prompt-worker-hidden-choice'
-      ? ALL_VISIBLE_SNAPSHOT
-      : ALL_OFF_SNAPSHOT;
+  const openChoices = () => {
+    if (dismissedAll()) return [];
+    return scenario() === 'single-choice' || scenario() === 'single-choice-below'
+      ? [CHOICE_1]
+      : [CHOICE_1, CHOICE_2];
+  };
+  const visibility = (): BotChoiceVisibilitySnapshot => {
+    if (scenario() === 'all-visible' || scenario() === 'prompt-worker-hidden-choice') {
+      return ALL_VISIBLE_SNAPSHOT;
+    }
+    return {
+      inChatView: true,
+      loadedEntryKeys: LOADED_KEYS,
+      orderedEntryKeys: ORDERED_KEYS,
+      visibleRowKeys: new Set([viewportRow()]),
+    };
+  };
 
   return (
     <View style={{ flex: 1, padding: 12, gap: 8 }}>
@@ -168,13 +196,19 @@ mount(() => {
           <Text>single-choice</Text>
         </Button>
         <Button
+          accessibilityLabel="Scenario single-choice-below"
+          onPress={() => switchScenario('single-choice-below')}
+        >
+          <Text>single-choice-below</Text>
+        </Button>
+        <Button
           accessibilityLabel="Scenario all-visible"
           onPress={() => switchScenario('all-visible')}
         >
           <Text>all-visible</Text>
         </Button>
       </View>
-      <Text>{`Jumped: ${lastJumped()} (#${jumpCount()})`}</Text>
+      <Text>{`Jumped: ${lastJumped()} (#${jumpCount()}) | DismissedAll: #${dismissAllCount()}`}</Text>
       <BotWorkerPills
         workers={workers}
         pinnedTemplates={pinnedTemplates}
@@ -186,6 +220,11 @@ mount(() => {
             lastJumped.set(choice.choices.id);
             jumpCount.set(jumpCount() + 1);
             lastFocusedKey.set(botChoiceItemKey(choice.sequence, choice.choices.id));
+            if (choice.turnId) viewportRow.set(botChoiceEntryKey(choice.turnId));
+          },
+          onDismissAll: () => {
+            dismissAllCount.set(dismissAllCount() + 1);
+            dismissedAll.set(true);
           },
         }}
       />

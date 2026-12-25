@@ -18,19 +18,23 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  BOT_CHOICE_DISMISS_ALL_CONFIRM_MS,
   BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
   botChoiceEntryKey,
   botChoiceItemKey,
   buildChoiceRespondInput,
   canSubmitChoice,
+  classifyChoiceCardViewportPlacement,
   computeChoiceScrollOffset,
   createBotChoiceDispatcher,
   createChoiceDraft,
   createChoicePointerClickState,
   deriveBotActionQueue,
   deriveBotChoiceViewportStrip,
+  dismissAllBotChoices,
   formatBotChoicePlainText,
   formatBotMessagePlainText,
   formatChoiceOptionDisplayLabels,
@@ -45,6 +49,7 @@ import {
   mapBotChoiceErrorKey,
   resolveBotChoiceNavPosition,
   resolveBotChoiceStripStepTarget,
+  resolveOpenChoiceViewportPlacement,
   resolveChoiceSubmitDraft,
   setChoiceNote,
   stepBotChoiceCyclic,
@@ -1356,6 +1361,7 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
     visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')],
   };
   const partialStrip = deriveBotChoiceViewportStrip([c1, c2, settled], partialSnap);
   assert.equal(partialStrip.visible, true);
@@ -1365,39 +1371,104 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(partialStrip.summary, 'Pick rollout strategy');
   assert.equal(partialStrip.activeIsColdHistory, false);
 
-  // Single off-viewport choice: both ↑ and ↓ jump straight to it.
+  // Only turn-1 is above viewport and turn-2 is visible at the bottom: ↑ jumps to 10, ↓ is disabled (null).
   assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, -1)?.sequence, 10);
-  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, 1)?.sequence, 10);
+  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, 1), null);
 
-  // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardVisibility says card is off-screen.
+  // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardPlacement says card is below viewport.
   const tallTurnSnap = {
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1')]),
     visibleRowKeys: new Set([botChoiceEntryKey('turn-1')]),
-    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), false]]),
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'below']]),
   };
+  assert.equal(resolveOpenChoiceViewportPlacement(c1, tallTurnSnap), 'below');
   assert.equal(isOpenChoiceVisibleInViewport(c1, tallTurnSnap), false);
   const tallStrip = deriveBotChoiceViewportStrip([c1], tallTurnSnap);
   assert.equal(tallStrip.visible, true);
   assert.equal(tallStrip.activeChoice?.sequence, 10);
+  assert.equal(tallStrip.prevTarget, null);
+  assert.equal(tallStrip.nextTarget?.sequence, 10);
 
   // Once the card itself scrolls into view, strip hides.
   const tallVisibleSnap = {
     ...tallTurnSnap,
-    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), true]]),
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
   };
   assert.equal(deriveBotChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
 
-  // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as off-viewport even when loaded cards are visible.
+  // Stale measured 'visible' after the row leaves visibleRowKeys must not keep the card visible.
+  const staleVisibleSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
+  };
+  assert.equal(resolveOpenChoiceViewportPlacement(c1, staleVisibleSnap), 'above');
+
+  // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as above viewport even when loaded cards are visible.
   const coldStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
   assert.equal(coldStrip.visible, true);
   assert.equal(coldStrip.openCount, 3);
   assert.equal(coldStrip.offViewportCount, 1);
+  assert.equal(coldStrip.aboveChoices.map((item) => item.sequence).join(','), '2');
   assert.equal(coldStrip.activeChoice?.sequence, 2);
   assert.equal(coldStrip.summary, 'Older page rollout approval second line');
   assert.equal(coldStrip.activeIsColdHistory, true);
+  assert.equal(coldStrip.prevTarget?.sequence, 2);
+  assert.equal(coldStrip.nextTarget, null);
+  // When user focused visible D12, ↑ steps to D10 (its predecessor) and ↓ hits bottom boundary (null).
+  assert.equal(
+    resolveBotChoiceStripStepTarget(coldStrip, [cold, c1, c2], botChoiceItemKey(12, 'D12'), -1)
+      ?.sequence,
+    10,
+  );
+  assert.equal(
+    resolveBotChoiceStripStepTarget(coldStrip, [cold, c1, c2], botChoiceItemKey(12, 'D12'), 1),
+    null,
+  );
 
-  // 5. All open choices off-viewport (e.g. user scrolled far down or switched to Trajectory view).
+  // 5. Empty viewport positioned strictly between D10 (above) and D12 (below): both ↑ and ↓ work from anywhere.
+  const middleViewportSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([
+      botChoiceEntryKey('turn-1'),
+      botChoiceEntryKey('turn-mid'),
+      botChoiceEntryKey('turn-2'),
+    ]),
+    orderedEntryKeys: [
+      botChoiceEntryKey('turn-1'),
+      botChoiceEntryKey('turn-mid'),
+      botChoiceEntryKey('turn-2'),
+    ],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-mid')]),
+  };
+  const middleStrip = deriveBotChoiceViewportStrip([cold, c1, c2], middleViewportSnap);
+  assert.equal(middleStrip.visible, true);
+  assert.deepEqual(
+    middleStrip.aboveChoices.map((item) => item.sequence),
+    [2, 10],
+  );
+  assert.deepEqual(
+    middleStrip.belowChoices.map((item) => item.sequence),
+    [12],
+  );
+  assert.equal(middleStrip.prevTarget?.sequence, 10);
+  assert.equal(middleStrip.nextTarget?.sequence, 12);
+  // Stale lastFocusedKey (off-viewport cold card) is ignored in favor of current viewport position.
+  assert.equal(
+    resolveBotChoiceStripStepTarget(middleStrip, [cold, c1, c2], botChoiceItemKey(2, 'D2'), -1)
+      ?.sequence,
+    10,
+  );
+  assert.equal(
+    resolveBotChoiceStripStepTarget(middleStrip, [cold, c1, c2], botChoiceItemKey(2, 'D2'), 1)
+      ?.sequence,
+    12,
+  );
+
+  // 6. All open choices above viewport (scrolled to bottom): ↑ jumps to nearest above (12), ↓ is disabled.
   const allOffSnap = {
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
@@ -1406,36 +1477,167 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   const allOffStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allOffSnap);
   assert.equal(allOffStrip.visible, true);
   assert.equal(allOffStrip.offViewportCount, 3);
-  assert.equal(allOffStrip.activeChoice?.sequence, 2);
-  // Without prior focus: ↑ jumps to latest off-viewport (12), ↓ jumps to earliest (2).
+  assert.equal(allOffStrip.activeChoice?.sequence, 12);
   assert.equal(
     resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, -1)?.sequence,
     12,
   );
-  assert.equal(resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, 1)?.sequence, 2);
-  // With prior focus on D10: ↑ steps to D2, ↓ steps to D12.
-  assert.equal(
-    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), -1)
-      ?.sequence,
-    2,
-  );
-  assert.equal(
-    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), 1)
-      ?.sequence,
-    12,
-  );
+  assert.equal(resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, 1), null);
 
-  // Trajectory view treats all open choices as off-viewport.
+  // 7. Single open choice off-viewport: directional arrow toward card is enabled, opposite is disabled.
+  const singleAboveStrip = deriveBotChoiceViewportStrip([c1], {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-tail')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-tail')],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-tail')]),
+  });
+  assert.equal(singleAboveStrip.visible, true);
+  assert.equal(singleAboveStrip.prevTarget?.sequence, 10);
+  assert.equal(singleAboveStrip.nextTarget, null);
+
+  const singleBelowStrip = deriveBotChoiceViewportStrip([c1], {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-head'), botChoiceEntryKey('turn-1')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-head'), botChoiceEntryKey('turn-1')],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-head')]),
+  });
+  assert.equal(singleBelowStrip.visible, true);
+  assert.equal(singleBelowStrip.prevTarget, null);
+  assert.equal(singleBelowStrip.nextTarget?.sequence, 10);
+
+  // Trajectory view treats all open choices as above/off-viewport.
   const trajectoryStrip = deriveBotChoiceViewportStrip([c1], {
     ...allVisibleSnap,
     inChatView: false,
   });
   assert.equal(trajectoryStrip.visible, true);
+  assert.equal(trajectoryStrip.prevTarget?.sequence, 10);
+  assert.equal(trajectoryStrip.nextTarget, null);
 
-  // 6. All decided / dismissed -> strip hidden with openCount 0.
+  // 8. All decided / dismissed -> strip hidden with openCount 0.
   const emptyStrip = deriveBotChoiceViewportStrip([settled, dismissed], allOffSnap);
   assert.equal(emptyStrip.visible, false);
   assert.equal(emptyStrip.openCount, 0);
+});
+
+test('classifyChoiceCardViewportPlacement distinguishes above, visible, and below including edge overlaps', () => {
+  const viewport = { top: 200, height: 400 };
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 40, height: 100 }, viewport), 'above');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 110, height: 100 }, viewport), 'above');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 240, height: 120 }, viewport), 'visible');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 590, height: 100 }, viewport), 'below');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 680, height: 100 }, viewport), 'below');
+});
+
+test('dismissAllBotChoices settles open choices concurrently and isolates partial failures', async () => {
+  assert.equal(BOT_CHOICE_DISMISS_ALL_CONFIRM_MS, 4000);
+  const openA = {
+    sequence: 2,
+    turnId: 'turn-cold',
+    at: 100,
+    choices: { ...singlePrompt, id: 'D2' },
+  };
+  const openB = {
+    sequence: 10,
+    turnId: 'turn-1',
+    at: 200,
+    choices: { ...singlePrompt, id: 'D10' },
+  };
+  const openC = {
+    sequence: 12,
+    turnId: 'turn-2',
+    at: 300,
+    choices: { ...singlePrompt, id: 'D12' },
+  };
+  const alreadySettled = {
+    sequence: 14,
+    turnId: 'turn-3',
+    at: 400,
+    choices: {
+      ...singlePrompt,
+      id: 'D14',
+      resolution: { selectedOptionIds: ['a'], selectedLabels: ['A'], resolvedAt: 450 },
+    },
+  };
+  const called = [];
+  const settledCallbacks = [];
+  const dispatcher = {
+    async dismiss(input) {
+      called.push(input);
+      if (input.sequence === 2) {
+        return {
+          kind: 'dismissed',
+          sequence: 2,
+          choiceId: 'D2',
+          choiceResolutionRevision: 1,
+          resolution: {
+            selectedOptionIds: [],
+            selectedLabels: [],
+            resolvedAt: 900,
+            dismissedBy: 'user',
+          },
+        };
+      }
+      if (input.sequence === 10) {
+        return {
+          kind: 'already_resolved',
+          sequence: 10,
+          choiceId: 'D10',
+          resolution: {
+            selectedOptionIds: [],
+            selectedLabels: [],
+            resolvedAt: 850,
+            dismissedBy: 'bot',
+          },
+        };
+      }
+      throw new Error('network_timeout');
+    },
+  };
+
+  const result = await dismissAllBotChoices({
+    sessionId: 'bot-session-1',
+    openChoices: [openA, openB, openC, alreadySettled],
+    dispatcher,
+    concurrency: 2,
+    onSettled: (item, resolution) =>
+      settledCallbacks.push(`${item.sequence}:${resolution.dismissedBy}`),
+  });
+
+  assert.equal(called.length, 3);
+  assert.equal(result.total, 3);
+  assert.equal(result.dismissed, 1);
+  assert.equal(result.alreadyResolved, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.settled.length, 2);
+  assert.match(String(result.firstError), /network_timeout/);
+  assert.deepEqual(settledCallbacks.sort(), ['10:bot', '2:user']);
+
+  const empty = await dismissAllBotChoices({
+    sessionId: 'bot-session-1',
+    openChoices: [alreadySettled],
+    dispatcher,
+  });
+  assert.equal(empty.total, 0);
+  assert.equal(empty.failed, 0);
+});
+
+test('choice pill dismiss-all locale keys exist across all 11 core locales', () => {
+  const locales = ['de', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'zh-CN', 'zh-TW'];
+  const keys = [
+    'Dismiss all pending choices',
+    'Confirm dismiss all pending choices',
+    'botChoice.confirmDismissAll',
+  ];
+  for (const locale of locales) {
+    const catalog = JSON.parse(
+      readFileSync(new URL(`../locales/${locale}.json`, import.meta.url), 'utf8'),
+    );
+    for (const key of keys) {
+      assert.equal(typeof catalog[key], 'string', `Missing locale key ${key} in ${locale}.json`);
+      assert.ok(catalog[key].trim().length > 0, `Empty locale key ${key} in ${locale}.json`);
+    }
+  }
 });
 
 test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewport height and clamps within scroll bounds', () => {
