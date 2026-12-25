@@ -1319,7 +1319,29 @@ unsafe extern "C" fn mobile_window_run(
     if !read_open(cx, open) {
         return qjs::JS_NULL;
     }
-    get(cx, props, c"children")
+    let view = native(cx, mobile_window_view, 0, 0, &mut [props]);
+    if is_exception(view) {
+        return view;
+    }
+    reactive::memo(cx, view, false)
+}
+
+/// The owner of `<Window>`'s content off the desktops: names the surface's
+/// window in its context, then renders the children under it.
+unsafe extern "C" fn mobile_window_view(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (props).
+    let props = unsafe { *data };
+    let surface = surface_ref(cx);
+    reactive::provide(cx, context_key(cx), surface);
+    free(cx, surface);
+    dom::children_memo(cx, props)
 }
 
 /// `<Window>`'s `open` memo (data: props): whether it lets it open.
@@ -1777,31 +1799,43 @@ pub(crate) unsafe extern "C" fn title_bar(
     }
 }
 
-/// The node of the window code renders in, if any (`keymap.bind`'s
-/// default scope).
-pub(crate) fn current_node(cx: *mut JsContext) -> Option<NodeId> {
-    current_id(cx)
+/// Where the calling code renders, for `keymap.bind`'s window scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeymapWindow {
+    /// Outside `<Window>`: the app root, the implicit first window, or no
+    /// reactive owner.
+    None,
+    /// Inside `<Window>` on a single-surface platform (no window nodes).
+    Surface,
+    /// Inside a desktop window (`<Window>` or `Window.open`) at `NodeId`.
+    Window(NodeId),
 }
 
-/// The node of the window the code renders in, if it renders inside one:
-/// the context a `<Window>` provides, not the app root's main window
-/// (`current`), so bindings at the app root stay app-wide as released
-/// apps made them.
-fn current_id(cx: *mut JsContext) -> Option<NodeId> {
+/// The `<Window>` (or `Window.open`) the calling code renders in, if any,
+/// for `keymap.bind`: the context a `<Window>` provides, not the app root's
+/// main window (`current`), so bindings at the app root stay app-wide and an
+/// explicit `scope: "window"` there is rejected on every platform.
+pub(crate) fn keymap_window(cx: *mut JsContext) -> KeymapWindow {
     if !reactive::has_owner(cx) {
-        return None;
+        return KeymapWindow::None;
     }
-    let handle = reactive::lookup(cx, context_key(cx))?;
+    let Some(handle) = reactive::lookup(cx, context_key(cx)) else {
+        return KeymapWindow::None;
+    };
+    if !windows_supported(cx) {
+        free(cx, handle);
+        return KeymapWindow::Surface;
+    }
     let implicit = get(cx, handle, c"implicit");
     let is_implicit = truthy(cx, implicit);
     free(cx, implicit);
     if is_implicit {
         free(cx, handle);
-        return None;
+        return KeymapWindow::None;
     }
     let id = key_node(cx, handle);
     free(cx, handle);
-    id
+    id.map_or(KeymapWindow::None, KeymapWindow::Window)
 }
 
 /// The node of the window `windowState()` and `titleBar()` read: the window
@@ -2357,5 +2391,219 @@ mod tests {
             "#,
         )
         .unwrap();
+    }
+
+    fn latest_keymap(host: &Host) -> std::sync::Arc<nsh_core::keymap::Keymap> {
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        ops.into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::Keymap(table),
+                } => Some(table),
+                _ => None,
+            })
+            .expect("updated keymap")
+    }
+
+    #[test]
+    fn keymap_window_scope_on_single_surface_and_desktop_platforms() {
+        use nsh_core::{
+            PayloadValue,
+            keymap::{Keystroke, apple_keys},
+        };
+
+        for (os, idiom) in [
+            (Os::Android, Idiom::Phone),
+            (Os::Web, Idiom::Desktop),
+            (Os::MacOs, Idiom::Terminal),
+        ] {
+            let host = Host::new().unwrap();
+            host.set_environment(&Environment {
+                os,
+                idiom,
+                ..Environment::default()
+            });
+            host.eval_source(
+                r#"
+                import { effect, keymap, mount, signal } from "nsh";
+                import { Window } from "nsh/desktop";
+                import { element } from "nsh:rt";
+
+                const expectWindowScopeError = (label, fn) => {
+                    let caught = null;
+                    try { fn(); } catch (e) { caught = e; }
+                    if (!(caught instanceof TypeError) || !caught.message.includes('scope "window" needs a window')) {
+                        throw new Error(`${label}: expected window-scope TypeError, got ${caught}`);
+                    }
+                };
+
+                expectWindowScopeError("top-level", () => {
+                    keymap.bind("space", () => {}, { scope: "window" });
+                });
+
+                globalThis.__open = signal(true);
+                globalThis.__hits = [];
+                globalThis.__checkOutsideHandler = () => {
+                    expectWindowScopeError("event-handler", () => {
+                        keymap.bind("k", () => {}, { scope: "window" });
+                    });
+                };
+
+                const Child = () => {
+                    keymap.bind("space", ({ keystroke }) => __hits.push(keystroke), { scope: "window" });
+                    effect(() => {
+                        keymap.bind("enter", ({ keystroke }) => __hits.push(keystroke), { scope: "window" });
+                    });
+                    return element("view");
+                };
+
+                globalThis.__dispose = mount(() => {
+                    expectWindowScopeError("app-root", () => {
+                        keymap.bind("space", () => {}, { scope: "window" });
+                    });
+                    keymap.bind("mod+a", ({ keystroke }) => __hits.push(keystroke), { scope: "app" });
+                    return Window({
+                        id: "main",
+                        get open() { return __open(); },
+                        get children() {
+                            return [
+                                Child(),
+                                () => {
+                                    keymap.bind("escape", ({ keystroke }) => __hits.push(keystroke), { scope: "window" });
+                                    return element("view");
+                                },
+                            ];
+                        },
+                    });
+                });
+                "#,
+            )
+            .unwrap();
+
+            let table = latest_keymap(&host);
+            assert_eq!(table.bindings().len(), 4, "{os:?}/{idiom:?}");
+            assert!(
+                table.bindings().iter().all(|b| b.window.is_none()),
+                "single-surface bindings target the app surface ({os:?}/{idiom:?}): {:?}",
+                table.bindings()
+            );
+
+            let space = Keystroke::parse_with("space", apple_keys(os, false)).unwrap();
+            let id = table
+                .find(space, false, false)
+                .fired()
+                .expect("space fires");
+            host.dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                &EventPayload::Value(PayloadValue::Number(f64::from(id))),
+            );
+            host.eval_source(
+                r#"
+                if (__hits.join(",") !== "space") {
+                    throw new Error(`unexpected hits: ${__hits.join(",")}`);
+                }
+                __checkOutsideHandler();
+                __open.set(false);
+                "#,
+            )
+            .unwrap();
+            assert_eq!(
+                keymap_size(&host),
+                1,
+                "closing <Window> unbinds its shortcuts ({os:?}/{idiom:?})"
+            );
+
+            host.eval_source("__open.set(true)").unwrap();
+            assert_eq!(
+                keymap_size(&host),
+                4,
+                "reopening <Window> rebinds its shortcuts ({os:?}/{idiom:?})"
+            );
+
+            host.eval_source("__dispose()").unwrap();
+            assert_eq!(keymap_size(&host), 0);
+        }
+
+        // Desktop: `scope: "window"` rejects both the app root and an implicit
+        // root window, and scopes to the window's `NodeId` inside `<Window>`.
+        let desktop = desktop_host();
+        desktop
+            .eval_source(
+                r#"
+                import { keymap, mount } from "nsh";
+                import { element } from "nsh:rt";
+                let threw = false;
+                const dispose = mount(() => {
+                    try {
+                        keymap.bind("space", () => {}, { scope: "window" });
+                    } catch (e) {
+                        threw = e instanceof TypeError && e.message.includes('scope "window" needs a window');
+                    }
+                    return element("view");
+                });
+                dispose();
+                if (!threw) throw new Error("implicit desktop root window must reject explicit scope: \"window\"");
+                "#,
+            )
+            .unwrap();
+        let _ = desktop.take_ops();
+
+        desktop
+            .eval_source(
+                r#"
+                import { keymap, mount } from "nsh";
+                import { Window } from "nsh/desktop";
+                import { element } from "nsh:rt";
+                let rootThrew = false;
+                mount(() => {
+                    try {
+                        keymap.bind("space", () => {}, { scope: "window" });
+                    } catch (e) {
+                        rootThrew = e instanceof TypeError && e.message.includes('scope "window" needs a window');
+                    }
+                    return Window({
+                        id: "main",
+                        get children() {
+                            keymap.bind("space", () => {}, { scope: "window" });
+                            return element("view");
+                        },
+                    });
+                });
+                if (!rootThrew) throw new Error("desktop app root must reject explicit scope: \"window\"");
+                "#,
+            )
+            .unwrap();
+        let mut ops = Vec::new();
+        ops.extend(desktop.take_ops().ops);
+        let win_id = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Command {
+                    id,
+                    command: Command::Desktop(cmd),
+                } => match &**cmd {
+                    DesktopCommand::OpenWindow(open) if open.options.id == "main" => Some(*id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("opened main window");
+        let table = ops
+            .into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::Keymap(table),
+                } => Some(table),
+                _ => None,
+            })
+            .expect("desktop keymap");
+        assert_eq!(table.bindings().len(), 1);
+        assert_eq!(table.bindings()[0].window, Some(win_id));
     }
 }

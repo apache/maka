@@ -88,8 +88,16 @@ final class SystemMenus {
      * ({@link Mounter#leaveWindows}).
      */
     static void dismissOf(Context context) {
-        if (open == null || open.owner != context) return;
-        // At once: an exit transition would keep the window until after the activity is gone, leaking it.
+        if (open != null && open.owner == context) dismissNow();
+    }
+
+    /** Closes the menu on screen if {@code anchor} takes the view it drops from: that view's app goes. */
+    static void dismissIf(java.util.function.Predicate<View> anchor) {
+        if (open != null && anchor.test(open.anchor)) dismissNow();
+    }
+
+    /** At once: an exit transition would keep the window until after the activity is gone, leaking it. */
+    private static void dismissNow() {
         open.window.setExitTransition(null);
         open.dismiss();
     }

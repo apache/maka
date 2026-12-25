@@ -658,7 +658,7 @@
     "cargo:nsh-macros@0.11.0 https://github.com/longbridge/nsh#d0b7aff3f29c5b11fe50768da7b8a1e170b57d79 (adapted; third-party/nsh/crates/nsh-macros)": "23b2fc7b8fb0faf973d7d16230d0953c7fdc948f6518ea3119a4e7c82d9ba77e",
     "cargo:nsh-package@0.11.0 https://github.com/longbridge/nsh#ff39f3a8a2796f3ceb03630dbbc7d1678e08a181 (adapted; third-party/nsh/crates/nsh-package)": "90ccda68cc63861b381769023e3237ad259c8b18cda7df892e7257776e441920",
     "cargo:nsh-platform-apple@0.11.0 https://github.com/longbridge/nsh#d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63 (adapted; third-party/nsh/crates/nsh-platform-apple)": "5cfbac62fe24dacf33f8b1607e81e314fa3a0f40e6492ad2d76149f84cbcacb1",
-    "cargo:nsh-platform-linux@0.11.0 https://github.com/longbridge/nsh#ff39f3a8a2796f3ceb03630dbbc7d1678e08a181 (adapted; third-party/nsh/crates/nsh-platform-linux)": "5b7e728f036115bf9bb41103ea18605b3b93e8b78c54dd38eafb22df1298534d",
+    "cargo:nsh-platform-linux@0.11.0 https://github.com/longbridge/nsh#af88005afc83fb56b51770b6c8011ab61f58f3ec (adapted; third-party/nsh/crates/nsh-platform-linux)": "02ea30c852ac24825ee8cb82f0702723e3908ba1bde9adda96bad1744f978ecf",
     "cargo:nsh-platform-macos@0.11.0 https://github.com/longbridge/nsh#d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63 (adapted; third-party/nsh/crates/nsh-platform-macos)": "fa5fb18025fc22afba11d0f5dc9bc74c209e131ec98b4fef5308b133991b45a8",
     "cargo:nsh-platform-tui@0.11.0 https://github.com/longbridge/nsh#f8a22fdf3201f2e95e7190604a991b509adf8dcb (adapted; third-party/nsh/crates/nsh-platform-tui)": "bed21221391816f7a5dc4ea8c2b7026abe98bdfa5ff4d83973544177afd509c3",
     "cargo:nsh-platform-windows@0.11.0 https://github.com/longbridge/nsh#d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63 (adapted; third-party/nsh/crates/nsh-platform-windows)": "480d4cecdb1c9f8d7833e0f5d2fa7eee67ee5c8842b18bc7145651d681c24dc7",
@@ -1387,5 +1387,5 @@
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff",
     "npm:zwitch@2.0.4 https://registry.npmjs.org/zwitch/-/zwitch-2.0.4.tgz sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==": "d6af4b7a0a381022132ffdda3dc6f2d83009b894cfbe9396726756a65229dc79"
   },
-  "sha256": "53c2307aae2896e1d4c8bfa57e0b1cc3398d86be7d4d47b1f6e0f9107a0dc89e"
+  "sha256": "88f43a7ea1101dafb260ebe0569967aba106ff508c629a98a4a90e25465a04fb"
 }

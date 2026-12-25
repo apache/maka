@@ -313,6 +313,9 @@ maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeB
 Bold and italic can start together and end at different points. After you export and reimport
 `**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
 
+When you export Markdown, leading and trailing Unicode spaces move outside bold, italic and strikethrough marks.
+For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`.
+
 RichEditor displays `[https://example.org](/guide "Guide")` as `https://example.org`.
 The link points to `/guide` and has the title `Guide`.
 URLs such as `https://example.org/file_name` stay intact in link text and image alt text
@@ -707,6 +710,8 @@ const paste = new RichEditorPlugin("paste")
 - `handlePaste(slice, clipboard)` returning `true` means the app handled the paste and the editor inserts nothing.
   `clipboard` is `{ text, html }`, what the clipboard held: an app that reads Word or Google Docs HTML, Markdown or a
   link in its own way inserts the result itself (`editor.run(insertContent(...))`) and returns `true`.
+  It is also asked about a paste with nothing to insert: `slice` then has no `content`, and `transformPasted` does not
+  run. Some terminals send such a paste, with `text` and `html` empty, when the clipboard has only an image.
 
 An app that cleans up the clipboard's HTML itself (Word's lists, Google Docs' wrapper, Markdown turned into HTML)
 hands the result on with `editor.pasteHTML(html)` and returns `true`; plain text goes on with `editor.pasteText(text)`.

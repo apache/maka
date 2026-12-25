@@ -717,6 +717,9 @@ impl Host {
     /// evaluating the bundle. `Extensions.activate(api)` imports the loaded
     /// ones.
     pub fn set_extensions(&self, extensions: Vec<nsh_core::runtime::ExtensionInfo>) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }.set(extensions)
@@ -730,12 +733,17 @@ impl Host {
         #[cfg(not(debug_assertions))]
         let _ = mapper;
         #[cfg(debug_assertions)]
-        self.cx.with(|cx| {
-            // SAFETY: the graph, for this call; no JS runs.
-            unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }
-                .data
-                .source_mapper = Some(mapper);
-        });
+        {
+            if self.fatal().is_some() || !self.cx.is_live() {
+                return;
+            }
+            self.cx.with(|cx| {
+                // SAFETY: the graph, for this call; no JS runs.
+                unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }
+                    .data
+                    .source_mapper = Some(mapper);
+            });
+        }
     }
 
     /// Sets what is told that an extension's activation failed: its default
@@ -743,6 +751,9 @@ impl Host {
     /// what it threw (message and stack, as the VM has them). Without one,
     /// failures are logged.
     pub fn set_extension_failure_handler(&self, handler: ExtensionFailureHandler) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
@@ -757,6 +768,9 @@ impl Host {
         &self,
         handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
     ) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
@@ -767,6 +781,9 @@ impl Host {
     /// Picks the next chunk specifier for extension `id` in this VM.
     #[doc(hidden)]
     pub fn next_extension_chunk(&self, id: &str) -> (String, bool) {
+        if !self.cx.is_live() {
+            return (nsh_core::js::extension_chunk(id), false);
+        }
         self.cx.with(|cx| {
             let raw = cx.as_raw().as_ptr();
             // SAFETY: the context's state, for this call.
@@ -816,6 +833,9 @@ impl Host {
     /// Updates the reported state of extension `id` in `Extensions.list()`.
     #[doc(hidden)]
     pub fn set_extension_state(&self, id: &str, state: nsh_core::runtime::ExtensionState) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the context's state, for this call.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).extensions }
@@ -1016,7 +1036,7 @@ impl Host {
     /// placeholders, until the core asks for them (`content_culling`);
     /// off by default. Set before evaluating the bundle.
     pub fn set_lazy_rows(&self, lazy: bool) {
-        if !self.cx.is_live() {
+        if self.fatal().is_some() || !self.cx.is_live() {
             return;
         }
         self.cx.with(|cx| {
@@ -1030,7 +1050,7 @@ impl Host {
     /// Marks the surface as an embedded desktop `AppView` whose caller owns
     /// the host window (plain `mount` renders directly into `ROOT_ID`).
     pub fn set_embedded(&self, embedded: bool) {
-        if !self.cx.is_live() {
+        if self.fatal().is_some() || !self.cx.is_live() {
             return;
         }
         self.cx.with(|cx| {
@@ -1643,6 +1663,9 @@ impl Host {
     /// before evaluating the bundle, then when the embedding app's tokens
     /// change.
     pub fn set_theme_tokens(&self, theme: nsh_core::element::ThemeTokens) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             crate::env::set_theme_tokens(cx.as_raw().as_ptr(), theme);
         });
@@ -1655,6 +1678,9 @@ impl Host {
     /// still carries; `development` stays the build's. Call before
     /// evaluating the bundle, and only for a verified package.
     pub fn set_package_app_info(&self, info: nsh_core::platform::AppInfo) {
+        if self.fatal().is_some() || !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             crate::env::set_package_app_info(cx.as_raw().as_ptr(), info);
         });
@@ -1666,6 +1692,9 @@ impl Host {
     ///
     /// [`Release::FIRST_COMPATIBLE`]: crate::Release::FIRST_COMPATIBLE
     pub fn target(&self) -> crate::Release {
+        if !self.cx.is_live() {
+            return crate::Release::FIRST_COMPATIBLE;
+        }
         self.cx.with(|cx| crate::env::target(cx.as_raw().as_ptr()))
     }
 
@@ -3305,6 +3334,34 @@ const report = (v) => text(String(v));
         assert!(host.rt.borrow().is_none());
         assert!(dropped.load(Ordering::SeqCst));
         assert!(!host.has_system_tasks());
+    }
+
+    #[test]
+    fn host_entry_points_on_retired_context_are_noops() {
+        let host = sandboxed(Limits {
+            memory_bytes: 16 << 20,
+            ..Limits::default()
+        });
+        let _ = host.eval_source(
+            "try { const keep=[]; for (;;) keep.push(new Array(100000).fill(1)); } catch (_) {}",
+        );
+        assert!(host.fatal().is_some());
+        assert!(!host.cx.is_live());
+
+        // Calls that arrive after OOM or Host::stop must not panic on a retired JS context.
+        host.set_theme_tokens(nsh_core::element::ThemeTokens::default());
+        host.set_package_app_info(nsh_core::platform::AppInfo::default());
+        host.set_extensions(Vec::new());
+        host.set_source_mapper(Rc::new(|site| site.to_owned()));
+        host.set_extension_failure_handler(Rc::new(|_, _| {}));
+        host.set_extension_runtime_handler(Rc::new(|_| {}));
+        host.set_extension_state("demo", nsh_core::runtime::ExtensionState::Failed);
+        assert_eq!(
+            host.next_extension_chunk("demo"),
+            (nsh_core::js::extension_chunk("demo"), false)
+        );
+        host.set_lazy_rows(true);
+        assert_eq!(host.target(), crate::Release::FIRST_COMPATIBLE);
     }
 
     #[test]

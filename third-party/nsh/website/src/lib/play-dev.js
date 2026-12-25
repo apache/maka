@@ -1,6 +1,6 @@
 // `astro dev` only: serves the player from its sources, so edits show on
 // reload without `cargo xtask web` again. A demo (`play/demos/<name>.js`, an
-// ES module) is compiled from `demos/<name>.tsx` on request by the nsh CLI the
+// ES module) is compiled from `demos/<name>.tsx`, or an effect's source, on request by the nsh CLI the
 // player build made; `nsh.js`, the browser host it imports (`browser/*.js`)
 // and `index.html` come from `crates/nsh-platform-web/web`.
 // `nsh.wasm` is the one built by `bun run dev` (rebuilt on the next start:
@@ -14,6 +14,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { effectsRoot } from './demo.js';
 
 const website = fileURLToPath(new URL('../..', import.meta.url));
 const root = join(website, '..');
@@ -58,7 +59,8 @@ export function playDev(base) {
         }
         const demo = /^demos\/([\w-]+)\.js$/.exec(rest);
         if (!demo || !existsSync(nsh)) return next();
-        const entry = join(website, 'demos', `${demo[1]}.tsx`);
+        const effect = /^fx-(.+)$/.exec(demo[1])?.[1];
+        const entry = effect ? join(effectsRoot(), 'effects', effect, 'App.tsx') : join(website, 'demos', `${demo[1]}.tsx`);
         if (!existsSync(entry)) return next();
         const out = mkdtempSync(join(tmpdir(), 'nsh-demo-'));
         try {

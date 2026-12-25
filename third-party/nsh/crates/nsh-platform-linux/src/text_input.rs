@@ -2216,7 +2216,7 @@ fn css_families(name: &str) -> Option<String> {
 }
 
 /// The text input `view` holds now (`None`: it is no input).
-#[cfg(any(feature = "dev", all(test, feature = "js")))]
+#[cfg(feature = "dev")]
 pub(crate) fn current_text(view: &NshView) -> Option<String> {
     let input = view.state().input.clone()?;
     let text = input.editor.borrow().text();
@@ -2531,8 +2531,11 @@ pub(crate) fn commit_composition(view: &NshView) {
 /// Whether the input method of the field `focus` (an input's editor or a
 /// widget in it) takes the key `event`, offered before the app's bindings,
 /// which run in the capture phase and would otherwise take it from the
-/// field ([`crate::key_focus::press`]). False for a widget of no input, or
-/// a read-only one (whose editor has no input method).
+/// field ([`crate::key_focus::press`]). A key it only types as the
+/// character the key names is not taken ([`takes_typing_key`]), save in a
+/// masked field: a password's characters are typed, whichever binding claims
+/// them, as on macOS and Windows. False for a widget of no input, or a
+/// read-only one (whose editor has no input method).
 pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -> bool {
     let Some(view) = focus
         .ancestor(NshView::static_type())
@@ -2548,7 +2551,114 @@ pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -
     if editor != *focus && !focus.is_ancestor(&editor) {
         return false;
     }
-    im_context(&editor).is_some_and(|im| im.filter_keypress(event))
+    let Some(im) = im_context(&editor) else {
+        return false;
+    };
+    let secure = input.config.borrow().secure;
+    let composing = || input.composition.borrow().is_some();
+    let typed = event
+        .downcast_ref::<gtk::gdk::KeyEvent>()
+        .and_then(|key| key.keyval().to_unicode())
+        .filter(|c| !c.is_control());
+    match typed {
+        Some(typed) if !secure && !composing() => takes_typing_key(&im, event, typed, composing),
+        // A key that types nothing, a password's, or one of a composition the
+        // field shows.
+        _ => im.filter_keypress(event),
+    }
+}
+
+/// Whether `im` does more with the key `event` than type `typed`, the
+/// character the key names. An input method's contexts report such a key as
+/// taken too: they commit its character themselves (GTK's own does, and the
+/// Fcitx and IBus modules hand it what their input method leaves), so what
+/// they return says nothing about a composition. What they commit does: the
+/// commits are kept from the field until one is not `typed`, and that one
+/// and what follows reach the field as they come. `composing` is whether
+/// the field shows a composition, which the key may start.
+fn takes_typing_key(
+    im: &gtk::IMContext,
+    event: &gtk::gdk::Event,
+    typed: char,
+    composing: impl Fn() -> bool,
+) -> bool {
+    /// The field's own `commit` handlers, blocked, and the one watching.
+    struct Watch {
+        watching: Option<glib::SignalHandlerId>,
+        /// `typed`, committed and kept from the field.
+        kept: Option<glib::GString>,
+    }
+    /// Gives the field its commits back.
+    fn end(im: &gtk::IMContext, watch: &RefCell<Watch>) {
+        let watching = watch.borrow_mut().watching.take();
+        if let Some(watching) = watching {
+            // First: only blocked handlers may be unblocked.
+            im.disconnect(watching);
+            block_commits(im, false);
+        }
+    }
+    let commit = |im: &gtk::IMContext, text: &str| im.emit_by_name::<()>("commit", &[&text]);
+
+    let watch = Rc::new(RefCell::new(Watch {
+        watching: None,
+        kept: None,
+    }));
+    block_commits(im, true);
+    let watching = im.connect_commit({
+        let watch = watch.clone();
+        move |im, text| {
+            let plain = text.chars().eq([typed]);
+            if plain && watch.borrow().kept.is_none() {
+                watch.borrow_mut().kept = Some(text.into());
+                return;
+            }
+            // The input method's own text: the key is its.
+            end(im, &watch);
+            let kept = watch.borrow_mut().kept.take();
+            if let Some(kept) = kept {
+                commit(im, &kept);
+            }
+            commit(im, text);
+        }
+    });
+    watch.borrow_mut().watching = Some(watching);
+    let taken = im.filter_keypress(event);
+    end(im, &watch);
+    let kept = watch.borrow_mut().kept.take();
+    match kept {
+        // Typed, and a composition started after it.
+        Some(kept) if composing() => {
+            commit(im, &kept);
+            true
+        }
+        Some(_) => false,
+        None => taken,
+    }
+}
+
+/// Blocks or unblocks every handler of `im`'s `commit`: the editor's, whose
+/// id GTK keeps to itself.
+fn block_commits(im: &gtk::IMContext, block: bool) {
+    let commit = glib::subclass::SignalId::lookup("commit", gtk::IMContext::static_type())
+        .expect("GtkIMContext has a commit signal");
+    let matched = if block {
+        glib::gobject_ffi::g_signal_handlers_block_matched
+    } else {
+        glib::gobject_ffi::g_signal_handlers_unblock_matched
+    };
+    // SAFETY: a live object and a signal of its class; with the id alone in
+    // the mask, the other arguments are not read.
+    unsafe {
+        matched(
+            im.as_ptr().cast(),
+            glib::gobject_ffi::G_SIGNAL_MATCH_ID,
+            commit.into_glib(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
 }
 
 /// The input method context of an editor (`gtk::Text`, `gtk::TextView`).
@@ -2558,7 +2668,7 @@ pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -
 /// `gtk::Text` has no public counterpart of, and which resets only after
 /// a key the input method took (`im-update`), not a composition that
 /// reached the editor without one.
-fn im_context(editor: &gtk::Widget) -> Option<gtk::IMContext> {
+pub(crate) fn im_context(editor: &gtk::Widget) -> Option<gtk::IMContext> {
     let controllers = editor.observe_controllers();
     (0..controllers.n_items()).find_map(|i| {
         controllers

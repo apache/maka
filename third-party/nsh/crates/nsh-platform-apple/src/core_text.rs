@@ -1,4 +1,10 @@
-use std::{ptr::NonNull, sync::OnceLock};
+use std::{
+    ptr::NonNull,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use nsh_core::{FamilyName, ResolvedTextStyle, TextAlign};
 use objc2_core_foundation::{
@@ -1990,6 +1996,65 @@ pub fn placed_line_ascent(
     }
 }
 
+/// Distance from a line's top to the baseline of a font of `ascent` and
+/// `descent` under a fixed `line_height`, on a screen of `scale` device
+/// pixels per point, as a browser places it: the font's extents rounded to
+/// device pixels, and the half of what the line has left above them rounded
+/// down to one (CSS's half-leading in Blink; a font's line gap has no part
+/// in it).
+///
+/// CoreText places it a whole number of points down instead
+/// ([`placed_line_ascent`]): 13 for the system font at 12/16, where a
+/// browser has 12.5 on a 2x screen, so the text sat low in its line.
+pub fn strut_baseline(
+    ascent: CGFloat,
+    descent: CGFloat,
+    line_height: CGFloat,
+    scale: CGFloat,
+) -> CGFloat {
+    let (up, down) = ((ascent * scale).round(), (descent * scale).round());
+    // A line height an `f32` left a hair under its device pixel is on it.
+    let left = line_height * scale - (up + down) + 1e-3;
+    (up + (left / 2.0).floor()) / scale
+}
+
+/// The device pixels per point a surface's texts are laid out for
+/// ([`strut_baseline`]), shared by its text engine: the main thread follows
+/// the surface's screen here before it tells the core, which prepares every
+/// text again for a new ratio.
+#[derive(Clone)]
+pub struct DeviceScale(Arc<AtomicU64>);
+
+impl Default for DeviceScale {
+    /// One device pixel per point, as the core starts with.
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl DeviceScale {
+    pub fn new(scale: CGFloat) -> Self {
+        let shared = Self(Arc::default());
+        shared.set(scale);
+        shared
+    }
+
+    pub fn get(&self) -> CGFloat {
+        CGFloat::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Lays texts out for `scale` from now on. One that is not finite and
+    /// positive counts as 1.0, as it does in the core.
+    pub fn set(&self, scale: CGFloat) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        self.0.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// A line's ascent, descent and leading (`CTLineGetTypographicBounds`).
 pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
     // SAFETY: a valid line.
@@ -3139,10 +3204,108 @@ mod tests {
         use objc2_core_text::{CTLineTruncationType, kCTParagraphStyleAttributeName};
 
         let font_450 = system_font_size_weight(14.0, 450);
+        let font_900 = system_font_size_weight(14.0, 900);
+        let font_20 = system_font_size_weight(20.0, 400);
+        let font_14 = system_font_size_weight(14.0, 400);
         let font_42 = system_font_size_weight(42.0, 400);
         let font_10 = system_font_size_weight(10.0, 400);
+        // SAFETY: valid font name and positive size.
+        let tnr_14 = unsafe {
+            CTFont::with_name(
+                &CFString::from_static_str("TimesNewRomanPSMT"),
+                14.0,
+                std::ptr::null(),
+            )
+        };
 
-        // Mixed sizes: 14pt 450 CJK + 42pt Latin.
+        let sample = "测试中文截断测量性能测试中文截断测量性能测试中文截断测量性能";
+
+        // 1. Uniform CJK across fonts, line heights, and truncation modes.
+        for (name, font) in [
+            ("450", &font_450),
+            ("900", &font_900),
+            ("20pt", &font_20),
+            ("14pt", &font_14),
+            ("tnr14", &tnr_14),
+        ] {
+            // CoreText (macOS 27.0) sets the first Chinese text of a process
+            // in the 20 point system font 2 points higher than any later
+            // one. The reference typesets anew, so the text compared with it
+            // must not be the first.
+            let (first, whole) = set_in(sample, font);
+            // SAFETY: a valid attributed string and its range.
+            unsafe { frame_slot(&CTFramesetter::with_attributed_string(&first), whole) };
+            for lh in [0.0, 20.0, 24.0] {
+                let (attr, range) = set_in(sample, font);
+                if lh > 0.0 {
+                    let pstyle = paragraph_style_with_height(lh, lh);
+                    // SAFETY: valid attributed string, range, and paragraph style.
+                    unsafe {
+                        CFMutableAttributedString::set_attribute(
+                            Some(&attr),
+                            range,
+                            Some(kCTParagraphStyleAttributeName),
+                            Some(pstyle.as_ref()),
+                        );
+                    }
+                }
+                let source: &CFAttributedString = &attr;
+                // SAFETY: valid attributed string and line ranges.
+                unsafe {
+                    let framesetter = CTFramesetter::with_attributed_string(source);
+                    let typesetter = framesetter.typesetter();
+                    let first_len = typesetter.suggest_line_break(0, 140.0);
+                    let set = typesetter.line(CFRange {
+                        location: 0,
+                        length: first_len,
+                    });
+                    let rest = typesetter.line(CFRange {
+                        location: 0,
+                        length: range.length,
+                    });
+                    let token = ellipsis_token(source, range.length - 1);
+                    for mode in [
+                        CTLineTruncationType::End,
+                        CTLineTruncationType::Start,
+                        CTLineTruncationType::Middle,
+                    ] {
+                        let shown = rest.truncated_line(140.0, mode, Some(&token)).unwrap();
+                        let expected = reference_truncated_line_growth(source, &set, &shown);
+                        let cold_no_cache =
+                            truncated_line_growth(&framesetter, source, &set, &shown, None);
+                        let mut cache: Option<Box<TruncationGrowthCache>> = None;
+                        let cold_cached = truncated_line_growth(
+                            &framesetter,
+                            source,
+                            &set,
+                            &shown,
+                            Some(&mut cache),
+                        );
+                        let warm_cached = truncated_line_growth(
+                            &framesetter,
+                            source,
+                            &set,
+                            &shown,
+                            Some(&mut cache),
+                        );
+                        assert_eq!(
+                            cold_no_cache, expected,
+                            "{name} lh={lh} mode={mode:?} cold_no_cache"
+                        );
+                        assert_eq!(
+                            cold_cached, expected,
+                            "{name} lh={lh} mode={mode:?} cold_cached"
+                        );
+                        assert_eq!(
+                            warm_cached, expected,
+                            "{name} lh={lh} mode={mode:?} warm_cached"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Mixed sizes: 14pt 450 CJK + 42pt Latin.
         {
             let attr =
                 CFMutableAttributedString::new(None, 0).expect("CFMutableAttributedString::new");
@@ -3820,6 +3983,51 @@ mod tests {
         let set = unsafe { string.attribute(0, Some(kCTFontAttributeName), &mut effective) };
         assert!(set.is_some_and(|f| std::ptr::eq((&*f as *const CFType).cast::<CTFont>(), &*font)));
         assert_eq!((effective.location, effective.length), (0, range.length));
+    }
+
+    /// The system font's baselines at 1x, 2x and 3x, as Chromium 159 places
+    /// them on macOS, and Arial's, whose line gap a browser leaves out.
+    #[test]
+    fn a_strut_stands_on_the_browsers_device_pixel() {
+        // Ascent and descent per em, then size, line height and the
+        // baseline at each scale.
+        let system = (0.966_796_875, 0.210_937_5);
+        let arial = (0.905_273_437_5, 0.211_914_062_5);
+        for ((ascent, descent), size, line_height, browser) in [
+            (system, 11.0, 15.0, [12.0, 11.5, 11.0 + 2.0 / 3.0]),
+            (system, 12.0, 16.0, [12.0, 12.5, 12.0 + 1.0 / 3.0]),
+            (system, 12.0, 17.0, [13.0, 13.0, 13.0]),
+            (system, 12.0, 18.0, [13.0, 13.5, 13.0 + 1.0 / 3.0]),
+            (system, 13.0, 20.0, [15.0, 15.0, 15.0]),
+            (system, 13.0, 21.0, [15.0, 15.5, 15.0 + 1.0 / 3.0]),
+            (system, 14.0, 20.0, [15.0, 15.0, 15.0 + 1.0 / 3.0]),
+            (system, 16.0, 24.0, [18.0, 18.0, 18.0]),
+            (system, 20.0, 28.0, [21.0, 21.5, 21.0 + 1.0 / 3.0]),
+            // A line height below the font's own.
+            (system, 12.0, 12.0, [10.0, 10.5, 10.0 + 1.0 / 3.0]),
+            (arial, 14.0, 20.0, [15.0, 14.5, 14.0 + 2.0 / 3.0]),
+        ] {
+            for (scale, browser) in [1.0, 2.0, 3.0].into_iter().zip(browser) {
+                let placed = strut_baseline(ascent * size, descent * size, line_height, scale);
+                assert!(
+                    (placed - browser).abs() < 1e-9,
+                    "{size}/{line_height} at {scale}x: {placed}, not {browser}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_scale_is_shared_and_never_nothing() {
+        let scale = DeviceScale::default();
+        let engine = scale.clone();
+        assert_eq!(engine.get(), 1.0);
+        scale.set(2.0);
+        assert_eq!(engine.get(), 2.0);
+        for bad in [0.0, -1.0, CGFloat::NAN, CGFloat::INFINITY] {
+            scale.set(bad);
+            assert_eq!(engine.get(), 1.0, "{bad}");
+        }
     }
 
     #[test]

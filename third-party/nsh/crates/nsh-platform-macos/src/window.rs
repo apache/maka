@@ -1513,12 +1513,14 @@ fn apply_waiting(surface: &Rc<Surface>) {
 /// Computes the resized frame for `WindowRequest::SetContentSize`.
 ///
 /// Only axes explicitly requested (`Some`) are resized and clamped. When height
-/// is requested, the height is clamped to `[min_h, max_h]` and to the screen's
-/// `visibleFrame` height (without violating `min_h` on very short screens). The
-/// top-left corner stays anchored whenever the resized window fits above
-/// `visible.origin.y`; otherwise `origin.y` shifts upward smoothly into
-/// `[visible.origin.y, (visible_top - height).max(visible.origin.y)]` so the
-/// bottom of the window (such as QuickFooter) stays visible above the Dock.
+/// is requested and a screen `area` is supplied (`visibleFrame` for normal
+/// windows, full screen minus safe-area insets for overlay levels above the
+/// Dock/menu bar, or `None` when `keep_size` opts out of screen constraints),
+/// the height is clamped to `[min_h, max_h]` and to `area.size.height` (without
+/// violating `min_h` on very short screens). The top-left corner stays anchored
+/// unless the window's bottom was already inside `area` and this resize would
+/// push it below `area.origin.y`, in which case `origin.y` shifts up to
+/// `area.origin.y`; edges already outside `area` are never pulled back in.
 fn clamp_content_resize_frame(
     current: NSRect,
     requested_width: Option<f64>,
@@ -1579,10 +1581,12 @@ fn clamp_content_resize_frame(
                 } else {
                     height = min_h;
                 }
-                let visible_top = visible.origin.y + visible.size.height;
                 let desired_y = top - height;
-                let max_y = (visible_top - height).max(visible.origin.y);
-                desired_y.clamp(visible.origin.y, max_y)
+                if current.origin.y >= visible.origin.y && desired_y < visible.origin.y {
+                    visible.origin.y
+                } else {
+                    desired_y
+                }
             } else {
                 // Cocoa's origin is the bottom left corner: the top left stays anchored.
                 top - height
@@ -1654,10 +1658,20 @@ fn apply_request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
                 } else {
                     f64::INFINITY
                 };
-            let visible = window
-                .screen()
-                .or_else(|| NSScreen::mainScreen(mtm))
-                .map(|screen| screen.visibleFrame());
+            let keep_size = window
+                .downcast_ref::<NshWindow>()
+                .is_some_and(|w| w.ivars().keep_size.get());
+            let visible = (!keep_size)
+                .then(|| window.screen())
+                .flatten()
+                .map(|screen| {
+                    crate::popup::overlay_area(
+                        screen.frame(),
+                        screen.visibleFrame(),
+                        screen.safeAreaInsets(),
+                        nsh_platform_apple::headless::shown_level(window.level()),
+                    )
+                });
             let target = clamp_content_resize_frame(
                 frame,
                 width.map(|_| requested.width),
@@ -1853,6 +1867,7 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         window.orderFrontRegardless();
     }
     crate::box_none::shown(window);
+    crate::shader::window_shown(surface);
 }
 
 /// How [`order_front`] activates the app (and [`panel_window`], for an
@@ -2104,6 +2119,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if crate::file_drop::accepting(surface) {
         crate::file_drop::register(view.ns());
     }
+    // Screen shaders of its first render were mounted on the root it was under.
+    crate::shader::window_opened(surface, view);
     resized(surface, view);
     crate::fps::attach_for_surface(surface);
     // Shown with its first frame, or late.
@@ -2336,6 +2353,7 @@ pub(crate) fn main_shown(surface: &Surface) {
     if let Some(window) = surface.root.ns().window() {
         crate::window_state::shown(&surface.window, &window);
     }
+    crate::shader::window_shown(surface);
 }
 
 // --- Reports ------------------------------------------------------------------------------
@@ -2636,6 +2654,8 @@ pub(crate) fn is_key(window: &NSWindow) -> bool {
 /// and both it and the one that was report their state, as AppKit's key
 /// changes do; the one that was hears that it lost the keyboard.
 pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
+    // An overlay's panel holds the keyboard for its window.
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if !in_background(surface.mtm) || !window.canBecomeKeyWindow() {
         return;
     }
@@ -3944,7 +3964,7 @@ mod tests {
         let current = NSRect::new(NSPoint::new(380.0, 240.0), NSSize::new(680.0, 260.0));
         // top = 500, requested height = 560 -> keeping top would put bottom at -60 (< 48).
         // Shifting origin.y up to visible.origin.y (48) preserves the full 560pt height
-        // (so QuickFooter is not clipped) while staying inside visible_top (868).
+        // while staying inside visible_top (868).
         let result = clamp_content_resize_frame(
             current,
             Some(680.0),
@@ -4020,5 +4040,164 @@ mod tests {
         assert_eq!(result.origin.y, -900.0);
         assert_eq!(result.origin.y + result.size.height, -340.0);
         assert!(result.origin.y + result.size.height <= secondary.origin.y + secondary.size.height);
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_honors_keep_size_and_overlay_level_areas() {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
+        let visible = NSRect::new(NSPoint::new(0.0, 64.0), NSSize::new(1440.0, 812.0));
+        let zero_safe = objc2_foundation::NSEdgeInsets {
+            top: 0.0,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        };
+        let current = NSRect::new(NSPoint::new(300.0, 120.0), NSSize::new(680.0, 200.0));
+
+        // keep_size opts out of screen clamping (area = None): height taller than the screen
+        // stays intact and keeps the top-left corner anchored.
+        let keep = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(1200.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(f64::INFINITY, f64::INFINITY),
+            None,
+        );
+        assert_eq!(keep.size.height, 1200.0);
+        assert_eq!(
+            keep.origin.y + keep.size.height,
+            current.origin.y + current.size.height
+        );
+
+        // Normal level uses visibleFrame (stops above the 64pt Dock).
+        let normal_area =
+            crate::popup::overlay_area(frame, visible, zero_safe, ns_level(WindowLevel::Normal));
+        let normal = clamp_content_resize_frame(
+            current,
+            Some(680.0),
+            Some(300.0),
+            NSSize::new(200.0, 100.0),
+            NSSize::new(f64::INFINITY, f64::INFINITY),
+            Some(normal_area),
+        );
+        assert_eq!(normal.origin.y, 64.0);
+        assert_eq!(normal.size.height, 300.0);
+
+        // AboveDock and ScreenSaver overlays can extend over the Dock / full display.
+        for level in [WindowLevel::AboveDock, WindowLevel::ScreenSaver] {
+            let overlay_area =
+                crate::popup::overlay_area(frame, visible, zero_safe, ns_level(level));
+            let overlay = clamp_content_resize_frame(
+                current,
+                Some(680.0),
+                Some(300.0),
+                NSSize::new(200.0, 100.0),
+                NSSize::new(f64::INFINITY, f64::INFINITY),
+                Some(overlay_area),
+            );
+            // top = 320, height = 300 -> desired_y = 20 (>= 0.0 full display bottom).
+            assert_eq!(overlay.origin.y, 20.0, "{level:?}");
+            assert_eq!(overlay.size.height, 300.0, "{level:?}");
+            let capped = clamp_content_resize_frame(
+                current,
+                None,
+                Some(1200.0),
+                NSSize::new(200.0, 100.0),
+                NSSize::new(f64::INFINITY, f64::INFINITY),
+                Some(overlay_area),
+            );
+            assert_eq!(capped.size.height, 900.0, "{level:?}");
+            assert_eq!(capped.origin.y, 0.0, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn clamp_content_resize_frame_never_pulls_in_edges_already_outside_area() {
+        // 1440x900 screen with 25pt menu bar and 70pt Dock -> visibleFrame y in [70, 875].
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
+        let visible = NSRect::new(NSPoint::new(0.0, 70.0), NSSize::new(1440.0, 805.0));
+        let min_s = NSSize::new(200.0, 40.0);
+        let max_s = NSSize::new(f64::INFINITY, f64::INFINITY);
+
+        // Normal window dragged half below screen (top=150, 300pt tall, bottom=-150):
+        // shrinking 300 -> 200, growing 300 -> 301, or same size keeps top anchored at 150.
+        let half_below = NSRect::new(NSPoint::new(100.0, -150.0), NSSize::new(400.0, 300.0));
+        for req_h in [200.0, 300.0, 301.0] {
+            let next = clamp_content_resize_frame(
+                half_below,
+                None,
+                Some(req_h),
+                min_s,
+                max_s,
+                Some(visible),
+            );
+            assert_eq!(next.origin.y + next.size.height, 150.0, "req_h={req_h}");
+            assert_eq!(next.size.height, req_h);
+        }
+
+        // Normal window kept fully off-screen at y=-10000 (top=-9700, 300pt tall), same size asked.
+        let off_screen = NSRect::new(NSPoint::new(100.0, -10000.0), NSSize::new(400.0, 300.0));
+        let next = clamp_content_resize_frame(
+            off_screen,
+            Some(400.0),
+            Some(300.0),
+            min_s,
+            max_s,
+            Some(visible),
+        );
+        assert_eq!(next.origin.y + next.size.height, -9700.0);
+        assert_eq!(next.origin.y, -10000.0);
+
+        // AboveDock overlay at the very top of a screen with a 38pt camera housing (top=900, 40pt tall).
+        let notch_safe = objc2_foundation::NSEdgeInsets {
+            top: 38.0,
+            left: 0.0,
+            bottom: 0.0,
+            right: 0.0,
+        };
+        let notch_area = crate::popup::overlay_area(
+            frame,
+            visible,
+            notch_safe,
+            ns_level(WindowLevel::AboveDock),
+        );
+        let top_overlay = NSRect::new(NSPoint::new(100.0, 860.0), NSSize::new(400.0, 40.0));
+        let next = clamp_content_resize_frame(
+            top_overlay,
+            Some(400.0),
+            Some(40.0),
+            min_s,
+            max_s,
+            Some(notch_area),
+        );
+        assert_eq!(next.origin.y + next.size.height, 900.0);
+        assert_eq!(next.size.height, 40.0);
+
+        // Desktop-icon widget at the bottom behind the Dock (top=58, 48pt tall, bottom=10).
+        let dock_widget = NSRect::new(NSPoint::new(100.0, 10.0), NSSize::new(400.0, 48.0));
+        let next = clamp_content_resize_frame(
+            dock_widget,
+            Some(400.0),
+            Some(48.0),
+            min_s,
+            max_s,
+            Some(visible),
+        );
+        assert_eq!(next.origin.y + next.size.height, 58.0);
+        assert_eq!(next.size.height, 48.0);
+
+        // Window placed above the screen (top=1200, 200pt tall) shrinking to 150 stays at top=1200.
+        let above_screen = NSRect::new(NSPoint::new(100.0, 1000.0), NSSize::new(400.0, 200.0));
+        let next = clamp_content_resize_frame(
+            above_screen,
+            None,
+            Some(150.0),
+            min_s,
+            max_s,
+            Some(visible),
+        );
+        assert_eq!(next.origin.y + next.size.height, 1200.0);
+        assert_eq!(next.size.height, 150.0);
     }
 }

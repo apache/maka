@@ -91,10 +91,13 @@
   which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss or `gfx::trim` replaces it);
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
-  (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
-  SVG raster; static single-frame 8-bit sRGB / Display P3 images (and SVG / transparent RGBA decodes) are backed by a
+  (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks; an upright image
+  at its own size draws straight into its surface, with no thumbnail in between) and the bucket's SVG raster; each
+  frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG / transparent RGBA decodes), is backed by a
   single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
-  reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  reserving one page-rounded store instead of two, for at most `MAX_SURFACES` (12,000) frames at once: macOS gives a
+  process 16,384 surfaces, and one-page frames would take nearly all of them as they fill the budget; frames past it,
+  HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
   filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
   Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
   secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;

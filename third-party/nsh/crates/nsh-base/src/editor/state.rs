@@ -24,6 +24,7 @@ use super::{
     commands::{EditOptions, Editing},
     diagnostics::{self, Mark},
     display::{DisplayMap, FontRun, Label},
+    edit_log::EditLog,
     fold::{self, FoldRange},
     fold_set,
     highlight::{Highlighter, LineEdit, Syntax},
@@ -379,6 +380,8 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The edits made since (`onChange`'s `edits`).
+    pub(crate) edit_log: EditLog,
     /// The texts reported before `reported` that the app has not passed
     /// back as `value` yet, oldest first: `onChange` round trips through
     /// the app, so a busy app passes back a text the user has typed past.
@@ -388,7 +391,9 @@ pub(crate) struct State {
     /// copies of the document.
     pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
-    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    /// controlled): until then, `unechoed` matches only its oldest pending
+    /// report (`front`), so a non-echoing app can still set an earlier
+    /// text.
     pub(crate) echoes: bool,
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
@@ -421,6 +426,7 @@ impl State {
         let mut display = DisplayMap::new(measure, options.tab_size);
         display.set_line_height(font.line_height);
         display.rebuild(&buffer);
+        let edit_log = EditLog::new(&buffer);
         State {
             buffer,
             selections: Selections::default(),
@@ -466,6 +472,7 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            edit_log,
             unechoed: std::collections::VecDeque::new(),
             echoes: false,
             reported_pending: false,
@@ -609,6 +616,7 @@ impl State {
         if changes.is_empty() {
             return;
         }
+        self.edit_log.push(changes);
         self.decoration_reach.adjust(&mut self.decorations, changes);
         // The fonts' runs move with the text as the decorations do; the
         // lines the edit touched are laid out again with them.

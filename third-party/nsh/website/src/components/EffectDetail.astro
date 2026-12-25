@@ -1,0 +1,148 @@
+---
+// An effect's page: the demo running on a big stage, what it is and where it
+// helps, its source, and the effects after it. The stage is the site's demo
+// player (`play/index.html#<demo>`), live. A `wide` effect fills it and sees the
+// reader's own device; a `phone` one runs as on a phone, in a drawn frame, and
+// on a phone's screen fills the stage without it. The effect's still covers the
+// demo until it has drawn (`initStage`).
+import EffectsPages from './EffectsPages.astro';
+import EffectTile from './EffectTile.astro';
+import Badge from './ui/Badge.astro';
+import Button from './ui/Button.astro';
+import { sourceParts } from '../lib/effect-source';
+import { CREDITED, effectSource, hasEffectsPlayer, openings, opensWith, photographers, pictureSets, PLAYER, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
+import { BASE, url } from '../lib/site';
+
+export interface Props {
+  effect: Effect;
+  /** Every effect of the wall, in its order. */
+  effects: Effect[];
+}
+
+const { effect, effects } = Astro.props;
+const at = effects.findIndex((other) => other.id === effect.id);
+const around = (step: number) => effects[(at + step + effects.length) % effects.length];
+const more = moreEffects(effect, effects);
+const player = `${PLAYER}index.html?theme=dark#${effect.demo}`;
+const framed = effect.stage === 'phone';
+const staged = stagedPlayer(effect);
+const opens = (other: Effect) => (hasEffectsPlayer() ? JSON.stringify(opensWith(other)) : undefined);
+// The demo's own opening, where the catalog has it, falls on what the demo then
+// draws; the tile's picture is shown whole.
+const stills = Object.entries(openings(effect));
+const photographs = photographers(effect.photos);
+const sets = pictureSets(effect.photos);
+const markdown = url(`effects/${effect.id}.md`);
+const code = await sourceParts(effectSource(effect.id) ?? '');
+const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
+const external = arrow('M7 7h10v10M7 17 17 7');
+---
+
+<EffectsPages />
+<div class="effect" lang="en" data-runtime={hasEffectsPlayer() ? JSON.stringify(RUNTIME) : undefined}>
+  <div class="effect__bar">
+    <Button variant="ghost" size="sm" href={url('effects')}>
+      <Fragment set:html={arrow('m12 19-7-7 7-7M19 12H5')} />
+      All effects
+    </Button>
+    {effects.length > 1 && (
+      <nav aria-label="Effects">
+        <Button variant="ghost" size="sm" href={url(`effects/${around(-1).id}`)} rel="prev" title={around(-1).name} data-opens={opens(around(-1))}>
+          <Fragment set:html={arrow('m15 18-6-6 6-6')} />
+          Previous
+        </Button>
+        <Button variant="ghost" size="sm" href={url(`effects/${around(1).id}`)} rel="next" title={around(1).name} data-opens={opens(around(1))}>
+          Next
+          <Fragment set:html={arrow('m9 18 6-6-6-6')} />
+        </Button>
+      </nav>
+    )}
+  </div>
+
+  {effect.squareTo && <style is:inline set:html={`@container (min-aspect-ratio: 6/5) and (max-aspect-ratio: ${effect.squareTo}) {
+    .effect__still [data-opening="wide"] { display: none !important; }
+    .effect__still [data-opening="square"] { display: block !important; }
+  }`} />}
+  <div class="effect__stage" data-stage={effect.stage}>
+    {hasEffectsPlayer()
+      ? <div class="effect__clip"><div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
+          {stills.length > 0 && (
+            <div class="effect__still">
+              {/* Lazy, for the browser then loads only the one it shows. */}
+              {stills.length > 1
+                ? stills.map(([shape, src]) => <img data-opening={shape} src={src} alt="" loading="lazy" decoding="sync" fetchpriority="high" draggable="false" />)
+                : <img src={stills[0][1]} alt="" decoding="sync" fetchpriority="high" draggable="false" />}
+            </div>
+          )}
+        </div></div>
+      : <p>Run it on a simulator or device: <code>nsh run effects/{effect.id}/App.tsx</code></p>}
+    {hasEffectsPlayer() && <p class="effect__loading" role="status"></p>}
+    {hasEffectsPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
+  </div>
+
+  <header class="effect__about">
+    <div data-pagefind-body>
+      <h1 data-pagefind-meta="title">{effect.name}</h1>
+      <p class="effect__credit">{CREDITED[effect.credit.kind]}{sourcesOf(effect.credit).map((source, i) => <Fragment>{i > 0 ? ' and ' : ' '}<a href={source.url} target="_blank" rel="noopener noreferrer">{source.title}</a> by {source.creator}</Fragment>)}</p>
+      <p>{effect.description}</p>
+      <p class="effect__good">{effect.goodFor}</p>
+    </div>
+    <div class="effect__actions">
+      <Button href={url(`playground#demo=${effect.demo}`)}>Playground</Button>
+      {hasEffectsPlayer() && (
+        <Button variant="secondary" size="icon" href={player} target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">
+          <Fragment set:html={external} />
+        </Button>
+      )}
+    </div>
+  </header>
+
+  <div class="effect__body">
+    <section aria-labelledby="effect-source">
+      <h2 id="effect-source">Source</h2>
+      <div class="effect__code doc-content" data-code data-rest={code.rest ? url(`effects/${effect.id}/source.json`) : undefined}>
+        <pre class="astro-code" data-language="tsx"><code tabindex="0" set:html={code.first} /></pre>
+        {code.rest && <p hidden><a href={markdown}>The whole source</a></p>}
+        {code.rest && <noscript><p><a href={markdown}>The whole source</a></p></noscript>}
+      </div>
+    </section>
+    <dl class="effect__facts">
+      <div>
+        <dt>Techniques</dt>
+        <dd class="effect__techniques">
+          {effect.techniques.map((name) => <Badge variant="outline">{name}</Badge>)}
+        </dd>
+      </div>
+      <div>
+        <dt>Platforms</dt>
+        <dd>{effect.platforms.join(', ')}</dd>
+      </div>
+      {photographs.length > 0 && (
+        <div>
+          <dt>Photographs</dt>
+          <dd>
+            <ul class="effect__photos">
+              {photographs.map(({ name, pages }) => pages.length === 1
+                ? <li><a href={pages[0]} target="_blank" rel="noopener noreferrer">{name}</a></li>
+                : <li>{name}: {pages.map((page, i) => <Fragment>{i > 0 && ', '}<a href={page} target="_blank" rel="noopener noreferrer" aria-label={`Photograph ${i + 1} by ${name}`}>{i + 1}</a></Fragment>)}</li>)}
+            </ul>
+            {[...new Set(effect.photos.filter((photo) => !photo.set).map((photo) => photo.licence))].join(', ')}
+          </dd>
+        </div>
+      )}
+      {sets.length > 0 && (
+        <div>
+          <dt>Things</dt>
+          {sets.map(({ name, page, by, licence }) => <dd class="effect__set"><a href={page} target="_blank" rel="noopener noreferrer">{name}</a> by {by}, {licence}</dd>)}
+        </div>
+      )}
+    </dl>
+  </div>
+
+  {more.length > 0 && (
+    <section class="effect__more" aria-labelledby="effect-more">
+      <h2 id="effect-more">More effects</h2>
+      <div>{more.map((other) => <EffectTile effect={other} />)}</div>
+    </section>
+  )}
+</div>

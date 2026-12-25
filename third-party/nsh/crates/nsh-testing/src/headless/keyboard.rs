@@ -919,10 +919,18 @@ impl Headless {
         let mut key = self.screen.key_focus();
         let mut to = None;
         for item in &batch.items {
-            let MountItem::Command { id, command } = item else {
-                continue;
+            let (id, command) = match item {
+                MountItem::Command { id, command } => (*id, command),
+                // The input `autoFocus` gave the focus to as it appeared: it
+                // has it over the calls before it in the batch, as on every
+                // platform.
+                MountItem::Create { id, .. } if now == Some(*id) => {
+                    to = None;
+                    key = None;
+                    continue;
+                }
+                _ => continue,
             };
-            let id = *id;
             match command {
                 Command::Focus | Command::FocusInPlace
                     if self.screen.input(id).is_some() && !self.screen.in_disabled_view(id) =>

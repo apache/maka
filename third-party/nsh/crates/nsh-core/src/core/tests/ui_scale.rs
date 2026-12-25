@@ -785,3 +785,202 @@ fn overlay_anchor_bounds_scale_with_ui_scale_and_remount() {
         );
     }
 }
+
+#[test]
+fn text_selection_margins_follow_auto_margins_and_ui_scale() {
+    use crate::StyleValue::{Number, Str};
+    let mut c = approx();
+    at_ratio(&mut c, 2.0, 1.0);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[("width", Number(300.0)), ("flexDirection", Str("column"))],
+    );
+    add(
+        &mut c,
+        3,
+        Tag::Text,
+        2,
+        &[("marginLeft", Str("auto")), ("marginRight", Str("auto"))],
+    );
+    add(&mut c, 4, Tag::Text, 2, &[("marginLeft", Str("auto"))]);
+    add(&mut c, 5, Tag::Text, 2, &[("marginLeft", Number(40.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::SetText {
+                id: 3,
+                text: "Center".into(),
+            },
+            Op::SetText {
+                id: 4,
+                text: "Right".into(),
+            },
+            Op::SetText {
+                id: 5,
+                text: "Fixed".into(),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let margins_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == target => Some(props.selection_margins),
+            _ => None,
+        })
+    };
+    let f3 = frame_of(&batch, 3).expect("center text frame");
+    let m3 = margins_of(&batch, 3).expect("center text auto margins");
+    assert!(
+        m3.0.0 > 0.0 && m3.1.0 > 0.0,
+        "expected symmetric auto margins, got {m3:?}"
+    );
+    assert!((f3.size.width.0 + m3.0.0 + m3.1.0 - 300.0).abs() <= 1.0);
+
+    let f4 = frame_of(&batch, 4).expect("right text frame");
+    let m4 = margins_of(&batch, 4).expect("right text auto margins");
+    assert!(
+        m4.0.0 > 0.0 && m4.1 == Points::ZERO,
+        "expected left-only auto margin, got {m4:?}"
+    );
+    assert!((f4.size.width.0 + m4.0.0 - 300.0).abs() <= 1.0);
+
+    // Explicit non-auto margins must not expand selection hit frames.
+    assert_eq!(margins_of(&batch, 5), None);
+
+    // UI scale remounts selection margins in platform points.
+    at_ratio(&mut c, 2.0, 1.5);
+    c.set_ui_scale(1.5);
+    let scaled = c.commit().unwrap();
+    let m3_scaled = margins_of(&scaled, 3).expect("scaled center margins");
+    let m4_scaled = margins_of(&scaled, 4).expect("scaled right margins");
+    assert!((m3_scaled.0.0 - m3.0.0 * 1.5).abs() <= 0.5);
+    assert!((m3_scaled.1.0 - m3.1.0 * 1.5).abs() <= 0.5);
+    assert!((m4_scaled.0.0 - m4.0.0 * 1.5).abs() <= 0.5);
+    assert_eq!(m4_scaled.1, Points::ZERO);
+}
+
+#[test]
+fn culled_aligned_text_emits_selection_margins_on_first_display_and_after_offscreen_resize() {
+    use crate::StyleValue::{Number, Str};
+
+    let mut c = approx();
+    c.set_content_culling(true);
+    at_ratio(&mut c, 2.0, 1.0);
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("width", Number(300.0)), ("height", Number(100.0))],
+    );
+    // Push the aligned texts far below the viewport so content culling holds them back.
+    add(&mut c, 3, Tag::View, 2, &[("height", Number(2000.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(300.0)), ("flexDirection", Str("column"))],
+    );
+    add(
+        &mut c,
+        5,
+        Tag::Text,
+        4,
+        &[("marginLeft", Str("auto")), ("marginRight", Str("auto"))],
+    );
+    add(&mut c, 6, Tag::Text, 4, &[("marginLeft", Str("auto"))]);
+    apply(
+        &mut c,
+        vec![
+            Op::SetText {
+                id: 5,
+                text: "Center".into(),
+            },
+            Op::SetText {
+                id: 6,
+                text: "Right".into(),
+            },
+        ],
+    );
+
+    let created = |batch: &MountBatch, target: NodeId| {
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Create { id, .. } if *id == target))
+    };
+    let deleted = |batch: &MountBatch, target: NodeId| {
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if *id == target))
+    };
+    let margins_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == target => Some(props.selection_margins),
+            _ => None,
+        })
+    };
+
+    // Initial commit at y=0: both aligned texts are culled off-screen.
+    let initial = c.commit().unwrap();
+    assert!(!created(&initial, 5) && !created(&initial, 6));
+
+    // Scroll down so both texts materialize for the first time: selection_margins
+    // must arrive immediately in that same commit without a follow-up relayout.
+    c.set_scroll_offset(2, crate::geometry::point(Points::ZERO, Points(2000.0)), 0);
+    let first_show = c.commit().unwrap();
+    assert!(created(&first_show, 5) && created(&first_show, 6));
+    let f5 = frame_of(&first_show, 5).expect("center frame on first display");
+    let m5 = margins_of(&first_show, 5).expect("center selection_margins on first display");
+    assert!(
+        m5.0.0 > 0.0 && m5.1.0 > 0.0,
+        "expected symmetric margins, got {m5:?}"
+    );
+    assert!((f5.size.width.0 + m5.0.0 + m5.1.0 - 300.0).abs() <= 1.0);
+
+    let f6 = frame_of(&first_show, 6).expect("right frame on first display");
+    let m6 = margins_of(&first_show, 6).expect("right selection_margins on first display");
+    assert!(
+        m6.0.0 > 0.0 && m6.1 == Points::ZERO,
+        "expected left-only margin, got {m6:?}"
+    );
+    assert!((f6.size.width.0 + m6.0.0 - 300.0).abs() <= 1.0);
+
+    // Scroll back to top so both texts are reclaimed (culled again), widen the
+    // column while they are off-screen, then scroll back down.
+    c.set_scroll_offset(2, crate::geometry::point(Points::ZERO, Points::ZERO), 0);
+    let reclaimed = c.commit().unwrap();
+    assert!(deleted(&reclaimed, 5) && deleted(&reclaimed, 6));
+
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("width", Number(500.0)), ("height", Number(100.0))]),
+            style_op(
+                4,
+                &[("width", Number(500.0)), ("flexDirection", Str("column"))],
+            ),
+        ],
+    );
+    let resized_offscreen = c.commit().unwrap();
+    assert!(!created(&resized_offscreen, 5) && !created(&resized_offscreen, 6));
+
+    c.set_scroll_offset(2, crate::geometry::point(Points::ZERO, Points(2000.0)), 0);
+    let reshow = c.commit().unwrap();
+    assert!(created(&reshow, 5) && created(&reshow, 6));
+    let f5_wide = frame_of(&reshow, 5).expect("center frame after offscreen resize");
+    let m5_wide = margins_of(&reshow, 5).expect("updated center selection_margins");
+    assert!((f5_wide.size.width.0 + m5_wide.0.0 + m5_wide.1.0 - 500.0).abs() <= 1.0);
+    assert!(m5_wide.0.0 > m5.0.0 + 90.0);
+
+    let f6_wide = frame_of(&reshow, 6).expect("right frame after offscreen resize");
+    let m6_wide = margins_of(&reshow, 6).expect("updated right selection_margins");
+    assert!((f6_wide.size.width.0 + m6_wide.0.0 - 500.0).abs() <= 1.0);
+    assert_eq!(m6_wide.1, Points::ZERO);
+    assert!(m6_wide.0.0 > m6.0.0 + 190.0);
+}

@@ -59,7 +59,7 @@ export interface AlertDialogOptions {
   closeOnEscape?: boolean | null;
   /** A press outside it closes it without an action (default: false for an alert, true for an action sheet). */
   closeOnBackdropPress?: boolean | null;
-  /** A text field in the alert, its text reported as `value` (an alert only: `show` rejects it in an action sheet). Return chooses the last `"default"` action. Where the platform's alert has no text field (Windows, Linux, the terminal, GPUI), the alert shows without one and `value` is `null`. */
+  /** A text field in the alert, its text reported as `value` (an alert only: `show` rejects it in an action sheet). Return chooses the last `"default"` action. Where the platform's alert has no text field (Linux, the terminal, GPUI), the alert shows without one and `value` is `null`. */
   input?: AlertDialogInput | null;
 }
 
@@ -924,6 +924,14 @@ export interface EditorBounds {
   bounds: Bounds;
   /** In the root view (the surface, or the dialog the editor is in): an `Overlay`'s `anchor`. */
   pageBounds: Bounds;
+}
+
+/** A change of an editor's text (`onChange`). */
+export interface EditorChange {
+  /** The whole new text. */
+  value: string;
+  /** The edits that turn the text before into `value`, the last in the text first: applied one after another, each range is still where it was. The text before is the last one reported, or the `value` the app set since. Every caret and every match replaced has an edit of its own (those that touch are one), undo and redo are edits too, and an input method's text is one once it is committed. */
+  edits: (EditorEdit)[];
 }
 
 /** Tailwind classes of an `Editor`'s parts (`classes={{ gutter: "bg-muted", lineNumber: "text-xs" }}`), after the part's own styles: at equal rank they win. */
@@ -4617,8 +4625,8 @@ export interface EditorProps extends Omit<ComponentHostProps, "ref" | "accessibi
   inlineCompletionDelay?: number;
   /** What a paste does: `Insert` (default) inserts the pasted text after reporting `onPaste`; `Report` inserts nothing, for the app to handle what `onPaste` reports. Images and files are never inserted. */
   pasteBehavior?: PasteBehavior;
-  /** The text changed (the whole new text). */
-  onChange?: (event: { value: string }) => void;
+  /** The text changed: the whole new text, and the edits that made it. */
+  onChange?: (event: EditorChange) => void;
   /** The selections changed: every one, the primary (newest) last. */
   onSelectionChange?: (event: { selections: (EditorSelection)[] }) => void;
   /** The editor took the focus. */
@@ -6895,7 +6903,7 @@ export declare class RichEditorPlugin {
   appendTransaction(hook: (trs: (RichTransactionJSON)[], state: RichEditorStateJSON) => RichTransactionJSON | null): RichEditorPlugin;
   /** Changes pasted content before it is inserted (ProseMirror's `transformPasted`): each plugin's in turn. A paste through a JS hook goes in once the hooks answered, a JS turn later. */
   transformPasted(hook: (slice: RichSliceJSON) => RichSliceJSON): RichEditorPlugin;
-  /** Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`): `true` when it did (the editor inserts nothing), with what the clipboard held. */
+  /** Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`): `true` when it did (the editor inserts nothing), with what the clipboard held. The slice has no `content` when there is nothing to insert, such as an image pasted in a terminal. */
   handlePaste(hook: (slice: RichSliceJSON, clipboard: RichClipboardContent) => boolean): RichEditorPlugin;
   /** Consumes `keys` (`"ArrowUp"`, `"Enter"`, `"Mod-k"`) while the plugin is capturing and tells `handler` which one was pressed, after. A handler that returns `false` hands the key back: the editor does with it what it does with a key no plugin takes, unless the document or selection changed meanwhile. */
   captureKeys(keys: (string)[], handler: (key: string) => unknown): RichEditorPlugin;

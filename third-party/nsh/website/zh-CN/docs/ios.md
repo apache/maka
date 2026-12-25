@@ -161,7 +161,7 @@ fn show(container: &UIView) -> AppView {
 
 视图随父视图调整大小。`AppView::run` 替换正在运行的内容；`AppView::load` 则运行 TSX bundle（`Bundle::source`，或对应用包内的
 `bundle.nshc` 使用 `unsafe { Bundle::bytecode(bytes) }`）。`SurfaceOptions` 包含限制、授予的能力、数据目录和原生组件，与下文
-`NshAppView` 的成员对应；`AppView::set_appearance`、`set_locale`、`set_font_scale`、`set_ui_scale` 和 `set_error_handler` 对应 `appearance`、`locale`、`fontScale`、`uiScale` 和 `onError`。
+`NshAppView` 的成员对应；`AppView::set_appearance`、`set_locale`、`set_font_scale`、`set_ui_scale`、`set_error_handler` 和 `on_app_error` 对应 `appearance`、`locale`、`fontScale`、`uiScale`、`onError` 和 `onAppError`。
 `nsh package --target ios` 会为你构建这种应用，并挂载好根组件。
 
 不调用 `set_ui_sets` 时，`AppView` 提供 `nsh/base` 的核心部分（`Button`、`Checkbox`、`Switch`、`Tabs`、`Slider`、`AlertDialog`、
@@ -282,7 +282,8 @@ final class EmbedController: UIViewController {
 | 成员 | 说明 |
 |---|---|
 | `init(frame: CGRect = .zero, trace: Bool = false)` | 创建视图。`trace` 会记录每次提交的耗时。`init?(coder:)` 支持 storyboard 和 nib。 |
-| `onError: ((String) -> Void)?` | 在主线程上接收应用的致命错误（bundle 加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志；开发构建还会把错误显示在应用上方。 |
+| `onError: ((String) -> Void)?` | 在主线程上以文本接收应用的错误（bundle 加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志；开发构建还会把错误显示在应用上方。 |
+| `onAppError: ((NshAppError) -> Void)?` | 接收同样的错误，各部分分开给出：`kind`（`.load`、`.uncaught`、`.stopped`、`.hotUpdate`、`.asset`）、`message`、`stack`（没有调用栈时为 `nil`）和 `isFatal`；应用没有启动或已被停止时 `isFatal` 为 true。抛出未捕获异常的应用会继续运行。可以在回调里加载另一个构建：`app.onAppError = { error in if error.isFatal { showFallback() } }`。同时设置了 `onError` 时，两个都会被调用。 |
 | `limits: NshLimits` | 此后加载的应用的 VM 限制。 |
 | `handoff: Bool` | 把此后加载的应用用 [`UrlScheme.setUrl`](../modules/nsh.md#handoff) 设置的地址交给系统，Handoff 可以在用户的其他设备上接着打开它。应用自己 scheme 的地址需要在你的 Info.plist 的 `NSUserActivityTypes` 中声明 `<bundle id>.url`，它会带着 `userInfo["url"]` 中的 URL 回到另一台设备的 `scene(_:continue:)`：把它传给 `openURL(_:)`。默认关闭。 |
 | `grantCapabilities(_ json: String?) throws` | 此后加载的应用最多能做什么，JSON 格式与 `nsh.json` 的 `capabilities` 相同；`nil` 表示授予每个应用所声明的能力。JSON 无效时抛出 `NshError`。 |

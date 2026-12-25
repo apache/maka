@@ -386,8 +386,8 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. In a terminal and in a browser Tab reaches each link and footnote reference in turn, and Return
-presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
+`#footnote-<label>`. On Android, in a terminal and in a browser Tab reaches each link and footnote reference in
+turn, and Return presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
 

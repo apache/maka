@@ -174,10 +174,13 @@ pub(super) fn text_layout_hash(
     alignments: &crate::AttachmentAlignments,
     text: &crate::AttributedText,
     options: &crate::TextOptions,
+    merge_paint_spans: bool,
 ) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    alignments.layout_hash(text).hash(&mut h);
+    alignments
+        .layout_hash_for(text, merge_paint_spans)
+        .hash(&mut h);
     options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
     h.finish()
 }
@@ -521,11 +524,12 @@ pub(super) fn empty_text() -> Arc<AttributedText> {
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
 /// input measures like a text block holding its text or placeholder) their
 /// text, images their image, native components the size they report.
-pub(super) fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
+pub(super) fn leaf_context<P>(kind: Kind, merge_paint_spans: bool) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => {
-            Some(LeafContext::Text(Box::new(TextContext::new(empty_text()))))
-        }
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new_for(
+            empty_text(),
+            merge_paint_spans,
+        )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,
