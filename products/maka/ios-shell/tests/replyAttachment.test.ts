@@ -20,7 +20,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { HistoryRow } from '../app/state/chat';
-import { attachmentReports, replyAttachment } from '../app/state/replyAttachment.ts';
+import {
+  attachmentReports,
+  liveReplyTurnId,
+  replyAttachment,
+} from '../app/state/replyAttachment.ts';
 
 function row(turnId: string, text: string, metadata = {}): HistoryRow {
   const first = { position: { kind: 'live' }, turnId, role: 'user', field: 'body', ...metadata };
@@ -61,4 +65,72 @@ test('relative reply images only follow a unique same-turn Host attribution', ()
   assert.equal(resolve('maka://session/b/attachments/../x'), undefined);
   assert.equal(resolve('maka://root/other/session/b/attachments/shot'), undefined);
   assert.equal(resolve('./dist/x.ipa'), undefined);
+});
+
+test('live preview reply images resolve cross-session attribution only for the matching active run', () => {
+  const reports = attachmentReports([
+    row('now', 'attachment:shot', {
+      origin: { kind: 'session_completion', sessionId: 'a', messageId: 'm' },
+    }),
+    row('now', '', {
+      foldedWork: {
+        reportedWorker: 'a',
+        reportedAttachments: [{ attachmentId: 'screen', sessionId: 'b' }],
+      },
+    }),
+  ]);
+  const activeTurn = liveReplyTurnId({ runId: 'r1', turnId: 'now' }, 'r1');
+  assert.equal(activeTurn, 'now');
+  assert.equal(liveReplyTurnId({ runId: 'r1', turnId: 'now' }, 'r2'), undefined);
+  assert.equal(liveReplyTurnId(null, 'r1'), undefined);
+  assert.equal(liveReplyTurnId({ runId: 'r1', turnId: 'now' }, null), undefined);
+
+  assert.deepEqual(
+    replyAttachment('attachment:shot', 'parent', activeTurn, () => reports),
+    {
+      kind: 'artifact',
+      id: 'shot',
+      sessionId: 'a',
+    },
+  );
+  assert.deepEqual(
+    replyAttachment('maka://runtime/attachments/shot', 'parent', activeTurn, () => reports),
+    {
+      kind: 'artifact',
+      id: 'shot',
+      sessionId: 'a',
+    },
+  );
+  assert.deepEqual(
+    replyAttachment('attachment:screen', 'parent', activeTurn, () => reports),
+    {
+      kind: 'artifact',
+      id: 'screen',
+      sessionId: 'b',
+    },
+  );
+  assert.deepEqual(
+    replyAttachment(
+      'attachment:shot',
+      'parent',
+      liveReplyTurnId({ runId: 'r1', turnId: 'now' }, 'r2'),
+      () => reports,
+    ),
+    {
+      kind: 'artifact',
+      id: 'shot',
+    },
+  );
+  assert.deepEqual(
+    replyAttachment(
+      'attachment:shot',
+      'parent',
+      row('now', '', { position: { kind: 'imported', path: 'x', snapshot: '1' } }).first,
+      () => reports,
+    ),
+    {
+      kind: 'artifact',
+      id: 'shot',
+    },
+  );
 });
