@@ -5015,5 +5015,9 @@
   "Enter a positive token count, e.g. 50M.": "Введите положительное число токенов, например 50M.",
   "Share your microphone with this room?": "Включить микрофон для участников этой комнаты?",
   "Share your camera with this room?": "Включить камеру для участников этой комнаты?",
-  "Community plugin": "Плагин сообщества"
+  "Community plugin": "Плагин сообщества",
+  "Use {path}": "Использовать {path}",
+  "Detected Git Bash": "Обнаруженный Git Bash",
+  "Not detected automatically. Enter the path to bash.exe.": "Не обнаружен автоматически. Введите путь к bash.exe.",
+  "Choose file…": "Выбрать файл…"
 }

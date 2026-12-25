@@ -5015,5 +5015,9 @@
   "Enter a positive token count, e.g. 50M.": "正のトークン数を入力してください（例：50M）。",
   "Share your microphone with this room?": "このルームでマイクの音声を共有しますか？",
   "Share your camera with this room?": "このルームでカメラの映像を共有しますか？",
-  "Community plugin": "コミュニティプラグイン"
+  "Community plugin": "コミュニティプラグイン",
+  "Use {path}": "{path} を使用",
+  "Detected Git Bash": "検出された Git Bash",
+  "Not detected automatically. Enter the path to bash.exe.": "自動検出されませんでした。bash.exe のパスを入力してください。",
+  "Choose file…": "ファイルを選択…"
 }

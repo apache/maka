@@ -5015,5 +5015,9 @@
   "Enter a positive token count, e.g. 50M.": "양수로 토큰 수를 입력하세요(예: 50M).",
   "Share your microphone with this room?": "이 방에서 마이크 소리를 공유할까요?",
   "Share your camera with this room?": "이 방에서 카메라 영상을 공유할까요?",
-  "Community plugin": "커뮤니티 플러그인"
+  "Community plugin": "커뮤니티 플러그인",
+  "Use {path}": "{path} 사용",
+  "Detected Git Bash": "감지된 Git Bash",
+  "Not detected automatically. Enter the path to bash.exe.": "자동으로 감지되지 않았습니다. bash.exe 경로를 입력하세요.",
+  "Choose file…": "파일 선택…"
 }

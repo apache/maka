@@ -5015,5 +5015,9 @@
   "Enter a positive token count, e.g. 50M.": "Gib eine positive Token-Anzahl ein, z. B. 50M.",
   "Share your microphone with this room?": "Mikrofon für diesen Raum freigeben?",
   "Share your camera with this room?": "Kamera für diesen Raum freigeben?",
-  "Community plugin": "Community-Plugin"
+  "Community plugin": "Community-Plugin",
+  "Use {path}": "{path} verwenden",
+  "Detected Git Bash": "Erkanntes Git Bash",
+  "Not detected automatically. Enter the path to bash.exe.": "Nicht automatisch erkannt. Gib den Pfad zu bash.exe ein.",
+  "Choose file…": "Datei auswählen…"
 }

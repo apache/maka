@@ -90611,6 +90611,12 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
@@ -90664,6 +90670,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -102796,6 +102803,12 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
@@ -102849,6 +102862,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',

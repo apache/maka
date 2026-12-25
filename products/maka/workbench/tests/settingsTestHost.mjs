@@ -55,14 +55,28 @@ globalThis.__makaTestNsh = {
     return fn();
   },
   platform: { os: 'macos', desktop: true, idiom: 'desktop' },
+  host: {
+    call() {
+      return Promise.resolve(null);
+    },
+  },
   openUrl() {
     return Promise.resolve();
+  },
+};
+globalThis.__makaTestDesktop = {
+  isAvailable: true,
+  FileDialog: {
+    openFile() {
+      return Promise.resolve(null);
+    },
   },
 };
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === 'nsh') return { url: 'maka-test:///nsh', shortCircuit: true };
+    if (specifier === 'nsh/desktop') return { url: 'maka-test:///nsh-desktop', shortCircuit: true };
     if (specifier === 'maka/host') return { url: 'maka-test:///maka-host', shortCircuit: true };
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
       try {
@@ -83,7 +97,15 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, Clipboard, cleanup, effect, untracked, openUrl, platform, Storage } = api;',
+          'const api = globalThis.__makaTestNsh; export const { signal, computed, batch, Clipboard, cleanup, effect, untracked, openUrl, platform, Storage, host } = api;',
+      };
+    }
+    if (url === 'maka-test:///nsh-desktop') {
+      return {
+        format: 'module',
+        shortCircuit: true,
+        source:
+          'const api = globalThis.__makaTestDesktop; export const FileDialog = api.FileDialog; export const isAvailable = api.isAvailable;',
       };
     }
     if (url === 'maka-test:///maka-host') {
