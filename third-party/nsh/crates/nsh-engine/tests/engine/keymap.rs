@@ -136,6 +136,9 @@ const errors: string[] = [];
 for (const k of ["cmd+kk", "mod+q"]) {
   try { keymap.bind(k, () => {}); } catch (e) { errors.push(String(e.message)); }
 }
+for (const title of [null, "  "]) {
+  try { keymap.bind("mod+x", () => {}, { title }); } catch (e) { errors.push(String(e.message)); }
+}
 say(errors.join(" | "));
 
 keymap.bind("mod+k", ({ keystroke: k }) => say(`k ${k}`));
@@ -164,6 +167,10 @@ fn key_commands_run_their_handlers() {
     let errors = seen.texts.iter().find(|t| t.starts_with("log ")).unwrap();
     assert!(errors.contains("invalid keystroke \"cmd+kk\": unknown key \"kk\""));
     assert!(errors.contains("\"mod+q\" cannot be bound: it quits the app"));
+    assert_eq!(
+        errors.matches("title must be a non-empty string").count(),
+        2
+    );
     let keymap = seen.keymap.expect("a table");
     // mod+k, mod+s, escape (always), alt+down (repeats), Mod+Shift+J,
     // mod+p (the panel's).

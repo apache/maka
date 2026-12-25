@@ -662,7 +662,7 @@ function App() {
           closePreview={closePreview}
           navigation={() => null}
           preview={(docked) => (
-            <View style={{ flex: 1 }}>
+            <View ref={resources.attach} style={{ flex: 1 }}>
               <Text>{docked() ? 'Docked workbook' : 'Workbook dialog'}</Text>
               <Text>{delivered()}</Text>
               <If when={docked()} else={<Button onPress={closePreview}>Close preview</Button>}>
@@ -689,6 +689,9 @@ function App() {
           )}
         >
           <Button onPress={() => {}}>Conversation</Button>
+          <Button onPress={() => resources.toggleStage({ sessionId: 'session-a' })}>
+            {resources.shown() ? 'Hide workspace' : 'Show workspace'}
+          </Button>
         </Workbench>
       </HostProvider>
     </If>

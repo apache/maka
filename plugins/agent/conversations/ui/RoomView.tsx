@@ -354,10 +354,7 @@ export function RoomView(props: {
         preferredSide={preferredSide}
         navigation={() => rooms.navigation(input.modeSwitch())}
         preview={(docked) => (
-          <Each
-            of={resources.shown() && resources.sessionId() ? [resources.instance()] : []}
-            key={(id) => id}
-          >
+          <Each of={resources.sessionId() ? [resources.sessionId()!] : []} key={(id) => id}>
             {() => (
               <ResourcePane
                 resources={resources}

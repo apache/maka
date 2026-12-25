@@ -28,6 +28,7 @@ use std::rc::Rc;
 unsafe extern "C" {
     fn maka_catalog_search_new(changed: &DynBlock<dyn Fn(*const NSString)>) -> *mut UIView;
     fn maka_catalog_search_set(view: &UIView, name: &NSString, value: &NSString);
+    fn maka_catalog_search_focus(view: &UIView);
     fn maka_catalog_search_detach(view: &UIView);
 }
 
@@ -73,7 +74,10 @@ impl NativeComponent for CatalogSearch {
     }
 
     fn command(&mut self, name: &str, _: &Value) {
-        if name == "detach" {
+        if name == "focusSearch" {
+            // SAFETY: NSH dispatches commands on main while the component owns the view.
+            unsafe { maka_catalog_search_focus(&self.0) }
+        } else if name == "detach" {
             // SAFETY: NSH dispatches commands on main while the component owns the view.
             unsafe { maka_catalog_search_detach(&self.0) }
         }

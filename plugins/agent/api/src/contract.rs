@@ -680,6 +680,9 @@ pub struct ModelsCursor {
     pub query: String,
     #[schemars(range(max = 9_007_199_254_740_991u64))]
     pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 2048))]
+    pub limit: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -688,6 +691,9 @@ pub enum ModelsRead {
     Start {
         #[serde(default)]
         query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 2048))]
+        limit: Option<u32>,
     },
     Continue {
         revision: String,
@@ -713,6 +719,9 @@ pub enum ModelsPage {
 pub struct ModelsWatch {
     #[serde(default)]
     pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 2048))]
+    pub limit: Option<u32>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

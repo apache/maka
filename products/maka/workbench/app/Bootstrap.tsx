@@ -30,7 +30,7 @@ import {
   View,
 } from 'nsh';
 import { Window } from 'nsh/desktop';
-import { WINDOW_CONTROLS_OFFSET, WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
+import { mainWindowTitleBar, WINDOW_MIN_SIZE } from './chrome';
 import { resolveBootPhase } from './plugins/bootTargets';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances, renderContribution } from './plugins/RuntimeView';
@@ -107,6 +107,7 @@ function Bootstrap() {
     initializeComposerToolbar(),
     initializeSidebarPreferences(),
     platform.idiom === 'terminal' ? undefined : sidebarPreferences.layout.load('desktop'),
+    platform.idiom === 'terminal' ? undefined : sidebarPreferences.stage.load('desktop'),
     initializeTrayMenuPreferences(),
   ]).then(() => preferencesReady.set(true));
   const plugins = createPlugins(undefined, undefined, { preloadStartup: true });
@@ -182,12 +183,9 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
-    titleBar={{
-      style: 'hidden',
-      height: windowTitleBarHeight,
-      controlsOffset: WINDOW_CONTROLS_OFFSET,
-    }}
+    titleBar={mainWindowTitleBar()}
     minSize={WINDOW_MIN_SIZE}
+    defaultPosition="center"
     restoreBounds
     closeOnPress={false}
   >

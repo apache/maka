@@ -35,9 +35,9 @@ use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
     keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
 };
-use objc2::{MainThreadMarker, rc::Retained};
-use objc2_foundation::NSSet;
-use objc2_ui_kit::{UIKey, UIKeyModifierFlags, UIPress, UIView};
+use objc2::{MainThreadMarker, MainThreadOnly, ProtocolType, rc::Retained, sel};
+use objc2_foundation::{NSArray, NSSet, NSString};
+use objc2_ui_kit::{UIKey, UIKeyCommand, UIKeyModifierFlags, UIPress, UIView};
 
 use crate::target::EventTarget;
 
@@ -69,6 +69,98 @@ impl KeymapState {
     fn active(&self) -> bool {
         self.table.borrow().is_some() || !self.held.borrow().is_empty()
     }
+}
+
+fn is_text_input(responder: &objc2_ui_kit::UIResponder) -> bool {
+    // Selectable text accepts key input without being an editor.
+    <dyn objc2_ui_kit::UIKeyInput>::protocol().is_some_and(|p| responder.class().conforms_to(p))
+        && responder
+            .downcast_ref::<crate::native_view::NshView>()
+            .is_none()
+        && responder
+            .downcast_ref::<crate::selectable_view::AreaResponder>()
+            .is_none()
+}
+
+// UIKit can invoke a menu item after the focus or the mounted table changed.
+// Resolve both discovery and activation against the same live winners.
+fn shortcuts(
+    view: &UIView,
+    target: &EventTarget,
+    mut visit: impl FnMut(u32, &str, &NSString, UIKeyModifierFlags),
+) {
+    let Some(table) = target.keymap().table.borrow().clone() else {
+        return;
+    };
+    if table.titles().is_empty() {
+        return;
+    }
+    let responder = crate::navigation::first_responder(view);
+    if responder.as_deref().is_some_and(crate::input::is_composing) {
+        return;
+    }
+    let editing = responder.as_deref().is_some_and(|r| is_text_input(r));
+    for (id, title) in table.titles() {
+        let Some(binding) = table.bindings().iter().find(|b| b.id == *id) else {
+            continue;
+        };
+        let stroke = binding.keystroke;
+        let Key::Char(c) = stroke.key else { continue };
+        let m = stroke.modifiers;
+        if !m.cmd
+            || m.ctrl
+            || m.alt
+            || (cfg!(feature = "dev") && stroke.reloads(nsh_core::platform::Os::Ios))
+            || binding.repeat
+            || table.find_at(ROOT_ID, stroke, editing, false, false) != KeyMatch::Fire(*id)
+        {
+            continue;
+        }
+        let mut flags = UIKeyModifierFlags::Command;
+        if m.shift {
+            flags |= UIKeyModifierFlags::Shift;
+        }
+        visit(*id, title, &NSString::from_str(&c.to_string()), flags);
+    }
+}
+
+pub(crate) fn commands(
+    view: &UIView,
+    target: &EventTarget,
+    inherited: Option<Retained<NSArray<UIKeyCommand>>>,
+) -> Option<Retained<NSArray<UIKeyCommand>>> {
+    let mut commands = inherited.map(|items| items.to_vec()).unwrap_or_default();
+    shortcuts(view, target, |_, title, input, flags| {
+        if commands
+            .iter()
+            .any(|c| c.modifierFlags() == flags && c.input().as_deref() == Some(input))
+        {
+            return;
+        }
+        // SAFETY: RootView implements nshShortcut: with a UIKeyCommand argument.
+        let command = unsafe {
+            UIKeyCommand::keyCommandWithInput_modifierFlags_action(
+                input,
+                flags,
+                sel!(nshShortcut:),
+                view.mtm(),
+            )
+        };
+        let title = NSString::from_str(title);
+        command.setTitle(&title);
+        command.setDiscoverabilityTitle(Some(&title));
+        commands.push(command);
+    });
+    (!commands.is_empty()).then(|| NSArray::from_retained_slice(&commands))
+}
+
+pub(crate) fn shortcut(view: &UIView, target: &EventTarget, command: &UIKeyCommand) {
+    let key = command.input();
+    shortcuts(view, target, |id, _, input, flags| {
+        if flags == command.modifierFlags() && key.as_deref() == Some(input) {
+            fire(target, id);
+        }
+    });
 }
 
 /// The presses of a `UIPress` set, with their keys (`UIKey`); presses of
@@ -397,8 +489,6 @@ pub(crate) fn input_ended(view: &UIView, presses: &NSSet<UIPress>) -> bool {
 /// a press from another view taking text (a web view's, a native
 /// component's) is in text.
 pub(crate) fn root_began(target: &EventTarget, presses: &NSSet<UIPress>) -> bool {
-    use objc2::ProtocolType;
-
     let mtm = MainThreadMarker::from(target);
     keyboard_input(target, presses, mtm);
     let responder = presses.iter().find_map(|press| press.responder(mtm));
@@ -425,14 +515,7 @@ pub(crate) fn root_began(target: &EventTarget, presses: &NSSet<UIPress>) -> bool
         {
             return false;
         }
-        Some(r) => {
-            let text = <dyn objc2_ui_kit::UIKeyInput>::protocol()
-                .is_some_and(|p| r.class().conforms_to(p));
-            // The app's own texts take keys only to select (`TextView`).
-            text && r.downcast_ref::<crate::native_view::NshView>().is_none()
-                && r.downcast_ref::<crate::selectable_view::AreaResponder>()
-                    .is_none()
-        }
+        Some(r) => is_text_input(r),
         None => false,
     };
     began(target, presses, editing, false)

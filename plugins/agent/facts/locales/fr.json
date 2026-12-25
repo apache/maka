@@ -98,7 +98,7 @@
     "prompt_no_delegation": "Vous ne touchez pas directement aux fichiers locaux, aux commandes, au navigateur, au réseau ni à MCP, et vous ne pouvez pas déléguer ici ; dites-le clairement à l'utilisateur lorsqu'une demande l'exige (les compétences sont uniquement de la documentation et n'accordent aucune autorisation).",
     "prompt_notes": "Les notes personnelles (NoteSearch / NoteRead / NotePatch) servent de mémoire de travail à long terme partagée avec l’utilisateur. Consultez-les d’abord pour retrouver un accord passé, faire le point sur un projet en cours ou éclaircir le contexte{recall}. Consignez dans les notes appropriées les avancées utiles d’une session à l’autre, les objectifs à long terme, les documents souvent consultés et les accords. Restez concis, retirez rapidement ce qui est périmé et laissez de côté les bavardages occasionnels.",
     "prompt_recall": ". Utilisez Recall uniquement pour retrouver les termes exacts d’une conversation passée",
-    "prompt_scheduled_task": "Utilisez ScheduledTask pour programmer des rappels, suivre les changements externes ou attendre les prochains événements.",
+    "prompt_scheduled_task": "Utilisez ScheduledTask pour programmer des rappels, suivre les changements externes ou attendre les prochains événements. Contrairement à la conversation principale, les scripts en arrière-plan peuvent utiliser Shell, les fichiers, le réseau et MCP pour vérifier des conditions à moindre coût.",
     "modality_image": "les images",
     "modality_audio": "l'audio",
     "modality_video": "la vidéo",

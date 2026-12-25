@@ -18,6 +18,7 @@
  */
 
 import { platform, signal, Storage } from 'nsh';
+import { SECOND_MIN, WORKBENCH_CELL } from './sideCardLayout';
 
 export type SidebarFeature = 'bot' | 'automations' | 'rooms';
 export type SidebarSortMode = 'project' | 'group' | 'time';
@@ -79,6 +80,43 @@ export function createSidebarPreference(store: Pick<typeof Storage, 'getItem' | 
   };
 }
 
+export function createStagePreference(store: Pick<typeof Storage, 'getItem' | 'setItem'>) {
+  const defaults = { open: false, width: 62 * WORKBENCH_CELL };
+  const value = signal(defaults);
+  let key = 'workbench.stage.desktop';
+  let revision = 0;
+  return {
+    value,
+    async load(account: string) {
+      const read = ++revision;
+      key = `workbench.stage.${account}`;
+      try {
+        const raw = await store.getItem(key);
+        if (read !== revision) return;
+        const saved = raw ? JSON.parse(raw) : null;
+        value.set({
+          open: saved?.open === true,
+          width:
+            Number.isFinite(saved?.width) && saved.width >= SECOND_MIN
+              ? saved.width
+              : defaults.width,
+        });
+      } catch (reason) {
+        console.error('Reading Stage preference', reason);
+        if (read === revision) value.set(defaults);
+      }
+    },
+    set(change: Partial<typeof defaults>) {
+      ++revision;
+      const next = { ...value(), ...change };
+      value.set(next);
+      return store
+        .setItem(key, JSON.stringify(next))
+        .catch((reason) => console.error('Saving Stage preference', reason));
+    },
+  };
+}
+
 const STORAGE_KEY = 'sidebar-preferences';
 type Field = 'pinnedFeatures' | 'sortMode';
 
@@ -119,6 +157,7 @@ function createSidebarPreferencesOwner() {
 
   return {
     layout: createSidebarPreference(Storage),
+    stage: createStagePreference(Storage),
     pinnedFeatures: () => pinnedFeatures(),
     isPinned: (feature: SidebarFeature) => pinnedFeatures().includes(feature),
     sortMode: () => sortMode(),
