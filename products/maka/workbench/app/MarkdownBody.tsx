@@ -74,6 +74,8 @@ export function MarkdownBody(props: {
   fullColor?: boolean;
   /** The complete text, read apart from the row, shown in place of the row's own. */
   text?(): string;
+  /** True while the owning conversation is actively fetching older pages to fill a missing prefix. */
+  fillingPrefix?(): boolean;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
@@ -176,8 +178,8 @@ export function MarkdownBody(props: {
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
 
-  const isPrefixlessAssistantBody = () => {
-    if (props.text !== undefined) return false;
+  const deferPrefixlessSource = () => {
+    if (props.text !== undefined || !props.fillingPrefix?.()) return false;
     const row = props.row();
     return (
       row.role === 'assistant' &&
@@ -189,7 +191,7 @@ export function MarkdownBody(props: {
   };
   const prefixFallbackExpired = signal(false);
   effect(() => {
-    if (!isPrefixlessAssistantBody()) {
+    if (!deferPrefixlessSource()) {
       prefixFallbackExpired.set(false);
       return;
     }
@@ -218,7 +220,7 @@ export function MarkdownBody(props: {
         when={props.text !== undefined || hasTextPrefix(props.row())}
         else={
           <If
-            when={isPrefixlessAssistantBody() && !prefixFallbackExpired()}
+            when={deferPrefixlessSource() && !prefixFallbackExpired()}
             else={
               <Text style={{ ...readingStyle(), color: color() }}>
                 <SourceText row={props.row} sourceId={props.sourceId} />

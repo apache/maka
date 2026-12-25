@@ -629,6 +629,10 @@ export function createConversationUi(
   effect(() => {
     const catalog = browsing.sessions();
     if (catalog.length === 0) return;
+    const live = new Map(catalog.map((session) => [session.id, session]));
+    for (const id of seenCatalogRevisions.keys()) {
+      if (!live.has(id)) seenCatalogRevisions.delete(id);
+    }
     for (const session of catalog) {
       const prevRevision = seenCatalogRevisions.get(session.id);
       if (prevRevision !== undefined && session.revision > prevRevision) {
@@ -639,7 +643,6 @@ export function createConversationUi(
     const activeId = untracked(selected);
     const mounted = untracked(hotPool).mounted;
     if (mounted.length === 0) return;
-    const live = new Map(catalog.map((session) => [session.id, session]));
     for (const id of mounted) {
       if (id === activeId) continue;
       const session = live.get(id);

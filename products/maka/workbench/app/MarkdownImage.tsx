@@ -27,9 +27,18 @@ import { createText, errorText, UiError } from './text';
 import { tr } from './locale';
 import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
 
+type DiskImagePath = Parameters<typeof diskFileActions>[3];
+
+function sameDiskPath(a: DiskImagePath | undefined, b: DiskImagePath | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 type CachedMarkdownImage = {
   kind: 'immutable' | 'disk';
   uri: string;
+  diskPath?: DiskImagePath;
   dimensions?: { width: number; height: number };
 };
 const MARKDOWN_IMAGE_CACHE_MAX = 128;
@@ -90,8 +99,23 @@ export function MarkdownImageView(props: {
   const sessionId = props.sessionId;
   const cacheKey = sessionId + IMAGE_KEY_SEP + target;
   const cached = getCachedImage(host, cacheKey);
-  const source = signal<{ uri: string; actions?: FileActions; kind: 'immutable' | 'disk' } | null>(
-    cached ? { uri: cached.uri, kind: cached.kind } : null,
+  const source = signal<{
+    uri: string;
+    actions?: FileActions;
+    kind: 'immutable' | 'disk';
+    diskPath?: DiskImagePath;
+  } | null>(
+    cached
+      ? {
+          uri: cached.uri,
+          kind: cached.kind,
+          diskPath: cached.diskPath,
+          actions:
+            cached.kind === 'disk' && cached.diskPath
+              ? diskFileActions(host, platform.idiom, sessionId, cached.diskPath)
+              : undefined,
+        }
+      : null,
   );
   const dimensions = signal<{ width: number; height: number } | null>(cached?.dimensions ?? null);
   const error = createText();
@@ -164,11 +188,16 @@ export function MarkdownImageView(props: {
         setCachedImage(host, cacheKey, {
           kind: 'disk',
           uri: captured.uri,
+          diskPath: selected.path,
           dimensions: preservedDimensions,
         });
-        if (source()?.uri !== captured.uri || !source()?.actions) {
+        if (
+          source()?.uri !== captured.uri ||
+          !sameDiskPath(source()?.diskPath, selected.path) ||
+          !source()?.actions
+        ) {
           if (!preservedDimensions) dimensions.set(null);
-          source.set({ uri: captured.uri, actions, kind: 'disk' });
+          source.set({ uri: captured.uri, actions, kind: 'disk', diskPath: selected.path });
         }
       } finally {
         await close(request);
@@ -213,7 +242,7 @@ export function MarkdownImageView(props: {
           cleanup(() => {
             mounted = false;
           });
-          const current = () => owns() && mounted && source() === captured;
+          const current = () => owns() && mounted && source()?.uri === captured.uri;
           return (
             <Image
               src={captured.uri}
@@ -221,9 +250,11 @@ export function MarkdownImageView(props: {
               accessibilityLabel={name()}
               onLoad={({ size }) => {
                 if (current()) {
+                  const active = source();
                   setCachedImage(host, cacheKey, {
-                    kind: captured.kind,
+                    kind: active?.kind ?? captured.kind,
                     uri: captured.uri,
+                    diskPath: active?.diskPath ?? captured.diskPath,
                     dimensions: size,
                   });
                   dimensions.set(size);

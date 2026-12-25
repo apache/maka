@@ -163,7 +163,7 @@ test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and i
   assert.equal(cache.getInFlight('s4', 'chat'), null);
   assert.deepEqual(cache.get('s4', 'chat'), { id: 's4' });
 
-  // Invalidating during an in-flight prefetch prevents stale result from populating cache.
+  // Invalidating during an in-flight prefetch drops the stale result for both cache and awaiting callers.
   let resolveStale;
   const staleTask = cache.prefetch(
     's5',
@@ -176,8 +176,34 @@ test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and i
   );
   cache.invalidate('s5');
   resolveStale({ id: 's5-stale' });
-  await staleTask;
+  assert.equal(await staleTask, null);
   assert.equal(cache.get('s5', 'chat'), null);
+
+  // Clearing during an in-flight prefetch also resolves awaiting callers to null.
+  let resolveCleared;
+  const clearedTask = cache.prefetch(
+    's5b',
+    'chat',
+    () =>
+      new Promise((resolve) => {
+        resolveCleared = resolve;
+      }),
+    () => 50,
+  );
+  cache.clear();
+  resolveCleared({ id: 's5b-stale' });
+  assert.equal(await clearedTask, null);
+  assert.equal(cache.get('s5b', 'chat'), null);
+
+  // Rolling over many invalidated session ids keeps generations bounded without weakening guards.
+  const genBeforeMany = cache.generation('old-session');
+  for (let i = 0; i < 80; i += 1) {
+    cache.invalidate(`churn-${i}`);
+  }
+  assert.equal(
+    cache.setIfGeneration('old-session', 'chat', { id: 'stale-after-churn' }, 50, genBeforeMany),
+    false,
+  );
 
   // Generation-guarded writes reject stale results after invalidate() or clear().
   const genBeforeInvalidate = cache.generation('s6');

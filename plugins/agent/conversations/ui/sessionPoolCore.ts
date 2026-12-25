@@ -245,8 +245,14 @@ export function createSessionHistoryCache<TPage>(
     }
   };
 
+  const maxGenerations = Math.max(64, maxEntries * 8);
   const invalidate = (sessionId: string): void => {
-    generations.set(sessionId, ++nextGeneration);
+    if (generations.size >= maxGenerations && !generations.has(sessionId)) {
+      clearEpoch = ++nextGeneration;
+      generations.clear();
+    } else {
+      generations.set(sessionId, ++nextGeneration);
+    }
     for (const [key, record] of entries) {
       if (record.sessionId === sessionId) removeKey(key);
     }
@@ -281,7 +287,8 @@ export function createSessionHistoryCache<TPage>(
     const expectedGeneration = generation(sessionId);
     const task = load()
       .then((page) => {
-        if (page !== null && generation(sessionId) === expectedGeneration) {
+        if (generation(sessionId) !== expectedGeneration) return null;
+        if (page !== null) {
           set(sessionId, view, page, sizeOf(page));
         }
         return page;

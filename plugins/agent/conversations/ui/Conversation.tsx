@@ -2631,7 +2631,7 @@ export function Conversation(props: ConversationProps) {
 
   const readingPositionKnown = props.compact ? true : isConversationReadingPositionKnown(sessionId);
   const peekedRestore = props.compact ? null : peekConversationReadingPosition(sessionId);
-  const opensAwayFromTail = Boolean(peekedRestore && !peekedRestore.nearTail);
+  const opensAwayFromTail = !readingPositionKnown || Boolean(peekedRestore);
   let pendingRestore: ConversationReadingPosition | null = null;
   let degradedToTail = false;
   let initialScrollDone = props.compact === true;
@@ -2675,9 +2675,17 @@ export function Conversation(props: ConversationProps) {
         !hasTextPrefix(row),
     );
   const prefixFillExhausted = signal(false);
+  const fillingAssistantPrefix = signal(false);
   let prefixFillOwner: object | null = null;
   const PREFIX_FILL_MAX_PAGES = 8;
   const isActiveOrStaging = () => props.visible() || Boolean(props.staging?.());
+  const pendingPrefixFill = () =>
+    fillingAssistantPrefix() ||
+    (!visualReadySettled() &&
+      isActiveOrStaging() &&
+      historyWindow()?.before != null &&
+      !prefixFillExhausted() &&
+      hasMissingAssistantPrefix());
   const fillMissingAssistantPrefixes = () => {
     const owner = historyWindow();
     if (
@@ -2693,12 +2701,14 @@ export function Conversation(props: ConversationProps) {
     if (prefixFillOwner === owner.identity) return;
     prefixFillOwner = owner.identity;
     prefixFillExhausted.set(false);
+    fillingAssistantPrefix.set(true);
     void (async () => {
       try {
         for (let pages = 0; pages < PREFIX_FILL_MAX_PAGES; pages++) {
           const current = historyWindow();
           if (
             !alive ||
+            !untracked(isActiveOrStaging) ||
             !current ||
             current.identity !== owner.identity ||
             !ownsWindow(owner.identity) ||
@@ -2714,23 +2724,22 @@ export function Conversation(props: ConversationProps) {
           prefixFillExhausted.set(true);
         }
       } finally {
-        if (prefixFillOwner === owner.identity) prefixFillOwner = null;
+        if (prefixFillOwner === owner.identity) {
+          prefixFillOwner = null;
+          fillingAssistantPrefix.set(false);
+        }
       }
     })();
   };
   effect(() => {
     if (visualReadySettled()) return;
+    if (!isActiveOrStaging()) return;
     if (transcriptStatus() === 'failed') {
       untracked(notifyVisualReady);
       return;
     }
     if (!ready() || !initialScrolled()) return;
-    if (
-      isActiveOrStaging() &&
-      historyWindow()?.before != null &&
-      !prefixFillExhausted() &&
-      hasMissingAssistantPrefix()
-    ) {
+    if (historyWindow()?.before != null && !prefixFillExhausted() && hasMissingAssistantPrefix()) {
       untracked(fillMissingAssistantPrefixes);
       return;
     }
@@ -4106,7 +4115,10 @@ export function Conversation(props: ConversationProps) {
       requestMetadata(
         rows().find((row) => row.position?.kind === 'live' && row.turnId === previousTurn),
       );
-    const hydrateTailFromCache = (view: HistoryListView): number | null => {
+    const hydrateTailFromCache = (
+      view: HistoryListView,
+      finalizeTailScroll: boolean,
+    ): number | null => {
       const cachedTail = props.historyCache?.get(sessionId, view) ?? null;
       if (cachedTail === null) return null;
       const identity = {};
@@ -4143,7 +4155,7 @@ export function Conversation(props: ConversationProps) {
         innerReader.set(null);
       });
       syncBotOutboxCoverage();
-      markInitialScrollDone();
+      if (finalizeTailScroll) markInitialScrollDone();
       if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
         fillMissingAssistantPrefixes();
       }
@@ -4156,12 +4168,9 @@ export function Conversation(props: ConversationProps) {
       !historyDestination.explicit &&
       windowTask === null &&
       readingPositionKnown &&
-      !opensAwayFromTail
+      peekedRestore === null
     ) {
-      if (peekedRestore?.reading === 'trajectory' && reading() !== 'trajectory') {
-        reading.set('trajectory');
-      }
-      swrThrough = hydrateTailFromCache(chatHistoryView());
+      swrThrough = hydrateTailFromCache(chatHistoryView(), true);
     }
     if (!ready() && !historyDestination.explicit && windowTask === null) {
       if (!props.compact && !initialScrollDone && pendingRestore === null) {
@@ -4199,9 +4208,14 @@ export function Conversation(props: ConversationProps) {
         windowTask === null &&
         historyDestination.position.kind === 'tail'
       ) {
-        swrThrough = hydrateTailFromCache(chatHistoryView());
+        const hasPendingRestore = pendingRestore !== null;
+        swrThrough = hydrateTailFromCache(chatHistoryView(), !hasPendingRestore);
         if (swrThrough !== null) {
-          list?.scrollToEnd({ animated: false });
+          if (hasPendingRestore) {
+            opening = finishInitialScroll(true);
+          } else {
+            list?.scrollToEnd({ animated: false });
+          }
         } else {
           opening = resetHistory(historyDestination.position, null).then((opened) =>
             finishInitialScroll(opened),
@@ -4219,7 +4233,10 @@ export function Conversation(props: ConversationProps) {
     ) {
       props.historyCache?.invalidate(sessionId);
       const reset = await resetHistory({ kind: 'tail' }, observed.through);
-      if (reset && alive) list?.scrollToEnd({ animated: false });
+      if (reset && alive) {
+        if (pendingRestore !== null) await finishInitialScroll(true, observed.through);
+        else list?.scrollToEnd({ animated: false });
+      }
     }
     const tailThrough = atHistoryTail() ? historyWindow()?.through : undefined;
     const after = replayStartCursor(
@@ -6561,7 +6578,7 @@ export function Conversation(props: ConversationProps) {
     clearStreamingFlushTimer();
     streamingFlushTimer = setTimeout(() => {
       streamingFlushTimer = undefined;
-      if (alive && inspectorOpen()) flushDeferredStreamingRows();
+      if (alive && inspectorOpen() && props.visible()) flushDeferredStreamingRows();
     }, STREAMING_EXTRACT_DEBOUNCE_MS);
   };
 
@@ -6717,7 +6734,9 @@ export function Conversation(props: ConversationProps) {
     }, fullReset);
   };
 
+  let completedOlderScanKey: string | null = null;
   const clearInspectorAssetIndex = () => {
+    completedOlderScanKey = null;
     clearStreamingFlushTimer();
     deferredStreamingRows.clear();
     indexedRowCoverage.clear();
@@ -6741,6 +6760,10 @@ export function Conversation(props: ConversationProps) {
       if (!untracked(inspectorMounted)) clearInspectorAssetIndex();
       return;
     }
+    if (!props.visible()) {
+      clearStreamingFlushTimer();
+      return;
+    }
     const known = historyRows();
     const view = stableBotView();
     const ws = workspace() || undefined;
@@ -6751,13 +6774,13 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen()) return;
+    if (!inspectorOpen() || !props.visible()) return;
     const activeTurn = runTurn();
     untracked(() => flushDeferredStreamingRows(activeTurn));
   });
 
   effect(() => {
-    if (!inspectorOpen() || stableBotView() !== 'bot') return;
+    if (!inspectorOpen() || !props.visible() || stableBotView() !== 'bot') return;
     void stableBotTurns();
     void olderScanComplete();
     untracked(() => {
@@ -6768,16 +6791,23 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen()) return;
+    if (!inspectorOpen()) {
+      completedOlderScanKey = null;
+      olderScanComplete.set(false);
+      return;
+    }
+    if (!props.visible()) return;
     const view = stableBotView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
+    const scanKey = `${view}\0${ws ?? ''}`;
+    if (completedOlderScanKey === scanKey) return;
     let current = true;
     olderScanComplete.set(false);
     assetsScanError.set('');
     cleanup(() => {
       current = false;
-      olderScanComplete.set(false);
+      if (completedOlderScanKey !== scanKey) olderScanComplete.set(false);
     });
     void (async () => {
       const botChat = view !== 'ordinary';
@@ -6868,6 +6898,7 @@ export function Conversation(props: ConversationProps) {
             { deferPublish: true },
           );
         }
+        completedOlderScanKey = scanKey;
         olderScanComplete.set(true);
         if (view === 'bot') {
           assetIndex.batch(
@@ -8964,6 +8995,7 @@ export function Conversation(props: ConversationProps) {
             <MessageRow
               item={row}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
+              fillingPrefix={pendingPrefixFill}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={() => historySelectionId(initial.rowId)}
