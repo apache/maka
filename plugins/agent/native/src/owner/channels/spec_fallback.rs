@@ -491,6 +491,93 @@ fn patch_remove(doc: &mut Value, tokens: &[String]) -> bool {
     }
 }
 
+enum Resolved {
+    Value(Value),
+    Dynamic,
+}
+
+impl Resolved {
+    fn into_value(self) -> Option<Value> {
+        match self {
+            Self::Value(v) => Some(v),
+            Self::Dynamic => None,
+        }
+    }
+
+    fn into_display_value(self) -> Value {
+        match self {
+            Self::Value(v) => v,
+            Self::Dynamic => Value::String(DYNAMIC_PLACEHOLDER.to_owned()),
+        }
+    }
+
+    fn as_value(&self) -> Option<&Value> {
+        match self {
+            Self::Value(v) => Some(v),
+            Self::Dynamic => None,
+        }
+    }
+
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic)
+    }
+}
+
+#[derive(Default)]
+struct ResolvedProps(HashMap<String, Resolved>);
+
+impl ResolvedProps {
+    fn get(&self, key: &str) -> Option<&Resolved> {
+        self.0.get(key)
+    }
+
+    fn is_dynamic(&self, key: &str) -> bool {
+        self.0.get(key).is_some_and(Resolved::is_dynamic)
+    }
+
+    fn str_val(&self, key: &str) -> Option<&str> {
+        self.0.get(key)?.as_value()?.as_str()
+    }
+
+    fn non_empty_str(&self, key: &str) -> Option<&str> {
+        self.str_val(key).map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn display_text(&self, key: &str) -> Option<&str> {
+        match self.0.get(key)? {
+            Resolved::Value(Value::String(s)) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            Resolved::Dynamic => Some(DYNAMIC_PLACEHOLDER),
+            _ => None,
+        }
+    }
+
+    fn scalar(&self, key: &str) -> Option<String> {
+        match self.0.get(key)? {
+            Resolved::Value(v) => {
+                let text = value_to_inline_string(v);
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Resolved::Dynamic => Some(DYNAMIC_PLACEHOLDER.to_owned()),
+        }
+    }
+
+    fn bool_val(&self, key: &str) -> Option<bool> {
+        self.0.get(key)?.as_value()?.as_bool()
+    }
+
+    fn f64_val(&self, key: &str) -> Option<f64> {
+        self.0.get(key)?.as_value()?.as_f64()
+    }
+
+    fn array_val(&self, key: &str) -> Option<&[Value]> {
+        self.0.get(key)?.as_value()?.as_array().map(Vec::as_slice)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EvalContext<'s, 'r> {
     state: &'s Value,
@@ -535,65 +622,99 @@ impl<'s, 'r> EvalContext<'s, 'r> {
         Some(cur)
     }
 
-    fn resolve_value(&self, value: &Value, depth: usize) -> Value {
+    fn resolve_value(&self, value: &Value, depth: usize) -> Resolved {
         if depth >= MAX_EXPR_DEPTH {
-            return Value::Null;
+            return Resolved::Value(Value::Null);
         }
         match value {
             Value::Object(map) => self.eval_expr(map, depth).unwrap_or_else(|| {
-                Value::Object(
+                Resolved::Value(Value::Object(
                     map.iter()
-                        .map(|(k, v)| (k.clone(), self.resolve_value(v, depth + 1)))
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                self.resolve_value(v, depth + 1).into_display_value(),
+                            )
+                        })
                         .collect(),
-                )
+                ))
             }),
-            Value::Array(arr) => Value::Array(
+            Value::Array(arr) => Resolved::Value(Value::Array(
                 arr.iter()
-                    .map(|v| self.resolve_value(v, depth + 1))
+                    .map(|v| self.resolve_value(v, depth + 1).into_display_value())
                     .collect(),
-            ),
-            _ => value.clone(),
+            )),
+            _ => Resolved::Value(value.clone()),
         }
     }
 
-    fn eval_expr(&self, map: &Map<String, Value>, depth: usize) -> Option<Value> {
+    fn resolve_props(&self, raw: Option<&Value>) -> ResolvedProps {
+        let Some(val) = raw else {
+            return ResolvedProps::default();
+        };
+        let Value::Object(map) = val else {
+            return ResolvedProps::default();
+        };
+        if map.keys().any(|k| k.starts_with('$')) {
+            return match self.resolve_value(val, 0) {
+                Resolved::Value(Value::Object(resolved)) => ResolvedProps(
+                    resolved
+                        .into_iter()
+                        .map(|(k, v)| (k, Resolved::Value(v)))
+                        .collect(),
+                ),
+                _ => ResolvedProps::default(),
+            };
+        }
+        ResolvedProps(
+            map.iter()
+                .map(|(k, v)| (k.clone(), self.resolve_value(v, 0)))
+                .collect(),
+        )
+    }
+
+    fn eval_expr(&self, map: &Map<String, Value>, depth: usize) -> Option<Resolved> {
         if map.len() == 1 {
             if let Some(p) = map
                 .get("$state")
                 .or_else(|| map.get("$bindState"))
                 .and_then(Value::as_str)
             {
-                return Some(self.resolve_state(p).cloned().unwrap_or(Value::Null));
+                return Some(Resolved::Value(
+                    self.resolve_state(p).cloned().unwrap_or(Value::Null),
+                ));
             }
             if let Some(p) = map
                 .get("$item")
                 .or_else(|| map.get("$bindItem"))
                 .and_then(Value::as_str)
             {
-                return Some(self.resolve_item(p).cloned().unwrap_or(Value::Null));
+                return Some(Resolved::Value(
+                    self.resolve_item(p).cloned().unwrap_or(Value::Null),
+                ));
             }
             if map.get("$index").and_then(Value::as_bool) == Some(true) {
-                return Some(
+                return Some(Resolved::Value(
                     self.repeat_index
                         .map_or(Value::Null, |i| Value::from(i as u64)),
-                );
+                ));
             }
             if let Some(tpl) = map.get("$template").and_then(Value::as_str) {
-                return Some(Value::String(self.eval_template(tpl)));
+                return Some(Resolved::Value(Value::String(self.eval_template(tpl))));
             }
         }
         if let Some(cond) = map.get("$cond") {
             return Some(match self.eval_condition(cond, depth + 1) {
                 Some(passed) => map
                     .get(if passed { "$then" } else { "$else" })
-                    .map_or(Value::Null, |v| self.resolve_value(v, depth + 1)),
-                None => Value::String(DYNAMIC_PLACEHOLDER.to_owned()),
+                    .map_or(Resolved::Value(Value::Null), |v| {
+                        self.resolve_value(v, depth + 1)
+                    }),
+                None => Resolved::Dynamic,
             });
         }
-        // Unrecognized directives ($format, $math, $computed, etc.)
-        // degrade explicitly instead of dropping text or emitting unformatted numbers.
         if map.keys().any(|k| k.starts_with('$')) {
-            return Some(Value::String(DYNAMIC_PLACEHOLDER.to_owned()));
+            return Some(Resolved::Dynamic);
         }
         None
     }
@@ -664,6 +785,17 @@ impl<'s, 'r> EvalContext<'s, 'r> {
                 if let Some(inner) = map.get("$not") {
                     return self.eval_condition(inner, depth + 1).map(|b| !b);
                 }
+                if map.contains_key("$cond") {
+                    return self
+                        .eval_expr(map, depth)?
+                        .into_value()
+                        .map(|v| is_truthy(&v));
+                }
+                if map.keys().any(|k| {
+                    k.starts_with('$') && !matches!(k.as_str(), "$state" | "$item" | "$index")
+                }) {
+                    return None;
+                }
 
                 let lhs = if let Some(p) = map.get("$state").and_then(Value::as_str) {
                     self.resolve_state(p).cloned().unwrap_or(Value::Null)
@@ -677,21 +809,23 @@ impl<'s, 'r> EvalContext<'s, 'r> {
                 };
 
                 let mut matched = if let Some(v) = map.get("eq") {
-                    strict_json_eq(&lhs, &self.resolve_value(v, depth + 1))
+                    let rhs = self.resolve_value(v, depth + 1).into_value()?;
+                    strict_json_eq(&lhs, &rhs)
                 } else if let Some(v) = map.get("neq") {
-                    !strict_json_eq(&lhs, &self.resolve_value(v, depth + 1))
+                    let rhs = self.resolve_value(v, depth + 1).into_value()?;
+                    !strict_json_eq(&lhs, &rhs)
                 } else if let Some(v) = map.get("gt") {
-                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
-                        .is_some_and(|o| o.is_gt())
+                    let rhs = self.resolve_value(v, depth + 1).into_value()?;
+                    cmp_strict_nums(&lhs, &rhs).is_some_and(|o| o.is_gt())
                 } else if let Some(v) = map.get("gte") {
-                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
-                        .is_some_and(|o| o.is_ge())
+                    let rhs = self.resolve_value(v, depth + 1).into_value()?;
+                    cmp_strict_nums(&lhs, &rhs).is_some_and(|o| o.is_ge())
                 } else if let Some(v) = map.get("lt") {
-                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
-                        .is_some_and(|o| o.is_lt())
+                    let rhs = self.resolve_value(v, depth + 1).into_value()?;
+                    cmp_strict_nums(&lhs, &rhs).is_some_and(|o| o.is_lt())
                 } else if let Some(v) = map.get("lte") {
-                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
-                        .is_some_and(|o| o.is_le())
+                    let rhs = self.resolve_value(v, depth + 1).into_value()?;
+                    cmp_strict_nums(&lhs, &rhs).is_some_and(|o| o.is_le())
                 } else {
                     is_truthy(&lhs)
                 };
@@ -704,12 +838,15 @@ impl<'s, 'r> EvalContext<'s, 'r> {
     }
 
     fn eval_all(&self, items: &[Value], depth: usize) -> Option<bool> {
+        let mut saw_unknown = false;
         for c in items {
-            if !self.eval_condition(c, depth)? {
-                return Some(false);
+            match self.eval_condition(c, depth) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => saw_unknown = true,
             }
         }
-        Some(true)
+        (!saw_unknown).then_some(true)
     }
 }
 
@@ -869,7 +1006,8 @@ impl<'a> Renderer<'a> {
             && el
                 .get("props")
                 .and_then(|p| p.get("ordered"))
-                .and_then(|v| ctx.resolve_value(v, 0).as_bool())
+                .and_then(|v| ctx.resolve_value(v, 0).into_value())
+                .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
         let mut parts = Vec::new();
@@ -910,10 +1048,8 @@ impl<'a> Renderer<'a> {
             return None;
         }
         if elem_type == "Card" && !children_keys.is_empty() {
-            let props_val = el
-                .get("props")
-                .map_or_else(|| Value::Object(Map::new()), |p| ctx.resolve_value(p, 0));
-            return self.wrap_card_sections(el, props_val.as_object(), parts, ctx, depth);
+            let props = ctx.resolve_props(el.get("props"));
+            return self.wrap_card_sections(el, &props, parts, ctx, depth);
         }
         join_chunks(parts, false)
     }
@@ -926,19 +1062,16 @@ impl<'a> Renderer<'a> {
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
-        let props_val = el
-            .get("props")
-            .map_or_else(|| Value::Object(Map::new()), |p| ctx.resolve_value(p, 0));
-        let props = props_val.as_object();
+        let props = ctx.resolve_props(el.get("props"));
 
         match elem_type {
             "Card" => {
                 let body = self.render_children(children_keys, ctx, depth + 1);
-                self.wrap_card_sections(el, props, body, ctx, depth)
+                self.wrap_card_sections(el, &props, body, ctx, depth)
             }
             "Stack" | "Grid" | "Box" => {
                 let horizontal = matches!(
-                    (elem_type, prop_str(props, "direction")),
+                    (elem_type, props.str_val("direction")),
                     ("Stack", Some("horizontal")) | ("Grid" | "Box", Some("row"))
                 );
                 join_chunks(
@@ -947,7 +1080,7 @@ impl<'a> Renderer<'a> {
                 )
             }
             "Spacer" | "Newline" | "Skeleton" => None,
-            "Separator" => (prop_str(props, "orientation") != Some("vertical")).then(|| {
+            "Separator" => (props.str_val("orientation") != Some("vertical")).then(|| {
                 self.account(RenderedChunk {
                     text: "---".to_owned(),
                     kind: RenderedKind::Inline,
@@ -955,14 +1088,15 @@ impl<'a> Renderer<'a> {
             }),
             "Divider" => Some(
                 self.account(RenderedChunk {
-                    text: prop_non_empty(props, "title")
+                    text: props
+                        .display_text("title")
                         .map_or_else(|| "---".to_owned(), |t| format!("--- {t} ---")),
                     kind: RenderedKind::Inline,
                 }),
             ),
             "Heading" => {
-                let text = prop_scalar(props, "text")?;
-                let hashes = match prop_str(props, "level") {
+                let text = props.scalar("text")?;
+                let hashes = match props.str_val("level") {
                     Some("h1") => "#",
                     Some("h3") => "###",
                     Some("h4") => "####",
@@ -974,8 +1108,8 @@ impl<'a> Renderer<'a> {
                 }))
             }
             "Text" => {
-                let text = prop_scalar(props, "text")?;
-                let formatted = if prop_str(props, "variant") == Some("code")
+                let text = props.scalar("text")?;
+                let formatted = if props.str_val("variant") == Some("code")
                     && !text.contains('\n')
                     && !text.contains('`')
                 {
@@ -989,12 +1123,18 @@ impl<'a> Renderer<'a> {
                 }))
             }
             "Markdown" => Some(self.account(RenderedChunk {
-                text: prop_non_empty(props, "content")?.to_owned(),
+                text: props.display_text("content")?.to_owned(),
                 kind: RenderedKind::Block,
             })),
             "CodeBlock" => {
-                let code = prop_str(props, "code").filter(|c| !c.trim().is_empty())?;
-                let lang = prop_non_empty(props, "language").unwrap_or("");
+                if props.is_dynamic("code") {
+                    return Some(self.account(RenderedChunk {
+                        text: DYNAMIC_PLACEHOLDER.to_owned(),
+                        kind: RenderedKind::Inline,
+                    }));
+                }
+                let code = props.str_val("code").filter(|c| !c.trim().is_empty())?;
+                let lang = props.non_empty_str("language").unwrap_or("");
                 let fence = if code.contains("```") { "~~~~" } else { "```" };
                 Some(self.account(RenderedChunk {
                     text: format!("{fence}{lang}\n{code}\n{fence}"),
@@ -1002,31 +1142,31 @@ impl<'a> Renderer<'a> {
                 }))
             }
             "Badge" => Some(self.account(RenderedChunk {
-                text: format!("[{}]", prop_scalar(props, "text")?),
+                text: format!("[{}]", props.scalar("text")?),
                 kind: RenderedKind::Inline,
             })),
-            "StatusLine" => render_status_line(props).map(|c| self.account(c)),
-            "Alert" => render_alert(props).map(|c| self.account(c)),
-            "Callout" => render_callout(props).map(|c| self.account(c)),
-            "Metric" => render_metric(props).map(|c| self.account(c)),
-            "KeyValue" => render_key_value(props).map(|c| self.account(c)),
-            "Table" => render_table(props).map(|c| self.account(c)),
-            "List" => self.render_list(props, children_keys, ctx, depth),
-            "ListItem" => render_list_item(props).map(|c| self.account(c)),
-            "Progress" => render_progress(props).map(|c| self.account(c)),
-            "ProgressBar" => render_progress_bar(props).map(|c| self.account(c)),
-            "Tabs" => self.render_tabs(el, props, children_keys, ctx, depth),
-            "TabContent" => self.render_tab_content(props, children_keys, ctx, depth),
+            "StatusLine" => render_status_line(&props).map(|c| self.account(c)),
+            "Alert" => render_alert(&props).map(|c| self.account(c)),
+            "Callout" => render_callout(&props).map(|c| self.account(c)),
+            "Metric" => render_metric(&props).map(|c| self.account(c)),
+            "KeyValue" => render_key_value(&props).map(|c| self.account(c)),
+            "Table" => self.render_table(&props),
+            "List" => self.render_list(&props, children_keys, ctx, depth),
+            "ListItem" => render_list_item(&props).map(|c| self.account(c)),
+            "Progress" => render_progress(&props).map(|c| self.account(c)),
+            "ProgressBar" => render_progress_bar(&props).map(|c| self.account(c)),
+            "Tabs" => self.render_tabs(el, &props, children_keys, ctx, depth),
+            "TabContent" => self.render_tab_content(&props, children_keys, ctx, depth),
             "Dialog" | "Drawer" => {
-                let open_path = prop_non_empty(props, "openPath")?;
+                let open_path = props.non_empty_str("openPath")?;
                 ctx.resolve_state(open_path)
                     .is_some_and(is_truthy)
-                    .then(|| self.render_generic(props, children_keys, ctx, depth))?
+                    .then(|| self.render_generic(&props, children_keys, ctx, depth))?
             }
             "Button" | "ButtonGroup" | "Toggle" | "ToggleGroup" | "DropdownMenu" | "Pagination"
             | "ConfirmInput" | "Input" | "TextInput" | "Textarea" | "NumberInput" | "Select"
             | "MultiSelect" | "Checkbox" | "Radio" | "Switch" | "Slider" => None,
-            _ => self.render_generic(props, children_keys, ctx, depth),
+            _ => self.render_generic(&props, children_keys, ctx, depth),
         }
     }
 
@@ -1068,18 +1208,19 @@ impl<'a> Renderer<'a> {
     fn wrap_card_sections(
         &mut self,
         el: &'a Map<String, Value>,
-        props: Option<&Map<String, Value>>,
+        props: &ResolvedProps,
         body: Vec<RenderedChunk>,
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
         let mut sections = Vec::new();
         let mut header_lines = Vec::new();
-        if let Some(title) = prop_non_empty(props, "title") {
+        if let Some(title) = props.display_text("title") {
             header_lines.push(format!("[{title}]"));
         }
-        if let Some(desc) =
-            prop_non_empty(props, "description").or_else(|| prop_non_empty(props, "subtitle"))
+        if let Some(desc) = props
+            .display_text("description")
+            .or_else(|| props.display_text("subtitle"))
         {
             header_lines.push(desc.to_owned());
         }
@@ -1100,14 +1241,14 @@ impl<'a> Renderer<'a> {
 
     fn render_list(
         &mut self,
-        props: Option<&Map<String, Value>>,
+        props: &ResolvedProps,
         children_keys: &[&'a str],
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
-        let ordered = prop_bool(props, "ordered").unwrap_or(false);
+        let ordered = props.bool_val("ordered").unwrap_or(false);
         let mut lines = Vec::new();
-        if let Some(Value::Array(items)) = props.and_then(|p| p.get("items")) {
+        if let Some(items) = props.array_val("items") {
             for item in items {
                 let s = value_to_inline_string(item);
                 if !s.trim().is_empty() {
@@ -1129,7 +1270,7 @@ impl<'a> Renderer<'a> {
     fn render_tabs(
         &mut self,
         el: &'a Map<String, Value>,
-        props: Option<&Map<String, Value>>,
+        props: &ResolvedProps,
         children_keys: &[&'a str],
         ctx: EvalContext<'a, '_>,
         depth: usize,
@@ -1142,10 +1283,11 @@ impl<'a> Renderer<'a> {
             if let Some(child_el) = self.doc.elements.get(child_key).and_then(Value::as_object)
                 && child_el.get("type").and_then(Value::as_str) == Some("TabContent")
             {
-                let val = child_el
-                    .get("props")
-                    .map(|p| ctx.resolve_value(p, 0))
-                    .and_then(|v| v.get("value").map(value_to_inline_string))
+                let child_props = ctx.resolve_props(child_el.get("props"));
+                let val = child_props
+                    .get("value")
+                    .and_then(Resolved::as_value)
+                    .map(value_to_inline_string)
                     .unwrap_or_default();
                 panels.entry(val.clone()).or_default().push(child_key);
                 panel_order.push((val, child_key));
@@ -1156,7 +1298,7 @@ impl<'a> Renderer<'a> {
 
         let mut sections = Vec::new();
         let mut seen = HashSet::new();
-        if let Some(Value::Array(tabs)) = props.and_then(|p| p.get("tabs")) {
+        if let Some(tabs) = props.array_val("tabs") {
             for tab in tabs.iter().filter_map(Value::as_object) {
                 if self.budget_exhausted() {
                     self.truncated = true;
@@ -1280,13 +1422,13 @@ impl<'a> Renderer<'a> {
 
     fn render_tab_content(
         &mut self,
-        props: Option<&Map<String, Value>>,
+        props: &ResolvedProps,
         children_keys: &[&'a str],
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
         let body = join_chunks(self.render_children(children_keys, ctx, depth + 1), false);
-        match (prop_non_empty(props, "value"), body) {
+        match (props.display_text("value"), body) {
             (Some(t), Some(b)) => Some(RenderedChunk {
                 text: format!("### {t}\n{}", b.text),
                 kind: RenderedKind::Block,
@@ -1300,22 +1442,142 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    fn render_table(&mut self, props: &ResolvedProps) -> Option<RenderedChunk> {
+        if self.budget_exhausted() {
+            self.truncated = true;
+            return None;
+        }
+        let mut cols: Vec<(Option<String>, String)> = props
+            .array_val("columns")
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|col| match col {
+                        Value::String(s) => Some((Some(s.clone()), s.clone())),
+                        Value::Object(o) => {
+                            let key = o.get("key").and_then(Value::as_str).map(str::to_owned);
+                            let hdr = o
+                                .get("header")
+                                .or_else(|| o.get("label"))
+                                .or_else(|| o.get("key"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            Some((key, hdr))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let raw_rows = props.array_val("rows").unwrap_or(&[]);
+        if cols.is_empty()
+            && let Some(Value::Object(first)) = raw_rows.first()
+        {
+            cols = first.keys().map(|k| (Some(k.clone()), k.clone())).collect();
+        }
+
+        let caption = props.display_text("caption");
+        let base_cols = cols.len().max(match raw_rows.first() {
+            Some(Value::Array(cells)) => cells.len(),
+            _ => 0,
+        });
+        let mut used_bytes = caption.map_or(0, |c| c.len() + 1)
+            + cols
+                .iter()
+                .map(|(_, h)| h.len() + 3)
+                .sum::<usize>()
+                .max(base_cols * 7)
+            + base_cols * 6
+            + 8;
+
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for row in raw_rows {
+            if !rows.is_empty()
+                && self.emitted_bytes.saturating_add(used_bytes) > MAX_RENDERED_OUTPUT_BYTES
+            {
+                self.truncated = true;
+                break;
+            }
+            let formatted = match row {
+                Value::Array(cells) => {
+                    let width = cols.len().max(cells.len());
+                    (0..width)
+                        .map(|i| {
+                            escape_table_cell(
+                                &cells.get(i).map(value_to_inline_string).unwrap_or_default(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }
+                Value::Object(map) => cols
+                    .iter()
+                    .map(|(k, h)| {
+                        let v = k.as_deref().and_then(|k| map.get(k)).or_else(|| map.get(h));
+                        escape_table_cell(&v.map(value_to_inline_string).unwrap_or_default())
+                    })
+                    .collect::<Vec<_>>(),
+                _ => continue,
+            };
+            let row_bytes: usize = 5
+                + formatted.iter().map(String::len).sum::<usize>()
+                + formatted.len().saturating_sub(1) * 3;
+            used_bytes = used_bytes.saturating_add(row_bytes);
+            rows.push(formatted);
+            if self.emitted_bytes.saturating_add(used_bytes) > MAX_RENDERED_OUTPUT_BYTES {
+                self.truncated = true;
+                break;
+            }
+        }
+
+        let col_count = cols.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        if col_count == 0 {
+            return None;
+        }
+        let mut headers: Vec<String> = (0..col_count)
+            .map(|i| {
+                cols.get(i)
+                    .map_or_else(String::new, |(_, h)| escape_table_cell(h))
+            })
+            .collect();
+        if headers.iter().all(String::is_empty) {
+            headers = (0..col_count).map(|i| format!("Col {}", i + 1)).collect();
+        }
+
+        let mut lines = Vec::with_capacity(rows.len() + 3);
+        if let Some(c) = caption {
+            lines.push(c.to_owned());
+        }
+        lines.push(format!("| {} |", headers.join(" | ")));
+        lines.push(format!("| {} |", vec!["---"; col_count].join(" | ")));
+        for mut row in rows {
+            row.resize(col_count, String::new());
+            lines.push(format!("| {} |", row.join(" | ")));
+        }
+        Some(self.account(RenderedChunk {
+            text: lines.join("\n"),
+            kind: RenderedKind::Block,
+        }))
+    }
+
     fn render_generic(
         &mut self,
-        props: Option<&Map<String, Value>>,
+        props: &ResolvedProps,
         children_keys: &[&'a str],
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
         let mut parts = Vec::new();
-        let title = prop_non_empty(props, "title")
-            .or_else(|| prop_non_empty(props, "label"))
-            .or_else(|| prop_non_empty(props, "alt"));
-        let body_text = prop_non_empty(props, "content")
-            .or_else(|| prop_non_empty(props, "description"))
-            .or_else(|| prop_non_empty(props, "text"));
+        let title = props
+            .display_text("title")
+            .or_else(|| props.display_text("label"))
+            .or_else(|| props.display_text("alt"));
+        let body_text = props
+            .display_text("content")
+            .or_else(|| props.display_text("description"))
+            .or_else(|| props.display_text("text"));
         if let Some(t) = title {
-            let line = match prop_non_empty(props, "href") {
+            let line = match props.display_text("href") {
                 Some(h) if h != t => format!("{t} ({h})"),
                 _ => t.to_owned(),
             };
@@ -1332,7 +1594,7 @@ impl<'a> Renderer<'a> {
                 kind: RenderedKind::Inline,
             }));
         }
-        if let Some(Value::Array(items)) = props.and_then(|p| p.get("items")) {
+        if let Some(items) = props.array_val("items") {
             let item_lines: Vec<String> = items
                 .iter()
                 .take(MAX_REPEAT_ITEMS)
@@ -1411,16 +1673,16 @@ fn join_chunks(chunks: Vec<RenderedChunk>, prefer_horizontal: bool) -> Option<Re
     Some(RenderedChunk { text: out, kind })
 }
 
-fn render_status_line(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let label = prop_scalar(props, "label")?;
-    let glyph = match prop_str(props, "status") {
+fn render_status_line(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let label = props.scalar("label")?;
+    let glyph = match props.str_val("status") {
         Some("success") => "✓",
         Some("warning") => "⚠",
         Some("error") => "✗",
         Some("pending") => "○",
         _ => "ℹ",
     };
-    let text = match prop_scalar(props, "detail") {
+    let text = match props.scalar("detail") {
         Some(detail) => format!("{glyph} {label}: {detail}"),
         None => format!("{glyph} {label}"),
     };
@@ -1445,8 +1707,8 @@ fn render_banner(tag: &str, title: Option<&str>, body: Option<&str>) -> Option<R
     })
 }
 
-fn render_alert(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let tag = match prop_str(props, "type") {
+fn render_alert(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let tag = match props.str_val("type") {
         Some("error" | "destructive") => "Error",
         Some("warning") => "Warning",
         Some("success") => "Success",
@@ -1454,13 +1716,13 @@ fn render_alert(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
     };
     render_banner(
         tag,
-        prop_non_empty(props, "title"),
-        prop_non_empty(props, "description"),
+        props.display_text("title"),
+        props.display_text("description"),
     )
 }
 
-fn render_callout(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let tag = match prop_str(props, "type") {
+fn render_callout(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let tag = match props.str_val("type") {
         Some("tip") => "Tip",
         Some("warning") => "Warning",
         Some("important") => "Important",
@@ -1469,31 +1731,31 @@ fn render_callout(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
     };
     render_banner(
         tag,
-        prop_non_empty(props, "title"),
-        prop_non_empty(props, "content"),
+        props.display_text("title"),
+        props.display_text("content"),
     )
 }
 
-fn render_metric(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let mut line = match (prop_non_empty(props, "label"), prop_scalar(props, "value")) {
+fn render_metric(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let mut line = match (props.display_text("label"), props.scalar("value")) {
         (Some(l), Some(v)) => format!("- {l}: {v}"),
         (Some(l), None) => format!("- {l}"),
         (None, Some(v)) => format!("- {v}"),
         (None, None) => return None,
     };
-    let arrow = match prop_str(props, "trend") {
+    let arrow = match props.str_val("trend") {
         Some("up") => Some("↑"),
         Some("down") => Some("↓"),
         Some("neutral") => Some("→"),
         _ => None,
     };
-    match (prop_non_empty(props, "change"), arrow) {
+    match (props.display_text("change"), arrow) {
         (Some(c), Some(a)) => line.push_str(&format!(" ({c} {a})")),
         (Some(c), None) => line.push_str(&format!(" ({c})")),
         (None, Some(a)) => line.push_str(&format!(" ({a})")),
         (None, None) => {}
     }
-    if let Some(caption) = prop_non_empty(props, "caption") {
+    if let Some(caption) = props.display_text("caption") {
         line.push_str(&format!(" — {caption}"));
     }
     Some(RenderedChunk {
@@ -1502,9 +1764,9 @@ fn render_metric(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
     })
 }
 
-fn render_key_value(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
+fn render_key_value(props: &ResolvedProps) -> Option<RenderedChunk> {
     let mut lines = Vec::new();
-    if let Some(Value::Array(items)) = props.and_then(|p| p.get("items")) {
+    if let Some(items) = props.array_val("items") {
         for obj in items.iter().filter_map(Value::as_object) {
             let k = obj
                 .get("key")
@@ -1524,8 +1786,10 @@ fn render_key_value(props: Option<&Map<String, Value>>) -> Option<RenderedChunk>
         }
     }
     if lines.is_empty() {
-        let label = prop_non_empty(props, "label").or_else(|| prop_non_empty(props, "key"));
-        match (label, prop_scalar(props, "value")) {
+        let label = props
+            .display_text("label")
+            .or_else(|| props.display_text("key"));
+        match (label, props.scalar("value")) {
             (Some(l), Some(v)) => lines.push(format!("- {l}: {v}")),
             (Some(l), None) => lines.push(format!("- {l}")),
             (None, Some(v)) => lines.push(format!("- {v}")),
@@ -1540,98 +1804,6 @@ fn render_key_value(props: Option<&Map<String, Value>>) -> Option<RenderedChunk>
     Some(RenderedChunk {
         text: lines.join("\n"),
         kind,
-    })
-}
-
-fn render_table(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let mut cols: Vec<(Option<String>, String)> = props
-        .and_then(|p| p.get("columns"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|col| match col {
-                    Value::String(s) => Some((Some(s.clone()), s.clone())),
-                    Value::Object(o) => {
-                        let key = o.get("key").and_then(Value::as_str).map(str::to_owned);
-                        let hdr = o
-                            .get("header")
-                            .or_else(|| o.get("label"))
-                            .or_else(|| o.get("key"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        Some((key, hdr))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let raw_rows = props
-        .and_then(|p| p.get("rows"))
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    if cols.is_empty()
-        && let Some(Value::Object(first)) = raw_rows.first()
-    {
-        cols = first.keys().map(|k| (Some(k.clone()), k.clone())).collect();
-    }
-
-    let mut rows: Vec<Vec<String>> = Vec::with_capacity(raw_rows.len());
-    for row in raw_rows {
-        match row {
-            Value::Array(cells) => {
-                let width = cols.len().max(cells.len());
-                rows.push(
-                    (0..width)
-                        .map(|i| {
-                            escape_table_cell(
-                                &cells.get(i).map(value_to_inline_string).unwrap_or_default(),
-                            )
-                        })
-                        .collect(),
-                );
-            }
-            Value::Object(map) => rows.push(
-                cols.iter()
-                    .map(|(k, h)| {
-                        let v = k.as_deref().and_then(|k| map.get(k)).or_else(|| map.get(h));
-                        escape_table_cell(&v.map(value_to_inline_string).unwrap_or_default())
-                    })
-                    .collect(),
-            ),
-            _ => {}
-        }
-    }
-
-    let col_count = cols.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
-    if col_count == 0 {
-        return None;
-    }
-    let mut headers: Vec<String> = (0..col_count)
-        .map(|i| {
-            cols.get(i)
-                .map_or_else(String::new, |(_, h)| escape_table_cell(h))
-        })
-        .collect();
-    if headers.iter().all(String::is_empty) {
-        headers = (0..col_count).map(|i| format!("Col {}", i + 1)).collect();
-    }
-
-    let mut lines = Vec::with_capacity(rows.len() + 3);
-    if let Some(caption) = prop_non_empty(props, "caption") {
-        lines.push(caption.to_owned());
-    }
-    lines.push(format!("| {} |", headers.join(" | ")));
-    lines.push(format!("| {} |", vec!["---"; col_count].join(" | ")));
-    for mut row in rows {
-        row.resize(col_count, String::new());
-        lines.push(format!("| {} |", row.join(" | ")));
-    }
-    Some(RenderedChunk {
-        text: lines.join("\n"),
-        kind: RenderedKind::Block,
     })
 }
 
@@ -1659,19 +1831,19 @@ fn escape_table_cell(raw: &str) -> String {
     out
 }
 
-fn render_list_item(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let title = prop_scalar(props, "title")?;
+fn render_list_item(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let title = props.scalar("title")?;
     let mut out = String::new();
-    if let Some(leading) = prop_non_empty(props, "leading") {
+    if let Some(leading) = props.display_text("leading") {
         out.push_str(leading);
         out.push(' ');
     }
     out.push_str(&title);
-    if let Some(trailing) = prop_scalar(props, "trailing") {
+    if let Some(trailing) = props.scalar("trailing") {
         out.push_str(" — ");
         out.push_str(&trailing);
     }
-    if let Some(subtitle) = prop_scalar(props, "subtitle") {
+    if let Some(subtitle) = props.scalar("subtitle") {
         out.push_str(" (");
         out.push_str(&subtitle);
         out.push(')');
@@ -1682,33 +1854,43 @@ fn render_list_item(props: Option<&Map<String, Value>>) -> Option<RenderedChunk>
     })
 }
 
-fn render_progress(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let value = props?.get("value")?.as_f64()?;
+fn render_progress(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let label = props.display_text("label");
+    if props.is_dynamic("value") || props.is_dynamic("max") {
+        return Some(format_dynamic_progress_line(label));
+    }
+    let value = props.f64_val("value")?;
     let max = props
-        .and_then(|p| p.get("max"))
-        .and_then(Value::as_f64)
+        .f64_val("max")
         .filter(|&m| m.is_finite() && m > 0.0)
         .unwrap_or(100.0);
-    format_progress_line(
-        prop_non_empty(props, "label"),
-        value,
-        max,
-        (max - 100.0).abs() > f64::EPSILON,
-    )
+    format_progress_line(label, value, max, (max - 100.0).abs() > f64::EPSILON)
 }
 
-fn render_progress_bar(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let progress = props?.get("progress")?.as_f64()?;
-    let total = props
-        .and_then(|p| p.get("total"))
-        .and_then(Value::as_f64)
-        .filter(|&t| t.is_finite() && t > 0.0);
+fn render_progress_bar(props: &ResolvedProps) -> Option<RenderedChunk> {
+    let label = props.display_text("label");
+    if props.is_dynamic("progress") || props.is_dynamic("total") {
+        return Some(format_dynamic_progress_line(label));
+    }
+    let progress = props.f64_val("progress")?;
+    let total = props.f64_val("total").filter(|&t| t.is_finite() && t > 0.0);
     let (max, show_ratio) = match total {
         Some(t) => (t, (t - 100.0).abs() > f64::EPSILON),
         None if (0.0..=1.0).contains(&progress) => (1.0, false),
         None => (100.0, false),
     };
-    format_progress_line(prop_non_empty(props, "label"), progress, max, show_ratio)
+    format_progress_line(label, progress, max, show_ratio)
+}
+
+fn format_dynamic_progress_line(label: Option<&str>) -> RenderedChunk {
+    let text = match label {
+        Some(l) if l != DYNAMIC_PLACEHOLDER => format!("{l}: {DYNAMIC_PLACEHOLDER}"),
+        _ => DYNAMIC_PLACEHOLDER.to_owned(),
+    };
+    RenderedChunk {
+        text,
+        kind: RenderedKind::Inline,
+    }
 }
 
 fn format_progress_line(
@@ -1750,12 +1932,12 @@ fn resolve_repeat_items(repeat: &Value, ctx: EvalContext<'_, '_>) -> (Vec<Value>
         Value::String(path) => resolve_repeat_path_str(path, ctx),
         Value::Array(arr) => take_bounded_items(arr),
         Value::Object(_) => match ctx.resolve_value(target, 0) {
-            Value::Array(arr) => {
+            Resolved::Value(Value::Array(arr)) => {
                 let cut = arr.len() > MAX_REPEAT_ITEMS;
                 (arr.into_iter().take(MAX_REPEAT_ITEMS).collect(), cut)
             }
-            Value::String(path) => resolve_repeat_path_str(&path, ctx),
-            _ => (Vec::new(), false),
+            Resolved::Value(Value::String(path)) => resolve_repeat_path_str(&path, ctx),
+            Resolved::Dynamic | Resolved::Value(_) => (Vec::new(), false),
         },
         _ => (Vec::new(), false),
     }
@@ -1792,26 +1974,6 @@ fn extract_string_list(value: Option<&Value>) -> Vec<&str> {
     value
         .and_then(Value::as_array)
         .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect())
-}
-
-fn prop_str<'a>(props: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
-    props?.get(key)?.as_str()
-}
-
-fn prop_non_empty<'a>(props: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
-    prop_str(props, key)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn prop_bool(props: Option<&Map<String, Value>>, key: &str) -> Option<bool> {
-    props?.get(key)?.as_bool()
-}
-
-fn prop_scalar(props: Option<&Map<String, Value>>, key: &str) -> Option<String> {
-    let s = value_to_inline_string(props?.get(key)?);
-    let trimmed = s.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[cfg(test)]
@@ -2284,5 +2446,104 @@ mod tests {
         assert!(out.contains("| CPU | 95 | true |"), "{out}");
         assert!(out.contains("Extra Notes\nInside collapsible"), "{out}");
         assert!(!out.contains("Hidden Modal"), "{out}");
+    }
+
+    #[test]
+    fn cond_with_dynamic_rhs_degrades_instead_of_taking_else_and_visible_fails_closed() {
+        let input = r#"```spec
+{"op":"add","path":"/root","value":"root"}
+{"op":"add","path":"/elements/root","value":{"type":"Stack","children":["quota","eq_cmp","hidden_banner","and_cond"]}}
+{"op":"add","path":"/elements/quota","value":{"type":"Metric","props":{"label":"Quota","value":{"$cond":{"$state":"/used","gt":{"$math":"multiply","a":100,"b":0.8}},"$then":"Near limit","$else":"Healthy"}}}}
+{"op":"add","path":"/elements/eq_cmp","value":{"type":"Text","props":{"text":{"$cond":{"$state":"/used","neq":{"$computed":"threshold"}},"$then":"Changed","$else":"Same"}}}}
+{"op":"add","path":"/elements/hidden_banner","value":{"type":"Text","visible":{"$state":"/used","gt":{"$math":"multiply","a":100,"b":0.8}},"props":{"text":"Should stay hidden"}}}
+{"op":"add","path":"/elements/and_cond","value":{"type":"Text","props":{"text":{"$cond":{"$and":[{"$state":"/used","gt":50},{"$state":"/used","lte":{"$math":"multiply","a":100,"b":0.95}}]},"$then":"In range","$else":"Out of range"}}}}
+{"op":"add","path":"/state/used","value":90}
+```"#;
+        let out = format_channel_text(input);
+        assert!(
+            out.contains(&format!("- Quota: {DYNAMIC_PLACEHOLDER}")),
+            "{out}"
+        );
+        assert!(
+            !out.contains("Healthy"),
+            "must not fall through to $else: {out}"
+        );
+        assert!(!out.contains("Near limit"), "{out}");
+        assert!(!out.contains("Changed") && !out.contains("Same"), "{out}");
+        assert!(
+            !out.contains("Should stay hidden"),
+            "visible must fail closed: {out}"
+        );
+        assert!(
+            !out.contains("In range") && !out.contains("Out of range"),
+            "$and with dynamic clause must degrade: {out}"
+        );
+    }
+
+    #[test]
+    fn progress_and_progress_bar_with_dynamic_operands_degrade_without_defaulting_max() {
+        let input = r#"```spec
+{"op":"add","path":"/root","value":"root"}
+{"op":"add","path":"/elements/root","value":{"type":"Stack","children":["pb_labeled","pb_unlabeled","p_dyn_max","p_dyn_val","pb_static"]}}
+{"op":"add","path":"/elements/pb_labeled","value":{"type":"ProgressBar","props":{"label":"Tasks","progress":8,"total":{"$computed":"count","path":"/tasks"}}}}
+{"op":"add","path":"/elements/pb_unlabeled","value":{"type":"ProgressBar","props":{"progress":8,"total":{"$math":"add","a":8,"b":2}}}}
+{"op":"add","path":"/elements/p_dyn_max","value":{"type":"Progress","props":{"label":"Quota","value":8,"max":{"$math":"multiply","a":10,"b":2}}}}
+{"op":"add","path":"/elements/p_dyn_val","value":{"type":"Progress","props":{"label":"Score","value":{"$computed":"avg"},"max":10}}}
+{"op":"add","path":"/elements/pb_static","value":{"type":"ProgressBar","props":{"label":"Done","progress":3,"total":4}}}
+```"#;
+        let out = format_channel_text(input);
+        assert!(
+            out.contains(&format!("Tasks: {DYNAMIC_PLACEHOLDER}")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("Quota: {DYNAMIC_PLACEHOLDER}")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("Score: {DYNAMIC_PLACEHOLDER}")),
+            "{out}"
+        );
+        assert!(
+            out.lines().any(|line| line.trim() == DYNAMIC_PLACEHOLDER),
+            "unlabeled dynamic ProgressBar must render placeholder: {out}"
+        );
+        assert!(
+            !out.contains("8%"),
+            "must never fall back to max=100 and compute bogus 8%: {out}"
+        );
+        assert!(out.contains("Done: [████████░░] 75% (3/4)"), "{out}");
+    }
+
+    #[test]
+    fn oversized_table_short_circuits_at_output_budget() {
+        let rows: Vec<Value> = (0..2_000)
+            .map(|i| {
+                serde_json::json!([
+                    format!("service-{i:04}"),
+                    "healthy",
+                    "payload-padding-0123456789"
+                ])
+            })
+            .collect();
+        let rows_json = serde_json::to_string(&rows).unwrap();
+        let table_patch = format!(
+            r#"{{"op":"add","path":"/elements/tbl","value":{{"type":"Table","props":{{"columns":["Service","Status","Details"],"rows":{rows_json}}}}}}}"#
+        );
+        let input = format!(
+            "```spec
+{}
+{table_patch}
+{}
+```",
+            r#"{"op":"add","path":"/root","value":"tbl"}"#,
+            r#"{"op":"add","path":"/state/noop","value":true}"#
+        );
+        let out = format_channel_text(&input);
+        assert!(out.contains("| Service | Status | Details |"), "{out}");
+        assert!(out.contains("service-0000"), "{out}");
+        assert!(!out.contains("service-1999"), "{out}");
+        assert!(out.contains(TRUNCATED_NOTICE), "{out}");
+        assert!(out.len() <= MAX_RENDERED_OUTPUT_BYTES + TRUNCATED_NOTICE.len() + 64);
     }
 }
