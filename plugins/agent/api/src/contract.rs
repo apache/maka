@@ -2390,6 +2390,28 @@ impl From<maka_agent_ports::session::history::Page> for HistoryPage {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentHistoryTranscriptRead")]
+pub struct HistoryTranscriptRead {
+    #[schemars(length(min = 1))]
+    pub session_id: String,
+    #[schemars(range(max = 9_007_199_254_740_991u64))]
+    pub through: u64,
+    pub position: RowPosition,
+    pub transcript_id: uuid::Uuid,
+    pub offset: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentHistoryTranscriptPage")]
+pub struct HistoryTranscriptPage {
+    pub offset: usize,
+    pub total_bytes: usize,
+    pub text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentHistorySourceRead")]
 pub struct HistorySourceRead {
     #[schemars(length(min = 1))]
@@ -2879,6 +2901,10 @@ pub fn contract() -> Contract {
                 (
                     "historyRequests".into(),
                     method::<HistoryRequestsRead, HistoryRequests>(MethodMode::Query),
+                ),
+                (
+                    "historyTranscript".into(),
+                    method::<HistoryTranscriptRead, HistoryTranscriptPage>(MethodMode::Query),
                 ),
                 (
                     "historyImages".into(),

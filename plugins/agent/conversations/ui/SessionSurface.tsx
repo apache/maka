@@ -88,6 +88,7 @@ import type {
 import {
   backendName,
   nativeModelSelection,
+  resolveScopedCreateBackend,
   sameBackend,
   sameRoute,
   selectionForChoice,
@@ -167,7 +168,7 @@ import {
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
-import type { ForwardTarget } from './forwardMessages';
+import type { ForwardDestinations, ForwardTarget } from './forwardMessages';
 import {
   clipAccessByRole,
   draftCreation,
@@ -419,7 +420,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
-  forwardTargets(sourceId: string): readonly ForwardTarget[];
+  forwardTarget: ForwardDestinations['target'];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
@@ -1172,6 +1173,34 @@ export function createConversationUi(
         activeControls.set(next);
       }
     }
+  };
+  const createForwardSession: ForwardDestinations['create'] = async (workspace, current) => {
+    const backend = await resolveScopedCreateBackend({
+      hasSettings: await host.hasService('settings'),
+      recentModel: async () => {
+        await recentModelWrite;
+        return host.recentModel();
+      },
+      checkModel: (backend) => host.query('agent', 'model', { backend }),
+      defaultTarget: async () => {
+        const page = await host.query('settings', 'connections', { kind: 'start' });
+        return page.kind === 'ready' ? (page.defaultTarget ?? null) : null;
+      },
+    });
+    if (!alive || !current() || switching() || reloading() || pendingSending())
+      throw new UiError('This conversation action is no longer current.');
+    const result = await control('create', {
+      title: tr('New conversation'),
+      automaticTitle: true,
+      labels: [],
+      workspace,
+      ...(backend ? { backend } : {}),
+    });
+    if (result.kind !== 'created')
+      throw new UiError('Conversation creation rejected: {reason}', {
+        reason: result.reason ?? result.kind,
+      });
+    return result.session;
   };
   const closeOverlay = (instance: number) => {
     if (!alive || overlay()?.instance !== instance) return false;
@@ -4794,7 +4823,13 @@ export function createConversationUi(
                           }
                     }
                     compact={input.compact !== undefined}
-                    forwardTargets={window.forwardTargets}
+                    forwardDestinations={{
+                      projects: browsing.projects,
+                      botSession,
+                      target: window.forwardTarget,
+                      create: createForwardSession,
+                      open: (sessionId) => void switchSession(sessionId),
+                    }}
                     side={input.compact?.side !== undefined}
                     onTurnNavActive={(active) => transcriptNavActive.set(active)}
                     askBeside={shell()?.askBeside}

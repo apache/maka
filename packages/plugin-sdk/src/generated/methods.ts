@@ -6466,6 +6466,21 @@ export interface ServiceMethods {
         [k: string]: unknown | undefined;
       };
     };
+    historyTranscript: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        position: Runtime.HistoryRowAddress;
+        transcriptId: string;
+        offset: number;
+      };
+      output: {
+        offset: number;
+        totalBytes: number;
+        text: string;
+      };
+    };
     hostPermissions: {
       mode: 'query';
       input: {

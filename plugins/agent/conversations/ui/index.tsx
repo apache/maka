@@ -70,11 +70,10 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   >([]);
   const window: ConversationWindow = {
     workspace: signal<WorkspaceViewHandle | null>(null),
-    forwardTargets: (sourceId) =>
-      [views, ...sides()].flatMap((pane) => {
-        const target = pane.forwardTarget();
-        return target && target.sessionId !== sourceId ? [target] : [];
-      }),
+    forwardTarget(sessionId) {
+      const pane = owner(sessionId);
+      return pane ? (pane.forwardTarget() ?? 'busy') : null;
+    },
     sessions: () => [
       ...[views, ...sides()].flatMap((pane) => {
         const id = pane.sessionId();

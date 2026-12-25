@@ -4577,7 +4577,6 @@
   "Add to Room draft": "加入房間草稿",
   "Add to draft": "加入草稿",
   "Forward to conversation": "轉發到對話",
-  "Open another conversation to the side to add quotes to its draft.": "請先在右側開啟另一個對話，再將引用加入其草稿。",
   "Select only completed text messages without attachments or quotes.": "請選取已完成且不含附件或引用的純文字訊息。",
   "Selected text exceeds 64 KiB. Select fewer messages.": "所選文字超過 64 KiB，請減少選取的訊息。",
   "Attachment": "附件",

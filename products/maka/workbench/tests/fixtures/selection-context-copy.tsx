@@ -36,6 +36,7 @@ import { HostProvider, type Host } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MessageRow } from '../../app/MessageRow';
+import { MessageQuotes } from '../../app/MessageQuotes';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
@@ -95,8 +96,22 @@ mount(() => {
 
   const waitTick = () => new Promise<void>((resolve) => setTimeout(resolve, 15));
 
+  const sessionNames = ['Almost full', 'Implementation', 'Offline'];
   const host = {
     query: async (_endpoint: string, method: string, input: Record<string, unknown>) => {
+      if (method === 'list') {
+        return {
+          revision: '1',
+          after: null,
+          sessions: sessionNames.map((id) => ({
+            id,
+            title: id,
+            kind: 'agent',
+            archived: false,
+            workspace: { path: '/project/fixture' },
+          })),
+        };
+      }
       if (method === 'source') {
         await waitTick();
         const source = input.source as {
@@ -572,14 +587,15 @@ mount(() => {
   };
 
   function FixtureContent() {
+    const pendingQuotes = signal<QuoteRef[]>([]);
     const destination = (name: string, existing: QuoteRef[]) => ({
       sessionId: name,
-      title: () => name,
       async forwardDraftQuotes(incoming: QuoteRef): Promise<'saved' | 'full'> {
         const next = appendDistinctDraftQuotes(existing, [incoming], []);
         if (!next) return 'full';
         await waitTick();
         existing = next;
+        pendingQuotes.set(next);
         const ids = existing.flatMap((q) =>
           q.transcript
             ? q.transcript.items.map(
@@ -605,6 +621,23 @@ mount(() => {
         },
       },
     ];
+    let createdCount = 0;
+    let failNextSave = true;
+    const createDestination = async () => {
+      const id = `Created ${++createdCount}`;
+      const draft = destination(id, []);
+      destinations.push({
+        ...draft,
+        async forwardDraftQuotes(incoming: QuoteRef) {
+          if (failNextSave) {
+            failNextSave = false;
+            throw new UiError('Could not save the draft.');
+          }
+          return draft.forwardDraftQuotes(incoming);
+        },
+      });
+      return { id, kind: 'agent' as const, archived: false };
+    };
     const batchExport = createMessageBatchExportController({
       focused: primaryFocused,
       canHandleEscape: () => !hasOpenModalSurface(),
@@ -969,7 +1002,15 @@ mount(() => {
             sessionId="s1"
             through={() => 10}
             title={() => 'Fixture Thread'}
-            targets={() => destinations}
+            destinations={{
+              projects: () => [],
+              botSession: () => null,
+              target: (id) => destinations.find((target) => target.sessionId === id) ?? null,
+              create: createDestination,
+              open: () => {
+                throw new Error('Expected an open draft');
+              },
+            }}
             collect={(ids) =>
               orderedEntries().flatMap((entry) =>
                 entry.kind === 'row' && ids.has(entry.id)
@@ -978,6 +1019,7 @@ mount(() => {
               )
             }
           />
+          <MessageQuotes quotes={pendingQuotes} />
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
             <Button accessibilityLabel="Focus primary draft" onPress={() => primaryInput?.focus()}>
               <Text>Focus primary draft</Text>

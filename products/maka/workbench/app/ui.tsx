@@ -899,6 +899,18 @@ export const sheetStyle = (corner = 12, lifted = false) => ({
   ...(lifted ? sheetElevation() : {}),
 });
 export { controlWellRadius, PILL };
+export const COMPOSER_CORNER = 18;
+export const composerColumnStyle = {
+  width: '100%',
+  maxWidth: 800,
+  alignSelf: 'center',
+  paddingHorizontal: 16,
+} as const;
+export const roomComposerColumnStyle = {
+  ...composerColumnStyle,
+  maxWidth: 960,
+  paddingHorizontal: 24,
+} as const;
 /** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
  * the conversation docks above the field (its details, a warning) and frames the field, a lifted
  * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.

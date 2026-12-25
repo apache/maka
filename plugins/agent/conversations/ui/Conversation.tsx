@@ -25,7 +25,7 @@ import {
 } from '../../../../products/maka/workbench/app/answerCitations';
 import { createTrajectoryRequests } from './trajectoryRequests';
 import { ConversationSelectionBar } from './ForwardMessagesDialog';
-import type { ForwardTarget } from './forwardMessages';
+import type { ForwardDestinations, ForwardTarget } from './forwardMessages';
 import {
   draftQuoteLimit,
   appendDistinctDraftQuotes,
@@ -579,7 +579,7 @@ const continuationRejected: Record<AgentContinuationRejection, MessageKey> = {
 
 type ConversationProps = {
   client: ScopedHost;
-  forwardTargets(sourceId: string): readonly ForwardTarget[];
+  forwardDestinations: ForwardDestinations;
   control: Control;
   continuationPending(): boolean;
   /** The Bot Session when the application knows it; `null` for none; `undefined` if unknown. */
@@ -9693,7 +9693,7 @@ export function Conversation(props: ConversationProps) {
             title={displayTitle}
             through={() => latestKnown}
             collect={collectSelectedConversationItems}
-            targets={props.forwardTargets}
+            destinations={props.forwardDestinations}
           />
         </View>
         <Each

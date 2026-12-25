@@ -17,8 +17,9 @@
  * under the License.
  */
 
-import { Text, View } from 'nsh';
+import { computed, Text, View } from 'nsh';
 import type { QuoteRef, HistoryQuote } from '../../../../packages/plugin-sdk/src/index.js';
+import { ForwardedMessagesButton, type TranscriptLocation } from './ForwardedMessages';
 import { C, chatBodyTextStyle, captionTextStyle } from './ui';
 
 const noteOf = (quote: QuoteRef | HistoryQuote): { text: string; truncated: boolean } | null => {
@@ -28,30 +29,58 @@ const noteOf = (quote: QuoteRef | HistoryQuote): { text: string; truncated: bool
   return { text: note.text, truncated: Boolean(note.truncated) };
 };
 
-export function MessageQuotes(props: { quotes: () => readonly (QuoteRef | HistoryQuote)[] }) {
+export function MessageQuotes(props: {
+  quotes: () => readonly (QuoteRef | HistoryQuote)[];
+  history?: () => TranscriptLocation | null;
+}) {
   const label = (quote: QuoteRef | HistoryQuote) =>
     quote.label || ('source' in quote ? quote.source?.sessionName : undefined);
   return (
     <If when={props.quotes().length > 0}>
       <View style={{ gap: 12 }}>
-        <Each of={props.quotes()}>
+        <Each of={props.quotes()} key={(_, index) => index}>
           {(quote) => {
             const note = () => noteOf(quote());
+            const card = computed(() => {
+              const value = quote();
+              if ('transcript' in value) return value.transcript;
+              if (!('forwarded' in value) || !value.forwarded || !value.label) return null;
+              const location = props.history?.();
+              return (
+                location && {
+                  ...value.forwarded,
+                  location,
+                  name: value.label,
+                  summary: value.text + (value.truncated ? '…' : ''),
+                }
+              );
+            });
             return (
-              <View style={{ borderLeftWidth: 2, borderColor: C.line, paddingLeft: 12, gap: 4 }}>
-                <If when={label(quote())}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{label(quote())}</Text>
+              <View
+                style={
+                  card()
+                    ? { gap: 4 }
+                    : { borderLeftWidth: 2, borderColor: C.line, paddingLeft: 12, gap: 4 }
+                }
+              >
+                <If when={card()}>
+                  <ForwardedMessagesButton card={card()!} note={note()?.text} />
                 </If>
-                <Text
-                  style={[
-                    { ...chatBodyTextStyle(), color: C.secondary },
-                    { userSelect: 'text' },
-                    note() ? { numberOfLines: 3, textOverflow: 'ellipsis' } : undefined,
-                  ]}
-                >
-                  {quote().text}
-                  {'truncated' in quote() && (quote() as HistoryQuote).truncated ? '…' : ''}
-                </Text>
+                <If when={!card()}>
+                  <If when={label(quote())}>
+                    <Text style={{ ...captionTextStyle, color: C.muted }}>{label(quote())}</Text>
+                  </If>
+                  <Text
+                    style={[
+                      { ...chatBodyTextStyle(), color: C.secondary },
+                      { userSelect: 'text' },
+                      note() ? { numberOfLines: 3, textOverflow: 'ellipsis' } : undefined,
+                    ]}
+                  >
+                    {quote().text}
+                    {'truncated' in quote() && (quote() as HistoryQuote).truncated ? '…' : ''}
+                  </Text>
+                </If>
                 <If when={note() !== null}>
                   <Text style={[{ ...chatBodyTextStyle(), color: C.text }, { userSelect: 'text' }]}>
                     {note()!.text}

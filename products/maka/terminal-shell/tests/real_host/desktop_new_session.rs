@@ -1890,8 +1890,7 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     fixture.finish().await;
 }
 
-async fn open_forward_preview() -> (Fixture, Desktop) {
-    let mut fixture = Fixture::open().await;
+async fn open_forward_preview(fixture: &mut Fixture, split: bool) -> Desktop {
     let client = fixture.client().await;
     let selected = mutate(
         &client,
@@ -1909,7 +1908,7 @@ async fn open_forward_preview() -> (Fixture, Desktop) {
     assert_eq!(selected["kind"], "committed", "{selected}");
     client.close().await.unwrap();
     let desktop = Desktop::open_at(
-        &fixture,
+        fixture,
         &fixture.address,
         size(
             nsh_terminal::DevicePixels(1600),
@@ -1928,29 +1927,258 @@ async fn open_forward_preview() -> (Fixture, Desktop) {
     desktop.new_draft().await;
     desktop.type_text("ORIGINAL_REQUIREMENT").await;
     desktop.submit().await;
-    let mut reply = desktop.request(&mut fixture).await;
+    let mut reply = desktop.request(fixture).await;
     reply.delta("PROPOSED_SOLUTION").await;
     desktop.finish_turn(reply).await;
     desktop.control("Quote message").await;
-    desktop
-        .right_click("Open conversation NSH real Agent")
-        .await;
-    desktop.press("Open to the side").await;
-    desktop
-        .until("expected two open conversations", || {
-            (desktop.controls("Focus message composer").len() == 2).then_some(())
-        })
-        .await;
+    if split {
+        desktop
+            .right_click("Open conversation NSH real Agent")
+            .await;
+        desktop.press("Open to the side").await;
+        desktop
+            .until("expected two open conversations", || {
+                (desktop.controls("Focus message composer").len() == 2).then_some(())
+            })
+            .await;
+    }
     desktop.press("Export").await;
     desktop.press("Select messages").await;
-    desktop.press("Select message").await;
+    let row = desktop.control("Select message").await;
+    assert!(row.size.width > px(300.));
+    desktop.press_at(row.center());
+    desktop
+        .until("clicking a row should select the second message", || {
+            (desktop.controls("Deselect message").len() == 2).then_some(())
+        })
+        .await;
+    if !split {
+        desktop.press_at(row.center());
+        desktop.control("Select message").await;
+        let reply = desktop.control("Deselect message").await;
+        desktop.press_at(point(reply.left() + px(60.), reply.top() + px(12.)));
+        desktop
+            .until("clicking the reply text should clear the selection", || {
+                (desktop.controls("Select message").len() == 2).then_some(())
+            })
+            .await;
+        desktop.press_at(row.center());
+        desktop.press("Select message").await;
+        desktop
+            .until("expected two selected messages", || {
+                (desktop.controls("Deselect message").len() == 2).then_some(())
+            })
+            .await;
+        desktop.artifact("forward-messages-selection-row");
+    }
     desktop.press("Forward to conversation").await;
-    desktop.press("NSH real Agent").await;
-    (fixture, desktop)
+    desktop.control("Preview 2 messages").await;
+    desktop
+}
+
+fn forwarded_prompt(request: &ModelRequest) -> &str {
+    let content = request.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(content.matches("<forwarded_transcript>").count(), 1);
+    assert_eq!(content.matches("<item>").count(), 2);
+    assert!(content.contains(r#""role":"user","text":"ORIGINAL_REQUIREMENT""#));
+    assert!(content.contains(r#""role":"assistant","text":"PROPOSED_SOLUTION""#));
+    assert!(!content.contains("SessionRead"));
+    content
+}
+
+async fn register_forward_project(fixture: &Fixture) -> Value {
+    let client = fixture.client().await;
+    let path = fixture.directory.path().join("Reports");
+    std::fs::create_dir(&path).unwrap();
+    let registered = mutate(
+        &client,
+        "project",
+        json!({"kind":"register","path":path,"expected":null}),
+    )
+    .await;
+    assert_eq!(registered["kind"], "committed", "{registered}");
+    client.close().await.unwrap();
+    registered["project"].clone()
+}
+
+async fn desktop_forwards_to_a_new_conversation_in_an_empty_project() {
+    let mut fixture = Fixture::open().await;
+    let project = register_forward_project(&fixture).await;
+    let desktop = open_forward_preview(&mut fixture, false).await;
+    let before = desktop.sessions().await;
+    desktop.control("Add to draft · NSH real Agent").await;
+    forward_dialog_artifact(&desktop, "forward-messages-create").await;
+    desktop.press("New conversation").await;
+    desktop.press("Reports").await;
+    desktop.control("New conversation in Reports").await;
+    forward_dialog_artifact(&desktop, "forward-messages-create-project").await;
+    desktop.key("escape", false);
+    desktop.control("Forward to conversation").await;
+    assert_eq!(desktop.sessions().await.len(), before.len());
+    desktop.press("Forward to conversation").await;
+    desktop.press("Project").await;
+    desktop.press("Reports").await;
+    desktop.press("New conversation in Reports").await;
+    desktop.control("Expand 2 messages").await;
+    desktop.control("Remove quote").await;
+    desktop.control("Focus message composer").await;
+    desktop.artifact("forward-messages-created-draft");
+    let after = desktop.sessions().await;
+    assert_eq!(after.len(), before.len() + 1);
+    let created = after
+        .iter()
+        .find(|item| !before.iter().any(|old| old["id"] == item["id"]))
+        .unwrap();
+    assert_eq!(
+        created["workspace"]["projectId"],
+        project["reference"]["id"]
+    );
+    assert_eq!(created["workspace"]["path"], project["path"]);
+    let id = created["id"].as_str().unwrap();
+    let saved = desktop
+        .client
+        .load_draft("agent", id, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.text.is_empty());
+    assert_eq!(saved.quotes.len(), 1);
+    let card = saved.quotes[0].transcript.as_ref().unwrap();
+    assert_eq!(card.items.len(), 2);
+    assert_eq!(card.items[0].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(card.items[1].text, "PROPOSED_SOLUTION");
+    assert_eq!(
+        card.source.session_id,
+        before.iter().find(|s| s["id"] != fixture.session).unwrap()["id"]
+    );
+    assert_eq!(fixture.request_count(), 1);
+    desktop.type_text("IMPLEMENT_WITH_TESTS").await;
+    desktop
+        .wait(
+            "new draft did not persist",
+            super::support::wait_draft(&desktop.client, id, "IMPLEMENT_WITH_TESTS"),
+        )
+        .await;
+    let desktop = desktop
+        .restart(&fixture, nsh_core::platform::Appearance::Dark)
+        .await;
+    let rows = desktop
+        .until("expected both conversations after restart", || {
+            let rows = desktop.controls("Open conversation New conversation");
+            (rows.len() == 2).then_some(rows)
+        })
+        .await;
+    let reports = desktop.control("New conversation in Reports").await;
+    let first = rows
+        .into_iter()
+        .filter(|row| row.center().y > reports.center().y)
+        .min_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
+        .unwrap();
+    desktop.press_at(first.center());
+    desktop.control("Remove quote").await;
+    desktop.control("Expand 2 messages").await;
+    desktop.expect_text("IMPLEMENT_WITH_TESTS").await;
+    assert_eq!(fixture.request_count(), 1);
+    desktop.press("Send message").await;
+    let mut request = desktop.request(&mut fixture).await;
+    assert!(forwarded_prompt(&request).contains("IMPLEMENT_WITH_TESTS"));
+    request.delta("Acknowledged").await;
+    desktop.finish_turn(request).await;
+    assert_eq!(fixture.request_count(), 2);
+    desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_forwards_to_an_unopened_conversation_by_project() {
+    let mut fixture = Fixture::open().await;
+    let project = register_forward_project(&fixture).await;
+    let client = fixture.client().await;
+    let created = mutate(&client, "create", json!({
+            "title":"Implementation", "labels":[],
+            "workspace":{"kind":"project","projectId":project["reference"]["id"],"path":project["path"]}
+        })).await;
+    assert_eq!(created["kind"], "created", "{created}");
+    let id = created["session"]["id"].as_str().unwrap();
+    client
+        .save_draft(
+            "agent",
+            id,
+            super::support::EDITOR,
+            None,
+            serde_json::from_value(json!({
+                "text":"KEEP_OTHER_PROJECT_DRAFT", "attachments":[], "settledUploads":[]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    client.close().await.unwrap();
+    let desktop = open_forward_preview(&mut fixture, false).await;
+    desktop.control("Add to draft · NSH real Agent").await;
+    desktop.control("Add to draft · Implementation").await;
+    forward_dialog_artifact(&desktop, "forward-messages-picker").await;
+    let selector = desktop.control("Project").await;
+    let previous = desktop.platform.text_input_target();
+    desktop.press_at(point(selector.right() + px(35.), selector.center().y));
+    desktop.target_after(previous).await;
+    desktop.replace_text("NSH").await;
+    desktop
+        .until("search should narrow the conversation list", || {
+            (desktop.controls("Add to draft · Implementation").is_empty()
+                && desktop.controls("Add to draft · NSH real Agent").len() == 1)
+                .then_some(())
+        })
+        .await;
+    desktop.key("a", true);
+    desktop.key("backspace", false);
+    desktop.control("Add to draft · Implementation").await;
+    desktop.press("Project").await;
+    forward_dialog_artifact(&desktop, "forward-messages-projects").await;
+    desktop.press("Reports").await;
+    desktop.control("Add to draft · Implementation").await;
+    assert!(desktop.controls("Add to draft · NSH real Agent").is_empty());
+    desktop.press("Add to draft · Implementation").await;
+    desktop.control("Remove quote").await;
+    desktop.control("Expand 2 messages").await;
+    desktop.control("Focus message composer").await;
+    desktop.expect_text("KEEP_OTHER_PROJECT_DRAFT").await;
+    let saved = desktop
+        .client
+        .load_draft("agent", id, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.text, "KEEP_OTHER_PROJECT_DRAFT");
+    assert_eq!(saved.quotes.len(), 1);
+    let card = saved.quotes[0].transcript.as_ref().unwrap();
+    assert_eq!(card.items.len(), 2);
+    assert_eq!(card.items[0].text, "ORIGINAL_REQUIREMENT");
+    assert_eq!(card.items[1].text, "PROPOSED_SOLUTION");
+    assert_eq!(fixture.request_count(), 1);
+    let other = desktop
+        .client
+        .load_draft("agent", &fixture.session, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.text, "KEEP_EXISTING_DRAFT");
+    assert!(other.quotes.is_empty());
+    desktop.artifact("forward-messages-single");
+    desktop.close().await;
+    fixture.finish().await;
 }
 
 async fn desktop_retries_forward_after_a_draft_conflict() {
-    let (fixture, desktop) = open_forward_preview().await;
+    let mut fixture = Fixture::open().await;
+    let desktop = open_forward_preview(&mut fixture, true).await;
     let editor = super::support::EDITOR;
     let draft = desktop
         .client
@@ -1973,7 +2201,7 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
         )
         .await
         .unwrap();
-    desktop.press("Add to draft").await;
+    desktop.press("Add to draft · NSH real Agent").await;
     desktop.control("Close").await;
     desktop.key("escape", false);
     desktop.control("Forward to conversation").await;
@@ -1988,12 +2216,11 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
     assert_eq!(saved.quotes.len(), 1);
     assert_eq!(saved.quotes[0].text, "EXISTING_QUOTE");
     desktop.press("Forward to conversation").await;
-    desktop.press("NSH real Agent").await;
-    desktop.press("Add to draft").await;
+    desktop.press("Add to draft · NSH real Agent").await;
     desktop
         .until("retry did not append the selection", || {
             (desktop.controls("Remove quote").len() == 2
-                && desktop.controls("Add to draft").is_empty())
+                && desktop.controls("Add to draft · NSH real Agent").is_empty())
             .then_some(())
         })
         .await;
@@ -2015,10 +2242,23 @@ async fn desktop_retries_forward_after_a_draft_conflict() {
     fixture.finish().await;
 }
 
-async fn desktop_forwards_selected_messages_to_an_open_draft() {
-    let (mut fixture, desktop) = open_forward_preview().await;
+async fn forward_dialog_artifact(desktop: &Desktop, name: &str) {
     if std::env::var_os("MAKA_UI_ARTIFACT_DIR").is_some() {
-        desktop.control("Add to draft").await;
+        desktop
+            .wait(
+                "forward dialog animation",
+                tokio::time::sleep(Duration::from_millis(350)),
+            )
+            .await;
+        desktop.artifact(name);
+    }
+}
+
+async fn desktop_forwards_selected_messages_to_an_open_draft() {
+    let mut fixture = Fixture::open().await;
+    let desktop = open_forward_preview(&mut fixture, true).await;
+    if std::env::var_os("MAKA_UI_ARTIFACT_DIR").is_some() {
+        desktop.control("Add to draft · NSH real Agent").await;
         desktop
             .wait(
                 "forward preview animation",
@@ -2027,11 +2267,29 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
             .await;
         desktop.artifact("forward-messages-preview");
     }
-    desktop.press("Add to draft").await;
+    desktop.press("Preview 2 messages").await;
+    desktop
+        .until("preview should block the destination picker", || {
+            (desktop.controls("Close").len() == 1
+                && desktop.controls("Add to draft · NSH real Agent").is_empty())
+            .then_some(())
+        })
+        .await;
+    desktop.key("escape", false);
+    desktop.control("Preview 2 messages").await;
+    let before = desktop
+        .client
+        .load_draft("agent", &fixture.session, super::support::EDITOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.text, "KEEP_EXISTING_DRAFT");
+    assert!(before.quotes.is_empty());
+    desktop.press("Add to draft · NSH real Agent").await;
     desktop
         .until("forwarded quotes did not reach the other draft", || {
             (desktop.controls("Remove quote").len() == 1
-                && desktop.controls("Add to draft").is_empty())
+                && desktop.controls("Add to draft · NSH real Agent").is_empty())
             .then_some(())
         })
         .await;
@@ -2056,27 +2314,326 @@ async fn desktop_forwards_selected_messages_to_an_open_draft() {
     assert_eq!(card.source.session_id, source["id"]);
     assert!(!card.source.truncated);
     assert_eq!(fixture.request_count(), 1);
+    let chip = desktop.control("Expand 2 messages").await;
+    let comment = desktop.control("Comment").await;
+    let remove = desktop.control("Remove quote").await;
+    assert!(chip.center().x < comment.center().x && comment.center().x < remove.center().x);
+    assert!((chip.center().y - remove.center().y).abs() < px(6.));
     desktop.artifact("forward-messages-draft");
+    let editor = desktop.platform.text_input_target();
+    desktop.press("Comment").await;
+    desktop.target_after(editor).await;
+    desktop.type_text("Verify cancellation first.").await;
+    desktop.press("Expand 2 messages").await;
+    desktop.control("Close").await;
+    assert!(desktop.controls("Show message source").is_empty());
+    forward_dialog_artifact(&desktop, "forward-messages-expanded").await;
+    desktop.key("escape", false);
+    desktop.control("Expand 2 messages").await;
     desktop.press("Send message").await;
     let mut request = desktop.request(&mut fixture).await;
-    let content = request.body["messages"]
+    let content = forwarded_prompt(&request);
+    assert!(content.contains("KEEP_EXISTING_DRAFT"));
+    assert!(content.contains("<user_comment>Verify cancellation first.</user_comment>"));
+    request.delta("Acknowledged").await;
+    desktop.finish_turn(request).await;
+    desktop.control("Expand 2 messages").await;
+    assert!(desktop.controls("Remove quote").is_empty());
+    desktop.artifact("forward-messages-history");
+    let desktop = desktop
+        .restart(&fixture, nsh_core::platform::Appearance::Dark)
+        .await;
+    desktop
+        .press_until("Open conversation NSH real Agent", "Expand 2 messages")
+        .await;
+    desktop.press("Expand 2 messages").await;
+    desktop.control("Close").await;
+    let history = desktop
+        .client
+        .query(
+            "agent",
+            "history",
+            json!({
+                "sessionId": fixture.session, "view": "conversation", "position": {"kind":"tail"}
+            }),
+        )
+        .await
+        .unwrap();
+    let row = history["chunks"]
         .as_array()
         .unwrap()
         .iter()
-        .rev()
-        .find(|m| m["role"] == "user")
-        .unwrap()["content"]
-        .as_str()
+        .find(|row| row["text"] == "KEEP_EXISTING_DRAFT")
         .unwrap();
-    assert!(content.contains("KEEP_EXISTING_DRAFT"));
-    assert_eq!(content.matches("<forwarded_transcript>").count(), 1);
-    assert_eq!(content.matches("<item>").count(), 2);
-    assert!(content.contains(r#""role":"user","text":"ORIGINAL_REQUIREMENT""#));
-    assert!(content.contains(r#""role":"assistant","text":"PROPOSED_SOLUTION""#));
-    assert!(!content.contains("SessionRead"));
-    request.delta("Acknowledged").await;
-    desktop.finish_turn(request).await;
+    let summary = &row["quotes"][0];
+    assert_eq!(summary["forwarded"], json!({"id":card.id, "count":2}));
+    assert!(summary.get("transcript").is_none());
+    let query = json!({
+        "sessionId":fixture.session, "through":history["through"],
+        "position":row["position"], "transcriptId":card.id, "offset":0
+    });
+    let page = desktop
+        .client
+        .query("agent", "historyTranscript", query.clone())
+        .await
+        .unwrap();
+    let detail: Value = serde_json::from_str(page["text"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["transcript"], json!(card));
+    assert_eq!(detail["note"], "Verify cancellation first.");
+    for (pointer, value) in [
+        ("/transcriptId", json!(uuid::Uuid::new_v4())),
+        ("/position/itemIndex", json!(1)),
+        ("/through", json!(0)),
+        ("/sessionId", source["id"].clone()),
+    ] {
+        let mut invalid = query.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            desktop
+                .client
+                .query("agent", "historyTranscript", invalid)
+                .await
+                .is_err(),
+            "{pointer}"
+        );
+    }
+    forward_dialog_artifact(&desktop, "forward-messages-reopened").await;
+    assert!(desktop.controls("Retry").is_empty());
+    desktop.press("Close").await;
+    desktop.control("Expand 2 messages").await;
+    assert_eq!(fixture.request_count(), 2);
     desktop.close().await;
+    fixture.finish().await;
+}
+
+async fn desktop_pages_a_forwarded_original_without_rewriting_the_draft() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    let source = fixture.session.clone();
+    let backend = json!({"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]});
+    mutate(
+        &client,
+        "send",
+        json!({"sessionId":source,"backend":backend,"message":"Review the rollout plan"}),
+    )
+    .await;
+    let mut reply = fixture.next_request().await;
+    let preview = "Roll out to the test group first.";
+    let body = format!(
+        "{preview}\n\n{}🌱\nFinal rollout decision",
+        "验".repeat(2718)
+    );
+    assert!(!body.is_char_boundary(8192));
+    reply.delta(&body).await;
+    reply.finish().await;
+    fixture.idle(&client, &source).await;
+    let history = client
+        .query(
+            "agent",
+            "history",
+            json!({"sessionId":source,"view":"conversation","position":{"kind":"tail"}}),
+        )
+        .await
+        .unwrap();
+    let row = history["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["role"] == "assistant" && row["field"] == "body")
+        .unwrap();
+    let created = mutate(
+        &client,
+        "create",
+        json!({"title":"Review","labels":[],"workspace":{"kind":"session","sessionId":source},"backend":backend}),
+    )
+    .await;
+    fixture.session = created["session"]["id"].as_str().unwrap().to_owned();
+    let editor = super::support::EDITOR;
+    let draft = client
+        .save_draft(
+            "agent",
+            &fixture.session,
+            editor,
+            None,
+            serde_json::from_value(json!({
+                "text":"Please check", "quotes":[{"text":"Rollout plan", "transcript":{
+                    "id":uuid::Uuid::new_v4(),
+                    "source":{"sessionId":source,"sessionName":"Rollout","capturedAt":1,"truncated":true},
+                    "items":[{"role":"assistant","text":preview,"totalBytes":body.len(),
+                        "through":history["through"],"position":row["position"]}]
+                }}]
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let desktop = Desktop::open(&fixture, &fixture.address).await;
+    desktop.press("Expand 1 message").await;
+    desktop.press("Show message source").await;
+    desktop.press("Next page").await;
+    desktop.control("Previous page").await;
+    assert!(desktop.controls("Next page").is_empty());
+    desktop.artifact("forward-messages-last-page");
+    desktop.press("Previous page").await;
+    desktop.control("Next page").await;
+    assert!(desktop.controls("Previous page").is_empty());
+    desktop.press("Go back").await;
+    desktop.control("Show message source").await;
+    let observed = client
+        .query("agent", "observe", json!({"sessionId":source}))
+        .await
+        .unwrap();
+    let removed = mutate(
+        &client,
+        "changeSession",
+        json!({"sessionId":source,"expectedRevision":observed["session"]["revision"],"action":"remove"}),
+    )
+    .await;
+    assert_eq!(removed["kind"], "removed");
+    desktop.press("Show message source").await;
+    desktop.control("Retry").await;
+    forward_dialog_artifact(&desktop, "forward-messages-unavailable").await;
+    desktop.press("Close").await;
+    desktop.control("Expand 1 message").await;
+    let saved = client
+        .load_draft("agent", &fixture.session, editor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision, draft.revision);
+    assert_eq!(saved.quotes, draft.quotes);
+    assert_eq!(fixture.request_count(), 1);
+    desktop.press("Send message").await;
+    let mut reply = desktop.request(&mut fixture).await;
+    reply.delta("Understood").await;
+    desktop.finish_turn(reply).await;
+    desktop.control("Copy message").await;
+    desktop.press("Expand 1 message").await;
+    desktop
+        .until("the history reader did not load the saved preview", || {
+            (desktop.controls("Close").len() == 1
+                && desktop.controls("Show message source").len() == 1
+                && desktop.controls("Expand 1 message").is_empty())
+            .then_some(())
+        })
+        .await;
+    desktop.press("Show message source").await;
+    desktop.control("Retry").await;
+    forward_dialog_artifact(&desktop, "forward-messages-history-unavailable").await;
+    desktop.press("Close").await;
+    assert_eq!(fixture.request_count(), 2);
+    desktop.close().await;
+    client.close().await.unwrap();
+    fixture.finish().await;
+}
+
+async fn desktop_reads_forwarded_steering_from_live_and_forked_history() {
+    let mut fixture = Fixture::open().await;
+    let client = fixture.client().await;
+    mutate(&client, "send", json!({
+        "sessionId":fixture.session, "message":"Start the review",
+        "backend":{"kind":"model","connectionId":fixture.selection["connectionId"],"modelId":fixture.selection["modelId"]}
+    })).await;
+    let first = fixture.next_request().await;
+    let text = format!("Review 🌱{}Done", "计划\t".repeat(9000));
+    let make_card = |body: &str| {
+        json!({
+            "text":"Same preview", "note":"Check this",
+            "transcript":{
+                "id":uuid::Uuid::new_v4(),
+                "source":{"sessionId":"archived","sessionName":"Plan","capturedAt":1,"truncated":false},
+                "items":[{"role":"assistant","text":body,"totalBytes":body.len(),"through":1,
+                    "position":{"kind":"live","fact":uuid::Uuid::new_v4(),"sequence":1,"itemIndex":0},
+                    "annotations":[{"id":uuid::Uuid::new_v4(),"start":0,"end":6,"excerpt":"Review","comment":"Confirm"}]
+                }]
+            }
+        })
+    };
+    let selected = make_card(&text);
+    let other = make_card("Review unrelated details");
+    mutate(
+        &client,
+        "send",
+        json!({
+            "sessionId": fixture.session, "message":"Check the plan", "delivery":"steer",
+            "quotes":[other, {"text":"An ordinary quote"}, selected]
+        }),
+    )
+    .await;
+    let mut next = fixture.next_request().await;
+    drop(first);
+    next.delta("Checked").await;
+    next.finish().await;
+    fixture.idle(&client, &fixture.session).await;
+    let observed = client
+        .query("agent", "observe", json!({"sessionId":fixture.session}))
+        .await
+        .unwrap();
+    let forked = mutate(
+        &client,
+        "fork",
+        json!({
+            "sessionId": fixture.session, "expectedRevision": observed["session"]["revision"],
+            "position":{"kind":"end"}, "title":"Review copy", "labels":[]
+        }),
+    )
+    .await;
+    let copy = forked["session"]["id"].as_str().unwrap();
+    for (session, kind) in [(fixture.session.as_str(), "live"), (copy, "snapshot")] {
+        let history = client
+            .query(
+                "agent",
+                "history",
+                json!({
+                    "sessionId":session, "view":"conversation", "position":{"kind":"tail"}
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(serde_json::to_vec(&history).unwrap().len() <= 60 * 1024);
+        let row = history["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["text"] == "Check the plan")
+            .unwrap();
+        assert_eq!(row["position"]["kind"], kind);
+        assert!(row["quotes"][1].get("forwarded").is_none());
+        let id = &row["quotes"][2]["forwarded"]["id"];
+        assert_eq!(*id, selected["transcript"]["id"]);
+        let mut result = String::new();
+        loop {
+            let page = client.query("agent","historyTranscript",json!({
+                "sessionId":session, "through":history["through"],"position":row["position"],
+                "transcriptId":id, "offset":result.len()
+            })).await.unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= 60 * 1024);
+            assert_eq!(page["offset"], result.len());
+            let part = page["text"].as_str().unwrap();
+            assert!(!part.is_empty());
+            result.push_str(part);
+            if page["totalBytes"] == result.len() {
+                break;
+            }
+        }
+        assert!(result.len() > 60 * 1024);
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), selected);
+        let mid_character = result.find('🌱').unwrap() + 1;
+        for offset in [mid_character, result.len()] {
+            let invalid = json!({
+                "sessionId":session, "through":history["through"],"position":row["position"],
+                "transcriptId":id, "offset":offset
+            });
+            assert!(
+                client
+                    .query("agent", "historyTranscript", invalid)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    assert_eq!(fixture.request_count(), 2);
+    client.close().await.unwrap();
     fixture.finish().await;
 }
 
@@ -4562,7 +5119,11 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_asks_a_side_question_beside_a_reply",
     "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
+    "desktop_forwards_to_a_new_conversation_in_an_empty_project",
+    "desktop_forwards_to_an_unopened_conversation_by_project",
     "desktop_forwards_selected_messages_to_an_open_draft",
+    "desktop_pages_a_forwarded_original_without_rewriting_the_draft",
+    "desktop_reads_forwarded_steering_from_live_and_forked_history",
     "desktop_retries_forward_after_a_draft_conflict",
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
@@ -4637,8 +5198,20 @@ pub(crate) fn run(name: &str) {
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())
         }
+        "desktop_forwards_to_a_new_conversation_in_an_empty_project" => {
+            runtime.block_on(desktop_forwards_to_a_new_conversation_in_an_empty_project())
+        }
+        "desktop_forwards_to_an_unopened_conversation_by_project" => {
+            runtime.block_on(desktop_forwards_to_an_unopened_conversation_by_project())
+        }
         "desktop_forwards_selected_messages_to_an_open_draft" => {
             runtime.block_on(desktop_forwards_selected_messages_to_an_open_draft())
+        }
+        "desktop_pages_a_forwarded_original_without_rewriting_the_draft" => {
+            runtime.block_on(desktop_pages_a_forwarded_original_without_rewriting_the_draft())
+        }
+        "desktop_reads_forwarded_steering_from_live_and_forked_history" => {
+            runtime.block_on(desktop_reads_forwarded_steering_from_live_and_forked_history())
         }
         "desktop_retries_forward_after_a_draft_conflict" => {
             runtime.block_on(desktop_retries_forward_after_a_draft_conflict())

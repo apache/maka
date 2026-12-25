@@ -9901,6 +9901,7 @@ export interface HistoryQuote {
   label?: string | null;
   truncated: boolean;
   note?: HistoryNote | null;
+  forwarded?: HistoryTranscriptRef | null;
 }
 /**
  * Bounded display preview of a user comment attached to a quote.
@@ -9908,6 +9909,10 @@ export interface HistoryQuote {
 export interface HistoryNote {
   text: string;
   truncated?: boolean;
+}
+export interface HistoryTranscriptRef {
+  id: string;
+  count: number;
 }
 export interface HistoryTurnRecommendations {
   tools?: string[];

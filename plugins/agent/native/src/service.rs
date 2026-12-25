@@ -573,6 +573,9 @@ impl Handler for Agent {
             "historyRequests" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::requests(&owner, context.scope(), decode(input)?).await?)
             }),
+            "historyTranscript" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(history::transcript(&owner, context.scope(), decode(input)?).await?)
+            }),
             "historyImages" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(history::images(&owner, context.scope(), decode(input)?).await?)
             }),

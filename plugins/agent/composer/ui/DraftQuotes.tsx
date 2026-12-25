@@ -21,6 +21,7 @@ import { effect, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   Button,
@@ -78,6 +79,7 @@ function DraftQuoteItem(props: {
   });
 
   const expanded = () => open() || props.focused() || Boolean(props.quote().note);
+  const transcript = () => props.quote().transcript;
 
   const startComment = () => {
     if (!props.editable()) return;
@@ -108,35 +110,54 @@ function DraftQuoteItem(props: {
         flexDirection: 'row',
         alignItems: 'flex-start',
         gap: 8,
-        paddingLeft: 10,
-        paddingVertical: 3,
-        borderLeftWidth: 2,
-        borderLeftColor: props.focused() ? C.accentHover : C.accent,
+        ...(!transcript()
+          ? {
+              paddingLeft: 10,
+              paddingVertical: 3,
+              borderLeftWidth: 2,
+              borderLeftColor: props.focused() ? C.accentHover : C.accent,
+            }
+          : {}),
       }}
     >
-      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-        <Button
-          accessibilityLabel={expanded() ? tr('Edit comment on quote') : tr('Add comment to quote')}
-          disabled={!props.editable()}
-          onPress={startComment}
-          style={{
-            alignItems: 'flex-start',
-            gap: 2,
-            borderRadius: radius(4),
-          }}
-        >
-          <If when={quoteLabel(props.quote()) !== ''}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>{quoteLabel(props.quote())}</Text>
-          </If>
-          <Text
-            style={[
-              { ...captionTextStyle, color: C.secondary },
-              { numberOfLines: expanded() ? 2 : 3, textOverflow: 'ellipsis' },
-            ]}
+      <View
+        style={{
+          ...(transcript() && !expanded() ? { flexShrink: 1 } : { flex: 1 }),
+          minWidth: 0,
+          gap: 3,
+        }}
+      >
+        <If when={transcript()}>
+          <ForwardedMessagesButton card={transcript()!} note={props.quote().note} />
+        </If>
+        <If when={!transcript()}>
+          <Button
+            accessibilityLabel={
+              expanded() ? tr('Edit comment on quote') : tr('Add comment to quote')
+            }
+            disabled={!props.editable()}
+            onPress={startComment}
+            style={{
+              alignItems: 'flex-start',
+              gap: 2,
+              borderRadius: radius(4),
+            }}
           >
-            {props.quote().text}
-          </Text>
-        </Button>
+            <If when={quoteLabel(props.quote()) !== ''}>
+              <Text style={{ ...captionTextStyle, color: C.muted }}>
+                {quoteLabel(props.quote())}
+              </Text>
+            </If>
+            <Text
+              style={[
+                { ...captionTextStyle, color: C.secondary },
+                { numberOfLines: expanded() ? 2 : 3, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {props.quote().text}
+            </Text>
+          </Button>
+        </If>
         <If when={expanded()}>
           <Input
             ref={(node) => {
@@ -193,7 +214,14 @@ function DraftQuoteItem(props: {
           />
         </If>
       </View>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 2,
+          paddingTop: transcript() ? 4 : 0,
+        }}
+      >
         <If when={!expanded()}>
           <IconButton
             compact

@@ -98,6 +98,8 @@ import {
   radius,
   sheetElevation,
   stateLayer,
+  COMPOSER_CORNER,
+  roomComposerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
   fontSizes,
@@ -1089,11 +1091,8 @@ export function RoomComposer(props: {
   return (
     <View
       style={{
-        width: '100%',
-        maxWidth: 960,
-        alignSelf: 'center',
+        ...roomComposerColumnStyle,
         gap: 6,
-        paddingHorizontal: 24,
         paddingBottom: 20,
       }}
     >
@@ -1364,7 +1363,9 @@ export function RoomComposer(props: {
       <View
         style={{
           flexShrink: 0,
-          ...(hasFailure() || hasAttachmentWarning() || hasWaiting() ? composerTrayStyle(18) : {}),
+          ...(hasFailure() || hasAttachmentWarning() || hasWaiting()
+            ? composerTrayStyle(COMPOSER_CORNER)
+            : {}),
         }}
       >
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
@@ -1434,7 +1435,7 @@ export function RoomComposer(props: {
                   borderColor: editorFocused() ? C.line : C.lineSoft,
                   ...sheetElevation(),
                 }),
-            borderRadius: radius(18),
+            borderRadius: radius(COMPOSER_CORNER),
             paddingHorizontal: 12,
             paddingTop: 11,
             paddingBottom: 9,

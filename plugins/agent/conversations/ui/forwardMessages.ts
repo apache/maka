@@ -18,7 +18,14 @@
  */
 
 import { randomUUID } from 'crypto';
-import type { ForwardedMessage, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentProject,
+  AgentSession,
+  AgentWorkspaceSelection,
+  ForwardedMessage,
+  ForwardedTranscript,
+  QuoteRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type { OriginalMessage } from '../../../../products/maka/workbench/app/MessageCopy';
 import {
   canRegenerateFromText,
@@ -31,15 +38,25 @@ import type { MessageKey } from '../../../../products/maka/workbench/app/locale'
 import { DRAFT_QUOTE_LIMIT, FORWARD_BYTES } from './sendReceipt.ts';
 
 export interface ForwardTarget {
-  readonly sessionId: string;
-  title(): string | null;
   forwardDraftQuotes(quote: QuoteRef): Promise<'saved' | 'full' | 'oversize'>;
   focus(): void;
 }
 
+export type ForwardWorkspace = Extract<AgentWorkspaceSelection, { kind: 'project' | 'session' }>;
+export type ForwardSession = Pick<AgentSession, 'id' | 'kind' | 'archived'>;
+
+export interface ForwardDestinations {
+  projects(): readonly AgentProject[];
+  botSession(): string | null | undefined;
+  target(sessionId: string): ForwardTarget | 'busy' | null;
+  create(workspace: ForwardWorkspace, current: () => boolean): Promise<ForwardSession>;
+  open(sessionId: string): void;
+}
+
 export type SelectedItem = { kind: 'row'; rowId: string; row: Row } | { kind: 'bot' };
+export type ForwardQuote = QuoteRef & { transcript: ForwardedTranscript };
 type ForwardPreview =
-  | { kind: 'ready'; quote: QuoteRef; preview: QuoteRef[] }
+  | { kind: 'ready'; quote: ForwardQuote }
   | { kind: 'failed'; reason: MessageKey }
   | { kind: 'cancelled' };
 
@@ -126,7 +143,6 @@ export async function prepareForward(
   }
 
   const forwarded: ForwardedMessage[] = [];
-  const preview: QuoteRef[] = [];
   for (const { original, row, preview: limited, messageId, turnId } of messages) {
     if (!current()) return { kind: 'cancelled' };
     const body = hasCompleteBody(row) ? row.text : await read(original, limited);
@@ -143,14 +159,10 @@ export async function prepareForward(
       ...(messageId ? { sourceMessageId: messageId } : {}),
       ...(turnId ? { sourceTurnId: turnId } : {}),
     });
-    preview.push({
-      label: `${forwarded.length}. ${source[original.role]} · ${source.sessionName}`,
-      text: limited ? text + '…' : text,
-    });
   }
   const [first, ...rest] = forwarded;
   if (!first) return unsupported;
-  const quote: QuoteRef = {
+  const quote: ForwardQuote = {
     label: `${source.sessionName} · ${source.countLabel}`,
     text: forwarded
       .map((item) => {
@@ -169,5 +181,5 @@ export async function prepareForward(
       items: [first, ...rest],
     },
   };
-  return { kind: 'ready', quote, preview };
+  return { kind: 'ready', quote };
 }

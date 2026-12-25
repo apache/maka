@@ -17,12 +17,17 @@
  * under the License.
  */
 
-import { cleanup, computed, Scroll, signal, Text, View } from 'nsh';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { ChoiceIndicator } from '../../../../products/maka/workbench/app/ChoiceIndicator';
-import { useHost } from '../../../../products/maka/workbench/app/host';
+import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
+import { Input, Select } from 'nsh/base';
+import type {
+  AgentSession,
+  AgentSessionListScope,
+  AgentSessionPage,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { ForwardedMessagesButton } from '../../../../products/maka/workbench/app/ForwardedMessages';
+import { loadDraft, saveDraft, useHost } from '../../../../products/maka/workbench/app/host';
+import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { readOriginal } from '../../../../products/maka/workbench/app/MessageCopy';
-import { MessageQuotes } from '../../../../products/maka/workbench/app/MessageQuotes';
 import {
   MessageSelectionBar,
   type MessageBatchExportController,
@@ -30,20 +35,43 @@ import {
 import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
-  DialogFooter,
+  DialogClose,
   DialogHeader,
   ModalDialog,
 } from '../../../../products/maka/workbench/app/ModalDialog';
-import { createText, errorText, message } from '../../../../products/maka/workbench/app/text';
+import { pathBasename } from '../../../../products/maka/workbench/app/pathUtils';
 import {
-  ActionButton,
+  createText,
+  errorText,
+  message,
+  UiError,
+} from '../../../../products/maka/workbench/app/text';
+import {
   bodyTextStyle,
+  ActionButton,
   Button,
   C,
   captionTextStyle,
+  controlDisabledStyle,
+  controlHoverStyle,
+  dropdownMotionProps,
+  fieldBoxStyle,
+  floatingStyle,
+  menuRowStyle,
+  quietFocusStyle,
   radius,
+  stateLayer,
+  textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
-import { prepareForward, type ForwardTarget, type SelectedItem } from './forwardMessages';
+import {
+  prepareForward,
+  type ForwardQuote,
+  type ForwardDestinations,
+  type ForwardSession,
+  type ForwardWorkspace,
+  type SelectedItem,
+} from './forwardMessages';
+import { draftQuoteLimit, restoredDraftQuotes } from './sendReceipt';
 
 export function ConversationSelectionBar(props: {
   controller: MessageBatchExportController;
@@ -52,7 +80,7 @@ export function ConversationSelectionBar(props: {
   title(): string | null;
   through(): number;
   collect(ids: ReadonlySet<string>): readonly SelectedItem[];
-  targets(sourceId: string): readonly ForwardTarget[];
+  destinations: ForwardDestinations;
 }) {
   const host = useHost();
   const selection = props.controller.selection;
@@ -86,7 +114,8 @@ export function ConversationSelectionBar(props: {
       />
       <If when={current()}>
         <ForwardMessagesDialog
-          targets={() => props.targets(props.sessionId)}
+          sourceId={props.sessionId}
+          destinations={props.destinations}
           prepare={prepare}
           close={close}
           complete={() => {
@@ -99,25 +128,26 @@ export function ConversationSelectionBar(props: {
   );
 }
 
+type Destination = ForwardSession | { kind: 'new'; workspace: ForwardWorkspace };
+
 function ForwardMessagesDialog(props: {
-  targets(): readonly ForwardTarget[];
+  sourceId: string;
+  destinations: ForwardDestinations;
   prepare(current: () => boolean): ReturnType<typeof prepareForward>;
   close(): void;
   complete(): void;
 }) {
-  const targets = computed(props.targets);
-  const initial = targets();
-  const selected = signal<ForwardTarget | null>(initial.length === 1 ? initial[0] : null);
-  const quotes = signal<QuoteRef[]>([]);
-  let card: QuoteRef | undefined;
+  const host = useHost();
+  const card = signal<ForwardQuote | null>(null);
+  const saving = signal<Destination | null>(null);
+  const retrySession = signal<ForwardSession | null>(null);
   const error = createText();
-  const state = signal<'loading' | 'ready' | 'saving' | 'failed'>('loading');
   let alive = true;
   cleanup(() => {
     alive = false;
   });
   const close = () => {
-    if (state() !== 'saving') props.close();
+    if (!saving()) props.close();
   };
   const load = async () => {
     try {
@@ -125,34 +155,61 @@ function ForwardMessagesDialog(props: {
       if (!alive || result.kind === 'cancelled') return;
       if (result.kind === 'failed') {
         error.set(message(result.reason));
-        state.set('failed');
         return;
       }
-      card = result.quote;
-      quotes.set(result.preview);
-      state.set('ready');
+      card.set(result.quote);
     } catch (reason) {
       if (!alive) return;
-      error.set(errorText(reason, 'Could not quote the message.'));
-      state.set('failed');
+      const fallback = 'Could not quote the message.';
+      error.set(errorText(reason, fallback) || message(fallback));
     }
   };
   void load();
 
-  const destination = () => {
-    const target = selected();
-    return target && targets().includes(target) ? target : null;
+  const allowed = (session: ForwardSession) =>
+    session.kind === 'agent' &&
+    !session.archived &&
+    session.id !== props.sourceId &&
+    session.id !== props.destinations.botSession();
+
+  const save = async (id: string, quote: ForwardQuote) => {
+    const owner = props.destinations.target(id);
+    if (owner === 'busy') throw new UiError('This conversation action is no longer current.');
+    if (owner) return owner.forwardDraftQuotes(quote);
+
+    const status = await host.query('agent', 'sessionRead', { sessionId: id, view: 'status_only' });
+    if (!alive || !('session' in status) || !allowed(status.session))
+      throw new UiError('This conversation action is no longer current.');
+    if (!(await host.query('agent', 'sessionWorkspaceAvailable', { sessionId: id })))
+      throw new UiError('The workspace for this task is unavailable.');
+    const client = host.session(id);
+    const { revision, ...draft } = await loadDraft(client);
+    if (!alive || props.destinations.target(id) !== null)
+      throw new UiError('This conversation action is no longer current.');
+    const quotes = restoredDraftQuotes(draft.quotes ?? [], [quote]);
+    const limit = draftQuoteLimit(quotes);
+    if (limit) return limit;
+    await saveDraft(client, revision, { ...draft, quotes });
+    return 'saved';
   };
-  const submit = async () => {
-    const target = destination();
-    if (!alive || !target || !card || state() !== 'ready' || !props.targets().includes(target))
-      return;
-    state.set('saving');
+
+  const submit = async (destination: Destination) => {
+    const quote = card();
+    if (!alive || !quote || saving()) return;
+    saving.set(destination);
     error.set('');
+    let target: ForwardSession | undefined;
     try {
-      const result = await target.forwardDraftQuotes(card);
+      target =
+        destination.kind === 'new'
+          ? await props.destinations.create(destination.workspace, () => alive)
+          : destination;
+      if (!alive) return;
+      if (!allowed(target)) throw new UiError('This conversation action is no longer current.');
+      const result = await save(target.id, quote);
       if (!alive) return;
       if (result !== 'saved') {
+        if (destination.kind === 'new') retrySession.set(target);
         error.set(
           message(
             result === 'full'
@@ -160,91 +217,413 @@ function ForwardMessagesDialog(props: {
               : 'Selected text exceeds 64 KiB. Select fewer messages.',
           ),
         );
-        state.set('ready');
+        saving.set(null);
         return;
       }
-      const focus = props.targets().includes(target);
+      const destinations = props.destinations;
+      const owner = destinations.target(target.id);
       props.complete();
-      if (focus) target.focus();
+      if (owner === null) destinations.open(target.id);
+      else if (owner !== 'busy') owner.focus();
     } catch (reason) {
       if (!alive) return;
-      error.set(errorText(reason, 'Could not save the draft.'));
-      state.set('failed');
+      const fallback = target ? 'Could not save the draft.' : 'Could not open the conversation.';
+      error.set(errorText(reason, fallback) || message(fallback));
+      if (destination.kind === 'new' && target) retrySession.set(target);
+      else if (!retrySession()) card.set(null);
+      saving.set(null);
     }
   };
 
-  const title = (target: ForwardTarget) => target.title() || tr('Untitled conversation');
-  const label = (target: ForwardTarget) =>
-    targets().some((other) => other !== target && title(other) === title(target))
-      ? `${title(target)} · ${target.sessionId.slice(-6)}`
-      : title(target);
   return (
-    <ModalDialog size="form" onCancel={close} accessibilityLabel={tr('Forward to conversation')}>
-      <DialogHeader title={tr('Forward to conversation')} />
-      <If when={state() === 'loading'}>
+    <ModalDialog
+      size="form"
+      dismissOnBackdrop
+      onCancel={close}
+      accessibilityLabel={tr('Forward to conversation')}
+    >
+      <DialogHeader
+        title={tr('Forward to conversation')}
+        trailing={<DialogClose onPress={close} disabled={!!saving()} />}
+      />
+      <If when={!card() && !error()}>
         <LoadingIndicator label={tr('Reading original message…')} />
       </If>
-      <If when={state() === 'ready' || state() === 'saving'}>
-        <Scroll style={{ maxHeight: 400, flexShrink: 1, minHeight: 0 }}>
-          <View style={{ gap: 12 }}>
-            <If when={state() === 'ready' && targets().length === 0}>
-              <Text style={{ ...bodyTextStyle, color: C.secondary }}>
-                {tr('Open another conversation to the side to add quotes to its draft.')}
-              </Text>
-            </If>
-            <Each of={targets()} key={(target) => target.sessionId}>
-              {(target) => (
-                <Button
-                  surface="quiet"
-                  accessibilityLabel={label(target())}
-                  selected={selected() === target()}
-                  disabled={state() === 'saving'}
-                  onPress={() => {
-                    selected.set(target());
-                    error.set('');
-                  }}
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 10,
-                    padding: 10,
-                    borderRadius: radius(10),
-                  }}
-                >
-                  <ChoiceIndicator kind="radio" checked={selected() === target()} />
-                  <Text style={{ ...bodyTextStyle, flex: 1, color: C.text, numberOfLines: 2 }}>
-                    {label(target())}
-                  </Text>
-                </Button>
-              )}
-            </Each>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
-              {tr('messageExport.selectedCount', { count: quotes().length })}
-            </Text>
-            <MessageQuotes quotes={quotes} />
-          </View>
-        </Scroll>
+      <If when={card()}>
+        <ForwardedMessagesButton card={card()!.transcript} preview disabled={!!saving()} />
+        <If when={!retrySession()}>
+          <ForwardSessionPicker
+            sourceId={props.sourceId}
+            destinations={props.destinations}
+            allowed={allowed}
+            saving={saving}
+            submit={submit}
+          />
+        </If>
       </If>
       <If when={error()}>
         <Text style={{ ...bodyTextStyle, color: C.danger }}>{error()}</Text>
       </If>
-      <DialogFooter>
+      <If when={retrySession()}>
         <ActionButton
-          label={state() === 'failed' ? tr('Close') : tr('Cancel')}
-          tone="quiet"
-          disabled={state() === 'saving'}
-          onPress={close}
+          label={tr('Retry')}
+          loading={!!saving()}
+          onPress={() => void submit(retrySession()!)}
         />
-        <If when={state() !== 'failed'}>
-          <ActionButton
-            label={tr('Add to draft')}
-            tone="primary"
-            loading={state() === 'saving'}
-            disabled={state() !== 'ready' || !destination()}
-            onPress={() => void submit()}
-          />
-        </If>
-      </DialogFooter>
+      </If>
     </ModalDialog>
+  );
+}
+
+function ForwardSessionPicker(props: {
+  sourceId: string;
+  destinations: ForwardDestinations;
+  allowed(session: AgentSession): boolean;
+  saving(): Destination | null;
+  submit(destination: Destination): void;
+}) {
+  const host = useHost();
+  const project = signal('all');
+  const projectMenu = signal(false);
+  const creating = () => props.saving()?.kind === 'new';
+  const savingTo = (id: string) => {
+    const target = props.saving();
+    return target?.kind === 'agent' && target.id === id;
+  };
+  const query = signal('');
+  const projects = computed(() => props.destinations.projects().filter((item) => !item.archived));
+  const choices = computed(() => [
+    { value: 'all', title: tr('All conversations') },
+    { value: 'workspace', title: tr('Current workspace') },
+    ...projects().map((item) => ({
+      value: item.reference.id,
+      title: item.name,
+    })),
+  ]);
+  const page = signal<AgentSessionPage | null>(null);
+  const loading = signal(false);
+  const error = createText();
+  let request = 0;
+  const read = async (previous: AgentSessionPage | null) => {
+    const ticket = ++request;
+    loading.set(true);
+    error.set('');
+    const id = project();
+    const scope: AgentSessionListScope =
+      id === 'all'
+        ? { kind: 'all' }
+        : id === 'workspace'
+          ? { kind: 'workspace', sessionId: props.sourceId }
+          : { kind: 'project', projectId: id };
+    try {
+      const next = await host.query('agent', 'list', {
+        kind: 'agent',
+        filter: 'all',
+        includeArchived: false,
+        scope,
+        titleQuery: query().trim(),
+        position: previous?.after
+          ? { kind: 'after', revision: previous.revision, cursor: previous.after }
+          : { kind: 'start' },
+      });
+      if (request !== ticket) return;
+      if (previous && (next.revision !== previous.revision || next.after === previous.after))
+        throw new UiError('The conversation list changed. Refresh to continue.');
+      page.set(previous ? { ...next, sessions: [...previous.sessions, ...next.sessions] } : next);
+    } catch (reason) {
+      if (request === ticket) {
+        const fallback = 'Could not load conversations.';
+        error.set(errorText(reason, fallback) || message(fallback));
+      }
+    } finally {
+      if (request === ticket) loading.set(false);
+    }
+  };
+  effect(() => {
+    project();
+    const search = query().trim();
+    page.set(null);
+    error.set('');
+    loading.set(true);
+    const timer = search ? setTimeout(() => void read(null), 180) : undefined;
+    if (!search) void read(null);
+    cleanup(() => {
+      request++;
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  });
+  const targets = computed(() =>
+    (page()?.sessions ?? []).filter(
+      (session) =>
+        props.allowed(session) &&
+        (savingTo(session.id) || props.destinations.target(session.id) !== 'busy'),
+    ),
+  );
+  const title = (target: AgentSession) => target.title || tr('Untitled conversation');
+  const names = computed(() => {
+    const counts = new Map<string, number>();
+    for (const target of targets()) counts.set(title(target), (counts.get(title(target)) ?? 0) + 1);
+    return counts;
+  });
+  const label = (target: AgentSession) =>
+    (names().get(title(target)) ?? 0) > 1
+      ? `${title(target)} · ${target.id.slice(-6)}`
+      : title(target);
+  const projectsById = computed(() => new Map(projects().map((item) => [item.reference.id, item])));
+  const workspace = computed<ForwardWorkspace | null>(() => {
+    if (project() === 'workspace') return { kind: 'session', sessionId: props.sourceId };
+    const selected = projectsById().get(project());
+    return selected?.available && selected.path
+      ? { kind: 'project', projectId: selected.reference.id, path: selected.path }
+      : null;
+  });
+  const scopeTitle = () =>
+    choices().find((item) => item.value === project())?.title ?? tr('Project');
+  const createLabel = () =>
+    project() === 'all'
+      ? tr('New conversation')
+      : tr('New conversation in {name}', { name: scopeTitle() });
+  const unavailable = () => project() !== 'all' && !workspace();
+  const start = () => {
+    if (project() === 'all') {
+      projectMenu.set(true);
+      return;
+    }
+    const selected = workspace();
+    if (selected) props.submit({ kind: 'new', workspace: selected });
+  };
+  const detail = (target: AgentSession) => {
+    const backend = target.backend;
+    const model = backend?.kind === 'model' ? backend.modelId : backend?.selection.settings.model;
+    return [
+      projectsById().get(target.workspace.projectId ?? '')?.name ??
+        pathBasename(target.workspace.path),
+      model,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  };
+  return (
+    <>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Select
+          accessibilityLabel={tr('Project')}
+          value={project()}
+          items={choices()}
+          open={projectMenu()}
+          onOpenChange={({ open }) => projectMenu.set(open)}
+          disabled={!!props.saving()}
+          style={{ maxWidth: '48%', minWidth: 0 }}
+          offset={4}
+          {...dropdownMotionProps('bottom', 'start')}
+          popupStyle={{ ...floatingStyle(), width: 284, maxHeight: 300, padding: 4 }}
+          onChange={({ value }) => {
+            if (value) project.set(value);
+          }}
+          trigger={
+            <View
+              style={{ ...menuRowStyle(), backgroundColor: C.cardRaised, minHeight: 34 }}
+              hoverStyle={controlHoverStyle()}
+              focusVisibleStyle={quietFocusStyle()}
+            >
+              <Icon name="folder" size={15} color={C.secondary} />
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: C.text,
+                  flexShrink: 1,
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {scopeTitle()}
+              </Text>
+              <Icon name="down" size={14} color={C.muted} />
+            </View>
+          }
+          itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
+          renderItem={(item) => (
+            <View style={menuRowStyle()}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text
+                  style={{
+                    ...bodyTextStyle,
+                    color: C.text,
+                    numberOfLines: 1,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {item.title}
+                </Text>
+                <If when={projectsById().get(item.value)?.path}>
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: C.muted,
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis-middle',
+                    }}
+                  >
+                    {projectsById().get(item.value)?.path}
+                  </Text>
+                </If>
+              </View>
+              <If when={item.value === project()}>
+                <Icon name="check" color={C.accentText} size={14} />
+              </If>
+            </View>
+          )}
+        />
+        <Input
+          accessibilityLabel={tr('Search sessions…')}
+          placeholder={tr('Search sessions…')}
+          value={query()}
+          disabled={!!props.saving()}
+          onChange={({ value }) => query.set(value)}
+          autoCorrect={false}
+          autoCapitalize="none"
+          style={{
+            ...fieldBoxStyle(),
+            ...bodyTextStyle,
+            color: C.text,
+            flex: 1,
+            minWidth: 0,
+            height: 34,
+            borderRadius: radius(9),
+            paddingHorizontal: 10,
+          }}
+          focusStyle={{ borderColor: C.accent }}
+        />
+      </View>
+      <Scroll style={{ maxHeight: 320, minHeight: 0, flexShrink: 1 }}>
+        <View style={{ gap: 2 }}>
+          <Button
+            accessibilityLabel={createLabel()}
+            disabled={!!props.saving() || unavailable()}
+            disabledStyle={controlDisabledStyle}
+            tooltip={textTooltip(createLabel)}
+            busy={creating()}
+            onPress={start}
+            style={{ ...menuRowStyle(), gap: 10, paddingVertical: 9 }}
+          >
+            <View style={{ padding: 8, backgroundColor: C.card, borderRadius: radius(9) }}>
+              <Icon name="plus" size={17} color={C.accentText} />
+            </View>
+            <Text
+              style={{
+                ...bodyTextStyle,
+                color: C.text,
+                flex: 1,
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {createLabel()}
+            </Text>
+            <If
+              when={creating()}
+              else={
+                <>
+                  <Text style={{ ...captionTextStyle, color: C.secondary, maxWidth: '40%' }}>
+                    {project() === 'all' ? tr('Choose project…') : tr('Add to draft')}
+                  </Text>
+                  <Icon name="right" size={14} color={C.muted} />
+                </>
+              }
+            >
+              <LoadingIndicator />
+            </If>
+          </Button>
+          <If when={unavailable()}>
+            <Text style={{ ...captionTextStyle, color: C.secondary, padding: 10 }}>
+              {tr('The selected workspace is unavailable. Choose another folder.')}
+            </Text>
+          </If>
+          <If
+            when={
+              query().trim() && !loading() && !error() && targets().length === 0 && !page()?.after
+            }
+          >
+            <Text style={{ ...bodyTextStyle, color: C.secondary, padding: 10 }}>
+              {tr('No matching conversations')}
+            </Text>
+          </If>
+          <Each of={targets()} key={(target) => target.id}>
+            {(target) => (
+              <Button
+                accessibilityLabel={`${tr('Add to draft')} · ${label(target())}`}
+                tooltip={textTooltip(() => label(target()))}
+                disabled={!!props.saving()}
+                busy={savingTo(target().id)}
+                onPress={() => props.submit(target())}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 10,
+                  paddingHorizontal: 8,
+                  paddingVertical: 9,
+                  borderRadius: radius(10),
+                }}
+              >
+                <View style={{ padding: 8, backgroundColor: C.card, borderRadius: radius(9) }}>
+                  <Icon name="conversation" size={17} color={C.secondary} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text
+                    style={{
+                      ...bodyTextStyle,
+                      color: C.text,
+                      numberOfLines: 2,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {label(target())}
+                  </Text>
+                  <If when={detail(target())}>
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: C.muted,
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {detail(target())}
+                    </Text>
+                  </If>
+                </View>
+                <If when={savingTo(target().id)}>
+                  <LoadingIndicator />
+                </If>
+                <If when={!savingTo(target().id)}>
+                  <Text style={{ ...captionTextStyle, color: C.secondary, maxWidth: '34%' }}>
+                    {tr('Add to draft')}
+                  </Text>
+                  <Icon name="right" size={14} color={C.muted} />
+                </If>
+              </Button>
+            )}
+          </Each>
+          <If when={loading()}>
+            <LoadingIndicator label={tr('Loading…')} />
+          </If>
+          <If when={error()}>
+            <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
+            <ActionButton
+              label={tr('Retry')}
+              disabled={!!props.saving()}
+              onPress={() => void read(null)}
+            />
+          </If>
+          <If when={page()?.after && !loading() && !error()}>
+            <ActionButton
+              label={tr('Load more conversations')}
+              disabled={!!props.saving()}
+              onPress={() => void read(page())}
+            />
+          </If>
+        </View>
+      </Scroll>
+    </>
   );
 }

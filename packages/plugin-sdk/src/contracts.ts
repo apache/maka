@@ -22409,6 +22409,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  forwarded: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTranscriptRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -22426,6 +22436,22 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTranscriptRef: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'count'],
               },
               HistoryTurnRecommendations: {
                 type: 'object',
@@ -25850,6 +25876,168 @@ export const contracts: {
                 ],
               },
             },
+          },
+          resources: {},
+        },
+        historyTranscript: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryTranscriptRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              through: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+                maximum: 9007199254740991,
+              },
+              position: {
+                $ref: '#/$defs/HistoryRowAddress',
+              },
+              transcriptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'through', 'position', 'transcriptId', 'offset'],
+            $defs: {
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryTranscriptPage',
+            type: 'object',
+            properties: {
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+              },
+              text: {
+                type: 'string',
+              },
+            },
+            additionalProperties: false,
+            required: ['offset', 'totalBytes', 'text'],
           },
           resources: {},
         },
@@ -33793,6 +33981,16 @@ export const contracts: {
                       },
                     ],
                   },
+                  forwarded: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/HistoryTranscriptRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: ['text', 'truncated'],
@@ -33810,6 +34008,22 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['text'],
+              },
+              HistoryTranscriptRef: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'count'],
               },
               HistoryTurnRecommendations: {
                 type: 'object',

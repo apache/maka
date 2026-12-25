@@ -77,15 +77,14 @@ test('a partial history window reads the selected body at its own fence, preserv
     current,
   );
   assert.equal(result.kind, 'ready');
-  const { quote, preview } = result;
+  const { quote } = result;
   const { items, source: provenance } = quote.transcript;
   assert.deepEqual(
-    items.map((q, i) => [q.sourceMessageId, preview[i].label]),
-    [
-      ['a', '1. You · Design'],
-      ['b', '2. Assistant · Design'],
-    ],
+    items.map((m) => m.sourceMessageId),
+    ['a', 'b'],
   );
+  assert.equal(quote.label, 'Design · 2 messages');
+  assert.equal(quote.text, `You · ${body}\nAssistant · ${body}`);
   assert.deepEqual(
     items.map((m) => [m.role, m.through, m.position]),
     [
@@ -145,7 +144,7 @@ test('the whole selection fits in 64 KiB by previewing only the largest bodies a
   assert.equal(long.text, '🧩'.repeat(256));
   assert.equal(long.totalBytes, 65536);
   assert.equal(limited.quote.transcript.source.truncated, true);
-  assert.equal(limited.preview[1].text, long.text + '…');
+  assert.equal(limited.quote.text, 'You · b\nYou · ' + '🧩'.repeat(24) + '…');
   assert.equal(draftQuoteLimit([full.quote, limited.quote]), 'oversize');
   const partial = item('c', '文'.repeat(30000), { prefix: false, text: 'tail' });
   const result = await prepareForward(

@@ -20,8 +20,10 @@
 import {
   Button,
   actionFocusStyle,
+  composerColumnStyle,
   composerFieldStyle,
   composerTrayStyle,
+  COMPOSER_CORNER,
   COMPOSER_TRAY_INSET,
   displayTextStyle,
   fontSizes,
@@ -348,8 +350,6 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
   const hero = () => props.session() === null || props.session()!.empty();
   // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
-  // Crisp desktop composer corner radius shared with its inline detail strip.
-  const COMPOSER_CORNER = 18;
   const cardRadius = () =>
     platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
@@ -757,12 +757,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         flexShrink: 1,
         minHeight: 0,
         justifyContent: 'center',
-        width: '100%',
-        // The conversation column's width: the box lines up with the
-        // messages and the turn navigation beside them.
-        maxWidth: 800,
-        alignSelf: 'center',
-        paddingHorizontal: 16,
+        ...composerColumnStyle,
         paddingTop: hero() || platform.idiom === 'terminal' ? 0 : 12,
         paddingBottom: hero() || platform.idiom !== 'terminal' ? 16 : 8,
       }}

@@ -263,6 +263,22 @@ async fn header<'a>(
     Ok((header, reference))
 }
 
+pub(super) async fn input_quotes(
+    snapshot: &Snapshot,
+    message: &ImportedMessage,
+    message_ordinal: u64,
+    part_ordinal: u64,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<maka_agent_facts::input::QuoteRef>, String> {
+    match header(snapshot, message, message_ordinal, part_ordinal, stop)
+        .await?
+        .0
+    {
+        Header::Input { content } => Ok(content.quotes.unwrap_or_default()),
+        _ => Err("agent_history_source_missing".into()),
+    }
+}
+
 pub(super) async fn row(
     snapshot: &Snapshot,
     message: &ImportedMessage,

@@ -1241,7 +1241,15 @@ export function MessageRow({
                                   : C.surface,
                           }}
                         >
-                          <MessageQuotes quotes={() => row().quotes ?? []} />
+                          <MessageQuotes
+                            quotes={() => row().quotes ?? []}
+                            history={() => {
+                              const { position, metadataThrough } = row();
+                              return position
+                                ? { sessionId, position, through: metadataThrough ?? through() }
+                                : null;
+                            }}
+                          />
                           <UserMessageBody
                             text={() => row().text}
                             expanded={expanded}

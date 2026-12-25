@@ -194,6 +194,82 @@ pub(crate) async fn read(
     Ok(page.into())
 }
 
+pub(super) async fn transcript(
+    owner: &Owner,
+    scope: &Scope,
+    input: ui::HistoryTranscriptRead,
+) -> Result<ui::HistoryTranscriptPage, String> {
+    use maka_agent_state::session_history::source_tree::{SourceItem, SourceTree};
+    let history = open(owner, scope, &input.session_id).await?;
+    let cut = cut(&history, Some(input.through)).await?;
+    let tree = SourceTree::live(&history, &cut)
+        .await
+        .map_err(|e| e.to_string())?;
+    let item = tree
+        .item(&input.position)
+        .await
+        .map_err(|e| e.to_string())?;
+    let data = tree
+        .source_for_path(input.position.path(), source::snapshot_id(&input.position))
+        .await
+        .map_err(|e| e.to_string())?;
+    check_cancelled(scope)?;
+    let quotes = match item {
+        SourceItem::Canonical(item) => {
+            projection::input_quotes(&data, &item, &input.position).await?
+        }
+        SourceItem::Imported {
+            message,
+            message_ordinal,
+            part_ordinal,
+        } => {
+            let data::DataSource::Snapshot(snapshot) = &data else {
+                return Err("agent_history_import_scope_invalid".into());
+            };
+            imported::input_quotes(
+                snapshot,
+                &message,
+                message_ordinal,
+                part_ordinal,
+                &scope.cancellation,
+            )
+            .await?
+        }
+    };
+    let quote = quotes
+        .into_iter()
+        .take(projection::MAX_QUOTES)
+        .find(|quote| {
+            quote
+                .transcript
+                .as_ref()
+                .is_some_and(|card| card.id == input.transcript_id)
+        })
+        .ok_or("agent_history_source_missing")?;
+    let page = tokio::task::spawn_blocking(move || transcript_page(quote, input.offset))
+        .await
+        .map_err(|error| error.to_string())??;
+    authorize(owner, scope, &input.session_id).await?;
+    Ok(page)
+}
+
+fn transcript_page(
+    quote: maka_agent_facts::input::QuoteRef,
+    offset: usize,
+) -> Result<ui::HistoryTranscriptPage, String> {
+    const PAGE_BYTES: usize = 28 * 1024;
+    let json = serde_json::to_string(&quote).map_err(|e| e.to_string())?;
+    if offset >= json.len() || !json.is_char_boundary(offset) {
+        return Err("agent_history_offset_invalid".into());
+    }
+    let end = json.floor_char_boundary(offset + PAGE_BYTES);
+    Ok(ui::HistoryTranscriptPage {
+        offset,
+        total_bytes: json.len(),
+        text: json[offset..end].to_owned(),
+    })
+}
+
 pub(super) async fn images(
     owner: &Owner,
     scope: &Scope,

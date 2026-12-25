@@ -103,6 +103,7 @@ import {
   PILL,
   quietFocusStyle,
   radius,
+  roomComposerColumnStyle,
   SearchClearButton,
   sectionHeaderTextStyle,
   sidebarLabelStyle,
@@ -3383,7 +3384,10 @@ export function RoomTimeline(props: {
             </Presence>
           </View>
 
-          <MessageSelectionBar controller={batchExport} />
+          <MessageSelectionBar
+            controller={batchExport}
+            style={{ ...roomComposerColumnStyle, marginBottom: 12 }}
+          />
 
           <RoomComposer
             guest={guest}
