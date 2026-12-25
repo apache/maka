@@ -76,7 +76,9 @@ import {
   captionTextStyle,
   compact,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
+  layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -763,8 +765,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         maxWidth: 800,
         alignSelf: 'center',
         paddingHorizontal: 16,
-        paddingTop: hero() || platform.idiom === 'terminal' ? 0 : 12,
-        paddingBottom: hero() || platform.idiom !== 'terminal' ? 16 : 8,
+        paddingTop: 0,
+        paddingBottom: platform.idiom === 'terminal' ? (hero() ? 16 : 8) : hero() ? 16 : 13,
       }}
     >
       <If when={hero() && platform.idiom !== 'terminal'}>
@@ -916,7 +918,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   paddingBottom: 8,
                   gap: 12,
                 }
-              : { paddingHorizontal: 12, paddingTop: 11, paddingBottom: 9, gap: 8 }),
+              : { paddingHorizontal: 10, paddingTop: 11, paddingBottom: 10, gap: 8 }),
             minHeight: hero() && !compact() ? 104 : undefined,
           }}
         >
@@ -1033,7 +1035,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         : {
                             gap: 4,
                             flexGrow: 1,
-                            paddingHorizontal: 4,
+                            paddingHorizontal: 6,
                           },
                       { pointerEvents: 'box-none' },
                     ]}
@@ -1565,6 +1567,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   <ContextMenu
                     offset={8}
                     margin={8}
+                    {...dropdownMotionProps('top', 'end')}
                     popupStyle={floatingStyle()}
                     trigger={primaryButton()}
                   >
@@ -1787,7 +1790,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
           flexWrap: 'wrap',
           alignItems: 'center',
           rowGap: terminal ? 0 : 4,
-          columnGap: 8,
+          columnGap: terminal ? 8 : 6,
           minHeight: inputTextStyle.lineHeight,
           maxHeight: compact() ? 64 : 144,
           overflow: 'hidden',
@@ -1802,6 +1805,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
         style={[
           {
             ...inputTextStyle,
+            paddingLeft: terminal ? 0 : 2,
             color: `${C.muted}a6`,
             flexShrink: 1,
           },
@@ -1814,32 +1818,51 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
       >
         {props.text()}
       </Text>
-      <View
-        role="button"
+      <Button
         accessibilityLabel={tr('Use suggested message')}
+        tooltip={
+          terminal || isTouchIdiom() ? undefined : textTooltip(() => tr('Press Tab to accept'))
+        }
         onPress={props.onAccept}
-        style={{
-          paddingHorizontal: terminal ? 8 : 6,
-          paddingVertical: terminal ? 0 : 1,
-          borderRadius: radius(4),
-          borderWidth: terminal ? 0 : lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.raised,
-          justifyContent: 'center',
-          alignItems: 'center',
-        }}
+        style={
+          terminal
+            ? {
+                paddingHorizontal: 8,
+                paddingVertical: 0,
+                borderRadius: radius(4),
+                backgroundColor: C.raised,
+                justifyContent: 'center',
+                alignItems: 'center',
+              }
+            : {
+                height: isTouchIdiom() ? 32 : 19,
+                paddingHorizontal: isTouchIdiom() ? 10 : 6,
+                borderRadius: radius(5),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.card,
+                justifyContent: 'center',
+                alignItems: 'center',
+              }
+        }
+        hoverStyle={
+          terminal ? undefined : { backgroundColor: layered(C.card, 'hover'), borderColor: C.line }
+        }
+        activeStyle={terminal ? undefined : { backgroundColor: layered(C.card, 'press') }}
+        focusVisibleStyle={terminal ? { backgroundColor: C.pressed } : undefined}
       >
         <Text
           style={{
             fontSize: terminal ? inputTextStyle.fontSize : fontSizes.caption,
-            lineHeight: terminal ? inputTextStyle.lineHeight : fontSizes.caption + 4,
+            lineHeight: terminal ? inputTextStyle.lineHeight : isTouchIdiom() ? 18 : 14,
             fontWeight: fontWeights.medium,
-            color: C.secondary,
+            ...(terminal ? {} : { letterSpacing: 0.2 }),
+            color: terminal ? C.secondary : C.muted,
           }}
         >
-          {tr('Press Tab to accept')}
+          {terminal || isTouchIdiom() ? tr('Press Tab to accept') : 'Tab'}
         </Text>
-      </View>
+      </Button>
     </View>
   );
 }

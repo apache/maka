@@ -1003,7 +1003,7 @@ fn start_pending() {
         .borrow_mut()
         .extend(URL_SCHEMES.with(|links| std::mem::take(&mut *links.borrow_mut())));
     match source {
-        Loaded::App(app) => view.load(app),
+        Loaded::App(app) => view.load(*app),
         Loaded::Config(config) => view.load_with_config(*config),
         #[cfg(feature = "dev")]
         Loaded::DevServer(url) => crate::dev::start(&view, url),
@@ -1620,9 +1620,11 @@ fn system_quit() -> bool {
     reason.is_some()
 }
 
+type ExternalQuitHandler = Box<dyn FnOnce(i32)>;
+
 thread_local! {
     static QUIT_SENDER: Cell<Option<i32>> = const { Cell::new(None) };
-    static EXTERNAL_QUIT: RefCell<Option<Box<dyn FnOnce(i32)>>> = const { RefCell::new(None) };
+    static EXTERNAL_QUIT: RefCell<Option<ExternalQuitHandler>> = const { RefCell::new(None) };
 }
 
 /// Called on the main thread when the runner accepts an external quit Apple event.
@@ -1776,7 +1778,7 @@ fn name_app(name: &str) {
 /// The caller can finish cleanup or restart after this function returns.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
     options.notifications = true;
-    run_window(Start::Source(source), options, |_| {})
+    run_window(Start::Source(Box::new(source)), options, |_| {})
 }
 
 /// [`run_app`] for an engine the embedding app configured
@@ -1791,12 +1793,12 @@ pub fn run_app_with_config(
 }
 
 enum Start {
-    Source(AppSource),
+    Source(Box<AppSource>),
     Config(Box<EngineConfig>),
 }
 
 enum Loaded {
-    App(App),
+    App(Box<App>),
     Config(Box<EngineConfig>),
     #[cfg(feature = "dev")]
     DevServer(String),
@@ -1837,14 +1839,16 @@ fn run_window(
         nsh_platform_apple::headless::quit_with_parent();
     }
     let loaded = match start {
-        Start::Source(AppSource::Rust(root)) => Loaded::App(App::Rust(root)),
-        Start::Source(AppSource::Bundle(bundle)) => Loaded::App(App::Js(bundle)),
-        #[cfg(feature = "dev")]
-        Start::Source(AppSource::DevServer(url)) => Loaded::DevServer(url),
+        Start::Source(source) => match *source {
+            AppSource::Rust(root) => Loaded::App(Box::new(App::Rust(root))),
+            AppSource::Bundle(bundle) => Loaded::App(Box::new(App::Js(bundle))),
+            #[cfg(feature = "dev")]
+            AppSource::DevServer(url) => Loaded::DevServer(url),
+        },
         Start::Config(config) => Loaded::Config(config),
     };
     let loaded_app = match &loaded {
-        Loaded::App(app) => Some(app),
+        Loaded::App(app) => Some(app.as_ref()),
         Loaded::Config(config) => Some(&config.app),
         #[cfg(feature = "dev")]
         Loaded::DevServer(_) => None,
@@ -1864,7 +1868,7 @@ fn run_window(
             support_dir: nsh_engine::support_dir(),
             data_dir: options.data_dir.clone(),
             storage: options.storage.clone(),
-            ..EngineConfig::new(app.clone())
+            ..EngineConfig::new((**app).clone())
         }
         .main_window_placement(&crate::window_state::displays(mtm)),
         Loaded::Config(config) if launch.restore_bounds => {

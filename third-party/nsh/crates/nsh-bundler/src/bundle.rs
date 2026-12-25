@@ -3482,7 +3482,7 @@ mod tests {
             let asset = bundle
                 .assets
                 .iter()
-                .find(|asset| **asset == PathBuf::from(name))
+                .find(|asset| asset.as_path() == std::path::Path::new(name))
                 .unwrap();
             assert!(bundle.watch_files.contains(&root.join(asset)));
             expected.push(serde_json::json!([

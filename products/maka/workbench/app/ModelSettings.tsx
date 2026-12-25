@@ -1072,7 +1072,11 @@ export function ModelSettings(props: {
           </View>
         </If>
         <SettingsPageTransition
-          routeKey={() => `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`}
+          routeKey={() =>
+            page()?.nested()
+              ? `${contributed()?.key ?? ''}:${page()?.navigation() ?? ''}`
+              : (contributed()?.key ?? '')
+          }
           nested={() => Boolean(page()?.nested())}
         >
           <Each of={contributed() ? [contributed()!] : []} key={(item) => item.key}>

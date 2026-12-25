@@ -37,7 +37,13 @@ import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
-import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
+import {
+  DialogFooter,
+  DialogHeader,
+  hasOpenModalSurface,
+  ModalDialog,
+  useModalOpen,
+} from './ModalDialog';
 import { sidebarIconSize, sidebarRowHeight } from './chrome';
 import { CONTROL_RADIUS } from './sideCardLayout';
 import { tr } from './locale';
@@ -1866,16 +1872,23 @@ export function SettingsConfirm(props: {
   onConfirm(): void;
   onCancel(): void;
 }) {
+  const modal = useModalOpen(() => props.onCancel());
+  const closing = () => !modal.open();
   const cancel = () => {
-    if (!props.disabled) props.onCancel();
+    if (!props.disabled && !closing()) modal.dismiss();
+  };
+  const confirm = () => {
+    if (!props.disabled && !props.confirmDisabled && !closing()) props.onConfirm();
   };
   return (
     <ModalDialog
+      open={modal.open()}
       size="alert"
       role="alertdialog"
       accessibilityLabel={props.title}
       accessibilityDescription={props.body}
       onCancel={cancel}
+      onClose={modal.onClose}
     >
       <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <DialogHeader icon={props.titleIcon} title={props.title} detail={props.body} wrapTitle />
@@ -1893,14 +1906,14 @@ export function SettingsConfirm(props: {
           accessibilityLabel={props.cancelAccessibilityLabel}
           tone="quiet"
           autoFocus
-          disabled={props.disabled}
+          disabled={props.disabled || closing()}
           onPress={cancel}
         />
         <SettingsButton
           label={props.confirm}
           tone={props.destructive ? 'danger' : 'primary'}
-          disabled={props.disabled || props.confirmDisabled}
-          onPress={props.onConfirm}
+          disabled={props.disabled || props.confirmDisabled || closing()}
+          onPress={confirm}
         />
       </DialogFooter>
     </ModalDialog>

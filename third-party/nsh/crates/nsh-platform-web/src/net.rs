@@ -40,16 +40,16 @@ impl Network for WebNetwork {
             HttpBody::Bytes(bytes) => (&bytes[..], ffi::BODY_BYTES),
             HttpBody::Stream => (&[][..], ffi::BODY_STREAM),
         };
-        ffi::fetch_start(
+        ffi::fetch_start(ffi::FetchStartArgs {
             id,
-            &request.method,
-            &request.url,
-            &headers,
+            method: &request.method,
+            url: &request.url,
+            headers: &headers,
             body,
-            kind,
-            request.follow_redirects,
-            request.cache.as_str(),
-        );
+            body_kind: kind,
+            follow: request.follow_redirects,
+            cache: request.cache.as_str(),
+        });
         Box::new(Task { id })
     }
 }

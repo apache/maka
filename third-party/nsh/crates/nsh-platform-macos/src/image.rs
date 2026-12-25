@@ -2358,7 +2358,7 @@ fn loaded(
 /// from the image views and canvases shown in them. Views out of sight
 /// (hidden, a screen under the top one, clipped away) are left out. A
 /// test's screenshot waits for none to be left ([`crate::agent`]).
-#[cfg(any(feature = "dev", test))]
+#[cfg(feature = "dev")]
 pub(crate) fn loading(
     surface: &Surface,
     windows: &[Retained<objc2_app_kit::NSWindow>],

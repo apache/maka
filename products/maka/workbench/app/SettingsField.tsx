@@ -31,7 +31,7 @@ import {
 } from 'nsh';
 import { Presence } from 'nsh/base';
 import { WorkbenchInput as Input } from './WorkbenchInput';
-import { draftFieldFocus } from './SettingsPage';
+import { draftFieldFocus, settingsControlFill } from './SettingsPage';
 import {
   C,
   compact,
@@ -61,7 +61,7 @@ export const settingsFieldInputStyle = (disabled?: boolean) => ({
   borderWidth: lineWidth(),
   borderColor: C.line,
   borderRadius: inputBorderRadius(),
-  backgroundColor: C.background,
+  backgroundColor: settingsControlFill(),
   color: disabled ? C.muted : C.text,
   placeholderColor: C.muted,
   paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
@@ -71,6 +71,17 @@ export const settingsFieldInputStyle = (disabled?: boolean) => ({
     ? {}
     : { fontSize: fontSizes.secondary, lineHeight: 18 }),
   ...controlShadow(),
+});
+
+/** Single-line text input style for modal dialogs (28pt desktop, 36pt touch). */
+export const modalInputStyle = (disabled?: boolean) => ({
+  ...settingsFieldInputStyle(disabled),
+  height:
+    platform.idiom === 'terminal'
+      ? 16
+      : platform.idiom === 'phone' || platform.idiom === 'pad'
+        ? 36
+        : 28,
 });
 
 export function SettingsEditor(props: SettingsInputProps) {

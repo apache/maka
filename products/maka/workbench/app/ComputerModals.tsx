@@ -21,10 +21,11 @@ import { Text, View, platform, signal } from 'nsh';
 import { WorkbenchInput as Input } from './WorkbenchInput';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
 import { HeroMark } from './QuickBar';
 import { tr } from './locale';
-import { SettingsConsentCheck } from './SettingsPage';
+import { modalInputStyle } from './SettingsField';
+import { SettingsButton, SettingsConsentCheck } from './SettingsPage';
 import {
   defaultConnectionMethod,
   prepareComputerConnection,
@@ -47,9 +48,6 @@ import {
   controlStyle,
   fontSizes,
   fontWeights,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   radius,
@@ -341,17 +339,7 @@ export function ConnectComputer(props: {
     method.set(next);
   };
 
-  const fieldStyle = () => ({
-    height: 32,
-    paddingHorizontal: 12,
-    borderRadius: inputBorderRadius(),
-    backgroundColor: C.background,
-    borderWidth: lineWidth(),
-    borderColor: C.line,
-    color: C.text,
-    placeholderColor: C.muted,
-    ...inputTextStyle,
-  });
+  const fieldStyle = () => modalInputStyle(busy());
 
   const labelStyle = () => ({
     fontSize: fontSizes.small,
@@ -360,15 +348,16 @@ export function ConnectComputer(props: {
     color: C.secondary,
   });
 
+  const modal = useModalOpen(props.close);
   const connect = async () => {
     const input = request();
-    if (!input || busy()) return;
+    if (!input || busy() || !modal.open()) return;
     busy.set(true);
     failure.set('');
     try {
       await props.connect(input);
       bearer.set('');
-      props.close();
+      modal.dismiss();
     } catch (reason) {
       failure.set(renderText(errorText(reason, 'Could not connect to the computer.')));
     } finally {
@@ -377,10 +366,12 @@ export function ConnectComputer(props: {
   };
   return (
     <ModalDialog
+      open={modal.open()}
       size="form"
       onCancel={() => {
-        if (!busy()) props.close();
+        if (!busy()) modal.dismiss();
       }}
+      onClose={modal.onClose}
     >
       <DialogHeader title={tr('Connect computer')} />
       <If when={props.sshAvailable}>
@@ -502,10 +493,15 @@ export function ConnectComputer(props: {
         </Text>
       </If>
       <DialogFooter>
-        <InteractionAction label={tr('Cancel')} disabled={busy()} onPress={props.close} />
-        <InteractionAction
+        <SettingsButton
+          label={tr('Cancel')}
+          tone="quiet"
+          disabled={busy()}
+          onPress={modal.dismiss}
+        />
+        <SettingsButton
           label={busy() ? tr('Connecting…') : tr('Connect computer')}
-          primary
+          tone="primary"
           disabled={request() === null || busy()}
           onPress={() => void connect()}
         />

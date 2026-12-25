@@ -22,7 +22,6 @@ import {
   Clipboard,
   cleanup,
   effect,
-  Overlay,
   inputAction,
   keymap,
   openUrl,
@@ -52,6 +51,7 @@ import { errorText, renderText } from '../text';
 import { toast } from '../toastStore';
 import {
   ActionButton,
+  AnimatedOverlay,
   Button,
   bodyTextStyle,
   C,
@@ -327,20 +327,17 @@ function createDocxAsk(ask: SelectionAsk, view: () => DocxFileView, title: () =>
       </View>
     ),
     floating: () => (
-      <If when={canOpen() ? floatingBounds() : null}>
-        {(bounds) => (
-          <Overlay
-            anchor={bounds()}
-            placement="top"
-            align="center"
-            offset={8}
-            margin={8}
-            onCancel={reset}
-          >
-            {button(true)}
-          </Overlay>
-        )}
-      </If>
+      <AnimatedOverlay
+        open={canOpen() && floatingBounds() != null}
+        anchor={floatingBounds()}
+        placement="top"
+        align="center"
+        offset={8}
+        margin={8}
+        onCancel={reset}
+      >
+        {button(true)}
+      </AnimatedOverlay>
     ),
   };
 }

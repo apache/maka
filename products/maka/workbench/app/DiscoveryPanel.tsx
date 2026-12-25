@@ -72,7 +72,7 @@ import {
 } from './SettingsPage';
 import { formatScheduleCaption } from './Automations';
 import { localTimeZone } from './automationsCore';
-import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
@@ -82,6 +82,7 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  lineWidth,
   quietFocusStyle,
   radius,
   selectedRowStyle,
@@ -89,7 +90,6 @@ import {
   textTooltip,
   headerControlStyle,
   fontWeights,
-  fontSizes,
   ViewSegmentGroup,
   ViewSegment,
 } from './ui';
@@ -598,11 +598,13 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
       }
     }
   };
+  const modal = useModalOpen(props.close);
   void watch();
   const change = async (action: 'trigger_now' | 'delete') => {
     const current = detail();
     const trigger = action === 'trigger_now';
-    if (!current || busy() || (trigger && triggering() !== null) || stale()) return;
+    if (!modal.open() || !current || busy() || (trigger && triggering() !== null) || stale())
+      return;
     const row = tasks().find((task) => task.id === current.task.id);
     if (row && pressedSwitch(row)) return;
     if (trigger) triggering.set(current.task.id);
@@ -653,7 +655,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     return true;
   };
   const toggle = async (plan: AgentScheduledSummary) => {
-    if (busy() || pressedSwitch(plan) || triggering() === plan.id) return;
+    if (!modal.open() || busy() || pressedSwitch(plan) || triggering() === plan.id) return;
     const active = plan.status !== 'active';
     switching.set(new Map(switching()).set(plan.id, { revision: plan.revision, active }));
     error.set('');
@@ -695,7 +697,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   const save = async () => {
     const captured = basis(),
       preview = toolPreview();
-    if (!captured || !preview || busy() || unavailableEditTarget()) return;
+    if (!modal.open() || !captured || !preview || busy() || unavailableEditTarget()) return;
     const current = editingPlan(),
       id = current?.task.id;
     let input;
@@ -814,7 +816,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   };
   const worker = () => detail()?.investigation?.sessionId ?? last()?.sessionId;
   const cancel = () => {
-    if (busy()) return;
+    if (busy() || !modal.open()) return;
     if (deleting()) {
       deleting.set(false);
       return;
@@ -822,7 +824,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
     if (editing() && tasks().length) {
       if (selected() && tasks().some((task) => task.id === selected())) void select(selected()!);
       else void selectDefault();
-    } else props.close();
+    } else modal.dismiss();
   };
   const toggleFollowups = async () => {
     showFollowups.set(!showFollowups());
@@ -844,51 +846,35 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
   );
   return (
     <ModalDialog
+      open={modal.open()}
       size="form"
       dismissOnBackdrop={browsing()}
       onCancel={cancel}
-      style={
-        editing() && platform.idiom !== 'terminal'
-          ? { maxWidth: 552, paddingHorizontal: 24, paddingVertical: 20, gap: 16 }
-          : {}
-      }
+      onClose={modal.onClose}
     >
-      <View
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-        }}
-      >
-        <If when={editing()} else={<DialogHeader title={tr('Proactive discovery')} />}>
-          <Text
-            role="header"
-            style={{
-              color: C.text,
-              fontSize: platform.idiom === 'terminal' ? 14 : fontSizes.title,
-              lineHeight: platform.idiom === 'terminal' ? 16 : 28,
-              fontWeight: fontWeights.semibold,
-            }}
-          >
-            {tr(editingPlan() ? 'Edit discovery plan title' : 'New discovery plan title')}
-          </Text>
-        </If>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <If when={!editing() && tasks().length > 0}>
-            <SettingsButton
-              label={tr('New discovery plan')}
-              icon="plus"
-              tone="quiet"
-              disabled={busy()}
-              onPress={() => void edit(true)}
-            />
-          </If>
-          <If when={browsing()}>
-            <DialogClose disabled={busy()} onPress={props.close} />
-          </If>
-        </View>
-      </View>
+      <DialogHeader
+        title={
+          editing()
+            ? tr(editingPlan() ? 'Edit discovery plan title' : 'New discovery plan title')
+            : tr('Proactive discovery')
+        }
+        trailing={
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <If when={!editing() && tasks().length > 0}>
+              <SettingsButton
+                label={tr('New discovery plan')}
+                icon="plus"
+                tone="quiet"
+                disabled={busy()}
+                onPress={() => void edit(true)}
+              />
+            </If>
+            <If when={browsing()}>
+              <DialogClose disabled={busy()} onPress={modal.dismiss} />
+            </If>
+          </View>
+        }
+      />
       <Scroll style={{ minHeight: 0, flexShrink: 1 }} contentStyle={{ gap: 12, paddingRight: 4 }}>
         <If when={showLoading()}>
           <LoadingIndicator label={tr('Loading…')} color={C.muted} />
@@ -973,6 +959,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                         )}
                         checked={pressedSwitch(plan())?.active ?? plan().status === 'active'}
                         disabled={
+                          !modal.open() ||
                           busy() ||
                           triggering() === plan().id ||
                           (plan().status === 'paused' && !!plan().pendingFire)
@@ -995,7 +982,14 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         <If when={!editing() && detail() !== null}>
           <View
             style={[
-              { padding: 10, borderRadius: radius(8), backgroundColor: C.background, gap: 6 },
+              {
+                padding: 12,
+                borderRadius: radius(10),
+                backgroundColor: C.card,
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                gap: 6,
+              },
               { pointerEvents: stale() ? 'none' : 'auto' },
             ]}
           >
@@ -1020,6 +1014,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                   label={tr('Run discovery now')}
                   onPress={() => void change('trigger_now')}
                   disabled={
+                    !modal.open() ||
                     busy() ||
                     triggering() !== null ||
                     stale() ||
@@ -1223,7 +1218,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
         </Text>
       </If>
       <If when={editing() && platform.idiom !== 'terminal'}>
-        <View style={{ height: 1, marginHorizontal: -24, backgroundColor: C.lineSoft }} />
+        <View style={{ height: lineWidth(), backgroundColor: C.lineSoft }} />
       </If>
       <If when={!browsing() || !watching()}>
         <DialogFooter>
@@ -1245,20 +1240,26 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             </Text>
             <SettingsButton
               label={tr('Cancel')}
+              tone="quiet"
               disabled={busy()}
               onPress={() => deleting.set(false)}
             />
             <SettingsButton
               label={tr('Delete')}
               tone="danger"
-              disabled={busy() || stale() || firing()}
+              disabled={!modal.open() || busy() || stale() || firing()}
               onPress={() => void change('delete')}
             />
           </If>
           <If when={!deleting()}>
             <If when={!watching()}>{action('Refresh', () => void watch())}</If>
             <If when={editing()}>
-              <SettingsButton label={tr('Cancel')} onPress={cancel} disabled={busy()} />
+              <SettingsButton
+                label={tr('Cancel')}
+                tone="quiet"
+                onPress={cancel}
+                disabled={!modal.open() || busy()}
+              />
               <SettingsButton
                 label={tr(
                   reapproving() && (editingPlan()?.approved || needsRenewedApproval(editingPlan()))
@@ -1270,6 +1271,7 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
                 tone="primary"
                 onPress={() => void save()}
                 disabled={
+                  !modal.open() ||
                   busy() ||
                   loading() ||
                   !basis() ||

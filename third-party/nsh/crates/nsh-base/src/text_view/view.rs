@@ -2438,16 +2438,14 @@ impl Cx {
         &self,
         (ordered, start, loose, indent): (bool, u32, bool, ListIndent),
         item: &ListItem,
-        i: usize,
-        total: usize,
-        depth: u8,
+        (i, total, depth): (usize, usize, u8),
         item_key: &str,
         last: bool,
     ) -> View {
         let task = item.checked.is_some();
         let done = item.checked == Some(true);
         let address = task.then(|| self.choices.address(item_key));
-        let marker = self.list_marker(ordered, start, total, i, item, address.as_ref(), depth);
+        let marker = self.list_marker((ordered, start, total, i), item, address.as_ref(), depth);
         let (before, inside) = if task {
             (Some(marker), None)
         } else {
@@ -2556,9 +2554,7 @@ impl Cx {
                 self.list_static_item(
                     (ordered, start, loose, indent),
                     &items[i],
-                    i,
-                    total,
-                    depth,
+                    (i, total, depth),
                     &format!("{key}.{i}"),
                     tail && i + 1 == total,
                 )
@@ -2670,9 +2666,7 @@ impl Cx {
                         let el = item_cx.list_static_item(
                             (shape.0, shape.1, shape.2, ListIndent::Reactive(indent)),
                             &r.item,
-                            r.index,
-                            r.index + 1,
-                            depth,
+                            (r.index, r.index + 1, depth),
                             &format!("{key}.{}", r.index),
                             r.tail,
                         );
@@ -2879,10 +2873,7 @@ impl Cx {
                             _ => unreachable!(),
                         };
                         marker_cx.list_marker(
-                            ordered,
-                            start,
-                            total,
-                            index.get(),
+                            (ordered, start, total, index.get()),
                             &item.get().1,
                             address.as_ref(),
                             depth,
@@ -2948,10 +2939,7 @@ impl Cx {
 
     fn list_marker(
         &self,
-        ordered: bool,
-        start: u32,
-        total: usize,
-        index: usize,
+        (ordered, start, total, index): (bool, u32, usize, usize),
         item: &ListItem,
         address: Option<&ChoiceAddress>,
         depth: u8,

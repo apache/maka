@@ -898,7 +898,7 @@ impl ModalController {
                             .or_else(|| c.zoom_alignment())
                     })
                     // SAFETY: immutable Core Graphics constant for no preferred alignment.
-                    .unwrap_or_else(|| unsafe { objc2_core_graphics::CGRectNull })
+                    .unwrap_or(unsafe { objc2_core_graphics::CGRectNull })
             },
         );
         options.setAlignmentRectProvider(Some(&alignment));

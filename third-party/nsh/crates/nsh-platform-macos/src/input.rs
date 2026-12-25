@@ -678,11 +678,9 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
             }
             put(surface, p);
         }
-        Command::ClearJsResponder => {
-            if surface.input.js_block.replace(false) {
-                surface.input.cursor_dirty.set(true);
-                content_moved(surface, None);
-            }
+        Command::ClearJsResponder if surface.input.js_block.replace(false) => {
+            surface.input.cursor_dirty.set(true);
+            content_moved(surface, None);
         }
         _ => {}
     }

@@ -41,6 +41,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontWeights,
   lineWidth,
@@ -1138,6 +1139,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                       <ContextMenu
                         disabled={dropSession.isDragging()}
                         offset={4}
+                        {...dropdownMotionProps('bottom', 'start')}
                         margin={8}
                         popupStyle={{ ...floatingStyle(), minWidth: 180 }}
                         trigger={
@@ -1285,6 +1287,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
                   <ContextMenu
                     disabled={dropSession.isDragging()}
                     offset={4}
+                    {...dropdownMotionProps('bottom', 'start')}
                     margin={8}
                     popupStyle={{ ...floatingStyle(), minWidth: 180 }}
                     trigger={
@@ -1579,6 +1582,7 @@ export function NotesDocList(props: NotesDocListProps & { children?: JSX.Element
     <ContextMenu
       disabled={dropSession.isDragging() || !!edit()}
       offset={4}
+      {...dropdownMotionProps('bottom', 'start')}
       margin={8}
       style={fullscreen ? { flex: 1 } : undefined}
       popupStyle={{ ...floatingStyle(), minWidth: 170 }}
