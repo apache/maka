@@ -144,6 +144,7 @@ pub(super) struct TerminalSearchState {
 pub(super) struct TerminalViewProps {
     pub grid: Prop<Option<Grid>>,
     pub read_only: Prop<bool>,
+    pub powershell_quoting: Prop<bool>,
     pub palette: Prop<TerminalPalette>,
     pub accessibility_label: Prop<SharedString>,
     #[prop(default)]
@@ -218,6 +219,7 @@ struct TerminalController {
     grid: Grid,
     cx: Scope<TerminalViewEvent>,
     read_only: Prop<bool>,
+    powershell_quoting: Prop<bool>,
     sink: ElementRef,
     focused: Signal<bool>,
     rev: Signal<u64>,
@@ -449,7 +451,7 @@ impl TerminalController {
             let cur_bottom = cur_top + vis_rows;
             found
                 .iter()
-                .rposition(|m| m.line >= cur_top && m.line < cur_bottom)
+                .rposition(|m| m.end.line >= cur_top && m.start.line < cur_bottom)
                 .or_else(|| Some(count - 1))
         } else {
             self.current_match
@@ -463,7 +465,7 @@ impl TerminalController {
             && let Some(idx) = next_current
             && let Some(m) = self.matches.borrow().get(idx)
         {
-            self.scroll_to_abs_line(m.line);
+            self.scroll_to_abs_line(m.start.line);
         }
         self.cx
             .emit(TerminalViewEvent::SearchChange(TerminalSearchState {
@@ -486,7 +488,7 @@ impl TerminalController {
         };
         self.current_match.set(Some(next));
         if let Some(m) = self.matches.borrow().get(next) {
-            self.scroll_to_abs_line(m.line);
+            self.scroll_to_abs_line(m.start.line);
         }
         self.cx
             .emit(TerminalViewEvent::SearchChange(TerminalSearchState {
@@ -1038,16 +1040,16 @@ impl TerminalController {
         let mut uris = e.uris.clone();
         uris.extend(terminal_keys::persist_dropped_files(&e.files));
         let mut parts = Vec::new();
-        let escaped = terminal_keys::escape_file_uris(&uris);
+        let powershell = self.powershell_quoting.get_untracked();
+        let escaped = terminal_keys::escape_file_uris(&uris, powershell);
         if !escaped.is_empty() {
             parts.push(escaped);
         }
-        let windows = cfg!(windows);
         parts.extend(
             e.links
                 .iter()
                 .filter(|l| !l.is_empty())
-                .map(|l| terminal_keys::escape_shell_path(l, windows)),
+                .map(|l| terminal_keys::escape_shell_path(l, powershell)),
         );
         if parts.is_empty() {
             return;
@@ -1321,6 +1323,7 @@ pub(super) fn TerminalView(
         grid: grid.clone(),
         cx,
         read_only: props.read_only,
+        powershell_quoting: props.powershell_quoting,
         sink,
         focused,
         rev,
@@ -1800,7 +1803,10 @@ pub(super) fn TerminalView(
             .on_change(move |value: &str| ctrl_change.sink_changed(value))
             .on_composition_change(move |c: &Composition| ctrl_comp.sink_composed(c))
             .on_paste(move |e: &PasteEvent| {
-                let files = terminal_keys::escape_file_uris(&e.uris);
+                let files = terminal_keys::escape_file_uris(
+                    &e.uris,
+                    ctrl_paste.powershell_quoting.get_untracked(),
+                );
                 if !files.is_empty() {
                     ctrl_paste.send_paste(&files);
                 } else if !e.text.is_empty() {
@@ -1836,6 +1842,7 @@ pub(super) fn TerminalView(
 
     view()
         .test_id("terminal-canvas")
+        .focusable(false)
         .label(move || props.accessibility_label.get())
         .flex_1()
         .min_h(px(0.0))

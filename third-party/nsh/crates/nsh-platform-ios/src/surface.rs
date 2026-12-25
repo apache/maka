@@ -32,7 +32,7 @@ use objc2_ui_kit::{
     UIApplicationDidEnterBackgroundNotification, UIApplicationState,
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
-    UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
+    UIKeyCommand, UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
     UIKeyboardDidChangeFrameNotification, UIKeyboardFrameEndUserInfoKey,
     UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
@@ -191,6 +191,8 @@ pub(crate) struct RootViewIvars {
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// Explicit parent environment synced into an embedded `<PluginSurface>` child.
+    environment_override: Cell<Option<Environment>>,
     /// The embedding app's locale and text size over the system's
     /// ([`Surface::set_host_environment`]).
     host: Cell<nsh_engine::HostEnvironment>,
@@ -286,6 +288,9 @@ define_class!(
         /// so this is how a VoiceOver user leaves it.
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
+            if crate::navigation::escape_modal(self) {
+                return true.into();
+            }
             let shared = self
                 .ivars()
                 .running
@@ -369,6 +374,23 @@ define_class!(
             true
         }
 
+        #[unsafe(method_id(keyCommands))]
+        fn key_commands(&self) -> Option<Retained<NSArray<UIKeyCommand>>> {
+            // SAFETY: UIResponder's keyCommands returns an optional command array.
+            let inherited = unsafe { msg_send![super(self), keyCommands] };
+            match self.target() {
+                Some(target) => crate::keymap::commands(self, &target, inherited),
+                None => inherited,
+            }
+        }
+
+        #[unsafe(method(nshShortcut:))]
+        fn shortcut(&self, command: &UIKeyCommand) {
+            if let Some(target) = self.target() {
+                crate::keymap::shortcut(self, &target, command);
+            }
+        }
+
         /// Hardware keys no responder inside handled: the app's shortcuts
         /// (`nsh/keymap`) take those they bind, then Tab with no focused
         /// view moves to the first stop ([`crate::keyboard::root_tab`]).
@@ -440,12 +462,12 @@ impl RootView {
     fn new(
         mtm: MainThreadMarker,
         frame: CGRect,
-        app: App,
+        app: Option<App>,
         options: SurfaceOptions,
     ) -> Retained<Self> {
         let content_culling = options.content_culling;
         let this = Self::alloc(mtm).set_ivars(RootViewIvars {
-            pending: RefCell::new(Some(app)),
+            pending: RefCell::new(app),
             running: RefCell::new(None),
             size: Cell::new(CGSize::new(0.0, 0.0)),
             options,
@@ -455,6 +477,7 @@ impl RootView {
             keyboard_frame: Cell::new(None),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            environment_override: Cell::new(None),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
@@ -596,6 +619,13 @@ impl RootView {
 
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
+        if let Some(mut env) = self.ivars().environment_override.get() {
+            let size = self.bounds().size;
+            if size.width > 0.0 && size.height > 0.0 {
+                env.window = Size::new(Points(size.width as f32), Points(size.height as f32));
+            }
+            return env;
+        }
         // Chinese and Japanese words for long presses (once per process).
         nsh_platform_apple::words::install();
         let size = self.bounds().size;
@@ -705,6 +735,20 @@ impl RootView {
         if previous != Some(env) {
             self.ivars().environment.set(Some(env));
             running.engine.control().set_environment(env);
+            let mounter = running.mounter.clone();
+            let mtm = self.mtm();
+            if let Ok(mut slot) = mounter.get(mtm).try_borrow_mut() {
+                if let Some(m) = slot.as_mut() {
+                    m.sync_plugin_environment(env);
+                }
+            } else {
+                DispatchQueue::main().exec_async(move || {
+                    let mtm = MainThreadMarker::new().expect("main queue");
+                    if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
+                        m.sync_plugin_environment(env);
+                    }
+                });
+            }
         }
     }
 
@@ -1178,8 +1222,6 @@ impl RootView {
             // Native code reaches what the platform allows.
             App::Rust(_) => Policy::default().access(),
         });
-        let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&mounter);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
             app,
@@ -1197,7 +1239,12 @@ impl RootView {
             environment: self.environment(),
             header_heights: header_heights(mtm),
             limits: self.ivars().options.limits,
-            ui_sets: crate::ui_sets(),
+            ui_sets: self
+                .ivars()
+                .options
+                .ui_sets
+                .clone()
+                .unwrap_or_else(crate::ui_sets),
             runtime: self.ivars().options.runtime.clone(),
             support_dir: self.ivars().options.support_dir.clone(),
             data_dir: None,
@@ -1225,24 +1272,30 @@ impl RootView {
         {
             model.set_up_engine(&mut config);
         }
+        self.start_with_config(config, access);
+    }
+
+    fn start_with_config(&self, config: EngineConfig, access: Arc<nsh_engine::Access>) {
+        let mtm = self.mtm();
+        let is_plugin_child = self.ivars().environment_override.get().is_some();
+        let initial_env = config.environment;
+        let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        crate::system::observe_shaders(&mounter);
         let sink = MainThreadSink {
             mounter: mounter.clone(),
             on_error: self.ivars().on_error.clone(),
             on_hot_failed: self.ivars().on_hot_failed.clone(),
-            standalone: crate::app::RootController::for_surface(self).is_some(),
+            standalone: !is_plugin_child && crate::app::RootController::for_surface(self).is_some(),
             #[cfg(feature = "dev")]
             test_model: self.ivars().test_model.clone(),
         };
-        // The embedding app's theme overrides are in the first frame, and
-        // the links that came before are the app's address when its code
-        // first runs (`UrlScheme.url()`).
         let tokens = self.ivars().host_tokens.borrow().clone();
         let links = std::mem::take(&mut *self.ivars().url_schemes.borrow_mut());
         let fonts = self.ivars().fonts.borrow().clone();
         let errors = sink.clone();
         let engine = match Engine::start_with(config, CoreTextEngine::default, sink, |control| {
             if tokens.is_some() {
-                control.set_tokens(tokens);
+                control.set_tokens(tokens.clone());
             }
             for font in fonts {
                 control.register_font(font);
@@ -1258,18 +1311,16 @@ impl RootView {
                 return errors.report_error(&message);
             }
         };
-        // The test moves its clock through the engine.
         #[cfg(feature = "dev")]
-        if let Some(model) = &*self
-            .ivars()
-            .test_model
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        if !is_plugin_child
+            && let Some(model) = &*self
+                .ivars()
+                .test_model
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
         {
             model.engine_started(engine.control());
         }
-        // Batches are queued on the main queue, so none can run before the
-        // mounter is installed here.
         let root = Retained::into_super(self.retain());
         let asset_base = self.ivars().options.asset_base.clone();
         let mut installed = Mounter::new(
@@ -1281,20 +1332,22 @@ impl RootView {
             access,
             self.ivars().options.components.clone(),
         );
+        installed.set_plugin_child(is_plugin_child);
+        installed.sync_plugin_environment(initial_env);
+        installed.sync_plugin_tokens(tokens);
         installed.watch_scrolls(self.ivars().options.scroll_watchers.clone());
-        if self.ivars().options.handoff {
+        if !is_plugin_child && self.ivars().options.handoff {
             installed.hand_off();
         }
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
-        if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
+        if !is_plugin_child && (self.ivars().options.fps || nsh_engine::perf::enabled_by_env()) {
             installed.measure();
         }
         *mounter.get(mtm).borrow_mut() = Some(installed);
         *self.ivars().running.borrow_mut() = Some(Running { engine, mounter });
-        self.ivars().environment.set(Some(self.environment()));
-        // Take hardware keys only if the host has no focused responder.
-        // Defer so an autoFocus input mounted this turn keeps its focus.
-        if let Some(target) = self.target()
+        self.ivars().environment.set(Some(initial_env));
+        if !is_plugin_child
+            && let Some(target) = self.target()
             && let Some(window) = self.window()
         {
             target.restore_root_focus(Retained::into_super(self.retain()), window);
@@ -1380,6 +1433,11 @@ pub struct SurfaceOptions {
     /// viewport (true, the default), or all of it
     /// ([`Surface::set_content_culling`]).
     pub content_culling: bool,
+    /// Per-surface UI sets served to this surface's engine (`None` uses the
+    /// process default from `set_ui_sets` / `ui_sets!`). Pass an explicit
+    /// restricted list (e.g. `vec![nsh_base::registry()]`) for sandboxed guest
+    /// surfaces so they never inherit host-private native registries.
+    pub ui_sets: Option<Vec<nsh_core::element::Registry>>,
 }
 
 impl Default for SurfaceOptions {
@@ -1399,6 +1457,7 @@ impl Default for SurfaceOptions {
             fps: false,
             handoff: false,
             content_culling: true,
+            ui_sets: None,
         }
     }
 }
@@ -1448,7 +1507,7 @@ impl Surface {
         std::thread::Builder::new()
             .name("nsh-prewarm".into())
             .spawn(crate::text::prewarm)?;
-        let view = RootView::new(mtm, frame, app.into(), options);
+        let view = RootView::new(mtm, frame, Some(app.into()), options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
         crate::system::observe_memory(&view.ivars().images);
@@ -1534,7 +1593,21 @@ impl Surface {
     pub fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
         *self.view.ivars().host_tokens.borrow_mut() = tokens.clone();
         if let Some(running) = &*self.view.ivars().running.borrow() {
-            running.engine.control().set_tokens(tokens);
+            running.engine.control().set_tokens(tokens.clone());
+            let mounter = running.mounter.clone();
+            let mtm = self.view.mtm();
+            if let Ok(mut slot) = mounter.get(mtm).try_borrow_mut() {
+                if let Some(m) = slot.as_mut() {
+                    m.sync_plugin_tokens(tokens);
+                }
+            } else {
+                DispatchQueue::main().exec_async(move || {
+                    let mtm = MainThreadMarker::new().expect("main queue");
+                    if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
+                        m.sync_plugin_tokens(tokens);
+                    }
+                });
+            }
         }
     }
 
@@ -1574,6 +1647,57 @@ impl Surface {
         if let Some(running) = &*self.view.ivars().running.borrow() {
             running.engine.control().set_content_culling(enabled);
         }
+    }
+
+    /// Creates an idle child surface for an embedded `<PluginSurface>`.
+    pub(crate) fn new_plugin_child(
+        mtm: MainThreadMarker,
+        frame: CGRect,
+        options: SurfaceOptions,
+    ) -> Surface {
+        let view = RootView::new(mtm, frame, None, options);
+        crate::system::observe_memory(&view.ivars().images);
+        Surface { view }
+    }
+
+    pub(crate) fn load_with_config(&self, config: EngineConfig) {
+        self.view.stop();
+        let viewport = config.viewport;
+        self.view.ivars().size.set(CGSize::new(
+            f64::from(viewport.width.0),
+            f64::from(viewport.height.0),
+        ));
+        let access = Arc::new(
+            Policy {
+                granted: Some(nsh_engine::Capabilities::default()),
+                ..Policy::default()
+            }
+            .access(),
+        );
+        self.view.start_with_config(config, access);
+    }
+
+    pub(crate) fn stop(&self) {
+        self.view.stop();
+    }
+
+    pub(crate) fn control(&self, f: impl FnOnce(&nsh_engine::EngineControl)) {
+        if let Some(running) = &*self.view.ivars().running.borrow() {
+            f(&running.engine.control());
+        }
+    }
+
+    pub(crate) fn set_environment_override(&self, env: Environment) {
+        self.view.ivars().environment_override.set(Some(env));
+        self.view.publish_environment();
+    }
+
+    pub(crate) fn resize_plugin(&self, size: Size<Points>) {
+        self.view.ivars().size.set(CGSize::new(
+            f64::from(size.width.0),
+            f64::from(size.height.0),
+        ));
+        self.control(|c| c.resize(size));
     }
 
     /// Replaces the running app with `app` (state is reset).

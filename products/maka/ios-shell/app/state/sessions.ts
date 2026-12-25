@@ -17,6 +17,13 @@
  * under the License.
  */
 
+import {
+  activeChoices,
+  botHead,
+  type choiceRequest,
+  type BotHead,
+  type ChoiceResult,
+} from './botChoices';
 import { cleanup, computed, effect, lifecycle, signal, untracked, type Signal } from 'nsh';
 import {
   hasAgentEndpoint,
@@ -31,6 +38,7 @@ import {
   type AgentBackendPreference,
   type AgentProject,
   type AgentSession,
+  type AgentHistoryPage,
   type ServiceMethods,
   type AgentSessionPage,
   type AgentWorkspaceSelection,
@@ -47,6 +55,8 @@ import {
   showToast,
 } from './hostPool';
 import { tr } from '../locale';
+import { previewHostGeneration, previewCatalogGeneration } from './previewEligibility';
+import { relatedSessionsModel } from './relatedSessions';
 import { hapticNotification, hapticSelection } from './preferences';
 import {
   catalogInput,
@@ -87,7 +97,59 @@ type SessionWindow =
 
 const sessionsByHost = signal<Record<string, SessionWindow>>({});
 type BotOutbox = ServiceMethods['agent']['botOutbox']['output'];
-const botsByHost = signal<Record<string, BotOutbox>>({});
+const botsByHost = signal<Record<string, BotHead>>({});
+
+export function botChoices(rootId: string, sessionId: string) {
+  return activeChoices(botsByHost()[rootId], sessionId, activeHostInfo(rootId)?.generation);
+}
+
+const pendingChoices = new Set<string>();
+
+export async function settleBotChoice(
+  rootId: string,
+  generation: number,
+  request: NonNullable<ReturnType<typeof choiceRequest>>,
+) {
+  const { sessionId, sequence, choiceId } = request.input;
+  const key = JSON.stringify([rootId, generation, sessionId, sequence]);
+  const current = () =>
+    activeHostInfo(rootId)?.generation === generation &&
+    botChoices(rootId, sessionId).some(
+      (card) => card.sequence === sequence && card.choices.id === choiceId,
+    );
+  if (pendingChoices.has(key) || !current()) return;
+  pendingChoices.add(key);
+  try {
+    const result = await hostMutate<ChoiceResult>(
+      'agent',
+      request.method,
+      { ...request.input },
+      { rootId, generation },
+    );
+    if (
+      activeHostInfo(rootId)?.generation !== generation ||
+      botsByHost()[rootId]?.activeSessionId !== sessionId
+    )
+      return;
+    if (result.kind !== 'rejected' && current()) {
+      botsByHost.update((hosts) => {
+        const head = hosts[rootId]!;
+        return {
+          ...hosts,
+          [rootId]: {
+            ...head,
+            openChoices: head.openChoices?.filter(
+              (card) => card.sequence !== result.sequence || card.choices.id !== result.choiceId,
+            ),
+          },
+        };
+      });
+    }
+    return result;
+  } finally {
+    pendingChoices.delete(key);
+  }
+}
 
 export function isHostBotSession(rootId: string, sessionId: string): boolean {
   return botsByHost()[rootId]?.sessionId === sessionId;
@@ -100,21 +162,39 @@ export const scopedBots = computed(() =>
         hasAgentEndpoint(connection) &&
         (selectedScopeRootId() === null || selectedScopeRootId() === host.rootId),
     )
-    .map(({ host }) => {
+    .map(({ host, connection }) => {
       const outbox = botsByHost()[host.rootId];
       const session = outbox?.sessionId
         ? findScopedSession(host.rootId, outbox.sessionId)
         : undefined;
-      return { host, outbox, session };
+      return { host, generation: connection.generation, outbox, session };
     }),
 );
 
-export async function openHostBot(rootId: string, hostName: string): Promise<ScopedSession> {
+export async function markHostBotRead(target: {
+  rootId: string;
+  generation: number;
+  sessionId: string;
+  through?: number;
+  messageId?: string | null;
+}) {
+  const { rootId, generation, sessionId, through, messageId } = target;
+  await Promise.all([
+    through && hostMutate('agent', 'markBotRead', { sessionId, through }, { rootId, generation }),
+    messageId && markSessionRead(rootId, generation, sessionId, messageId),
+  ]);
+}
+
+export async function openHostBot(
+  rootId: string,
+  hostName: string,
+  generation = activeHostInfo(rootId)?.generation,
+): Promise<ScopedSession> {
   const result = await hostMutate<ServiceMethods['agent']['openBot']['output']>(
     'agent',
     'openBot',
     {},
-    { rootId },
+    { rootId, generation },
   );
   if (result.kind !== 'opened')
     throw new Error(tr('Could not open the conversation.'), { cause: result.reason });
@@ -123,9 +203,43 @@ export async function openHostBot(rootId: string, hostName: string): Promise<Sco
     'observe',
     { sessionId: result.sessionId },
     rootId,
+    generation,
   );
   await refreshHostSessions(rootId, hostName, 'mutation');
   return { key: rootId + '::' + result.sessionId, rootId, hostName, session: observed.session };
+}
+
+export async function restartHostBot(
+  target: {
+    rootId: string;
+    hostName: string;
+    generation: number;
+    sessionId: string;
+    expectedRevision: AgentSession['revision'];
+  },
+  stillCurrent: () => boolean,
+): Promise<ScopedSession> {
+  const { rootId, hostName, generation, sessionId, expectedRevision } = target;
+  // Only an unscoped head identifies the session openBot would reuse.
+  const head = await hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId, generation);
+  if (!stillCurrent() || head.activeSessionId !== sessionId)
+    throw new Error(tr('Refresh and try again.'));
+  const result = await submitSessionChange(rootId, generation, {
+    sessionId,
+    expectedRevision,
+    action: 'archive',
+  });
+  if (result.kind === 'rejected') throw new Error(changeRejection(result.reason, false));
+  if (result.kind !== 'changed' || result.session.id !== sessionId || !result.session.archived)
+    throw new Error(tr('Refresh and try again.'));
+  try {
+    const next = await openHostBot(rootId, hostName, generation);
+    if (next.session.id === sessionId || next.session.archived)
+      throw new Error(tr('Could not open the conversation.'));
+    return next;
+  } catch (cause) {
+    throw new Error(tr('Conversation archived') + ' · ' + errorMessage(cause), { cause });
+  }
 }
 
 const searchQuery = signal('');
@@ -424,14 +538,15 @@ export function watchRelatedSessions(
   const sessions = signal<AgentSession[] | null>(null);
   const error = signal<string | null>(null);
   const scope = { kind, sessionId } as const;
+  const model = relatedSessionsModel(scope);
   const connectedGeneration = computed(() => activeHostInfo(rootId)?.generation);
   effect(() => {
     const generation = connectedGeneration();
+    const reset = model.connect(generation);
+    if (reset !== undefined) sessions.set(reset);
     if (!enabled() || generation == null) return;
-    sessions.set(null);
     error.set(null);
-    let revision: string | undefined;
-    let epoch = 0;
+    const watch = model.start();
     const report = (cause: unknown) => {
       console.warn('Could not load related conversations', kind, cause);
       error.set(kind === 'children' ? errorMessage(cause) : tr('Could not load side questions'));
@@ -443,43 +558,34 @@ export function watchRelatedSessions(
       'catalog',
       catalogInput('all', undefined, scope),
       (page) => {
-        if (page.revision === revision) return;
-        revision = page.revision;
-        const request = ++epoch;
-        const current = () =>
-          epoch === request && activeHostInfo(rootId)?.generation === generation;
+        const request = model.receive(watch, page.revision, activeHostInfo(rootId)?.generation);
+        if (!request) return;
+        const current = () => model.current(watch, request, activeHostInfo(rootId)?.generation);
         void readCatalog(rootId, 'all', current, { kind: 'head', page }, scope).then(
           (catalog) => {
-            if (!catalog || !current()) return;
-            sessions.set(
-              kind === 'children'
-                ? catalog.sessions
-                    .filter((s) => !s.branch?.side)
-                    .sort(
-                      (a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.id.localeCompare(b.id),
-                    )
-                : catalog.sessions.filter(
-                    (s) => s.branch?.side && s.branch.sessionId === sessionId,
-                  ),
+            if (!catalog) return;
+            const rows = model.complete(
+              watch,
+              request,
+              activeHostInfo(rootId)?.generation,
+              catalog.sessions,
             );
+            if (rows === undefined) return;
+            sessions.set(rows);
             error.set(null);
           },
           (cause) => {
-            if (!current()) return;
-            revision = undefined;
-            report(cause);
+            if (model.fail(watch, request, activeHostInfo(rootId)?.generation)) report(cause);
           },
         );
       },
       (cause) => {
-        epoch++;
-        revision = undefined;
-        report(cause);
+        if (model.fail(watch, undefined, activeHostInfo(rootId)?.generation)) report(cause);
       },
     );
     onWatchAvailability(stop.setAvailable, active);
     cleanup(() => {
-      epoch++;
+      model.stop(watch);
       stop();
     });
   });
@@ -579,7 +685,7 @@ export const canLoadMoreSessions = () =>
   scopedWindows().some(({ window }) => extendableSnapshot(window) !== undefined);
 export const loadingMoreSessions = () =>
   scopedWindows().some(
-    ({ window }) => window.kind === 'extending' || window.kind === 'loadingHead',
+    ({ window }) => window.kind === 'extending' || (window.kind === 'loadingHead' && window.extend),
   );
 export const sessionPaginationFailed = () =>
   scopedWindows().some(({ window }) => window.kind === 'failed' || window.kind === 'interrupted');
@@ -737,7 +843,10 @@ export async function refreshHostSessions(
     hostQuery<BotOutbox>('agent', 'botOutbox', { limit: 0 }, rootId)
       .then((outbox) => {
         if (current() && sub.botRequest === request)
-          botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
+          botsByHost.update((prev) => ({
+            ...prev,
+            [rootId]: botHead(prev[rootId], outbox, sub.connectionGeneration),
+          }));
       })
       .catch((cause) => {
         if (current()) console.warn('Bot outbox unavailable', cause);
@@ -1086,7 +1195,7 @@ export async function listHostDirectoryRoots(
 type JoinedRooms = ServiceMethods['agent']['joinedRooms']['output'];
 export type JoinedRoom = { rootId: string } & Pick<
   JoinedRooms['rooms'][number],
-  'sessionId' | 'membershipId' | 'title' | 'hostName'
+  'sessionId' | 'membershipId' | 'title' | 'hostName' | 'mode' | 'localSessionId'
 >;
 const joinedByHost = signal<
   Record<string, { generation: number } & (JoinedRooms | { error: string })>
@@ -1123,6 +1232,31 @@ export async function refreshJoinedRooms(rootId: string) {
 export type RoomState = ServiceMethods['agent']['roomState']['output'];
 export type RoomMember = RoomState['members'][number];
 export type RoomAction = ServiceMethods['agent']['roomManage']['input']['action'];
+
+export function previewGeneration({ rootId, session }: ScopedSession) {
+  const host = activeHostInfo(rootId);
+  const generation = previewHostGeneration(
+    session.incognito,
+    host && hasAgentEndpoint(host) ? host.generation : undefined,
+  );
+  if (generation === undefined) return;
+  return previewCatalogGeneration(generation, sessionsByHost()[rootId]?.snapshot?.generation);
+}
+
+export function readPreview(item: ScopedSession, generation: number) {
+  return hostQuery<AgentHistoryPage>(
+    'agent',
+    'history',
+    {
+      sessionId: item.session.id,
+      position: { kind: 'tail' },
+      includeThinking: false,
+      view: 'chat',
+    },
+    item.rootId,
+    generation,
+  );
+}
 
 export function readRoom(rootId: string, sessionId: string) {
   return hostQuery<RoomState>('agent', 'roomState', { sessionId }, rootId);
@@ -1340,7 +1474,10 @@ export function startSessionsStore() {
           { limit: 0 },
           (outbox) => {
             sub.botRequest = undefined;
-            botsByHost.update((prev) => ({ ...prev, [rootId]: outbox }));
+            botsByHost.update((prev) => ({
+              ...prev,
+              [rootId]: botHead(prev[rootId], outbox, generation),
+            }));
           },
           (cause) => console.warn('Could not watch Bot outbox', cause),
         ),

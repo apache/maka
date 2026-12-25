@@ -346,6 +346,16 @@ impl Statement for Capture {
         let mut manifest = builder.finish(Origin::Canonical {
             cut: self.1.cut.clone(),
         })?;
+        if continuation == Some(Continuation::OrdinaryNativeV1) {
+            let names = crate::cells::loaded(c, &self.0.session)?;
+            if Manifest::valid_loaded_tools(&names) {
+                manifest.loaded_tools = names;
+            } else {
+                continuation = Some(Continuation::Unavailable {
+                    reason: ContinuationRejection::LoadedTools,
+                });
+            }
+        }
         manifest.continuation = continuation;
         manifest.applied_role = c
             .query_row(
@@ -403,7 +413,6 @@ fn continuation_rejection(
          WHEN EXISTS(SELECT 1 FROM agent_rooms WHERE owner=?1 AND session=?2)
            OR EXISTS(SELECT 1 FROM agent_room_members WHERE member_session=?2) THEN 'room'
          WHEN EXISTS(SELECT 1 FROM agent_session_values WHERE session=?2) THEN 'saved_cell_state'
-         WHEN EXISTS(SELECT 1 FROM agent_session_loaded_tools WHERE session=?2) THEN 'loaded_tools'
          WHEN EXISTS(SELECT 1 FROM agent_standalone_cell_events WHERE session=?2)
            OR EXISTS(SELECT 1 FROM agent_cells WHERE session=?2 AND run IS NULL) THEN 'standalone_cell'
          WHEN EXISTS(SELECT 1 FROM session_control WHERE id=?2 AND archived=1) THEN 'archived'
@@ -511,6 +520,7 @@ impl<'a> Builder<'a> {
             id: self.id,
             origin,
             continuation: None,
+            loaded_tools: Vec::new(),
             applied_role: None,
             inventory: self.previous,
             objects: objects

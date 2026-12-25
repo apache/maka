@@ -21,22 +21,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use maka_agent_facts::accounting::ToolScope;
-use maka_agent_facts::execution::ThinkingLevel;
+use maka_agent_facts::accounting::{ToolScope, ToolSummary, ToolTotals};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use crate::guest::Metering;
 use crate::harbor::{
-    HarborRunOptions, REQUIRED_BUNDLE_BINARIES, SubjectConfig, TrialOutcome, default_sandbox_mode,
-    interrupt, parse_sandbox_mode, parse_thinking_level, run_trial, validate_subject,
-    validate_task_toml, validate_verifier_env,
+    HarborRunOptions, MakaSubjectConfig, PhaseTimings, REQUIRED_BUNDLE_BINARIES, SubjectConfig,
+    TrialOutcome, interrupt, run_trial, validate_subject, validate_task_toml,
+    validate_verifier_env,
 };
 
 #[derive(Debug, Clone, clap::Args)]
@@ -49,27 +48,11 @@ pub(crate) struct BatchCliOptions {
     /// Parent directory whose child directories contain task.toml (repeatable).
     #[arg(long = "tasks-dir", conflicts_with_all = ["resume", "retry_infra"])]
     pub tasks_dir: Vec<PathBuf>,
-    /// JSON array of subjects (each with id, bundleDir, provider, modelId, apiKeyEnv, ...).
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra"])]
+    /// JSON array of subjects (Maka bundles and/or built-in Harbor agents).
+    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "maka_subject"])]
     pub subjects_file: Option<PathBuf>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub bundle_dir: Option<PathBuf>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub provider: Option<String>,
-    #[arg(long = "model", conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub model_id: Option<String>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub api_key_env: Option<String>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub base_url: Option<String>,
-    #[arg(long, value_parser = parse_thinking_level, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub thinking_level: Option<ThinkingLevel>,
-    #[arg(long, value_parser = parse_sandbox_mode, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub sandbox_mode: Option<maka_sandbox::Mode>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub max_steps: Option<NonZeroU32>,
-    #[arg(long, conflicts_with_all = ["resume", "retry_infra", "subjects_file"])]
-    pub timeout_ms: Option<NonZeroU64>,
+    #[command(flatten)]
+    pub subject: Option<MakaSubjectConfig>,
     #[arg(long = "verifier-env", value_name = "KEY[=${HOST_VAR}]", conflicts_with_all = ["resume", "retry_infra"])]
     pub verifier_env: Vec<String>,
     #[arg(long, default_value = "1", conflicts_with_all = ["resume", "retry_infra"])]
@@ -82,10 +65,10 @@ pub(crate) struct BatchCliOptions {
     #[arg(long)]
     pub force_build: bool,
     /// Resume an existing batch directory by running pending cells only.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "maka_subject")]
     pub resume: bool,
     /// Resume and re-run infra-failed cells (never resamples scored cells).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "maka_subject")]
     pub retry_infra: bool,
 }
 
@@ -97,25 +80,32 @@ struct PlannedTask {
     task_toml_sha256: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SubjectSpec {
     id: String,
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        deserialize_with = "SubjectConfig::deserialize_with_default_kind"
+    )]
     config: SubjectConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PlannedSubject {
-    id: String,
-    #[serde(flatten)]
-    config: SubjectConfig,
-    bundle_sha256: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PlannedSubject {
+    id: String,
+    #[serde(
+        flatten,
+        deserialize_with = "SubjectConfig::deserialize_with_default_kind"
+    )]
+    config: SubjectConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    bundle_sha256: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BatchPlan {
     tasks: Vec<PlannedTask>,
     subjects: Vec<PlannedSubject>,
@@ -132,8 +122,12 @@ struct CellRecord {
     repeat: u32,
     attempt: u32,
     wall_duration_ms: u64,
+    #[serde(flatten)]
+    timings: PhaseTimings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trajectory_path: Option<String>,
     outcome: TrialOutcome,
 }
 
@@ -184,11 +178,22 @@ struct SubjectSummary {
     known_input_tokens: u64,
     known_cache_tokens: u64,
     known_output_tokens: u64,
+    known_reasoning_tokens: u64,
     known_cost_usd: f64,
     complete_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reported_cost_usd: Option<f64>,
     unpriced_trials: usize,
     lower_bound_trials: usize,
     mean_wall_duration_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_agent_setup_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_agent_execution_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_verifier_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    by_tool: Vec<ToolSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -251,8 +256,105 @@ fn check_fresh_out_dir(out_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleMode {
+    Fresh,
+    Resume,
+    RetryInfra,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellAction {
+    Skip,
+    Run { attempt: u32 },
+}
+
+struct SchedulePlan {
+    slots: Vec<Option<CellRecord>>,
+    scheduled: Vec<ScheduledCell>,
+}
+
+fn parse_cell_record(raw: &str, path: &Path) -> Result<CellRecord, String> {
+    // With serde_json's workspace-wide arbitrary_precision feature, the
+    // streaming deserializer exposes decimals as maps to tagged enums.
+    serde_json::from_str::<serde_json::Value>(raw)
+        .and_then(serde_json::from_value::<CellRecord>)
+        .map_err(|e| format!("corrupt cell record {}: {e}", path.display()))
+}
+
+fn decide_cell_action(existing: Option<&CellRecord>, mode: ScheduleMode) -> CellAction {
+    match existing {
+        None => CellAction::Run { attempt: 1 },
+        Some(record)
+            if mode == ScheduleMode::RetryInfra
+                && matches!(record.outcome, TrialOutcome::InfraFailed { .. }) =>
+        {
+            CellAction::Run {
+                attempt: record.attempt + 1,
+            }
+        }
+        Some(_) => CellAction::Skip,
+    }
+}
+
+fn plan_schedule(
+    plan: &BatchPlan,
+    mode: ScheduleMode,
+    out_dir: &Path,
+    mut load_cell: impl FnMut(&Path) -> Result<Option<CellRecord>, String>,
+) -> Result<SchedulePlan, String> {
+    let total_slots = plan
+        .tasks
+        .len()
+        .checked_mul(plan.subjects.len())
+        .and_then(|n| n.checked_mul(plan.repeats.get() as usize))
+        .ok_or_else(|| "batch matrix size overflows usize".to_owned())?;
+    let mut slots = Vec::with_capacity(total_slots);
+    let mut scheduled = Vec::new();
+
+    for (task_idx, task) in plan.tasks.iter().enumerate() {
+        for repeat in 1..=plan.repeats.get() {
+            for (subject_idx, subject) in plan.subjects.iter().enumerate() {
+                let path = cell_dir(out_dir, &task.name, &subject.id, repeat).join("cell.json");
+                let existing = load_cell(&path)?;
+                if let Some(record) = &existing
+                    && (record.task != task.name
+                        || record.subject != subject.id
+                        || record.repeat != repeat)
+                {
+                    return Err(format!(
+                        "cell record {} does not match plan.json",
+                        path.display()
+                    ));
+                }
+                if let CellAction::Run { attempt } = decide_cell_action(existing.as_ref(), mode) {
+                    scheduled.push(ScheduledCell {
+                        slot_idx: slots.len(),
+                        task_idx,
+                        subject_idx,
+                        repeat,
+                        attempt,
+                    });
+                }
+                slots.push(existing);
+            }
+        }
+    }
+
+    // Concurrent cold starts for the same task can contend on Harbor's Docker build.
+    scheduled.sort_by_key(|c| (c.repeat, c.subject_idx, c.task_idx));
+    Ok(SchedulePlan { slots, scheduled })
+}
+
 pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
-    let resume_mode = opts.resume || opts.retry_infra;
+    let mode = if opts.retry_infra {
+        ScheduleMode::RetryInfra
+    } else if opts.resume {
+        ScheduleMode::Resume
+    } else {
+        ScheduleMode::Fresh
+    };
+    let resume_mode = mode != ScheduleMode::Fresh;
     let (mut plan, out_dir, _batch_lock) = if resume_mode {
         let missing_plan = || {
             format!(
@@ -277,6 +379,12 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         })?;
         let saved: BatchPlan = serde_json::from_str(&raw)
             .map_err(|e| format!("invalid {}: {e}", plan_path.display()))?;
+        for task in &saved.tasks {
+            validate_safe_segment("task name", &task.name)?;
+        }
+        for subject in &saved.subjects {
+            validate_safe_segment("subject id", &subject.id)?;
+        }
         (saved, out_dir, lock)
     } else {
         check_fresh_out_dir(&opts.out_dir)?;
@@ -298,56 +406,20 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
         (plan, out_dir, lock)
     };
 
-    let total_slots = plan
-        .tasks
-        .len()
-        .checked_mul(plan.subjects.len())
-        .and_then(|n| n.checked_mul(plan.repeats.get() as usize))
-        .ok_or_else(|| "batch matrix size overflows usize".to_owned())?;
-    let mut slots: Vec<Option<CellRecord>> = Vec::with_capacity(total_slots);
-    let mut scheduled = Vec::new();
-
-    for (task_idx, task) in plan.tasks.iter().enumerate() {
-        for repeat in 1..=plan.repeats.get() {
-            for (subject_idx, subject) in plan.subjects.iter().enumerate() {
-                let cell_path =
-                    cell_dir(&out_dir, &task.name, &subject.id, repeat).join("cell.json");
-                let existing = match std::fs::read_to_string(&cell_path) {
-                    Ok(raw) => {
-                        // With serde_json's workspace-wide arbitrary_precision feature, the
-                        // streaming deserializer exposes decimals as maps to tagged enums.
-                        let record = serde_json::from_str::<serde_json::Value>(&raw)
-                            .and_then(serde_json::from_value::<CellRecord>)
-                            .map_err(|e| {
-                                format!("corrupt cell record {}: {e}", cell_path.display())
-                            })?;
-                        Some(record)
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(format!("failed to read {}: {e}", cell_path.display())),
-                };
-                let should_run = match &existing {
-                    None => true,
-                    Some(r) => {
-                        opts.retry_infra && matches!(r.outcome, TrialOutcome::InfraFailed { .. })
-                    }
-                };
-                if should_run {
-                    scheduled.push(ScheduledCell {
-                        slot_idx: slots.len(),
-                        task_idx,
-                        subject_idx,
-                        repeat,
-                        attempt: existing.as_ref().map_or(1, |r| r.attempt + 1),
-                    });
-                }
-                slots.push(existing);
-            }
-        }
-    }
-
-    // Spread concurrent workers across distinct tasks to avoid parallel cold Docker builds.
-    scheduled.sort_by_key(|c| (c.repeat, c.subject_idx, c.task_idx));
+    let SchedulePlan {
+        mut slots,
+        scheduled,
+    } = plan_schedule(
+        &plan,
+        mode,
+        &out_dir,
+        |path| match std::fs::read_to_string(path) {
+            Ok(raw) => parse_cell_record(&raw, path).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+        },
+    )?;
+    let total_slots = slots.len();
 
     if !scheduled.is_empty() && resume_mode {
         preflight(&mut plan, Some(&scheduled))?;
@@ -364,11 +436,11 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
             "maka-eval batch: running {total_scheduled} trial(s) (total matrix {total_slots}, concurrency {})",
             opts.concurrency.get()
         );
+        let workers = opts.concurrency.get().min(total_scheduled);
         let queue = Mutex::new(scheduled.into_iter());
         let slots_lock = Mutex::new(&mut slots);
-        let stop = AtomicBool::new(false);
         let completed = AtomicUsize::new(0);
-        let workers = opts.concurrency.get().min(total_scheduled);
+        let stop = AtomicBool::new(false);
 
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -383,9 +455,13 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
                                     TrialOutcome::Scored { reward, .. } => format!("scored (reward={reward})"),
                                     TrialOutcome::InfraFailed { .. } => "infra_failed".to_owned(),
                                 };
+                                let timing_note = match record.timings.agent_execution_ms {
+                                    Some(exec_ms) => format!("exec {exec_ms} ms / wall {} ms", record.wall_duration_ms),
+                                    None => format!("{} ms", record.wall_duration_ms),
+                                };
                                 eprintln!(
-                                    "[{done}/{total_scheduled}] {} / {} r{} (attempt {}) -> {status} ({} ms)",
-                                    record.task, record.subject, record.repeat, record.attempt, record.wall_duration_ms
+                                    "[{done}/{total_scheduled}] {} / {} r{} (attempt {}) -> {status} ({timing_note})",
+                                    record.task, record.subject, record.repeat, record.attempt
                                 );
                                 slots_lock.lock().unwrap()[slot_idx] = Some(record);
                             }
@@ -435,6 +511,13 @@ pub(crate) fn run_batch(opts: BatchCliOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn relative_artifact_path(out_dir: &Path, path: &Path) -> String {
+    path.strip_prefix(out_dir)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
 fn execute_cell(
     out_dir: &Path,
     harbor_bin: &str,
@@ -447,22 +530,16 @@ fn execute_cell(
     let c_dir = cell_dir(out_dir, &task.name, &subject.id, cell.repeat);
     let log_prefix = format!("harbor-attempt-{}", cell.attempt);
     let run_opts = HarborRunOptions {
-        task_path: task.path.clone(),
-        out_dir: c_dir.clone(),
-        harbor_bin: harbor_bin.to_owned(),
+        task_path: &task.path,
+        out_dir: &c_dir,
+        harbor_bin,
         force_build,
-        subject: subject.config.clone(),
-        verifier_env: plan.verifier_env.clone(),
+        subject: &subject.config,
+        verifier_env: &plan.verifier_env,
     };
 
-    let harbor_outcome = run_trial(&run_opts, Some(&log_prefix), true)?;
-    let outcome = harbor_outcome.settle_outcome();
-    let transcript_path = harbor_outcome.transcript_path.as_deref().map(|p| {
-        p.strip_prefix(out_dir)
-            .unwrap_or(p)
-            .to_string_lossy()
-            .replace('\\', "/")
-    });
+    let harbor_outcome = run_trial(run_opts, Some(&log_prefix), true)?;
+    let relative = |path: Option<&Path>| path.map(|p| relative_artifact_path(out_dir, p));
 
     let record = CellRecord {
         task: task.name.clone(),
@@ -470,8 +547,10 @@ fn execute_cell(
         repeat: cell.repeat,
         attempt: cell.attempt,
         wall_duration_ms: harbor_outcome.wall_duration_ms,
-        transcript_path,
-        outcome,
+        timings: harbor_outcome.timings,
+        transcript_path: relative(harbor_outcome.transcript_path.as_deref()),
+        trajectory_path: relative(harbor_outcome.trajectory_path.as_deref()),
+        outcome: harbor_outcome.outcome,
     };
     write_json_atomic(&c_dir.join("cell.json"), &record, "cell record")?;
     Ok(record)
@@ -542,43 +621,25 @@ fn resolve_subjects(opts: &BatchCliOptions) -> Result<Vec<PlannedSubject>, Strin
     let subjects = match &opts.subjects_file {
         None => vec![PlannedSubject {
             id: "default".into(),
-            config: SubjectConfig {
-                bundle_dir: opts
-                    .bundle_dir
+            config: SubjectConfig::Maka(
+                opts.subject
                     .clone()
                     .ok_or("missing --bundle-dir (or --subjects-file)")?,
-                provider: opts
-                    .provider
-                    .clone()
-                    .ok_or("missing --provider (or --subjects-file)")?,
-                model_id: opts
-                    .model_id
-                    .clone()
-                    .ok_or("missing --model (or --subjects-file)")?,
-                api_key_env: opts
-                    .api_key_env
-                    .clone()
-                    .ok_or("missing --api-key-env (or --subjects-file)")?,
-                base_url: opts.base_url.clone(),
-                thinking_level: opts.thinking_level,
-                sandbox_mode: opts.sandbox_mode.unwrap_or_else(default_sandbox_mode),
-                max_steps: opts.max_steps,
-                timeout_ms: opts.timeout_ms,
-            },
+            ),
             bundle_sha256: BTreeMap::new(),
         }],
         Some(path) => {
             let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read --subjects-file {}: {e}", path.display()))?;
-            let specs: Vec<SubjectSpec> = serde_json::from_str(&raw)
+            let items: Vec<SubjectSpec> = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid --subjects-file {}: {e}", path.display()))?;
-            if specs.is_empty() {
+            if items.is_empty() {
                 return Err(format!(
                     "--subjects-file {} must contain at least one subject",
                     path.display()
                 ));
             }
-            specs
+            items
                 .into_iter()
                 .map(|spec| PlannedSubject {
                     id: spec.id,
@@ -606,7 +667,10 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
     match scheduled {
         None => {
             subject_indices.extend(0..plan.subjects.len());
-            let any_native = plan.subjects.iter().any(|s| s.config.timeout_ms.is_none());
+            let any_native = plan
+                .subjects
+                .iter()
+                .any(|s| s.config.timeout_ms().is_none());
             for task_idx in 0..plan.tasks.len() {
                 task_needs_timeout.insert(task_idx, any_native);
             }
@@ -614,7 +678,10 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
         Some(cells) => {
             for cell in cells {
                 subject_indices.insert(cell.subject_idx);
-                let needs_native = plan.subjects[cell.subject_idx].config.timeout_ms.is_none();
+                let needs_native = plan.subjects[cell.subject_idx]
+                    .config
+                    .timeout_ms()
+                    .is_none();
                 *task_needs_timeout.entry(cell.task_idx).or_insert(false) |= needs_native;
             }
         }
@@ -623,11 +690,22 @@ fn preflight(plan: &mut BatchPlan, scheduled: Option<&[ScheduledCell]>) -> Resul
         let subject = &mut plan.subjects[idx];
         validate_subject(&mut subject.config)
             .map_err(|e| format!("subject '{}': {e}", subject.id))?;
-        let actual_bundle = hash_bundle(&subject.config.bundle_dir)?;
-        if resume_mode {
-            verify_bundle_hashes(&subject.id, &subject.bundle_sha256, &actual_bundle)?;
-        } else {
-            subject.bundle_sha256 = actual_bundle;
+        match &subject.config {
+            SubjectConfig::Maka(maka) => {
+                let actual_bundle = hash_bundle(&maka.bundle_dir)?;
+                if resume_mode {
+                    verify_bundle_hashes(&subject.id, &subject.bundle_sha256, &actual_bundle)?;
+                } else {
+                    subject.bundle_sha256 = actual_bundle;
+                }
+            }
+            SubjectConfig::Harbor(_) if resume_mode && !subject.bundle_sha256.is_empty() => {
+                return Err(format!(
+                    "subject '{}': harbor subject in plan.json has unexpected bundleSha256",
+                    subject.id
+                ));
+            }
+            SubjectConfig::Harbor(_) => {}
         }
     }
     for (task_idx, validate_timeout) in task_needs_timeout {
@@ -778,6 +856,51 @@ fn build_reports<'a>(
     (summary, paired_csv)
 }
 
+#[derive(Default)]
+struct ToolTotalsAcc {
+    totals: ToolTotals,
+    missing_duration: bool,
+}
+
+impl ToolTotalsAcc {
+    fn merge_totals(&mut self, t: &ToolTotals) {
+        let total = &mut self.totals;
+        total.calls = total.calls.saturating_add(t.calls);
+        total.success = total.success.saturating_add(t.success);
+        total.error = total.error.saturating_add(t.error);
+        total.unknown = total.unknown.saturating_add(t.unknown);
+        total.rejected = total.rejected.saturating_add(t.rejected);
+        total.duration_ms += t.duration_ms;
+        self.missing_duration |= (t.success > 0 || t.error > 0) && t.mean_latency_ms.is_none();
+    }
+
+    fn finish(mut self) -> ToolTotals {
+        let settled = self.totals.success.saturating_add(self.totals.error);
+        self.totals.mean_latency_ms = (!self.missing_duration && settled > 0)
+            .then(|| self.totals.duration_ms / settled as f64);
+        self.totals
+    }
+}
+
+#[derive(Default)]
+struct MeanMs {
+    sum: u64,
+    count: usize,
+}
+
+impl MeanMs {
+    fn add(&mut self, value: Option<u64>) {
+        if let Some(ms) = value {
+            self.sum = self.sum.saturating_add(ms);
+            self.count += 1;
+        }
+    }
+
+    fn mean(self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum as f64 / self.count as f64)
+    }
+}
+
 fn summarize_subject(
     subject_idx: usize,
     subject_id: &str,
@@ -790,7 +913,9 @@ fn summarize_subject(
     };
     let (mut reward_sum, mut complete_cost_sum, mut total_wall_duration_ms) =
         (0.0_f64, 0.0_f64, 0_u64);
-
+    let [mut setup_ms, mut exec_ms, mut verifier_ms] = [(); 3].map(|()| MeanMs::default());
+    let mut reported_cost_sum = Some(0.0);
+    let mut by_tool_acc = Some(BTreeMap::<&str, ToolTotalsAcc>::new());
     let mut cell_tool_calls = Some(0_u64);
 
     for slot in slots.iter().skip(subject_idx).step_by(num_subjects) {
@@ -799,89 +924,137 @@ fn summarize_subject(
             summary.pending_trials += 1;
             continue;
         };
-        match &record.outcome {
-            TrialOutcome::Scored {
-                reward,
-                steps_observed,
-                metering,
-                models,
-                tools,
-                tool_scope,
-                cell_tools,
-                ..
-            } => {
-                summary.scored_trials += 1;
-                reward_sum += *reward;
-                total_wall_duration_ms =
-                    total_wall_duration_ms.saturating_add(record.wall_duration_ms);
-                summary.total_steps = summary
-                    .total_steps
-                    .saturating_add(u64::from(*steps_observed));
-                summary.total_model_calls = summary.total_model_calls.saturating_add(models.calls);
-                summary.total_tool_calls = summary.total_tool_calls.saturating_add(tools.calls);
-                let scope = SubjectToolScope::from(*tool_scope);
-                summary.tool_scope = Some(match summary.tool_scope {
-                    Some(previous) if previous != scope => SubjectToolScope::Mixed,
-                    _ => scope,
-                });
-                cell_tool_calls = cell_tool_calls
-                    .zip(cell_tools.as_ref())
-                    .map(|(sum, cell)| sum.saturating_add(cell.calls));
-                summary.known_input_tokens = summary
-                    .known_input_tokens
-                    .saturating_add(models.input.known);
-                summary.known_cache_tokens = summary
-                    .known_cache_tokens
-                    .saturating_add(models.cache_read.known);
-                summary.known_output_tokens = summary
-                    .known_output_tokens
-                    .saturating_add(models.output.known);
-                summary.known_cost_usd += models.cost.known_usd;
-                match metering {
-                    Metering::Complete {
-                        cost_usd: Some(cost),
-                    } => complete_cost_sum += *cost,
-                    Metering::Complete { cost_usd: None } => summary.unpriced_trials += 1,
-                    Metering::LowerBound => summary.lower_bound_trials += 1,
+        let TrialOutcome::Scored {
+            reward,
+            steps_observed,
+            metering,
+            models,
+            tools,
+            tool_scope,
+            cell_tools,
+            by_tool,
+            reported_cost_usd,
+            ..
+        } = &record.outcome
+        else {
+            summary.infra_failed_trials += 1;
+            continue;
+        };
+        summary.scored_trials += 1;
+        reward_sum += *reward;
+        total_wall_duration_ms = total_wall_duration_ms.saturating_add(record.wall_duration_ms);
+        setup_ms.add(record.timings.agent_setup_ms);
+        exec_ms.add(record.timings.agent_execution_ms);
+        verifier_ms.add(record.timings.verifier_ms);
+        summary.total_steps = summary
+            .total_steps
+            .saturating_add(u64::from(*steps_observed));
+        summary.total_model_calls = summary.total_model_calls.saturating_add(models.calls);
+        summary.total_tool_calls = summary.total_tool_calls.saturating_add(tools.calls);
+        let scope = tool_scope.map(SubjectToolScope::from);
+        summary.tool_scope = if summary.scored_trials == 1 || summary.tool_scope == scope {
+            scope
+        } else {
+            Some(SubjectToolScope::Mixed)
+        };
+        cell_tool_calls = cell_tool_calls
+            .zip(cell_tools.as_ref())
+            .map(|(sum, cell)| sum.saturating_add(cell.calls));
+        summary.known_input_tokens = summary
+            .known_input_tokens
+            .saturating_add(models.input.known);
+        summary.known_cache_tokens = summary
+            .known_cache_tokens
+            .saturating_add(models.cache_read.known);
+        summary.known_output_tokens = summary
+            .known_output_tokens
+            .saturating_add(models.output.known);
+        summary.known_reasoning_tokens = summary
+            .known_reasoning_tokens
+            .saturating_add(models.reasoning.known);
+        summary.known_cost_usd += models.cost.known_usd;
+        reported_cost_sum = reported_cost_sum
+            .zip(*reported_cost_usd)
+            .map(|(sum, cost)| sum + cost);
+        match (&mut by_tool_acc, by_tool) {
+            (Some(acc), Some(by_tool)) => {
+                for item in by_tool {
+                    acc.entry(&item.name)
+                        .or_default()
+                        .merge_totals(&item.totals);
                 }
             }
-            TrialOutcome::InfraFailed { .. } => summary.infra_failed_trials += 1,
+            (_, None) => by_tool_acc = None,
+            (None, Some(_)) => {}
+        }
+        match metering {
+            Metering::Complete {
+                cost_usd: Some(cost),
+            } => complete_cost_sum += *cost,
+            Metering::Complete { cost_usd: None } => summary.unpriced_trials += 1,
+            Metering::LowerBound => summary.lower_bound_trials += 1,
         }
     }
 
-    if summary.scored_trials > 0 {
-        summary.provider_tool_calls = (summary.tool_scope == Some(SubjectToolScope::Provider))
-            .then_some(summary.total_tool_calls);
-        summary.cell_tool_calls = cell_tool_calls;
-        let n = summary.scored_trials as f64;
-        summary.mean_reward = Some(reward_sum / n);
-        summary.mean_wall_duration_ms = Some(total_wall_duration_ms as f64 / n);
-        if summary.unpriced_trials == 0 && summary.lower_bound_trials == 0 {
-            summary.complete_cost_usd = Some(complete_cost_sum);
-        }
+    if summary.scored_trials == 0 {
+        return summary;
+    }
+    summary.provider_tool_calls = (summary.tool_scope == Some(SubjectToolScope::Provider))
+        .then_some(summary.total_tool_calls);
+    summary.cell_tool_calls = cell_tool_calls;
+    let n = summary.scored_trials as f64;
+    summary.mean_reward = Some(reward_sum / n);
+    summary.mean_wall_duration_ms = Some(total_wall_duration_ms as f64 / n);
+    summary.mean_agent_setup_ms = setup_ms.mean();
+    summary.mean_agent_execution_ms = exec_ms.mean();
+    summary.mean_verifier_ms = verifier_ms.mean();
+    if summary.unpriced_trials == 0 && summary.lower_bound_trials == 0 {
+        summary.complete_cost_usd = Some(complete_cost_sum);
+    }
+    summary.reported_cost_usd = reported_cost_sum;
+    if summary.tool_scope != Some(SubjectToolScope::Mixed)
+        && let Some(acc) = by_tool_acc
+    {
+        summary.by_tool = acc
+            .into_iter()
+            .map(|(name, acc)| ToolSummary {
+                name: name.to_owned(),
+                totals: acc.finish(),
+            })
+            .collect();
     }
     summary
 }
 
-fn paired_side(
-    record: Option<&CellRecord>,
-) -> (&'static str, Option<f64>, Option<f64>, Option<u64>) {
-    let Some(record) = record else {
-        return ("pending", None, None, None);
-    };
-    match &record.outcome {
-        TrialOutcome::Scored {
+struct PairedSide {
+    status: &'static str,
+    reward: Option<f64>,
+    cost_usd: Option<f64>,
+    wall_ms: Option<u64>,
+    timings: PhaseTimings,
+}
+
+fn paired_side(record: Option<&CellRecord>) -> PairedSide {
+    let (status, reward, cost_usd) = match record.map(|record| &record.outcome) {
+        Some(TrialOutcome::Scored {
             reward, metering, ..
-        } => {
-            let cost = match metering {
+        }) => (
+            "scored",
+            Some(*reward),
+            match metering {
                 Metering::Complete { cost_usd } => *cost_usd,
                 Metering::LowerBound => None,
-            };
-            ("scored", Some(*reward), cost, Some(record.wall_duration_ms))
-        }
-        TrialOutcome::InfraFailed { .. } => {
-            ("infra_failed", None, None, Some(record.wall_duration_ms))
-        }
+            },
+        ),
+        Some(TrialOutcome::InfraFailed { .. }) => ("infra_failed", None, None),
+        None => ("pending", None, None),
+    };
+    PairedSide {
+        status,
+        reward,
+        cost_usd,
+        wall_ms: record.map(|record| record.wall_duration_ms),
+        timings: record.map(|record| record.timings).unwrap_or_default(),
     }
 }
 
@@ -891,7 +1064,7 @@ fn opt_str<T: ToString>(value: Option<T>) -> String {
 
 fn render_paired_csv(plan: &BatchPlan, slots: &[Option<CellRecord>]) -> String {
     let mut out = String::from(
-        "baseline,candidate,task,repeat,outcome,baseline_status,candidate_status,baseline_reward,candidate_reward,baseline_cost_usd,candidate_cost_usd,baseline_wall_ms,candidate_wall_ms\n",
+        "baseline,candidate,task,repeat,outcome,baseline_status,candidate_status,baseline_reward,candidate_reward,baseline_cost_usd,candidate_cost_usd,baseline_wall_ms,candidate_wall_ms,baseline_agent_execution_ms,candidate_agent_execution_ms,baseline_agent_setup_ms,candidate_agent_setup_ms,baseline_verifier_ms,candidate_verifier_ms\n",
     );
     let n_subjects = plan.subjects.len();
     let repeats = plan.repeats.get() as usize;
@@ -901,31 +1074,347 @@ fn render_paired_csv(plan: &BatchPlan, slots: &[Option<CellRecord>]) -> String {
             for (task_idx, task) in plan.tasks.iter().enumerate() {
                 for repeat_idx in 0..repeats {
                     let row = &slots[(task_idx * repeats + repeat_idx) * n_subjects..];
-                    let (b_st, b_rev, b_cost, b_wall) = paired_side(row[i].as_ref());
-                    let (c_st, c_rev, c_cost, c_wall) = paired_side(row[j].as_ref());
-                    let outcome = match (b_rev, c_rev) {
-                        (Some(b), Some(c)) if c > b => "win",
-                        (Some(b), Some(c)) if c < b => "loss",
+                    let b = paired_side(row[i].as_ref());
+                    let c = paired_side(row[j].as_ref());
+                    let outcome = match (b.reward, c.reward) {
+                        (Some(bv), Some(cv)) if cv > bv => "win",
+                        (Some(bv), Some(cv)) if cv < bv => "loss",
                         (Some(_), Some(_)) => "tie",
                         _ => "uncomparable",
                     };
                     let _ = writeln!(
                         out,
-                        "{},{},{},{},{outcome},{b_st},{c_st},{},{},{},{},{},{}",
+                        "{},{},{},{},{outcome},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                         base_sub.id,
                         cand_sub.id,
                         task.name,
                         repeat_idx + 1,
-                        opt_str(b_rev),
-                        opt_str(c_rev),
-                        opt_str(b_cost),
-                        opt_str(c_cost),
-                        opt_str(b_wall),
-                        opt_str(c_wall),
+                        b.status,
+                        c.status,
+                        opt_str(b.reward),
+                        opt_str(c.reward),
+                        opt_str(b.cost_usd),
+                        opt_str(c.cost_usd),
+                        opt_str(b.wall_ms),
+                        opt_str(c.wall_ms),
+                        opt_str(b.timings.agent_execution_ms),
+                        opt_str(c.timings.agent_execution_ms),
+                        opt_str(b.timings.agent_setup_ms),
+                        opt_str(c.timings.agent_setup_ms),
+                        opt_str(b.timings.verifier_ms),
+                        opt_str(c.timings.verifier_ms),
                     );
                 }
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harbor::GuestOutcome;
+    use serde_json::{Value, json};
+
+    fn matrix() -> BatchPlan {
+        serde_json::from_value(json!({
+            "tasks": [{"name": "a", "path": "a", "taskTomlSha256": ""},
+                      {"name": "b", "path": "b", "taskTomlSha256": ""}],
+            "subjects": [
+                {"id": "maka", "bundleDir": "bundle", "provider": "deepseek",
+                 "modelId": "deepseek-chat", "apiKeyEnv": "EVAL_API_KEY"},
+                {"id": "pi", "kind": "harbor", "agent": "pi"},
+            ],
+            "repeats": 2,
+        }))
+        .unwrap()
+    }
+
+    const LEGACY_CELL: &str = r#"{
+            "task": "a", "subject": "maka", "repeat": 1, "attempt": 1, "wallDurationMs": 100,
+            "outcome": {
+                "status": "scored", "guestStatus": "completed", "reward": 0.75,
+                "stepsObserved": 1, "metering": {"complete": {"costUsd": 0.125}},
+                "models": {
+                    "calls": 1, "success": 1, "error": 0, "aborted": 0, "unknown": 0, "durationMs": 1.0,
+                    "input": {"known": 10, "missing": 0}, "output": {"known": 5, "missing": 0},
+                    "cacheRead": {"known": 0, "missing": 0}, "cacheWrite": {"known": 0, "missing": 0},
+                    "reasoning": {"known": 0, "missing": 0},
+                    "cost": {"knownUsd": 0.125, "unvalued": 0, "unpriced": 0}
+                },
+                "tools": {"calls": 1, "success": 1, "error": 0, "unknown": 0, "rejected": 0,
+                          "durationMs": 1.0, "meanLatencyMs": 1.0}
+            }
+        }"#;
+
+    fn cell(task: &str, subject: &str, repeat: u32, score: Option<(f64, Metering)>) -> CellRecord {
+        let mut record = parse_cell_record(LEGACY_CELL, Path::new("cell.json")).unwrap();
+        record.task = task.into();
+        record.subject = subject.into();
+        record.repeat = repeat;
+        match score {
+            Some((reward, metering)) => {
+                let TrialOutcome::Scored {
+                    reward: value,
+                    metering: actual,
+                    ..
+                } = &mut record.outcome
+                else {
+                    panic!("expected scored fixture")
+                };
+                *value = reward;
+                *actual = metering;
+            }
+            None => {
+                record.outcome = TrialOutcome::InfraFailed {
+                    error: "transient".into(),
+                }
+            }
+        }
+        record
+    }
+
+    #[test]
+    fn scheduling_preserves_identity_order_and_scored_attempts() {
+        use ScheduleMode::{Fresh, Resume, RetryInfra};
+        let plan = matrix();
+        let out = Path::new("");
+        let mut records = BTreeMap::new();
+        let schedule = |mode, records: &BTreeMap<_, CellRecord>| {
+            plan_schedule(&plan, mode, out, |p| Ok(records.get(p).cloned())).unwrap()
+        };
+        let attempts = |plan: &SchedulePlan| -> Vec<_> {
+            plan.scheduled
+                .iter()
+                .map(|c| (c.slot_idx, c.attempt))
+                .collect()
+        };
+        let fresh = schedule(Fresh, &records);
+        let order = [0, 4, 1, 5, 2, 6, 3, 7];
+        assert_eq!(attempts(&fresh), order.map(|idx| (idx, 1)));
+        let path = cell_dir(out, "a", "maka", 1).join("cell.json");
+        let expected = format!("cell record {} does not match plan.json", path.display());
+        for (task, subject, repeat) in [("b", "maka", 1), ("a", "pi", 1), ("a", "maka", 2)] {
+            let wrong = cell(task, subject, repeat, None);
+            let result = plan_schedule(&plan, Resume, out, |_| Ok(Some(wrong.clone())));
+            assert_eq!(result.err().expect("expected identity mismatch"), expected);
+        }
+
+        let stash = |records: &mut BTreeMap<_, _>, c: &ScheduledCell, score, stopped| {
+            let task = &plan.tasks[c.task_idx].name;
+            let subject = &plan.subjects[c.subject_idx].id;
+            let mut entry = cell(task, subject, c.repeat, score);
+            entry.attempt = c.attempt;
+            if stopped && let TrialOutcome::Scored { guest, .. } = &mut entry.outcome {
+                *guest = GuestOutcome::SubjectStopped {
+                    stop_reason: "timeout".into(),
+                };
+            }
+            let path = cell_dir(out, task, subject, c.repeat).join("cell.json");
+            records.insert(path, entry);
+        };
+        let complete = Metering::Complete {
+            cost_usd: Some(0.01),
+        };
+        let lower = Metering::LowerBound;
+        for (index, c) in fresh.scheduled.iter().take(7).enumerate() {
+            let score = (index < 4).then_some((1.0, if index % 2 == 0 { complete } else { lower }));
+            stash(&mut records, c, score, (2..4).contains(&index));
+        }
+        assert_eq!(attempts(&schedule(Resume, &records)), [(7, 1)]);
+        for (attempt, last) in [(2, 1), (3, 2)] {
+            let retry = schedule(RetryInfra, &records);
+            let expected = [(2, attempt), (6, attempt), (3, attempt), (7, last)];
+            assert_eq!(attempts(&retry), expected);
+            for idx in [0, 4, 1, 5] {
+                let record = retry.slots[idx].as_ref().unwrap();
+                assert_eq!(record.attempt, 1);
+                assert!(matches!(record.outcome, TrialOutcome::Scored { .. }));
+            }
+            for c in &retry.scheduled {
+                stash(&mut records, c, None, false);
+            }
+            let resumed = schedule(Resume, &records);
+            assert!(resumed.scheduled.is_empty() && resumed.slots.iter().all(Option::is_some));
+        }
+    }
+
+    #[test]
+    fn paired_rows_match_both_subject_slots_for_each_task_and_repeat() {
+        let plan = matrix();
+        let slots = [
+            ("a", "maka", 1, 101, Some(0.1)),
+            ("a", "pi", 1, 102, Some(0.2)),
+            ("a", "maka", 2, 201, Some(0.8)),
+            ("a", "pi", 2, 202, Some(0.3)),
+            ("b", "maka", 1, 301, Some(0.6)),
+            ("b", "pi", 1, 302, Some(0.6)),
+            ("b", "maka", 2, 401, Some(0.4)),
+            ("b", "pi", 2, 402, None),
+        ]
+        .map(|(task, subject, repeat, wall_duration_ms, reward)| {
+            let score = reward.map(|reward| (reward, Metering::LowerBound));
+            Some(CellRecord {
+                wall_duration_ms,
+                ..cell(task, subject, repeat, score)
+            })
+        });
+        let csv = render_paired_csv(&plan, &slots);
+        assert_eq!(
+            csv.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "maka,pi,a,1,win,scored,scored,0.1,0.2,,,101,102,,,,,,",
+                "maka,pi,a,2,loss,scored,scored,0.8,0.3,,,201,202,,,,,,",
+                "maka,pi,b,1,tie,scored,scored,0.6,0.6,,,301,302,,,,,,",
+                "maka,pi,b,2,uncomparable,scored,infra_failed,0.4,,,,401,402,,,,,,",
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_records_without_tool_breakdown_still_contribute_to_totals() {
+        let parse = |wire: &str| parse_cell_record(wire, Path::new("cell.json")).unwrap();
+        let old = parse(LEGACY_CELL);
+        assert_eq!(
+            serde_json::to_value(&old).unwrap()["outcome"]["toolScope"],
+            "all"
+        );
+        let mut explicit: Value = serde_json::from_str(LEGACY_CELL).unwrap();
+        explicit["repeat"] = json!(2);
+        explicit["outcome"]["byTool"] =
+            json!([{"name": "read", "totals": explicit["outcome"]["tools"]}]);
+        for (scope, expected) in [
+            (Value::Null, SubjectToolScope::Mixed),
+            (json!("all"), SubjectToolScope::All),
+        ] {
+            explicit["outcome"]["toolScope"] = scope.clone();
+            let new = parse(&explicit.to_string());
+            assert_eq!(
+                serde_json::to_value(&new).unwrap()["outcome"].get("toolScope"),
+                Some(&scope)
+            );
+            let subject = summarize_subject(0, "maka", 1, &[Some(old.clone()), Some(new)]);
+            assert_eq!(subject.tool_scope, Some(expected));
+            assert_eq!(subject.total_tool_calls, 2);
+            assert!(subject.by_tool.is_empty());
+        }
+    }
+
+    #[test]
+    fn summary_keeps_reward_timing_and_cost_accounting_independent() {
+        use ToolScope::{All, Provider};
+
+        let tool = |name: &str, success, error, duration_ms, mean_latency_ms| ToolSummary {
+            name: name.into(),
+            totals: ToolTotals {
+                calls: success + error,
+                success,
+                error,
+                duration_ms,
+                mean_latency_ms,
+                ..ToolTotals::default()
+            },
+        };
+        let by_trial = [
+            vec![
+                tool("read", 1, 0, 5.0, Some(5.0)),
+                tool("exec", 1, 0, 10.0, Some(10.0)),
+            ],
+            vec![
+                tool("exec", 1, 1, 50.0, Some(25.0)),
+                tool("read", 2, 0, 10.0, None),
+            ],
+            vec![tool("exec", 0, 1, 60.0, Some(60.0))],
+        ];
+        let merged_tools = [
+            tool("exec", 2, 2, 120.0, Some(30.0)),
+            tool("read", 3, 0, 15.0, None),
+        ];
+        let priced = Metering::Complete {
+            cost_usd: Some(0.5),
+        };
+        let unpriced = Metering::Complete { cost_usd: None };
+        let mut failed = cell("a", "maka", 4, None);
+        failed.timings.agent_setup_ms = Some(999);
+        for (meter, reported, counters, complete) in [
+            (priced, Some(1.0), (0, 0), Some(1.5)),
+            (unpriced, Some(1.0), (1, 0), None),
+            (Metering::LowerBound, None, (0, 1), None),
+        ] {
+            for (scopes, scope, provider_calls) in [
+                ([Provider; 3], SubjectToolScope::Provider, Some(7)),
+                ([All; 3], SubjectToolScope::All, None),
+                ([All, Provider, Provider], SubjectToolScope::Mixed, None),
+            ] {
+                let cells = [0, 1, 2].map(|i| {
+                    let mut record = cell(
+                        "a",
+                        "maka",
+                        i as u32 + 1,
+                        Some(([0.25, 0.75, 0.5][i], [priced, priced, meter][i])),
+                    );
+                    record.timings = PhaseTimings {
+                        agent_setup_ms: [Some(30), None, Some(90)][i],
+                        agent_execution_ms: Some([100, 220, 400][i]),
+                        verifier_ms: Some([50, 80, 170][i]),
+                    };
+                    let TrialOutcome::Scored {
+                        models,
+                        tools,
+                        tool_scope,
+                        by_tool,
+                        reported_cost_usd,
+                        ..
+                    } = &mut record.outcome
+                    else {
+                        panic!("expected a scored fixture")
+                    };
+                    models.input.known = [10, 20, 30][i];
+                    models.output.known = [2, 4, 8][i];
+                    models.cache_read.known = [1, 2, 3][i];
+                    models.reasoning.known = [3, 5, 11][i];
+                    models.cost.known_usd = [0.125, 0.25, 0.5][i];
+                    tools.calls = [2, 4, 1][i];
+                    tools.success = [2, 3, 0][i];
+                    tools.error = [0, 1, 1][i];
+                    tools.duration_ms = [15.0, 60.0, 60.0][i];
+                    tools.mean_latency_ms = [Some(7.5), None, Some(60.0)][i];
+                    *tool_scope = Some(scopes[i]);
+                    *by_tool = Some(by_trial[i].clone());
+                    *reported_cost_usd = [Some(0.25), Some(0.5), reported][i];
+                    record
+                });
+                let entries = [&cells[0], &cells[1], &cells[2], &failed];
+                for order in [[0, 1, 2, 3], [3, 1, 0, 2]] {
+                    let slots = order.map(|i| Some(entries[i].clone()));
+                    let sum = summarize_subject(0, "maka", 1, &slots);
+                    assert_eq!(sum.scored_trials, 3);
+                    assert_eq!(sum.infra_failed_trials, 1);
+                    assert_eq!(sum.mean_reward, Some(0.5));
+                    assert_eq!((sum.unpriced_trials, sum.lower_bound_trials), counters);
+                    assert_eq!(sum.complete_cost_usd, complete);
+                    assert_eq!(sum.reported_cost_usd, reported.map(|cost| 0.75 + cost));
+                    assert_eq!(sum.known_cost_usd, 0.875);
+                    assert_eq!(sum.mean_agent_setup_ms, Some(60.0));
+                    assert_eq!(sum.mean_agent_execution_ms, Some(240.0));
+                    assert_eq!(sum.mean_verifier_ms, Some(100.0));
+                    assert_eq!(sum.known_input_tokens, 60);
+                    assert_eq!(sum.known_output_tokens, 14);
+                    assert_eq!(sum.known_cache_tokens, 6);
+                    assert_eq!(sum.known_reasoning_tokens, 19);
+                    assert_eq!(sum.total_model_calls, 3);
+                    assert_eq!(sum.total_tool_calls, 7);
+                    assert_eq!(sum.tool_scope, Some(scope));
+                    assert_eq!(sum.provider_tool_calls, provider_calls);
+                    let expected_tools = if scope == SubjectToolScope::Mixed {
+                        &[][..]
+                    } else {
+                        &merged_tools[..]
+                    };
+                    assert_eq!(sum.by_tool, expected_tools);
+                }
+            }
+        }
+    }
 }

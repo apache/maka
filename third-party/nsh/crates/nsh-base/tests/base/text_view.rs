@@ -42,6 +42,8 @@ fn AnnotatedCode() -> impl IntoElement {
     fallback.id = Some("fallback".into());
     fallback.content = vec![Inline::text("replacement")];
     let pressed = signal(String::new());
+    let first_source = signal(None);
+    let zoom = signal(true);
     view()
         .child(
             text_view()
@@ -49,8 +51,18 @@ fn AnnotatedCode() -> impl IntoElement {
                     Block::CodeBlock(code),
                     Block::CodeBlock(fallback),
                 ]))
+                .code_block_zoom(zoom)
                 .code_block_actions(vec![TextViewCodeAction::new("export").with_label("Export")])
                 .on_code_block_action(move |e: &TextViewCodeActionEvent| {
+                    let Some(source) = e.zoom_source.clone() else {
+                        pressed.set("without zoom".into());
+                        return;
+                    };
+                    if let Some(first) = first_source.get() {
+                        assert_eq!(source == first, e.code.id.as_deref() == Some("annotated"));
+                    } else {
+                        first_source.set(Some(source));
+                    }
                     pressed.set(format!(
                         "{} {}: {}",
                         e.id,
@@ -59,6 +71,7 @@ fn AnnotatedCode() -> impl IntoElement {
                     ));
                 }),
         )
+        .child(text("Toggle zoom").on_press(move || zoom.update(|enabled| *enabled = !*enabled)))
         .child(text(move || format!("Pressed {}", pressed.get())))
 }
 
@@ -79,6 +92,16 @@ fn annotated_code_shows_its_spans_and_hands_its_block_to_actions() {
     );
     app.press("label:Export >> nth=0").unwrap();
     app.wait_for("Pressed export annotated: prefix 日本語 suffix")
+        .unwrap();
+    app.press("Toggle zoom").unwrap();
+    app.press("label:Export >> nth=0").unwrap();
+    app.wait_for("Pressed without zoom").unwrap();
+    app.press("Toggle zoom").unwrap();
+    app.press("label:Export >> nth=0").unwrap();
+    app.wait_for("Pressed export annotated: prefix 日本語 suffix")
+        .unwrap();
+    app.press("label:Export >> nth=1").unwrap();
+    app.wait_for("Pressed export fallback: literal <tag>")
         .unwrap();
 }
 
@@ -5241,5 +5264,132 @@ fn a_table_at_its_column_floor_sum_does_not_overflow_its_inner_scroll_view() {
         "narrow table must still overflow to scroll: content={} frame={}",
         content.width.0,
         frame.size.width.0
+    );
+}
+
+#[test]
+fn ordered_list_indent_expands_for_multi_digit_markers() {
+    use nsh_core::ListContentStyle;
+
+    const MD: &str = "Heading anchor\n\n- Bullet item\n\n### One\n1. Single digit\n\n### Two\n12. Twelve item\n13. Thirteen item\n\n### Three\n100. Hundred item\n\n### Four\n1000. Thousand item";
+
+    #[component]
+    fn MultiDigitLists() -> impl IntoElement {
+        scroll()
+            .flex_1()
+            .h(px(600.0))
+            .w(px(360.0))
+            .child(text_view().markdown(MD).content_style(ListContentStyle {
+                row_gap: px(12.0),
+                ..ListContentStyle::default()
+            }))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<MultiDigitLists>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Thousand item").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let origin_x = bounds(&mut app, "text:Heading anchor").left().0;
+    let bullet_x = bounds(&mut app, "text:Bullet item").left().0 - origin_x;
+    let one_x = bounds(&mut app, "text:Single digit").left().0 - origin_x;
+    let twelve_x = bounds(&mut app, "text:Twelve item").left().0 - origin_x;
+    let thirteen_x = bounds(&mut app, "text:Thirteen item").left().0 - origin_x;
+    let hundred_x = bounds(&mut app, "text:Hundred item").left().0 - origin_x;
+    let thousand_x = bounds(&mut app, "text:Thousand item").left().0 - origin_x;
+
+    assert!((bullet_x - 21.0).abs() <= 1.0, "bullet indent: {bullet_x}");
+    assert!((one_x - 21.0).abs() <= 1.0, "1-digit indent: {one_x}");
+    assert!((twelve_x - 31.5).abs() <= 1.0, "2-digit indent: {twelve_x}");
+    assert!(
+        (thirteen_x - twelve_x).abs() <= 0.5,
+        "items in same list stay aligned: {twelve_x} vs {thirteen_x}"
+    );
+    assert!(
+        (hundred_x - 42.0).abs() <= 1.0,
+        "3-digit indent: {hundred_x}"
+    );
+    assert!(
+        (thousand_x - 52.5).abs() <= 1.0,
+        "4-digit indent: {thousand_x}"
+    );
+
+    let marker_1000 = bounds(&mut app, "text:1000.");
+    assert!(
+        marker_1000.size.width.0 >= 52.0,
+        "4-digit marker box widens to avoid wrapping: {marker_1000:?}"
+    );
+}
+
+#[test]
+fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
+    use nsh_base::text_view::MarkdownOptions;
+    use nsh_core::ListContentStyle;
+
+    #[component]
+    fn StreamingOrderedList() -> impl IntoElement {
+        let md = signal(SharedString::from(
+            "Anchor\n\n1. Alpha\n2. Bravo\n3. Charlie\n4. Delta\n5. Echo\n6. Foxtrot\n7. Golf\n8. Hotel\n9. India",
+        ));
+        view().flex_col().w(px(360.0)).h(px(600.0)).children([
+            view()
+                .test_id("grow-list")
+                .on_press(move || {
+                    md.set(SharedString::from(
+                        "Anchor\n\n1. Alpha\n2. Bravo\n3. Charlie\n4. Delta\n5. Echo\n6. Foxtrot\n7. Golf\n8. Hotel\n9. India\n10. Juliet\n11. Kilo",
+                    ));
+                })
+                .child(text("grow"))
+                .into_element(),
+            scroll()
+                .flex_1()
+                .child(
+                    text_view()
+                        .markdown(move || Some(md.get()))
+                        .options(MarkdownOptions {
+                            streaming: true,
+                            ..Default::default()
+                        })
+                        .content_style(ListContentStyle {
+                            row_gap: px(12.0),
+                            ..ListContentStyle::default()
+                        }),
+                )
+                .into_element(),
+        ])
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamingOrderedList>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:India").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let origin_x = bounds(&mut app, "text:Anchor").left().0;
+    let alpha_before = bounds(&mut app, "text:Alpha").left().0 - origin_x;
+    assert!(
+        (alpha_before - 21.0).abs() <= 1.0,
+        "9-item streaming list keeps 1-digit indent: {alpha_before}"
+    );
+
+    app.press("id:grow-list").unwrap();
+    app.wait_for("text:Kilo").unwrap();
+
+    let alpha_after = bounds(&mut app, "text:Alpha").left().0 - origin_x;
+    let juliet = bounds(&mut app, "text:Juliet").left().0 - origin_x;
+    assert!(
+        (alpha_after - 31.5).abs() <= 1.0,
+        "earlier cached item widens reactively to 2-digit indent: {alpha_after}"
+    );
+    assert!(
+        (juliet - 31.5).abs() <= 1.0,
+        "10th item uses 2-digit indent: {juliet}"
+    );
+    assert!(
+        (alpha_after - juliet).abs() <= 0.5,
+        "all items stay aligned after streaming past 9: {alpha_after} vs {juliet}"
     );
 }

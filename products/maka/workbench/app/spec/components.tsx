@@ -52,7 +52,9 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
+  tooltipMotionProps,
   inputBorderRadius,
   inputTextStyle,
   ink,
@@ -1485,27 +1487,25 @@ function renderOverlaySheet(ctx: SpecElementRenderContext, size: 'form' | 'edito
   };
 
   return (
-    <If when={isOpen()}>
-      <ModalDialog size={size} onCancel={close}>
-        <DialogHeader
-          title={String(p().title ?? '')}
-          detail={typeof p().description === 'string' ? (p().description as string) : undefined}
-        />
-        <Scroll style={{ maxHeight: 420 }}>
-          <View style={{ gap: 12 }}>{ctx.children()}</View>
-        </Scroll>
-        <DialogFooter>
-          <Button
-            accessibilityLabel={tr('Close')}
-            onPress={close}
-            style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-            focusStyle={controlFocusStyle()}
-          >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Close')}</Text>
-          </Button>
-        </DialogFooter>
-      </ModalDialog>
-    </If>
+    <ModalDialog open={isOpen()} size={size} onCancel={close}>
+      <DialogHeader
+        title={String(p().title ?? '')}
+        detail={typeof p().description === 'string' ? (p().description as string) : undefined}
+      />
+      <Scroll style={{ maxHeight: 420 }}>
+        <View style={{ gap: 12 }}>{ctx.children()}</View>
+      </Scroll>
+      <DialogFooter>
+        <Button
+          accessibilityLabel={tr('Close')}
+          onPress={close}
+          style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
+          focusStyle={controlFocusStyle()}
+        >
+          <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Close')}</Text>
+        </Button>
+      </DialogFooter>
+    </ModalDialog>
   );
 }
 
@@ -1515,6 +1515,7 @@ function renderPopover(ctx: SpecElementRenderContext): JSX.Element {
     <Popover
       offset={6}
       margin={8}
+      {...dropdownMotionProps()}
       popupStyle={{ ...floatingStyle(), padding: 12, maxWidth: 320 }}
       trigger={
         <Button
@@ -1552,7 +1553,7 @@ function renderTooltip(ctx: SpecElementRenderContext): JSX.Element {
     <View
       focusable
       tooltip={
-        <Tooltip style={tooltipStyle()}>
+        <Tooltip {...tooltipMotionProps()} style={tooltipStyle()}>
           <Text style={tooltipTextStyle()}>{tipText()}</Text>
         </Tooltip>
       }
@@ -2056,6 +2057,7 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
         offset={4}
         margin={8}
         align="start"
+        {...dropdownMotionProps('bottom', 'start')}
         onChange={({ value }) => {
           if (value !== null) {
             own.set(value);
@@ -2667,6 +2669,7 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
       offset={4}
       margin={8}
       align="start"
+      {...dropdownMotionProps('bottom', 'start')}
       popupStyle={{ ...floatingStyle(), minWidth: 180 }}
       trigger={
         <Button

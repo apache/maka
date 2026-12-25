@@ -5116,7 +5116,7 @@ const fails = (f, message) => {{
         assert_eq!(from_path.files.len(), 1);
         assert_eq!(from_path.files[0].name, "my shot.png");
         assert_eq!(from_path.files[0].mime, "image/png");
-        assert_eq!(from_path.files[0].data, bytes);
+        assert_eq!(from_path.files[0].data.bytes(), bytes);
 
         for url in [file_url, upper_url] {
             let from_url = PasteContent {
@@ -5128,7 +5128,7 @@ const fails = (f, message) => {{
             assert_eq!(from_url.files.len(), 1);
             assert_eq!(from_url.files[0].name, "my shot.png");
             assert_eq!(from_url.files[0].mime, "image/png");
-            assert_eq!(from_url.files[0].data, bytes);
+            assert_eq!(from_url.files[0].data.bytes(), bytes);
         }
 
         let err = PasteContent {

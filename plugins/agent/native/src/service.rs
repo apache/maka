@@ -321,6 +321,7 @@ impl Handler for Agent {
                         SessionManageAction::JoinRoom { .. }
                             | SessionManageAction::CreateRoomInvite { .. }
                             | SessionManageAction::RevokeRoomInvite { .. }
+                            | SessionManageAction::RoomDetachGuestAgent { .. }
                             | SessionManageAction::LeaveRoom
                     )
                 {
@@ -664,6 +665,19 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "roomSpaceObserve" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_space_observe(decode(input)?, &context).await?)
+            }),
+            "roomSpaceAct" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_space_act(decode(input)?, &context).await?)
+            }),
+            "roomSpaceConnect" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.room_space_connect(decode(input)?, context).await?;
+                Ok(Value::Null)
+            }),
+            "roomSpaceSend" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.room_space_send(decode(input)?)?)
+            }),
             "list" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(catalog_page(&owner, &decode(input)?, &context.scope().cancellation).await?)
             }),
@@ -902,6 +916,7 @@ impl Handler for Agent {
                             owner
                                 .models_page(
                                     input.query.clone(),
+                                    input.limit,
                                     None,
                                     read,
                                     &context.scope().cancellation,

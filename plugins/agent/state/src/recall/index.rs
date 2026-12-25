@@ -267,6 +267,19 @@ pub(crate) struct Postings {
     grams: Option<String>,
 }
 
+pub(crate) const INSERT_META_SQL: &str = r#"
+    INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags,block_id,block_slot)
+    SELECT d.id,d.namespace_id,first.sequence,d.at,
+           CASE d.role WHEN '"tool_call"' THEN 1 WHEN '"tool_result"' THEN 2 ELSE 0 END
+           + 4*(1-d.transcript_visible) + ?2,d.block_id,d.block_slot
+    FROM agent_recall_messages d
+    JOIN agent_recall_messages first INDEXED BY agent_recall_turn
+      ON first.namespace_id=d.namespace_id AND first.turn=d.turn
+    WHERE d.id=?1 AND d.body_bytes>0 AND d.internal=0
+      AND d.body_ref_sequence IS NULL AND d.role<>'"compaction"'
+    ORDER BY first.sequence,first.ordinal LIMIT 1
+    ON CONFLICT(id) DO NOTHING"#;
+
 impl Postings {
     pub(super) fn new(
         id: i64,
@@ -288,17 +301,7 @@ impl Postings {
 
     pub(super) fn insert_meta(&self, c: &Connection) -> Result<bool, StoreError> {
         let inserted = c
-            .prepare_cached(
-                r#"INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags,block_id,block_slot)
-               SELECT id,namespace_id,(SELECT sequence FROM agent_recall_messages first
-                       WHERE first.namespace_id=d.namespace_id AND first.turn=d.turn
-                       ORDER BY sequence,ordinal LIMIT 1),at,
-                      CASE role WHEN '"tool_call"' THEN 1 WHEN '"tool_result"' THEN 2 ELSE 0 END
-                      + 4*(1-transcript_visible) + ?2,block_id,block_slot
-               FROM agent_recall_messages d WHERE id=?1 AND body_bytes>0 AND internal=0
-                 AND body_ref_sequence IS NULL AND role<>'"compaction"'
-               ON CONFLICT(id) DO NOTHING"#,
-            )?
+            .prepare_cached(INSERT_META_SQL)?
             .execute(params![self.id, self.flags])?;
         Ok(inserted != 0)
     }

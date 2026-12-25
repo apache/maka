@@ -30,11 +30,7 @@ import type {
   SettingsAssistantPreferences,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { currentLocale, tr, type MessageKey } from './locale';
-import {
-  assistantLanguages,
-  type GeneralAction,
-  type GeneralSettingsOwner,
-} from './generalSettingsState.ts';
+import { assistantLanguages, type GeneralSettingsOwner } from './generalSettingsState.ts';
 import { ComposerToolbarSettings } from './ComposerToolbarSettings';
 import { PromptTemplatesSettings } from './PromptTemplatesSettings';
 import { promptTemplates } from './promptTemplates';
@@ -74,8 +70,9 @@ import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { ProfileAvatar } from './ProfileAvatar';
 import { Icon } from './Icon';
 import {
-  cardRaisedActiveStyle,
-  cardRaisedHoverStyle,
+  settingsControlActiveStyle,
+  settingsControlHoverStyle,
+  settingsControlSurfaceStyle,
   SettingsBody,
   SettingsButton,
   SettingsDiscard,
@@ -85,18 +82,18 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSelect,
+  SettingsStepper,
   SettingsSwitch,
   SettingsTextArea,
 } from './SettingsPage';
 import {
   Button,
-  bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontWeights,
-  IconButton,
   interactiveTransition,
   lineWidth,
   menuRowHoverStyle,
@@ -123,18 +120,30 @@ export function GeneralSettings(props: {
   createPromptTemplate?: () => number;
 }) {
   const owner = props.owner;
+  const screen = () => {
+    const form = owner.editor();
+    if (!form) return { kind: 'root' as const, key: 'root' };
+    if (
+      form.kind === 'theme' ||
+      form.kind === 'appIcon' ||
+      form.kind === 'trayMenu' ||
+      form.kind === 'promptTemplates'
+    ) {
+      return { kind: form.kind, key: form.kind };
+    }
+    return { kind: form.kind, key: `${form.kind}:${form.id}` };
+  };
   return (
     <>
-      <Each of={[owner.action()]} key={(request) => JSON.stringify(request)}>
-        {(action) => {
-          const request = action();
-          if (request.kind === 'root') return <GeneralRoot owner={owner} request={request} />;
-          if (request.kind === 'globalInstructions')
-            return <GlobalInstructionsEditor owner={owner} request={request} />;
-          if (request.kind === 'appIcon') return <AppIconSettings />;
-          if (request.kind === 'trayMenu') return <TrayMenuSettings />;
-          if (request.kind === 'theme') return <ThemeEditor />;
-          if (request.kind === 'promptTemplates')
+      <Each of={[screen()]} key={(entry) => entry.key}>
+        {(entry) => {
+          const kind = entry().kind;
+          if (kind === 'root') return <GeneralRoot owner={owner} />;
+          if (kind === 'globalInstructions') return <GlobalInstructionsEditor owner={owner} />;
+          if (kind === 'appIcon') return <AppIconSettings />;
+          if (kind === 'trayMenu') return <TrayMenuSettings />;
+          if (kind === 'theme') return <ThemeEditor />;
+          if (kind === 'promptTemplates')
             return (
               <PromptTemplatesSettings
                 owner={owner}
@@ -142,9 +151,8 @@ export function GeneralSettings(props: {
                 createTrigger={props.createPromptTemplate}
               />
             );
-          if (request.kind === 'predictions')
-            return <PredictionSettings owner={owner} request={request} />;
-          return <PreferenceEditor owner={owner} request={request} />;
+          if (kind === 'predictions') return <PredictionSettings owner={owner} />;
+          return <PreferenceEditor owner={owner} kind={kind} />;
         }}
       </Each>
       <If when={owner.discarding.asking()}>
@@ -158,14 +166,13 @@ export function GeneralSettings(props: {
   );
 }
 
-function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const facts = owner.facts;
   const toggle = (kind: 'instructions' | 'titles' | 'predictions') =>
-    inputAction(owner.toggle, { request, kind });
+    inputAction(owner.toggle, { request: owner.action(), kind });
   const open = (kind: 'personalization' | 'compaction' | 'shell' | 'predictions') =>
-    inputAction(owner.open, { request, kind });
+    inputAction(owner.open, { request: owner.action(), kind });
   const scrollTick = signal(0);
   return (
     <SettingsBody onScroll={() => scrollTick.set(scrollTick() + 1)}>
@@ -185,13 +192,16 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
         <SettingsSection title={tr('Appearance & language')}>
           <If when={appearance.supported}>
             <AppearanceRows
-              openTheme={inputAction(owner.openLocalEditor, { request, kind: 'theme' as const })}
+              openTheme={inputAction(owner.openLocalEditor, {
+                request: owner.action(),
+                kind: 'theme' as const,
+              })}
               openAppIcon={inputAction(owner.openLocalEditor, {
-                request,
+                request: owner.action(),
                 kind: 'appIcon' as const,
               })}
               openTrayMenu={inputAction(owner.openLocalEditor, {
-                request,
+                request: owner.action(),
                 kind: 'trayMenu' as const,
               })}
             />
@@ -214,7 +224,10 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
                   title: item.label,
                 }))}
                 change={(value) =>
-                  owner.language({ request, preference: value as LanguagePreference })
+                  owner.language({
+                    request: owner.action(),
+                    preference: value as LanguagePreference,
+                  })
                 }
               />
             </SettingsAnchor>
@@ -273,7 +286,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
                 ]}
                 change={(mode) =>
                   owner.sandboxMode({
-                    request,
+                    request: owner.action(),
                     mode: mode as SettingsAssistantPreferences['defaultSandboxMode'],
                   })
                 }
@@ -319,7 +332,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               accessibilityLabel={tr('Edit global instructions')}
               opens
               disabled={owner.blocked()}
-              onPress={inputAction(owner.openGlobal, request)}
+              onPress={inputAction(owner.openGlobal, owner.action())}
             />
           </SettingsAnchor>
           <If when={facts()}>
@@ -347,7 +360,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
               accessibilityLabel={tr('Manage prompt templates')}
               opens
               onPress={inputAction(owner.openLocalEditor, {
-                request,
+                request: owner.action(),
                 kind: 'promptTemplates' as const,
               })}
             />
@@ -359,9 +372,12 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   );
 }
 
-function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+function PreferenceEditor(props: {
+  owner: GeneralSettingsOwner;
+  kind: 'personalization' | 'compaction' | 'shell';
+}) {
   const owner = props.owner;
-  const request = props.request;
+  const kind = props.kind;
   const shellEditor = () => {
     const editor = owner.editor();
     return editor?.kind === 'shell' ? editor : null;
@@ -385,12 +401,12 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
           saveLabel={tr('Save this preference')}
           canSave={!owner.disabled() && owner.dirty()}
           busy={owner.busy()}
-          save={inputAction(owner.save, request)}
-          cancel={inputAction(owner.cancel, request)}
+          save={inputAction(owner.save, owner.action())}
+          cancel={inputAction(owner.cancel, owner.action())}
         />
       }
     >
-      <If when={request.kind === 'shell'}>
+      <If when={kind === 'shell'}>
         <SettingsSection
           note={tr(
             'Automatic uses PowerShell first on Windows. Git Bash overrides only this Runtime Host.',
@@ -406,7 +422,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
             ]}
             change={(value) =>
               owner.editShell({
-                request,
+                request: owner.action(),
                 change: { preference: value as 'auto' | 'git_bash' },
               })
             }
@@ -415,19 +431,22 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
             <SettingsInput
               label={tr('Git Bash executable')}
               value={shellEditor()?.executable ?? ''}
-              change={(text) => owner.editShell({ request, change: { executable: text } })}
+              change={(text) =>
+                owner.editShell({ request: owner.action(), change: { executable: text } })
+              }
               disabled={owner.disabled()}
             />
           </If>
         </SettingsSection>
       </If>
-      <If when={request.kind === 'personalization'}>
+      <If when={kind === 'personalization'}>
         <SettingsSection>
           <View style={{ flexDirection: 'row', alignItems: 'center', paddingLeft: 12, gap: 4 }}>
             <Menu
               align="start"
               offset={6}
               margin={8}
+              {...dropdownMotionProps('bottom', 'start')}
               popupStyle={floatingStyle()}
               trigger={
                 <Button
@@ -457,12 +476,12 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
                 {(item) => (
                   <MenuItem
                     accessibilityLabel={tr(item().label)}
-                    onSelect={() => owner.editAvatar(request, item().avatar)}
+                    onSelect={() => owner.editAvatar(owner.action(), item().avatar)}
                     style={{ ...menuRowStyle(), minWidth: 160, gap: 8 }}
                     hoverStyle={menuRowHoverStyle()}
                   >
                     <ProfileAvatar name={name()} avatar={item().avatar} size={24} />
-                    <Text style={{ ...bodyTextStyle, color: C.text, flex: 1 }}>
+                    <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                       {tr(item().label)}
                     </Text>
                     <If when={item().avatar === avatar()}>
@@ -476,7 +495,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
               <SettingsInput
                 label={tr('Display name')}
                 value={name()}
-                change={(text) => owner.editName(request, text)}
+                change={(text) => owner.editName(owner.action(), text)}
                 disabled={owner.disabled()}
                 autoFocus
               />
@@ -484,7 +503,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
           </View>
         </SettingsSection>
       </If>
-      <If when={request.kind === 'compaction'}>
+      <If when={kind === 'compaction'}>
         <SettingsSection
           trailing={
             <SettingsButton
@@ -492,7 +511,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
               accessibilityLabel={tr('Use Host default')}
               tone="quiet"
               disabled={owner.disabled()}
-              onPress={inputAction(owner.useDefault, request)}
+              onPress={inputAction(owner.useDefault, owner.action())}
             />
           }
         >
@@ -500,7 +519,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
             label={tr('Compaction prompt')}
             value={prompt()}
             lines={16}
-            change={(text) => owner.editPrompt(request, text)}
+            change={(text) => owner.editPrompt(owner.action(), text)}
             disabled={owner.disabled()}
           />
         </SettingsSection>
@@ -509,9 +528,8 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
   );
 }
 
-function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request: GeneralAction }) {
+function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner }) {
   const owner = props.owner;
-  const request = props.request;
   const document = owner.globalDocument;
   return (
     <SettingsBody
@@ -520,15 +538,15 @@ function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request:
           saveLabel={tr('Save global instructions')}
           canSave={!owner.saveDisabled()}
           busy={owner.busy()}
-          save={inputAction(owner.save, request)}
-          cancel={inputAction(owner.cancel, request)}
+          save={inputAction(owner.save, owner.action())}
+          cancel={inputAction(owner.cancel, owner.action())}
           extra={
             <If when={owner.dirty() || document()?.conflict}>
               <SettingsButton
                 label={tr('Reload (discard edits)')}
                 tone="quiet"
                 disabled={owner.blocked()}
-                onPress={inputAction(owner.reloadGlobal, request)}
+                onPress={inputAction(owner.reloadGlobal, owner.action())}
               />
             </If>
           }
@@ -558,13 +576,13 @@ function GlobalInstructionsEditor(props: { owner: GeneralSettingsOwner; request:
             value={document()?.content ?? ''}
             lines={18}
             monospace
-            change={(content) => owner.editGlobal(request, content)}
+            change={(content) => owner.editGlobal(owner.action(), content)}
             disabled={owner.disabled()}
           />
         </SettingsSection>
       </If>
       <If when={!document() && !owner.loading()}>
-        <SettingsProblem retry={inputAction(owner.reloadGlobal, request)} />
+        <SettingsProblem retry={inputAction(owner.reloadGlobal, owner.action())} />
       </If>
     </SettingsBody>
   );
@@ -588,6 +606,7 @@ function TimePartSelect(props: {
       offset={4}
       margin={8}
       align="end"
+      {...dropdownMotionProps('bottom', 'end')}
       popupStyle={{
         ...floatingStyle(),
         minWidth: 88,
@@ -597,17 +616,18 @@ function TimePartSelect(props: {
         <View
           style={{
             ...interactiveTransition(),
+            ...settingsControlSurfaceStyle(),
             minHeight: terminal ? 16 : 28,
+            ...(terminal ? {} : { height: 28 }),
             paddingLeft: terminal ? 0 : 10,
-            paddingRight: terminal ? 0 : 6,
+            paddingRight: terminal ? 0 : 8,
             borderRadius: terminal ? radius(8) : radius(PILL),
-            backgroundColor: terminal ? undefined : C.cardRaised,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
           }}
-          hoverStyle={cardRaisedHoverStyle()}
-          activeStyle={cardRaisedActiveStyle()}
+          hoverStyle={settingsControlHoverStyle()}
+          activeStyle={settingsControlActiveStyle()}
           focusVisibleStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
@@ -773,7 +793,6 @@ function UpdatesSection() {
                             if (url) openReleaseNotes(url);
                           }}
                           style={{
-                            ...interactiveTransition(),
                             height: 22,
                             paddingHorizontal: 6,
                             borderRadius: radius(PILL),
@@ -821,7 +840,6 @@ function UpdatesSection() {
                         if (url) openReleaseNotes(url);
                       }}
                       style={{
-                        ...interactiveTransition(),
                         height: 22,
                         paddingHorizontal: 6,
                         borderRadius: radius(PILL),
@@ -1003,67 +1021,29 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void; openTra
         />
       </SettingsAnchor>
       <SettingsAnchor id="text-size">
-        <SettingsRow
+        <SettingsStepper
           label={tr('Text size')}
-          trailing={
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <IconButton
-                label={tr('Smaller text')}
-                icon="minus"
-                disabled={appearance.fontSize() <= minTextSize}
-                onPress={() => appearance.stepTextSize(-1)}
-              />
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  minWidth: 24,
-                  textAlign: 'center',
-                  color: C.text,
-                  fontVariant: ['tabular-nums'],
-                }}
-              >
-                {String(appearance.fontSize())}
-              </Text>
-              <IconButton
-                label={tr('Larger text')}
-                icon="plus"
-                disabled={appearance.fontSize() >= maxTextSize}
-                onPress={() => appearance.stepTextSize(1)}
-              />
-            </View>
-          }
+          value={String(appearance.fontSize())}
+          valueWidth={26}
+          decrementLabel={tr('Smaller text')}
+          incrementLabel={tr('Larger text')}
+          decrementDisabled={appearance.fontSize() <= minTextSize}
+          incrementDisabled={appearance.fontSize() >= maxTextSize}
+          onDecrement={() => appearance.stepTextSize(-1)}
+          onIncrement={() => appearance.stepTextSize(1)}
         />
       </SettingsAnchor>
       <SettingsAnchor id="text-weight">
-        <SettingsRow
+        <SettingsStepper
           label={tr('Text weight')}
-          trailing={
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <IconButton
-                label={tr('Lighter text')}
-                icon="minus"
-                disabled={appearance.fontWeight() <= minFontWeight}
-                onPress={() => appearance.stepFontWeight(-1)}
-              />
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  minWidth: 32,
-                  textAlign: 'center',
-                  color: C.text,
-                  fontVariant: ['tabular-nums'],
-                }}
-              >
-                {String(appearance.fontWeight())}
-              </Text>
-              <IconButton
-                label={tr('Bolder text')}
-                icon="plus"
-                disabled={appearance.fontWeight() >= maxFontWeight}
-                onPress={() => appearance.stepFontWeight(1)}
-              />
-            </View>
-          }
+          value={String(appearance.fontWeight())}
+          valueWidth={32}
+          decrementLabel={tr('Lighter text')}
+          incrementLabel={tr('Bolder text')}
+          decrementDisabled={appearance.fontWeight() <= minFontWeight}
+          incrementDisabled={appearance.fontWeight() >= maxFontWeight}
+          onDecrement={() => appearance.stepFontWeight(-1)}
+          onIncrement={() => appearance.stepFontWeight(1)}
         />
       </SettingsAnchor>
       <SettingsAnchor id="chat-line-spacing">

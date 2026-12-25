@@ -104,6 +104,7 @@ export interface InvalidName {
 type NameEditOutcome = { kind: 'saved'; snapshot: HostStateSnapshot } | InvalidName;
 
 export interface BootstrapSnapshot extends HostStateSnapshot {
+  liveActivityAvailable?: boolean;
   pendingUri?: string;
 }
 
@@ -200,6 +201,10 @@ export type {
 
 /* ---- Low-level nsh/host transport ---- */
 
+export function registerNotificationActions(view: string, remind: string) {
+  return host.call('ios.notificationActions', [view, remind]);
+}
+
 export function takeSessionHead() {
   return host.call('ios.takeSessionHead', {}) as Promise<
     {
@@ -211,8 +216,28 @@ export function takeSessionHead() {
   >;
 }
 
-export function bootstrap(): Promise<BootstrapSnapshot> {
-  return host.call('ios.bootstrap', {}) as Promise<BootstrapSnapshot>;
+export type LiveActivityInput =
+  | {
+      kind: 'update';
+      running: number;
+      waiting: number;
+      observedAt: number;
+      partial: boolean;
+      offlineWaiting: boolean;
+    }
+  | { kind: 'reconcile' | 'clear' };
+
+export function liveActivity(input: LiveActivityInput): Promise<void> {
+  return host.call('ios.liveActivity', input) as Promise<void>;
+}
+
+const liveActivityCapability = signal(false);
+export const liveActivityAvailable = () => liveActivityCapability();
+
+export async function bootstrap(): Promise<BootstrapSnapshot> {
+  const snapshot = (await host.call('ios.bootstrap', {})) as BootstrapSnapshot;
+  liveActivityCapability.set(snapshot.liveActivityAvailable === true);
+  return snapshot;
 }
 
 export function beginPairing(
@@ -687,3 +712,19 @@ export const readMirror = (
   host.call('ios.readMirror', { generation, request }, { timeout: 0 }) as Promise<
     import('../../../../plugins/shared/makaServer').MirrorReply
   >;
+
+export const registerSpaceWebAssets = (
+  spaceId: string,
+  entryPath: string,
+  files: Record<string, string>,
+) =>
+  host.call(
+    'ios.registerSpaceWebAssets',
+    { spaceId, entryPath, files },
+    { timeout: 0 },
+  ) as Promise<{ ok: boolean; mountId: string }>;
+
+export const unregisterSpaceWebAssets = (mountId: string) =>
+  host.call('ios.unregisterSpaceWebAssets', { mountId }, { timeout: 0 }) as Promise<{
+    ok: boolean;
+  }>;

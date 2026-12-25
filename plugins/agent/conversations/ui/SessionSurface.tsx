@@ -62,6 +62,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  decodeFilePath,
+  fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
   sessionInvocation,
@@ -113,6 +115,7 @@ import {
   workspaceViewContract,
   settingsViewContract,
   type WorkspaceViewHandle,
+  type WorkspaceFileDropTarget,
   type ConversationShell,
   type ConversationNavigationInput,
   type ConversationSessionInput,
@@ -128,6 +131,8 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
+import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
 import {
   createText,
   createTransientText,
@@ -242,7 +247,10 @@ import { workspaceSessions } from '../../../../products/maka/workbench/app/sessi
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
-import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
+import {
+  canDockPreview,
+  isCompactViewport,
+} from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -253,7 +261,6 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
-import { BotChoiceViewportStrip } from '../../../../products/maka/workbench/app/ComposerDetails';
 import {
   botChoiceItemKey,
   createBotChoiceDispatcher,
@@ -268,6 +275,7 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
+  stageShortcut,
   floatingSidebarDialogTop,
   ownTitleBar,
   PANEL_INSET,
@@ -408,6 +416,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -485,7 +494,7 @@ export function createConversationUi(
     },
   });
   const browserFocus = signal(false);
-  const error = createText();
+  const error = createFileAccessError();
   const status = createTransientText();
   const switching = signal(false);
   const activeControls = signal<ReadonlySet<string>>(new Set());
@@ -740,7 +749,10 @@ export function createConversationUi(
         });
         return;
       }
-      pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      const details = pendingModelDetails();
+      if (details.kind !== 'ready' || !selectionForChoice(backend, details.choice)) {
+        pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      }
       try {
         const result = await host.query('agent', 'model', { backend });
         if (!alive || generation !== pendingModelGeneration) return;
@@ -787,7 +799,7 @@ export function createConversationUi(
   };
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
-  let editor: ComposerFocusHandle | undefined;
+  const composerEditor = signal<ComposerFocusHandle | null>(null);
   let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
@@ -803,7 +815,7 @@ export function createConversationUi(
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
     if (isTouchIdiom()) return;
-    (compactInput ?? editor)?.focus();
+    (compactInput ?? composerEditor())?.focus();
   };
   const browserFocused = signal(false);
   let alive = true;
@@ -822,7 +834,7 @@ export function createConversationUi(
     pendingReveal = null;
   });
   const report = (reason: unknown) => {
-    if (alive) error.set(errorText(reason, 'Could not update the conversation.'));
+    if (alive) error.fail(reason, 'Could not update the conversation.');
   };
   const checkWorkspace = async () => {
     const workspace = pendingWorkspace();
@@ -860,6 +872,10 @@ export function createConversationUi(
       untracked(() => {
         void checkWorkspace();
       });
+  });
+  effect(() => {
+    pendingWorkspace();
+    untracked(error.clearDenied);
   });
   let observedSession: string | null = null;
   let wasVisible = false;
@@ -1592,9 +1608,30 @@ export function createConversationUi(
     prefills.delete(sessionId);
     submission.set({ kind: 'preparing', attempt });
   };
+  const appendPendingFiles = (files: readonly StagedFile[]) => {
+    updatePending({
+      files: [
+        ...pendingFiles(),
+        ...files.map((file) => {
+          const metadata = file.metadata() as {
+            name: string;
+            bytes: number;
+          };
+          return {
+            id: file.id,
+            name: metadata.name,
+            bytes: metadata.bytes,
+            imageUri: file.imageUri(),
+            file,
+          };
+        }),
+      ],
+    });
+  };
   const stagePending = (input: ComposerIntake, onText?: (text: string) => void) => {
     const workspace = pendingWorkspace();
     if (!workspace || pendingFileBusy() || pendingSending()) return;
+    error.clearDenied();
     const intake = host
       .stageIntake(input)
       .then((staged) => {
@@ -1607,24 +1644,7 @@ export function createConversationUi(
         if (staged.kind === 'text') {
           if (staged.text) onText?.(staged.text);
         } else {
-          updatePending({
-            files: [
-              ...pendingFiles(),
-              ...staged.files.map((file) => {
-                const metadata = file.metadata() as {
-                  name: string;
-                  bytes: number;
-                };
-                return {
-                  id: file.id,
-                  name: metadata.name,
-                  bytes: metadata.bytes,
-                  imageUri: file.imageUri(),
-                  file,
-                };
-              }),
-            ],
-          });
+          appendPendingFiles(staged.files);
         }
         pendingPicker.set(false);
         if (selected() === null && overlay() === null && (shell()?.visible() ?? false))
@@ -1632,7 +1652,44 @@ export function createConversationUi(
       })
       .catch((reason) => {
         if (alive && pendingWorkspace() === workspace)
-          error.set(errorText(reason, 'Could not attach the file.'));
+          error.fail(reason, 'Could not attach the file.');
+      })
+      .finally(() => {
+        if (alive) pendingIntake.set(null);
+      });
+    pendingIntake.set(intake);
+  };
+  const pickPendingFiles = () => {
+    const workspace = pendingWorkspace();
+    const generation = pendingDraftGeneration();
+    if (!workspace || pendingFileBusy() || pendingSending()) return;
+    const stillOwns = () =>
+      alive &&
+      selected() === null &&
+      pendingWorkspace() === workspace &&
+      pendingDraftGeneration() === generation;
+    error.clearDenied();
+    const intake = host
+      .pickStagedAttachments()
+      .then((picked) => {
+        if (!stillOwns()) {
+          if (picked.kind === 'files') {
+            for (const file of picked.files) file.dispose();
+          }
+          return;
+        }
+        if (picked.kind === 'files') {
+          appendPendingFiles(picked.files);
+          pendingPicker.set(false);
+          if (overlay() === null && (shell()?.visible() ?? false)) focusComposer();
+        } else if (picked.kind === 'unsupported') {
+          pendingPicker.set(true);
+        } else if (overlay() === null && (shell()?.visible() ?? false)) {
+          focusComposer();
+        }
+      })
+      .catch((reason) => {
+        if (stillOwns()) error.fail(reason, 'Could not attach the file.');
       })
       .finally(() => {
         if (alive) pendingIntake.set(null);
@@ -1716,7 +1773,20 @@ export function createConversationUi(
       files: pendingFiles,
       picking: pendingPicker,
       openPicker: (open: boolean) => {
-        if (owns()) pendingPicker.set(open);
+        if (!owns()) return;
+        if (!open) {
+          pendingPicker.set(false);
+          return;
+        }
+        if (
+          platform.os === 'web' ||
+          platform.idiom === 'terminal' ||
+          typeof host.pickStagedAttachments !== 'function'
+        ) {
+          pendingPicker.set(true);
+          return;
+        }
+        pickPendingFiles();
       },
       removeFile: (id: string) => {
         if (!owns() || pendingSending()) return;
@@ -2118,6 +2188,7 @@ export function createConversationUi(
     const botId = botSession();
     const owner = handle();
     if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    const editor = composerEditor();
     if (editor?.insertText) {
       void editor
         .insertText(content)
@@ -2158,12 +2229,41 @@ export function createConversationUi(
       },
     });
   };
-  let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
-  const draggedWorkerLabel = signal<string | null>(null);
+  const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
+  const draggedReferenceLabel = signal<string | null>(null);
   effect(() => {
     selected();
-    draggedWorkerLabel.set(null);
+    draggedReferenceLabel.set(null);
   });
+  const referenceTarget: WorkspaceFileDropTarget = {
+    async measure() {
+      try {
+        return (await measureComposerCard()?.()) ?? null;
+      } catch (reason) {
+        report(reason);
+        return null;
+      }
+    },
+    highlight: (label) => draggedReferenceLabel.set(label),
+    insert(path) {
+      const name = decodeFilePath(path);
+      if (name === null) {
+        error.set(tr('This file name cannot be inserted as text.'));
+        return;
+      }
+      void composerEditor()?.insertReference?.(fileInvocation(name)).catch(report);
+    },
+  };
+  const fileDropTarget = () =>
+    paneVisible() &&
+    !hasOpenModalSurface() &&
+    !reloading() &&
+    !automationsOpen() &&
+    composerSession()?.editable() &&
+    composerEditor()?.insertReference &&
+    measureComposerCard()
+      ? referenceTarget
+      : null;
   const openBotWorker = (workerId: string) => {
     const beside = shell()?.openBeside;
     if (beside) {
@@ -2181,6 +2281,7 @@ export function createConversationUi(
       return;
     }
     const token = workerReferenceToken(worker);
+    const editor = composerEditor();
     if (editor?.insertReference) {
       void editor
         .insertReference(token)
@@ -2995,7 +3096,7 @@ export function createConversationUi(
     if (!alive || !(shell()?.visible() ?? false) || overlay()) return;
     sidebarExpanded.set(false);
     browserFocus.set(false);
-    handle()?.focus();
+    if (!isCompactViewport()) handle()?.focus();
   };
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' ||
@@ -3011,6 +3112,16 @@ export function createConversationUi(
       return;
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
+    if (!current && platform.idiom !== 'terminal') {
+      if (shell()?.sidebarDocked() || isCompactViewport()) sidebarExpanded.set(!request.expanded);
+      else
+        overlay.set({
+          kind: 'sessions',
+          sessionId: request.sessionId,
+          instance: ++overlayInstance,
+        });
+      return;
+    }
     if (!request.expanded) {
       open({ kind: 'sessions', sessionId: request.sessionId });
       return;
@@ -3245,7 +3356,8 @@ export function createConversationUi(
     closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
-    if (side === null || side === 'opened-standalone') handle()?.focus();
+    if (isCompactViewport()) sidebarExpanded.set(false);
+    else if (side === null || side === 'opened-standalone') handle()?.focus();
     return true;
   };
   const selectBrowsed = async (
@@ -3486,6 +3598,7 @@ export function createConversationUi(
       await create(workspace, expectedSessionId, label);
     },
     newConversation: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'new', sessionId });
     },
     importConversation: (options) => {
@@ -3512,6 +3625,7 @@ export function createConversationUi(
     removeProject: startRemoveProject,
     projectActionBusy,
     openBot: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'bot', sessionId });
     },
     automationsActive: automationsOpen,
@@ -3532,7 +3646,13 @@ export function createConversationUi(
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
-    openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
+    openBeside: (sessionId) => {
+      const open = shell()?.openBeside;
+      if (!open) return;
+      const current = overlay();
+      if (current?.kind === 'sessions') closeOverlay(current.instance);
+      open(sessionId);
+    },
     unread: unreadSummary,
     rootUnread: rootUnreadSessions,
     unreadReady,
@@ -3551,9 +3671,9 @@ export function createConversationUi(
     const visible = shell()?.visible() ?? false;
     if (visible && docked && current?.kind === 'sessions') {
       closeOverlay(current.instance);
-      sidebarExpanded.set(true);
       browserFocus.set(true);
     } else if (
+      platform.idiom === 'terminal' &&
       visible &&
       width < previousWidth &&
       !docked &&
@@ -4008,6 +4128,33 @@ export function createConversationUi(
       owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text) === 'sent'
     );
   };
+  if (!side && platform.idiom !== 'terminal') {
+    let restored = false;
+    effect(() => {
+      const sessionId = selected();
+      if (
+        !sessionId ||
+        !workspace() ||
+        !shell()?.visible() ||
+        reloading() ||
+        automationsOpen() ||
+        (isCompactViewport() && sidebarExpanded())
+      )
+        return;
+      if (!restored) {
+        restored = true;
+        untracked(() => {
+          if (canDockPreview() && sidebarPreferences.stage.value().open && !resources.shown())
+            resources.openLaunchpad({ sessionId });
+        });
+      }
+      if (overlay() || hasOpenModalSurface() || workspace()?.modalSuppressed()) return;
+      return keymap.bind(stageShortcut, () => resources.toggleStage({ sessionId }), {
+        when: 'always',
+        overFocused: true,
+      });
+    });
+  }
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
     confirmLeaveSession: (id: string, current?: () => boolean) =>
@@ -4034,6 +4181,7 @@ export function createConversationUi(
       }
       return 'loading';
     },
+    hide: () => workspace()?.hide(),
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,
@@ -4041,6 +4189,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    fileDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -4072,6 +4221,7 @@ export function createConversationUi(
         workspaceViewContract,
         {
           sessions: window.sessions,
+          fileDropTarget: window.fileDropTarget,
           directory: (id) => {
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
@@ -4080,6 +4230,9 @@ export function createConversationUi(
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
+          get sidebarDocked() {
+            return navigationDocked();
+          },
           get docked() {
             return input.docked;
           },
@@ -4213,6 +4366,22 @@ export function createConversationUi(
               onPress: () => current.retryAttachmentMetadata(),
             }
           : undefined;
+        if (
+          !current &&
+          error.permissionDenied() &&
+          hasSystemPermissionsPage(platform) &&
+          shell()?.openSettings
+        ) {
+          return {
+            tone: 'danger',
+            message: tr('permissionSettings.fileDenied'),
+            action: {
+              label: tr('desktopLeases.openSystemPermissions'),
+              onPress: () => shell()?.openSettings(undefined, 'system-permissions'),
+            },
+            onDismiss: () => error.set(''),
+          };
+        }
         if ((current?.connected() ?? true) && error()) {
           return {
             tone: 'danger',
@@ -4803,11 +4972,9 @@ export function createConversationUi(
                     dropFiles = drop;
                   }}
                   fileDragging={fileDragging}
-                  measureComposerCard={(measure) => {
-                    measureComposerCard = measure;
-                  }}
+                  measureComposerCard={measureComposerCard.set}
                   dropHighlight={() => {
-                    const label = draggedWorkerLabel();
+                    const label = draggedReferenceLabel();
                     if (!label) return null;
                     return {
                       active: true,
@@ -4815,35 +4982,29 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <View style={{ alignSelf: 'stretch' }}>
-                      <BotWorkerPills
-                        workers={activeBotWorkers}
-                        pinnedTemplates={pinnedBotTemplates}
-                        onActivatePinnedTemplate={activatePinnedPrompt}
-                        canSendPinnedTemplate={canSendPinnedPrompt}
-                        canInsertPinnedTemplate={canInsertPinnedPrompt}
-                        pinnedSendBlockMessage={pinnedSendBlockMessage}
-                        open={openBotWorker}
-                        reference={referenceBotWorker}
-                        canReference={() => Boolean(handle()?.editable())}
-                        measureDropTarget={() =>
-                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                        }
-                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
-                      />
-                      <BotChoiceViewportStrip
-                        openChoices={activeBotOpenChoices}
-                        visibility={() =>
-                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null
-                        }
-                        lastFocusedKey={() =>
-                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null
-                        }
-                        onJumpChoice={(choice) => {
+                    <BotWorkerPills
+                      workers={activeBotWorkers}
+                      pinnedTemplates={pinnedBotTemplates}
+                      onActivatePinnedTemplate={activatePinnedPrompt}
+                      canSendPinnedTemplate={canSendPinnedPrompt}
+                      canInsertPinnedTemplate={canInsertPinnedPrompt}
+                      pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      open={openBotWorker}
+                      reference={referenceBotWorker}
+                      canReference={() => Boolean(handle()?.editable())}
+                      measureDropTarget={referenceTarget.measure}
+                      onDragOverTarget={referenceTarget.highlight}
+                      choiceStrip={{
+                        openChoices: activeBotOpenChoices,
+                        visibility: () =>
+                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null,
+                        lastFocusedKey: () =>
+                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null,
+                        onJumpChoice: (choice) => {
                           void handle()?.jumpToBotChoice?.(choice);
-                        }}
-                      />
-                    </View>
+                        },
+                      }}
+                    />
                   }
                   blocked={reloading}
                   active={() =>
@@ -4862,8 +5023,13 @@ export function createConversationUi(
                   shelfStatus={shelfStatus}
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
-                    editor = node;
+                    composerEditor.set(node);
                     bindKeys(node);
+                    cleanup(() => {
+                      if (composerEditor() !== node) return;
+                      composerEditor.set(null);
+                      for (const unbind of unbindEditorKeys.splice(0)) unbind();
+                    });
                   }}
                   commands={composerCommands}
                   role={
@@ -5215,7 +5381,10 @@ export function createConversationUi(
                             id: 'commands',
                             sessionId: current.sessionId,
                           })}
-                          browser={browserHeader(current.sessionId, true)}
+                          browser={{
+                            ...browserHeader(current.sessionId, true),
+                            close: () => closeOverlay(current.instance),
+                          }}
                         />
                       </View>
                       <View

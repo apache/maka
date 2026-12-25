@@ -765,6 +765,7 @@ impl AppView {
     pub fn set_theme_overrides(&self, json: Option<&str>) -> Result<(), nsh_base::ThemeError> {
         let tokens = json.map(nsh_base::theme_overrides).transpose()?;
         *self.surface.host_tokens.borrow_mut() = tokens.clone();
+        crate::native::sync_plugin_tokens(&self.surface, tokens.clone());
         self.surface.control(|c| c.set_tokens(tokens));
         Ok(())
     }
@@ -1138,7 +1139,12 @@ define_class!(
                 }
                 DockReopen::Deliver { show_host } => {
                     let (window, surface) = running.expect("runner");
-                    if show_host && !window.isVisible() {
+                    // AppKit reports no visible windows even when the app has
+                    // retained a hidden window for its reopen listener.
+                    if show_host
+                        && !window.isVisible()
+                        && surface.windows.try_borrow().is_ok_and(|windows| windows.is_empty())
+                    {
                         window.makeKeyAndOrderFront(None);
                     }
                     surface.event(
@@ -1174,6 +1180,7 @@ define_class!(
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
+            crate::pointer_lock::unlock_all();
             dispatch2::DispatchQueue::main().exec_async(move || {
                 crate::popup::resign_key_unfocused();
                 sync_running_active();

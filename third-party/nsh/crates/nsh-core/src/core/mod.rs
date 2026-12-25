@@ -329,6 +329,8 @@ enum Kind {
     /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
     /// under its children, with a native component's own props.
     GpuView,
+    /// An isolated plugin sub-surface (`<PluginSurface>`).
+    PluginSurface,
 }
 
 impl Kind {
@@ -374,6 +376,7 @@ impl Kind {
             Kind::WebView => ViewKind::WebView,
             Kind::Video => ViewKind::Video,
             Kind::Native => ViewKind::Native,
+            Kind::PluginSurface => ViewKind::PluginSurface,
             // A shader's view is a view the platform draws its layer in
             // (`MountItem::Shader`), under its children.
             // A GPU view's, the view the platform shows its frames in
@@ -414,6 +417,7 @@ impl Kind {
             | Tag::ScreenEffect
             | Tag::ScreenTransition => Kind::Shader,
             Tag::GpuView => Kind::GpuView,
+            Tag::PluginSurface => Kind::PluginSurface,
         }
     }
 
@@ -1151,6 +1155,7 @@ impl Rare {
         let control = match kind {
             Kind::WebView => Some(NativeProps::WebView(Box::default())),
             Kind::Video => Some(NativeProps::Video(Box::<VideoProps>::default())),
+            Kind::PluginSurface => Some(NativeProps::PluginSurface(Box::default())),
             _ => None,
         };
         let image = matches!(kind, Kind::Image);
@@ -1435,21 +1440,12 @@ impl Node {
     /// screen readers skip a spare list cell.
     fn mounted_props(&self) -> Box<ViewProps> {
         let mut props = self.props.clone().unwrap_or_default();
-        props.overlay_anchor = self
-            .root
-            .as_ref()
-            .and_then(|root| root.overlay.as_ref())
-            .and_then(|overlay| overlay.native_anchor);
-        props.beyond_root = self
-            .root
-            .as_ref()
-            .and_then(|root| root.overlay.as_ref())
-            .is_some_and(|overlay| overlay.beyond_root);
-        props.tab_after = self
-            .root
-            .as_ref()
-            .and_then(|root| root.overlay.as_ref())
-            .and_then(|overlay| overlay.tab_after);
+        if let Some(overlay) = self.root.as_ref().and_then(|root| root.overlay.as_ref()) {
+            props.overlay_anchor = overlay.native_anchor;
+            props.beyond_root = overlay.beyond_root;
+            props.overlay_closing = overlay.beyond_root && overlay.closing;
+            props.tab_after = overlay.tab_after;
+        }
         props.key_parent = self.rare().key_parent;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
@@ -1691,14 +1687,14 @@ struct Inherited {
 /// The part of `style`'s transition that eases colors, which the texts
 /// inside take for the color they inherit.
 fn color_transition(style: &ViewStyle) -> Option<crate::effects::Transition> {
-    let t = style.transition?;
     use crate::effects::{Transition, TransitionProps};
-    t.properties
-        .has(TransitionProps::COLORS)
-        .then_some(Transition {
-            properties: TransitionProps(TransitionProps::COLORS),
-            ..t
-        })
+    let &t = style
+        .transitions()
+        .find(|t| t.properties.has(TransitionProps::COLORS))?;
+    Some(Transition {
+        properties: TransitionProps(TransitionProps::COLORS),
+        ..t
+    })
 }
 
 /// Whether lines wrap, whether text is selectable, the selection's

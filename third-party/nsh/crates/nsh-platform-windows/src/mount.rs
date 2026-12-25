@@ -172,7 +172,7 @@ impl Mounter {
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
-        // Overlays shown, moved or gone: their popup windows follow.
+        crate::native::end_batch(surface);
         crate::popup::sync(surface);
     }
 
@@ -209,9 +209,10 @@ impl Mounter {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
                     ViewKind::Image => crate::image::create(&view),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::create(surface, &view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::create(surface, &view),
                     _ => {}
                 }
                 self.views.insert(*id, view);
@@ -258,6 +259,7 @@ impl Mounter {
                     crate::text_input::removing(surface, &view);
                     crate::input::removed(surface, &view);
                     crate::navigation::removing(surface, &view);
+                    crate::native::removing(surface, &view);
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, &view, self.layout_animation.as_ref())
                     {
@@ -332,9 +334,10 @@ impl Mounter {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Scroll => crate::scroll::resized(surface, view),
                     ViewKind::Canvas if !same_size => view.changed(),
-                    ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
-                        crate::native::resized(view)
-                    }
+                    ViewKind::WebView
+                    | ViewKind::Video
+                    | ViewKind::Native
+                    | ViewKind::PluginSurface => crate::native::resized(view),
                     ViewKind::Image => {
                         crate::shader::resized(view);
                         crate::image::resized(surface, view);
@@ -746,6 +749,8 @@ impl Mounter {
             | Command::SendInput(_)
             | Command::PostMessage(_)
             | Command::Load(_)
+            | Command::PluginMessage(_)
+            | Command::PluginBinary(_)
             | Command::WebViewRequest(_)
             | Command::Seek(_)
             | Command::CaptureFrame { .. }
@@ -794,6 +799,9 @@ fn only_pure_translation_style_changed(a: &ViewStyle, b: &ViewStyle) -> bool {
     let mut normalized = b.clone();
     normalized.transform = a.transform;
     normalized.transition = a.transition;
+    normalized
+        .additional_transitions
+        .clone_from(&a.additional_transitions);
     *a == normalized
 }
 

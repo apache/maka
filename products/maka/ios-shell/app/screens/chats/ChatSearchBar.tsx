@@ -17,10 +17,28 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, keymap, signal, Text, token, untracked, View } from 'nsh';
+import {
+  announce,
+  cleanup,
+  computed,
+  effect,
+  type InputRef,
+  keymap,
+  lifecycle,
+  signal,
+  Text,
+  token,
+  untracked,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
-import { createChatSearch, type SearchHit, type SearchRow } from '../../state/chatSearch';
+import {
+  canMoveSearch,
+  createChatSearch,
+  type SearchHit,
+  type SearchRow,
+} from '../../state/chatSearch';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from '../../ui';
@@ -37,6 +55,8 @@ export function matchLabel(hit: SearchHit | null, hasEarlier: boolean) {
 }
 
 export function ChatSearchBar(props: {
+  keyScope: (focused: boolean) => 'always' | 'notEditing' | undefined;
+  active: boolean;
   rows: readonly SearchRow[];
   hasEarlier: boolean;
   busy: boolean;
@@ -76,7 +96,24 @@ export function ChatSearchBar(props: {
     });
     previous = index;
   });
-  const canMove = () => (props.hit?.total ?? 0) > 1;
+  const resultLabel = computed(() => matchLabel(props.hit, props.hasEarlier));
+  let announced: { query: string; result: string } | undefined;
+  effect(() => {
+    const query = normalized();
+    if (!query) {
+      announced = undefined;
+      return;
+    }
+    const result = resultLabel();
+    if (announced?.query === query && announced.result === result) return;
+    if (!props.active || props.busy || lifecycle() !== 'active') return;
+    const timer = setTimeout(() => {
+      announced = { query, result };
+      announce(result);
+    }, 350);
+    cleanup(() => clearTimeout(timer));
+  });
+  const canMove = computed(() => canMoveSearch(props.hit?.total ?? 0));
   const move = (step: -1 | 1) => {
     if (!canMove()) return;
     const next = search().move(step);
@@ -85,9 +122,21 @@ export function ChatSearchBar(props: {
     props.onMatch(next);
     props.onJump(next.index);
   };
-  cleanup(keymap.bind('escape', props.onClose, { when: 'always' }));
-  cleanup(keymap.bind('mod+g', () => move(1), { when: 'always' }));
-  cleanup(keymap.bind('mod+shift+g', () => move(-1), { when: 'always' }));
+  let field: InputRef | undefined;
+  const focused = signal(false);
+  const keyScope = computed(() => props.keyScope(focused()));
+  effect(() => {
+    const when = keyScope();
+    if (!when) return;
+    cleanup(keymap.bind('mod+f', () => field?.focus(), { when, title: tr('Search in Chat') }));
+    cleanup(keymap.bind('escape', props.onClose, { when }));
+  });
+  effect(() => {
+    const when = keyScope();
+    if (!when || !canMove()) return;
+    cleanup(keymap.bind('mod+g', () => move(1), { when, title: tr('Next match') }));
+    cleanup(keymap.bind('mod+shift+g', () => move(-1), { when, title: tr('Previous match') }));
+  });
 
   const count = () =>
     props.hit
@@ -139,7 +188,10 @@ export function ChatSearchBar(props: {
             </Button>
           </If>
           <Input
+            ref={(ref) => (field = ref)}
             autoFocus
+            onFocus={() => focused.set(true)}
+            onBlur={() => focused.set(false)}
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"

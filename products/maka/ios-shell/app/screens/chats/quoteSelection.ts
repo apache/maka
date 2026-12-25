@@ -18,7 +18,32 @@
  */
 
 import { trimHostWhitespace } from '../../hostText.ts';
+import type { AgentHistoryChunk } from '../../bridge';
 import type { HistoryRow, SideAnchor } from '../../state/chat';
+
+export type SentQuote = NonNullable<AgentHistoryChunk['quotes']>[number];
+
+export function canLocateSentQuote(quote: SentQuote, sessionId: string) {
+  return (
+    (quote.sourceSessionId == null || quote.sourceSessionId === sessionId) &&
+    !!(quote.sourceMessageId || quote.sourceTurnId)
+  );
+}
+
+export function sentQuoteSource(quote: SentQuote, sessionId: string) {
+  if (!canLocateSentQuote(quote, sessionId)) return;
+  const { sourceMessageId, sourceTurnId } = quote;
+  // Combined replies deliberately omit the message ID. Never relax a missing
+  // message match to its turn: the prompt and answer share that turn.
+  return (row: AgentHistoryChunk) =>
+    row.offset === 0 &&
+    row.field === 'body' &&
+    !row.work &&
+    !row.tool &&
+    !row.sourceCitation &&
+    (sourceTurnId == null || row.turnId === sourceTurnId) &&
+    (sourceMessageId == null ? row.role === 'assistant' : row.messageId === sourceMessageId);
+}
 
 export const replySource = (row: HistoryRow) =>
   row.first.role === 'assistant' &&

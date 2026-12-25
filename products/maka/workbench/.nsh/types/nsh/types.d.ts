@@ -380,6 +380,8 @@ export interface ViewStyle extends LayoutStyle {
   visibility?: "visible" | "hidden" | "collapse";
   /** The pointer over the view (pointers and desktops). */
   cursor?: "auto" | "default" | "context-menu" | "alias" | "copy" | "cell" | "pointer" | "text" | "vertical-text" | "wait" | "progress" | "help" | "crosshair" | "move" | "all-scroll" | "grab" | "grabbing" | "not-allowed" | "no-drop" | "zoom-in" | "zoom-out" | "col-resize" | "e-resize" | "w-resize" | "ew-resize" | "row-resize" | "n-resize" | "s-resize" | "ns-resize" | "ne-resize" | "nw-resize" | "se-resize" | "sw-resize" | "nesw-resize" | "nwse-resize" | "none";
+  /** Comma-separated CSS transitions by property group, e.g. `opacity 150ms ease-out, transform 250ms cubic-bezier(0.22, 1, 0.36, 1) 20ms`. Last matching group wins. */
+  transition?: string;
   /** The properties that animate when they change (`"opacity, transform"`, `"all"`, `"colors"`, `"filter"`, `"clip-path"`, `"mask-image"`). */
   transitionProperty?: string;
   /** Milliseconds as a number, or `"150ms"` / `"0.2s"`. */
@@ -510,6 +512,16 @@ export interface ImageStyle extends ViewStyle {
   objectPosition?: string;
   /** CSS's `image-rendering`: `"pixelated"` scales an image's pixels as sharp squares (nearest neighbor), for pixel art and sprite sheets; `"auto"` (the default) smooths them. */
   imageRendering?: "auto" | "pixelated";
+}
+
+/** Per-VM resource limits for a `<PluginSurface>` sandbox. */
+export interface PluginSurfaceLimits {
+  /** QuickJS heap limit, in MiB (default 64, clamped 4..=256). */
+  heapMb?: number;
+  /** QuickJS stack limit, in KiB (default 512, clamped 64..=2048). */
+  stackKb?: number;
+  /** Per-call and load CPU budget, in milliseconds (clamped 10..=5000). */
+  cpuBudgetMs?: number;
 }
 
 /** A position, in points (`nsh_core::geometry::Point`). */
@@ -900,6 +912,8 @@ export interface PanActivation {
   /** Only a finger that goes down within 20 points of this edge of the screen (the
    * window on desktops, the page on the web) starts it, moving away from the edge. */
   edge?: PanEdge;
+  /** iOS only: single finger; inset excludes both view edges, and min/max bound the value (points). */
+  swipeX?: { min: number; max: number; inset: number };
 }
 
 /** The way a finger moves (`PanActivation::direction`): toward the left edge, the right edge, the top or the bottom. */
@@ -1170,12 +1184,18 @@ export interface WebHostProps {
 
 /** The props of `<View>`. */
 export interface ViewHostProps {
+  /** Requests relative pointer lock on this view while `true`. Pressing Escape always releases lock immediately. */
+  pointerLock?: boolean;
   /** The texts in it share one selection, as a browser page's do (`crate::selection`); texts with `selectable={false}` stay out of it, a selectable view inside another is part of the outer one. */
   selectable?: boolean;
   /** The app's items of the system's selection menu (iOS's edit menu, Android's floating text actions, the desktops' secondary-click menu), after the system's own, which stay. Plain items and separators only: submenus, roles, shortcuts and check marks are left out. A chosen item is reported as the root's `EventKind::Menu` with its id, as a menu's; the web shows the browser's menu alone. Empty is unset. */
   selectionMenu?: import("nsh/desktop").MenuItem[];
   /** The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. `anchor` (where the selection started) and `focus` (where it goes now, before `anchor` when the user selected backward) name the `List` item each end is in by its key, with the offset in that item's text, while something is selected and the end is in a list item. `dragging` is `true` while a pointer or selection-handle drag is still extending the selection, then flips to `false` once the drag ends. Only the outermost selectable view of an area reports it. */
   onSelectionChange?: (e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds; anchor?: TextSelectionEndpoint; focus?: TextSelectionEndpoint; dragging: boolean }) => void;
+  /** Pointer lock was acquired or released on this view. Pressing Escape always releases pointer lock immediately. */
+  onPointerLockChange?: (e: { locked: boolean }) => void;
+  /** Relative mouse delta reported while pointer lock is active on this view. */
+  onPointerDelta?: (e: { deltaX: number; deltaY: number }) => void;
 }
 
 /** The props of `<Text>`. */
@@ -1643,7 +1663,7 @@ export interface ShaderFillHostProps {
   frameRate?: number;
   /** The device refused this fill's pipeline. Fires once for the current source. */
   onError?: (e: { message: string }) => void;
-  /** The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`). */
+  /** The first frame for the current source was drawn, or the plugin surface finished loading its source. */
   onReady?: () => void;
 }
 
@@ -1667,6 +1687,26 @@ export interface OverlayHostProps {
   onCancel?: () => void;
   /** The core placed the overlay (again: the anchor moved, the overlay changed size, it went to the other side). */
   onPosition?: (e: OverlayPosition) => void;
+}
+
+/** The props of `<PluginSurface>`. */
+export interface PluginSurfaceHostProps {
+  /** JS source code compiled locally inside the guest sandbox. */
+  source?: string;
+  /** Optional 64-hex SHA-256 digest (optional `sha256:` prefix); when non-empty, verified against `source` and used for local compilation caching. */
+  contentHash?: string;
+  /** Per-VM memory, stack, and CPU time ceilings. */
+  limits?: PluginSurfaceLimits;
+  /** Parent-only media scope resolved by the embedding host for this plugin instance. */
+  mediaScope?: string;
+  /** The plugin surface failed to compile, verify, or execute (including memory or CPU budget exhaustion). */
+  onError?: (e: { message: string }) => void;
+  /** The first frame for the current source was drawn, or the plugin surface finished loading its source. */
+  onReady?: () => void;
+  /** The plugin surface called `SpaceBridge.postMessage(data)`. */
+  onMessage?: (data: unknown) => void;
+  /** The plugin surface called `SpaceBridge.postBinary(bytes)`. */
+  onBinary?: (bytes: Uint8Array) => void;
 }
 
 /** A finger of a touch event (points). */
@@ -1803,6 +1843,10 @@ export interface ViewRef {
   reveal(options?: RevealOptions): void;
   /** Animates the frames this view's change moves in this turn, with `transition` (a phase of `LayoutAnimation.configureNext`: `type`, `duration`, `delay`, `springDamping`, a physical spring's `stiffness` / `damping` / `mass`, `bezier`; easing in and out over 300 ms without one): its own frame and its subtree's, its siblings' and its ancestors' siblings' that it pushes, and the content of those that it resizes. The rest of the turn (a list that updates, live data) changes at once, as it would without it, and a view that gains or loses children does not carry the change into them. Insertions and removals are not animated. A `LayoutAnimation.configureNext` in the same turn animates every frame instead. E.g. a header that collapses over a list that keeps updating. */
   animateLayout(transition?: LayoutAnimationAnimation): void;
+  /** Requests pointer lock on this view so relative mouse deltas are delivered to `onPointerDelta`. Escape always releases lock immediately. */
+  requestPointerLock(): void;
+  /** Releases pointer lock on this view. */
+  exitPointerLock(): void;
 }
 
 /** An `<Input>`'s ref. */
@@ -1873,4 +1917,32 @@ export interface VideoRef extends ViewRef {
 export interface NativeComponentRef extends ViewRef {
   /** Calls command `name` of a registered native component (`nativeComponent` of `nsh`) with `args` (any JSON value). */
   command(name: string, args?: unknown): void;
+}
+
+/** A `<PluginSurface>`'s ref. */
+export interface PluginSurfaceRef extends ViewRef {
+  /** `WebView`: sends `data` to the page (a `message` event on `window`). */
+  postMessage(data: string): void;
+  /** `PluginSurface`: sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding. */
+  postBinary(bytes: Uint8Array): void;
+}
+
+/** A `<PluginSurface>`'s ref. */
+export interface PluginSurfaceRef extends ViewRef {
+  /** Sends a JSON-compatible message to the plugin's `SpaceBridge.onMessage` listeners. */
+  postMessage(data: unknown): void;
+  /** Sends raw binary bytes to the plugin's `SpaceBridge.onBinary` listeners without JSON encoding. */
+  postBinary(bytes: Uint8Array): void;
+}
+
+/** Minimal controlled bridge injected as `globalThis.SpaceBridge` inside a `<PluginSurface>` sandbox. */
+export interface SpaceBridge {
+  /** Sends a JSON-compatible control message to the host `<PluginSurface>`'s `onMessage` callback. */
+  postMessage(data: unknown): void;
+  /** Sends raw binary bytes to the host `<PluginSurface>`'s `onBinary` callback without JSON encoding. */
+  postBinary(bytes: Uint8Array | ArrayBuffer): void;
+  /** Registers a listener for host messages and returns an unsubscribe function. */
+  onMessage(handler: (data: unknown) => void): () => void;
+  /** Registers a listener for host binary frames and returns an unsubscribe function. */
+  onBinary(handler: (bytes: Uint8Array) => void): () => void;
 }

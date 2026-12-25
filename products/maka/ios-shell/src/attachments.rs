@@ -18,17 +18,20 @@
  */
 
 mod document_scan;
+#[cfg(target_os = "ios")]
+mod drag;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick},
+    media::{self, MediaPick, StagedFile, UploadFile},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
     element::{
-        Arg, Instance, JsError, JsIn, Later, PropError, Registry, System, TsTypes, blocking,
+        Arg, Callback, Instance, JsError, JsIn, JsKind, Later, NodeRef, PropError, Registry,
+        System, TsTypes, blocking,
     },
 };
 use nsh_extra::share::{self, ShareRequest};
@@ -67,6 +70,79 @@ impl Arg for PickedBlob {
 impl AsRef<[u8]> for PickedBlob {
     fn as_ref(&self) -> &[u8] {
         self.0.bytes()
+    }
+}
+
+enum UploadSource {
+    Blob(PickedBlob),
+    File(Arc<StagedFile>, usize),
+}
+
+impl Arg for UploadSource {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("string | {}", <Instance<UploadFile> as Arg>::ts_type(types))
+    }
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if matches!(value.kind(), JsKind::String) {
+            return PickedBlob::from_js(value).map(Self::Blob);
+        }
+        let instance = Instance::<UploadFile>::from_js(value)?;
+        if instance.is_disposed() {
+            return Err(PropError("Disposed attachment".into()));
+        }
+        let (file, size) = instance.with(UploadFile::snapshot);
+        Ok(Self::File(file, size))
+    }
+}
+
+impl UploadSource {
+    fn prepare(self, cancelled: impl Fn() -> bool) -> Result<(String, usize, ReadResource), Value> {
+        use std::io::{Read, Seek};
+        let mut digest = Sha256::new();
+        let mut update = |part: &[u8]| {
+            if cancelled() {
+                return Err(status("not_submitted"));
+            }
+            digest.update(part);
+            Ok(())
+        };
+        let (size, resource) = match self {
+            Self::Blob(blob) => {
+                let bytes = blob.as_ref();
+                if bytes.len() > MAX_BYTES {
+                    return Err(status("too_large"));
+                }
+                for part in bytes.chunks(64 * 1024) {
+                    update(part)?;
+                }
+                (bytes.len(), ReadResource::binary(Bytes::from_owner(blob)))
+            }
+            Self::File(snapshot, size) => {
+                let failed = |err: std::io::Error| {
+                    log::warn!("read staged attachment: {err}");
+                    status("not_submitted")
+                };
+                let mut file = snapshot.open().map_err(failed)?;
+                let mut buffer = vec![0; 64 * 1024];
+                let mut remaining = size;
+                while remaining > 0 {
+                    let len = buffer.len().min(remaining);
+                    file.read_exact(&mut buffer[..len]).map_err(failed)?;
+                    update(&buffer[..len])?;
+                    remaining -= len;
+                }
+                if file.read(&mut [0]).map_err(failed)? != 0 {
+                    return Err(status("not_submitted"));
+                }
+                file.rewind().map_err(failed)?;
+                (size, ReadResource::file(file, size))
+            }
+        };
+        Ok((
+            format!("sha256:{}", hex::encode(digest.finalize())),
+            size,
+            resource,
+        ))
     }
 }
 
@@ -115,7 +191,7 @@ impl Drop for UploadAttempt {
 
 #[nsh_core::element::class]
 struct DocumentPreview {
-    name: String,
+    item: media::PreviewItem,
     cancel: CancellationToken,
 }
 
@@ -127,10 +203,10 @@ impl Drop for DocumentPreview {
 
 #[nsh_core::element::class]
 impl DocumentPreview {
-    pub fn present(&self, blob: PickedBlob) -> Later<()> {
+    pub fn present(&self, blob: PickedBlob) -> Later<media::PreviewResult> {
         Later::new(media::preview_document(
             blob.0,
-            self.name.clone(),
+            self.item.clone(),
             self.cancel.clone(),
         ))
     }
@@ -172,13 +248,59 @@ struct UploadRequest {
     generation: u64,
     session: String,
     name: String,
-    blob: PickedBlob,
+    source: UploadSource,
 }
 
 #[nsh_core::element::class]
 impl IosAttachments {
+    pub fn reference_drag(
+        &self,
+        node: NodeRef,
+        scope: String,
+        key: String,
+        event: Option<Callback<String>>,
+    ) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        {
+            Later::new(drag::reference(node, scope, key, event))
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = (node, scope, key, event);
+            Later::new(ready(Ok::<_, JsError>(())))
+        }
+    }
+
+    pub fn image_drag(&self, node: NodeRef, blob: PickedBlob) -> Later<()> {
+        #[cfg(target_os = "ios")]
+        {
+            Later::new(drag::image(node, blob.0))
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let _ = (node, blob);
+            Later::new(ready(Ok::<_, JsError>(())))
+        }
+    }
+
     pub fn pick_media(&self, camera: bool, limit: u32) -> Later<Vec<Instance<MediaPick>>> {
         Later::new(media::pick(camera, limit))
+    }
+
+    pub fn pick_files(
+        &self,
+        sys: System,
+        limit: u32,
+        inline_bytes: usize,
+    ) -> Result<Later<media::PickedFiles>, JsError> {
+        if !sys.access.allows_picker() {
+            return Err(JsError::access_denied(
+                "Picker is not granted",
+                "picker",
+                "",
+            ));
+        }
+        Ok(Later::new(media::pick_files(limit, inline_bytes)))
     }
 
     pub fn document_preview(
@@ -187,13 +309,60 @@ impl IosAttachments {
         name: String,
     ) -> Option<Instance<DocumentPreview>> {
         Some(Instance::new(DocumentPreview {
-            name: media::document_name(&mime_type, &name)?,
+            item: match mime_type.as_str() {
+                "image/jpeg" => media::PreviewItem::Markup("Image.jpg"),
+                "image/png" => media::PreviewItem::Markup("Image.png"),
+                _ => media::PreviewItem::Document(media::document_name(&mime_type, &name)?),
+            },
             cancel: CancellationToken::new(),
         }))
     }
 
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
+    }
+
+    pub fn scan_text_available(&self, sys: System) -> Later<bool> {
+        if !sys.access.allows_picker() {
+            return Later::new(ready(Ok::<_, JsError>(false)));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Later::new(ready(Ok::<_, JsError>(false)))
+        }
+
+        #[cfg(target_os = "ios")]
+        Later::new(async {
+            nsh_core::element::run_on_main_thread(|| {
+                let view = objc2_ui_kit::UITextView::new(objc2::MainThreadMarker::new().unwrap());
+                // SAFETY: iOS 15 standard edit action, with no sender.
+                unsafe {
+                    view.canPerformAction_withSender(objc2::sel!(captureTextFromCamera:), None)
+                }
+            })
+            .await
+            .map_err(|err| JsError::Error(err.to_string()))
+        })
+    }
+
+    pub fn live_text(&self, image: nsh_core::element::NodeRef) {
+        #[cfg(target_os = "ios")]
+        drop(nsh_core::element::run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_ui_kit::UIView;
+
+            unsafe extern "C" {
+                fn maka_live_text(view: &UIView);
+            }
+
+            let mtm = MainThreadMarker::new().expect("NSH iOS main thread");
+            if let Some(view) = nsh_platform_ios::native_view(mtm, image.0) {
+                // SAFETY: Swift borrows this retained view on the main thread.
+                unsafe { maka_live_text(&view) };
+            }
+        }));
+        #[cfg(not(target_os = "ios"))]
+        let _ = image;
     }
 
     pub fn scan_available(&self, sys: System) -> Later<bool> {
@@ -236,7 +405,7 @@ impl IosAttachments {
         session_id: String,
         attempt_id: String,
         name: String,
-        blob: PickedBlob,
+        source: UploadSource,
     ) -> Later<Value> {
         let Some(host) = self.host.clone() else {
             return Later::new(ready(Err("attachment Host is unavailable")));
@@ -269,7 +438,7 @@ impl IosAttachments {
                 generation,
                 session: session_id,
                 name,
-                blob,
+                source,
             },
         ));
         Later::new(async move { task.await.map_err(|err| err.to_string())? })
@@ -361,7 +530,7 @@ async fn upload(
         generation,
         session,
         name,
-        blob,
+        source,
     } = request;
     let cancelled = || status("cancelled");
     let Some(connection) = host.connection(&root, generation).await else {
@@ -379,29 +548,17 @@ async fn upload(
     let hash_cancel = cancel.clone();
     let hash_retired = retired.clone();
     let hashed = tokio::task::spawn_blocking(move || {
-        let bytes = blob.as_ref();
-        if bytes.len() > MAX_BYTES {
-            return Err(status("too_large"));
-        }
-        let mut digest = Sha256::new();
-        for part in bytes.chunks(64 * 1024) {
-            if hash_cancel.is_cancelled() || hash_retired.is_cancelled() {
-                return Err(status("not_submitted"));
-            }
-            digest.update(part);
-        }
-        let digest = format!("sha256:{}", hex::encode(digest.finalize()));
-        Ok((digest, Bytes::from_owner(blob)))
+        source.prepare(|| hash_cancel.is_cancelled() || hash_retired.is_cancelled())
     });
     let prepare = async {
-        let (digest, bytes) = match hashed.await.map_err(|err| err.to_string())? {
+        let (digest, size, resource) = match hashed.await.map_err(|err| err.to_string())? {
             Ok(hashed) => hashed,
             Err(outcome) => return Ok(Err(outcome)),
         };
         let input = json!({
-            "sessionId": session, "name": name, "bytes": bytes.len(), "digest": digest,
+            "sessionId": session, "name": name, "bytes": size, "digest": digest,
         });
-        let resources = Attachments::from([("file".into(), ReadResource::binary(bytes))]);
+        let resources = Attachments::from([("file".into(), resource)]);
         Ok(connection
             .calls()
             .prepare_mutation("agent", "uploadAttachment", input, resources)

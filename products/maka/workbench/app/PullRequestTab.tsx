@@ -19,13 +19,15 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Input, Popover, TextView } from 'nsh/base';
+import { Input, Popover, Tab, Tabs, TextView } from 'nsh/base';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { LoadingState } from './Loading';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';
 import { tr } from './locale';
+import { messageDateTime } from './localDayClock';
+import { pullRequestActivity } from './pullRequestActivity';
 import { settingsValue } from './settingsOperations';
 import {
   formatPrKey,
@@ -50,12 +52,14 @@ import {
   codeTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   PILL,
+  interactiveTransition,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -69,10 +73,19 @@ import {
 } from './ui';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
-function formatShortDate(iso: string): string {
-  if (!iso) return '';
-  const idx = iso.indexOf('T');
-  return idx > 0 ? iso.slice(0, idx) : iso;
+function reviewStatus(state: string) {
+  switch (state.toUpperCase()) {
+    case 'APPROVED':
+      return { label: tr('Approved'), color: C.success };
+    case 'CHANGES_REQUESTED':
+      return { label: tr('Changes requested'), color: C.danger };
+    case 'COMMENTED':
+      return { label: tr('Commented'), color: C.secondary };
+    case 'DISMISSED':
+      return { label: tr('Review dismissed'), color: C.muted };
+    default:
+      return { label: state || tr('Review'), color: C.secondary };
+  }
 }
 
 export function PullRequestTab(props: {
@@ -178,63 +191,7 @@ export function PullRequestTab(props: {
     return key ? props.reviewStore.prDrafts(props.sessionId, key) : [];
   });
 
-  const reviewers = computed(() => {
-    const d = detail();
-    if (!d) return [];
-    const authors = new Set<string>();
-    for (const thread of d.threads) {
-      for (const c of thread.comments) {
-        if (c.author && c.author !== d.author) authors.add(c.author);
-      }
-    }
-    for (const c of d.issueComments) {
-      if (c.author && c.author !== d.author) authors.add(c.author);
-    }
-    return [...authors];
-  });
-
-  const activityItems = computed(() => {
-    const d = detail();
-    if (!d) return [];
-    type Item =
-      | { kind: 'issue-comment'; id: string; createdAt: string; author: string; body: string }
-      | {
-          kind: 'thread';
-          id: string;
-          createdAt: string;
-          author: string;
-          path: string;
-          line: number | null;
-          body: string;
-          replyCount: number;
-        };
-    const items: Item[] = [];
-    for (const ic of d.issueComments) {
-      items.push({
-        kind: 'issue-comment',
-        id: `ic:${ic.id}`,
-        createdAt: ic.createdAt,
-        author: ic.author,
-        body: ic.body,
-      });
-    }
-    for (const thread of d.threads) {
-      const first = thread.comments[0];
-      if (!first) continue;
-      items.push({
-        kind: 'thread',
-        id: `th:${thread.id}`,
-        createdAt: first.createdAt,
-        author: first.author,
-        path: thread.path,
-        line: thread.line,
-        body: first.body,
-        replyCount: Math.max(0, thread.comments.length - 1),
-      });
-    }
-    items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    return items;
-  });
+  const activity = computed(() => pullRequestActivity(detail()));
 
   const submitReview = async () => {
     const d = detail();
@@ -420,12 +377,17 @@ export function PullRequestTab(props: {
           gap: 8,
         }}
       >
-        <View
-          role="tablist"
+        <Tabs
+          orientation="horizontal"
+          indicatorStyle={{
+            top: 0,
+            bottom: 0,
+            borderRadius: radius(8),
+            backgroundColor: stateLayer('selected'),
+          }}
           style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flex: 1 }}
         >
-          <Button
-            role="tab"
+          <Tab
             accessibilityLabel={tr('Summary')}
             selected={subTab() === 'summary'}
             onPress={() => subTab.set('summary')}
@@ -433,12 +395,13 @@ export function PullRequestTab(props: {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: subTab() === 'summary' ? stateLayer('selected') : 'transparent',
+              ...interactiveTransition(),
+              backgroundColor: 'transparent',
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={subTab() === 'summary' ? undefined : quietHoverStyle()}
+            activeStyle={subTab() === 'summary' ? undefined : quietActiveStyle()}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Text
               style={{
@@ -449,10 +412,9 @@ export function PullRequestTab(props: {
             >
               {tr('Summary')}
             </Text>
-          </Button>
+          </Tab>
 
-          <Button
-            role="tab"
+          <Tab
             accessibilityLabel={tr('Changes')}
             selected={subTab() === 'changes'}
             onPress={() => subTab.set('changes')}
@@ -460,14 +422,15 @@ export function PullRequestTab(props: {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: subTab() === 'changes' ? stateLayer('selected') : 'transparent',
+              ...interactiveTransition(),
+              backgroundColor: 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={subTab() === 'changes' ? undefined : quietHoverStyle()}
+            activeStyle={subTab() === 'changes' ? undefined : quietActiveStyle()}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Text
               style={{
@@ -500,8 +463,8 @@ export function PullRequestTab(props: {
                 </Text>
               </View>
             </If>
-          </Button>
-        </View>
+          </Tab>
+        </Tabs>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           {/* Submit Review Popover */}
@@ -513,6 +476,7 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
+              {...dropdownMotionProps('bottom', 'end')}
               popupStyle={{ ...floatingStyle(), width: 320, padding: 12, gap: 12 }}
               trigger={
                 <Button
@@ -665,6 +629,7 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
+              {...dropdownMotionProps('bottom', 'end')}
               popupStyle={{ ...floatingStyle(), width: 280, padding: 12, gap: 8 }}
               trigger={
                 <Button
@@ -991,10 +956,45 @@ export function PullRequestTab(props: {
                       </Text>
                     </View>
 
-                    <Each of={activityItems()} key={(item) => item.id}>
+                    <Each of={activity().items} key={(item) => item.id}>
                       {(item) => {
                         const entry = item();
-                        if (entry.kind === 'issue-comment') {
+                        const date = () => {
+                          const at = item().at;
+                          return at === null ? '' : messageDateTime(at);
+                        };
+                        if (entry.kind === 'merge') {
+                          const mergeLabel = () => {
+                            const author = item().author;
+                            return author
+                              ? tr('{author} merged this pull request', { author })
+                              : tr('Merged');
+                          };
+                          return (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: 8,
+                              }}
+                            >
+                              <Icon name="gitCommit" size={14} color={C.accentText} />
+                              <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                                {mergeLabel()}
+                              </Text>
+                              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                                {date()}
+                              </Text>
+                            </View>
+                          );
+                        }
+                        if (entry.kind !== 'thread') {
+                          const comment = () => item() as typeof entry;
+                          const status = computed(() => {
+                            const current = comment();
+                            return current.kind === 'review' ? reviewStatus(current.state) : null;
+                          });
                           return (
                             <View
                               style={{
@@ -1003,49 +1003,63 @@ export function PullRequestTab(props: {
                                 gap: 8,
                               }}
                             >
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  flexWrap: 'wrap',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                }}
+                              >
                                 <Icon name="user" size={13} color={C.secondary} />
                                 <Text
                                   style={{
                                     ...menuDetailTextStyle,
                                     fontWeight: fontWeights.medium,
                                     color: C.text,
-                                    flex: 1,
                                   }}
                                 >
-                                  {entry.author}
+                                  {comment().author}
                                 </Text>
+                                <If when={status() !== null}>
+                                  <Text style={{ ...menuDetailTextStyle, color: status()!.color }}>
+                                    {status()!.label}
+                                  </Text>
+                                </If>
                                 <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                                  {formatShortDate(entry.createdAt)}
+                                  {date()}
                                 </Text>
                               </View>
-                              <TextView
-                                selectable
-                                markdown={entry.body}
-                                contextMenu={textViewLinkContextMenu({ canOpen: false })}
-                                onContextMenuSelect={(event) =>
-                                  handleTextViewLinkContextMenuSelect(event)
-                                }
-                                styles={{
-                                  root: { ...bodyTextStyle, color: C.text },
-                                  paragraph: bodyTextStyle,
-                                  blockquote: { borderLeftColor: C.line, color: C.secondary },
-                                  link: { color: C.accentText },
-                                  code: {
-                                    color: C.text,
-                                    backgroundColor: C.card,
-                                    borderRadius: radius(4),
-                                  },
-                                }}
-                              />
+                              <If when={Boolean(comment().body.trim())}>
+                                <TextView
+                                  selectable
+                                  markdown={comment().body}
+                                  contextMenu={textViewLinkContextMenu({ canOpen: false })}
+                                  onContextMenuSelect={(event) =>
+                                    handleTextViewLinkContextMenuSelect(event)
+                                  }
+                                  styles={{
+                                    root: { ...bodyTextStyle, color: C.text },
+                                    paragraph: bodyTextStyle,
+                                    blockquote: { borderLeftColor: C.line, color: C.secondary },
+                                    link: { color: C.accentText },
+                                    code: {
+                                      color: C.text,
+                                      backgroundColor: C.card,
+                                      borderRadius: radius(4),
+                                    },
+                                  }}
+                                />
+                              </If>
                             </View>
                           );
                         }
+                        const thread = () => item() as typeof entry;
                         return (
                           <Button
-                            accessibilityLabel={entry.path}
+                            accessibilityLabel={thread().path}
                             onPress={() => {
-                              focusFilePath.set(entry.path);
+                              focusFilePath.set(thread().path);
                               subTab.set('changes');
                             }}
                             style={{
@@ -1067,7 +1081,7 @@ export function PullRequestTab(props: {
                                   color: C.text,
                                 }}
                               >
-                                {entry.author}
+                                {thread().author}
                               </Text>
                               <Text
                                 style={[
@@ -1081,7 +1095,7 @@ export function PullRequestTab(props: {
                                   { numberOfLines: 1 },
                                 ]}
                               >
-                                {`${entry.path}${entry.line ? `:${entry.line}` : ''}`}
+                                {`${thread().path}${thread().line ? `:${thread().line}` : ''}`}
                               </Text>
                               <Icon name="arrow" size={12} color={C.muted} />
                             </View>
@@ -1091,7 +1105,7 @@ export function PullRequestTab(props: {
                                 { numberOfLines: 3 },
                               ]}
                             >
-                              {entry.body}
+                              {thread().body}
                             </Text>
                           </Button>
                         );
@@ -1164,9 +1178,9 @@ export function PullRequestTab(props: {
                   <View style={{ width: 184, flexShrink: 0, gap: 16 }}>
                     <View style={{ gap: 4 }}>
                       <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                        {reviewers().length === 0 ? tr('No reviewers') : 'Reviewers'}
+                        {activity().reviewers.length === 0 ? tr('No reviewers') : tr('Reviewers')}
                       </Text>
-                      <Each of={reviewers()} key={(login) => login}>
+                      <Each of={activity().reviewers} key={(login) => login}>
                         {(login) => (
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                             <Icon name="user" size={12} color={C.secondary} />

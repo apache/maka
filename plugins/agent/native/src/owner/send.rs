@@ -384,11 +384,14 @@ impl Owner {
         if selection.is_none()
             && let Some(caller) = parent.identity.agent()
         {
-            selection = self
-                .return_route(caller)
-                .await
-                .ok()
-                .map(|route| route.backend.preference());
+            selection = if caller.is_automation() {
+                self.automation_backend(&caller.session_id).await?
+            } else {
+                self.return_route(caller)
+                    .await
+                    .ok()
+                    .map(|route| route.backend.preference())
+            };
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
         let (model, executor, input_modalities) = match selection {
@@ -438,10 +441,8 @@ impl Owner {
         let running_external_cli = executor
             .as_ref()
             .is_some_and(|executor| is_external_selection(&executor.selection));
-        if !running_external_cli
-            && let Some(native_access) = mcp_configuration.native_access_before_external
-        {
-            mcp_configuration.permissions.access = native_access;
+        if !running_external_cli {
+            Owner::apply_native_access(&mut mcp_configuration);
         }
         let mcp_floor = self
             .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
@@ -521,35 +522,30 @@ impl Owner {
         } else {
             None
         };
-        let prompt_tools: Option<Vec<String>> = allowed_tools.as_ref().map(|tools| {
-            if automatic_memory_epoch.is_some() {
-                tools.clone()
-            } else {
-                let excluded: Vec<&str> = self.memory_extraction_tool_names().collect();
-                tools
-                    .iter()
-                    .filter(|name| !excluded.contains(&name.as_str()))
-                    .cloned()
-                    .collect()
-            }
-        });
+        let core = if is_bot {
+            bot::bot_prompt(
+                language,
+                allowed_tools.as_deref().unwrap_or_default(),
+                input_modalities,
+            )
+        } else {
+            bot::ordinary_prompt(
+                language,
+                &self.settings,
+                allowed_tools.as_deref(),
+                self.settings.bot && self.inherits_bot_history(id).await?,
+            )
+        };
         let behavior = self
-            .bot_behavior(
-                id,
-                self.capture_behavior(
-                    (!host_bridge).then_some(&session.configuration.workspace),
-                    Some(&session.configuration.workspace),
-                    &snapshot,
-                    language,
-                    session.configuration.applied_role.as_ref(),
-                    session.configuration.system_prompt.as_deref(),
-                    advertise_roles,
-                )
-                .await?,
+            .capture_behavior(
+                core,
+                (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
                 &snapshot,
                 language,
-                prompt_tools.as_deref(),
-                input_modalities,
+                session.configuration.applied_role.as_ref(),
+                session.configuration.system_prompt.as_deref(),
+                advertise_roles,
             )
             .await?;
         let memory = match pinned {
@@ -618,6 +614,15 @@ impl Owner {
             .await
             .map_err(|error| error.to_string())?
         {
+            if input.on_complete.is_some()
+                && parent
+                    .identity
+                    .agent()
+                    .is_some_and(|source| source.is_automation())
+            {
+                self.completion_request(parent, &input.session_id, input.on_complete)
+                    .await?;
+            }
             return self.send_room(input, operation, parent).await;
         }
         if !input.mentions.is_empty() || input.reply_to.is_some() {
@@ -739,7 +744,11 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = if matches!(origin, Some(MessageOrigin::Room { .. })) && self.bot.is(&id) {
+        let delivery = if matches!(
+            origin,
+            Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
+        ) && self.bot.is(&id)
+        {
             SendDelivery::Queue
         } else {
             delivery.unwrap_or(SendDelivery::Steer)

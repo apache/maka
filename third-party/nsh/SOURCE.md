@@ -95,7 +95,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   (#7297) unless the list starts with a system font. Upstream keeps only the
   first family. Preserve this distinction in theme import tests, including
   the numeric `font-weight-*` test added in the 0.9 sync.
-- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
+- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Line reveals use the viewport between the top and bottom insets. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
   The iOS shell also reuses the Rust audio session and interruption observers for explicit Host dictation without invoking Speech recognition.
   Its iOS backend rejects recognizers without on-device support, requires
@@ -105,13 +105,25 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   changes or engine reconfiguration; teardown runs off the notification queue.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
+- **iOS context menus:** Custom previews report when UIKit requests and releases them. Changing `previewRevision` refreshes the presented snapshot without moving the source view.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
+- **iOS bounded row pans:** `panActivation.swipeX` opts a native pan into single-touch recognition, view-local edge exclusion and clamped horizontal values with immediate reversal. The gate and pan check event-wide touches on start and move; the root tracker interrupts an existing swipe even when its stationary finger is on a different row. The gate leaves rejected touches to scrolling. Other platforms and ordinary pans retain their existing behavior.
+- **iOS pan activation:** Non-edge horizontal pans and their responder gates
+  yield touches on selection handles and horizontally scrollable descendants.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
+  Titled keymap bindings expose discoverable UIKit Command shortcuts. The
+  active keymap resolves both menu items and dispatch against editor focus.
+  Programmatic Input selection leaves marked text and its caret alone, just
+  like insertion. Multiline replacements use UIKit’s own undo manager.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
+- **iOS file intake:** Picker, paste and drop reads share a resident byte budget
+  with scans, encoded photos and movies. PastedFile shares ImageData with JS
+  rather than copying bytes. The picker rejects incomplete selections and
+  reports excess file counts with `PICK_LIMIT` instead of truncating them.
 - **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
   `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
   NSH's picker limits and existing `FileContents` event instead of making
@@ -241,6 +253,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   above the bar or safe bottom. `tabBarHidden` hides both without unmounting
   the accessory. Moving its content out of the hidden layout wrapper keeps
   dialog zoom sources visible. `hasLiquidGlass` reports native material support.
+- **TextView code zoom:** With `codeBlockZoom`, each built-in code block registers
+  an opaque shared element key returned as `zoomSource` on its actions.
+  Mounted blocks track changes to the opt-in. UIKit page zoom providers
+  only return visible views inside the transition's source controller.
 - **iOS dialog zoom:** Dialogs accept the page `ios.zoomTransition`
   shared key. Sheets request zoom with UIKit's own detent and dismissal
   gestures. A matching full-screen dialog element aligns the fitted picture with the
@@ -267,6 +283,26 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   size, within the same bounds, without another download or app load event.
   Natural-size decodes keep Canvas crop coordinates intact when the raster
   fits the byte budget, even past the view-sized long-edge limit.
+- **Isolated `<PluginSurface>` sub-surfaces:** `nsh-core`, `nsh-js`,
+  `nsh-engine`, `nsh-platform-macos`, `nsh-platform-windows`, and `nsh-testing`
+  provide a first-class `<PluginSurface>` element that verifies optional
+  SHA-256 `contentHash` and compiles untrusted JS source on the child engine
+  thread into a bounded, content-addressed process-local bytecode cache (never
+  loading external bytecode), then executes it inside a dedicated sandboxed
+  QuickJS VM with enforced heap/stack/CPU limits, physically stripped
+  host/system modules and globals, and a frozen `SpaceBridge` primitive
+  (`postMessage`, `postBinary`, `onMessage`, `onBinary`) supporting zero-JSON
+  `Uint8Array` binary framing with bounded pre-copy validation and microtask
+  draining (`run_jobs`). Detaching (`Remove`) stops the child VM immediately
+  without waiting for JS GC, re-inserting (`Insert`) restarts cleanly from
+  retained props, and child `env.window` tracks each surface's own laid-out
+  bounds. On Windows the plugin renders into a DirectComposition portal
+  in host paint order. A message-only HWND receives engine and frame wakeups.
+  The displaying window routes pointer, keyboard, and IME input through NSH.
+  `nsh-platform-ios` `SurfaceOptions::ui_sets` / `AppOptions::ui_sets`
+  allow selecting per-surface native registries so guest surfaces never
+  inherit host-private modules, and `nsh-platform-web` / `nsh-platform-android`
+  keep event and JNI batch encodings aligned.
 
 ## Maintenance and verification
 

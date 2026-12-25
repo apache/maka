@@ -2177,6 +2177,10 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::PointerLock(locked) => {
+                self.commands
+                    .push((id, crate::Command::SetPointerLock(locked)));
+            }
             Prop::KeyCapture(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.key_capture != value {
@@ -2422,6 +2426,9 @@ impl<M: TextEngine> Core<M> {
                     && state.closing != closing
                 {
                     state.closing = closing;
+                    if state.beyond_root {
+                        self.mark(key, dirty::VIEW_PROPS);
+                    }
                     if self.nodes[key as usize]
                         .events
                         .contains(EventKind::PressOutside)

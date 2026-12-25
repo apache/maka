@@ -29,7 +29,7 @@ import {
   windowSize,
 } from 'nsh';
 import { NavPage } from 'nsh/base';
-import { AppSettings, hasLiquidGlass } from 'nsh/mobile';
+import { AppSettings } from 'nsh/mobile';
 import { CodeScanner } from '../../CodeScanner';
 import {
   parseServerInviteLink,
@@ -47,7 +47,7 @@ import {
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { Button, ActionButton, Icon, ScreenHeader } from '../../ui';
-import { glassSurfaceStyle } from '../../ui/Glass';
+import { glassSurfaceStyle, useLiquidGlass } from '../../ui/Glass';
 
 type ScannerState = 'initializing' | 'ready' | 'denied' | 'restricted' | 'unavailable' | 'error';
 
@@ -460,7 +460,7 @@ export function ScanScreen(props: {
 }
 
 function scannerGlassStyle(radius: number, interactive = false) {
-  if (hasLiquidGlass) return glassSurfaceStyle(radius, { interactive });
+  if (useLiquidGlass()) return glassSurfaceStyle(radius, { interactive });
   return {
     ...glassSurfaceStyle(radius, { interactive }),
     backgroundColor: token('scanner-glass-bg'),
@@ -481,11 +481,11 @@ function ScannerButton(props: {
       accessibilityState={{ pressed: props.selected }}
       onPress={props.onPress}
       activeStyle={
-        hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+        useLiquidGlass() ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
       }
       style={{
         ...scannerGlassStyle(22, true),
-        ...(!hasLiquidGlass && props.selected && { backgroundColor: token('glass-action-bg') }),
+        ...(!useLiquidGlass() && props.selected && { backgroundColor: token('glass-action-bg') }),
         minHeight: spacing.rowMinHeight,
         minWidth: spacing.rowMinHeight,
         paddingHorizontal: props.showLabel ? 16 : 0,

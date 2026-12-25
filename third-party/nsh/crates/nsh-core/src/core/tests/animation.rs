@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn inline_duration_does_not_reactivate_motion_reduce_transition_none() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "transition-colors motion-reduce:transition-none");
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[("transitionDuration", StyleValue::Number(200.0))],
+        )],
+    );
+    for reduced in [false, true, false] {
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: reduced,
+            ..Default::default()
+        });
+        let style = view_style_of(&c.commit().unwrap(), 2).unwrap();
+        let track = style.transition.unwrap();
+        assert_eq!(track.duration, 200.0);
+        if reduced {
+            assert_eq!(track.properties.0, 0);
+            assert!(style.transitions().next().is_none());
+        } else {
+            assert_eq!(track.properties.0, crate::TransitionProps::COLORS);
+        }
+    }
+}
+
+#[test]
+fn changing_motion_preference_updates_mounted_tracks_and_loading_feedback() {
+    use crate::{Keyframes, TransitionProps as P};
+    let mut c = core();
+    view_with_classes(
+        &mut c,
+        2,
+        "[transition:transform_250ms,opacity_150ms] animate-spin",
+    );
+    view_with_classes(
+        &mut c,
+        3,
+        "transition-colors motion-reduce:transition-none animate-ping",
+    );
+    c.commit().unwrap();
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        reduce_motion: true,
+        ..Default::default()
+    });
+    let batch = c.commit().unwrap();
+    let spinner = view_style_of(&batch, 2).unwrap();
+    assert_eq!(spinner.animation.unwrap().keyframes, Keyframes::Pulse);
+    assert!(spinner.transitions().any(|t| t.properties.has(P::OPACITY)));
+    assert!(
+        !spinner
+            .transitions()
+            .any(|t| t.properties.has(P::TRANSFORM))
+    );
+    let quiet = view_style_of(&batch, 3).unwrap();
+    assert!(quiet.animation.is_none() && quiet.transitions().next().is_none());
+    c.set_class_environment(Default::default());
+    let normal = view_style_of(&c.commit().unwrap(), 2).unwrap();
+    assert_eq!(normal.animation.unwrap().keyframes, Keyframes::Spin);
+    assert!(normal.transitions().any(|t| t.properties.has(P::TRANSFORM)));
+}
+
+#[test]
 fn follow_end_animated_animates_a_large_step_of_the_end() {
     // A chart appears in the last row: 300 pt at once.
     let (mut c, last) = list_following_its_end(true);

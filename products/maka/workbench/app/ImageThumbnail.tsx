@@ -24,8 +24,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
-  stateLayer,
   textTooltip,
+  tooltipMotionProps,
 } from './ui';
 import { Tooltip } from 'nsh/base';
 import { createText } from './text';
@@ -152,6 +152,7 @@ export function ImageThumbnail(props: {
           props.mini ? (
             <Tooltip
               disabled={!size() && !error()}
+              {...tooltipMotionProps()}
               style={{
                 ...richTooltipStyle(),
                 padding: 4,
@@ -192,8 +193,8 @@ export function ImageThumbnail(props: {
                 flexShrink: 0,
                 backgroundColor: C.surface,
                 borderWidth: lineWidth(),
-                borderColor: C.line,
-                borderRadius: props.mini && !props.box ? radius(4) : radius(8),
+                borderColor: C.lineSoft,
+                borderRadius: props.mini && !props.box ? radius(4) : radius(10),
                 overflow: 'hidden',
               }
             : {

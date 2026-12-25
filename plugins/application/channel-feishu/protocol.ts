@@ -1438,16 +1438,18 @@ export class BoundedDedupCache {
   private readonly seen = new Set<string>();
   constructor(private readonly maxEntries = 1024) {}
 
-  hasOrAdd(key: string): boolean {
-    if (!key) return false;
-    if (this.seen.has(key)) return true;
+  has(key: string): boolean {
+    return this.seen.has(key);
+  }
+
+  add(key: string): void {
+    if (!key) return;
     this.seen.add(key);
     while (this.seen.size > this.maxEntries) {
       const oldest = this.seen.values().next().value;
       if (oldest === undefined) break;
       this.seen.delete(oldest);
     }
-    return false;
   }
 
   clear(): void {

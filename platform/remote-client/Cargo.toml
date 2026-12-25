@@ -36,7 +36,7 @@ maka-remote-pairing.workspace = true
 maka-remote-transport = { workspace = true, features = ["server-api-client"] }
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true

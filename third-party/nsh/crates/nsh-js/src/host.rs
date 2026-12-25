@@ -165,7 +165,7 @@ pub struct Host {
 }
 
 /// How a VM is set up.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HostOptions {
     /// Resource limits.
     pub limits: Limits,
@@ -184,6 +184,22 @@ pub struct HostOptions {
     /// resolve against: the page's on the web. `None` (native hosts):
     /// they are invalid, as there is no document they belong to.
     pub base_url: Option<String>,
+    /// When set, runs this VM as a physically isolated `<PluginSurface>`
+    /// sandbox: forces hardening and non-zero limits, strips privileged
+    /// host/system modules and globals, and injects frozen `SpaceBridge`.
+    pub space_bridge: Option<Arc<dyn nsh_core::space_bridge::SpaceBridgeSink>>,
+}
+
+impl std::fmt::Debug for HostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostOptions")
+            .field("limits", &self.limits)
+            .field("harden", &self.harden)
+            .field("ui_sets", &self.ui_sets.len())
+            .field("base_url", &self.base_url)
+            .field("space_bridge", &self.space_bridge.is_some())
+            .finish()
+    }
 }
 
 impl Host {
@@ -196,7 +212,35 @@ impl Host {
     /// Creates a runtime set up by `options` and installs `console`, timers
     /// and the op bridge.
     pub fn with_options(options: HostOptions) -> Result<Host, JsError> {
-        let limits = options.limits;
+        let sandboxed = options.space_bridge.is_some();
+        let limits = if sandboxed {
+            let defaults = nsh_core::space_bridge::PluginSurfaceLimits::default().to_limits();
+            Limits {
+                memory_bytes: if options.limits.memory_bytes == 0 {
+                    defaults.memory_bytes
+                } else {
+                    options.limits.memory_bytes
+                },
+                stack_bytes: if options.limits.stack_bytes == 0 {
+                    defaults.stack_bytes
+                } else {
+                    options.limits.stack_bytes
+                },
+                load_budget: if options.limits.load_budget == Duration::MAX {
+                    defaults.load_budget
+                } else {
+                    options.limits.load_budget
+                },
+                call_budget: if options.limits.call_budget == Duration::MAX {
+                    defaults.call_budget
+                } else {
+                    options.limits.call_budget
+                },
+                ..options.limits
+            }
+        } else {
+            options.limits
+        };
         // The allocator enforces the heap limit (`set_memory_limit` does
         // nothing with one) and tells when it was reached.
         let (allocator, exhausted, heap_bytes) = sandbox::HeapAllocator::new(limits.memory_bytes);
@@ -251,16 +295,27 @@ impl Host {
                     host.shared.clone(),
                     &options.ui_sets,
                     options.posts.clone(),
+                    sandboxed,
                 )?;
                 web::web(cx.as_raw().as_ptr()).base_url = options
                     .base_url
                     .as_deref()
                     .and_then(|u| url::Url::parse(u).ok());
-                install(&cx, &host.shared)?;
-                crate::standard::install(&cx)?;
+                install(&cx, &host.shared, sandboxed)?;
+                if let Some(bridge) = options.space_bridge.clone() {
+                    crate::standard::install_sandbox(&cx)?;
+                    // Strip ambient network constructors inside plugin sandboxes.
+                    let globals = cx.globals();
+                    for name in ["fetch", "WebSocket", "Request", "Response", "Headers"] {
+                        let _ = globals.remove(name);
+                    }
+                    crate::space_bridge::install(&cx, bridge)?;
+                } else {
+                    crate::standard::install(&cx)?;
+                }
                 // Before hardening freezes the globals.
                 crate::clock::install(&cx)?;
-                if options.harden {
+                if options.harden || sandboxed {
                     sandbox::harden(&cx)?;
                 }
                 Ok(())
@@ -727,6 +782,30 @@ impl Host {
         }
     }
 
+    /// Delivers a parent JSON message to this plugin VM's `SpaceBridge.onMessage` listeners.
+    pub fn deliver_space_message(&self, data: &nsh_core::JsonValue) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let res = crate::space_bridge::deliver_message(cx.as_raw().as_ptr(), data)
+                    .map_err(|_| rquickjs::Error::Exception);
+                self.report(&cx, res);
+            });
+            self.run_jobs();
+        });
+    }
+
+    /// Delivers a parent raw binary frame to this plugin VM's `SpaceBridge.onBinary` listeners.
+    pub fn deliver_space_binary(&self, bytes: &[u8]) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let res = crate::space_bridge::deliver_binary(cx.as_raw().as_ptr(), bytes)
+                    .map_err(|_| rquickjs::Error::Exception);
+                self.report(&cx, res);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Delivers a native event (and its data) to the node's JS handler.
     pub fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         let payload_in = payload;
@@ -851,6 +930,9 @@ impl Host {
     /// placeholders, until the core asks for them (`content_culling`);
     /// off by default. Set before evaluating the bundle.
     pub fn set_lazy_rows(&self, lazy: bool) {
+        if !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the state of this host's context.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).dom }
@@ -862,6 +944,9 @@ impl Host {
     /// Marks the surface as an embedded desktop `AppView` whose caller owns
     /// the host window (plain `mount` renders directly into `ROOT_ID`).
     pub fn set_embedded(&self, embedded: bool) {
+        if !self.cx.is_live() {
+            return;
+        }
         self.cx.with(|cx| {
             // SAFETY: the state of this host's context.
             unsafe { &(*crate::state::state(cx.as_raw().as_ptr())).windows }
@@ -1723,6 +1808,12 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         // Handled natively (`crate::window`).
         EventPayload::Window(_) => return Ok(Value::new_undefined(cx.clone())),
         EventPayload::Json(value) => return json_value(cx, value),
+        EventPayload::Binary(bytes) => {
+            let arr = crate::web::js::uint8_array(cx.as_raw().as_ptr(), bytes)
+                .map_err(|_| rquickjs::Error::Exception)?;
+            // SAFETY: `arr` is an owned JSValue created in `cx`.
+            return Ok(unsafe { Value::from_raw(cx.clone(), arr.take()) });
+        }
         EventPayload::Drag(drag) => return drag_object(cx, EventKind::Drop, drag),
         _ => rquickjs::Object::new(cx.clone())?,
     };
@@ -1733,6 +1824,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         | EventPayload::Map(_)
         | EventPayload::Window(_)
         | EventPayload::Json(_)
+        | EventPayload::Binary(_)
         | EventPayload::Drag(_) => {}
         EventPayload::Press(nsh_core::PressEvent {
             position,
@@ -1892,7 +1984,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("html", paste.html.as_str())?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in paste.files.iter().enumerate() {
-                let blob = crate::web::blob::Blob::new(file.data.clone(), file.mime.clone());
+                let blob = crate::web::blob::Blob::shared(file.data.clone(), file.mime.clone());
                 let made = crate::web::blob::new_file(
                     cx.as_raw().as_ptr(),
                     blob,
@@ -2284,11 +2376,13 @@ fn add_timer<'js>(
     shared.timers.borrow_mut().add(callback, delay, repeat)
 }
 
-fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>) -> rquickjs::Result<()> {
+fn install<'js>(cx: &Ctx<'js>, shared: &Rc<Shared>, sandboxed: bool) -> rquickjs::Result<()> {
     let globals = cx.globals();
     console::install(cx)?;
     web::install(cx.as_raw().as_ptr())?;
-    crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
+    if !sandboxed {
+        crate::chunks::install(cx.as_raw().as_ptr()).map_err(|_| rquickjs::Error::Exception)?;
+    }
     crate::dom::install_globals(cx.as_raw().as_ptr())?;
 
     for (name, repeat) in [("setTimeout", false), ("setInterval", true)] {

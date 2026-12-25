@@ -32,6 +32,7 @@ import {
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
+  dropdownMotionProps,
   floatingStyle,
   lineWidth,
   menuDetailTextStyle,
@@ -52,8 +53,9 @@ import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import { effortLabel } from './modelSelection';
 import {
-  cardRaisedActiveStyle,
-  cardRaisedHoverStyle,
+  settingsControlActiveStyle,
+  settingsControlHoverStyle,
+  settingsControlSurfaceStyle,
   settingsInset,
   SettingsBody,
   SettingsButton,
@@ -481,6 +483,7 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
       align="start"
       offset={4}
       margin={8}
+      {...dropdownMotionProps('bottom', 'start')}
       popupStyle={{
         ...floatingStyle(),
         width: Math.min(420, Math.max(0, windowSize().width - 16)),
@@ -612,6 +615,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
             align="end"
             offset={4}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{
               ...floatingStyle(),
               width: Math.min(420, Math.max(0, windowSize().width - 16)),
@@ -622,17 +626,18 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                 accessibilityLabel={tr('Choose skills')}
                 disabled={props.disabled}
                 style={{
+                  ...settingsControlSurfaceStyle(),
                   minHeight: terminal ? 16 : 28,
+                  ...(terminal ? {} : { height: 28 }),
                   paddingLeft: terminal ? 0 : 10,
-                  paddingRight: terminal ? 0 : 6,
+                  paddingRight: terminal ? 0 : 8,
                   borderRadius: terminal ? radius(8) : radius(PILL),
-                  backgroundColor: terminal ? undefined : C.cardRaised,
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 6,
                 }}
-                hoverStyle={cardRaisedHoverStyle()}
-                activeStyle={cardRaisedActiveStyle()}
+                hoverStyle={settingsControlHoverStyle()}
+                activeStyle={settingsControlActiveStyle()}
                 focusStyle={quietFocusStyle()}
                 disabledStyle={controlDisabledStyle}
               >

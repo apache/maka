@@ -53,6 +53,7 @@ mod terminal_rows;
 mod terminal_view;
 mod ui_services;
 mod uploads;
+mod video;
 
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
@@ -75,6 +76,7 @@ use std::{
 use tokio::runtime::Handle;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
+use video::RoomVideo;
 
 const AGENT: &str = "agent";
 const EDITOR: &str = "composer";
@@ -237,6 +239,8 @@ struct Owner {
         StdMutex<Option<tokio::sync::mpsc::UnboundedSender<SystemPermissionWindow>>>,
     pdf_viewer_url: tokio::sync::OnceCell<String>,
     media_viewer: tokio::sync::OnceCell<Arc<media_viewer::MediaServer>>,
+    video_frames: maka_room_media::VideoFrameStore,
+    pub media: maka_room_media::DesktopMedia,
 }
 struct Scope {
     owner: Arc<Owner>,
@@ -252,6 +256,7 @@ pub struct ApplicationHost {
     owner: Arc<Owner>,
     client: ApplicationClient,
     initial_session: Option<String>,
+    web_mounts: maka_plugin_core::space_web::SpaceWebMountScope<'static>,
 }
 
 #[derive(Clone)]
@@ -317,10 +322,13 @@ impl ApplicationClient {
         endpoint: String,
         method: String,
         input: JsonValue,
-    ) -> Result<Subscription, String> {
+    ) -> Result<(Subscription, SubscriptionKind), String> {
         self.read(owner, |client| {
             let (endpoint, method, input) = (endpoint.clone(), method.clone(), input.clone());
-            async move { client.subscribe(&endpoint, &method, input).await }
+            async move {
+                let kind = video::subscription_kind(owner, &client, &endpoint, &method).await?;
+                Ok((client.subscribe(&endpoint, &method, input).await?, kind))
+            }
         })
         .await
     }
@@ -408,8 +416,14 @@ impl Bindings {
                 permission_windows: Default::default(),
                 pdf_viewer_url: tokio::sync::OnceCell::new(),
                 media_viewer: tokio::sync::OnceCell::new(),
+                video_frames: Default::default(),
+                media: maka_room_media::DesktopMedia::default(),
             }),
         }
+    }
+
+    pub fn video_frames(&self) -> maka_room_media::VideoFrameStore {
+        self.owner.video_frames.clone()
     }
 
     pub fn attach_ssh_onboarding(&self, provider: Arc<dyn SshOnboarding>) {
@@ -467,6 +481,7 @@ impl Bindings {
 
     /// Native objects own subscriptions; the launcher owns calls and durable recovery.
     pub fn registry(&self, initial_session: Option<String>) -> Registry {
+        register_space_web_scheme();
         // Start one fleet resilience watcher per top-level desktop owner (guarded by take_reconnect_rx).
         if self.owner.desktop_owner.is_none()
             && let Some(mut reconnect_rx) = self.owner.fleet.take_reconnect_rx()
@@ -475,6 +490,9 @@ impl Bindings {
             let fleet_stop = self.owner.fleet.shutdown_token();
             let owner_stop = self.owner.stopping.child_token();
             let _ = self.owner.spawn(async move {
+                if let Some(owner) = weak_owner.upgrade() && !owner.is_desktop_local_host().await {
+                    return;
+                }
                 let mut tick = tokio::time::interval(maka_app_client::SLEEP_WATCH_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut last_wall = std::time::SystemTime::now();
@@ -546,14 +564,22 @@ impl Bindings {
                 }
             });
         }
+        registry(self.application_host_factory(initial_session))
+    }
+
+    pub fn application_host_factory(
+        &self,
+        initial_session: Option<String>,
+    ) -> impl Fn() -> Instance<ApplicationHost> + use<> {
         let owner = self.owner.clone();
-        registry(move || {
+        move || {
             Instance::new(ApplicationHost {
                 owner: owner.clone(),
                 client: ApplicationClient::Root,
                 initial_session: initial_session.clone(),
+                web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
             })
-        })
+        }
     }
 
     /// Invalidate file drags before detaching this connection.
@@ -617,6 +643,23 @@ impl WorkbenchLocales {
     }
 }
 
+fn register_space_web_scheme() {
+    if let Ok(scheme) = nsh_core::web_resource::WebUrlScheme::new(
+        maka_plugin_core::space_web::SPACE_WEB_SCHEME,
+        |request| match maka_plugin_core::space_web::global_space_web_assets()
+            .resolve_url(request.url())
+        {
+            Ok(asset) => request.respond(nsh_core::web_resource::WebResource::new(
+                asset.mime_type,
+                asset.bytes,
+            )),
+            Err(_) => request.fail(),
+        },
+    ) {
+        nsh_core::web_resource::register_global_url_scheme(scheme);
+    }
+}
+
 /// Native workbench components and classes, independent of the Host connection.
 #[must_use]
 pub fn ui_registry() -> Registry {
@@ -639,6 +682,10 @@ pub fn ui_registry() -> Registry {
 impl Owner {
     fn client(&self) -> &Client {
         self.fleet.local()
+    }
+
+    async fn is_desktop_local_host(&self) -> bool {
+        self.desktop_owner.is_none() && self.client().is_local_owner().await
     }
 
     async fn read_ui(&self, input: JsonValue) -> Result<JsonValue, String> {
@@ -698,11 +745,12 @@ async fn execute<T: Send + 'static>(
         .map_err(|error| format!("Host task failed: {error}"))?
 }
 
+static AGENT_CONTRACT: LazyLock<Contract> = LazyLock::new(maka_agent_api::contract);
+
 // Validate the exact typed method, including its nominal service identity.
 // An unrelated added method must not invalidate an existing Host's unchanged
 // methods. Host output validation still checks the captured actual descriptor.
 fn require_contract(endpoint: &str, method: &str, actual: &Contract) -> Result<(), String> {
-    static AGENT_CONTRACT: LazyLock<Contract> = LazyLock::new(maka_agent_api::contract);
     static TERMINAL_CONTRACT: LazyLock<Contract> =
         LazyLock::new(maka_workspace_api::terminal::contract);
     static SETTINGS_CONTRACT: LazyLock<Contract> =
@@ -915,11 +963,12 @@ impl ApplicationHost {
             owner: scoped,
             client: ApplicationClient::Root,
             initial_session: None,
+            web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
         }))
     }
 
     pub async fn enroll_server(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         let input: ServerEnrollment =
             serde_json::from_value(input).map_err(|_| "Invalid Maka Server enrollment")?;
@@ -930,7 +979,7 @@ impl ApplicationHost {
     }
 
     pub async fn refresh_directory(this: Instance<Self>) -> Result<(), String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             let _ = remote_access::sync_builtin_fleet(&owner).await;
@@ -940,7 +989,7 @@ impl ApplicationHost {
     }
 
     pub async fn notify_network_change(this: Instance<Self>) -> Result<(), String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             let _ = remote_access::sync_builtin_fleet(&owner).await;
@@ -954,7 +1003,7 @@ impl ApplicationHost {
         instance_id: String,
         request: JsonValue,
     ) -> Result<JsonValue, String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             owner.fleet.server_update(&instance_id, request).await
@@ -967,7 +1016,7 @@ impl ApplicationHost {
         scope: String,
     ) -> Result<JsonValue, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             if scope == maka_app_client::ServerScope::Builtin {
@@ -1032,7 +1081,7 @@ impl ApplicationHost {
         peer_id: String,
         request: JsonValue,
     ) -> Result<JsonValue, String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         let scope = remote_access::parse_server_scope(&scope)?;
         let request = serde_json::from_value(request).map_err(|error| error.to_string())?;
@@ -1054,7 +1103,7 @@ impl ApplicationHost {
         purge_mirror: bool,
     ) -> Result<bool, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             // Never auto-rebind to a different server instance during confirmation; enforce the
@@ -1076,7 +1125,7 @@ impl ApplicationHost {
         peer_id: String,
     ) -> Result<bool, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             // Never auto-rebind to a different server instance during confirmation; enforce the
@@ -1124,7 +1173,7 @@ impl ApplicationHost {
         this: Instance<Self>,
         input: ConnectRoot,
     ) -> Result<RootInfo, String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         let input = WebSocketRoot {
             root_id: input
@@ -1259,19 +1308,23 @@ impl ApplicationHost {
             .parse::<RootId>()
             .map_err(|error| error.to_string())?;
         let subscription = execute(owner.clone(), async move {
-            let subscription = if root_id.as_str() == owner.client().source().state_domain {
-                ApplicationClient::Root
+            let (subscription, video) = if root_id.as_str() == owner.client().source().state_domain
+            {
+                let (subscription, kind) = ApplicationClient::Root
                     .subscribe(&owner, endpoint, method, input)
-                    .await?
-                    .into()
+                    .await?;
+                (subscription.into(), kind.video().cloned())
             } else {
-                owner
+                let subscription = owner
                     .fleet
                     .root(&root_id)?
                     .subscribe(&endpoint, &method, input)
-                    .await?
+                    .await?;
+                let video = (endpoint == AGENT && method == "roomSpaceConnect")
+                    .then_some(RoomVideo::Remote);
+                (subscription, video)
             };
-            Ok(RootSubscription::new(owner, subscription))
+            Ok(RootSubscription::new(owner, subscription, video))
         })
         .await?;
         Ok(Instance::new(subscription))
@@ -1279,6 +1332,37 @@ impl ApplicationHost {
 
     pub fn normalize_remote_relay_url(&self, url: String) -> Option<String> {
         maka_host_runtime::application::host::remote_access::normalize_relay_url(url)
+    }
+
+    pub async fn can_manage_host(this: Instance<Self>) -> Result<bool, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            use maka_host_runtime::application::host::protocol::{Request, Response};
+            match owner.client().host_control(Request::CanManageHost).await? {
+                Response::CanManageHost(allowed) => Ok(allowed),
+                _ => Err("unexpected Host management response".into()),
+            }
+        })
+        .await
+    }
+
+    pub async fn set_host_admin(
+        this: Instance<Self>,
+        roster_id: String,
+        peer_id: String,
+        enabled: bool,
+    ) -> Result<JsonValue, String> {
+        let roster_id = uuid::Uuid::parse_str(&roster_id).map_err(|error| error.to_string())?;
+        remote_access::control(
+            this,
+            remote_access::Action::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            },
+        )
+        .await
     }
 
     pub async fn remote_access_status(
@@ -1296,8 +1380,11 @@ impl ApplicationHost {
         remote_access::update(this, config, tokens).await
     }
 
-    pub async fn prepare_device_pairing(this: Instance<Self>) -> Result<JsonValue, String> {
-        remote_access::control(this, remote_access::Action::Pair).await
+    pub async fn prepare_device_pairing(
+        this: Instance<Self>,
+        host_name: String,
+    ) -> Result<JsonValue, String> {
+        remote_access::control(this, remote_access::Action::Pair(host_name)).await
     }
 
     pub async fn list_paired_devices(this: Instance<Self>) -> Result<JsonValue, String> {
@@ -1360,6 +1447,46 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, community::search(query, page, locale)).await
+    }
+
+    pub async fn community_room_plugins(
+        this: Instance<Self>,
+        query: String,
+        page: u32,
+        locale: String,
+    ) -> Result<community::Page, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, community::search_room(query, page, locale)).await
+    }
+
+    pub fn register_space_web_assets(
+        &self,
+        space_id: String,
+        entry_path: String,
+        files: JsonValue,
+    ) -> Result<String, String> {
+        register_space_web_scheme();
+        let Some(map) = files.as_object() else {
+            return Err(
+                "space web assets must be an object mapping relative paths to base64 strings"
+                    .into(),
+            );
+        };
+        let mut decoded = std::collections::BTreeMap::new();
+        for (path, value) in map {
+            let Some(b64) = value.as_str() else {
+                return Err(format!("space web asset {path} must be a base64 string"));
+            };
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                .map_err(|e| format!("invalid base64 for space web asset {path}: {e}"))?;
+            decoded.insert(path.clone(), bytes);
+        }
+        self.web_mounts.register(&space_id, &entry_path, decoded)
+    }
+
+    pub fn unregister_space_web_assets(&self, mount_id: String) {
+        self.web_mounts.unregister(&mount_id);
     }
 
     pub async fn community_plugin(
@@ -1661,6 +1788,15 @@ impl ApplicationHost {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         uploads::stage_intake(owner, input).await
+    }
+
+    /// Open the native OS file picker and stage selected files before a session exists.
+    pub async fn pick_staged_attachments(
+        this: Instance<Self>,
+    ) -> Result<uploads::DialogStaged, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        uploads::pick_staged(owner).await
     }
     pub fn asset_uri(&self, uri: String) -> Result<String, String> {
         self.client.asset_uri(uri)
@@ -2337,6 +2473,31 @@ impl ApplicationHost {
         execute(owner.clone(), async move { owner.read_ui(input).await }).await
     }
 
+    pub async fn room_media(
+        this: Instance<Self>,
+        token: String,
+        command: JsonValue,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.media.command(&token, command).await
+        })
+        .await
+    }
+
+    pub async fn next_media_event(
+        this: Instance<Self>,
+        token: String,
+    ) -> Result<JsonValue, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner.clone(), async move {
+            owner.media.next_event(&token).await
+        })
+        .await
+    }
+
     /// Return an owned generic subscription, with no second handle table.
     pub async fn subscribe(
         this: Instance<Self>,
@@ -2347,11 +2508,11 @@ impl ApplicationHost {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
         let subscription = execute(owner.clone(), async move {
-            let subscription = source.subscribe(&owner, endpoint, method, input).await?;
+            let (subscription, kind) = source.subscribe(&owner, endpoint, method, input).await?;
             Ok(ScopedSubscription {
                 owner,
                 subscription: Arc::new(subscription),
-                kind: SubscriptionKind::Events,
+                kind,
             })
         })
         .await?;
@@ -2827,6 +2988,13 @@ impl ScopedHost {
         Instance::new(uploads::UploadIntake::begin(self.scope.clone(), input))
     }
 
+    /// Open the native OS file picker and begin uploading selected files under this session.
+    pub async fn pick_attachments(this: Instance<Self>) -> Result<uploads::DialogUpload, String> {
+        let scope = this.with(|host| host.scope.clone());
+        drop(this);
+        uploads::pick_upload(scope).await
+    }
+
     /// Upload a file that was selected before the session was created.
     pub fn begin_staged_upload(
         &self,
@@ -3073,14 +3241,27 @@ pub struct ScopedSubscription {
 }
 enum SubscriptionKind {
     Events,
+    RoomSpace(RoomVideo),
     File {
         source: Option<maka_agent_api::contract::FileRead>,
         client: ApplicationClient,
     },
 }
 
+impl SubscriptionKind {
+    fn video(&self) -> Option<&RoomVideo> {
+        match self {
+            Self::RoomSpace(video) => Some(video),
+            _ => None,
+        }
+    }
+}
+
 impl Drop for ScopedSubscription {
     fn drop(&mut self) {
+        if let Some(video) = self.kind.video() {
+            video.close();
+        }
         let subscription = self.subscription.clone();
         let _ = self.owner.spawn(async move { subscription.close().await });
         // Once task admission closes, Client.close owns final session cleanup.
@@ -3096,7 +3277,7 @@ impl ScopedSubscription {
                 SubscriptionKind::File { source, client } => {
                     source.take().map(|source| (source, client.clone()))
                 }
-                SubscriptionKind::Events => None,
+                SubscriptionKind::Events | SubscriptionKind::RoomSpace(_) => None,
             };
             (item.owner.clone(), item.subscription.clone(), source)
         });
@@ -3121,22 +3302,40 @@ impl ScopedSubscription {
         if this.with(|item| matches!(item.kind, SubscriptionKind::File { .. })) {
             return Err("Consume file subscriptions with readFile".into());
         }
-        let (owner, subscription) =
-            this.with(|item| (item.owner.clone(), item.subscription.clone()));
+        let (owner, subscription, video) = this.with(|item| {
+            (
+                item.owner.clone(),
+                item.subscription.clone(),
+                item.kind.video().cloned(),
+            )
+        });
         drop(this);
-        execute(owner, async move {
-            match subscription.next().await? {
-                Some(SubscriptionEvent::Item(value) | SubscriptionEvent::Finished(value)) => {
-                    Ok(value)
-                }
-                None => Ok(JsonValue::Null),
+        execute(owner.clone(), async move {
+            let event = subscription.next().await;
+            if let Some(video) = &video
+                && !matches!(&event, Ok(Some(SubscriptionEvent::Item(_))))
+            {
+                video.close();
             }
+            let mut value = match event? {
+                Some(SubscriptionEvent::Item(value) | SubscriptionEvent::Finished(value)) => value,
+                None => JsonValue::Null,
+            };
+            if let Some(video) = video {
+                video.observe(&owner, &mut value)?;
+            }
+            Ok(value)
         })
         .await
     }
 
     /// Close this original subscription without releasing unknown physical work.
     pub async fn close(this: Instance<Self>) -> Result<(), String> {
+        this.with(|item| {
+            if let Some(video) = item.kind.video() {
+                video.close();
+            }
+        });
         let (owner, subscription) =
             this.with(|item| (item.owner.clone(), item.subscription.clone()));
         drop(this);

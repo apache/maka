@@ -39,6 +39,8 @@ mod find;
 pub(crate) use find::{
     FindWork, find_index, landmark_ranks, landmarks_count_index, landmarks_selected_index,
 };
+#[cfg(test)]
+pub(crate) use find::{landmark_prompts_sql, landmark_tail_sql};
 pub(crate) mod backfill;
 pub use backfill::backfill_step;
 pub(crate) mod blocks;

@@ -534,6 +534,11 @@ export type UiContribution =
 export type SettingsSection = 'channels';
 export type DesktopCapability = 'keyMapping' | 'menuBarItems';
 /**
+ * UI runtime hosting a Room Space's client surface.
+ */
+export type RoomSpaceUiRuntime = 'nsh' | 'webview';
+export type RoomSpaceCapability = 'reliable' | 'datagram' | 'bulk' | 'media';
+/**
  * A fixed committed source for continuation; no runtime or permission claim.
  */
 export type DeploymentInstances =
@@ -912,6 +917,7 @@ export type AgentModelsRead =
   | {
       kind: 'start';
       query?: string;
+      limit?: number | null;
     }
   | {
       kind: 'continue';
@@ -2797,6 +2803,14 @@ export type AgentSessionListScope =
   | {
       kind: 'grouped';
     };
+export type SpaceId = string;
+export type PackageRef2 = string;
+export type AuthorityPlacement =
+  | ('home' | 'peer')
+  | {
+      delegated: ProviderRef;
+    };
+export type ProviderRef = string;
 /**
  * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
@@ -5011,6 +5025,12 @@ export type MessageOrigin =
       hopCount?: number | null;
     }
   | {
+      kind: 'room_space';
+      roomId: string;
+      spaceId: string;
+      seatId: string;
+    }
+  | {
       kind: 'automation';
       automationId: string;
       title: string;
@@ -5621,6 +5641,10 @@ export type AgentAttachmentImageSource =
       attachmentIndex: number;
     }
   | {
+      kind: 'room_avatar';
+      avatarId: string;
+    }
+  | {
       kind: 'uploaded';
       id: string;
     }
@@ -6196,6 +6220,18 @@ export interface PackageEntries {
   hosts?: string[];
   ui?: boolean;
   composition?: boolean;
+  roomSpaces?: RoomSpaceSummary[];
+}
+/**
+ * Public room-space metadata safe to expose to UI pickers (never includes hostEntry).
+ */
+export interface RoomSpaceSummary {
+  id: string;
+  displayName: string;
+  description?: string;
+  uiRuntime?: RoomSpaceUiRuntime;
+  defaultCompanionSpaces?: string[];
+  capabilities?: RoomSpaceCapability[];
 }
 export interface DeploymentReplace {
   expectedRevision: number;
@@ -6865,6 +6901,7 @@ export interface WebProbe {
 export interface AgentModelsCursor {
   query: string;
   offset: number;
+  limit?: number | null;
 }
 export interface AgentModelChoice {
   hostRootId?: string | null;
@@ -8332,10 +8369,8 @@ export interface AgentCreate {
    * Immutable memory privacy boundary; descendants inherit it.
    */
   incognito?: boolean;
-  /**
-   * Rooms receive messages without running a model. Their mentions address Agent sessions.
-   */
   kind?: AgentSessionKind;
+  layout?: RoomLayout | null;
   /**
    * Apply a file-driven Agent Role by slug at creation.
    */
@@ -8367,6 +8402,26 @@ export interface AgentCreate {
   title: string;
   labels: string[];
   workspace: AgentWorkspaceSelection;
+}
+export interface RoomLayout {
+  primary: SpaceId;
+  spaces: SpaceBinding[];
+  bindings: ServiceBinding[];
+  [k: string]: unknown | undefined;
+}
+export interface SpaceBinding {
+  id: SpaceId;
+  package: PackageRef2;
+  entry: string;
+  config: unknown;
+  authority: AuthorityPlacement;
+  [k: string]: unknown | undefined;
+}
+export interface ServiceBinding {
+  consumer: SpaceId;
+  service: string;
+  provider: SpaceId;
+  [k: string]: unknown | undefined;
 }
 export interface AgentGoalRead {
   sessionId: string;
@@ -9806,6 +9861,9 @@ export interface ModelPartIdentity {
  * Display preview only; the original input retains complete text and provenance.
  */
 export interface HistoryQuote {
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  sourceSessionId?: string | null;
   text: string;
   label?: string | null;
   truncated: boolean;
@@ -10020,6 +10078,7 @@ export interface AgentRoomMember {
   archived?: boolean;
   unavailable?: boolean;
   addedAt?: number | null;
+  avatarId?: string | null;
 }
 export interface AgentHistorySearch {
   sessionId: string;

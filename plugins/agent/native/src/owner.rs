@@ -50,6 +50,7 @@ mod driver_executor_publication;
 mod driver_external_effects;
 mod external_recovery;
 pub(crate) mod joined_rooms;
+pub(crate) mod room_avatar;
 mod rooms;
 mod send;
 pub(crate) mod session_tools;
@@ -208,6 +209,8 @@ struct Runs {
     failed_frontiers: BTreeMap<String, (maka_agent_facts::durable::RunId, u64)>,
     /// Original execution custody retained after its worker has ended.
     retained_cleanup: BTreeMap<String, Vec<Arc<driver_cleanup::RetainedScope>>>,
+    /// Original cleanup publications whose commit outcome is still unresolved.
+    pending_cleanup: BTreeMap<String, cleanup_driver::PendingCleanup>,
 }
 impl Runs {
     fn busy(&self, session: &str) -> bool {
@@ -215,6 +218,7 @@ impl Runs {
             || self.preparing.contains_key(session)
             || self.finishing.contains_key(session)
             || self.retained_cleanup.contains_key(session)
+            || self.pending_cleanup.contains_key(session)
     }
 }
 struct AgentCaller {
@@ -359,6 +363,8 @@ pub(crate) struct Owner {
         )>,
     >,
     image_generation_cache: std::sync::Mutex<Option<image_generation::CandidateCache>>,
+    pub(crate) room_avatar_cache: room_avatar::AvatarCache,
+    pub(crate) room_spaces: Arc<crate::room_space::RoomSpaceHub>,
     codex_video_cache: Arc<video_view::CodexVideoUploadCache>,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
@@ -835,7 +841,7 @@ impl Owner {
             workers.clone(),
             stop.child_token(),
         ));
-        let owner = Arc::new(Self {
+        let owner = Arc::new_cyclic(|weak| Self {
             helper,
             pricing: resources.pricing,
             activation_budget: resources.budget,
@@ -880,6 +886,12 @@ impl Owner {
             tool_catalog,
             selection_cache: std::sync::Mutex::new(Vec::new()),
             image_generation_cache: std::sync::Mutex::new(None),
+            room_avatar_cache: room_avatar::AvatarCache::default(),
+            room_spaces: Arc::new(crate::room_space::RoomSpaceHub::with_receiver(
+                persistence.store().clone(),
+                persistence.source().deployment,
+                joined_rooms::RoomReceiver(weak.clone()),
+            )),
             codex_video_cache: Arc::new(video_view::CodexVideoUploadCache::default()),
             mcp,
             mcp_projects,
@@ -1103,6 +1115,22 @@ impl Owner {
             .map_err(|error| error.to_string())
     }
 
+    fn apply_native_access(configuration: &mut ResolvedConfiguration) {
+        if let Some(access) = configuration.native_access_before_external {
+            configuration.permissions.access = access;
+        }
+    }
+
+    async fn automation_backend(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<BackendPreference>, String> {
+        match self.session(session_id).await?.configuration.backend {
+            Some(backend) => Ok(Some(backend)),
+            None => self.remembered_backend(session_id).await,
+        }
+    }
+
     async fn agent_caller(
         &self,
         scope: &maka_capabilities::call::Scope,
@@ -1117,52 +1145,56 @@ impl Owner {
             .map_err(|error| error.to_string())?
             .filter(|session| !session.archived)
             .ok_or("agent_session_unavailable")?;
-        let caller = resolve_session(caller)?.configuration;
-        let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
-        let writer = self
-            .store
-            .data_writer_for_work(custody.as_ref(), &invocation.session_id)
-            .map_err(|error| error.to_string())?;
-        let view = self
-            .durable
-            .with_data_writer(writer)
-            .map_err(|error| error.to_string())?
-            .frontier(invocation.run_id)
-            .await
-            .map_err(|error| error.to_string())?;
-        if view.spec.session_id != invocation.session_id
-            || !matches!(
-                view.spec.origin,
-                maka_agent_facts::durable::RunOrigin::Local
-            )
-            || view.stopped
-            || view.terminal.is_some()
-        {
-            return Err("agent_execution_closed".into());
-        }
-        if view.spec.permission_basis != caller.permission_basis() {
-            return Err("agent_session_configuration_changed".into());
+        let mut caller = resolve_session(caller)?.configuration;
+        let basis = caller.permission_basis();
+        let native = if invocation.is_automation() {
+            true
+        } else {
+            let custody = scope.work_custody().ok_or("agent_work_custody_required")?;
+            let writer = self
+                .store
+                .data_writer_for_work(custody.as_ref(), &invocation.session_id)
+                .map_err(|error| error.to_string())?;
+            let view = self
+                .durable
+                .with_data_writer(writer)
+                .map_err(|error| error.to_string())?
+                .frontier(invocation.run_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if view.spec.session_id != invocation.session_id
+                || !matches!(
+                    view.spec.origin,
+                    maka_agent_facts::durable::RunOrigin::Local
+                )
+                || view.stopped
+                || view.terminal.is_some()
+            {
+                return Err("agent_execution_closed".into());
+            }
+            if view.spec.permission_basis != basis {
+                return Err("agent_session_configuration_changed".into());
+            }
+            caller.host_capabilities = caller
+                .host_capabilities
+                .intersect(view.spec.host_capabilities);
+            !is_external_backend_spec(&view.spec.backend)
+        };
+        if native {
+            Self::apply_native_access(&mut caller);
         }
         if self.settings.bot {
             self.bot.load().await.map_err(|error| error.to_string())?;
         }
-        let mut permissions = caller.permissions;
-        if !is_external_backend_spec(&view.spec.backend)
-            && let Some(native_access) = caller.native_access_before_external
-        {
-            permissions.access = native_access;
-        }
         let fence = maka_agent_state::CallerFence {
             execution: invocation.clone(),
-            expected_basis: Some(view.spec.permission_basis),
+            expected_basis: Some(basis),
         };
         Ok(Some(AgentCaller {
-            host_capabilities: caller
-                .host_capabilities
-                .intersect(view.spec.host_capabilities),
+            host_capabilities: caller.host_capabilities,
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
-            permissions,
+            permissions: caller.permissions,
             // The Bot delegates workers; its own conversational tool list is not their ceiling.
             tools: if self.settings.bot && self.bot.is(&invocation.session_id) {
                 None
@@ -1243,6 +1275,12 @@ impl Owner {
             return Ok(creation::PreparedCreation::Rejected(reason));
         }
         let is_room = purpose.is_room();
+        if let Some(layout) = &input.layout {
+            if !is_room {
+                return Err("Only Rooms have a layout".into());
+            }
+            layout.validate()?;
+        }
         if is_room && (input.role.is_some() || input.backend.is_some()) {
             return Err("agent_room_has_no_backend".into());
         }
@@ -1403,6 +1441,13 @@ impl Owner {
                         ));
                     };
                     (workspace, None, None)
+                } else if parent_session_id.is_some() {
+                    let Some((workspace, _)) = self.child_directory_workspace(&path).await? else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (workspace, None, None)
                 } else {
                     let Some(prepared) = self.create_project_workspace(&path).await? else {
                         return Ok(creation::PreparedCreation::Rejected(
@@ -1533,6 +1578,12 @@ impl Owner {
             Some(explicit)
         } else if let Some(rb) = role_backend {
             Some(rb)
+        } else if let Some(caller) = scope
+            .identity
+            .agent()
+            .filter(|caller| caller.is_automation())
+        {
+            self.automation_backend(&caller.session_id).await?
         } else if let Some(caller) = scope.identity.agent() {
             self.return_route(caller)
                 .await
@@ -1631,6 +1682,11 @@ impl Owner {
             caller_fence,
             worktree_pin,
             purpose,
+            is_room.then(|| {
+                input
+                    .layout
+                    .unwrap_or_else(maka_room_runtime::RoomLayout::chat)
+            }),
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
@@ -1729,10 +1785,9 @@ impl Owner {
                 .quiescence_guard(self.run_owner(), input.session_id.clone())
                 .map_err(|error| error.to_string())?;
             if busy
-                || !guard
-                    .observe()
-                    .await
-                    .map_err(|error| error.to_string())?
+                || !self
+                    .observe_quiescence_with_repair(&guard)
+                    .await?
                     .is_quiescent()
             {
                 return Ok(NativeMutation::Returned(MetadataResult::Rejected {
@@ -1982,6 +2037,7 @@ impl Owner {
                     "Agent configuration store cleanup failed");
             }
             owner.try_confirm_retained_scopes().await;
+            let _ = owner.reconcile_pending_cleanup().await;
             let component_result = projects
                 .and(mcp)
                 .and(scheduler)
@@ -1994,6 +2050,7 @@ impl Owner {
             let runs = owner.runs.lock().await;
             let preparing_pending = !runs.preparing.is_empty();
             let retained_pending = !runs.retained_cleanup.is_empty();
+            let cleanup_pending = !runs.pending_cleanup.is_empty();
             let observer_exited = runs
                 .retained_cleanup
                 .values()
@@ -2002,14 +2059,14 @@ impl Owner {
             drop(runs);
             if component_result.is_ok()
                 && !preparing_pending
-                && retained_pending
+                && (retained_pending || cleanup_pending)
                 && !observer_exited
             {
                 owner
                     .recoverable_close
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            if retained_pending || preparing_pending {
+            if retained_pending || preparing_pending || cleanup_pending {
                 return Err("agent_cleanup_unconfirmed".into());
             }
             component_result
@@ -2027,9 +2084,13 @@ impl Owner {
             let mut changes = owner.physical_changes();
             loop {
                 changes.borrow_and_update();
-                {
+                let _ = owner.reconcile_pending_cleanup().await;
+                let pending_cleanup = {
                     let runs = owner.runs.lock().await;
-                    if runs.retained_cleanup.is_empty() && runs.preparing.is_empty() {
+                    if runs.retained_cleanup.is_empty()
+                        && runs.preparing.is_empty()
+                        && runs.pending_cleanup.is_empty()
+                    {
                         return Ok(());
                     }
                     if !runs.preparing.is_empty()
@@ -2041,8 +2102,16 @@ impl Owner {
                     {
                         return Err("agent_cleanup_unconfirmed".into());
                     }
-                }
-                if changes.changed().await.is_err() {
+                    !runs.pending_cleanup.is_empty()
+                };
+                if pending_cleanup {
+                    tokio::select! {
+                        changed = changes.changed() => if changed.is_err() {
+                            return Err("agent_cleanup_unconfirmed".into());
+                        },
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
+                } else if changes.changed().await.is_err() {
                     return Err("agent_cleanup_unconfirmed".into());
                 }
             }
@@ -2170,4 +2239,56 @@ mod private_path_protection_tests {
             maka_sandbox::filesystem::Access::Write
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_model_observation_preserves_fields_without_replaying_the_run() {
+    use serde_json::json;
+    use settings_test_support::{Boundary, MODEL, Script, mock_ai, reply};
+
+    let (script, started, release) = Script::new();
+    let mock = mock_ai(script, |script, _, _| async move {
+        script.pause().await;
+        reply("done")
+    })
+    .await;
+    let fx = Boundary::open(mock, false).await;
+    let session = fx.create_session_with_tools("observe", &[]).await;
+    let input = json!({ "sessionId": session });
+    let sent = fx.send(&session, json!("hello")).await;
+    started.await.unwrap();
+    let active = fx.query("observe", input.clone()).await;
+    assert_eq!(active["run"]["state"], "running", "{active}");
+    release.send(()).unwrap();
+    fx.wait_done(&session, &sent).await;
+    let idle = fx.query("observe", input.clone()).await;
+    assert_eq!(idle["latestRunId"], active["run"]["runId"]);
+    assert_eq!(idle["lastCompletedTurnId"], active["run"]["turnId"]);
+    assert_eq!(idle["metrics"]["modelId"], MODEL);
+    assert_eq!(idle["run"], json!(null));
+    assert_eq!(idle["toolSeeds"], json!([]));
+    assert_eq!(idle["compacting"], json!(null));
+
+    let path = fx
+        .root
+        .canonical_path()
+        .join(maka_event_log::root::ROOT_DATABASE);
+    let run = idle["latestRunId"].as_str().unwrap().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open(path).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE agent_facts SET schema_version=-1 WHERE run=? AND sequence IN
+             (SELECT sequence FROM agent_session_history WHERE kind='run_terminated')",
+                [run],
+            )
+            .unwrap(),
+            1
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(fx.query("observe", input).await, idle);
+    fx.shutdown().await;
 }

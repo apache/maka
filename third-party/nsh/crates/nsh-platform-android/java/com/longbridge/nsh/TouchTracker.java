@@ -522,7 +522,7 @@ final class TouchTracker {
     static View deepest(View v, float x, float y) {
         int pointerEvents = pointerEvents(v);
         if (pointerEvents == 1 || v.getVisibility() != View.VISIBLE) return null;
-        if (v instanceof ViewGroup && pointerEvents != 3) {
+        if (v instanceof ViewGroup && pointerEvents != 3 && !(v instanceof PluginSurfaceBox)) {
             ViewGroup g = (ViewGroup) v;
             float[] pt = new float[2];
             for (int i = g.getChildCount() - 1; i >= 0; i--) {

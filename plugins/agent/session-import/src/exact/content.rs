@@ -214,6 +214,10 @@ pub(crate) async fn tool_result(
                     "image" | "input_image" | "audio" | "input_audio" | "file" | "document" => {
                         projection.push(ExactContent::Media(media(views, block, cwd).await?));
                     }
+                    "tool_reference" => projection.push(ExactContent::Text(format!(
+                        "Tool loaded: {}",
+                        string(block, "tool_name")?
+                    ))),
                     kind => {
                         return Err(Error::Unsupported(format!(
                             "tool return content block {kind}"

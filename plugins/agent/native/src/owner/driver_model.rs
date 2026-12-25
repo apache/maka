@@ -4614,6 +4614,10 @@ impl DriverModel {
             .publish_confirmed(attempt, witnessed_at()?)
             .await
             .map_err(|cleanup| {
+                if matches!(cleanup.as_ref(), RunError::PublicationUncertain { .. }) {
+                    tracing::error!(%cleanup, ?error, "Model start cleanup publication retained after uncertain original commit");
+                    return RunError::CleanupUnconfirmed;
+                }
                 RunError::ReconciliationRequired(match &error {
                     Some(error) => {
                         format!("model source stopped before dispatch: {error}; {cleanup}")
@@ -5213,6 +5217,10 @@ impl DriverModel {
                             .publish_confirmed(attempt, witnessed_at()?)
                             .await
                             .map_err(|error| {
+                                if matches!(error.as_ref(), RunError::PublicationUncertain { .. }) {
+                                    tracing::error!(%error, %attempt, "Model cleanup publication retained after uncertain original commit");
+                                    return RunError::CleanupUnconfirmed;
+                                }
                                 RunError::ReconciliationRequired(format!(
                                     "original model cleanup metadata unresolved: {error}"
                                 ))
@@ -6246,7 +6254,10 @@ fn run_went_through_skill_preparation(
     source_messages.iter().any(|source| {
         matches!(
             &source.message.origin,
-            None | Some(maka_agent_facts::message::MessageOrigin::Room { .. })
+            None | Some(
+                maka_agent_facts::message::MessageOrigin::Room { .. }
+                    | maka_agent_facts::message::MessageOrigin::RoomSpace { .. }
+            )
         ) || matches!(
             &source.message.origin,
             Some(maka_agent_facts::message::MessageOrigin::Session { execution, .. })

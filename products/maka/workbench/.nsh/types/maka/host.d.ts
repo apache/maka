@@ -2,6 +2,10 @@
 
 import type { Bounds, ComponentHostProps, JSX, Modifiers, Size, StyleProp, TextStyle, ViewRef } from "../nsh/types";
 
+export type AttachmentDialogStaged = { kind: 'unsupported' } | { kind: 'cancelled' } | { kind: 'files'; files: StagedFile[] };
+
+export type AttachmentDialogUpload = { kind: 'unsupported' } | { kind: 'cancelled' } | { kind: 'intake'; intake: UploadIntake };
+
 export interface Choice {
   id: string;
 }
@@ -18,6 +22,14 @@ export interface ClipboardEntry {
   thumbnail?: string | null;
   preview?: string | null;
   dimensions?: string | null;
+}
+
+export interface CommunityRoomSpace {
+  id: string;
+  displayName: string;
+  description: string;
+  defaultCompanionSpaces: (string)[];
+  capabilities: (string)[];
 }
 
 export interface ComposerChange {
@@ -140,6 +152,7 @@ export interface Repository {
   category: string;
   title: string;
   version?: string | null;
+  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -337,6 +350,7 @@ export interface AttachmentPickerProps extends ComponentHostProps {
   uploadingLabel: string;
   textStyle: StyleProp<TextStyle>;
   borderColor: string;
+  buttonRadius?: number | null;
   visible?: boolean;
   disabled?: boolean;
   onStatus?: (event: unknown) => void;
@@ -431,6 +445,7 @@ export interface TerminalViewProps extends Omit<ComponentHostProps, "ref" | "acc
   ref?: TerminalViewRef | ((ref: TerminalViewRef) => void);
   grid?: TerminalGrid | null;
   readOnly: boolean;
+  powershellQuoting: boolean;
   palette: TerminalPalette;
   accessibilityLabel: string;
   accent?: string | null;
@@ -499,9 +514,11 @@ export declare class ApplicationHost {
   rootMutate(rootId: string, operationId: string, endpoint: string, method: string, input: unknown): Promise<unknown>;
   rootSubscribe(rootId: string, endpoint: string, method: string, input: unknown): Promise<RootSubscription>;
   normalizeRemoteRelayUrl(url: string): string | null;
+  canManageHost(): Promise<boolean>;
+  setHostAdmin(rosterId: string, peerId: string, enabled: boolean): Promise<unknown>;
   remoteAccessStatus(inviteId?: string | null): Promise<unknown>;
   updateRemoteAccess(config: unknown, tokens: (string | null)[]): Promise<unknown>;
-  prepareDevicePairing(): Promise<unknown>;
+  prepareDevicePairing(hostName: string): Promise<unknown>;
   listPairedDevices(): Promise<unknown>;
   revokePairedDevice(peerId: string): Promise<unknown>;
   setServerDeviceAccess(rosterId: string, peerId: string, allowed: boolean): Promise<unknown>;
@@ -510,6 +527,9 @@ export declare class ApplicationHost {
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
   communityPlugins(query: string, page: number, locale: string): Promise<Page>;
+  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
+  registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
+  unregisterSpaceWebAssets(mountId: string): void;
   communityPlugin(repo: string, locale: string): Promise<Repository>;
   exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;
@@ -542,6 +562,8 @@ export declare class ApplicationHost {
   setRecentModel(model: unknown): Promise<unknown>;
   /** Capture attachment input before a session exists. */
   stageIntake(input: ComposerIntake): Promise<StagedIntake>;
+  /** Open the native OS file picker and stage selected files before a session exists. */
+  pickStagedAttachments(): Promise<AttachmentDialogStaged>;
   assetUri(uri: string): string;
   get restored(): unknown;
   beginUiReload(): Promise<void>;
@@ -608,6 +630,8 @@ export declare class ApplicationHost {
   query(endpoint: string, method: string, input: unknown): Promise<unknown>;
   /** Read the platform UI catalog and publish its immutable package locators. */
   readUi(input: unknown): Promise<unknown>;
+  roomMedia(token: string, command: unknown): Promise<unknown>;
+  nextMediaEvent(token: string): Promise<unknown>;
   /** Return an owned generic subscription, with no second handle table. */
   subscribe(endpoint: string, method: string, input: unknown): Promise<ScopedSubscription>;
   /** Keep the original Agent file stream with its typed native collector. */
@@ -733,6 +757,8 @@ export declare class ScopedHost {
   saveDraft(expectedRevision: number, edit: unknown): Promise<unknown>;
   /** Admit attachment input under this editor's session owner. */
   beginIntake(input: ComposerIntake): UploadIntake;
+  /** Open the native OS file picker and begin uploading selected files under this session. */
+  pickAttachments(): Promise<AttachmentDialogUpload>;
   /** Upload a file that was selected before the session was created. */
   beginStagedUpload(file: StagedFile): UploadIntake;
   /** Observe original upload receipts, including work admitted by an older view. */

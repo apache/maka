@@ -73,6 +73,7 @@ pub mod shader;
 pub mod shape;
 pub mod share_text;
 pub mod single_instance;
+pub mod space_bridge;
 pub mod storage;
 mod style;
 #[cfg(feature = "svg")]
@@ -206,8 +207,8 @@ pub use crate::{
     keyboard::{KeyCapture, KeyEvent},
     mount::{
         AudioSession, HeroLink, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        NO_NATIVE_HEADER, NativeProps, NavShader, PluginSurfaceProps, ScreenConfig, ScrollBehavior,
+        StickyCell, VideoProps, ViewKind, WebProps,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, AuxClickButton, AuxClickEvent, BackPhase,
@@ -230,8 +231,9 @@ pub use crate::{
         AccessibilityRole, AccessibilityState, AccessibilityValue, Checked, EdgeInsets,
         GestureValues, LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, LiveRegion,
         PanActivation, PanDirection, PanEdge, PointerEvents, Ripple, ScrollEdge, ScrollEdgeElement,
-        ViewProps,
+        SwipeX, ViewProps,
     },
+    space_bridge::{PluginSurfaceLimits, SpaceBridgeSink},
     style::{
         BorderStyle, Borders, Color, CornerRadii, DecorationDashes, DecorationStyle, EllipsizeMode,
         EnvVar, FamilyName, FontFamily, FontFeatureSettings, FontSmoothing, FontVariant,
