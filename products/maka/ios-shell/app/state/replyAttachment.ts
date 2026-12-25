@@ -49,10 +49,17 @@ export function attachmentReports(rows: readonly HistoryRow[]) {
   return turns;
 }
 
+export function liveReplyTurnId(
+  run: { runId: string; turnId: string } | null | undefined,
+  previewRunId: string | null | undefined,
+): string | undefined {
+  return run && previewRunId && run.runId === previewRunId ? run.turnId : undefined;
+}
+
 export function replyAttachment(
   target: string,
   current: string,
-  chunk: AgentHistoryChunk | undefined,
+  turn: AgentHistoryChunk | string | undefined,
   reports: () => ReadonlyMap<string, Report[]>,
 ): ReplyArtifact | undefined {
   const match =
@@ -61,7 +68,12 @@ export function replyAttachment(
     );
   if (!match) return;
   const id = match[2]!;
-  const turnId = chunk?.position.kind === 'live' && chunk.turnId;
+  const turnId =
+    typeof turn === 'string'
+      ? turn || undefined
+      : turn?.position.kind === 'live'
+        ? (turn.turnId ?? undefined)
+        : undefined;
   const sessionId =
     match[1] ?? (turnId && reportedImageSession(reports().get(turnId) ?? [], target));
   return sessionId && sessionId !== current

@@ -63,7 +63,7 @@ mount(() => {
     shot.set(ready.url);
   }
   function Artwork() {
-    const image = preview.inlineImage(() => 'art');
+    const image = preview.inlineImage(() => ({ kind: 'artifact', id: 'art' }));
     effect(() => {
       const row = image();
       if (!row || generation() !== 1) return;

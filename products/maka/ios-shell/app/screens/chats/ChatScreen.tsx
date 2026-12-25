@@ -59,7 +59,7 @@ import {
   type MenuButtonItem,
 } from 'nsh/base';
 import { InputAccessoryView } from 'nsh/mobile';
-import { codeBlockOpen, Markdown } from '../../CodeBlockModal';
+import { codeBlockOpen } from '../../CodeBlockModal';
 import { pendingRequests } from '../../approvalDeck';
 import {
   attachmentRange,
@@ -138,7 +138,7 @@ import {
   type SideDraftSource,
   type SideDraftRequest,
 } from '../../state/sideQuestions';
-import { motion, spacing, type } from '../../theme/tokens';
+import { increaseContrast, motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
   ActionButton,
@@ -152,7 +152,7 @@ import {
 } from '../../ui';
 import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 
-import { attachmentReports, replyAttachment } from '../../state/replyAttachment';
+import { attachmentReports, liveReplyTurnId, replyAttachment } from '../../state/replyAttachment';
 import {
   conversationImage,
   createAttachmentPreview,
@@ -1232,7 +1232,8 @@ export function ChatScreen(
   const shareWorkspaceFile = async (path: string, expectedVersion?: string) => {
     const epoch = generation();
     if (epoch === undefined) return showToast(tr('Computer is offline'));
-    if (!props.active() || exporting()) return;
+    if (!props.active()) return;
+    if (exporting()) return showToast(tr('Wait for the current download to finish.'));
     const name = path.split('/').at(-1)!;
     const progress = signal(0);
     const job = { name, progress };
@@ -2340,8 +2341,12 @@ export function ChatScreen(
     </If>
   );
   const reports = computed(() => attachmentReports(historyRows()));
-  const imagesFor = (chunk: AgentHistoryChunk | undefined) => ({
-    artifact: (url: string) => replyAttachment(url, sessionId, chunk, reports),
+  const liveTurnId = () => liveReplyTurnId(ctrl.observation()?.run, ctrl.livePreview().runId);
+  const imagesFor = (
+    turn: AgentHistoryChunk | string | (() => string | undefined) | undefined,
+  ) => ({
+    artifact: (url: string) =>
+      replyAttachment(url, sessionId, typeof turn === 'function' ? turn() : turn, reports),
     inlineImage: attachmentPreview.inlineImage,
     onPreviewImage: openPreview,
     imageActions(id: string, url: string) {
@@ -4390,7 +4395,7 @@ export function ChatScreen(
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
                       onShareFile={shareWorkspaceFile}
-                      media={imagesFor(undefined)}
+                      media={imagesFor(liveTurnId)}
                       onLink={onLink}
                     />
                   </If>
@@ -4508,12 +4513,14 @@ export function ChatScreen(
                             }
                           >
                             {(text) => (
-                              <Markdown
-                                markdown={text()}
+                              <ReplyMarkdown
+                                body={text()}
                                 selectable
                                 options={{ preserveLineBreaks: true }}
                                 styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                onLinkPress={({ url }) => onLink(url)}
+                                onShareFile={shareWorkspaceFile}
+                                media={imagesFor((row() as DisplayTurn).first)}
+                                onLink={onLink}
                               />
                             )}
                           </If>
@@ -4728,12 +4735,55 @@ export function ChatScreen(
             </If>
             <If when={exporting()}>
               {(job) => (
-                <BannerNotice
-                  title={job().name}
-                  detail={tr('Loading…') + ' ' + job().progress() + '%'}
-                  actionLabel={tr('Cancel')}
-                  onAction={cancelExport}
-                />
+                <View
+                  testID="chat-export-progress"
+                  role="status"
+                  style={{
+                    backgroundColor: token('surface-elevated'),
+                    borderColor: token('border'),
+                    borderWidth: increaseContrast() ? 1 : spacing.hairline,
+                    borderRadius: spacing.panelRadius,
+                    borderCurve: 'continuous',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 12,
+                    paddingLeft: 14,
+                    paddingRight: 8,
+                    paddingVertical: 8,
+                  }}
+                >
+                  <View style={{ width: 24, alignItems: 'center', justifyContent: 'center' }}>
+                    <Icon name="file" size={18} color={token('primary')} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text
+                      style={{
+                        ...type.subheadlineMedium,
+                        color: token('foreground'),
+                        numberOfLines: 1,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {job().name}
+                    </Text>
+                    <Text
+                      style={{
+                        ...type.footnote,
+                        color: token('muted-foreground'),
+                      }}
+                    >
+                      {tr('Loading…') + ' ' + job().progress() + '%'}
+                    </Text>
+                  </View>
+                  <ActionButton
+                    title={tr('Cancel')}
+                    variant="quiet"
+                    compact
+                    pill
+                    minHeight={spacing.rowMinHeight}
+                    onPress={cancelExport}
+                  />
+                </View>
               )}
             </If>
             <If when={showJumps()}>
@@ -5499,6 +5549,7 @@ export function ChatScreen(
           <AttachmentPreviewModal
             preview={attachmentPreview}
             onShareFile={shareWorkspaceFile}
+            exporting={exporting() !== null}
             draftAction={imageDraftAction()}
             markup={markupAction()}
             onRemove={
