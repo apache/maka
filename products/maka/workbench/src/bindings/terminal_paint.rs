@@ -19,7 +19,7 @@
 
 //! Canvas row painting from `alacritty_terminal` cells via `maka_process::terminal::display::View`.
 
-use super::terminal_query::{GridSelection, SearchMatch};
+use super::terminal_query::{GridPos, GridSelection, SearchMatch};
 use maka_plugin_core::terminal::display::Color;
 use maka_process::terminal::display::{CellFlags as Flags, View};
 use nsh_base::TerminalPalette;
@@ -492,13 +492,8 @@ pub(super) fn build_row_paint(
         ..RowPaint::default()
     };
 
-    // Collect search match ranges on this line for O(matches_on_line) lookup.
-    let mut line_matches: Vec<(u16, u16, bool)> = Vec::new();
-    for (idx, m) in hl.matches.iter().enumerate() {
-        if m.line == line {
-            line_matches.push((m.start_col, m.end_col, hl.current_match == Some(idx)));
-        }
-    }
+    let mut next_match = hl.matches.partition_point(|m| m.end.line < line);
+    let current = hl.current_match.and_then(|idx| hl.matches.get(idx));
     let link_ranges: Vec<(u16, u16)> = hl
         .hovered_link
         .map(|spans| {
@@ -548,10 +543,15 @@ pub(super) fn build_row_paint(
         }
 
         let in_selection = sel_range.is_some_and(|(sc, ec)| col < ec && col + width > sc);
-        let match_state = line_matches
-            .iter()
-            .find(|&&(sc, ec, _)| col < ec && col + width > sc)
-            .map(|&(_, _, is_cur)| is_cur);
+        let pos = GridPos { line, col };
+        while hl.matches.get(next_match).is_some_and(|m| m.end <= pos) {
+            next_match += 1;
+        }
+        let match_state = hl
+            .matches
+            .get(next_match)
+            .filter(|m| m.contains(&pos))
+            .map(|_| current.is_some_and(|m| m.contains(&pos)));
         let in_link = link_ranges
             .iter()
             .any(|&(sc, ec)| col < ec && col + width > sc);
