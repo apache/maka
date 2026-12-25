@@ -332,6 +332,14 @@ impl SourceMap {
         self.0.iter().any(|range| range.id.as_ref() == id)
     }
 
+    pub(crate) fn covers(&self, point: &SourcePoint) -> bool {
+        self.0.iter().any(|range| {
+            range.id == point.id
+                && range.source_start <= point.byte
+                && point.byte < range.source_end
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -433,13 +441,27 @@ impl SourceGeometry {
         self.index();
     }
 
+    #[cfg(test)]
     pub(crate) fn first_visible(&self, start: f32, end: f32) -> Option<(SourcePoint, f32)> {
+        self.first_visible_matching(start, end, |_| true)
+    }
+
+    pub(crate) fn first_visible_matching(
+        &self,
+        start: f32,
+        end: f32,
+        mut accept: impl FnMut(&SourcePoint) -> bool,
+    ) -> Option<(SourcePoint, f32)> {
         let first = self.lines.partition_point(|line| line.through <= start);
-        self.lines[first..]
+        let line = self.lines[first..]
             .iter()
             .take_while(|line| line.y < end)
-            .find(|line| line.y + line.height > start)
-            .map(|line| (line.point.clone(), line.y))
+            .find(|line| line.y + line.height > start && accept(&line.point))?;
+        // Multiple rendered lines can share one replacement source range (e.g.
+        // HTML tables/details or multi-line math); return the exact Y that
+        // `position(&point)` resolves to so reading-pin anchoring never drifts.
+        let y = self.position(&line.point).unwrap_or(line.y);
+        Some((line.point.clone(), y))
     }
 
     pub(crate) fn position(&self, point: &SourcePoint) -> Option<f32> {
@@ -641,5 +663,39 @@ mod tests {
             }),
             Some(16.0)
         );
+    }
+
+    #[test]
+    fn first_visible_matches_position_for_shared_multiline_replacement_ranges() {
+        // Multi-row HTML tables and multi-line replacement blocks emit distinct
+        // rendered lines sharing the same `[source_start, source_end)` range.
+        let make_cell = |text: &str| {
+            source(
+                text,
+                TextSource::Mapped {
+                    id: "doc".into(),
+                    segments: vec![TextSourceSegment {
+                        start: 0,
+                        end: text.encode_utf16().count() as u32,
+                        source_start: 100,
+                        source_end: 200,
+                        kind: TextSourceKind::Replacement,
+                    }],
+                },
+            )
+        };
+        let head = make_cell("Header").geometry("Header", vec![line(0, 6, 0.0)]);
+        let body = make_cell("Value").geometry("Value", vec![line(0, 5, 0.0)]);
+        let mut geom = SourceGeometry::default();
+        geom.append(&head, 100.0, (f32::NEG_INFINITY, f32::INFINITY));
+        geom.append(&body, 138.0, (f32::NEG_INFINITY, f32::INFINITY));
+        geom.finish();
+
+        // Viewport starts at 120.0: header (100..116) is scrolled above, body (138..154) is first visible.
+        // Captured Y must equal `position(&point)` (100.0) so Pin::Reading has zero self-drift.
+        let (point, captured_y) = geom.first_visible(120.0, 400.0).expect("visible body row");
+        assert_eq!(point.byte, 100);
+        assert_eq!(captured_y, 100.0);
+        assert_eq!(geom.position(&point), Some(captured_y));
     }
 }

@@ -37,9 +37,12 @@ impl<M: TextEngine> Core<M> {
         }
         let committed = !flush;
         let mut seats = Vec::new();
+        let mut omitted = Vec::new();
         for &text_key in &self.source_texts {
             if let Some(seat) = self.seat_in_reader(reader, text_key, None, committed) {
                 seats.push(seat);
+            } else if committed {
+                omitted.push(text_key);
             }
         }
         if seats.is_empty() {
@@ -52,8 +55,48 @@ impl<M: TextEngine> Core<M> {
         {
             self.source_geometry_walks += 1;
         }
-        self.source_geometry(seats, None, flush)
-            .first_visible(start, end)
+        let geometry = self.source_geometry(seats, None, flush);
+        geometry.first_visible_matching(start, end, |point| {
+            let target = if let Some(provider) = self.source_provider(reader, point) {
+                let list = self.nodes[provider as usize]
+                    .list
+                    .as_ref()
+                    .expect("source provider");
+                if let Some(source) = list.source_rows.as_ref() {
+                    // Skip points whose provider resolves `point.byte` to an unmounted row
+                    // (e.g. a recycled earlier sibling sharing one HTML block's byte range).
+                    let SourceRow::Row(index) = source.row(point.byte) else {
+                        return false;
+                    };
+                    if !list.slots.iter().any(|slot| slot.ready() == Some(index)) {
+                        return false;
+                    }
+                    Some((provider, index))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            // During pre-commit capture (`committed`), skip points that also live
+            // in a culled earlier leaf: `reading_position` unculls all matching
+            // leaves and would resolve to that earlier leaf's Y, bouncing upward.
+            !omitted.iter().any(|&text_key| {
+                let Some(node) = self.nodes.get(text_key as usize) else {
+                    return false;
+                };
+                let covers = node
+                    .layout
+                    .and_then(|layout| self.layout.get_node_context(layout))
+                    .is_some_and(
+                        |cx| matches!(cx, LeafContext::Text(cx) if cx.sources.covers(point)),
+                    );
+                covers
+                    && self
+                        .seat_in_reader(reader, text_key, target, false)
+                        .is_some()
+            })
+        })
     }
 
     fn source_geometry(

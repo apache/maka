@@ -2717,3 +2717,154 @@ fn a_dialog_returns_to_the_current_item_and_not_a_recycled_cell() {
     apply(&mut c, shared_view(8, 4, &frame, "two", false));
     assert_eq!(pair(&c.commit().unwrap().items), Some((Some(5), Some(8))));
 }
+
+#[test]
+fn scrolling_past_first_row_of_shared_source_html_table_does_not_bounce_back() {
+    use crate::prelude::*;
+    use crate::text_source::{TextSource, TextSourceKind, TextSourceSegment};
+
+    thread_local! {
+        static TOP_HEIGHT: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn HtmlTableReader() -> impl IntoElement {
+        let top_h = signal(200.0f32);
+        TOP_HEIGHT.set(Some(top_h));
+        let shared_source = |label: &str| {
+            Some(std::sync::Arc::new(TextSource::Mapped {
+                id: "msg-1".into(),
+                segments: vec![TextSourceSegment {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    source_start: 100,
+                    source_end: 200,
+                    kind: TextSourceKind::Replacement,
+                }],
+            }))
+        };
+        list(1, move |_| {
+            view()
+                .flex_col()
+                .child(view().h(move || px(top_h.get())))
+                .child(
+                    // Multi-row HTML table: header and body cells share one
+                    // Replacement range `[100, 200)`.
+                    view()
+                        .flex_col()
+                        .child(
+                            view()
+                                .h(px(40.0))
+                                .child(text("Header").text_source(shared_source("Header"))),
+                        )
+                        .child(
+                            view()
+                                .h(px(40.0))
+                                .child(text("Value").text_source(shared_source("Value"))),
+                        ),
+                )
+                .child(view().h(px(1200.0)))
+        })
+        .h(px(400.0))
+        .follow_end(px(24.0))
+    }
+
+    let mut rig = ScrollRig::mount::<HtmlTableReader>();
+    // Scroll down past the header row (200..240) so the body row (240..280) is first visible.
+    let scrolls = rig.scroll_to(220.0);
+    assert!(
+        scrolls.is_empty(),
+        "scrolling down onto a later row of a shared-source HTML table must not bounce upward: {scrolls:?}"
+    );
+    assert_eq!(rig.y, 220.0);
+
+    // Continued downward scrolling must progress smoothly without snapping back.
+    let scrolls2 = rig.scroll_to(250.0);
+    assert!(
+        scrolls2.is_empty(),
+        "unexpected bounce on continued downward scroll: {scrolls2:?}"
+    );
+    assert_eq!(rig.y, 250.0);
+
+    // Growth strictly above the table still anchors cleanly via Pin::Reading.
+    let anchor = rig.update(|| {
+        TOP_HEIGHT.get().unwrap().set(260.0);
+    });
+    assert_eq!(rig.y, 310.0, "expected +60pt anchor shift, got {anchor:?}");
+}
+
+#[test]
+fn tall_shared_source_html_table_with_culled_header_does_not_bounce_back() {
+    use crate::prelude::*;
+    use crate::text_source::{TextSource, TextSourceKind, TextSourceSegment};
+
+    thread_local! {
+        static TALL_TOP: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn TallHtmlTableReader() -> impl IntoElement {
+        let top_h = signal(200.0f32);
+        TALL_TOP.set(Some(top_h));
+        let shared_source = |label: &str| {
+            Some(std::sync::Arc::new(TextSource::Mapped {
+                id: "msg-tall".into(),
+                segments: vec![TextSourceSegment {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    source_start: 100,
+                    source_end: 200,
+                    kind: TextSourceKind::Replacement,
+                }],
+            }))
+        };
+        let after_source = Some(std::sync::Arc::new(TextSource::Literal {
+            id: "msg-tall".into(),
+            offset: 210,
+        }));
+        list(1, move |_| {
+            view()
+                .flex_col()
+                .child(view().h(move || px(top_h.get())))
+                .child(
+                    view()
+                        .flex_col()
+                        .child(
+                            view()
+                                .h(px(40.0))
+                                .child(text("Header").text_source(shared_source("Header"))),
+                        )
+                        .child(view().h(px(2000.0)))
+                        .child(
+                            view()
+                                .h(px(40.0))
+                                .child(text("Tail").text_source(shared_source("Tail"))),
+                        ),
+                )
+                .child(
+                    view()
+                        .h(px(40.0))
+                        .child(text("After paragraph").text_source(after_source.clone())),
+                )
+                .child(view().h(px(1200.0)))
+        })
+        .h(px(400.0))
+        .follow_end(px(24.0))
+    }
+
+    let mut rig = ScrollRig::mount::<TallHtmlTableReader>();
+    // Scroll far enough down that Header (200..240) is culled while Tail (2240..2280)
+    // and After paragraph (2280..2320) are visible.
+    let scrolls = rig.scroll_to(2250.0);
+    assert!(
+        scrolls.is_empty(),
+        "culled earlier sibling of a shared-source HTML block must not cause upward bounce: {scrolls:?}"
+    );
+    assert_eq!(rig.y, 2250.0);
+
+    // Growth above the table anchors via the next visible paragraph ("After paragraph").
+    let anchor = rig.update(|| {
+        TALL_TOP.get().unwrap().set(250.0);
+    });
+    assert_eq!(rig.y, 2300.0, "expected +50pt anchor shift, got {anchor:?}");
+}
