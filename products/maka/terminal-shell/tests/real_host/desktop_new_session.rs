@@ -554,6 +554,7 @@ impl Desktop {
     }
 
     /// Opens the one folded step group and returns where `step` is in it.
+    #[cfg(target_os = "macos")]
     async fn open_group(&self, step: &str) -> Bounds<nsh_terminal::Pixels> {
         self.press("Process group").await;
         self.control(step).await

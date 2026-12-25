@@ -19,7 +19,9 @@
 
 //! Git Bash discovery for the Windows Bash tool shell preference.
 
+#[cfg(any(windows, test))]
 use std::ffi::OsString;
+#[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 
 /// Existing Git for Windows bash launchers, in preference order.
@@ -45,6 +47,7 @@ fn blocking_git_bash_candidates() -> Vec<String> {
     collect_git_bash(|name| std::env::var_os(name), |path| path.is_file())
 }
 
+#[cfg(any(windows, test))]
 fn dedupe_key(text: &str) -> String {
     #[cfg(windows)]
     {
@@ -56,6 +59,7 @@ fn dedupe_key(text: &str) -> String {
     }
 }
 
+#[cfg(any(windows, test))]
 fn collect_git_bash(
     env: impl Fn(&str) -> Option<OsString>,
     is_file: impl Fn(&Path) -> bool,

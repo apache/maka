@@ -26,8 +26,10 @@ pub(crate) struct Mixer(HashMap<MediaTrackId, VecDeque<Bytes>>);
 
 fn samples(bytes: &[u8]) -> impl Iterator<Item = i16> + '_ {
     bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b))
 }
 
 pub(crate) fn level(bytes: &[u8]) -> f32 {

@@ -248,16 +248,12 @@ fn strip_tilde_prefix(source: &str) -> Option<&str> {
     if source == "~" {
         return Some("");
     }
-    let rest = source.strip_prefix("~/").or_else(|| {
-        #[cfg(windows)]
-        {
-            source.strip_prefix("~\\")
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    })?;
+    #[cfg(windows)]
+    let rest = source
+        .strip_prefix("~/")
+        .or_else(|| source.strip_prefix("~\\"))?;
+    #[cfg(not(windows))]
+    let rest = source.strip_prefix("~/")?;
     Some(rest.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\')))
 }
 fn nested(root: &Dir, path: &Path) -> Result<Dir, String> {

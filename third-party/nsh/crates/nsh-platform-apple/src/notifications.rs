@@ -113,10 +113,14 @@ pub const ICON_PIXELS: u32 = 512;
 #[doc(hidden)]
 pub type IconLoaded = Box<dyn FnOnce(Result<CFRetained<CGImage>, String>)>;
 
+/// Callback returning a notification category identifier and optional one-shot delay in seconds.
+pub type LocalNotificationOptionsFn =
+    fn(&str) -> Option<(&'static str, Option<std::num::NonZeroU32>)>;
+
 /// Native configuration for local notifications, registered before app launch.
 pub struct LocalNotifications {
     /// Registered category identifier and optional one-shot delay in seconds.
-    pub options: fn(&str) -> Option<(&'static str, Option<std::num::NonZeroU32>)>,
+    pub options: LocalNotificationOptionsFn,
     /// Map a custom response to a press identifier, or ignore it.
     pub action: fn(String, &str) -> Option<String>,
 }

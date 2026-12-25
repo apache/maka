@@ -824,7 +824,6 @@ impl Surface {
     }
 
     pub(crate) fn activation_changed(&self, active: bool) {
-        if !active {}
         if self.active.replace(active) != active
             && let Some(handler) = &*self.on_activation.borrow()
         {

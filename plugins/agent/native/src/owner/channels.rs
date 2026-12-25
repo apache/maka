@@ -61,6 +61,15 @@ use uuid::Uuid;
 
 const BRIDGE_FALLBACK_POLL: Duration = Duration::from_secs(5);
 
+struct BotChoiceReply<'a> {
+    session_id: &'a str,
+    sequence: u64,
+    choice_id: &'a str,
+    selected_option_ids: &'a [String],
+    note: Option<&'a str>,
+    inbox_operation_id: Uuid,
+}
+
 fn derive_upload_operation_id(inbox_operation_id: Uuid, index: usize) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(b"maka.channel.upload.v1\0");
@@ -1676,8 +1685,8 @@ impl Owner {
                     if !stored.archived
                         && stored.configuration.parent_session_id.as_deref() == Some(bot.as_str())
                     {
-                        let title = (!stored.configuration.title.trim().is_empty())
-                            .then(|| stored.configuration.title);
+                        let raw_title = stored.configuration.title;
+                        let title = (!raw_title.trim().is_empty()).then_some(raw_title);
                         worker_titles.insert(worker, title);
                     }
                 }
@@ -1956,14 +1965,17 @@ impl Owner {
 
     async fn channel_respond_bot_choice(
         &self,
-        session_id: &str,
-        sequence: u64,
-        choice_id: &str,
-        selected_option_ids: &[String],
-        note: Option<&str>,
-        inbox_operation_id: Uuid,
+        reply: BotChoiceReply<'_>,
         stop: &CancellationToken,
     ) -> Result<crate::contract::BotChoiceRespondResult, BackendError> {
+        let BotChoiceReply {
+            session_id,
+            sequence,
+            choice_id,
+            selected_option_ids,
+            note,
+            inbox_operation_id,
+        } = reply;
         let mut payload = json!({
             "sessionId": session_id,
             "sequence": sequence,
@@ -2269,12 +2281,14 @@ impl Owner {
                                         };
                                         match self
                                             .channel_respond_bot_choice(
-                                                &bot_session,
-                                                cmd.sequence,
-                                                &prompt.id,
-                                                &selected_option_ids,
-                                                note.as_deref(),
-                                                pending.operation_id,
+                                                BotChoiceReply {
+                                                    session_id: &bot_session,
+                                                    sequence: cmd.sequence,
+                                                    choice_id: &prompt.id,
+                                                    selected_option_ids: &selected_option_ids,
+                                                    note: note.as_deref(),
+                                                    inbox_operation_id: pending.operation_id,
+                                                },
                                                 stop,
                                             )
                                             .await
@@ -8464,7 +8478,7 @@ mod tests {
             json!({ "sessionId": bot, "after": 0, "limit": 0 }),
         )
         .await;
-        assert!(outbox["openChoices"].as_array().map_or(true, Vec::is_empty));
+        assert!(outbox["openChoices"].as_array().is_none_or(Vec::is_empty));
 
         retire(&host).await;
         h.finish(mock).await;
