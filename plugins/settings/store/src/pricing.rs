@@ -30,6 +30,7 @@ use maka_agent_facts::pricing::ResetEffect;
 use maka_agent_facts::pricing::Update;
 use maka_agent_facts::pricing::Updated;
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
 
 pub fn builtin_pricing(model_key: &str) -> Option<&'static Pricing> {
     catalog::lookup(model_key)
@@ -51,15 +52,16 @@ impl ConfigurationStore {
         self.transaction(TransactionMode::Deferred, move |connection| {
             let revision = revision(connection)?;
             let record: Option<String> = connection
-                .prepare_cached("SELECT record_json FROM effective_pricing WHERE model_key = ?")?
-                .query_row(rusqlite::params![key], |row| row.get(0))
+                .prepare_cached("SELECT record_json FROM pricing_overrides WHERE model_key = ?")?
+                .query_row(rusqlite::params![&key], |row| row.get(0))
                 .optional()?;
             let quote = maka_agent_facts::pricing::Quote {
                 provider_id,
                 revision,
-                pricing: record
-                    .map(|record| serde_json::from_str(&record))
-                    .transpose()?,
+                pricing: match record {
+                    Some(record) => Some(serde_json::from_str(&record)?),
+                    None => catalog::lookup(&key).cloned(),
+                },
             };
             quote.validate(&model).map_err(invalid)?;
             Ok(quote)
@@ -71,35 +73,67 @@ impl ConfigurationStore {
     pub async fn query_pricing(&self, query: Query) -> Result<Page> {
         self.transaction(TransactionMode::Deferred, move |connection| {
             let revision = revision(connection)?;
+            if let Query::Continue {
+                revision: expected,
+                offset,
+            } = &query
+            {
+                if *expected > MAX_REVISION || *offset > i64::MAX as u64 {
+                    return Err(invalid("invalid pricing continuation"));
+                }
+                if *expected != revision {
+                    return Ok(Page::RevisionChanged {
+                        expected_revision: *expected,
+                        actual_revision: revision,
+                    });
+                }
+            }
+            let mut effective: BTreeMap<Vec<u8>, Entry> = catalog::prices()
+                .iter()
+                .map(|pricing| {
+                    (
+                        sort_key(&pricing.model_key),
+                        Entry::Builtin {
+                            pricing: pricing.clone(),
+                        },
+                    )
+                })
+                .collect();
+            let overrides: Vec<String> = connection
+                .prepare_cached("SELECT record_json FROM pricing_overrides")?
+                .query_map(rusqlite::params![], |row| row.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for record in overrides {
+                let pricing: Pricing = serde_json::from_str(&record)?;
+                let key = sort_key(&pricing.model_key);
+                let reset_effect = if effective.contains_key(&key) {
+                    ResetEffect::RestoreBuiltin
+                } else {
+                    ResetEffect::BecomeUnpriced
+                };
+                effective.insert(
+                    key,
+                    Entry::Custom {
+                        pricing,
+                        reset_effect,
+                    },
+                );
+            }
             let offset = match query {
                 Query::Start => 0,
-                Query::Continue { revision: expected, offset } => {
-                    if expected > MAX_REVISION || offset > i64::MAX as u64 {
-                        return Err(invalid("invalid pricing continuation"));
-                    }
-                    if expected != revision {
-                        return Ok(Page::RevisionChanged { expected_revision: expected, actual_revision: revision });
-                    }
-                    let count: i64 = connection.prepare_cached("SELECT COUNT(*) FROM effective_pricing")?.query_row(rusqlite::params![], |row| row.get(0))?;
-                    if offset >= unsigned(count)? {
-                        return Err(invalid("pricing offset is outside the catalog"));
-                    }
-                    offset
+                Query::Continue { offset, .. } if offset >= effective.len() as u64 => {
+                    return Err(invalid("pricing offset is outside the catalog"));
                 }
+                Query::Continue { offset, .. } => offset,
             };
-            let rows: Vec<(String, bool, bool)> = connection.prepare_cached("SELECT record_json, custom, builtin FROM effective_pricing ORDER BY sort_key LIMIT ? OFFSET ?")?.query_map(rusqlite::params![(PAGE_ITEMS + 1) as i64, offset as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,)))?.collect::<std::result::Result<Vec<_>, _>>()?;
             let mut entries = Vec::new();
             let mut bytes = 0;
             let mut more = false;
-            for (record_json, custom, builtin) in rows {
-                let pricing = serde_json::from_str(&record_json)?;
-                let entry = if custom {
-                    Entry::Custom { pricing, reset_effect: if builtin {
-                        ResetEffect::RestoreBuiltin
-                    } else { ResetEffect::BecomeUnpriced } }
-                } else { Entry::Builtin { pricing } };
+            for entry in effective.into_values().skip(offset as usize) {
                 let size = serde_json::to_vec(&entry)?.len() + 1;
-                if entries.len() == PAGE_ITEMS || (!entries.is_empty() && bytes + size > PAGE_ENTRY_BYTES) {
+                if entries.len() == PAGE_ITEMS
+                    || (!entries.is_empty() && bytes + size > PAGE_ENTRY_BYTES)
+                {
                     more = true;
                     break;
                 }
@@ -107,8 +141,14 @@ impl ConfigurationStore {
                 entries.push(entry);
             }
             let next_offset = more.then_some(offset + entries.len() as u64);
-            Ok(Page::Page { revision, offset, entries, next_offset })
-        }).await
+            Ok(Page::Page {
+                revision,
+                offset,
+                entries,
+                next_offset,
+            })
+        })
+        .await
     }
 
     pub async fn update_pricing(&self, update: Update) -> Result<Updated> {
