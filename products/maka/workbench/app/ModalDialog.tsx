@@ -35,6 +35,7 @@ import {
 } from 'nsh';
 import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
 import { dialogTop } from './chrome';
+import { hasActiveHoldDictation, holdDictation } from './holdDictation';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
@@ -256,6 +257,10 @@ export function ModalDialog(props: {
       onOpen={props.onOpen}
       onClose={props.onClose}
       onCancel={({ reason }) => {
+        if (reason === 'cancel' && hasActiveHoldDictation()) {
+          holdDictation.cancelAll();
+          return;
+        }
         if (!dismissOnBackdrop() && reason === 'backdropPress') return;
         props.onCancel();
       }}

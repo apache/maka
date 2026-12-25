@@ -17,47 +17,147 @@
  * under the License.
  */
 
-import { signal, split, type InputRef, type JSX } from 'nsh';
+import { signal, split, type GestureResponderEvent, type InputRef, type JSX } from 'nsh';
 import { Input as BaseInput } from 'nsh/base';
-import { bindHoldDictationTarget } from './holdDictation';
+import { bindHoldDictationTarget, isHoldDictationListeningEnabled } from './holdDictation';
 
 type BaseInputProps = Parameters<typeof BaseInput>[0];
+
+export type WorkbenchInputProps = BaseInputProps & {
+  /** Explicitly disable click-and-hold dictation (for example, revealable secret fields). */
+  holdToDictate?: boolean;
+};
+
+type InputHoldSnapshot = {
+  editEpoch: number;
+  selection: { start: number; end: number } | null;
+  value: string | undefined;
+};
 
 function assignInputRef(refProp: BaseInputProps['ref'], node: InputRef) {
   if (typeof refProp === 'function') refProp(node);
 }
 
 /** Standard Workbench text input with optional click-and-hold voice dictation. */
-export function WorkbenchInput(props: BaseInputProps): JSX.Element {
+export function WorkbenchInput(props: WorkbenchInputProps): JSX.Element {
   const [own, rest] = split(props, [
+    'holdToDictate',
     'ref',
     'onLayout',
+    'onChange',
     'onCompositionChange',
     'onSelectionChange',
     'onTouchStartCapture',
     'onTouchMoveCapture',
     'onTouchEndCapture',
     'onTouchCancelCapture',
+    'onFocus',
     'onBlur',
     'onKeyPress',
   ]);
   let node: InputRef | null = null;
+  let editEpoch = 0;
+  const focused = signal(Boolean(rest.autoFocus));
   const composing = signal(false);
   const selection = signal<{ start: number; end: number } | null>(null);
 
+  const holdEnabled = () =>
+    own.holdToDictate !== false &&
+    !rest.masked &&
+    !rest.readonly &&
+    !rest.disabled &&
+    isHoldDictationListeningEnabled();
+
   const hold = bindHoldDictationTarget({
     readonly: () => Boolean(rest.readonly),
-    masked: () => Boolean(rest.masked),
+    masked: () => Boolean(rest.masked) || own.holdToDictate === false,
     disabled: () => Boolean(rest.disabled),
     composing,
     scrollable: () => Boolean(rest.multiline),
     selection,
-    insertText(text) {
-      if (!node || composing() || rest.readonly || rest.masked || rest.disabled) return false;
+    captureSnapshot: (): InputHoldSnapshot => ({
+      editEpoch,
+      selection: selection() ? { ...selection()! } : null,
+      value: rest.value,
+    }),
+    insertText(text, rawSnapshot) {
+      const snap = rawSnapshot as InputHoldSnapshot | null;
+      if (
+        !node ||
+        !snap ||
+        !focused() ||
+        composing() ||
+        rest.readonly ||
+        rest.masked ||
+        own.holdToDictate === false ||
+        rest.disabled
+      ) {
+        return false;
+      }
+      if (editEpoch !== snap.editEpoch) return false;
+      if (snap.value !== undefined && rest.value !== snap.value) return false;
+      const curSel = selection();
+      if (
+        snap.selection &&
+        curSel &&
+        (curSel.start !== snap.selection.start || curSel.end !== snap.selection.end)
+      ) {
+        return false;
+      }
       node.insertText(text);
       return true;
     },
   });
+
+  const handleLayout: BaseInputProps['onLayout'] = (event) => {
+    hold.onLayout(event);
+    own.onLayout?.(event);
+  };
+  const handleChange: BaseInputProps['onChange'] = (event) => {
+    editEpoch += 1;
+    own.onChange?.(event);
+  };
+  const handleCompositionChange: BaseInputProps['onCompositionChange'] = (event) => {
+    editEpoch += 1;
+    composing.set(event.composing);
+    own.onCompositionChange?.(event);
+  };
+  const handleSelectionChange: BaseInputProps['onSelectionChange'] = (event) => {
+    selection.set(event);
+    own.onSelectionChange?.(event);
+  };
+  const handleTouchStartCapture = (event: GestureResponderEvent) => {
+    focused.set(true);
+    hold.onTouchStartCapture(event);
+    own.onTouchStartCapture?.(event);
+  };
+  const handleTouchMoveCapture = (event: GestureResponderEvent) => {
+    hold.onTouchMoveCapture(event);
+    own.onTouchMoveCapture?.(event);
+  };
+  const handleTouchEndCapture = (event: GestureResponderEvent) => {
+    hold.onTouchEndCapture();
+    own.onTouchEndCapture?.(event);
+  };
+  const handleTouchCancelCapture = (event: GestureResponderEvent) => {
+    hold.onTouchCancelCapture();
+    own.onTouchCancelCapture?.(event);
+  };
+  const handleFocus = () => {
+    focused.set(true);
+    own.onFocus?.();
+  };
+  const handleBlur = () => {
+    focused.set(false);
+    editEpoch += 1;
+    hold.onBlur();
+    own.onBlur?.();
+  };
+  const handleKeyPress: BaseInputProps['onKeyPress'] = (event) => {
+    editEpoch += 1;
+    hold.onKeyPress(event.key);
+    own.onKeyPress?.(event);
+  };
 
   return (
     <BaseInput
@@ -66,42 +166,17 @@ export function WorkbenchInput(props: BaseInputProps): JSX.Element {
         node = el;
         assignInputRef(own.ref, el);
       }}
-      onLayout={(event) => {
-        hold.onLayout(event);
-        own.onLayout?.(event);
-      }}
-      onCompositionChange={(event) => {
-        composing.set(event.composing);
-        own.onCompositionChange?.(event);
-      }}
-      onSelectionChange={(event) => {
-        selection.set(event);
-        own.onSelectionChange?.(event);
-      }}
-      onTouchStartCapture={(event) => {
-        hold.onTouchStartCapture(event);
-        own.onTouchStartCapture?.(event);
-      }}
-      onTouchMoveCapture={(event) => {
-        hold.onTouchMoveCapture(event);
-        own.onTouchMoveCapture?.(event);
-      }}
-      onTouchEndCapture={(event) => {
-        hold.onTouchEndCapture();
-        own.onTouchEndCapture?.(event);
-      }}
-      onTouchCancelCapture={(event) => {
-        hold.onTouchCancelCapture();
-        own.onTouchCancelCapture?.(event);
-      }}
-      onBlur={() => {
-        hold.onBlur();
-        own.onBlur?.();
-      }}
-      onKeyPress={(event) => {
-        hold.onKeyPress(event.key);
-        own.onKeyPress?.(event);
-      }}
+      onLayout={holdEnabled() ? handleLayout : own.onLayout}
+      onChange={holdEnabled() ? handleChange : own.onChange}
+      onCompositionChange={holdEnabled() ? handleCompositionChange : own.onCompositionChange}
+      onSelectionChange={holdEnabled() ? handleSelectionChange : own.onSelectionChange}
+      onTouchStartCapture={holdEnabled() ? handleTouchStartCapture : own.onTouchStartCapture}
+      onTouchMoveCapture={holdEnabled() ? handleTouchMoveCapture : own.onTouchMoveCapture}
+      onTouchEndCapture={holdEnabled() ? handleTouchEndCapture : own.onTouchEndCapture}
+      onTouchCancelCapture={holdEnabled() ? handleTouchCancelCapture : own.onTouchCancelCapture}
+      onFocus={holdEnabled() ? handleFocus : own.onFocus}
+      onBlur={holdEnabled() ? handleBlur : own.onBlur}
+      onKeyPress={holdEnabled() ? handleKeyPress : own.onKeyPress}
     />
   );
 }

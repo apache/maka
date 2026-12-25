@@ -162,6 +162,7 @@ export function SettingsField(
           onChange={({ value }) => props.change(value)}
           onCompositionChange={({ composing }) => props.composing?.(composing)}
           masked={props.masked}
+          holdToDictate={!props.masked}
           readonly={props.readonly || props.disabled}
           autoCapitalize="none"
           autoCorrect={false}

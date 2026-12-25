@@ -22,11 +22,8 @@ import test from 'node:test';
 import {
   HOLD_DICTATION_DELAY_MS,
   HOLD_DICTATION_MULTI_CLICK_WINDOW_MS,
-  clampCapsulePosition,
   createHoldDictationMachine,
-  hasActiveHoldDictation,
   isHoldTargetEligible,
-  setHoldDictationActive,
 } from '../app/holdDictationCore.ts';
 
 function fakeTimers() {
@@ -84,7 +81,6 @@ test('stationary left mouse hold triggers after 400ms and stops to transcribe on
       pointerType: 'mouse',
       pageX: 120,
       pageY: 200,
-      clickCount: 1,
       nowMs: 1000,
     }),
     true,
@@ -115,35 +111,44 @@ test('stationary left mouse hold triggers after 400ms and stops to transcribe on
 test('short click released before 400ms cancels pending hold without starting dictation', () => {
   const clock = fakeTimers();
   const events = [];
+  let pendingCancelled = 0;
   const machine = createHoldDictationMachine(
     {
       isEligible: () => true,
       onStartRecording: () => events.push('start'),
       onStopAndTranscribe: () => events.push('stop'),
       onCancelRecording: () => events.push('cancel'),
+      onCancelPending: () => {
+        pendingCancelled += 1;
+      },
     },
     { timers: clock.timers },
   );
 
   assert.equal(
-    machine.pointerDown({ pointerType: 'mouse', pageX: 50, pageY: 50, clickCount: 1, nowMs: 1000 }),
+    machine.pointerDown({ pointerType: 'mouse', pageX: 50, pageY: 50, nowMs: 1000 }),
     true,
   );
   assert.equal(machine.pointerUp(), false);
   assert.equal(machine.phase(), 'idle');
   assert.equal(clock.pendingCount(), 0);
+  assert.equal(pendingCancelled, 1);
   assert.deepEqual(events, []);
 });
 
 test('drag movement beyond 6px immediately cancels pending hold so text selection wins', () => {
   const clock = fakeTimers();
   const events = [];
+  let pendingCancelled = 0;
   const machine = createHoldDictationMachine(
     {
       isEligible: () => true,
       onStartRecording: () => events.push('start'),
       onStopAndTranscribe: () => events.push('stop'),
       onCancelRecording: () => events.push('cancel'),
+      onCancelPending: () => {
+        pendingCancelled += 1;
+      },
     },
     { timers: clock.timers },
   );
@@ -153,7 +158,6 @@ test('drag movement beyond 6px immediately cancels pending hold so text selectio
       pointerType: 'mouse',
       pageX: 100,
       pageY: 100,
-      clickCount: 1,
       nowMs: 1000,
     }),
     true,
@@ -161,6 +165,7 @@ test('drag movement beyond 6px immediately cancels pending hold so text selectio
   assert.equal(machine.pointerMove({ pageX: 107, pageY: 100 }), true);
   assert.equal(machine.phase(), 'idle');
   assert.equal(clock.pendingCount(), 0);
+  assert.equal(pendingCancelled, 1);
   clock.fireAll();
   assert.deepEqual(events, []);
 });
@@ -189,68 +194,24 @@ test('rejects non-mouse pointers, NSH modifier clicks, 500ms multi-clicks, and s
   );
 
   // NSH Modifiers payload keys: control, alt, shift, platform, altGraph
-  assert.equal(
-    machine.pointerDown({
-      pointerType: 'mouse',
-      pageX: 70,
-      pageY: 10,
-      modifiers: { control: true },
-      nowMs: 3000,
-    }),
-    false,
-  );
-  assert.equal(
-    machine.pointerDown({
-      pointerType: 'mouse',
-      pageX: 100,
-      pageY: 10,
-      modifiers: { shift: true },
-      nowMs: 4000,
-    }),
-    false,
-  );
-  assert.equal(
-    machine.pointerDown({
-      pointerType: 'mouse',
-      pageX: 130,
-      pageY: 10,
-      modifiers: { platform: true },
-      nowMs: 5000,
-    }),
-    false,
-  );
-  assert.equal(
-    machine.pointerDown({
-      pointerType: 'mouse',
-      pageX: 150,
-      pageY: 10,
-      modifiers: { alt: true },
-      nowMs: 6000,
-    }),
-    false,
-  );
-  assert.equal(
-    machine.pointerDown({
-      pointerType: 'mouse',
-      pageX: 170,
-      pageY: 10,
-      modifiers: { altGraph: true },
-      nowMs: 7000,
-    }),
-    false,
-  );
-
-  // Explicit clickCount > 1
-  assert.equal(
-    machine.pointerDown({
-      pointerType: 'mouse',
-      pageX: 190,
-      pageY: 10,
-      clickCount: 2,
-      nowMs: 8000,
-    }),
-    false,
-  );
+  for (const [idx, modifiers] of [
+    { control: true },
+    { shift: true },
+    { platform: true },
+    { alt: true },
+    { altGraph: true },
+  ].entries()) {
+    assert.equal(
+      machine.pointerDown({
+        pointerType: 'mouse',
+        pageX: 70 + idx * 20,
+        pageY: 10,
+        modifiers,
+        nowMs: 3000 + idx * 1000,
+      }),
+      false,
+    );
+  }
 
   // Scrollbar gutter on scrollable multiline input
   assert.equal(
@@ -266,7 +227,7 @@ test('rejects non-mouse pointers, NSH modifier clicks, 500ms multi-clicks, and s
     false,
   );
 
-  // Rapid double-click within 500ms at same coordinates without explicit clickCount
+  // Rapid double-click within 500ms at same coordinates
   assert.equal(
     machine.pointerDown({ pointerType: 'mouse', pageX: 240, pageY: 40, nowMs: 10000 }),
     true,
@@ -342,11 +303,12 @@ test('Escape and blur cancel active recording without transcribing; keydown/blur
   assert.deepEqual(events, ['start', 'cancel', 'start', 'cancel']);
 });
 
-test('re-checks eligibility and rejects non-empty selection expansion when 400ms timer fires', () => {
+test('re-checks eligibility, rejects non-empty selection expansion, and invokes onCancelPending on auto-cancel', () => {
   const clock = fakeTimers();
   let eligible = true;
   let selection = { start: 3, end: 3 };
   let started = 0;
+  let pendingCancelled = 0;
   const machine = createHoldDictationMachine(
     {
       isEligible: () => eligible,
@@ -356,11 +318,14 @@ test('re-checks eligibility and rejects non-empty selection expansion when 400ms
       },
       onStopAndTranscribe: () => {},
       onCancelRecording: () => {},
+      onCancelPending: () => {
+        pendingCancelled += 1;
+      },
     },
     { timers: clock.timers },
   );
 
-  // Eligibility flip (e.g. IME composition started) aborts
+  // Eligibility flip (e.g. IME composition started) aborts and notifies onCancelPending
   assert.equal(
     machine.pointerDown({ pointerType: 'mouse', pageX: 50, pageY: 50, nowMs: 1000 }),
     true,
@@ -368,9 +333,10 @@ test('re-checks eligibility and rejects non-empty selection expansion when 400ms
   eligible = false;
   clock.fireAll();
   assert.equal(started, 0);
+  assert.equal(pendingCancelled, 1);
   assert.equal(machine.phase(), 'idle');
 
-  // Slow drag expanding a non-empty selection before 400ms aborts
+  // Slow drag expanding a non-empty selection before 400ms aborts and notifies onCancelPending
   eligible = true;
   selection = { start: 2, end: 2 };
   assert.equal(
@@ -380,6 +346,7 @@ test('re-checks eligibility and rejects non-empty selection expansion when 400ms
   selection = { start: 2, end: 8 };
   clock.fireAll();
   assert.equal(started, 0);
+  assert.equal(pendingCancelled, 2);
   assert.equal(machine.phase(), 'idle');
 
   // Empty caret relocation (start === end) still triggers hold dictation
@@ -393,48 +360,4 @@ test('re-checks eligibility and rejects non-empty selection expansion when 400ms
   assert.equal(started, 1);
   assert.equal(machine.phase(), 'recording');
   machine.cancel();
-});
-
-test('shared hold-dictation active flag coordinates mutual exclusion', () => {
-  setHoldDictationActive(false);
-  assert.equal(hasActiveHoldDictation(), false);
-  setHoldDictationActive(true);
-  assert.equal(hasActiveHoldDictation(), true);
-  setHoldDictationActive(false);
-  assert.equal(hasActiveHoldDictation(), false);
-});
-
-test('clampCapsulePosition keeps floating capsule inside viewport bounds', () => {
-  assert.deepEqual(
-    clampCapsulePosition(
-      { x: 300, y: 200 },
-      { width: 800, height: 600 },
-      { width: 220, height: 36 },
-    ),
-    { left: 190, top: 146 },
-  );
-  assert.deepEqual(
-    clampCapsulePosition(
-      { x: 300, y: 24 },
-      { width: 800, height: 600 },
-      { width: 220, height: 36 },
-    ),
-    { left: 190, top: 42 },
-  );
-  assert.deepEqual(
-    clampCapsulePosition(
-      { x: 10, y: 200 },
-      { width: 800, height: 600 },
-      { width: 220, height: 36 },
-    ),
-    { left: 12, top: 146 },
-  );
-  assert.deepEqual(
-    clampCapsulePosition(
-      { x: 790, y: 200 },
-      { width: 800, height: 600 },
-      { width: 220, height: 36 },
-    ),
-    { left: 568, top: 146 },
-  );
 });

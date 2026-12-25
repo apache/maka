@@ -20,18 +20,18 @@
 import { host } from 'maka/host';
 import {
   cleanup,
+  context,
   effect,
   keymap,
+  Overlay,
   signal,
   Text,
   View,
-  windowSize,
   type GestureResponderEvent,
   type JSX,
 } from 'nsh';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import {
-  clampCapsulePosition,
   createHoldDictationMachine,
   hasActiveHoldDictation,
   isHoldTargetEligible,
@@ -46,6 +46,15 @@ import { C, floatingStyle, fontSizes, PILL, radius } from './ui';
 
 export { hasActiveHoldDictation };
 
+/** Identifies which window hosts an input so the floating capsule mounts in the same window. */
+export const holdDictationWindowContext = context<string>('main');
+
+export function isHoldDictationListeningEnabled(): boolean {
+  return (
+    supportsDictation() && dictationPreferences.enabled() && dictationPreferences.holdToDictate()
+  );
+}
+
 type Recording = Pick<ReturnType<typeof host.messageDictation>, 'level' | 'cancel' | 'finish'> & {
   start(): Promise<boolean>;
 };
@@ -59,11 +68,10 @@ export interface HoldDictationTarget {
   composing?: () => boolean;
   scrollable?: () => boolean;
   selection?: () => HoldDictationSelection | null;
-  insertText(text: string): boolean | Promise<boolean>;
+  captureSnapshot(): unknown;
+  insertText(text: string, snapshot: unknown): boolean | Promise<boolean>;
 }
 
-const DEFAULT_IDLE_CAPSULE_WIDTH = 280;
-const DEFAULT_RECORDING_CAPSULE_WIDTH = 420;
 const CAPSULE_HEIGHT = 38;
 const BAR_COUNT = 16;
 
@@ -76,8 +84,10 @@ function createHoldDictationController() {
   const levels = signal<number[]>(Array<number>(BAR_COUNT).fill(0));
   const seconds = signal(0);
   const anchor = signal<{ x: number; y: number } | null>(null);
+  const windowId = signal<string>('main');
 
   let activeTarget: HoldDictationTarget | null = null;
+  let capturedSnapshot: unknown = null;
   let recorder: Recording | null = null;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let escapeUnbind: (() => void) | undefined;
@@ -101,6 +111,7 @@ function createHoldDictationController() {
     recorder?.cancel();
     recorder = null;
     activeTarget = null;
+    capturedSnapshot = null;
     anchor.set(null);
     seconds.set(0);
     levels.set(Array<number>(BAR_COUNT).fill(0));
@@ -139,6 +150,10 @@ function createHoldDictationController() {
   const machine = createHoldDictationMachine({
     isEligible: () => isTargetEligible(activeTarget),
     getSelection: () => activeTarget?.selection?.() ?? null,
+    onCancelPending: () => {
+      activeTarget = null;
+      capturedSnapshot = null;
+    },
     onStartRecording: (pos) => {
       const target = activeTarget;
       if (!target) {
@@ -146,6 +161,7 @@ function createHoldDictationController() {
         return;
       }
       const token = ++sessionToken;
+      capturedSnapshot = target.captureSnapshot();
       setHoldDictationActive(true);
       anchor.set(pos);
       seconds.set(0);
@@ -228,6 +244,7 @@ function createHoldDictationController() {
       const token = sessionToken;
       const native = recorder;
       const target = activeTarget;
+      const snapshot = capturedSnapshot;
       stopPolling();
       unbindEscape();
       if (!native || !target || overlayPhase() === 'starting') {
@@ -244,7 +261,7 @@ function createHoldDictationController() {
           if (!text.trim()) {
             toast.show({ tone: 'info', message: tr('No speech detected') });
           } else {
-            const inserted = await target.insertText(text);
+            const inserted = await target.insertText(text, snapshot);
             if (!inserted) {
               toast.show({
                 tone: 'warning',
@@ -271,13 +288,21 @@ function createHoldDictationController() {
 
   return {
     overlayPhase,
+    active: () => overlayPhase() !== 'idle',
     levels,
     seconds,
     anchor,
-    pointerDown(target: HoldDictationTarget, event: GestureResponderEvent, targetWidth: number) {
+    windowId,
+    pointerDown(
+      target: HoldDictationTarget,
+      event: GestureResponderEvent,
+      targetWidth: number,
+      hostWindowId: string,
+    ) {
       if (!supportsDictation()) return;
       if (machine.phase() !== 'idle') return;
       activeTarget = target;
+      windowId.set(hostWindowId);
       const armed = machine.pointerDown({
         pointerType: event.pointerType,
         pageX: event.pageX,
@@ -293,30 +318,23 @@ function createHoldDictationController() {
     },
     pointerMove(target: HoldDictationTarget, event: GestureResponderEvent) {
       if (activeTarget !== target) return;
-      if (machine.pointerMove({ pageX: event.pageX, pageY: event.pageY })) {
-        activeTarget = null;
-      }
+      machine.pointerMove({ pageX: event.pageX, pageY: event.pageY });
     },
     pointerUp(target: HoldDictationTarget) {
       if (activeTarget !== target) return;
-      const transcribing = machine.pointerUp();
-      if (!transcribing && machine.phase() === 'idle') {
-        activeTarget = null;
-      }
+      machine.pointerUp();
     },
     pointerCancel(target: HoldDictationTarget) {
       if (activeTarget !== target) return;
       machine.pointerCancel();
-      if (machine.phase() === 'idle') activeTarget = null;
     },
     keyDown(target: HoldDictationTarget, key: string) {
       if (activeTarget !== target) return;
       machine.keyDown(key);
-      if (machine.phase() === 'idle') activeTarget = null;
     },
     blur(target: HoldDictationTarget) {
       if (activeTarget !== target) return;
-      if (machine.blur()) activeTarget = null;
+      machine.blur();
     },
     detach(target: HoldDictationTarget) {
       if (activeTarget !== target) return;
@@ -340,13 +358,14 @@ export const holdDictation = (globals[symbol] ??= createHoldDictationController(
 
 export function bindHoldDictationTarget(target: HoldDictationTarget) {
   let width = 0;
+  const hostWindowId = holdDictationWindowContext();
   cleanup(() => holdDictation.detach(target));
   return {
     onLayout(event: { bounds: { size: { width: number } } }) {
       width = event.bounds.size.width;
     },
     onTouchStartCapture(event: GestureResponderEvent) {
-      holdDictation.pointerDown(target, event, width);
+      holdDictation.pointerDown(target, event, width, hostWindowId);
     },
     onTouchMoveCapture(event: GestureResponderEvent) {
       holdDictation.pointerMove(target, event);
@@ -370,7 +389,6 @@ export function HoldDictationCapsule(props: {
   phase: () => HoldOverlayPhase;
   levels: () => number[];
   seconds: () => number;
-  onMeasureWidth?: (width: number) => void;
   testID?: string;
 }): JSX.Element {
   const label = () => {
@@ -389,9 +407,7 @@ export function HoldDictationCapsule(props: {
   return (
     <View
       testID={props.testID ?? 'hold-dictation-capsule'}
-      onLayout={(event) => {
-        if (event.bounds.size.width > 0) props.onMeasureWidth?.(event.bounds.size.width);
-      }}
+      accessibilityElementsHidden
       style={{
         ...floatingStyle(),
         flexDirection: 'row',
@@ -447,8 +463,8 @@ export function HoldDictationCapsule(props: {
   );
 }
 
-export function HoldDictationOverlay(): JSX.Element {
-  const measuredWidth = signal<number | null>(null);
+export function HoldDictationOverlay(props: { windowId?: string }): JSX.Element {
+  const targetWindow = props.windowId ?? 'main';
 
   effect(() => {
     if (supportsDictation()) {
@@ -456,45 +472,36 @@ export function HoldDictationOverlay(): JSX.Element {
     }
   });
 
-  effect(() => {
-    if (holdDictation.overlayPhase() === 'idle') {
-      measuredWidth.set(null);
-    }
-  });
+  const shown = () =>
+    holdDictation.overlayPhase() !== 'idle' &&
+    holdDictation.windowId() === targetWindow &&
+    holdDictation.anchor() !== null;
 
-  const pos = () => {
-    const viewport = windowSize();
-    const point = holdDictation.anchor() ?? { x: viewport.width / 2, y: viewport.height - 80 };
-    const fallbackWidth =
-      holdDictation.overlayPhase() === 'recording'
-        ? DEFAULT_RECORDING_CAPSULE_WIDTH
-        : DEFAULT_IDLE_CAPSULE_WIDTH;
-    return clampCapsulePosition(point, viewport, {
-      width: measuredWidth() ?? fallbackWidth,
-      height: CAPSULE_HEIGHT,
-    });
+  const anchorBounds = () => {
+    const point = holdDictation.anchor()!;
+    return {
+      origin: { x: Math.round(point.x), y: Math.round(point.y) },
+      size: { width: 1, height: 1 },
+    };
   };
 
   return (
-    <If when={holdDictation.overlayPhase() !== 'idle'}>
-      <View
-        style={[
-          {
-            position: 'absolute',
-            left: pos().left,
-            top: pos().top,
-            zIndex: 95,
-          },
-          { pointerEvents: 'none' },
-        ]}
+    <If when={shown()}>
+      <Overlay
+        anchor={anchorBounds()}
+        placement="top"
+        align="center"
+        offset={18}
+        margin={12}
+        focusable={false}
+        style={{ pointerEvents: 'none' }}
       >
         <HoldDictationCapsule
           phase={holdDictation.overlayPhase}
           levels={holdDictation.levels}
           seconds={holdDictation.seconds}
-          onMeasureWidth={(w) => measuredWidth.set(w)}
         />
-      </View>
+      </Overlay>
     </If>
   );
 }

@@ -57,7 +57,6 @@ export interface HoldDictationPointerStart {
   targetWidth?: number;
   scrollable?: boolean;
   modifiers?: HoldDictationModifiers;
-  clickCount?: number;
   nowMs: number;
 }
 
@@ -77,6 +76,7 @@ export interface HoldDictationCallbacks {
   onStartRecording(anchor: { x: number; y: number }): void;
   onStopAndTranscribe(): void;
   onCancelRecording(): void;
+  onCancelPending?: () => void;
 }
 
 export interface HoldDictationMachineOptions {
@@ -149,22 +149,6 @@ export function isInScrollbarGutter(
   return locationX >= targetWidth - gutterPx;
 }
 
-export function clampCapsulePosition(
-  anchor: { x: number; y: number },
-  viewport: { width: number; height: number },
-  capsule: { width: number; height: number },
-  margin = 12,
-  offsetY = 18,
-): { left: number; top: number } {
-  const maxLeft = Math.max(margin, viewport.width - capsule.width - margin);
-  const left = Math.min(Math.max(margin, anchor.x - capsule.width / 2), maxLeft);
-  const above = anchor.y - capsule.height - offsetY;
-  const below = anchor.y + offsetY;
-  const maxTop = Math.max(margin, viewport.height - capsule.height - margin);
-  const top = above >= margin ? above : Math.min(Math.max(margin, below), maxTop);
-  return { left: Math.round(left), top: Math.round(top) };
-}
-
 export function createHoldDictationMachine(
   callbacks: HoldDictationCallbacks,
   options: HoldDictationMachineOptions = {},
@@ -213,7 +197,6 @@ export function createHoldDictationMachine(
       if (phase !== 'idle') return false;
       if (event.pointerType !== 'mouse') return false;
       if (hasDisqualifyingModifier(event.modifiers)) return false;
-      if (event.clickCount !== undefined && event.clickCount !== 1) return false;
       if (isRapidRepeat) return false;
       if (
         isInScrollbarGutter(event.scrollable, event.locationX, event.targetWidth, scrollbarGutterPx)
@@ -236,6 +219,7 @@ export function createHoldDictationMachine(
           hasSelectionExpanded(initialSelection, currentSelection)
         ) {
           resetToIdle();
+          callbacks.onCancelPending?.();
           return;
         }
         phase = 'recording';
@@ -249,6 +233,7 @@ export function createHoldDictationMachine(
       const distance = Math.hypot(event.pageX - startPoint.x, event.pageY - startPoint.y);
       if (distance > moveSlopPx) {
         resetToIdle();
+        callbacks.onCancelPending?.();
         return true;
       }
       return false;
@@ -257,6 +242,7 @@ export function createHoldDictationMachine(
     pointerUp(): boolean {
       if (phase === 'pending') {
         resetToIdle();
+        callbacks.onCancelPending?.();
         return false;
       }
       if (phase === 'recording') {
@@ -273,6 +259,7 @@ export function createHoldDictationMachine(
     pointerCancel(): boolean {
       if (phase === 'pending') {
         resetToIdle();
+        callbacks.onCancelPending?.();
         return true;
       }
       if (phase === 'recording') {
@@ -286,6 +273,7 @@ export function createHoldDictationMachine(
     keyDown(key: string): boolean {
       if (phase === 'pending') {
         resetToIdle();
+        callbacks.onCancelPending?.();
         return true;
       }
       if (phase === 'recording' && key.toLowerCase() === 'escape') {
@@ -299,6 +287,7 @@ export function createHoldDictationMachine(
     blur(): boolean {
       if (phase === 'pending') {
         resetToIdle();
+        callbacks.onCancelPending?.();
         return true;
       }
       if (phase === 'recording') {
@@ -312,6 +301,7 @@ export function createHoldDictationMachine(
     cancel(): boolean {
       if (phase === 'pending') {
         resetToIdle();
+        callbacks.onCancelPending?.();
         return true;
       }
       if (phase === 'recording' || phase === 'transcribing') {

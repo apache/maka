@@ -50,6 +50,7 @@ import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
+import { holdDictation, HoldDictationOverlay, holdDictationWindowContext } from './holdDictation';
 import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
 import { useLocalDayClock } from './localDayClock';
@@ -2448,6 +2449,7 @@ export function QuickLauncher(
         closeOnEscape={
           !launcherOverlay() &&
           !props.conversing() &&
+          !holdDictation.active() &&
           page() === null &&
           scope() === null &&
           panel() === null
@@ -2479,56 +2481,59 @@ export function QuickLauncher(
           props.closed();
         }}
       >
-        <QuickPopupSurface
-          visible={() => props.opened() && quick.enabled()}
-          surfaceKey={() =>
-            props.conversing()
-              ? 'conversing'
-              : panel() !== null
-                ? `panel:${panel()!.id}`
-                : 'launcher'
-          }
-          surfaceDepth={() => (props.conversing() || panel() !== null ? 1 : 0)}
-        >
-          <If
-            when={props.conversing()}
-            else={
-              <If
-                when={panel() !== null}
-                else={
-                  <Launcher
-                    overlay={launcherOverlay}
-                    history={inputs}
-                    remember={remember}
-                    quick={quick}
-                    usage={usage}
-                    focused={focused}
-                    commandHeld={commandHeld}
-                    listenOnOpen={listenOnOpen}
-                    query={query}
-                    failure={failure}
-                    page={page}
-                    scope={scope}
-                    inlineScopes={inlineScopes}
-                    selection={selection}
-                    enter={enter}
-                    leave={leave}
-                    context={() => ({ app: frontmostApp(), now: openAt() })}
-                  />
-                }
-              >
-                <Each of={panel() ? [panel()!] : []} key={(current) => String(current.id)}>
-                  {(current) => renderPanel(current())}
-                </Each>
-              </If>
+        <holdDictationWindowContext.Provider value="quick-launcher">
+          <QuickPopupSurface
+            visible={() => props.opened() && quick.enabled()}
+            surfaceKey={() =>
+              props.conversing()
+                ? 'conversing'
+                : panel() !== null
+                  ? `panel:${panel()!.id}`
+                  : 'launcher'
             }
+            surfaceDepth={() => (props.conversing() || panel() !== null ? 1 : 0)}
           >
-            <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>{props.conversation()}</View>
-          </If>
-          <If when={props.opened() && quick.enabled()}>
-            <Toaster top={12} right={12} maxWidth={340} />
-          </If>
-        </QuickPopupSurface>
+            <If
+              when={props.conversing()}
+              else={
+                <If
+                  when={panel() !== null}
+                  else={
+                    <Launcher
+                      overlay={launcherOverlay}
+                      history={inputs}
+                      remember={remember}
+                      quick={quick}
+                      usage={usage}
+                      focused={focused}
+                      commandHeld={commandHeld}
+                      listenOnOpen={listenOnOpen}
+                      query={query}
+                      failure={failure}
+                      page={page}
+                      scope={scope}
+                      inlineScopes={inlineScopes}
+                      selection={selection}
+                      enter={enter}
+                      leave={leave}
+                      context={() => ({ app: frontmostApp(), now: openAt() })}
+                    />
+                  }
+                >
+                  <Each of={panel() ? [panel()!] : []} key={(current) => String(current.id)}>
+                    {(current) => renderPanel(current())}
+                  </Each>
+                </If>
+              }
+            >
+              <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>{props.conversation()}</View>
+            </If>
+            <If when={props.opened() && quick.enabled()}>
+              <Toaster top={12} right={12} maxWidth={340} />
+              <HoldDictationOverlay windowId="quick-launcher" />
+            </If>
+          </QuickPopupSurface>
+        </holdDictationWindowContext.Provider>
       </Window>
     </>
   );

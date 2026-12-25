@@ -1574,6 +1574,7 @@ export function SettingsInput(props: {
                 props.commit?.();
               }}
               masked={isMasked()}
+              holdToDictate={!props.masked}
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}

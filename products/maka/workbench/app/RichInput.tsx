@@ -22,7 +22,7 @@ import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from
 import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { bindHoldDictationTarget } from './holdDictation';
+import { bindHoldDictationTarget, isHoldDictationListeningEnabled } from './holdDictation';
 import { Icon } from './Icon';
 import { C, inputTextStyle, isTouchIdiom } from './ui';
 
@@ -77,6 +77,7 @@ export function RichInput(props: Props) {
   const native = signal<ComposerInputRef | null>(null);
   const status = signal<ComposerInputState | null>(null);
   const composition = signal(false);
+  const liveSelection = signal<Selection>({ start: 0, end: 0 });
   const valueCount = signal(0);
   const height = signal(inputTextStyle.lineHeight);
   let alive = true;
@@ -146,6 +147,7 @@ export function RichInput(props: Props) {
       (state) => {
         if (current && alive) {
           status.set(state);
+          liveSelection.set(state.selection);
           caretMoved();
         }
       },
@@ -210,21 +212,29 @@ export function RichInput(props: Props) {
     const cap = styleMaxHeight(props.style);
     return cap !== undefined ? Math.min(height(), cap) : height();
   };
+  type RichHoldSnapshot = {
+    expectedText: string;
+    expectedSelection: Selection;
+  };
+  const holdEnabled = () => !props.readonly && isHoldDictationListeningEnabled();
   const hold = bindHoldDictationTarget({
     readonly: () => props.readonly,
     composing: () => Boolean(composition() || status()?.composing),
     scrollable: () => true,
-    selection: () => status()?.selection ?? null,
-    async insertText(text) {
+    selection: () => liveSelection(),
+    captureSnapshot: (): RichHoldSnapshot => ({
+      expectedText: props.value,
+      expectedSelection: { ...liveSelection() },
+    }),
+    async insertText(text, rawSnapshot) {
       const node = native();
-      const state = status();
-      if (!node || !state || props.readonly || state.composing) return false;
-      const sel = state.selection;
+      const snap = rawSnapshot as RichHoldSnapshot | null;
+      if (!node || !snap || props.readonly || composition() || status()?.composing) return false;
       return node.replaceRange({
-        expectedText: props.value,
-        expectedSelection: sel,
-        start: sel.start,
-        end: sel.end,
+        expectedText: snap.expectedText,
+        expectedSelection: snap.expectedSelection,
+        start: snap.expectedSelection.start,
+        end: snap.expectedSelection.end,
         text,
       });
     },
@@ -244,11 +254,11 @@ export function RichInput(props: Props) {
         hold.onLayout(event);
         caretMoved();
       }}
-      onTouchStartCapture={hold.onTouchStartCapture}
-      onTouchMoveCapture={hold.onTouchMoveCapture}
-      onTouchEndCapture={hold.onTouchEndCapture}
-      onTouchCancelCapture={hold.onTouchCancelCapture}
-      onKeyDown={(event) => hold.onKeyPress(event.key)}
+      onTouchStartCapture={holdEnabled() ? hold.onTouchStartCapture : undefined}
+      onTouchMoveCapture={holdEnabled() ? hold.onTouchMoveCapture : undefined}
+      onTouchEndCapture={holdEnabled() ? hold.onTouchEndCapture : undefined}
+      onTouchCancelCapture={holdEnabled() ? hold.onTouchCancelCapture : undefined}
+      onKeyDown={holdEnabled() ? (event) => hold.onKeyPress(event.key) : undefined}
     >
       <ComposerInput
         ref={(node) => native.set(node)}
@@ -315,6 +325,7 @@ export function RichInput(props: Props) {
           caretMoved();
         }}
         onSelectionChange={(event) => {
+          liveSelection.set(event);
           props.onSelectionChange?.(event);
           caretMoved();
         }}
