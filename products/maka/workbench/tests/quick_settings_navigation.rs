@@ -2079,3 +2079,59 @@ fn plugin_error_escape_hatches_render_and_trigger_by_root_scope() {
     .unwrap();
     assert_eq!(app.screen().matches("role:button[Retry]"), Ok(true));
 }
+
+#[test]
+fn pinned_section_header_aligns_left_with_projects_header() {
+    let mut app = fixture_app_with(
+        "tests/fixtures/sidebar-add-project.tsx",
+        Size::new(px(640.0), px(720.0)),
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        false,
+    );
+
+    app.wait_for("role:button[Seed sessions]").unwrap();
+    app.press("role:button[Seed sessions]").unwrap();
+    app.wait_for("text:Pinned").unwrap();
+    app.wait_for("text:Projects").unwrap();
+
+    let pinned_button_x = f32::from(
+        app.screen()
+            .layout("role:button[Collapse Pinned]")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .x,
+    );
+    let pinned_x = f32::from(
+        app.screen()
+            .layout("text:Pinned")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .x,
+    );
+    let projects_x = f32::from(
+        app.screen()
+            .layout("text:Projects")
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .x,
+    );
+    assert!(
+        (pinned_button_x + 8.0 - projects_x).abs() <= 0.5,
+        "Pinned button content origin ({}) should align with Projects header ({projects_x})",
+        pinned_button_x + 8.0
+    );
+    assert!(
+        (pinned_x - (projects_x + 18.0)).abs() <= 0.5,
+        "Pinned label ({pinned_x}) should be left-aligned after the 12pt chevron + 6pt gap from Projects ({projects_x})"
+    );
+}
