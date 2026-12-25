@@ -315,6 +315,7 @@ import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-s
 import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
+  hasSettledSideAnswer,
   sideAnchor,
   sideQuestionsAt,
   sideTitle,
@@ -543,6 +544,8 @@ export type ConversationHandle = Omit<
   stepSibling?(step: -1 | 1): void;
   /** The title its header shows, or null until the session metadata has loaded. */
   title(): string | null;
+  sideSettled?(): boolean;
+  submitFollowUp?(text: string): Promise<boolean>;
   /** Latest user/assistant messages for the fullscreen floating mini-preview. */
   recentMessages?(): readonly { id: string; role: 'user' | 'assistant'; text: string }[];
   /** Current viewport visibility snapshot for Bot choice cards. */
@@ -5162,8 +5165,8 @@ export function Conversation(props: ConversationProps) {
       }
     }
   };
-  const freezeSend = async (frozen: FrozenSend) => {
-    if (!alive || sending()) return;
+  const freezeSend = async (frozen: FrozenSend): Promise<boolean> => {
+    if (!alive || sending()) return false;
     cancelPendingRestore();
     const reservation = { kind: 'reserving' as const, frozen };
     freezeState.set(reservation);
@@ -5174,35 +5177,39 @@ export function Conversation(props: ConversationProps) {
         // A lost local reply can be recovered by the exact draft revision;
         // message text is never used to infer whether an attempt already exists.
         const originals = await refreshSends();
-        if (!ownsReservation()) return;
+        if (!ownsReservation()) return false;
         operation = originals.find((item) => item.draft?.revision === frozen.revision)?.id;
       }
       if (operation === undefined) {
         if (savingFailed()) {
           const stored = await loadDraft(client);
-          if (!ownsReservation()) return;
+          if (!ownsReservation()) return false;
           draftRevision = stored.revision;
           savingFailed.set(false);
           pendingDraft = frozen.edit;
         }
         await flushDraft();
-        if (!ownsReservation()) return;
+        if (!ownsReservation()) return false;
         if (savingFailed())
           throw new UiError('The draft could not be saved; it has not been sent.');
         frozen.revision = draftRevision;
         operation = await reserveSend(client, draftRevision, frozen.selection);
       }
-      if (!ownsReservation()) return;
+      if (!ownsReservation()) return false;
       releaseHeld();
       freezeState.set({ kind: 'idle' });
       void confirmFrozen(operation, frozen);
+      return true;
     } catch (reason) {
-      if (ownsReservation())
+      if (ownsReservation()) {
         freezeState.set({
           kind: 'failed',
           frozen,
           error: errorText(reason, 'Could not send the message.'),
         });
+        return true;
+      }
+      return false;
     }
   };
   const send = async (
@@ -5210,10 +5217,10 @@ export function Conversation(props: ConversationProps) {
     expectedBackend?: BackendIdentity,
     first?: boolean,
     delivery: 'steer' | 'queue' = 'steer',
-  ) => {
-    if (!alive) return;
+  ): Promise<boolean> => {
+    if (!alive) return false;
     if (!hasComposerContent(text.trim(), attachments.files(), quotes())) {
-      return;
+      return false;
     }
     if (sendBlock()) {
       notice.set(
@@ -5221,7 +5228,7 @@ export function Conversation(props: ConversationProps) {
           'This message was not sent. Your draft is kept; check the status below before trying again.',
         ),
       );
-      return;
+      return false;
     }
     if (chatVisit().phase !== 'away') {
       chatVisits++;
@@ -5232,14 +5239,14 @@ export function Conversation(props: ConversationProps) {
       const capturedAttachments = attachments.ids();
       if (pendingStop) {
         const stopped = await pendingStop;
-        if (!alive || !stopped) return;
+        if (!alive || !stopped) return false;
         if (sendBlock()) {
           notice.set(
             uiMessage(
               'This message was not sent. Your draft is kept; check the status below before trying again.',
             ),
           );
-          return;
+          return false;
         }
         if (
           !first &&
@@ -5259,14 +5266,14 @@ export function Conversation(props: ConversationProps) {
         } finally {
           if (alive) checkingModel.set(false);
         }
-        if (!alive) return;
+        if (!alive) return false;
         if (sendBlock()) {
           notice.set(
             uiMessage(
               'This message was not sent. Your draft is kept; check the status below before trying again.',
             ),
           );
-          return;
+          return false;
         }
         if (
           !first &&
@@ -5296,9 +5303,10 @@ export function Conversation(props: ConversationProps) {
       quotes.set([]);
       changeDraft(nextText);
       attachments.sent(edit.attachments.map((file) => file.id));
-      await freezeSend(frozen);
+      return await freezeSend(frozen);
     } catch (reason) {
       report(reason, 'Could not send the message.');
+      return false;
     }
   };
 
@@ -7534,6 +7542,26 @@ export function Conversation(props: ConversationProps) {
     checkSend,
     dismissSend: dismissOriginal,
     recovering: () => !receiptsKnown() || sending() || autoSending(),
+    sideSettled: () =>
+      ready() &&
+      draftReady() &&
+      receiptsKnown() &&
+      runId() === null &&
+      !confirmingContinuation() &&
+      !sending() &&
+      opening() === null &&
+      autoSend() === null &&
+      activeSends().size === 0 &&
+      pendingMessages().length === 0 &&
+      unresolved().length === 0 &&
+      !runnableQueued() &&
+      freezeState().kind === 'idle' &&
+      live().length === 0 &&
+      toolActivity().length === 0 &&
+      draft().trim() === '' &&
+      attachments.files().length === 0 &&
+      quotes().length === 0 &&
+      hasSettledSideAnswer(rows()),
     stopping,
     execution,
     continuation,
@@ -7555,6 +7583,10 @@ export function Conversation(props: ConversationProps) {
     submit(event) {
       if (props.compact) list?.scrollToEnd({ animated: false });
       void send(event.text);
+    },
+    submitFollowUp(text) {
+      if (props.compact) list?.scrollToEnd({ animated: false });
+      return send(text);
     },
     sendRendered,
     sendExternalPrompt,
@@ -8869,7 +8901,9 @@ export function Conversation(props: ConversationProps) {
                               ? tr('Send or clear the draft first.')
                               : (sendBlock()?.message ?? '')
                           }
-                          send={send}
+                          send={async (text) => {
+                            await send(text);
+                          }}
                         />
                       </If>
                     )
