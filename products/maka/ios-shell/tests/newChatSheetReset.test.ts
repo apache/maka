@@ -46,7 +46,7 @@ const nshStub = [
   '  owner.parent?.children.delete(owner);',
   '}',
   'function makeOwner(parent) {',
-  '  const owner = { cleanups: [], children: new Set(), effects: new Set(), parent, disposed: false };',
+  '  const owner = { cleanups: [], children: new Set(), effects: new Set(), signals: new Set(), parent, disposed: false };',
   '  parent?.children.add(owner);',
   '  return owner;',
   '}',
@@ -97,6 +97,7 @@ const nshStub = [
   '    flush();',
   '  };',
   '  read.update = (fn) => untracked(() => read.set(fn(read())));',
+  '  if (currentOwner) currentOwner.signals.add(read);',
   '  return read;',
   '}',
   'export const computed = (fn) => () => fn();',
@@ -129,7 +130,7 @@ const nshStub = [
   '  flushing = true;',
   '  try { result = fn(); } finally { currentOwner = prev; flushing = false; }',
   '  flush();',
-  '  return { result, dispose: () => disposeOwner(owner) };',
+  '  return { result, dispose: () => disposeOwner(owner), signalValues: () => [...owner.signals].map((s) => untracked(s)) };',
   '}',
   "export const platform = { os: 'ios' };",
   'export const token = (name) => name;',
@@ -155,7 +156,7 @@ const stubSources: Record<string, string> = {
     'export const selectedScopeRootId = () => globalThis.__newChatTest.selectedScopeRootId();',
   ].join('\n'),
   '../../state/preferences':
-    'export const hapticNotification = () => {}; export const hapticSelection = () => {};',
+    'export const hapticNotification = (kind) => globalThis.__newChatTest.hapticNotification?.(kind); export const hapticSelection = () => {};',
   '../../state/sessions': [
     'export const createHostSession = (input) => globalThis.__newChatTest.createHostSession(input);',
     'export const hostSessions = () => [];',
@@ -180,6 +181,7 @@ async function loadSheet() {
     stdin: {
       contents: [
         'export { NewChatSheet } from ' + JSON.stringify(entry) + ';',
+        "export { MutationRejected } from '../../bridge';",
         "export { signal, __mountRoot } from 'nsh';",
       ].join('\n'),
       resolveDir,
@@ -253,8 +255,19 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
   }));
   const projectCalls: string[] = [];
   const createCalls: Array<Record<string, any>> = [];
+  const haptics: string[] = [];
   let confirmDiscardCalls = 0;
+  let spawnCalls = 0;
+  let manageRoomCalls = 0;
   let spawnRejectNext = true;
+  const hooks: {
+    onCreateHostSession?: (
+      input: Record<string, any>,
+      fallback: Record<string, any>,
+    ) => Promise<any>;
+    onSpawnRoomMember?: (...args: any[]) => Promise<string>;
+    onManageRoom?: (...args: any[]) => Promise<void>;
+  } = {};
 
   (globalThis as any).__newChatTest = {
     activeHostInfo: (id: string) =>
@@ -263,6 +276,9 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     hostById: (id: string) => hosts.find((h) => h.rootId === id),
     savedHosts: () => hosts,
     selectedScopeRootId: scope,
+    hapticNotification: (kind: string) => {
+      haptics.push(kind);
+    },
     listHostProjects: async (rootId: string) => {
       projectCalls.push(rootId);
       return [{ reference: { id: 'p1' }, name: 'Proj', path: '/repo/' + rootId }];
@@ -283,21 +299,28 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     }),
     createHostSession: async (input: Record<string, any>) => {
       createCalls.push(input);
-      return {
+      const fallback = {
         key: input.rootId + '::s-' + createCalls.length,
         rootId: input.rootId,
         hostName: input.rootId.toUpperCase(),
         session: { id: 's-' + createCalls.length, kind: input.kind, title: input.title },
       };
+      if (hooks.onCreateHostSession) return hooks.onCreateHostSession(input, fallback);
+      return fallback;
     },
-    spawnRoomMember: async () => {
+    spawnRoomMember: async (...args: any[]) => {
+      spawnCalls++;
+      if (hooks.onSpawnRoomMember) return hooks.onSpawnRoomMember(...args);
       if (spawnRejectNext) {
         spawnRejectNext = false;
         throw new Error('spawn failed');
       }
       return 'member-1';
     },
-    manageRoom: async () => {},
+    manageRoom: async (...args: any[]) => {
+      manageRoomCalls++;
+      if (hooks.onManageRoom) return hooks.onManageRoom(...args);
+    },
     confirmDiscard: async () => {
       confirmDiscardCalls++;
       return false;
@@ -308,8 +331,16 @@ function setupEnv(signal: <T>(v: T) => (() => T) & { set: (next: T) => void }) {
     scope,
     projectCalls,
     createCalls,
+    haptics,
+    hooks,
     get confirmDiscardCalls() {
       return confirmDiscardCalls;
+    },
+    get spawnCalls() {
+      return spawnCalls;
+    },
+    get manageRoomCalls() {
+      return manageRoomCalls;
     },
   };
 }
@@ -441,6 +472,367 @@ test('internal Cancel close invokes onClose exactly once', async () => {
     await flushMicrotasks();
     assert.equal(closeCalls, 1);
     assert.equal(open(), false);
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('stale create resolving after external close and reopen does not pollute new draft or hijack navigation', async () => {
+  const { NewChatSheet, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  const open = signal(false);
+  let closeCalls = 0;
+  const createdSessions: Array<Record<string, any>> = [];
+  const pendingCreates: Array<ReturnType<typeof deferred<any>>> = [];
+  env.hooks.onCreateHostSession = () => {
+    const d = deferred<any>();
+    pendingCreates.push(d);
+    return d.promise;
+  };
+
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      get open() {
+        return open();
+      },
+      onClose: () => {
+        closeCalls++;
+        open.set(false);
+      },
+      onCreated: (session: Record<string, any>) => {
+        createdSessions.push(session);
+      },
+    }),
+  );
+
+  try {
+    const tree = mounted.result;
+    open.set(true);
+    await flushMicrotasks();
+
+    const segmented = findNode(tree, (n) => n.type === 'SegmentedControl');
+    assert.ok(segmented, 'SegmentedControl should exist');
+    segmented.props.onChange({ index: 1 });
+
+    const titleInput = findNode(tree, (n) => n.type === 'Input');
+    assert.ok(titleInput, 'title Input should exist');
+    titleInput.props.onChange({ value: 'Stale Room A' });
+
+    const membersEach = findNode(tree, (n) => n.type === 'Each');
+    assert.ok(membersEach, 'members Each should exist');
+    const renderMember = membersEach.children[0] as (
+      item: () => { id: string; title: string },
+      index: () => number,
+    ) => VNode;
+    renderMember(
+      () => ({ id: 'role:coder', title: 'Coder' }),
+      () => 0,
+    ).props.onPress();
+
+    const primary = findNode(
+      tree,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(primary, 'primary ActionButton should exist');
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+
+    // Pressing again while submission A is in flight is ignored.
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+
+    // External close followed by reopening for a new draft B.
+    open.set(false);
+    await flushMicrotasks();
+    assert.equal(closeCalls, 0);
+
+    env.scope.set('host-c');
+    open.set(true);
+    await flushMicrotasks();
+
+    // ClearForm reset creating, so draft B is immediately editable.
+    titleInput.props.onChange({ value: 'Draft B' });
+
+    // Stale submission A resolves after draft B is open.
+    const staleRoomA = {
+      key: 'host-a::stale-a',
+      rootId: 'host-a',
+      hostName: 'HOST-A',
+      session: { id: 'stale-a', kind: 'room', title: 'Stale Room A' },
+    };
+    pendingCreates[0].resolve(staleRoomA);
+    await flushMicrotasks();
+
+    assert.equal(open(), true);
+    assert.equal(closeCalls, 0);
+    assert.equal(createdSessions.length, 0);
+    assert.equal(env.spawnCalls, 0);
+    assert.equal(env.manageRoomCalls, 0);
+    assert.deepEqual(env.haptics, []);
+    assert.ok(!mounted.signalValues().includes(staleRoomA));
+
+    // Draft B remains editable and dirty.
+    titleInput.props.onChange({ value: 'Draft B Edited' });
+    const sheet = findNode(tree, (n) => n.type === 'Sheet');
+    assert.ok(sheet, 'Sheet should exist');
+    sheet.props.onCancel();
+    await flushMicrotasks();
+    assert.equal(env.confirmDiscardCalls, 1);
+
+    // Submitting draft B succeeds cleanly with a fresh operationId.
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 2);
+    assert.equal(env.createCalls[1].rootId, 'host-c');
+    assert.equal(env.createCalls[1].kind, 'agent');
+    assert.equal(env.createCalls[1].title, 'Draft B Edited');
+    assert.notEqual(env.createCalls[1].operationId, env.createCalls[0].operationId);
+
+    const roomB = {
+      key: 'host-c::room-b',
+      rootId: 'host-c',
+      hostName: 'HOST-C',
+      session: { id: 'room-b', kind: 'agent', title: 'Draft B Edited' },
+    };
+    pendingCreates[1].resolve(roomB);
+    await flushMicrotasks();
+
+    assert.equal(createdSessions.length, 1);
+    assert.equal(createdSessions[0].rootId, 'host-c');
+    assert.equal(closeCalls, 1);
+    assert.equal(open(), false);
+    assert.deepEqual(env.haptics, ['success']);
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
+
+test('stale create rejecting after external close and reopen does not pollute new form or reset active submission', async () => {
+  const { NewChatSheet, MutationRejected, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  const open = signal(false);
+  let closeCalls = 0;
+  const createdSessions: Array<Record<string, any>> = [];
+  const pendingCreates: Array<ReturnType<typeof deferred<any>>> = [];
+  env.hooks.onCreateHostSession = () => {
+    const d = deferred<any>();
+    pendingCreates.push(d);
+    return d.promise;
+  };
+
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      get open() {
+        return open();
+      },
+      onClose: () => {
+        closeCalls++;
+        open.set(false);
+      },
+      onCreated: (session: Record<string, any>) => {
+        createdSessions.push(session);
+      },
+    }),
+  );
+
+  try {
+    const tree = mounted.result;
+    const primary = findNode(
+      tree,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    const header = findNode(tree, (n) => n.type === 'SheetHeader');
+    assert.ok(primary, 'primary ActionButton should exist');
+    assert.ok(header, 'SheetHeader should exist');
+
+    // Case 1: stale A1 rejects while reopened draft B1 is idle.
+    open.set(true);
+    await flushMicrotasks();
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+
+    open.set(false);
+    await flushMicrotasks();
+    env.scope.set('host-c');
+    open.set(true);
+    await flushMicrotasks();
+
+    pendingCreates[0].reject(new Error('stale A1 failed'));
+    await flushMicrotasks();
+    assert.equal(open(), true);
+    assert.equal(closeCalls, 0);
+    assert.equal(createdSessions.length, 0);
+    assert.deepEqual(env.haptics, []);
+    assert.ok(!mounted.signalValues().includes('stale A1 failed'));
+
+    // Case 2: stale A2 rejects with MutationRejected while draft B2 is in flight.
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 2);
+
+    open.set(false);
+    await flushMicrotasks();
+    env.scope.set('host-b');
+    open.set(true);
+    await flushMicrotasks();
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 3);
+
+    pendingCreates[1].reject(new MutationRejected('stale A2 rejected'));
+    await flushMicrotasks();
+
+    assert.deepEqual(env.haptics, []);
+    assert.ok(!mounted.signalValues().includes('stale A2 rejected'));
+
+    // B2 must still be creating (cannot duplicate submit or cancel).
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 3);
+    header.props.onPress();
+    await flushMicrotasks();
+    assert.equal(closeCalls, 0);
+    assert.equal(open(), true);
+
+    pendingCreates[2].resolve({
+      key: 'host-b::b2',
+      rootId: 'host-b',
+      hostName: 'HOST-B',
+      session: { id: 'b2', kind: 'agent', title: 'New Chat' },
+    });
+    await flushMicrotasks();
+
+    assert.equal(createdSessions.length, 1);
+    assert.equal(createdSessions[0].rootId, 'host-b');
+    assert.equal(closeCalls, 1);
+    assert.equal(open(), false);
+    assert.deepEqual(env.haptics, ['success']);
+
+    // Case 3: non-stale MutationRejected records the error and clears creating for retry.
+    open.set(true);
+    await flushMicrotasks();
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 4);
+    const failedOpId = env.createCalls[3].operationId;
+
+    pendingCreates[3].reject(new MutationRejected('rejected by host'));
+    await flushMicrotasks();
+
+    assert.ok(mounted.signalValues().includes('rejected by host'));
+    assert.equal(env.haptics.at(-1), 'error');
+
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 5);
+    assert.notEqual(env.createCalls[4].operationId, failedOpId);
+
+    pendingCreates[4].resolve({
+      key: 'host-b::c2',
+      rootId: 'host-b',
+      hostName: 'HOST-B',
+      session: { id: 'c2', kind: 'agent', title: 'New Chat' },
+    });
+    await flushMicrotasks();
+
+    assert.equal(createdSessions.length, 2);
+    assert.equal(closeCalls, 2);
+    assert.equal(open(), false);
+    assert.equal(env.haptics.at(-1), 'success');
+  } finally {
+    mounted.dispose();
+    delete (globalThis as any).__newChatTest;
+  }
+});
+
+test('stale room spawnRoomMember settling after external close and reopen does not call manageRoom or navigate', async () => {
+  const { NewChatSheet, signal, __mountRoot } = await loadSheet();
+  const env = setupEnv(signal);
+  const open = signal(false);
+  let closeCalls = 0;
+  const createdSessions: Array<Record<string, any>> = [];
+  const pendingSpawns: Array<ReturnType<typeof deferred<string>>> = [];
+  env.hooks.onSpawnRoomMember = () => {
+    const d = deferred<string>();
+    pendingSpawns.push(d);
+    return d.promise;
+  };
+
+  const mounted = __mountRoot(() =>
+    NewChatSheet({
+      get open() {
+        return open();
+      },
+      onClose: () => {
+        closeCalls++;
+        open.set(false);
+      },
+      onCreated: (session: Record<string, any>) => {
+        createdSessions.push(session);
+      },
+    }),
+  );
+
+  try {
+    const tree = mounted.result;
+    open.set(true);
+    await flushMicrotasks();
+
+    const segmented = findNode(tree, (n) => n.type === 'SegmentedControl');
+    assert.ok(segmented, 'SegmentedControl should exist');
+    segmented.props.onChange({ index: 1 });
+
+    const membersEach = findNode(tree, (n) => n.type === 'Each');
+    assert.ok(membersEach, 'members Each should exist');
+    const renderMember = membersEach.children[0] as (
+      item: () => { id: string; title: string },
+      index: () => number,
+    ) => VNode;
+    renderMember(
+      () => ({ id: 'role:coder', title: 'Coder' }),
+      () => 0,
+    ).props.onPress();
+
+    const primary = findNode(
+      tree,
+      (n) => n.type === 'ActionButton' && n.props.variant === 'glassPrimary',
+    );
+    assert.ok(primary, 'primary ActionButton should exist');
+    primary.props.onPress();
+    await flushMicrotasks();
+    assert.equal(env.createCalls.length, 1);
+    assert.equal(env.spawnCalls, 1);
+
+    open.set(false);
+    await flushMicrotasks();
+    env.scope.set('host-c');
+    open.set(true);
+    await flushMicrotasks();
+
+    pendingSpawns[0].resolve('stale-member-1');
+    await flushMicrotasks();
+
+    assert.equal(env.manageRoomCalls, 0);
+    assert.equal(open(), true);
+    assert.equal(closeCalls, 0);
+    assert.equal(createdSessions.length, 0);
+    assert.deepEqual(env.haptics, []);
   } finally {
     mounted.dispose();
     delete (globalThis as any).__newChatTest;

@@ -252,6 +252,7 @@ export function NewChatSheet(props: {
       initialRootId = '';
       targetRootId.set('');
       createdRoom.set(null);
+      creating.set(false);
       title.set('');
       modeIndex.set(0);
       advanced.set(false);
@@ -347,6 +348,7 @@ export function NewChatSheet(props: {
       ),
     };
     submission.set(attempt);
+    const isCurrent = () => submission() === attempt;
     const { rootId, kind } = attempt.input;
 
     creating.set(true);
@@ -359,31 +361,38 @@ export function NewChatSheet(props: {
           generation,
           operationId: attempt.operationId,
         }));
+      if (!isCurrent()) return;
       if (kind === 'room' && attempt.members.length) {
         createdRoom.set(created);
         const sessionIds: string[] = [];
         for (const member of attempt.members) {
-          sessionIds.push(
+          const memberId =
             'role' in member
               ? await spawnRoomMember(created, generation, member)
-              : member.sessionId,
-          );
+              : member.sessionId;
+          if (!isCurrent()) return;
+          sessionIds.push(memberId);
         }
         await manageRoom(rootId, generation, created.session.id, {
           kind: 'add_members',
           memberSessionIds: sessionIds,
         });
+        if (!isCurrent()) return;
       }
       if (props.open && activeHostInfo(rootId)?.generation === generation)
         hapticNotification('success');
       finish(created);
     } catch (cause) {
-      if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
+      if (!isCurrent()) return;
       if (props.open && activeHostInfo(rootId)?.generation === generation)
         hapticNotification('error');
-      error.set(cause instanceof Error ? cause.message : String(cause));
+      batch(() => {
+        if (!createdRoom() && cause instanceof MutationRejected) submission.set(null);
+        error.set(cause instanceof Error ? cause.message : String(cause));
+        creating.set(false);
+      });
     } finally {
-      creating.set(false);
+      if (isCurrent()) creating.set(false);
     }
   };
 
