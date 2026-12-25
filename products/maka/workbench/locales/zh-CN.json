@@ -2763,6 +2763,7 @@
   "Respond to a request": "回应请求",
   "Response recorded": "已记录回应",
   "Responses": "Responses 兼容接口",
+  "Restart Maka": "重启 Maka",
   "Restart application": "重启应用",
   "Restart to update": "重启并更新",
   "Restart to update to {version}": "重启以更新到 {version}",
@@ -4654,6 +4655,7 @@
   "All available quick tools are in the menu.": "所有可用的快捷工具均已添加到菜单中。",
   "Shown when icon is visible": "图标可见时生效",
   "{count} items": "{count} 项",
+  "Hidden while restart is unavailable": "重启不可用时自动隐藏",
   "Hidden while updates are unavailable": "更新不可用时自动隐藏",
   "Idea": "灵感",
   "Filters": "筛选",
@@ -5031,5 +5033,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "未自动检测到 Git Bash，请输入 bash.exe 的路径。",
   "Choose file…": "选择文件…",
   "This conversation format is not supported or the file is damaged.": "暂不支持该对话格式，或源文件已损坏。",
-  "This conversation source is currently unavailable.": "当前无法访问该对话来源。"
+  "This conversation source is currently unavailable.": "当前无法访问该对话来源。",
+  "Collapse task checklist": "收起任务清单",
+  "Expand task checklist": "展开任务清单",
+  "Hide task checklist": "隐藏任务清单",
+  "{completed}/{total} completed": "已完成 {completed}/{total}"
 }

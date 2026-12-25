@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Scroll listener snapshot: throttle, offset, zoomed content size, viewport size, and zoom scale.
+pub type ScrollListenerSnapshot = (f32, Point<Points>, Size<Points>, Size<Points>, f32);
+
 impl<M: TextEngine> Core<M> {
     /// A burst of resizes began (`true`) or ended. Meanwhile only text near
     /// the screen is measured and laid out at new widths: what is far from
@@ -492,10 +495,7 @@ impl<M: TextEngine> Core<M> {
     /// the minimum milliseconds between events, the offset in the committed
     /// content's coordinates (with pending core scrolls replayed), the
     /// content size (zoomed), the viewport size and the zoom scale.
-    pub fn scroll_listener(
-        &self,
-        id: NodeId,
-    ) -> Option<(f32, Point<Points>, Size<Points>, Size<Points>, f32)> {
+    pub fn scroll_listener(&self, id: NodeId) -> Option<ScrollListenerSnapshot> {
         let node = &self.nodes[self.key(id).ok()? as usize];
         if !node.events.contains(EventKind::Scroll) {
             return None;

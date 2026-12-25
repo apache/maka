@@ -39,6 +39,8 @@ import type { BindTextViewToc } from './turnToc';
 import { appearance } from './appearance';
 import {
   C,
+  highContrast,
+  ink,
   isDark,
   letterSpacing,
   lineWidth,
@@ -48,6 +50,130 @@ import {
   fontWeights,
   fontSizes,
 } from './ui';
+
+/** Shared block gap for chat Markdown replies (regular conversations and Baka). */
+export const chatMarkdownBlockGap = (compact = false) => (compact ? 6 : 13);
+
+/**
+ * Shared desktop & terminal Markdown stylesheet for chat replies.
+ * Layers padded translucent inline code pills, crisp list markers & rhythm,
+ * and compact tables on top of the look's heading/leading/tracking settings.
+ */
+export function chatMarkdownStyles(options: {
+  reading: { fontSize: number; lineHeight: number; letterSpacing?: number };
+  color: string;
+  compact?: boolean;
+}) {
+  const { reading, color, compact = false } = options;
+  const terminal = platform.idiom === 'terminal';
+  const headingStyle = (
+    fontSize: number,
+    standardLineHeight: number,
+    compactLineHeight: number,
+    tracking: number,
+    paddingBottom: number,
+  ) => {
+    if (terminal) {
+      return { fontSize: compact ? secondaryTextStyle.fontSize : fontSize, lineHeight: 16 };
+    }
+    if (compact) {
+      return {
+        fontSize: secondaryTextStyle.fontSize,
+        lineHeight: 19,
+        letterSpacing: -0.08,
+      };
+    }
+    const compactLeading = appearance.chatLineSpacing() === 'compact';
+    return {
+      fontSize,
+      lineHeight: compactLeading ? compactLineHeight : standardLineHeight,
+      letterSpacing: Math.max(-0.5, letterSpacing() + tracking),
+      paddingBottom,
+    };
+  };
+  const tableText = compact
+    ? { fontSize: fontSizes.small, lineHeight: 18 }
+    : { fontSize: fontSizes.secondary, lineHeight: 20 };
+
+  return {
+    root: { ...reading, color },
+    paragraph: reading,
+    heading: {
+      ...headingStyle(fontSizes.title, 24, 22, -0.2, 2),
+      fontWeight: fontWeights.semibold,
+      color,
+    },
+    heading1: headingStyle(fontSizes.heading, 28, 26, -0.35, 2),
+    heading2: headingStyle(fontSizes.title, 24, 22, -0.2, 2),
+    heading3: headingStyle(fontSizes.subtitle, 23, 21, -0.15, 2),
+    heading4: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading5: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    heading6: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
+    ...(terminal
+      ? {}
+      : {
+          list: { gap: compact ? 4 : 7, paddingLeft: compact ? 0 : 4 },
+          listItemContent: { gap: compact ? 4 : 6 },
+          listMarker: { color: C.secondary },
+        }),
+    blockquote: { borderLeftColor: C.line, color: C.secondary },
+    link: { color: C.accentText, textDecorationColor: C.accentText },
+    mark: { textDecorationColor: C.accentText },
+    activeMark: { color: C.accentText, textDecorationColor: C.accentText },
+    code: {
+      color,
+      ...(terminal
+        ? { backgroundColor: C.card }
+        : {
+            fontSize: compact
+              ? fontSizes.small
+              : Math.max(fontSizes.small, Math.round(reading.fontSize * 0.875)),
+            backgroundColor: ink(
+              isDark() ? (highContrast() ? 0.16 : 0.1) : highContrast() ? 0.1 : 0.065,
+            ),
+            borderRadius: radius(5),
+            paddingHorizontal: compact ? 4 : 5,
+            paddingVertical: compact ? 1 : 1.5,
+          }),
+    },
+    ...codeBlockStyles(color, compact ? 8 : 10),
+    ...(terminal
+      ? {}
+      : {
+          tableGrid: {
+            borderWidth: lineWidth(),
+            borderColor: C.lineSoft,
+            borderRadius: compact ? radius(8) : radius(10),
+          },
+        }),
+    tableCell: {
+      ...(terminal ? reading : tableText),
+      ...(terminal ? {} : tableRule(1, compact)),
+      color,
+    },
+    tableHeaderCell: {
+      ...(terminal
+        ? reading
+        : {
+            fontSize: fontSizes.small,
+            lineHeight: 18,
+          }),
+      ...(terminal ? {} : tableRule(0, compact)),
+      color: terminal ? color : C.secondary,
+      fontWeight: fontWeights.semibold,
+    },
+    tableHead: {
+      backgroundColor: C.card,
+      ...(terminal
+        ? {}
+        : {
+            borderTopLeftRadius: compact ? radius(7) : radius(9),
+            borderTopRightRadius: compact ? radius(7) : radius(9),
+          }),
+    },
+    rule: { backgroundColor: C.lineSoft },
+  };
+}
 
 export function MarkdownBody(props: {
   row: () => Row;
@@ -178,39 +304,7 @@ export function MarkdownBody(props: {
   // A look's letter spacing reaches a conversation's text, not its compact notes.
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
-  const blockGap = props.compact ? 6 : 16;
-  const terminal = platform.idiom === 'terminal';
-  const headingStyle = (
-    fontSize: number,
-    standardLineHeight: number,
-    compactLineHeight: number,
-    tracking: number,
-  ) => {
-    if (terminal) {
-      return { fontSize: props.compact ? secondaryTextStyle.fontSize : fontSize, lineHeight: 16 };
-    }
-    if (props.compact) {
-      return {
-        fontSize: secondaryTextStyle.fontSize,
-        lineHeight: 19,
-        letterSpacing: -0.08,
-      };
-    }
-    const compactLeading = appearance.chatLineSpacing() === 'compact';
-    return {
-      fontSize,
-      lineHeight: compactLeading ? compactLineHeight : standardLineHeight,
-      letterSpacing: Math.max(-0.5, letterSpacing() + tracking),
-    };
-  };
-  const inlineCodeStyle = () => ({
-    color: color(),
-    backgroundColor: C.card,
-    borderRadius: radius(4),
-    ...(terminal
-      ? {}
-      : { fontSize: (props.compact ? secondaryTextStyle.fontSize : fontSizes.body) * 0.875 }),
-  });
+  const blockGap = chatMarkdownBlockGap(props.compact);
 
   const deferPrefixlessSource = () => {
     if (props.text !== undefined || !props.fillingPrefix?.()) return false;
@@ -396,64 +490,11 @@ export function MarkdownBody(props: {
                       )}
                       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
                       codeBlockActions={codeBlockActions()}
-                      styles={{
-                        root: { ...readingStyle(), color: color() },
-                        paragraph: readingStyle(),
-                        heading: {
-                          ...headingStyle(fontSizes.title, 24, 22, -0.2),
-                          fontWeight: fontWeights.semibold,
-                          color: color(),
-                        },
-                        // A reply's sections step down from the heading size to the body's.
-                        heading1: headingStyle(fontSizes.heading, 28, 26, -0.35),
-                        heading2: headingStyle(fontSizes.title, 24, 22, -0.2),
-                        heading3: headingStyle(fontSizes.subtitle, 22, 21, -0.15),
-                        heading4: headingStyle(fontSizes.body, 21, 20, -0.1),
-                        heading5: headingStyle(fontSizes.body, 21, 20, -0.1),
-                        heading6: headingStyle(fontSizes.body, 21, 20, -0.1),
-                        blockquote: { borderLeftColor: C.line, color: C.secondary },
-                        link: { color: C.accentText },
-                        mark: { textDecorationColor: C.accentText },
-                        activeMark: { color: C.accentText, textDecorationColor: C.accentText },
-                        code: inlineCodeStyle(),
-                        ...codeBlockStyles(color(), props.compact ? 8 : 12),
-                        // On the desktop a table is framed as a code block is and ruled only
-                        // between rows: each body cell draws the line above it and the header
-                        // none, so no rule meets the frame. A light table's rules sit a step
-                        // under the frame. Its text starts where a code block's starts.
-                        ...(platform.idiom === 'terminal'
-                          ? {}
-                          : {
-                              tableGrid: {
-                                borderWidth: lineWidth(),
-                                borderColor: C.line,
-                                borderRadius: props.compact ? radius(8) : radius(12),
-                              },
-                            }),
-                        tableCell: {
-                          ...readingStyle(),
-                          ...(platform.idiom === 'terminal' ? {} : tableRule(1)),
-                          color: color(),
-                        },
-                        tableHeaderCell: {
-                          ...readingStyle(),
-                          ...(platform.idiom === 'terminal' ? {} : tableRule(0)),
-                          color: color(),
-                          fontWeight: fontWeights.semibold,
-                        },
-                        // Rows lie on the panel; only the header is tinted, so inline code in a
-                        // cell keeps its own fill. Its top corners follow the frame's.
-                        tableHead: {
-                          backgroundColor: C.card,
-                          ...(platform.idiom === 'terminal'
-                            ? {}
-                            : {
-                                borderTopLeftRadius: props.compact ? radius(7) : radius(11),
-                                borderTopRightRadius: props.compact ? radius(7) : radius(11),
-                              }),
-                        },
-                        rule: { backgroundColor: C.line },
-                      }}
+                      styles={chatMarkdownStyles({
+                        reading: readingStyle(),
+                        color: color(),
+                        compact: props.compact,
+                      })}
                     />
                   }
                 >
@@ -493,10 +534,11 @@ export function MarkdownBody(props: {
 }
 
 /** A desktop table cell's lines: a rule `top` wide above it, none beside or below. */
-const tableRule = (top: number) => ({
-  paddingHorizontal: 16,
+const tableRule = (top: number, compact = false) => ({
+  paddingHorizontal: compact ? 10 : 12,
+  paddingVertical: top === 0 ? (compact ? 6 : 8) : compact ? 6 : 7,
   borderTopWidth: top,
   borderRightWidth: 0,
   borderBottomWidth: 0,
-  borderColor: isDark() ? C.line : C.raised,
+  borderColor: C.lineSoft,
 });

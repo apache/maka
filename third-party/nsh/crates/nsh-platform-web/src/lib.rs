@@ -79,6 +79,12 @@ type FsFactoryFn = fn(String) -> std::sync::Arc<dyn nsh_core::filesystem::FileSy
 #[cfg(feature = "browser-core")]
 type FsReplyFn = fn(u32, &str, &[u8]) -> f64;
 
+type PluginBinaryOutbox = (
+    u32,
+    std::collections::VecDeque<u32>,
+    rustc_hash::FxHashMap<u32, Vec<u8>>,
+);
+
 thread_local! {
     static APP: RefCell<Option<Running>> = const { RefCell::new(None) };
     /// Batches submitted during a pump, applied after it (the sink cannot
@@ -141,11 +147,7 @@ thread_local! {
     #[cfg(feature = "browser-core")]
     static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Queued `Command::PluginBinary` frames waiting for `nsh.js` to copy them out.
-    static PLUGIN_BINARY_OUTBOX: RefCell<(
-        u32,
-        std::collections::VecDeque<u32>,
-        rustc_hash::FxHashMap<u32, Vec<u8>>,
-    )> = RefCell::new((
+    static PLUGIN_BINARY_OUTBOX: RefCell<PluginBinaryOutbox> = RefCell::new((
         0,
         std::collections::VecDeque::new(),
         rustc_hash::FxHashMap::default(),

@@ -749,8 +749,6 @@ impl AppView {
         self.keyboard.focused
     }
 
-    /// Current native focus ancestry from focused leaf to `ROOT_ID`.
-
     /// Current terminal cursor position for the active minibuffer or focused editable input.
     pub fn cursor_position(&self) -> Option<Position> {
         if !self.focused || self.tree.dialogs.is_shown() {
@@ -1806,15 +1804,14 @@ impl AppView {
         };
         if handled == Handled::Ignored
             && let Some(stroke) = stroke
+            && let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke)
         {
-            if let Some(crate::key_scheme::Action::Quit) = crate::key_scheme::terminal(stroke) {
-                handled = self.keyboard.action(
-                    crate::key_scheme::Action::Quit,
-                    &mut self.tree,
-                    &self.geometry,
-                    &control,
-                );
-            }
+            handled = self.keyboard.action(
+                crate::key_scheme::Action::Quit,
+                &mut self.tree,
+                &self.geometry,
+                &control,
+            );
         }
         if handled == Handled::Yes || (selecting && !self.selection.is_active()) {
             self.surface.wake.notify();
@@ -2607,8 +2604,7 @@ impl AppView {
                 buffer,
                 area,
                 look,
-                &mut self.hits,
-                &mut self.geometry,
+                (&mut self.hits, &mut self.geometry),
             );
             let scene = crate::selection::Scene {
                 area,
@@ -2860,11 +2856,13 @@ mod tests {
 
     fn test_surface() -> (AppView, crossbeam_channel::Receiver<()>) {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let mut options = AppOptions::default();
-        options.wake = Some(Arc::new(move || {
-            let _ = tx.send(());
-        }));
-        options.cache = nsh_engine::CacheOptions::off();
+        let options = AppOptions {
+            wake: Some(Arc::new(move || {
+                let _ = tx.send(());
+            })),
+            cache: nsh_engine::CacheOptions::off(),
+            ..AppOptions::default()
+        };
         (AppView::new(options), rx)
     }
 

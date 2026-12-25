@@ -1102,7 +1102,7 @@ fn plugin_surface_source_swap_restarts_vm_and_preserves_binary_bridge() {
     app.wait_until(
         "v1 plugin ready and binary echoed",
         std::time::Duration::from_secs(3),
-        |screen| screen.texts().iter().any(|t| *t == "bin:1,1,81"),
+        |screen| screen.texts().contains(&"bin:1,1,81"),
     )
     .unwrap();
 
@@ -1112,7 +1112,7 @@ fn plugin_surface_source_swap_restarts_vm_and_preserves_binary_bridge() {
         std::time::Duration::from_secs(3),
         |screen| {
             let texts = screen.texts();
-            texts.iter().any(|t| *t == "seen:v2") && texts.iter().any(|t| *t == "bin:2,1,98")
+            texts.contains(&"seen:v2") && texts.contains(&"bin:2,1,98")
         },
     )
     .unwrap();

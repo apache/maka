@@ -43,6 +43,7 @@ import type {
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { ComposerShelf, ComposerShelfRow } from './Feedback';
 import { createChecklist } from './Checklist';
+import { formatTodoToggleAccessibilityLabel, formatTodoToggleTooltip } from './checklistBarCore';
 import { createMessagesDock } from './MessagesDock';
 import { createGoalContent, goalStatusLabel } from './GoalDialog';
 import { delayed } from './delayed';
@@ -55,6 +56,7 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  fontSizes,
   fontWeights,
   isDark,
   isTouchIdiom,
@@ -64,6 +66,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  singleLineText,
   stateLayer,
   textTooltip,
 } from './ui';
@@ -162,7 +165,7 @@ export function ComposerDetails(props: {
     todo: {
       ...todo,
       dismiss: () => (todo.shown() ? hideTodo : null),
-      dismissLabel: () => tr('Hide todo'),
+      dismissLabel: () => tr('Hide task checklist'),
     },
     messages: {
       ...messages,
@@ -182,14 +185,27 @@ export function ComposerDetails(props: {
   const selected = signal<Panel | null>(null);
   const labels: Record<Panel, () => string> = {
     goal: () => tr('Goal'),
-    todo: () => tr('Todo'),
+    todo: () => tr('Tasks'),
     messages: () => tr('Messages'),
   };
+  const todoToggleCopy = () => ({
+    expand: tr('Expand task checklist'),
+    collapse: tr('Collapse task checklist'),
+  });
   const accessibilityLabels: Record<Panel, () => string> = {
     goal: () => `${tr('Goal progress')}: ${panels.goal.summary()}`,
-    todo: () => tr('Toggle conversation todo'),
+    todo: () =>
+      formatTodoToggleAccessibilityLabel(
+        selected() === 'todo',
+        panels.todo.summary(),
+        todoToggleCopy(),
+      ),
     messages: () => tr('Messages'),
   };
+  const toggleTooltipText = (key: Panel) =>
+    key === 'todo'
+      ? formatTodoToggleTooltip(selected() === 'todo', panels.todo.preview(), todoToggleCopy())
+      : panels[key].preview();
 
   const toggle = (key: Panel) => {
     if (alive && panels[key].shown()) selected.set(selected() === key ? null : key);
@@ -213,7 +229,23 @@ export function ComposerDetails(props: {
   );
   const summary = (key: Panel) => (
     <If when={!!panels[key].summary()}>
-      <Text style={{ ...captionTextStyle, color: panels[key].problem() ? C.warning : C.muted }}>
+      <Text
+        style={{
+          ...(key === 'todo' && platform.idiom !== 'terminal'
+            ? {
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                fontWeight: fontWeights.medium,
+                color: panels[key].problem() ? C.warning : C.secondary,
+              }
+            : {
+                ...captionTextStyle,
+                color: panels[key].problem() ? C.warning : C.muted,
+              }),
+          fontVariant: ['tabular-nums'],
+          flexShrink: 0,
+        }}
+      >
         {panels[key].summary()}
       </Text>
     </If>
@@ -231,27 +263,41 @@ export function ComposerDetails(props: {
               ? C.text
               : C.muted,
         },
-        { numberOfLines: 1 },
+        singleLineText,
       ]}
     >
       {panels[key].preview()}
     </Text>
   );
-  const dismissButton = (key: Panel) => (
-    <Button
-      accessibilityLabel={panels[key].dismissLabel()}
-      tooltip={textTooltip(panels[key].dismissLabel)}
-      onPress={inputAction(dismiss, key)}
-      style={{
-        ...controlStyle(),
-        paddingHorizontal: 8,
-        flexShrink: 0,
-        backgroundColor: 'transparent',
-      }}
-    >
-      <Icon name="close" color={C.muted} />
-    </Button>
-  );
+  const dismissButton = (key: Panel) => {
+    const compactDesktop = platform.idiom !== 'terminal';
+    const compactSize = isTouchIdiom() ? 36 : 28;
+    return (
+      <Button
+        accessibilityLabel={panels[key].dismissLabel()}
+        tooltip={textTooltip(panels[key].dismissLabel)}
+        onPress={inputAction(dismiss, key)}
+        style={{
+          ...controlStyle(),
+          ...(compactDesktop
+            ? {
+                width: compactSize,
+                height: compactSize,
+                minHeight: compactSize,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }
+            : { paddingHorizontal: 8 }),
+          flexShrink: 0,
+          backgroundColor: 'transparent',
+        }}
+      >
+        <Icon name="close" color={C.muted} />
+      </Button>
+    );
+  };
 
   // Keep each tab, its inline preview, and its optional dismiss button inside
   // one cohesive unit so sibling tabs never separate a tab from its close action.
@@ -271,7 +317,7 @@ export function ComposerDetails(props: {
         >
           <Button
             accessibilityLabel={accessibilityLabels[key]()}
-            tooltip={textTooltip(panels[key].preview)}
+            tooltip={textTooltip(() => toggleTooltipText(key))}
             selected={selected() === key}
             onPress={inputAction(toggle, key)}
             style={{
@@ -318,11 +364,18 @@ export function ComposerDetails(props: {
       >
         <Button
           accessibilityLabel={accessibilityLabels[key]()}
-          tooltip={textTooltip(panels[key].preview)}
-          selected={selected() === key}
+          tooltip={textTooltip(() => toggleTooltipText(key))}
+          selected={!single() && selected() === key}
           onPress={inputAction(toggle, key)}
           style={{
             ...controlStyle(),
+            ...(key === 'todo'
+              ? {
+                  minHeight: isTouchIdiom() ? 36 : 30,
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                }
+              : {}),
             ...(stretch() ? { flex: 1, minWidth: 0 } : { flexShrink: 0 }),
             flexDirection: 'row',
             gap: 8,
@@ -330,22 +383,67 @@ export function ComposerDetails(props: {
             backgroundColor: 'transparent',
           }}
         >
-          {panels[key].mark()}
           {key === 'todo' ? (
             <>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                {panels.todo.mark()}
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    fontWeight: fontWeights.medium,
+                    color: C.muted,
+                    flexShrink: 0,
+                  }}
+                >
+                  {labels.todo()}
+                </Text>
+              </View>
+              <View
+                accessibilityElementsHidden
+                style={{
+                  width: lineWidth(),
+                  height: 12,
+                  backgroundColor: C.line,
+                  flexShrink: 0,
+                }}
+              />
               {preview('todo')}
-              {summary('todo')}
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  flexShrink: 0,
+                  marginLeft: 8,
+                }}
+              >
+                {summary('todo')}
+                {chevron('todo')}
+              </View>
             </>
           ) : (
             <>
+              {panels[key].mark()}
               <Text style={{ ...captionTextStyle, color: C.text }}>{labels[key]()}</Text>
               {summary(key)}
               {single() ? preview(key) : null}
+              {chevron(key)}
             </>
           )}
-          {chevron(key)}
         </Button>
-        <If when={hasDismiss()}>{dismissButton(key)}</If>
+        <If when={hasDismiss()}>
+          <View
+            accessibilityElementsHidden
+            style={{
+              width: lineWidth(),
+              height: 14,
+              backgroundColor: C.lineSoft,
+              flexShrink: 0,
+            }}
+          />
+          {dismissButton(key)}
+        </If>
       </View>
     );
   };
@@ -357,7 +455,9 @@ export function ComposerDetails(props: {
         flexWrap: available().length > 1 ? 'wrap' : 'nowrap',
         alignItems: 'center',
         gap: 4,
-        padding: 4,
+        ...(platform.idiom === 'terminal'
+          ? { padding: 4 }
+          : { paddingHorizontal: 4, paddingVertical: 3 }),
         flexShrink: 0,
       }}
     >

@@ -1345,11 +1345,9 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
             pointers.append(&mut current);
             *current = pointers;
         }
-        Command::ClearJsResponder => {
-            if surface.input.js_block.replace(false) {
-                surface.input.cursor_changed.set(true);
-                surface.input.hover_dirty.set(true);
-            }
+        Command::ClearJsResponder if surface.input.js_block.replace(false) => {
+            surface.input.cursor_changed.set(true);
+            surface.input.hover_dirty.set(true);
         }
         _ => {}
     }
@@ -1947,9 +1945,19 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                     return;
                 }
             }
-            up(surface, key, Some((x, y)), time, false);
+            let released = up(surface, key, Some((x, y)), time, false);
             if hovers {
-                hover(surface, key, x, y, event.modifiers, button, pen);
+                hover_in(
+                    surface,
+                    &surface.input_root(),
+                    Some(key),
+                    x,
+                    y,
+                    event.modifiers,
+                    button,
+                    pen,
+                    HoverMode::Release(released),
+                );
                 crate::window::refresh_cursor(surface);
             }
         }
@@ -2421,7 +2429,7 @@ pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool
 fn focusable(state: &ViewState) -> bool {
     let input = state.kind == ViewKind::Input
         && (state.props.pointer_events != PointerEvents::None
-            || state.input.as_ref().is_some_and(|input| input.editable()));
+            || state.input.as_ref().is_none_or(|input| input.editable()));
     !state.props.accessibility.state.disabled
         && state
             .props
@@ -3145,10 +3153,14 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
 }
 
 /// The pointer lifted at `at` (or was cancelled where it last was).
-fn up(surface: &Rc<Surface>, key: Key, at: Option<(f32, f32)>, time: f64, cancelled: bool) {
-    let Some(mut p) = take(surface, key) else {
-        return;
-    };
+fn up(
+    surface: &Rc<Surface>,
+    key: Key,
+    at: Option<(f32, f32)>,
+    time: f64,
+    cancelled: bool,
+) -> Option<Item> {
+    let mut p = take(surface, key)?;
     if let Some((x, y)) = at {
         // The release's own movement still scrolls or pans.
         if let Mode::Scroll(view, last) = &mut p.mode
@@ -3168,12 +3180,13 @@ fn up(surface: &Rc<Surface>, key: Key, at: Option<(f32, f32)>, time: f64, cancel
     }
     p.time = time;
     p.velocity.add(time, point(Points(p.x), Points(p.y)));
-    finish(surface, p, cancelled);
+    finish(surface, p, cancelled)
 }
 
 /// The pointer lifted (or was cancelled): ends what it did.
-fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
-    if let Some(item) = p.item.take() {
+fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) -> Option<Item> {
+    let released = p.item.take();
+    if let Some(item) = &released {
         let kind = if cancelled {
             PointerKind::Cancel
         } else {
@@ -3229,6 +3242,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             }
         }
     }
+    released
 }
 
 /// Sends the touches of the reporting pointers, `changed` being the one
@@ -4185,7 +4199,7 @@ fn repick(key: u64, generation: u64) {
             crate::window::modifiers(),
             None,
             zero_pressure_pen(&surface, root.id()),
-            false,
+            HoverMode::Repick,
         );
         crate::window::refresh_cursor(&surface);
     }
@@ -4193,6 +4207,12 @@ fn repick(key: u64, generation: u64) {
 
 /// The mouse or pen moved to `(x, y)` with `button` held: updates `HOVERED`
 /// along the views under it and the hosted item under it.
+enum HoverMode {
+    Move,
+    Repick,
+    Release(Option<Item>),
+}
+
 fn hover(
     surface: &Rc<Surface>,
     key: Key,
@@ -4211,7 +4231,7 @@ fn hover(
         modifiers,
         button,
         pen,
-        true,
+        HoverMode::Move,
     );
 }
 
@@ -4229,9 +4249,13 @@ fn hover_in(
     modifiers: Modifiers,
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
-    real_move: bool,
+    mode: HoverMode,
 ) {
     let input = &surface.input;
+    if input.js_block.get() {
+        return;
+    }
+    let real_move = matches!(mode, HoverMode::Move);
     let tracking = !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty();
     let pressed = key.is_some_and(|k| input.pointers.borrow().iter().any(|p| p.key == k));
     let hit = pick(root, x, y, true);
@@ -4266,7 +4290,7 @@ fn hover_in(
     if !pressed {
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
         let hover_key = key.unwrap_or_else(|| input.last_key.get());
-        set_hover_item(surface, item, hover_key, (x, y), modifiers, real_move);
+        set_hover_item_with(surface, item, hover_key, (x, y), modifiers, mode);
     }
 }
 
@@ -4721,6 +4745,22 @@ fn set_hover_item(
     modifiers: Modifiers,
     move_same: bool,
 ) {
+    let mode = if move_same {
+        HoverMode::Move
+    } else {
+        HoverMode::Repick
+    };
+    set_hover_item_with(surface, item, key, at, modifiers, mode);
+}
+
+fn set_hover_item_with(
+    surface: &Rc<Surface>,
+    item: Option<Item>,
+    key: Key,
+    at: (f32, f32),
+    modifiers: Modifiers,
+    mode: HoverMode,
+) {
     let old = std::mem::replace(&mut *surface.input.hover_item.borrow_mut(), item.clone());
     let next_key = if item.is_some() { key } else { Key::Mouse };
     let old_key = surface.input.hover_item_key.replace(next_key);
@@ -4733,7 +4773,13 @@ fn set_hover_item(
         old.send(surface, PointerKind::Leave, at, 0, modifiers, old_key, 0);
     }
     if let Some(item) = item
-        && (move_same || !same)
+        && match mode {
+            HoverMode::Move => true,
+            HoverMode::Repick => !same,
+            HoverMode::Release(released) => {
+                !same && !released.as_ref().is_some_and(|r| item.same(r))
+            }
+        }
     {
         item.send(surface, PointerKind::Move, at, 0, modifiers, key, 0);
     }
@@ -7567,7 +7613,10 @@ mod tests {
                 clicks: 0,
             },
         );
-        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button.clone()]);
+        assert_eq!(
+            surface.input.hovered.borrow().as_slice(),
+            std::slice::from_ref(&button)
+        );
         let _ = surface.take_events();
 
         command(
@@ -7669,7 +7718,10 @@ mod tests {
                 },
             );
         }
-        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button.clone()]);
+        assert_eq!(
+            surface.input.hovered.borrow().as_slice(),
+            std::slice::from_ref(&button)
+        );
 
         // Blocking JS responder clears hover; ClearJsResponder + batch_applied run
         // outside `app_window::enter`, as during real batch application.
@@ -12026,6 +12078,78 @@ mod tests {
         let _ = summary();
         removed(&surface, &host);
         assert_eq!(summary(), vec![(PointerKind::Cancel, 0, 44, true, false)]);
+
+        reset(&surface);
+    }
+
+    #[test]
+    fn releasing_a_drag_onto_another_hosted_item_hovers_the_new_item() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 300.0, 200.0);
+        let host_a = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 100.0, 100.0),
+        );
+        let host_b = view(
+            &surface.root,
+            3,
+            ViewKind::View,
+            rect(120.0, 0.0, 100.0, 100.0),
+        );
+        let log_a = Rc::new(RefCell::new(Vec::new()));
+        let log_b = Rc::new(RefCell::new(Vec::new()));
+        let item_a: Rc<dyn Hosted> = Rc::new(PointerMetaItem {
+            raw: false,
+            events: log_a.clone(),
+        });
+        let item_b: Rc<dyn Hosted> = Rc::new(PointerMetaItem {
+            raw: false,
+            events: log_b.clone(),
+        });
+        host_a.set_native(&item_a, rect(0.0, 0.0, 100.0, 100.0));
+        host_b.set_native(&item_b, rect(0.0, 0.0, 100.0, 100.0));
+
+        let send = |kind, x, y, buttons| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: 0,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 1.0,
+                    modifiers: Modifiers::default(),
+                    clicks: 1,
+                },
+            );
+        };
+        let kinds = |log: &Rc<RefCell<Vec<crate::view::ItemPointer>>>| -> Vec<PointerKind> {
+            log.borrow_mut().drain(..).map(|e| e.kind).collect()
+        };
+
+        // Hover A, press on A, drag across onto B, and release on B.
+        send(PointerKind::Move, 20.0, 20.0, 0);
+        send(PointerKind::Down, 20.0, 20.0, 1);
+        send(PointerKind::Move, 150.0, 20.0, 1);
+        send(PointerKind::Up, 150.0, 20.0, 0);
+
+        assert_eq!(
+            kinds(&log_a),
+            vec![
+                PointerKind::Move,
+                PointerKind::Down,
+                PointerKind::Move,
+                PointerKind::Up,
+                PointerKind::Leave,
+            ]
+        );
+        assert_eq!(kinds(&log_b), vec![PointerKind::Move]);
 
         reset(&surface);
     }

@@ -730,14 +730,13 @@ fn tree_window_inner<'a>(
                         resolved_anchor = Some(selected.row.chunk.position.clone());
                     }
                 }
-                Position::Event { .. } => {
+                Position::Event { .. }
                     if !selected.row.visible
                         || source::resolve_superseded_anchor(tree, &selected, &mut cache, stop)
                             .await?
-                            .is_some()
-                    {
-                        reverse = true;
-                    }
+                            .is_some() =>
+                {
+                    reverse = true;
                 }
                 _ => {}
             }
@@ -857,6 +856,7 @@ fn tree_window_inner<'a>(
             }
             let mut selected = match entry {
                 source::WindowRow::Work(chunk) => {
+                    let chunk = *chunk;
                     if page_bytes(through, &chunks, &chunk, reverse)? > 60 * 1024 {
                         if chunks.is_empty() {
                             return Err("agent_history_metadata_exceeds_page".into());
@@ -870,6 +870,7 @@ fn tree_window_inner<'a>(
                     continue;
                 }
                 source::WindowRow::Selected(selected) => {
+                    let selected = *selected;
                     if selected.row.chunk.work.is_some() {
                         if page_bytes(through, &chunks, &selected.row.chunk, reverse)? > 60 * 1024 {
                             if chunks.is_empty() {
@@ -1485,34 +1486,36 @@ async fn format_context_entry_header(
     Ok(header)
 }
 
-async fn write_context_entry_body(
+async fn write_context_entry(
+    header: &str,
     data: &data::DataSource,
     item: &maka_agent_state::session_history::source_tree::SourceItem,
     row: projection::Row,
     writer: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<(), String> {
+    stream::write_sanitized_bytes(writer, header.as_bytes(), stop).await?;
     for (field, value) in row.fields {
         if !public_context_field(field)
             || (field == wire::SourceField::Body && matches!(&row.body, projection::Body::Empty))
         {
             continue;
         }
-        stream::write_bytes(writer, format!("{field:?}: ").as_bytes(), stop).await?;
+        stream::write_sanitized_bytes(writer, format!("{field:?}: ").as_bytes(), stop).await?;
         if let (wire::SourceField::Body, projection::Body::Text(body)) = (field, &row.body) {
             for chunk in body.chunks() {
-                stream::write_bytes(writer, chunk.as_bytes(), stop).await?;
+                stream::write_sanitized_bytes(writer, chunk.as_bytes(), stop).await?;
             }
         } else {
             stream::write_field(data, item, value, writer, stop).await?;
         }
-        stream::write_bytes(writer, b"\n", stop).await?;
+        stream::write_sanitized_bytes(writer, b"\n", stop).await?;
     }
     for attachment in &row.chunk.attachments {
         let reference = serde_json::to_vec(attachment).map_err(|error| error.to_string())?;
-        stream::write_bytes(writer, b"Attachment: ", stop).await?;
-        stream::write_bytes(writer, &reference, stop).await?;
-        stream::write_bytes(writer, b"\n", stop).await?;
+        stream::write_sanitized_bytes(writer, b"Attachment: ", stop).await?;
+        stream::write_sanitized_bytes(writer, &reference, stop).await?;
+        stream::write_sanitized_bytes(writer, b"\n", stop).await?;
     }
     Ok(())
 }
@@ -1555,8 +1558,7 @@ pub(crate) async fn readable_context_into(
                 data, item, row, ..
             } = selected;
             let header = format_context_entry_header(&data, &item, &row).await?;
-            stream::write_bytes(writer, header.as_bytes(), stop).await?;
-            write_context_entry_body(&data, &item, row, writer, stop).await?;
+            write_context_entry(&header, &data, &item, row, writer, stop).await?;
         }
         if !advanced {
             break;
@@ -1613,26 +1615,23 @@ pub(crate) async fn readable_context_tail(
                 truncated = true;
                 break 'pages;
             }
-            let body_limit = remaining.saturating_sub(header.len());
-            let mut body_writer = BoundedBodyWriter::new(body_limit);
+            let mut entry_writer = BoundedEntryWriter::new(remaining.max(header.len()));
             let write_result =
-                write_context_entry_body(&data, &item, row, &mut body_writer, stop).await;
+                write_context_entry(&header, &data, &item, row, &mut entry_writer, stop).await;
             if stop.is_cancelled() {
                 return Err("agent_history_cancelled".into());
             }
-            if !body_writer.overflowed {
+            if !entry_writer.overflowed {
                 write_result?;
-                let body = String::from_utf8(body_writer.buf)
+                let entry = String::from_utf8(entry_writer.buf)
                     .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-                let mut entry = header;
-                entry.push_str(&body);
                 used_bytes = used_bytes.saturating_add(entry.len());
                 entries.push(entry);
             } else if entries.is_empty() {
-                let keep_bytes = body_limit.saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len());
-                let body_prefix = utf8_prefix_within(&body_writer.buf, keep_bytes);
-                let mut entry = header;
-                entry.push_str(&body_prefix);
+                let keep_bytes = remaining
+                    .saturating_sub(ENTRY_BODY_TRUNCATED_SUFFIX.len())
+                    .max(header.len());
+                let mut entry = utf8_prefix_within(&entry_writer.buf, keep_bytes).into_owned();
                 entry.push_str(ENTRY_BODY_TRUNCATED_SUFFIX);
                 used_bytes = max_bytes;
                 entries.push(entry);
@@ -1654,13 +1653,13 @@ pub(crate) async fn readable_context_tail(
     Ok(ReadableContextTail { text, truncated })
 }
 
-struct BoundedBodyWriter {
+struct BoundedEntryWriter {
     limit: usize,
     buf: Vec<u8>,
     overflowed: bool,
 }
 
-impl BoundedBodyWriter {
+impl BoundedEntryWriter {
     fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -1670,7 +1669,7 @@ impl BoundedBodyWriter {
     }
 }
 
-impl tokio::io::AsyncWrite for BoundedBodyWriter {
+impl tokio::io::AsyncWrite for BoundedEntryWriter {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
@@ -1833,11 +1832,11 @@ mod readable_context_tail_tests {
 
         async fn admit_run(
             &mut self,
-            text: &str,
+            content: impl Into<MessageInput>,
             origin: Option<MessageOrigin>,
             executor: Option<maka_agent_facts::executor::Selection>,
         ) -> (RunId, Head) {
-            let content = MessageInput::from(text);
+            let content = content.into();
             let msg_id = format!("msg-{}", self.ts);
             let source_msg = RootSourceMessage {
                 message: DeliveredMessage {
@@ -2028,6 +2027,92 @@ mod readable_context_tail_tests {
             let view = self.history.view_at(&cut, run).await.unwrap();
             (run, maka_agent_state::Head::from(&view))
         }
+    }
+
+    #[tokio::test]
+    async fn canonical_history_sanitizes_nul_for_read_and_preserves_raw_facts() {
+        use maka_agent_authority::executor::HISTORY_FILE;
+        use maka_agent_facts::attachment::{AttachmentKind, AttachmentRef, StorageRef};
+        use maka_agent_facts::tools::ToolExecutor;
+        use maka_fs_tools::{ReadExecutor, ReadScope};
+        use tokio::io::AsyncWriteExt;
+
+        let mut fx = Fixture::open().await;
+        let origin = MessageOrigin::Room {
+            root_id: None,
+            session_id: "room".into(),
+            message_id: "mention".into(),
+            author: maka_agent_facts::room::RoomAuthor::GuestAgent {
+                membership_id: "guest".into(),
+                display_name: "agent".into(),
+                owner_name: Some("from\0agent".into()),
+            },
+            reply_to: None,
+            mentions: vec![],
+            hop_count: None,
+        };
+        let mut message = MessageInput::from("前\0\0中\0🚀后");
+        message.attachments = Some(vec![AttachmentRef {
+            kind: AttachmentKind::Other,
+            name: "file\0name".into(),
+            mime_type: "text/plain".into(),
+            bytes: 1,
+            storage_ref: StorageRef::WorkspaceFile {
+                relative_path: "example.txt".into(),
+            },
+        }]);
+        fx.admit_run(message, Some(origin), None).await;
+        let output = format!("开始{}结束", "\0".repeat(212));
+        append_tool_result(
+            &mut fx,
+            false,
+            false,
+            "sh\0ell",
+            json!({"arg": "a\0b"}),
+            &output,
+        )
+        .await;
+
+        let cut = fx.history.capture().await.unwrap();
+        let stop = CancellationToken::new();
+        let root = fx._dir.path().canonicalize().unwrap();
+        let path = root.join(HISTORY_FILE);
+        let mut file = tokio::fs::File::create(&path).await.unwrap();
+        readable_context_into(&fx.history, &cut, None, &mut file, &stop)
+            .await
+            .unwrap();
+        file.flush().await.unwrap();
+
+        let text = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(!text.contains('\0'));
+        assert!(text.contains("前??中?🚀后"));
+        assert!(text.contains("from?agent"));
+        assert!(text.contains(r#"file\u0000name"#));
+        assert!(text.contains("ToolName: sh?ell"));
+        assert!(text.contains(r#"a\u0000b"#));
+        assert!(text.contains(&format!("开始{}结束", "?".repeat(212))));
+
+        let tail = readable_context_tail(&fx.history, &cut, None, text.len(), &stop)
+            .await
+            .unwrap();
+        assert!(!tail.truncated);
+        assert_eq!(tail.text, text);
+
+        let reader = ReadExecutor::new(
+            &root,
+            ReadScope::Restricted {
+                roots: vec![root.clone()],
+            },
+        )
+        .unwrap();
+        let page = reader
+            .invoke("Read".into(), json!({"path": HISTORY_FILE}), stop)
+            .await
+            .unwrap();
+        assert_eq!(page["content"], text);
+
+        let (_, rows) = history_page(&fx.history, P::Start, V::Text).await;
+        only_tool_result(&rows, &output);
     }
 
     #[tokio::test]
@@ -2974,7 +3059,14 @@ mod readable_context_tail_tests {
         assert_tool_result_history(false, true).await;
     }
 
-    async fn assert_tool_result_history(same_group: bool, split_call: bool) {
+    async fn append_tool_result(
+        fx: &mut Fixture,
+        same_group: bool,
+        split_call: bool,
+        name: &str,
+        input: Value,
+        output: &str,
+    ) -> Address {
         use maka_agent_facts::{
             model::{ModelToolCall, ToolInput},
             operation::{RecordedOperationReply, RecordedOperationResult},
@@ -2983,7 +3075,6 @@ mod readable_context_tail_tests {
         use maka_plugin_core::operation::{
             OperationCleanup, OperationOutcome, Receipt, RecoveryRef,
         };
-        let mut fx = Fixture::open().await;
         let (run, head) = fx.admit_run("dedup", None, None).await;
         let claim = fx.store.claim(run).await.unwrap();
         let (step, attempt) = (StepId::new(), ModelAttemptId::new());
@@ -3040,8 +3131,8 @@ mod readable_context_tail_tests {
                 part: ModelPart::ToolCall {
                     call: ModelToolCall {
                         id: tool.call.clone(),
-                        name: "t".into(),
-                        input: ToolInput::Json(json!({})),
+                        name: name.into(),
+                        input: ToolInput::Json(input),
                         provider_options: None,
                         provider_executed: false,
                     },
@@ -3076,12 +3167,12 @@ mod readable_context_tail_tests {
         let head = fx.append(&claim, head, facts, vec![surface, request]).await;
         let page = |position| history_page(&fx.history, position, V::Text);
         let (_, before) = page(P::Tail).await;
-        let loser = &before
-            .iter()
+        let loser = before
+            .into_iter()
             .find(|row| row.role == wire::Role::ToolResult)
             .unwrap()
             .position;
-        let returned = tool_return_blob("winner");
+        let returned = tool_return_blob(output);
         let mid_kind = if same_group {
             TextKind::Thinking
         } else {
@@ -3097,6 +3188,14 @@ mod readable_context_tail_tests {
             },
         ];
         fx.append(&claim, head, facts, vec![returned]).await;
+        loser
+    }
+
+    async fn assert_tool_result_history(same_group: bool, split_call: bool) {
+        let mut fx = Fixture::open().await;
+        let loser =
+            &append_tool_result(&mut fx, same_group, split_call, "t", json!({}), "winner").await;
+        let page = |position| history_page(&fx.history, position, V::Text);
         let (_, rows) = page(P::Start).await;
         let winner = only_tool_result(&rows, "winner");
         assert_ne!(&winner.position, loser);

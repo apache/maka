@@ -4906,6 +4906,7 @@ enum BridgeCut {
     NestedPair,
     LocalReturned,
     ChildAdmitted,
+    #[cfg(unix)]
     ChildStarted,
     WaitAdmitted,
     WaitInterrupted,
@@ -4916,10 +4917,13 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
     let path = rig.sandbox.root.join("runtime-rust.sqlite");
     let run = run.as_str().unwrap().to_owned();
     let cleanup = matches!(cut, BridgeCut::CleanupConfirmed);
+    #[cfg(unix)]
     let child = matches!(
         cut,
         BridgeCut::ChildAdmitted | BridgeCut::ChildStarted | BridgeCut::NestedPair
     );
+    #[cfg(not(unix))]
+    let child = matches!(cut, BridgeCut::ChildAdmitted | BridgeCut::NestedPair);
     let local = matches!(cut, BridgeCut::LocalReturned);
     let count = if matches!(cut, BridgeCut::Pair | BridgeCut::NestedPair) {
         2
@@ -4970,13 +4974,17 @@ async fn bridge_cut(rig: &Rig, run: &Value, cut: BridgeCut) -> Result<()> {
                 |r| r.get::<_,bool>(0),
             )
         }).await.map_err(|e|e.to_string())?.map_err(|e|e.to_string())?;
-        if reached
-            && (!matches!(cut, BridgeCut::ChildStarted)
+        if reached {
+            #[cfg(unix)]
+            let child_started_ok = !matches!(cut, BridgeCut::ChildStarted)
                 || tokio::fs::try_exists(rig.sandbox.workspace.join("nested-shell-started"))
                     .await
-                    .map_err(|e| e.to_string())?)
-        {
-            return Ok(());
+                    .map_err(|e| e.to_string())?;
+            #[cfg(not(unix))]
+            let child_started_ok = true;
+            if child_started_ok {
+                return Ok(());
+            }
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

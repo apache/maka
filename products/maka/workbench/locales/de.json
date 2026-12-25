@@ -2763,6 +2763,7 @@
   "Respond to a request": "Auf Anfrage antworten",
   "Response recorded": "Antwort aufgezeichnet",
   "Responses": "Responses",
+  "Restart Maka": "Maka neu starten",
   "Restart application": "Anwendung neu starten",
   "Restart to update": "Zum Aktualisieren neu starten",
   "Restart to update to {version}": "Zum Aktualisieren auf {version} neu starten",
@@ -4654,6 +4655,7 @@
   "All available quick tools are in the menu.": "Alle verfügbaren Schnelltools befinden sich bereits im Menü.",
   "Shown when icon is visible": "Aktiv, wenn das Symbol sichtbar ist",
   "{count} items": "{count} Einträge",
+  "Hidden while restart is unavailable": "Ausgeblendet, solange ein Neustart nicht verfügbar ist",
   "Hidden while updates are unavailable": "Ausgeblendet, solange Updates nicht verfügbar sind",
   "Idea": "Idee",
   "Filters": "Filter",
@@ -5031,5 +5033,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "Nicht automatisch erkannt. Gib den Pfad zu bash.exe ein.",
   "Choose file…": "Datei auswählen…",
   "This conversation format is not supported or the file is damaged.": "Dieses Unterhaltungsformat wird nicht unterstützt oder die Datei ist beschädigt.",
-  "This conversation source is currently unavailable.": "Diese Unterhaltungsquelle ist derzeit nicht verfügbar."
+  "This conversation source is currently unavailable.": "Diese Unterhaltungsquelle ist derzeit nicht verfügbar.",
+  "Collapse task checklist": "Aufgabenliste einklappen",
+  "Expand task checklist": "Aufgabenliste aufklappen",
+  "Hide task checklist": "Aufgabenliste ausblenden",
+  "{completed}/{total} completed": "{completed}/{total} abgeschlossen"
 }

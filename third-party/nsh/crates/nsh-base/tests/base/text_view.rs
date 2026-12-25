@@ -230,6 +230,86 @@ fn root_without_typed_parts_keeps_the_default_typography() {
     );
 }
 
+#[test]
+fn root_gap_overrides_paragraph_spacing_while_preserving_outer_text_size() {
+    #[component]
+    fn RootGapCases() -> impl IntoElement {
+        let zero_gap = TextViewStyles {
+            root: Some(
+                Style::default()
+                    .with(StyleKey::Gap, StyleKey::Gap.number_value(0.0).unwrap())
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let wide_gap = TextViewStyles {
+            root: Some(
+                Style::default()
+                    .with(StyleKey::Gap, StyleKey::Gap.number_value(24.0).unwrap())
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let class_gap = TextViewClasses {
+            root: Some("gap-1.5".into()),
+            ..Default::default()
+        };
+        view()
+            .flex_col()
+            .w(px(400.0))
+            .child(
+                text_view()
+                    .markdown("Zero first\n\nZero second")
+                    .styles(zero_gap),
+            )
+            .child(
+                text_view()
+                    .markdown("Wide first\n\nWide second")
+                    .styles(wide_gap)
+                    .text_size(px(20.0)),
+            )
+            .child(
+                text_view()
+                    .markdown("Class first\n\nClass second")
+                    .classes(class_gap),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<RootGapCases>(),
+    ))
+    .unwrap();
+    app.wait_for("Class second").unwrap();
+
+    let gap_between = |app: &mut Headless, first: &str, second: &str| {
+        let a = app.screen().layout(first).unwrap().unwrap().bounds;
+        let b = app.screen().layout(second).unwrap().unwrap().bounds;
+        (b.top() - a.bottom()).0
+    };
+
+    let zero = gap_between(&mut app, "Zero first", "Zero second");
+    let wide = gap_between(&mut app, "Wide first", "Wide second");
+    let class = gap_between(&mut app, "Class first", "Class second");
+
+    assert!(
+        zero.abs() <= 1.0,
+        "styles.root gap: 0 must collapse paragraph gap, got {zero}"
+    );
+    assert!(
+        (wide - 24.0).abs() <= 1.0,
+        "styles.root gap: 24 must apply between paragraphs, got {wide}"
+    );
+    assert!(
+        (class - 6.0).abs() <= 1.0,
+        "classes.root gap-1.5 must apply between paragraphs, got {class}"
+    );
+    assert_eq!(
+        app.screen().span_style("Wide first").unwrap().font_size,
+        px(20.0),
+        "outer text_size must still inherit into paragraphs when styles.root sets gap"
+    );
+}
+
 /// Text in colors the HTML gives it, and the same over the app's
 /// `textStyle` part.
 #[component]

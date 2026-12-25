@@ -107,10 +107,11 @@ mod ios {
             let reply = RcBlock::new(move |status: i32, bytes: *const u8, len: usize| {
                 let result = match status {
                     0 if !bytes.is_null() && (1..=MAX_BYTES).contains(&len) => {
-                        // SAFETY: The reply borrows the finished PDF for this background call only.
+                        // SAFETY: The reply borrows the finished PDF for this background call only;
+                        // copy into an owned Vec after budget reservation so ImageData does not outlive NSData.
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
                         nsh_platform_ios::file_budget::reserve(len)
-                            .map(|charge| Scan(Some(ImageData::new(charge.hold(bytes.to_vec())))))
+                            .map(|charge| Scan(Some(ImageData::new(charge.hold(Vec::from(bytes))))))
                             .ok_or_else(|| {
                                 JsError::Error("Not enough attachment memory".into())
                                     .with_code("memory")

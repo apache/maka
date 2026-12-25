@@ -411,7 +411,7 @@ pub(super) async fn control(
         let response = owner.client().host_control(request).await?;
         match response {
             Response::RemoteAccessStatus(value) => to_value(DesktopRemoteAccessStatus {
-                status: value?,
+                status: *value?,
                 fleet: if owner.is_desktop_local_host().await {
                     Some(owner.fleet.server_status().await?)
                 } else {

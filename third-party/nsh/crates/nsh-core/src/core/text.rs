@@ -416,7 +416,12 @@ impl<M: TextEngine> Core<M> {
             next_baseline: 0,
         };
         let mut sources = SourceCollector::default();
-        self.collect_text(key, base, &mut text, &mut parts, &mut sources, None, false);
+        let mut acc = TextCollectAcc {
+            out: &mut text,
+            parts: &mut parts,
+            sources: &mut sources,
+        };
+        self.collect_text(key, base, &mut acc, None, false);
         let sources = sources.finish(&text.text);
         text.spans.shrink_to_fit();
         let TextAttachments {
@@ -600,18 +605,19 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The text of `key`'s children into `out`, what it learns of their
-    /// attachments into `parts`; `in_press`: inside a span taking presses.
+    /// The text of `key`'s children into `acc.out`, what it learns of their
+    /// attachments into `acc.parts`; `in_press`: inside a span taking presses.
     pub(super) fn collect_text(
         &self,
         key: Key,
         style: ResolvedTextStyle,
-        out: &mut AttributedText,
-        parts: &mut TextAttachments<'_>,
-        sources: &mut SourceCollector,
+        acc: &mut TextCollectAcc<'_, '_>,
         inherited_source: Option<usize>,
         in_press: bool,
     ) {
+        let out = &mut *acc.out;
+        let parts = &mut *acc.parts;
+        let sources = &mut *acc.sources;
         let own_source = self
             .text_sources
             .get(&key)
@@ -690,7 +696,17 @@ impl<M: TextEngine> Core<M> {
                             }
                         };
                     pad(out, &mut parts.spacers, first, true);
-                    self.collect_text(c, inner, out, parts, sources, source, in_press || press);
+                    self.collect_text(
+                        c,
+                        inner,
+                        &mut TextCollectAcc {
+                            out,
+                            parts,
+                            sources,
+                        },
+                        source,
+                        in_press || press,
+                    );
                     pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes

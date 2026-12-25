@@ -252,18 +252,22 @@ fn validate_run_spec(
     Ok((spec, spec_ref))
 }
 
+struct ReplayStart {
+    after_rev: u64,
+    prev_seq: u64,
+}
+
 fn replay_run_facts(
     c: &Connection,
     run: RunId,
     run_str: &str,
     spec: &RunSpec,
     spec_ref: &ContentRef,
-    after_rev: u64,
-    prev_seq: u64,
+    start: ReplayStart,
     context: &str,
 ) -> Result<(u64, u64), StoreError> {
-    let mut after = after_rev;
-    let mut last_seq = prev_seq;
+    let mut after = start.after_rev;
+    let mut last_seq = start.prev_seq;
     loop {
         let mut page = c.prepare_cached(
             "SELECT f.sequence, f.id, f.revision, f.schema_version, f.at,
@@ -359,8 +363,10 @@ pub(super) fn catch_up_run(
         run_str,
         &spec,
         &spec_ref,
-        unsigned(after_rev)?,
-        prev_seq.map(unsigned).transpose()?.unwrap_or(0),
+        ReplayStart {
+            after_rev: unsigned(after_rev)?,
+            prev_seq: prev_seq.map(unsigned).transpose()?.unwrap_or(0),
+        },
         "diagnostic catch-up",
     )?;
     if after != unsigned(tail_rev)? || last_seq != unsigned(tail_seq)? {
@@ -399,8 +405,10 @@ pub(super) fn rebuild(c: &Connection, scope: &Scope) -> Result<(), StoreError> {
             &run_str,
             &spec,
             &spec_ref,
-            0,
-            0,
+            ReplayStart {
+                after_rev: 0,
+                prev_seq: 0,
+            },
             "diagnostic rebuild",
         )?;
         if after == 0 {

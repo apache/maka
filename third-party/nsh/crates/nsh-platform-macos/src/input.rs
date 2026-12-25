@@ -678,11 +678,9 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
             }
             put(surface, p);
         }
-        Command::ClearJsResponder => {
-            if surface.input.js_block.replace(false) {
-                surface.input.cursor_dirty.set(true);
-                content_moved(surface, None);
-            }
+        Command::ClearJsResponder if surface.input.js_block.replace(false) => {
+            surface.input.cursor_dirty.set(true);
+            content_moved(surface, None);
         }
         _ => {}
     }
@@ -2790,14 +2788,6 @@ fn down(
         find_press(surface, &hit.view, pressable, x, y)
             .map(|p| p.clicked(modifiers(flags), clicks as u32))
     };
-    if selecting.is_some()
-        && !caught
-        && let Some(window) = event_root(surface).ns().window()
-    {
-        // Selecting output owns Copy and Select All instead of the field
-        // that was editing before the mouse press.
-        crate::text_input::to_root(&window, surface);
-    }
     match &selecting {
         Some(area) if crate::selectable_view::is_area(area) => {
             crate::selectable_view::down(surface, area, x, y, clicks, shift, press.is_some());

@@ -22,7 +22,7 @@ import { Input, MenuItem, MenuSeparator } from 'nsh/base';
 import { useHost } from './host';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
 import {
   assertUniqueGroupName,
   assignSessionToGroup,
@@ -32,6 +32,7 @@ import {
   type SessionGroup,
 } from './sessionGroups';
 import { SettingsButton } from './SettingsPage';
+import { modalInputStyle } from './SettingsField';
 import { errorText, renderText, type UiText } from './text';
 import {
   Button,
@@ -39,9 +40,6 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   fontWeights,
-  inputBorderRadius,
-  inputTextStyle,
-  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -133,12 +131,13 @@ export function SessionGroupCreateDialog(props: {
     alive = false;
   });
 
+  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (!saving()) props.close();
+    if (!saving()) modal.dismiss();
   };
 
   const submit = async () => {
-    if (!alive || saving() || props.blocked?.()) return;
+    if (!alive || !modal.open() || saving() || props.blocked?.()) return;
     const trimmed = name().trim();
     if (!trimmed) {
       error.set('Enter a group name.');
@@ -152,7 +151,7 @@ export function SessionGroupCreateDialog(props: {
         ? await props.onCreate(trimmed)
         : await createSessionGroup(host, trimmed);
       await props.created?.(group);
-      if (alive) props.close();
+      if (alive) modal.dismiss();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not create the group.'));
     } finally {
@@ -161,7 +160,13 @@ export function SessionGroupCreateDialog(props: {
   };
 
   return (
-    <ModalDialog size="form" accessibilityLabel={tr('New group')} onCancel={cancel}>
+    <ModalDialog
+      open={modal.open()}
+      size="form"
+      accessibilityLabel={tr('New group')}
+      onCancel={cancel}
+      onClose={modal.onClose}
+    >
       <DialogHeader title={tr('New group')} />
       <Input
         ref={(node) => {
@@ -177,16 +182,7 @@ export function SessionGroupCreateDialog(props: {
         }}
         onSubmit={() => void submit()}
         placeholder={tr('Group name')}
-        style={{
-          height: 32,
-          color: C.text,
-          backgroundColor: C.background,
-          paddingHorizontal: 8,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          ...inputTextStyle,
-        }}
+        style={modalInputStyle(saving())}
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={renderText(error())}>
@@ -222,19 +218,20 @@ export function SessionGroupRenameDialog(props: {
     alive = false;
   });
 
+  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (!saving()) props.close();
+    if (!saving()) modal.dismiss();
   };
 
   const submit = async () => {
-    if (!alive || saving() || props.blocked?.()) return;
+    if (!alive || !modal.open() || saving() || props.blocked?.()) return;
     const trimmed = name().trim();
     if (!trimmed) {
       error.set('Enter a group name.');
       return;
     }
     if (trimmed === props.group.name) {
-      props.close();
+      modal.dismiss();
       return;
     }
     saving.set(true);
@@ -249,7 +246,7 @@ export function SessionGroupRenameDialog(props: {
         const updated = await renameSessionGroup(host, props.group.id, trimmed);
         await props.renamed?.(updated);
       }
-      if (alive) props.close();
+      if (alive) modal.dismiss();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not rename the group.'));
     } finally {
@@ -258,7 +255,13 @@ export function SessionGroupRenameDialog(props: {
   };
 
   return (
-    <ModalDialog size="form" accessibilityLabel={tr('Rename group')} onCancel={cancel}>
+    <ModalDialog
+      open={modal.open()}
+      size="form"
+      accessibilityLabel={tr('Rename group')}
+      onCancel={cancel}
+      onClose={modal.onClose}
+    >
       <DialogHeader title={tr('Rename group')} />
       <Input
         ref={(node) => {
@@ -275,16 +278,7 @@ export function SessionGroupRenameDialog(props: {
         }}
         onSubmit={() => void submit()}
         placeholder={tr('Group name')}
-        style={{
-          height: 32,
-          color: C.text,
-          backgroundColor: C.background,
-          paddingHorizontal: 8,
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: inputBorderRadius(),
-          ...inputTextStyle,
-        }}
+        style={modalInputStyle(saving())}
         focusStyle={{ borderColor: C.accent }}
       />
       <If when={renderText(error())}>
@@ -318,19 +312,20 @@ export function SessionGroupDeleteDialog(props: {
     alive = false;
   });
 
+  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (!deleting()) props.close();
+    if (!deleting()) modal.dismiss();
   };
 
   const confirm = async () => {
-    if (!alive || deleting() || props.blocked?.()) return;
+    if (!alive || !modal.open() || deleting() || props.blocked?.()) return;
     deleting.set(true);
     error.set('');
     try {
       if (props.onDelete) await props.onDelete();
       else await deleteSessionGroup(host, props.group.id);
       await props.deleted?.();
-      if (alive) props.close();
+      if (alive) modal.dismiss();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not delete the group.'));
     } finally {
@@ -340,9 +335,11 @@ export function SessionGroupDeleteDialog(props: {
 
   return (
     <ModalDialog
+      open={modal.open()}
       size="alert"
       accessibilityLabel={tr('Delete group {name}', { name: props.group.name })}
       onCancel={cancel}
+      onClose={modal.onClose}
     >
       <DialogHeader
         title={tr('Delete group {name}', { name: props.group.name })}
@@ -384,14 +381,15 @@ export function SessionMoveToGroupDialog(props: {
     alive = false;
   });
 
+  const modal = useModalOpen(props.close);
   const cancel = () => {
-    if (!saving()) props.close();
+    if (!saving()) modal.dismiss();
   };
 
   const assign = async (groupId: string | null) => {
-    if (!alive || saving() || props.blocked?.()) return;
+    if (!alive || !modal.open() || saving() || props.blocked?.()) return;
     if (groupId === props.currentGroupId) {
-      props.close();
+      modal.dismiss();
       return;
     }
     saving.set(true);
@@ -399,7 +397,7 @@ export function SessionMoveToGroupDialog(props: {
     try {
       if (props.onAssign) await props.onAssign(groupId);
       else await assignSessionToGroup(host, props.sessionId, groupId);
-      if (alive) props.close();
+      if (alive) modal.dismiss();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not update the conversation group.'));
     } finally {
@@ -408,7 +406,7 @@ export function SessionMoveToGroupDialog(props: {
   };
 
   const createAndAssign = async () => {
-    if (!alive || saving() || props.blocked?.()) return;
+    if (!alive || !modal.open() || saving() || props.blocked?.()) return;
     const trimmed = newName().trim();
     if (!trimmed) return;
     saving.set(true);
@@ -423,7 +421,7 @@ export function SessionMoveToGroupDialog(props: {
         const group = await createSessionGroup(host, trimmed);
         await assignSessionToGroup(host, props.sessionId, group.id);
       }
-      if (alive) props.close();
+      if (alive) modal.dismiss();
     } catch (reason) {
       if (alive) error.set(errorText(reason, 'Could not update the conversation group.'));
     } finally {
@@ -433,10 +431,12 @@ export function SessionMoveToGroupDialog(props: {
 
   return (
     <ModalDialog
+      open={modal.open()}
       size="form"
       dismissOnBackdrop={!newName()}
       accessibilityLabel={tr('Move to group')}
       onCancel={cancel}
+      onClose={modal.onClose}
     >
       <DialogHeader
         title={tr('Move to group')}
@@ -525,14 +525,7 @@ export function SessionMoveToGroupDialog(props: {
           placeholder={tr('New group')}
           style={{
             flex: 1,
-            height: 32,
-            color: C.text,
-            backgroundColor: C.background,
-            paddingHorizontal: 8,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: inputBorderRadius(),
-            ...inputTextStyle,
+            ...modalInputStyle(saving()),
           }}
           focusStyle={{ borderColor: C.accent }}
         />

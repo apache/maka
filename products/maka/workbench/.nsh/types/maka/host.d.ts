@@ -325,7 +325,7 @@ export interface ComposerInputRef {
   replaceRange(request: ComposerReplacement): Promise<boolean>;
 }
 
-export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel"> {
+export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel" | "onCompositionChange"> {
   ref?: ComposerInputRef | ((ref: ComposerInputRef) => void);
   value: string;
   valueCount?: number;
