@@ -317,7 +317,9 @@ export function StageLaunchpad(props: {
 
   const newCards = () => {
     const allowWorkspace = workspaceAllowed();
-    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace);
+    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace, {
+      allowInteractiveTerminal: platform.os !== 'web',
+    });
     if (declared.length > 0) {
       return declared.map((item) => {
         const label =
