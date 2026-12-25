@@ -378,6 +378,8 @@ export const motion = {
 
   overlayEnter: 250,
   overlayExit: 150,
+  panelEnter: 300,
+  panelExit: 200,
   sheetEnter: 400,
   sheetExit: 250,
   toastEnter: 350,
@@ -501,6 +503,34 @@ export function tooltipMotionProps(placement: TooltipPlacement = 'top'): {
     delay: motion.tooltipDelay,
     class: `${tooltipOrigin(placement)} transition-[opacity,transform] duration-${motion.tooltipEnter} ease-out`,
     startingClass: `opacity-0 scale-[${motion.scaleTooltip}]`,
+  };
+}
+
+export function inspectorPanelMotionProps(variant: 'docked' | 'floating' = 'docked'): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  if (variant === 'floating') {
+    return {
+      class: `transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+      startingClass: `opacity-0 translate-x-[16px] scale-[${motion.scaleTooltip}]`,
+      endingClass: `opacity-0 translate-x-[10px] scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    };
+  }
+  return {
+    class: `transition-[opacity,transform] duration-${motion.panelEnter} ${EASE_TW}`,
+    startingClass: 'opacity-0 translate-x-[12px]',
+    endingClass: `opacity-0 translate-x-[8px] duration-${motion.panelExit}`,
+  };
+}
+
+export function inspectorLayoutTransition(opening: boolean) {
+  return {
+    type: 'bezier' as const,
+    bezier: [...motion.easeCurve] as [number, number, number, number],
+    duration: opening ? motion.panelEnter : motion.panelExit,
   };
 }
 
