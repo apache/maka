@@ -176,6 +176,7 @@ import {
 } from './Conversation';
 import {
   createSessionHistoryCache,
+  createStableProjectionCache,
   EMPTY_HOT_POOL,
   evictHotSession,
   evictRevealSession,
@@ -184,6 +185,7 @@ import {
   INITIAL_REVEAL_STATE,
   markRevealReady,
   REVEAL_GRACE_MS,
+  resolvePresentedHandle,
   selectRevealSession,
   sessionSlotPresentation,
   touchHotSession,
@@ -977,34 +979,23 @@ export function createConversationUi(
   const composerEditor = signal<ComposerFocusHandle | null>(null);
   const composerEditorOwner = signal<string | null>(null);
   let focusStageDraft: (() => void) | null = null;
+  const cachedComposerSession = createStableProjectionCache((owner: ConversationHandle) =>
+    projectComposerSession(
+      owner,
+      host,
+      () => shell()?.roomDirectory,
+      () => botSession() ?? null,
+    ),
+  );
   const composerSession = computed(() => {
     const owner = handle();
-    return owner && owner.sessionId === selected()
-      ? projectComposerSession(
-          owner,
-          host,
-          () => shell()?.roomDirectory,
-          () => botSession() ?? null,
-        )
-      : null;
+    return owner && owner.sessionId === selected() ? cachedComposerSession(owner) : null;
   });
-  const presentedComposerSession = computed(() => {
-    if (poolLimit() > 1) {
-      const presented = revealState().presented;
-      if (presented !== null && presented !== selected()) {
-        const held = handles().get(presented);
-        if (held) {
-          return projectComposerSession(
-            held,
-            host,
-            () => shell()?.roomDirectory,
-            () => botSession() ?? null,
-          );
-        }
-      }
-    }
-    return composerSession();
-  });
+  const presentedComposerSession = computed(() =>
+    cachedComposerSession(
+      resolvePresentedHandle(revealState(), selected(), poolLimit(), handles()),
+    ),
+  );
   const pendingFocusSessionId = signal<string | null>(null);
   const focusSelectedSession = (id: string) => {
     if (
@@ -3974,16 +3965,8 @@ export function createConversationUi(
   });
   const composerTarget = context.configuration.composer as UiTarget;
   const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
-    const presentedHandle = () => {
-      if (poolLimit() > 1) {
-        const presented = revealState().presented;
-        if (presented !== null) {
-          const current = handles().get(presented);
-          if (current) return current;
-        }
-      }
-      return handle();
-    };
+    const presentedHandle = () =>
+      resolvePresentedHandle(revealState(), selected(), poolLimit(), handles());
     const composerEmpty = () => {
       if (poolLimit() > 1) {
         const presented = revealState().presented;

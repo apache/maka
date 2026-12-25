@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   createSessionHistoryCache,
+  createStableProjectionCache,
   EMPTY_HOT_POOL,
   evictHotSession,
   evictRevealSession,
@@ -28,6 +29,7 @@ import {
   hotSessionPoolLimit,
   INITIAL_REVEAL_STATE,
   markRevealReady,
+  resolvePresentedHandle,
   selectRevealSession,
   sessionSlotPresentation,
   touchHotSession,
@@ -223,4 +225,56 @@ test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and i
   const genAfterClear = cache.generation('s7');
   assert.equal(cache.setIfGeneration('s7', 'chat', { id: 'fresh' }, 50, genAfterClear), true);
   assert.deepEqual(cache.get('s7', 'chat'), { id: 'fresh' });
+});
+
+test('createStableProjectionCache + resolvePresentedHandle preserve reference identity across A -> B(hold) -> A', () => {
+  let projections = 0;
+  const project = createStableProjectionCache((owner) => {
+    projections += 1;
+    return { sessionId: owner.sessionId, projectionId: projections };
+  });
+
+  const handleA = { sessionId: 'A' };
+  const handleB = { sessionId: 'B' };
+  const handles = new Map([['A', handleA]]);
+
+  // Steady state on A.
+  let reveal = selectRevealSession(INITIAL_REVEAL_STATE, 'A', true, false);
+  const initialA = project(resolvePresentedHandle(reveal, 'A', 4, handles));
+  assert.equal(initialA?.sessionId, 'A');
+  assert.equal(projections, 1);
+
+  // Cold switch A -> B enters Hold-Previous; presented session stays the exact same A reference.
+  reveal = selectRevealSession(reveal, 'B', false, true);
+  assert.equal(reveal.selected, 'B');
+  assert.equal(reveal.presented, 'A');
+  const heldBeforeBAttach = project(resolvePresentedHandle(reveal, 'B', 4, handles));
+  assert.equal(heldBeforeBAttach, initialA);
+
+  // B attaches into handles map while still staging; presented A reference still does not change.
+  const handlesWithB = new Map(handles);
+  handlesWithB.set('B', handleB);
+  const heldAfterBAttach = project(resolvePresentedHandle(reveal, 'B', 4, handlesWithB));
+  assert.equal(heldAfterBAttach, initialA);
+  assert.equal(projections, 1);
+
+  // Rapid switch back A -> B(hold) -> A before B reveals keeps exact same A object reference.
+  reveal = selectRevealSession(reveal, 'A', true, true);
+  assert.equal(reveal.selected, 'A');
+  assert.equal(reveal.presented, 'A');
+  const returnedA = project(resolvePresentedHandle(reveal, 'A', 4, handlesWithB));
+  assert.equal(returnedA, initialA);
+  assert.equal(projections, 1);
+
+  // Switching to B once ready projects B once and keeps B stable; remounting A with a new handle projects fresh.
+  reveal = selectRevealSession(reveal, 'B', true, true);
+  const projectedB = project(resolvePresentedHandle(reveal, 'B', 4, handlesWithB));
+  assert.equal(projectedB?.sessionId, 'B');
+  assert.equal(project(resolvePresentedHandle(reveal, 'B', 4, handlesWithB)), projectedB);
+  assert.equal(projections, 2);
+
+  const remountedA = { sessionId: 'A' };
+  const freshA = project(remountedA);
+  assert.notEqual(freshA, initialA);
+  assert.equal(projections, 3);
 });

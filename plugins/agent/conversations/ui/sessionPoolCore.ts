@@ -148,6 +148,33 @@ export function sessionSlotPresentation(
   return 'hidden';
 }
 
+export function resolvePresentedHandle<THandle>(
+  reveal: SessionRevealState,
+  selectedId: string | null,
+  poolLimit: number,
+  handles: ReadonlyMap<string, THandle>,
+): THandle | null {
+  if (poolLimit > 1 && reveal.presented !== null && reveal.presented !== selectedId) {
+    const held = handles.get(reveal.presented);
+    if (held !== undefined) return held;
+  }
+  return selectedId === null ? null : (handles.get(selectedId) ?? null);
+}
+
+export function createStableProjectionCache<THandle extends object, TProjected>(
+  project: (handle: THandle) => TProjected,
+): (handle: THandle | null | undefined) => TProjected | null {
+  const cache = new WeakMap<THandle, TProjected>();
+  return (handle) => {
+    if (!handle) return null;
+    const existing = cache.get(handle);
+    if (existing !== undefined) return existing;
+    const projected = project(handle);
+    cache.set(handle, projected);
+    return projected;
+  };
+}
+
 export type SessionHistoryCacheOptions = {
   readonly maxEntries?: number;
   readonly maxTotalChars?: number;
