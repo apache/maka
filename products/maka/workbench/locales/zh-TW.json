@@ -5022,5 +5022,8 @@
   "Use {path}": "使用 {path}",
   "Detected Git Bash": "偵測到的 Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "未自動偵測到 Git Bash，請輸入 bash.exe 的路徑。",
-  "Choose file…": "選擇檔案…"
+  "Choose file…": "選擇檔案…",
+  "Annotations · {count}": "批註 · {count}",
+  "Quote all annotations": "引用此訊息的所有批註",
+  "Save and quote": "儲存並引用"
 }

@@ -26,7 +26,12 @@ import type { JSX, Signal } from 'nsh';
 import { platform, reduceMotion } from 'nsh';
 import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { createMessageMenu, type MessageMenu } from './messageMenu';
-import { createMessageSelection, type MessageSelection } from './messageSelection';
+import type { RowAnnotations } from './MessageAnnotations';
+import {
+  createMessageSelection,
+  type MessageSelection,
+  type SelectionLocation,
+} from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
 import type { SideMark } from './sideQuestions';
@@ -243,6 +248,7 @@ export function MessageRow({
   openSide,
   quoteMessage,
   commentMessage,
+  annotations,
   askSelection,
   canAskSelection,
   scrollTick,
@@ -297,8 +303,8 @@ export function MessageRow({
   openSide?(sessionId: string): void;
   /** Quotes a user message or its selected passage into the current draft. */
   quoteMessage?(quote: QuoteRef): boolean;
-  /** Quotes a selected passage and focuses its inline comment editor. */
-  commentMessage?(quote: QuoteRef): boolean;
+  commentMessage?(quote: QuoteRef, location?: SelectionLocation): boolean;
+  annotations?: RowAnnotations;
   /** Starts a side question from a selected passage of an assistant reply. */
   askSelection?(row: Row, passage: string, anchorTop?: number): boolean | void;
   /** Whether a side question can currently be started from this assistant reply. */
@@ -661,6 +667,7 @@ export function MessageRow({
         // the keyboard focus is in them; its context menu has the same commands.
         const menu = platform.idiom === 'terminal' || compact() ? undefined : createMessageMenu();
         const selection = createMessageSelection();
+        annotations?.bind(selection);
         if (scrollTick) {
           let lastTick = scrollTick();
           effect(() => {
@@ -833,14 +840,15 @@ export function MessageRow({
                                   ref={(node) => selection.bindArea('plain', node)}
                                   selectable
                                   onSelectionChange={(event) =>
-                                    selection.set(event.text, 'plain', {
-                                      pageBounds: event.pageBounds,
-                                      dragging: event.dragging,
-                                    })
+                                    selection.set(event.text, 'plain', event)
                                   }
                                 >
                                   <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                    <SourceText row={row} sourceId={sourceId()} />
+                                    <SourceText
+                                      row={row}
+                                      sourceId={sourceId()}
+                                      annotations={annotations}
+                                    />
                                   </Text>
                                 </View>
                               );
@@ -857,6 +865,7 @@ export function MessageRow({
                               userScroll={userScroll}
                               menu={menu ? withMenu : undefined}
                               selection={selection}
+                              annotations={annotations}
                               marks={marks}
                               openSide={openSide}
                               onMarksMatch={(ids) => marked.set(ids)}
@@ -870,14 +879,16 @@ export function MessageRow({
                               ref={(node) => selection.bindArea('source', node)}
                               selectable
                               onSelectionChange={(event) =>
-                                selection.set(event.text, 'source', {
-                                  pageBounds: event.pageBounds,
-                                  dragging: event.dragging,
-                                })
+                                selection.set(event.text, 'source', event)
                               }
                             >
                               <Text style={{ color: C.text, ...chatBodyTextStyle() }}>
-                                <SourceText row={row} sourceId={sourceId()} />
+                                <SourceText
+                                  row={row}
+                                  sourceId={sourceId()}
+                                  annotations={annotations}
+                                  source="source"
+                                />
                               </Text>
                             </View>
                           );
@@ -1251,6 +1262,7 @@ export function MessageRow({
                             <SkillMessage
                               row={row}
                               presentation={userPresentation}
+                              annotations={annotations}
                               sourceId={sourceId()}
                               sessionId={sessionId}
                               openSession={openSession}
@@ -1375,13 +1387,16 @@ export function MessageRow({
                 }
                 onComment={
                   commentMessage
-                    ? (passage) => {
+                    ? (passage, location) => {
                         const current = row();
-                        return commentMessage({
-                          text: passage,
-                          ...(current.messageId ? { sourceMessageId: current.messageId } : {}),
-                          ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
-                        });
+                        return commentMessage(
+                          {
+                            text: passage,
+                            ...(current.messageId ? { sourceMessageId: current.messageId } : {}),
+                            ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
+                          },
+                          location,
+                        );
                       }
                     : undefined
                 }

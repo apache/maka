@@ -5022,5 +5022,8 @@
   "Use {path}": "Использовать {path}",
   "Detected Git Bash": "Обнаруженный Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "Не обнаружен автоматически. Введите путь к bash.exe.",
-  "Choose file…": "Выбрать файл…"
+  "Choose file…": "Выбрать файл…",
+  "Annotations · {count}": "Примечания · {count}",
+  "Quote all annotations": "Цитировать все примечания",
+  "Save and quote": "Сохранить и цитировать"
 }

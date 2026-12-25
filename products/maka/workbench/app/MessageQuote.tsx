@@ -24,7 +24,7 @@ import { useHost } from './host';
 import { tr } from './locale';
 import { readOriginal, type OriginalMessage } from './MessageCopy';
 import type { MessageMenu } from './messageMenu';
-import type { MessageSelection } from './messageSelection';
+import type { MessageSelection, SelectionLocation } from './messageSelection';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import { IconButton } from './ui';
@@ -56,7 +56,7 @@ export function MessageQuote(props: {
   menu?: MessageMenu;
   selection?: MessageSelection;
   quote(quote: QuoteRef): boolean;
-  comment?(quote: QuoteRef): boolean;
+  comment?(quote: QuoteRef, location?: SelectionLocation): boolean;
 }) {
   const host = useHost();
   const busy = signal(false);
@@ -147,8 +147,9 @@ export function MessageQuote(props: {
         const current = target();
         const selected = props.selection?.current() ?? null;
         if (current === null || !selected || !selected.trim()) return null;
+        const location = props.selection?.location();
         return () => {
-          if (props.comment?.(buildQuote(current, selected))) props.selection?.clear();
+          if (props.comment?.(buildQuote(current, selected), location)) props.selection?.clear();
         };
       },
     });

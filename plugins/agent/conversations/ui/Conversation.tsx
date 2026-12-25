@@ -38,6 +38,12 @@ import {
   unsettledSends,
   workingRowActive,
 } from './sendReceipt';
+import {
+  AnnotationPanel,
+  AnnotationToggle,
+  createMessageAnnotations,
+} from '../../../../products/maka/workbench/app/MessageAnnotations';
+import type { SelectionLocation } from '../../../../products/maka/workbench/app/messageSelection';
 import { resolveConversationHeaderWorkspace } from './botWorkspaceUi';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
@@ -4644,7 +4650,8 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
-  const commentDraft = (quote: QuoteRef) => {
+  const commentSelection = (row: string, quote: QuoteRef, location?: SelectionLocation) => {
+    if (annotations) return annotations.add(row, quote, location);
     if (!draftReady() || savingFailed() || !quote.text.trim()) return false;
     const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
     if (!result) {
@@ -4668,6 +4675,14 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
+  const annotations =
+    !props.compact && platform.idiom !== 'terminal'
+      ? createMessageAnnotations(
+          addDraftQuotes,
+          () => inspectorOpen.set(false),
+          () => historyOffset,
+        )
+      : undefined;
   const setQuoteNote = (index: number, note: string | null): boolean => {
     if (!draftReady() || savingFailed()) return false;
     const current = quotes();
@@ -7441,8 +7456,20 @@ export function Conversation(props: ConversationProps) {
   });
 
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
+  const annotationsVisible = () =>
+    reading() === 'chat' &&
+    !exportSelectionActive() &&
+    !ownHandle.empty() &&
+    !inspectorOpen() &&
+    !!annotations?.open();
   const trajectoryRangeEscape = () =>
     reading() === 'trajectory' && trajectoryResolvedRange() !== null;
+  const annotationEscape = () => annotationsVisible() && !!annotations?.editor();
+  effect(() => {
+    if (focused() && props.visible() && !hasOpenModalSurface() && annotationEscape()) {
+      return keymap.bind('escape', annotations!.cancel, { when: 'always' });
+    }
+  });
   effect(() => {
     if (focused() && props.visible() && !hasOpenModalSurface() && floatingInspector()) {
       return keymap.bind('escape', () => inspectorOpen.set(false), { when: 'always' });
@@ -7469,6 +7496,7 @@ export function Conversation(props: ConversationProps) {
       !floatingInspector() &&
       !exportSelectionActive() &&
       !trajectoryRangeEscape() &&
+      !annotationEscape() &&
       runId() !== null
     ) {
       return keymap.bind('escape', stop, { when: 'always' });
@@ -7549,7 +7577,9 @@ export function Conversation(props: ConversationProps) {
     lastFocusedBotChoiceKey: lastFocusedChoiceKey,
     jumpToBotChoice,
     inspectorInset: () =>
-      inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
+      inspectorSideBySide() && ((inspectorOpen() && !ownHandle.empty()) || annotationsVisible())
+        ? inspectorWidth
+        : 0,
     inspectorSideBySide: () => inspectorSideBySide(),
     sessionId,
     prediction,
@@ -8675,8 +8705,13 @@ export function Conversation(props: ConversationProps) {
                     : undefined
                 }
                 quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
-                comment={(message, text) =>
-                  commentDraft(buildBotQuote(initial.turnId, message, text))
+                annotations={annotations}
+                comment={(message, text, location) =>
+                  commentSelection(
+                    botSelectionId(message.sequence),
+                    buildBotQuote(initial.turnId, message, text),
+                    location,
+                  )
                 }
                 askBeside={
                   sideActions && sideActions.canAskBot(initial.turnId)
@@ -8815,6 +8850,10 @@ export function Conversation(props: ConversationProps) {
           const first = currentRow(initial.rowId);
           if (!first) return <View />;
           const row = () => currentRow(initial.rowId) ?? first;
+          const selectionId = () => historySelectionId(initial.rowId);
+          const rowAnnotations = annotations?.forRow(selectionId);
+          const comment = (quote: QuoteRef, location?: SelectionLocation) =>
+            commentSelection(selectionId(), quote, location);
           const bindToc =
             tocRow &&
             first.role === 'assistant' &&
@@ -8829,7 +8868,8 @@ export function Conversation(props: ConversationProps) {
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
-              multiSelectId={() => historySelectionId(initial.rowId)}
+              multiSelectId={selectionId}
+              annotations={rowAnnotations}
               compactChat={props.compact}
               beside={props.side}
               bindToc={bindToc}
@@ -8908,7 +8948,7 @@ export function Conversation(props: ConversationProps) {
                 sideActions?.open(id);
               }}
               quoteMessage={quoteDraft}
-              commentMessage={commentDraft}
+              commentMessage={comment}
               askSelection={
                 sideActions
                   ? (row, passage, anchorTop) => sideActions.ask(row, passage, anchorTop)
@@ -8954,7 +8994,7 @@ export function Conversation(props: ConversationProps) {
                   menu={menu}
                   selection={selection}
                   quote={quoteDraft}
-                  comment={commentDraft}
+                  comment={comment}
                   side={sideActions}
                   trailingIcons={trailingIcons}
                   extra={
@@ -9163,6 +9203,20 @@ export function Conversation(props: ConversationProps) {
   const inspectorShown = () =>
     inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
   const inspectorDocked = () => inspectorShown() && inspectorSideBySide();
+  const annotationToggle = () =>
+    annotations ? (
+      <If when={reading() === 'chat' && !exportSelectionActive()}>
+        <AnnotationToggle
+          annotations={annotations}
+          shown={annotationsVisible()}
+          toggle={() => {
+            const show = !annotationsVisible();
+            if (show) inspectorOpen.set(false);
+            annotations.open.set(show);
+          }}
+        />
+      </If>
+    ) : undefined;
   const inspectorMotion = computed(() =>
     inspectorPanelMotionProps(inspectorSideBySide() ? 'docked' : 'floating'),
   );
@@ -9265,6 +9319,7 @@ export function Conversation(props: ConversationProps) {
         actions={
           isBotHeader() && props.restartBot ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              {annotationToggle()}
               <If when={props.openAutomations}>
                 <SessionAutomationsBadge
                   sessionId={sessionId}
@@ -9282,6 +9337,7 @@ export function Conversation(props: ConversationProps) {
             </View>
           ) : platform.idiom !== 'terminal' ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              {annotationToggle()}
               <If when={props.openAutomations}>
                 <SessionAutomationsBadge
                   sessionId={sessionId}
@@ -9470,6 +9526,7 @@ export function Conversation(props: ConversationProps) {
               ref={list}
               onLayout={({ bounds: frame }) => {
                 readingSize.set(frame.size);
+                if (annotationsVisible()) annotations!.invalidate();
                 if (pendingTrajectoryAnchor !== null && reading() === 'trajectory') {
                   const index = displayKeys().indexOf(pendingTrajectoryAnchor);
                   pendingTrajectoryAnchor = null;
@@ -9493,6 +9550,7 @@ export function Conversation(props: ConversationProps) {
                 if (offset.y <= 1) prefetchOlder();
               }}
               onScrollEnd={({ offset }) => {
+                if (annotationsVisible()) annotations!.invalidate();
                 // Native scroll-end can arrive ahead of the last offset report.
                 if (historyScrollInput !== 'idle')
                   historyScrollInput = offset.y === historyOffset ? 'idle' : 'pending';
@@ -9785,6 +9843,13 @@ export function Conversation(props: ConversationProps) {
             );
           }}
         </Each>
+        <If when={annotationsVisible()}>
+          <AnnotationPanel
+            annotations={annotations!}
+            docked={inspectorSideBySide()}
+            scrollTick={selectionScrollTick}
+          />
+        </If>
         <If when={inspectorShown() && !inspectorSideBySide()}>
           <View
             accessibilityElementsHidden

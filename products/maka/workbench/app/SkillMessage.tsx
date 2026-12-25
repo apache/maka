@@ -23,6 +23,7 @@ import { RichInput } from './RichInput';
 import { MarkdownBody } from './MarkdownBody';
 import { SourceText } from './SourceText';
 import type { Row } from './history';
+import type { RowAnnotations } from './MessageAnnotations';
 import type { MessageSelection } from './messageSelection';
 import { userMessagePresentation } from './skillMessageCore';
 import { C, readingTextStyle } from './ui';
@@ -39,6 +40,7 @@ export function SkillMessage(props: {
   openSession?(sessionId: string): void;
   menu?(body: JSX.Element): JSX.Element;
   selection?: MessageSelection;
+  annotations?: RowAnnotations;
 }) {
   const wrap = (body: JSX.Element) => (props.menu ? props.menu(body) : body);
   return (
@@ -51,15 +53,14 @@ export function SkillMessage(props: {
             <View
               ref={(node) => props.selection?.bindArea('plain', node)}
               selectable
-              onSelectionChange={(event) =>
-                props.selection?.set(event.text, 'plain', {
-                  pageBounds: event.pageBounds,
-                  dragging: event.dragging,
-                })
-              }
+              onSelectionChange={(event) => props.selection?.set(event.text, 'plain', event)}
             >
               <Text style={{ ...readingTextStyle(), color: C.text }}>
-                <SourceText row={props.row} sourceId={props.sourceId} />
+                <SourceText
+                  row={props.row}
+                  sourceId={props.sourceId}
+                  annotations={props.annotations}
+                />
               </Text>
             </View>,
           )}
@@ -81,7 +82,11 @@ export function SkillMessage(props: {
                     onSelectionChange={({ start, end }) => {
                       const from = Math.min(start, end);
                       const to = Math.max(start, end);
-                      props.selection?.set(group().text.slice(from, to), `token:${group().offset}`);
+                      props.selection?.set(
+                        group().text.slice(from, to),
+                        `token:${group().offset}`,
+                        { start: from },
+                      );
                     }}
                     onBlur={() => props.selection?.set('', `token:${group().offset}`)}
                     onOpenSessionReference={
@@ -116,6 +121,7 @@ export function SkillMessage(props: {
         sourceId={props.sourceId}
         sessionId={props.sessionId}
         interactiveBlocks={false}
+        annotations={props.annotations}
         openLink={props.openLink}
         userScroll={props.userScroll}
         menu={props.menu}

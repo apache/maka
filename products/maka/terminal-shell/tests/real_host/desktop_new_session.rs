@@ -600,6 +600,33 @@ impl Desktop {
             .is_some_and(|pixels| pixels.as_chunks::<4>().0.windows(2).any(|w| w[0] != w[1]))
     }
 
+    fn select_word(&self, selected_word: nsh_terminal::Point<nsh_terminal::Pixels>) {
+        for click_count in [1, 2] {
+            for input in [
+                PlatformInput::MouseMove(native!(MouseMoveEvent {
+                    position: selected_word,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                })),
+                PlatformInput::MouseDown(native!(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: selected_word,
+                    modifiers: Modifiers::default(),
+                    click_count: click_count,
+                })),
+                PlatformInput::MouseUp(native!(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: selected_word,
+                    modifiers: Modifiers::default(),
+                    click_count: click_count,
+                })),
+            ] {
+                self.platform.dispatch_input(input).unwrap();
+                self.pump();
+            }
+        }
+    }
+
     fn press_at(&self, position: nsh_terminal::Point<nsh_terminal::Pixels>) {
         self.click_at(position, MouseButton::Left);
     }
@@ -1890,6 +1917,79 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     fixture.finish().await;
 }
 
+async fn desktop_annotates_passages_without_sending_them() {
+    let mut fixture = Fixture::open().await;
+    let desktop = Desktop::open_at(
+        &fixture,
+        &fixture.address,
+        size(
+            nsh_terminal::DevicePixels(1440),
+            nsh_terminal::DevicePixels(820),
+        ),
+        nsh_core::platform::Appearance::Dark,
+    )
+    .await;
+    desktop.new_draft().await;
+    desktop.type_text("PREFIX_WORD SELECTED_SPAN").await;
+    desktop.submit().await;
+    let mut reply = desktop.request(&mut fixture).await;
+    reply.delta("**Alpha** and Beta").await;
+    desktop.finish_turn(reply).await;
+    desktop.control("Quote message").await;
+    for (x, text, note) in [
+        (16., "Alpha", "Keep the original"),
+        (91., "Beta", "Check cancellation"),
+    ] {
+        let copy = desktop.control("Copy message").await;
+        desktop.select_word(point(copy.left() + px(x), copy.top() - px(20.)));
+        desktop.control("Quote selection").await;
+        desktop.press("Comment").await;
+        desktop.control("Save and quote").await;
+        desktop.type_text(note).await;
+        desktop.artifact("annotation-editor");
+        desktop.press("Save").await;
+        desktop.control(text).await;
+    }
+    desktop.control("Quote all annotations").await;
+    desktop.control("Annotations · 2").await;
+    assert!(desktop.controls("Remove quote").is_empty());
+    assert_eq!(fixture.request_count(), 1);
+    desktop.artifact("annotation-panel");
+    desktop.press("Alpha").await;
+    desktop.control("Save and quote").await;
+    desktop.expect_text("Keep the original").await;
+    desktop.type_text("Keep both files").await;
+    desktop.press("Save").await;
+    desktop.control("Quote all annotations").await;
+    desktop.press_at(desktop.controls("Remove note")[1].center());
+    desktop.press("Delete").await;
+    desktop.control("Annotations · 1").await;
+    assert!(desktop.controls("Beta").is_empty());
+    assert!(desktop.controls("Remove quote").is_empty());
+    desktop.press("Alpha").await;
+    desktop.control("Save and quote").await;
+    desktop.expect_text("Keep both files").await;
+    desktop.press("Save and quote").await;
+    desktop.control("Remove quote").await;
+    desktop.press("Send message").await;
+    let mut request = desktop.request(&mut fixture).await;
+    let content = request.body["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        content.contains("Alpha") && content.contains("Keep both files"),
+        "{content}"
+    );
+    assert!(
+        !content.contains("Check cancellation") && !content.contains("Keep the original"),
+        "{content}"
+    );
+    request.delta("Acknowledged").await;
+    desktop.finish_turn(request).await;
+    desktop.close().await;
+    fixture.finish().await;
+}
+
 async fn desktop_quotes_a_message_into_the_current_session() {
     let mut fixture = Fixture::open().await;
     let (_, appearance, _, _, _) = visual_case();
@@ -1917,30 +2017,7 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     // that selected word (not fall back to the full message on menu-item mouse-down).
     let copy_user = desktop.control("Copy user message").await;
     let selected_word = point(copy_user.right() + px(24.), copy_user.top() - px(32.));
-    for click_count in [1, 2] {
-        for input in [
-            PlatformInput::MouseMove(native!(MouseMoveEvent {
-                position: selected_word,
-                pressed_button: None,
-                modifiers: Modifiers::default(),
-            })),
-            PlatformInput::MouseDown(native!(MouseDownEvent {
-                button: MouseButton::Left,
-                position: selected_word,
-                modifiers: Modifiers::default(),
-                click_count: click_count,
-            })),
-            PlatformInput::MouseUp(native!(MouseUpEvent {
-                button: MouseButton::Left,
-                position: selected_word,
-                modifiers: Modifiers::default(),
-                click_count: click_count,
-            })),
-        ] {
-            desktop.platform.dispatch_input(input).unwrap();
-            desktop.pump();
-        }
-    }
+    desktop.select_word(selected_word);
     desktop.control("Quote selection").await;
     desktop.click_at(selected_word, MouseButton::Right);
     let menu_quote = desktop
@@ -4371,6 +4448,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
     "desktop_asks_a_side_question_beside_a_bot_reply",
+    "desktop_annotates_passages_without_sending_them",
     "desktop_quotes_a_message_into_the_current_session",
     "desktop_steering_freezes_each_message_and_queue_is_one_shot",
     "desktop_file_gestures_preserve_drafts_and_stage_an_image",
@@ -4441,6 +4519,9 @@ pub(crate) fn run(name: &str) {
         }
         "desktop_asks_a_side_question_beside_a_bot_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_bot_reply())
+        }
+        "desktop_annotates_passages_without_sending_them" => {
+            runtime.block_on(desktop_annotates_passages_without_sending_them())
         }
         "desktop_quotes_a_message_into_the_current_session" => {
             runtime.block_on(desktop_quotes_a_message_into_the_current_session())

@@ -5022,5 +5022,8 @@
   "Use {path}": "Utiliser {path}",
   "Detected Git Bash": "Git Bash détecté",
   "Not detected automatically. Enter the path to bash.exe.": "Non détecté automatiquement. Saisissez le chemin vers bash.exe.",
-  "Choose file…": "Choisir un fichier…"
+  "Choose file…": "Choisir un fichier…",
+  "Annotations · {count}": "Annotations · {count}",
+  "Quote all annotations": "Citer toutes les annotations",
+  "Save and quote": "Enregistrer et citer"
 }

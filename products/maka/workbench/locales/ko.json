@@ -5022,5 +5022,8 @@
   "Use {path}": "{path} 사용",
   "Detected Git Bash": "감지된 Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "자동으로 감지되지 않았습니다. bash.exe 경로를 입력하세요.",
-  "Choose file…": "파일 선택…"
+  "Choose file…": "파일 선택…",
+  "Annotations · {count}": "주석 · {count}",
+  "Quote all annotations": "모든 주석 인용",
+  "Save and quote": "저장 후 인용"
 }

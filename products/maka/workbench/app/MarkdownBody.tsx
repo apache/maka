@@ -31,6 +31,7 @@ import { ThemeCard } from './ThemeCard';
 import { SourceText } from './SourceText';
 import { MessageTextView } from './LinkContextMenu';
 import { tr } from './locale';
+import { annotationHighlights, type RowAnnotations } from './MessageAnnotations';
 import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
 import { splitSpecMarkdown } from './spec/session.ts';
@@ -67,6 +68,7 @@ export function MarkdownBody(props: {
   menu?(body: JSX.Element): JSX.Element;
   /** Reports live text selection to the owning message row. */
   selection?: MessageSelection;
+  annotations?: RowAnnotations;
   /** The side questions asked beside this reply, whose passages are underlined. */
   marks?(): readonly SideMark[];
   openSide?(sessionId: string): void;
@@ -131,6 +133,9 @@ export function MarkdownBody(props: {
         : splitSpecMarkdown(text);
     return text.includes('maka://room-invite/v1?') ? withRoomInvitations(parts) : parts;
   });
+  const annotations = annotationHighlights(props.annotations, segments, () =>
+    props.interactiveBlocks === false ? [] : markdownExtensions,
+  );
   const markers = computed(() => {
     const citations = props.citations?.();
     if (!citations?.length) return [];
@@ -216,20 +221,19 @@ export function MarkdownBody(props: {
       ref={ownsSelection ? (node) => props.selection?.bindArea('markdown', node) : undefined}
       selectable={ownsSelection}
       onSelectionChange={
-        ownsSelection
-          ? (event) =>
-              props.selection?.set(event.text, 'markdown', {
-                pageBounds: event.pageBounds,
-                dragging: event.dragging,
-              })
-          : undefined
+        ownsSelection ? (event) => props.selection?.set(event.text, 'markdown', event) : undefined
       }
     >
       <If
         when={props.text !== undefined || hasTextPrefix(props.row())}
         else={
           <Text style={{ ...readingStyle(), color: color() }}>
-            <SourceText row={props.row} sourceId={props.sourceId} />
+            <SourceText
+              row={props.row}
+              sourceId={props.sourceId}
+              annotations={props.annotations}
+              source="markdown"
+            />
           </Text>
         }
       >
@@ -283,13 +287,17 @@ export function MarkdownBody(props: {
                         return s.kind === 'markdown' ? s.text : '';
                       })()}
                       extensions={extensions()}
-                      marks={marks().map((mark) => ({
-                        id: mark.id,
-                        title: mark.title,
-                        quotes: [...mark.quotes],
-                        active: mark.open,
-                      }))}
-                      onMarkPress={({ id }) => props.openSide?.(id)}
+                      searchMatches={annotations.at(segKey)?.ranges}
+                      marks={[
+                        ...(annotations.at(segKey)?.marks ?? []),
+                        ...marks().map((mark) => ({
+                          id: mark.id,
+                          title: mark.title,
+                          quotes: [...mark.quotes],
+                          active: mark.open,
+                        })),
+                      ]}
+                      onMarkPress={({ id }) => annotations.press(id, props.openSide)}
                       onMarksMatch={({ ids }) => {
                         if (ids.length > 0) segmentMatches.set(segKey, ids);
                         else segmentMatches.delete(segKey);
@@ -381,6 +389,11 @@ export function MarkdownBody(props: {
                         heading6: headingStyle(fontSizes.body, 21, 20, -0.1),
                         blockquote: { borderLeftColor: C.line, color: C.secondary },
                         link: { color: C.accentText },
+                        searchMatch: {
+                          backgroundColor: C.accent + '28',
+                          textDecorationLine: 'underline',
+                          textDecorationColor: C.accentText,
+                        },
                         mark: { textDecorationColor: C.accentText },
                         activeMark: { color: C.accentText, textDecorationColor: C.accentText },
                         code: inlineCodeStyle(),
@@ -451,7 +464,12 @@ export function MarkdownBody(props: {
         </View>
         <If when={failure()}>
           <Text style={{ ...readingStyle(), color: color() }}>
-            <SourceText row={props.row} sourceId={props.sourceId} />
+            <SourceText
+              row={props.row}
+              sourceId={props.sourceId}
+              annotations={props.annotations}
+              source="markdown"
+            />
           </Text>
         </If>
       </If>

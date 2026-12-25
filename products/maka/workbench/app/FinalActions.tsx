@@ -43,7 +43,7 @@ import {
 import { MessageQuote } from './MessageQuote';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import type { MessageMenu } from './messageMenu';
-import type { MessageSelection } from './messageSelection';
+import type { MessageSelection, SelectionLocation } from './messageSelection';
 import { executorCompactTokenSummary, executorUsageSummary, TurnUsage } from './TurnUsage';
 import {
   Button,
@@ -97,8 +97,7 @@ export function FinalActions(props: {
   compact?: boolean;
   /** Quotes this reply or its selected passage into the current conversation's draft. */
   quote?(quote: QuoteRef): boolean;
-  /** Quotes a selected passage and focuses its inline comment editor. */
-  comment?(quote: QuoteRef): boolean;
+  comment?(quote: QuoteRef, location?: SelectionLocation): boolean;
   /** Asks a side question beside this reply. */
   side?: {
     ask(row: Row, passage: string | null, anchorTop?: number): boolean | void;

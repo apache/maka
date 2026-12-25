@@ -20,7 +20,7 @@
 import { Overlay, platform, Text, View, type Bounds } from 'nsh';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-import type { MessageSelection } from './messageSelection';
+import type { MessageSelection, SelectionLocation } from './messageSelection';
 import {
   Button,
   C,
@@ -37,12 +37,12 @@ function ToolbarAction(props: {
   icon: IconName;
   label: string;
   selection: MessageSelection;
-  onRun(passage: string, pageBounds?: Bounds): boolean | void;
+  onRun(passage: string, pageBounds?: Bounds, location?: SelectionLocation): boolean | void;
 }) {
-  const press = props.selection.bindPress((selected, pageBounds) => {
+  const press = props.selection.bindPress((selected, pageBounds, location) => {
     const text = selected?.trim();
     if (!text) return;
-    const accepted = props.onRun(selected!, pageBounds);
+    const accepted = props.onRun(selected!, pageBounds, location);
     if (accepted !== false) props.selection.clear();
   });
   return (
@@ -71,7 +71,7 @@ function ToolbarAction(props: {
 export function SelectionToolbar(props: {
   selection: MessageSelection;
   onQuote?(passage: string): boolean;
-  onComment?(passage: string): boolean;
+  onComment?(passage: string, location?: SelectionLocation): boolean;
   onAsk?(passage: string, anchorTop?: number): boolean | void;
 }) {
   if (platform.idiom === 'terminal') return null;
@@ -112,7 +112,7 @@ export function SelectionToolbar(props: {
               icon="squarePen"
               label={tr('Comment')}
               selection={props.selection}
-              onRun={(passage) => props.onComment?.(passage) ?? false}
+              onRun={(passage, _, location) => props.onComment?.(passage, location) ?? false}
             />
           </If>
           <If when={props.onAsk !== undefined}>

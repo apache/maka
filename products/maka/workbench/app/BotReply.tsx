@@ -71,7 +71,8 @@ import {
 } from './MessageExportMenu';
 import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
-import { createMessageSelection } from './messageSelection';
+import { annotationHighlights, type MessageAnnotations } from './MessageAnnotations';
+import { createMessageSelection, type SelectionLocation } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
 import { SelectionToolbar } from './SelectionToolbar';
@@ -112,7 +113,12 @@ export function BotReply(props: {
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
   quote?(message: BotTranscriptMessage, text: string): boolean | void;
-  comment?(message: BotTranscriptMessage, text: string): boolean | void;
+  comment?(
+    message: BotTranscriptMessage,
+    text: string,
+    location?: SelectionLocation,
+  ): boolean | void;
+  annotations?: MessageAnnotations;
   askBeside?(
     message: BotTranscriptMessage,
     text: string | null,
@@ -207,6 +213,8 @@ export function BotReply(props: {
               : undefined,
           );
           const selection = createMessageSelection();
+          const rowAnnotations = props.annotations?.forRow(selectionId);
+          rowAnnotations?.bind(selection);
           if (props.scrollTick) {
             let lastTick = props.scrollTick();
             effect(() => {
@@ -244,7 +252,8 @@ export function BotReply(props: {
           };
           const runComment = (selected: string | null) => {
             if (!props.comment || !selected?.trim()) return;
-            if (props.comment(message(), selected) !== false) selection.clear();
+            if (props.comment(message(), selected, selection.location()) !== false)
+              selection.clear();
           };
           const runAskBeside = (
             selected: string | null,
@@ -258,6 +267,12 @@ export function BotReply(props: {
           const quotePress = selection.bindPress(runQuote);
           const askPress = selection.bindPress(runAskBeside);
           const marks = () => props.sideMarks?.(message()) ?? [];
+          const annotations = annotationHighlights(
+            rowAnnotations,
+            segments,
+            () => markdownExtensions,
+            true,
+          );
           const itemBody = (
             <View class="group" style={{ width: '100%', gap: props.metrics ? 0 : 8 }}>
               <View style={{ gap: 16 }}>
@@ -298,10 +313,7 @@ export function BotReply(props: {
                                   ref={(node) => selection.bindArea(segKey, node)}
                                   selectable
                                   onSelectionChange={(event) =>
-                                    selection.set(event.text, segKey, {
-                                      pageBounds: event.pageBounds,
-                                      dragging: event.dragging,
-                                    })
+                                    selection.set(event.text, segKey, event)
                                   }
                                 >
                                   <MessageTextView
@@ -317,13 +329,17 @@ export function BotReply(props: {
                                       return s.kind === 'markdown' ? s.text : '';
                                     })()}
                                     extensions={markdownExtensions}
-                                    marks={marks().map((mark) => ({
-                                      id: mark.id,
-                                      title: mark.title,
-                                      quotes: [...mark.quotes],
-                                      active: mark.open,
-                                    }))}
-                                    onMarkPress={({ id }) => props.openSide?.(id)}
+                                    searchMatches={annotations.at(segKey)?.ranges}
+                                    marks={[
+                                      ...(annotations.at(segKey)?.marks ?? []),
+                                      ...marks().map((mark) => ({
+                                        id: mark.id,
+                                        title: mark.title,
+                                        quotes: [...mark.quotes],
+                                        active: mark.open,
+                                      })),
+                                    ]}
+                                    onMarkPress={({ id }) => annotations.press(id, props.openSide)}
                                     onMarksMatch={({ ids }) => {
                                       const prev = segmentMatches.get(matchKey);
                                       if (ids.length > 0) {
@@ -395,6 +411,11 @@ export function BotReply(props: {
                                       <CodeBlockAction action={action} />
                                     )}
                                     styles={{
+                                      searchMatch: {
+                                        backgroundColor: C.accent + '28',
+                                        textDecorationLine: 'underline',
+                                        textDecorationColor: C.accentText,
+                                      },
                                       ...codeBlockStyles(C.text, props.metrics ? 8 : 12),
                                       root: { ...chatBodyTextStyle(), color: C.text },
                                       paragraph: chatBodyTextStyle(),
@@ -709,7 +730,8 @@ export function BotReply(props: {
                   }
                   onComment={
                     props.comment
-                      ? (passage) => props.comment?.(message(), passage) !== false
+                      ? (passage, location) =>
+                          props.comment?.(message(), passage, location) !== false
                       : undefined
                   }
                   onAsk={

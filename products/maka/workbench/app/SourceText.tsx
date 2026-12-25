@@ -19,16 +19,42 @@
 
 import { Text } from 'nsh';
 import type { Row } from './history';
+import type { RowAnnotations } from './MessageAnnotations';
+import { annotationSpans } from './messageAnnotationCore';
+import { C } from './ui';
 
 /** Canonical history and a live opening address the same original text. */
-export function SourceText(props: { row(): Row; sourceId: string }) {
+export function SourceText(props: {
+  row(): Row;
+  sourceId: string;
+  annotations?: RowAnnotations;
+  source?: string;
+}) {
   return (
     <Each
-      of={props.row().fragments ?? [{ offset: 0, text: props.row().text }]}
+      of={annotationSpans(props.row(), props.annotations?.notes(), props.source ?? 'plain')}
       key={(fragment) => fragment.offset}
     >
       {(fragment) => (
-        <Text textSource={{ id: props.sourceId, offset: fragment().offset }}>
+        <Text
+          textSource={{ id: props.sourceId, offset: fragment().offset }}
+          style={
+            fragment().annotation
+              ? {
+                  backgroundColor: props.annotations?.active(fragment().annotation!.id)
+                    ? C.accent + '28'
+                    : undefined,
+                  textDecorationLine: 'underline',
+                  textDecorationColor: C.accentText,
+                }
+              : undefined
+          }
+          onPress={
+            fragment().annotation
+              ? () => props.annotations?.edit(fragment().annotation!)
+              : undefined
+          }
+        >
           {fragment().text}
         </Text>
       )}

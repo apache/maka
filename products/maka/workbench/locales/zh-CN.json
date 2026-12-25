@@ -5022,5 +5022,8 @@
   "Use {path}": "使用 {path}",
   "Detected Git Bash": "检测到的 Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "未自动检测到 Git Bash，请输入 bash.exe 的路径。",
-  "Choose file…": "选择文件…"
+  "Choose file…": "选择文件…",
+  "Annotations · {count}": "批注 · {count}",
+  "Quote all annotations": "引用本条全部批注",
+  "Save and quote": "保存并引用"
 }
