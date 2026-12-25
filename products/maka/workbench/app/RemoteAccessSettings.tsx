@@ -365,13 +365,12 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
     void pickHostFile(host, [{ name: 'DER', extensions: ['der', 'cer', 'crt'] }])
       .then(
         (path) => {
-          if (!alive || !path || disabled()) return;
-          const current = owner.draft();
-          if (!current || !current.relays.some((relay) => relay.id === relayId)) return;
+          if (!alive || !path || disabled() || owner.draft() !== start) return;
+          if (!start.relays.some((relay) => relay.id === relayId)) return;
           owner.editRelay(relayId, { caDerPath: path });
         },
         (reason) => {
-          if (alive && !disabled() && owner.draft()) {
+          if (alive && !disabled() && owner.draft() === start) {
             owner.relayError.set(
               renderText(errorText(reason, 'Could not read or update settings.')),
             );
@@ -1117,7 +1116,8 @@ function BuiltinDetails({ owner }: Props) {
   });
   const usesHttps = () => builtinDraftUsesHttps(form());
   const pickBuiltin = (filters: string[] | null, apply: (path: string) => void) => {
-    if (!alive || disabled() || picking() || !owner.builtinDraft()) return;
+    const start = owner.builtinDraft();
+    if (!alive || disabled() || picking() || !start) return;
     picking.set(true);
     const picked = filters
       ? pickHostFile(host, [{ name: 'PEM', extensions: filters }])
@@ -1125,11 +1125,11 @@ function BuiltinDetails({ owner }: Props) {
     void picked
       .then(
         (path) => {
-          if (!alive || !path || disabled() || !owner.builtinDraft()) return;
+          if (!alive || !path || disabled() || owner.builtinDraft() !== start) return;
           apply(path);
         },
         (reason) => {
-          if (alive && !disabled() && owner.builtinDraft()) {
+          if (alive && !disabled() && owner.builtinDraft() === start) {
             owner.builtinError.set(
               renderText(errorText(reason, 'Could not read or update settings.')),
             );

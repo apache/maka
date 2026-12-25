@@ -178,7 +178,8 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
       !!current &&
       current.original === start.original &&
       current.location === start.location &&
-      current.workspace === start.workspace;
+      current.workspace === start.workspace &&
+      current.cwd === start.cwd;
     picking.set(true);
     void pickHostFolder(host)
       .then(

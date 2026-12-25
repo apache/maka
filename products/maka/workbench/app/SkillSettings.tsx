@@ -283,15 +283,18 @@ function AddSkills(props: { owner: SkillSettingsOwner }) {
   const skills = () => owner.discovered()?.skills ?? [];
   const pickFolder = () => {
     if (!alive || disabled() || picking()) return;
+    const initialSource = owner.sourceText();
+    const sameSource = () =>
+      alive && owner.screen() === 'add' && owner.sourceText() === initialSource;
     picking.set(true);
     void pickHostFolder(host)
       .then(
         (path) => {
-          if (!alive || !path || disabled() || owner.screen() !== 'add') return;
+          if (!path || disabled() || !sameSource()) return;
           owner.changeSource(path);
         },
         (reason) => {
-          if (alive && !disabled() && owner.screen() === 'add') {
+          if (!disabled() && sameSource()) {
             owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
           }
         },

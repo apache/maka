@@ -30,9 +30,13 @@ pub(crate) async fn git_bash_candidates() -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        tokio::task::spawn_blocking(blocking_git_bash_candidates)
-            .await
-            .unwrap_or_default()
+        match tokio::task::spawn_blocking(blocking_git_bash_candidates).await {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                tracing::warn!(%error, "Git Bash candidate discovery task failed");
+                Vec::new()
+            }
+        }
     }
 }
 
