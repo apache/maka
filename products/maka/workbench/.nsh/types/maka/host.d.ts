@@ -116,24 +116,6 @@ export interface InstalledApplication {
   removable: boolean;
 }
 
-export interface LiveImageError {
-  message: string;
-}
-
-export interface LiveImageFrame {
-  mimeType: string;
-  dataBase64: string;
-  width: number;
-  height: number;
-}
-
-export interface LiveImageLoad {
-  width: number;
-  height: number;
-}
-
-export type MarkdownLink = { kind: 'disk'; pathBytes: string; line: number | null; endLine: number | null; column: number | null } | { kind: 'remote'; uri: string } | { kind: 'attachment'; id: string };
-
 export interface Page {
   repositories: (Repository)[];
   more: boolean;
@@ -400,15 +382,6 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
 
 export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element);
 
-export interface LiveImageProps extends ComponentHostProps {
-  frame?: LiveImageFrame | null;
-  onLoad?: (event: LiveImageLoad) => void;
-  onError?: (event: LiveImageError) => void;
-}
-
-/** Setting `frame` to null clears the preview; unmounting disposes it. This is a JPEG/PNG live image preview, not a video decoder. */
-export declare const LiveImage: ((props: LiveImageProps) => JSX.Element);
-
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
   linkColor: string;
@@ -569,7 +542,6 @@ export declare class ApplicationHost {
   beginUiReload(): Promise<void>;
   cancelUiReload(): void;
   reloadUi(state: unknown): void;
-  markdownLink(target: string): MarkdownLink;
   /** Convert diagram labels to paths locally; NSH keeps its existing SVG loader. */
   diagramImage(svg: string): Promise<string>;
   revealWorkspaceFile(sessionId: string, path: unknown): Promise<void>;
