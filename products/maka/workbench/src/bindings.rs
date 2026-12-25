@@ -22,10 +22,8 @@
 mod app_icons;
 mod assets;
 mod browser_export;
-mod community;
 mod diagrams;
 mod dictation;
-mod exchange_rates;
 mod file_search;
 mod files;
 mod links;
@@ -1437,28 +1435,6 @@ impl ApplicationHost {
         remote_access::leave_maka_server(this, role).await
     }
 
-    pub async fn community_plugins(
-        this: Instance<Self>,
-        query: String,
-        page: u32,
-        locale: String,
-    ) -> Result<community::Page, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::search(query, page, locale)).await
-    }
-
-    pub async fn community_room_plugins(
-        this: Instance<Self>,
-        query: String,
-        page: u32,
-        locale: String,
-    ) -> Result<community::Page, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::search_room(query, page, locale)).await
-    }
-
     pub fn register_space_web_assets(
         &self,
         space_id: String,
@@ -1486,24 +1462,6 @@ impl ApplicationHost {
 
     pub fn unregister_space_web_assets(&self, mount_id: String) {
         self.web_mounts.unregister(&mount_id);
-    }
-
-    pub async fn community_plugin(
-        this: Instance<Self>,
-        repo: String,
-        locale: String,
-    ) -> Result<community::Repository, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::inspect(repo, locale)).await
-    }
-
-    pub async fn exchange_rates(
-        this: Instance<Self>,
-    ) -> Result<exchange_rates::ExchangeRates, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, exchange_rates::fetch()).await
     }
 
     pub async fn installed_applications(
