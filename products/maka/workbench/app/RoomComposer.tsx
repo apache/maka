@@ -105,6 +105,7 @@ import {
 } from './ui';
 import { tr } from './locale';
 import {
+  appendRoomPrompt,
   buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
@@ -394,9 +395,9 @@ export function RoomComposer(props: {
       const incoming = formatRoomPromptBlock(action);
       const fileList = action.files ?? [];
       if (!incoming && fileList.length === 0) return false;
-      const existing = text().trim();
+      const existing = text();
       const hasExistingDraft =
-        existing.length > 0 ||
+        existing.trim().length > 0 ||
         attachments.files().length > 0 ||
         replyTo() !== null ||
         extraMentions().length > 0;
@@ -413,7 +414,7 @@ export function RoomComposer(props: {
         );
       }
       if (incoming) {
-        text.set(existing ? `${existing}\n\n${incoming}` : incoming);
+        text.set(appendRoomPrompt(existing, incoming));
         changed();
       }
       // Only auto-send in a Room when the incoming payload explicitly addresses a member/role,
