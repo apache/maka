@@ -20,6 +20,7 @@
 import {
   computed,
   type JSX,
+  type ViewRef,
   cleanup,
   effect,
   platform,
@@ -44,7 +45,8 @@ import {
   parseUnifiedDiffFiles,
   type ParsedDiffFile,
 } from '../../state/chat';
-import { fileQuote, selectFiles } from '../../state/fileQuotes';
+import { fileQuote } from '../../draftQuotes';
+import { selectFiles } from '../../state/fileQuotes';
 import { clipboardFilePath, formatFilePath } from '../../state/filePath';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
@@ -59,7 +61,6 @@ import {
   InsetGroup,
   ScreenHeader,
 } from '../../ui';
-import { dragScope } from './chatDrag';
 import { fileStroke } from './fileStroke';
 
 function statusBadgeProps(status: ParsedDiffFile['status']): {
@@ -83,6 +84,7 @@ let nextDiffSource = 0;
 
 export function ProjectFilesScreen(props: {
   item: ScopedSession;
+  fileDragScope: () => string | undefined;
   active: () => boolean;
   onBack: () => void;
   onOpenDiff: (file: ParsedDiffFile, zoomSource: string | undefined) => void;
@@ -91,11 +93,9 @@ export function ProjectFilesScreen(props: {
   const rootId = props.item.rootId;
   const sessionId = props.item.session.id;
   const canQuote = props.item.session.kind !== 'room' && !props.item.session.archived;
-  const scope = dragScope(rootId, sessionId);
   // Chats opened from a link need not be in the paged session list.
   const listed = !!findScopedSession(rootId, sessionId);
   const current = computed(() => {
-    if (!scope || scope !== dragScope(rootId, sessionId)) return false;
     const latest = findScopedSession(rootId, sessionId)?.session;
     if (!latest) return !listed;
     return (
@@ -121,7 +121,9 @@ export function ProjectFilesScreen(props: {
   const dirLoading = signal(false);
   const dirError = signal<string | null>(null);
 
-  const canSelect = computed(() => canQuote && props.active() && current() && !draft().sending);
+  const canSelect = computed(
+    () => canQuote && props.active() && current() && !!props.fileDragScope() && !draft().sending,
+  );
   const available = computed(() => canSelect() && !(segment() === 1 && dirError()));
   const limitReached = () => draft().quotes.length >= quoteLimit;
   const hasFiles = computed(() =>
@@ -147,7 +149,7 @@ export function ProjectFilesScreen(props: {
     selected.set(next);
     hapticSelection();
   };
-  const stroke = fileStroke(() => available() && !full(), add);
+  const stroke = fileStroke(() => available() && !full(), editing, add);
   const cancel = () => {
     stroke.cancel();
     selected.set(null);
@@ -171,6 +173,7 @@ export function ProjectFilesScreen(props: {
 
   effect(() => {
     segment();
+    props.fileDragScope();
     canSelect();
     cancel();
   });
@@ -330,24 +333,32 @@ export function ProjectFilesScreen(props: {
     selectable: boolean;
     children?: JSX.Element;
   }) {
-    const index = row.index;
+    const mounted = signal<ViewRef>();
+    effect(() => {
+      const view = mounted();
+      const path = row.path;
+      if (!view) return;
+      const index = row.index;
+      stroke.rows.set(index, { view, path: row.selectable && path ? path : undefined });
+      cleanup(() => {
+        if (stroke.rows.get(index)?.view === view) stroke.rows.delete(index);
+      });
+    });
     let shownPath: string | undefined;
-    cleanup(() => stroke.rows.delete(index));
     return (
       <View
-        ref={(view) => {
-          stroke.rows.set(index, { view, path: row.selectable ? row.path : undefined });
-        }}
-        onStartShouldSetResponderCapture={(event) => stroke.capture(index, event)}
-        onResponderGrant={() => true}
+        ref={(view) => mounted.set(view)}
+        onTouchStartCapture={(event) => stroke.prepare(row.index, event)}
+        onTouchEndCapture={stroke.touchEnd}
+        onTouchCancelCapture={stroke.cancel}
+        onMoveShouldSetResponderCapture={stroke.move}
+        onResponderGrant={stroke.grant}
         onResponderMove={stroke.move}
-        onResponderStart={({ touches }) => {
-          if (touches.length !== 2) stroke.cancel();
-        }}
-        onResponderEnd={stroke.cancel}
+        onResponderStart={stroke.cancel}
+        onResponderEnd={stroke.finish}
         onResponderReject={stroke.cancel}
         onResponderTerminate={stroke.cancel}
-        onResponderTerminationRequest={() => false}
+        onResponderTerminationRequest={stroke.canTerminate}
       >
         <ContextMenu
           disabled={editing()}
@@ -708,6 +719,7 @@ export function ProjectFilesScreen(props: {
         <If when={editing()}>
           <View
             style={{
+              paddingTop: 8,
               paddingLeft: Math.max(spacing.pageX, insets().left),
               paddingRight: Math.max(spacing.pageX, insets().right),
               paddingBottom: insets().bottom,

@@ -19,7 +19,7 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Input, Popover, TextView } from 'nsh/base';
+import { Input, Popover, Tab, Tabs, TextView } from 'nsh/base';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -57,6 +57,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   PILL,
+  interactiveTransition,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -421,12 +422,17 @@ export function PullRequestTab(props: {
           gap: 8,
         }}
       >
-        <View
-          role="tablist"
+        <Tabs
+          orientation="horizontal"
+          indicatorStyle={{
+            top: 0,
+            bottom: 0,
+            borderRadius: radius(8),
+            backgroundColor: stateLayer('selected'),
+          }}
           style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flex: 1 }}
         >
-          <Button
-            role="tab"
+          <Tab
             accessibilityLabel={tr('Summary')}
             selected={subTab() === 'summary'}
             onPress={() => subTab.set('summary')}
@@ -434,12 +440,13 @@ export function PullRequestTab(props: {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: subTab() === 'summary' ? stateLayer('selected') : 'transparent',
+              ...interactiveTransition(),
+              backgroundColor: 'transparent',
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={subTab() === 'summary' ? undefined : quietHoverStyle()}
+            activeStyle={subTab() === 'summary' ? undefined : quietActiveStyle()}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Text
               style={{
@@ -450,10 +457,9 @@ export function PullRequestTab(props: {
             >
               {tr('Summary')}
             </Text>
-          </Button>
+          </Tab>
 
-          <Button
-            role="tab"
+          <Tab
             accessibilityLabel={tr('Changes')}
             selected={subTab() === 'changes'}
             onPress={() => subTab.set('changes')}
@@ -461,14 +467,15 @@ export function PullRequestTab(props: {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: subTab() === 'changes' ? stateLayer('selected') : 'transparent',
+              ...interactiveTransition(),
+              backgroundColor: 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            hoverStyle={subTab() === 'changes' ? undefined : quietHoverStyle()}
+            activeStyle={subTab() === 'changes' ? undefined : quietActiveStyle()}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Text
               style={{
@@ -501,8 +508,8 @@ export function PullRequestTab(props: {
                 </Text>
               </View>
             </If>
-          </Button>
-        </View>
+          </Tab>
+        </Tabs>
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           {/* Submit Review Popover */}

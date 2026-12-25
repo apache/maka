@@ -37,6 +37,7 @@ export interface DisplayTurn {
     items: NonNullable<AgentHistoryChunk['attachments']>;
     position: HistoryRowAddress;
   };
+  botText?: string;
   goalObjective?: string;
 }
 
@@ -55,11 +56,14 @@ export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
   );
 }
 
-export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
+export function groupHistoryTurns(
+  rows: readonly HistoryRow[],
+  replies?: ReadonlyMap<string, readonly { key: string; text: string }[]>,
+): DisplayTurn[] {
   const turns: DisplayTurn[] = [];
   let lastTurn: string | null = null;
   let previous: DisplayTurn | undefined;
-  for (const row of rows) {
+  function append(row: HistoryRow) {
     const ch = row.first;
     const user = ch.role === 'user' && !ch.work;
     if (user) {
@@ -83,7 +87,7 @@ export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
               : undefined,
         });
       }
-      if (!ch.foldedWork) continue;
+      if (!ch.foldedWork) return;
     }
 
     let target = turns.at(-1);
@@ -108,7 +112,7 @@ export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
     }
     lastTurn = turn;
     if (ch.foldedWork) target.folded ??= ch;
-    if (user) continue;
+    if (user) return;
     if (ch.role === 'failure') (target.failures ??= []).push(row);
     else if (ch.work) target.groups.push(ch);
     else if (!ch.tool && ch.field !== 'thinking') {
@@ -117,6 +121,36 @@ export function groupHistoryTurns(rows: readonly HistoryRow[]): DisplayTurn[] {
     // Use a surviving message as the list key even when older tools are
     // prepended to this group.
     if (target.bodies.length) target.key = target.bodies.at(-1)!.key;
+  }
+
+  if (!replies?.size) {
+    for (const row of rows) append(row);
+    return turns;
+  }
+
+  const anchors = new Map<string, HistoryRow>();
+  for (let i = rows.length - 1; i >= 0 && anchors.size < replies.size; i--) {
+    const { position, turnId } = rows[i].first;
+    if (position.kind === 'live' && turnId && !anchors.has(turnId) && replies.has(turnId))
+      anchors.set(turnId, rows[i]);
+  }
+  for (const row of rows) {
+    append(row);
+    const { turnId } = row.first;
+    if (!turnId || anchors.get(turnId) !== row) continue;
+    for (const { key, text } of replies.get(turnId)!) {
+      turns.push({
+        kind: 'agent',
+        role: 'assistant',
+        key,
+        first: row.first,
+        botText: text,
+        activityKey: key,
+        activity: [],
+        groups: [],
+        bodies: [],
+      });
+    }
   }
   return turns;
 }

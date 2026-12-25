@@ -38,12 +38,13 @@ import {
   type TextViewProps,
 } from 'nsh/base';
 import { Share } from 'nsh-extra';
-import { codeBlockReader } from './codeBlockReader';
+import { codeBlockReader, copyFeedback } from './codeBlockReader';
 import { tr } from './locale';
 import { chatLinkTarget, showToast } from './state/hostPool';
 import { hapticImpact, hapticSelection } from './state/preferences';
-import { motion, spacing, type } from './theme/tokens';
+import { spacing, type } from './theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from './ui';
+import { CopySymbol } from './ui/FeedbackSymbol';
 
 type Reader = ReturnType<typeof codeBlockReader>;
 const reading = signal<(Reader & { zoomSource?: string }) | null>(null);
@@ -56,15 +57,19 @@ async function copyText(text: string): Promise<CopyResult | undefined> {
   if (!text || copying()) return;
   copying.set(true);
   try {
-    await Clipboard.writeText(text);
-  } catch (cause) {
-    console.warn('Could not copy text', cause);
-    return 'Copy failed';
+    let result;
+    try {
+      result = await Clipboard.writeText(text);
+    } catch (cause) {
+      console.warn('Could not copy text', cause);
+      result = 'failed' as const;
+    }
+    const feedback = copyFeedback(result);
+    if (feedback.impact) hapticImpact(feedback.impact);
+    return feedback.message;
   } finally {
     copying.set(false);
   }
-  hapticImpact('light');
-  return 'Copied';
 }
 
 function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
@@ -138,6 +143,7 @@ export function Markdown(props: TextViewProps) {
       onCodeBlockAction={codeAction}
       renderCodeBlockAction={({ id }) => (
         <View
+          testID={id === 'expand' ? 'chat-code' : undefined}
           hitSlop={{ top: 10, bottom: 10 }}
           style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
         >
@@ -324,49 +330,7 @@ function ReaderBody(props: { block: Reader }) {
             gap: 8,
           }}
         >
-          <View
-            accessibilityElementsHidden
-            style={{
-              width: 20,
-              height: 20,
-              position: 'relative',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <View
-              class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
-              style={{
-                position: 'absolute',
-                top: 0,
-                right: 0,
-                bottom: 0,
-                left: 0,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: feedback() === 'Copied' ? 0 : 1,
-                scale: feedback() === 'Copied' && !reduceMotion() ? 0.25 : 1,
-              }}
-            >
-              <Icon name="copy" color={token('glass-foreground')} />
-            </View>
-            <View
-              class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
-              style={{
-                position: 'absolute',
-                top: 0,
-                right: 0,
-                bottom: 0,
-                left: 0,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: feedback() === 'Copied' ? 1 : 0,
-                scale: feedback() === 'Copied' || reduceMotion() ? 1 : 0.25,
-              }}
-            >
-              <Icon name="check" color={token('glass-foreground')} />
-            </View>
-          </View>
+          <CopySymbol copied={feedback() === 'Copied'} />
           <Text
             style={{
               ...type.bodyMedium,

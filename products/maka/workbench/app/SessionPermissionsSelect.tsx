@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { Button, dropdownMotionProps, PILL, radius, stateLayer, textTooltip } from './ui';
-import { inputAction, Scroll, signal, Text, View } from 'nsh';
+import { Button, dropdownMotionProps, PILL, radius, textTooltip } from './ui';
+import { inputAction, platform, Scroll, signal, Text, View } from 'nsh';
 import { Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
@@ -43,12 +43,23 @@ import {
   composerToolbarIconSize,
   controlDisabledStyle,
   floatingStyle,
-  menuDetailTextStyle,
+  fontSizes,
+  fontWeights,
   menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
 } from './ui';
+const optionRowStyle = () => ({
+  ...menuRowStyle(),
+  alignItems: 'flex-start' as const,
+  paddingVertical: platform.idiom === 'terminal' ? 8 : 6,
+  borderRadius: radius(8),
+});
+const optionDescStyle = {
+  fontSize: fontSizes.caption,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 15,
+};
 
 const accessChoices: AgentWorkspaceAccess[] = [
   'read_only',
@@ -264,7 +275,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
     >
       <If when={owner.snapshot() !== null}>
         <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
-          <View>
+          <View style={{ gap: 1 }}>
             <Text style={menuLabelStyle()}>{tr('Sandbox')}</Text>
             <Each<AgentWorkspaceAccess>
               of={accessChoices}
@@ -286,22 +297,41 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                       snapshot: owner.snapshot()!,
                       change: { kind: 'access', value: access() },
                     })}
-                    style={menuRowStyle()}
+                    style={optionRowStyle()}
                     focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name={accessIcon[access()]} color={tone() ?? C.secondary} />
-                    <View style={[{ flex: 1, minWidth: 0, gap: 2 }, { pointerEvents: 'none' }]}>
-                      <Text style={{ ...captionTextStyle, color: tone() ?? C.text }}>
+                    <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                      <Icon
+                        name={accessIcon[access()]}
+                        size={14}
+                        color={tone() ?? (checked() ? C.accentText : C.secondary)}
+                      />
+                    </View>
+                    <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
+                      <Text
+                        style={{
+                          fontSize: fontSizes.small,
+                          lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                          fontWeight: fontWeights.medium,
+                          color: tone() ?? C.text,
+                        }}
+                      >
                         {accessLabel(access())}
                       </Text>
-                      <Text style={{ ...menuDetailTextStyle, color: tone() ?? C.muted }}>
+                      <Text style={{ ...optionDescStyle, color: tone() ?? C.muted }}>
                         {accessDetail(access())}
                       </Text>
                     </View>
-                    <View style={{ width: 16 }}>
+                    <View
+                      style={{
+                        width: 16,
+                        paddingTop: platform.idiom === 'terminal' ? 0 : 2,
+                        alignItems: 'center',
+                      }}
+                    >
                       <If when={checked()}>
-                        <Icon name="check" color={C.accentText} />
+                        <Icon name="check" size={14} color={C.accentText} />
                       </If>
                     </View>
                   </Button>
@@ -320,14 +350,25 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 snapshot: owner.snapshot()!,
                 change: { kind: 'requests', value: !asking() },
               })}
-              style={menuRowStyle()}
+              style={optionRowStyle()}
               focusVisibleStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Icon name="approval" color={C.secondary} />
-              <View style={[{ flex: 1, minWidth: 0, gap: 2 }, { pointerEvents: 'none' }]}>
-                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Ask for approval')}</Text>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+              <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                <Icon name="approval" size={14} color={C.secondary} />
+              </View>
+              <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                  }}
+                >
+                  {tr('Ask for approval')}
+                </Text>
+                <Text style={{ ...optionDescStyle, color: C.muted }}>
                   {displayText({
                     fallback: 'Allow requests for additional workspace permissions.',
                     translations: {
@@ -337,12 +378,14 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   })}
                 </Text>
               </View>
-              <If
-                when={inherited()}
-                else={<ChoiceIndicator kind="switch" checked={asking()} disabled={disabled()} />}
-              >
-                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Default')}</Text>
-              </If>
+              <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                <If
+                  when={inherited()}
+                  else={<ChoiceIndicator kind="switch" checked={asking()} disabled={disabled()} />}
+                >
+                  <Text style={{ ...optionDescStyle, color: C.muted }}>{tr('Default')}</Text>
+                </If>
+              </View>
             </Button>
             <If when={owner.snapshot()?.host}>
               <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
@@ -382,13 +425,22 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                           value: !checked(),
                         },
                       })}
-                      style={menuRowStyle()}
+                      style={optionRowStyle()}
                       focusVisibleStyle={menuRowHoverStyle()}
                       disabledStyle={controlDisabledStyle}
                     >
-                      <View style={[{ flex: 1, minWidth: 0, gap: 2 }, { pointerEvents: 'none' }]}>
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{label()}</Text>
-                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                      <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
+                        <Text
+                          style={{
+                            fontSize: fontSizes.small,
+                            lineHeight: platform.idiom === 'terminal' ? 16 : 18,
+                            fontWeight: fontWeights.medium,
+                            color: C.text,
+                          }}
+                        >
+                          {label()}
+                        </Text>
+                        <Text style={{ ...optionDescStyle, color: C.muted }}>
                           {name() === 'desktop'
                             ? displayText({
                                 fallback:
@@ -407,7 +459,9 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                               })}
                         </Text>
                       </View>
-                      <ChoiceIndicator kind="switch" checked={checked()} disabled={locked()} />
+                      <View style={{ paddingTop: platform.idiom === 'terminal' ? 0 : 2 }}>
+                        <ChoiceIndicator kind="switch" checked={checked()} disabled={locked()} />
+                      </View>
                     </Button>
                   );
                 }}
@@ -434,9 +488,10 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
 }
 
 const noteStyle = () => ({
-  ...menuDetailTextStyle,
+  fontSize: fontSizes.caption,
+  lineHeight: platform.idiom === 'terminal' ? 16 : 15,
   color: C.muted,
   paddingHorizontal: 8,
   paddingTop: 4,
-  paddingBottom: 8,
+  paddingBottom: 6,
 });

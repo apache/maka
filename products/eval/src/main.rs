@@ -106,3 +106,26 @@ fn run_command(cli_opts: HarborRunCliOptions) -> Result<(), String> {
 
     validation
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_modes_conflict_with_single_subject_flags() {
+        for (mode, arg) in [
+            ("--resume", "--provider=deepseek"),
+            ("--retry-infra", "--max-steps=1"),
+            (
+                "--subjects-file=subjects.json",
+                "--sandbox-mode=danger-full-access",
+            ),
+        ] {
+            let error = Cli::try_parse_from(["maka-eval", "batch", "--out=out", mode, arg])
+                .err()
+                .expect(arg);
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(error.to_string().contains(arg.split_once('=').unwrap().0));
+        }
+    }
+}

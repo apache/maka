@@ -36,7 +36,9 @@ export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-
 type Local = { location: { kind: 'local'; url: string } };
 type WorkspaceFile = { kind: 'workspace'; path: string };
 type PreviewSource =
-  Exclude<AgentAttachmentImageSource, { kind: 'artifact' }> | ReplyArtifact | WorkspaceFile;
+  | Exclude<AgentAttachmentImageSource, { kind: 'artifact' }>
+  | ReplyArtifact
+  | WorkspaceFile;
 type Page = Omit<AgentAttachmentImagePage, 'source'> & { source: PreviewSource };
 type Remote = { location: { kind: 'remote'; source: PreviewSource } };
 type Attachment = (Local | Remote) & { info: AttachmentInfo };
@@ -829,3 +831,49 @@ export function createAttachmentPreview(
 }
 
 export type AttachmentPreview = ReturnType<typeof createAttachmentPreview>;
+
+// StagedFile::new rejects path separators, colons and control characters;
+// derive a safe temporary filename while retaining the original workspace path for Host reads.
+export function workspaceExportName(path: string): string {
+  const base = path.split('/').at(-1) ?? '';
+  const safe = base.replace(/[\\:\p{Cc}]/gu, '_');
+  return !safe || safe === '.' || safe === '..' ? 'file' : safe;
+}
+
+export async function exportWorkspaceFile(input: {
+  rootId: string;
+  sessionId: string;
+  generation: number;
+  path: string;
+  expectedVersion?: string;
+  current: () => boolean;
+  onProgress: (percent: number) => void;
+}): Promise<void> {
+  const file = await iosAttachments.workspaceExport(workspaceExportName(input.path));
+  try {
+    const target = { bytesBase64: Buffer.from(input.path).toString('base64') };
+    let offset = 0;
+    let version = input.expectedVersion;
+    while (input.current()) {
+      const page = await attachmentRange(input.rootId, input.generation, {
+        sessionId: input.sessionId,
+        path: target,
+        offset,
+        limit: 256 * 1024,
+        expectedVersion: version,
+      });
+      if (!input.current()) return;
+      version = page.version;
+      await file.append(page.dataBase64, page.bytesRead);
+      if (!input.current()) return;
+      offset += page.bytesRead;
+      if (page.eof) {
+        await file.share();
+        return;
+      }
+      input.onProgress(Math.floor((offset * 100) / page.totalBytes));
+    }
+  } finally {
+    file.dispose();
+  }
+}

@@ -230,7 +230,7 @@ mount(() => {
             openLink={async () => {}}
             userScroll={() => {}}
             toolMaxHeight={() => 400}
-            finalActions={(row, ownerKey, menu, selection, exporter) => (
+            finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
               <FinalActions
                 row={row}
                 ownerKey={ownerKey}
@@ -239,6 +239,7 @@ mount(() => {
                 menu={menu}
                 selection={selection}
                 exporter={exporter}
+                trailingIcons={trailingIcons}
               />
             )}
           />
@@ -266,7 +267,7 @@ mount(() => {
             openLink={async () => {}}
             userScroll={() => {}}
             toolMaxHeight={() => 400}
-            finalActions={(row, ownerKey, menu, selection, exporter) => (
+            finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
               <FinalActions
                 compact
                 row={row}
@@ -276,6 +277,7 @@ mount(() => {
                 menu={menu}
                 selection={selection}
                 exporter={exporter}
+                trailingIcons={trailingIcons}
               />
             )}
           />

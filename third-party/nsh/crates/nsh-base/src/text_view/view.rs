@@ -4076,9 +4076,11 @@ impl Cx {
             }
             None => {
                 let t = self.paragraph(content, key, end);
+                // A stretched paragraph typesets at the final width before its animated
+                // frame gets there, clipping the last glyphs. Move the text box instead.
                 match align {
-                    ColumnAlign::Center => t.text_center(),
-                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Center => t.text_center().mx(auto()),
+                    ColumnAlign::Right => t.text_right().ml(auto()),
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
                 }

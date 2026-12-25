@@ -43,7 +43,6 @@ import {
   type TextViewImage,
   type TextViewImageContext,
 } from 'nsh/base';
-import { hasLiquidGlass } from 'nsh/mobile';
 import { ChatMarkdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { ReplyArtifact } from '../../state/replyAttachment';
@@ -59,9 +58,16 @@ import {
 import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import {
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  useLiquidGlass,
+  ActionButton,
+  Icon,
+} from '../../ui';
 import { AttachmentMenu } from './AttachmentStrip';
-import type { SentQuote } from './quoteSelection';
+import { canLocateSentQuote, type SentQuote } from './quoteSelection';
 import { chatDrag } from './chatDrag';
 import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
@@ -537,11 +543,12 @@ export function ReplyActions(props: {
 }
 
 export function HistoryQuotes(props: {
+  sessionId: string;
   quotes: SentQuote[];
   onLocate?: (quote: SentQuote) => void;
 }) {
   const canLocate = (entry: SentQuote) =>
-    !!(props.onLocate && (entry.sourceMessageId || entry.sourceTurnId));
+    !!props.onLocate && canLocateSentQuote(entry, props.sessionId);
   return (
     <Each of={props.quotes}>
       {(entry) => (
@@ -618,7 +625,7 @@ export function QuoteReturnButton(props: {
       accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
       onPress={props.onPress}
       activeStyle={
-        hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+        useLiquidGlass() ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
       }
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),
