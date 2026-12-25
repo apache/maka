@@ -68,6 +68,7 @@ fn run_deferred(
     connect_rx: tokio::sync::oneshot::Receiver<Result<(Connection, Root), String>>,
     runtime: tokio::runtime::Runtime,
 ) -> Result<(), String> {
+    crate::relaunch::remember_executable();
     let runtime_slot = Rc::new(RefCell::new(Some(runtime)));
     let handle = runtime_slot
         .borrow()
@@ -276,10 +277,11 @@ fn run_deferred(
         updater.wait_for_in_flight_swap();
     }
     if let Some(detach) = detach_slot.borrow_mut().take() {
-        let quit_host = updating_slot
-            .borrow()
-            .as_ref()
-            .is_none_or(|rx| !*rx.borrow());
+        let quit_host = !crate::relaunch::is_restarting()
+            && updating_slot
+                .borrow()
+                .as_ref()
+                .is_none_or(|rx| !*rx.borrow());
         glib::MainContext::default().block_on(detach.start(quit_host));
     } else if let Some(runtime) = runtime_slot.borrow_mut().take() {
         runtime.shutdown_background();
@@ -352,6 +354,7 @@ fn run_gtk_application(app: &gtk::Application) -> glib::ExitCode {
 }
 
 fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Result<(), String> {
+    crate::relaunch::remember_executable();
     let Connection {
         bindings,
         config,
@@ -450,7 +453,8 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     updater_exit.wait_for_in_flight_swap();
     // Run host::quit only after GTK exits and any in-flight update swap settles,
     // matching AppKit and Direct2D so closing never races the live UI.
-    glib::MainContext::default().block_on(detach.start(!*updating_exit.borrow()));
+    glib::MainContext::default()
+        .block_on(detach.start(!*updating_exit.borrow() && !crate::relaunch::is_restarting()));
     if result == glib::ExitCode::SUCCESS {
         Ok(())
     } else {

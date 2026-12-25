@@ -107,10 +107,11 @@ impl Shell {
     #[cfg(target_os = "macos")]
     pub(crate) fn enable_permission_restart(&self, bindings: &maka_workbench::bindings::Bindings) {
         if let Some(controller) = self.updater.clone()
-            && crate::appkit::relaunch::supported()
+            && crate::relaunch::supported()
         {
+            let exit = self.exit.clone();
             bindings.set_permission_restart(move |reply| {
-                crate::appkit::relaunch::restart(reply, controller.clone())
+                crate::relaunch::restart(reply, controller.clone(), exit.clone())
             });
         }
     }
@@ -124,6 +125,27 @@ impl Shell {
         config.host.handle("desktop.quit", move |_| {
             let _ = exit.send(());
         });
+        if let Some(controller) = self.updater.clone()
+            && crate::relaunch::supported()
+        {
+            let mut params = config.host.params();
+            params.insert("canRestart".into(), JsonValue::Bool(true));
+            config.host.set_params(params);
+            let restart_exit = self.exit.clone();
+            config.host.handle("desktop.restart", move |call| {
+                let task_controller = Arc::clone(&controller);
+                let task_exit = restart_exit.clone();
+                controller.runtime().spawn(async move {
+                    let (send, recv) = tokio::sync::oneshot::channel();
+                    crate::relaunch::restart(send, task_controller, task_exit);
+                    match recv.await {
+                        Ok(Ok(())) => call.resolve(JsonValue::Null),
+                        Ok(Err(err)) => call.reject(err),
+                        Err(_) => call.reject("Restart cancelled"),
+                    }
+                });
+            });
+        }
         let folder = self.folder.clone();
         config.host.handle("workspace.chooseFolder", move |call| {
             if let Err(error) = folder.send(call) {
@@ -297,10 +319,12 @@ impl Shell {
         crate::key_mapping::register(&config.host);
         #[cfg(target_os = "macos")]
         if let Some(controller) = self.updater.clone()
-            && crate::appkit::relaunch::supported()
+            && crate::relaunch::supported()
         {
+            let lease_exit = self.exit.clone();
             config.host.handle("desktopLeases.restart", move |call| {
                 let task_controller = Arc::clone(&controller);
+                let task_exit = lease_exit.clone();
                 controller.runtime().spawn(async move {
                     let pending = tokio::task::spawn_blocking(
                         maka_workbench::desktop_permissions::observe_all,
@@ -319,7 +343,7 @@ impl Shell {
                             ) =>
                         {
                             let (send, recv) = tokio::sync::oneshot::channel();
-                            crate::appkit::relaunch::restart(send, task_controller);
+                            crate::relaunch::restart(send, task_controller, task_exit);
                             match recv.await {
                                 Ok(Ok(())) => call.resolve(JsonValue::Null),
                                 Ok(Err(err)) => call.reject(err),
@@ -368,5 +392,50 @@ mod tests {
         assert_eq!(parse_font_weight_offset(&json!({ "offset": 100.5 })), None);
         assert_eq!(parse_font_weight_offset(&json!({ "offset": "100" })), None);
         assert_eq!(parse_font_weight_offset(&json!({})), None);
+    }
+
+    #[test]
+    fn attach_advertises_can_restart_only_when_updater_and_relaunch_are_enabled() {
+        use super::Shell;
+        use nsh_engine::{Bundle, EngineConfig};
+        use serde_json::Value as JsonValue;
+        use std::path::PathBuf;
+        use tokio::sync::watch;
+        use uuid::Uuid;
+
+        crate::relaunch::remember_executable();
+        crate::relaunch::enable_direct_relaunch();
+
+        let (_fg_tx, fg_rx) = watch::channel(false);
+        let (shell_without_updater, _req_a) = Shell::new(fg_rx.clone());
+        let attached_without =
+            shell_without_updater.attach(EngineConfig::new(Bundle::source(String::new())));
+        assert_eq!(attached_without.host.params().get("canRestart"), None);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let (shell, _req_b) = Shell::new(fg_rx);
+        let (_host_tx, host_rx) =
+            watch::channel((PathBuf::from("/tmp/maka-test.sock"), Uuid::nil()));
+        let (updating_tx, _updating_rx) = watch::channel(false);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let updater = crate::updater::Controller::new(
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            host_rx,
+            updating_tx,
+            shell.exit_sender(),
+            shell.events.clone(),
+            runtime.handle().clone(),
+        );
+        let attached = shell
+            .with_updater(updater)
+            .attach(EngineConfig::new(Bundle::source(String::new())));
+        assert_eq!(
+            attached.host.params().get("canRestart"),
+            Some(&JsonValue::Bool(true))
+        );
     }
 }

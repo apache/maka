@@ -23,6 +23,11 @@
 import { cleanup, computed, effect, host, platform, safeArea, windowSize } from 'nsh';
 import { currentWindow, isAvailable, Menu, type MenuItem, titleBar } from 'nsh/desktop';
 import { appUpdater } from './appUpdater';
+import {
+  buildAppAndFileMenuSections,
+  buildRestartMenuItem,
+  canRestartFromParams,
+} from './desktopMenuCore';
 import { tr, isRtlLayout } from './locale';
 import { CARD_GAP, MOBILE_BREAKPOINT } from './sideCardLayout';
 
@@ -45,6 +50,11 @@ export const sidebarIconSize = () =>
       ? 18
       : 15;
 export const ownTitleBar = isAvailable && platform.desktop && platform.idiom !== 'terminal';
+export const canRestartDesktop = () => canRestartFromParams(host.params);
+export function restartDesktop(): void {
+  if (!canRestartDesktop()) return;
+  host.post('desktop.restart');
+}
 /** The headers' height on macOS, which the system's traffic lights are centered in. */
 export const TITLE_BAR_HEIGHT = 48;
 /**
@@ -299,42 +309,32 @@ export function applicationMenu(actions: MenuActions) {
       }
     };
     const update = updateItem();
+    const restart: MenuItem | false = buildRestartMenuItem({
+      canRestart: canRestartDesktop(),
+      installing: updateMenuState() === 'installing',
+      label: tr('Restart Maka'),
+      onRestart: restartDesktop,
+    });
+    const [appSection, fileSection] = buildAppAndFileMenuSections<MenuItem>({
+      mac,
+      appLabel: 'Maka',
+      fileLabel: tr('File'),
+      newConversationLabel: tr('New conversation'),
+      chooseWorkspaceLabel: `${tr('Choose workspace')}…`,
+      browseSessionsLabel: tr('Browse sessions'),
+      settings,
+      update,
+      restart,
+      quit,
+      onNewConversation: () => {
+        if (!windowActions[ROOT_CREATION]?.()) actions.newConversation();
+      },
+      onChooseWorkspace: actions.chooseWorkspace,
+      onBrowseSessions: actions.sessions,
+    });
     Menu.setApplicationMenu([
-      mac && {
-        label: 'Maka',
-        submenu: [
-          { role: 'about' },
-          update,
-          { type: 'separator' },
-          settings,
-          { type: 'separator' },
-          { role: 'hide' },
-          { role: 'hideOthers' },
-          { role: 'showAll' },
-          { type: 'separator' },
-          { role: 'quit' },
-        ],
-      },
-      {
-        label: tr('File'),
-        submenu: [
-          {
-            label: tr('New conversation'),
-            shortcut: 'mod+n',
-            onSelect: () => {
-              if (!windowActions[ROOT_CREATION]?.()) actions.newConversation();
-            },
-          },
-          { label: `${tr('Choose workspace')}…`, onSelect: actions.chooseWorkspace },
-          { label: tr('Browse sessions'), onSelect: actions.sessions },
-          { type: 'separator' },
-          { role: 'close' },
-          !mac && settings,
-          !mac && update,
-          !mac && { type: 'separator' },
-          !mac && quit,
-        ],
-      },
+      appSection,
+      fileSection,
       {
         label: tr('Edit'),
         submenu: [

@@ -21,6 +21,7 @@ import { computed, keymap, platform, View } from 'nsh';
 import { quickToolsSettings } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
+import { canRestartDesktop } from './chrome';
 import { tr } from './locale';
 import {
   SettingsBody,
@@ -61,6 +62,8 @@ function systemActionLabel(id: TraySystemActionId): string {
       return platform.os === 'macos' ? tr('Customize menu bar') : tr('Customize tray menu');
     case 'check-updates':
       return tr('Check for updates');
+    case 'restart':
+      return tr('Restart Maka');
     case 'quit':
       return tr('Quit Maka');
   }
@@ -118,7 +121,10 @@ export function TrayMenuSettings() {
   });
   const unaddedSystem = computed(() =>
     ALL_TRAY_SYSTEM_ACTIONS.filter(
-      (id) => !hasTraySystemAction(items(), id) && (id !== 'check-updates' || updatesAvailable()),
+      (id) =>
+        !hasTraySystemAction(items(), id) &&
+        (id !== 'check-updates' || updatesAvailable()) &&
+        (id !== 'restart' || canRestartDesktop()),
     ),
   );
   const unaddedTools = computed(() =>
