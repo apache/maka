@@ -123,6 +123,7 @@ import {
   currentDeepLink,
   showToast,
   clearDeepLink,
+  clearPendingDeepLink,
   currentPendingTicket,
   currentToastMessage,
   dismissToast,
@@ -141,6 +142,7 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
+import { followNewChatLink } from './state/pendingDeepLink';
 import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
@@ -329,6 +331,7 @@ function MainTabShell() {
     if (!review) return;
     requestedReview.set(undefined);
     untracked(() => {
+      clearPendingDeepLink();
       closeCodeBlock();
       if (isPairingModalOpen()) closeAddComputerFlow();
       inboxNav.setRoutes([{ name: 'list' }, { name: 'review', ...review }]);
@@ -409,10 +412,13 @@ function MainTabShell() {
   const handleTabChange = (index: number) => {
     if (index === activeTab()) {
       const stack = stacks[index];
-      if (stack.routes().length > 1) stack.popToRoot();
+      if (stack.routes().length > 1) {
+        clearPendingDeepLink();
+        stack.popToRoot();
+      }
       return;
     }
-    if (currentDeepLink()?.target === 'session') clearDeepLink();
+    clearPendingDeepLink();
     selectTab(index);
     hapticSelection();
   };
@@ -456,6 +462,7 @@ function MainTabShell() {
       link?: SessionLink;
     } = {},
   ) => {
+    if (!link && !replaceMirror) clearPendingDeepLink();
     const request = ++openRequest;
     const routes = chatsNav.routes();
     const inboxRoutes = pending ? inboxNav.routes() : undefined;
@@ -629,11 +636,66 @@ function MainTabShell() {
     });
   };
 
+  const openRootLink = (target: 'activity' | 'chats' | 'newChat' | 'pending') => {
+    openRequest++;
+    untracked(() => {
+      runningOpen.set(false);
+      if (isPairingModalOpen() && !isPairingBusy() && !currentPendingTicket()) {
+        closeAddComputerFlow();
+      }
+      const pending = target === 'pending';
+      const nav = pending ? inboxNav : chatsNav;
+      if (nav.routes().length > 1) nav.popToRoot();
+      selectTab(pending ? 1 : 0);
+      chatSelection.set(null);
+      const compose = target === 'newChat';
+      const open = compose && canCompose();
+      newChatOpen.set(open);
+      if (compose && !open && !isPairingModalOpen()) openAddComputerFlow();
+    });
+  };
+
   effect(() => {
     const link = currentDeepLink();
     if (!link || link.target === 'scan') return;
     if (link.target === 'session') return untracked(() => followSessionLink(link));
-    if (link.target === 'newChat' && hostListStatus(scopedHosts()) === 'connecting') return;
+    if (link.target === 'newChat') {
+      return untracked(() => {
+        const request = ++openRequest;
+        const tab = tabEpoch;
+        const initialTab = activeTab();
+        const chats = chatsNav.routes();
+        const inbox = inboxNav.routes();
+        const settings = settingsNav.routes();
+        const pairing = isPairingModalOpen();
+        const sheet = newChatOpen();
+        const running = runningOpen();
+        followNewChatLink({
+          link,
+          currentLink: currentDeepLink,
+          clearLink: clearDeepLink,
+          isConnecting: () => hostListStatus(scopedHosts()) === 'connecting',
+          unchanged: () =>
+            request === openRequest &&
+            tabEpoch === tab &&
+            activeTab() === initialTab &&
+            chatsNav.routes() === chats &&
+            inboxNav.routes() === inbox &&
+            settingsNav.routes() === settings &&
+            (!isPairingModalOpen() || pairing) &&
+            (!newChatOpen() || sheet) &&
+            (!runningOpen() || running),
+          open: () => {
+            closeCodeBlock();
+            clearDeepLink();
+            openRootLink('newChat');
+          },
+          effect,
+          cleanup,
+          untracked,
+        });
+      });
+    }
     closeCodeBlock();
     clearDeepLink();
     if (link.target === 'server' || link.target === 'roomInvite') {
@@ -647,29 +709,9 @@ function MainTabShell() {
         else chatsNav.push(confirmation);
         selectTab(0);
       });
-    } else if (
-      link.target === 'activity' ||
-      link.target === 'chats' ||
-      link.target === 'newChat' ||
-      link.target === 'pending'
-    ) {
-      openRequest++;
-      untracked(() => {
-        runningOpen.set(false);
-        if (isPairingModalOpen() && !isPairingBusy() && !currentPendingTicket()) {
-          closeAddComputerFlow();
-        }
-        const pending = link.target === 'pending';
-        const nav = pending ? inboxNav : chatsNav;
-        if (nav.routes().length > 1) nav.popToRoot();
-        selectTab(pending ? 1 : 0);
-        chatSelection.set(null);
-        const compose = link.target === 'newChat';
-        const open = compose && canCompose();
-        newChatOpen.set(open);
-        if (compose && !open && !isPairingModalOpen()) openAddComputerFlow();
-      });
-    } else if (link.target === 'settings') selectTab(2);
+    } else if (link.target === 'activity' || link.target === 'chats' || link.target === 'pending')
+      openRootLink(link.target);
+    else if (link.target === 'settings') selectTab(2);
   });
 
   const openMirrorSession = (ref: SessionRef, replace?: MirrorDetail) => {
@@ -701,6 +743,7 @@ function MainTabShell() {
   });
 
   const compose = () => {
+    clearPendingDeepLink();
     if (canCompose()) newChatOpen.set(true);
     else openAddComputerFlow();
   };
@@ -1227,7 +1270,7 @@ function MainTabShell() {
     const openRunning = (item: ScopedSession, afterClose?: Promise<void>) => {
       const origin = stacks[activeTab()];
       const routes = origin.routes();
-      if (currentDeepLink()?.target === 'session') clearDeepLink();
+      clearPendingDeepLink();
       openConversation(item.rootId, item.session.id, item.hostName, item, {
         fromCatalogRoot: true,
         afterClose,
