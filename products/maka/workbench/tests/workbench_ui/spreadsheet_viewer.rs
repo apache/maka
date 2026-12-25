@@ -26,8 +26,7 @@ use nsh_core::{
     prelude::px,
 };
 
-#[path = "fixtures/table_pointer.rs"]
-mod table_pointer;
+use crate::table_pointer;
 use table_pointer::{center, select_cell};
 
 #[nsh_core::element::class]

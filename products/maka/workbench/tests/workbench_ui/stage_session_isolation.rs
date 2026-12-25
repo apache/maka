@@ -27,8 +27,7 @@ use nsh_core::{
     time::Clock,
 };
 
-#[path = "fixtures/pdf_bridge.rs"]
-mod pdf_bridge;
+use crate::pdf_bridge;
 
 #[nsh_core::element::class]
 struct StageIsolationHost;

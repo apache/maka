@@ -28,8 +28,7 @@ use nsh_core::{
     time::Clock,
 };
 
-#[path = "fixtures/pdf_bridge.rs"]
-mod pdf_bridge;
+use crate::pdf_bridge;
 use pdf_bridge::{load_pdf, post, selection, wait_command};
 
 #[nsh_core::element::class]

@@ -35,8 +35,7 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 #[allow(dead_code)]
-#[path = "support/recall_corpus.rs"]
-mod recall_corpus;
+use crate::recall_corpus;
 use recall_corpus::Fixture;
 
 type RecallHeadFixture = Fixture;
