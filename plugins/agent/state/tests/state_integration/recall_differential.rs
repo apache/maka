@@ -56,8 +56,7 @@ use std::collections::BTreeSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-#[path = "support/recall_corpus.rs"]
-mod recall_corpus;
+use crate::recall_corpus;
 use recall_corpus::{
     Corpus, Fixture, PendingProbe, ProbeSpec, ToolIdentity, Turn, blob, model_turn, step_spec, wire,
 };
@@ -1281,12 +1280,12 @@ async fn upgrade_mixed_blocks(blocks_per_run: usize) -> (Fixture, Connection) {
     (fx.root, fx.store) = Fixture::start(root, 106).await;
     let c = Connection::open(db).unwrap();
     // The v106 backfill fixture synthesizes blocks without matching facts for v107 to replay.
-    c.execute_batch(include_str!("../migrations/0107_recall_tool_stages.sql"))
+    c.execute_batch(include_str!("../../migrations/0107_recall_tool_stages.sql"))
         .unwrap();
     c.execute("DELETE FROM agent_recall_stage_backfill", [])
         .unwrap();
     c.execute_batch(include_str!(
-        "../migrations/0108_recall_repack_zombie_blocks.sql"
+        "../../migrations/0108_recall_repack_zombie_blocks.sql"
     ))
     .unwrap();
     (fx, c)
@@ -3339,7 +3338,7 @@ async fn v108_repack_reclaims_zombie_blocks_from_legacy_v107_databases() {
         )
         .unwrap();
         c.execute_batch(include_str!(
-            "../migrations/0108_recall_repack_zombie_blocks.sql"
+            "../../migrations/0108_recall_repack_zombie_blocks.sql"
         ))
         .unwrap();
 

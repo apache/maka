@@ -17,32 +17,14 @@
  * under the License.
  */
 
+use crate::harness::{
+    ChannelBoundaryHost, ChannelHostSpec, assert_secrets_not_leaked,
+    call_mutation_no_attachments as call_mutation, call_query, wait_until,
+};
 use maka_config::ConfigurationStore;
-use maka_event_log::{
-    ROOT_MIGRATIONS,
-    root::{RootNamespaces, RootOwner, private_directory},
-    root_store::RootStore,
-};
-use maka_host_runtime::{
-    application::{
-        Handler, HandlerValue, NativeActivation, NativeRegistry,
-        host::{Client, Configuration, Host, LifecycleMode, Options},
-        transport::Reply,
-    },
-    ipc::LocalListener,
-};
-use maka_packages::Package;
-use maka_plugin_core::{
-    contract::{Availability, Cardinality, Contract, Export, Import, Interface, Transport},
-    operation::{OperationOutcome, OperationResult, Receipt},
-    package::{Declaration, EntryDeclaration, Implementation, Realm},
-    runtime::Published,
-};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    path::Path,
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -55,171 +37,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-struct EmptyHandler;
-impl Handler for EmptyHandler {
-    fn call(
-        &self,
-        _: String,
-        _: Value,
-        _: maka_host_runtime::application::Context,
-    ) -> futures_util::future::BoxFuture<'static, maka_host_runtime::application::HandlerResult>
-    {
-        Box::pin(async { Ok(HandlerValue::Json(Value::Null)) })
-    }
-}
-
-fn bot_stub_contract() -> Contract {
-    Contract {
-        name: "test.BotStub".into(),
-        version: 1,
-        transport: Transport::Local,
-        interface: Interface::Service {
-            methods: BTreeMap::new(),
-        },
-    }
-}
-
-fn make_package(id: &str, declaration: Declaration, extra_files: Vec<(&str, &str)>) -> Package {
-    let manifest = json!({
-        "schemaVersion": 1,
-        "id": id,
-        "displayName": id,
-        "description": "wechat boundary test package",
-        "application": declaration,
-    });
-    let mut files = BTreeMap::new();
-    files.insert(
-        "maka.extension.json".into(),
-        serde_json::to_vec(&manifest).unwrap(),
-    );
-    for (name, content) in extra_files {
-        files.insert(name.into(), content.as_bytes().to_vec());
-    }
-    Package::new(files).unwrap()
-}
-
-fn bundle_wechat_host_and_contract() -> (String, Contract) {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .expect("resolve repo root");
-    let script = r#"
-const { createRequire } = require('node:module');
-const path = require('node:path');
-const repo = process.argv[1];
-const depRoot = process.env.MAKA_JS_DEPS || repo;
-const req = createRequire(path.join(depRoot, 'package.json'));
-const esbuild = req('esbuild');
-const pluginDir = path.join(repo, 'plugins', 'application', 'channel-wechat');
-
-(async () => {
-  const hostBuild = await esbuild.build({
-    absWorkingDir: repo,
-    entryPoints: [path.join(pluginDir, 'host.ts')],
-    bundle: true,
-    write: false,
-    format: 'esm',
-    platform: 'neutral',
-    target: 'es2022',
-    nodePaths: [path.join(depRoot, 'node_modules')],
-  });
-  const contractBuild = await esbuild.build({
-    absWorkingDir: repo,
-    entryPoints: [path.join(pluginDir, 'contract.ts')],
-    bundle: true,
-    write: false,
-    format: 'cjs',
-    platform: 'node',
-    target: 'es2022',
-    nodePaths: [path.join(depRoot, 'node_modules')],
-  });
-  const mod = { exports: {} };
-  const fn = new Function('exports', 'require', 'module', contractBuild.outputFiles[0].text);
-  fn(mod.exports, req, mod);
-  process.stdout.write(JSON.stringify({
-    hostJs: hostBuild.outputFiles[0].text,
-    contract: mod.exports.WECHAT_CONTROL_CONTRACT,
-  }));
-})().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
-"#;
-    let output = Command::new("node")
-        .arg("-e")
-        .arg(script)
-        .arg(repo_root)
-        .output()
-        .expect("bundle channel-wechat host.ts via node + esbuild");
-    assert!(
-        output.status.success(),
-        "failed to bundle channel-wechat: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed: Value = serde_json::from_slice(&output.stdout).expect("parse bundle json");
-    let host_js = parsed["hostJs"].as_str().unwrap().to_owned();
-    let contract: Contract = serde_json::from_value(parsed["contract"].clone()).unwrap();
-    (host_js, contract)
-}
-
-async fn call_query(
-    client: &Client,
-    endpoint: &str,
-    method: &str,
-    input: Value,
-) -> Result<Value, String> {
-    let mut call = client
-        .call(endpoint, method.into(), input, Default::default())
-        .await?;
-    call.start().await?;
-    match call.receive().await? {
-        Reply::Finished { result, cleanup } => {
-            cleanup?;
-            result
-        }
-        other => Err(format!("unexpected query reply: {other:?}")),
-    }
-}
-
-async fn call_mutation(
-    client: &Client,
-    endpoint: &str,
-    method: &str,
-    input: Value,
-) -> Result<Value, String> {
-    let mut call = client
-        .call(endpoint, method.into(), input, Default::default())
-        .await?;
-    call.start().await?;
-    let reply = match call.receive().await? {
-        Reply::Prepared { .. } => call.confirm(json!({})).await?,
-        other => other,
-    };
-    match reply {
-        Reply::Mutation { reply, cleanup } => {
-            cleanup?;
-            match reply.receipt {
-                Receipt::Recorded {
-                    outcome:
-                        OperationOutcome::Returned {
-                            result: OperationResult::Success { value },
-                        },
-                    ..
-                } => Ok(value),
-                Receipt::Recorded {
-                    outcome:
-                        OperationOutcome::Returned {
-                            result: OperationResult::Failure { diagnostic },
-                        },
-                    ..
-                } => Err(diagnostic),
-                other => Err(format!("unexpected mutation receipt: {other:?}")),
-            }
-        }
-        other => Err(format!("unexpected mutation reply: {other:?}")),
-    }
-}
 
 #[derive(Default)]
 struct StubState {
@@ -430,316 +247,37 @@ async fn spawn_ilink_stub(stop: CancellationToken) -> (String, Arc<StubState>) {
     (base_url, state)
 }
 
-async fn wait_until<F, Fut>(timeout: Duration, mut check: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if check().await {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for boundary condition"
-        );
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-}
-
 #[tokio::test]
 async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (wechat_host_js, wechat_contract) = bundle_wechat_host_and_contract();
         let stub_stop = CancellationToken::new();
         let (stub_base_url, stub) = spawn_ilink_stub(stub_stop.clone()).await;
 
-        let settings_pkg = make_package(
-            "maka.settings",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: maka_settings_native::IMPLEMENTATION.into(),
-                    },
-                    configuration: json!({ "type": "object" }).into(),
-                    imports: BTreeMap::new(),
-                    exports: BTreeMap::from([
-                        (
-                            maka_settings_native::EXPORT.into(),
-                            Export {
-                                contract: maka_settings_native::contract::contract(),
-                                availability: Availability::Required,
-                            },
-                        ),
-                        (
-                            maka_settings_native::CHANNEL_RUNTIME_EXPORT.into(),
-                            Export {
-                                contract: maka_settings_native::contract::channel_runtime_contract(),
-                                availability: Availability::Required,
-                            },
-                        ),
-                    ]),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-            vec![],
-        );
-
-        let bot_pkg = make_package(
-            "maka.agent",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: maka_agent_api::IMPLEMENTATION.into(),
-                    },
-                    configuration: json!({ "type": "object" }).into(),
-                    imports: BTreeMap::new(),
-                    exports: BTreeMap::from([(
-                        "bot".into(),
-                        Export {
-                            contract: bot_stub_contract(),
-                            availability: Availability::Required,
-                        },
-                    )]),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-            vec![],
-        );
-
-        let wechat_pkg = make_package(
-            "maka.channel.wechat",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::JavaScript {
-                        module: "host.js".into(),
-                        realm: Realm::Dedicated,
-                    },
-                    configuration: json!({ "type": "object" }).into(),
-                    imports: BTreeMap::from([(
-                        "channelRuntime".into(),
-                        Import {
-                            contract: maka_settings_native::contract::channel_runtime_contract(),
-                            cardinality: Cardinality::One,
-                        },
-                    )]),
-                    exports: BTreeMap::from([(
-                        "wechat".into(),
-                        Export {
-                            contract: wechat_contract.clone(),
-                            availability: Availability::Required,
-                        },
-                    )]),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-            vec![("host.js", &wechat_host_js)],
-        );
-
-        let gateway_pkg = make_package(
-            "test.gateway",
-            Declaration {
-                host: Some(EntryDeclaration {
-                    implementation: Implementation::Native {
-                        implementation: "test.gateway.native".into(),
-                    },
-                    configuration: json!({ "type": "object" }).into(),
-                    imports: BTreeMap::from([
-                        (
-                            "settings".into(),
-                            Import {
-                                contract: maka_settings_native::contract::contract(),
-                                cardinality: Cardinality::One,
-                            },
-                        ),
-                        (
-                            "wechat".into(),
-                            Import {
-                                contract: wechat_contract,
-                                cardinality: Cardinality::One,
-                            },
-                        ),
-                    ]),
-                    exports: BTreeMap::new(),
-                }),
-                hosts: BTreeMap::new(),
-                ui: None,
-                composition: None,
-            },
-            vec![],
-        );
-
-        let mut native = NativeRegistry::default();
-        let catalog = Arc::new(maka_providers::catalog::Catalog::new(
-            maka_providers::catalog::Snapshot::bundled().unwrap(),
-        ));
-        maka_settings_native::provide(&mut native, catalog).unwrap();
-        native
-            .insert(
-                maka_agent_api::IMPLEMENTATION.into(),
-                Arc::new(|_, _| {
-                    Box::pin(async {
-                        NativeActivation {
-                            exports: Ok(BTreeMap::from([(
-                                "bot".into(),
-                                Published {
-                                    contract: bot_stub_contract(),
-                                    value: Arc::new(EmptyHandler) as Arc<dyn Handler>,
-                                },
-                            )])),
-                            owner: Arc::new(()),
-                        }
-                    })
-                }),
-            )
-            .unwrap();
-        native
-            .insert(
-                "test.gateway.native".into(),
-                Arc::new(|_, _| {
-                    Box::pin(async {
-                        NativeActivation {
-                            exports: Ok(BTreeMap::new()),
-                            owner: Arc::new(()),
-                        }
-                    })
-                }),
-            )
-            .unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = Arc::new(
-            RootOwner::create(
-                &dir.path().join("root"),
-                &RootNamespaces {
-                    ownership: dir.path().join("ownership"),
-                    control: dir.path().join("control"),
-                },
-            )
-            .unwrap(),
-        );
-        let store = Arc::new(RootStore::open(root.clone(), ROOT_MIGRATIONS).await.unwrap());
-        let bot_key = Uuid::new_v4();
-        let gateway_key = Uuid::new_v4();
-        let deployment = Uuid::new_v4();
-
-        let source = store
-            .commit_application(
-                deployment,
-                0,
-                serde_json::from_value(json!({
-                    "instances": {
-                        "settings": {
-                            "key": Uuid::new_v4(),
-                            "package": { "source": "pinned", "package": settings_pkg.application_ref() },
-                            "usePackage": "host"
-                        },
-                        "bot": {
-                            "key": bot_key,
-                            "package": { "source": "pinned", "package": bot_pkg.application_ref() },
-                            "usePackage": "host",
-                            "configuration": { "values": { "bot": true } }
-                        },
-                        "channel-wechat": {
-                            "key": Uuid::new_v4(),
-                            "package": { "source": "pinned", "package": wechat_pkg.application_ref() },
-                            "usePackage": "host",
-                            "configuration": {
-                                "values": {
-                                    "allowLoopbackHttp": true,
-                                    "reconcileIntervalMs": 200,
-                                    "longPollTimeoutMs": 5000,
-                                    "sendMessageTimeoutMs": 5000,
-                                    "outboxIdlePollMs": 50,
-                                    "outboxBusyPollMs": 25,
-                                    "backoffBaseMs": 50,
-                                    "backoffMaxMs": 200
-                                }
-                            },
-                            "bindings": {
-                                "channelRuntime": [{ "kind": "instance", "path": ["settings"], "export": "ChannelRuntime" }]
-                            }
-                        },
-                        "gateway": {
-                            "key": gateway_key,
-                            "package": { "source": "pinned", "package": gateway_pkg.application_ref() },
-                            "usePackage": "host",
-                            "bindings": {
-                                "settings": [{ "kind": "instance", "path": ["settings"], "export": "Settings" }],
-                                "wechat": [{ "kind": "instance", "path": ["channel-wechat"], "export": "wechat" }]
-                            }
-                        }
-                    }
-                }))
-                .unwrap(),
-                vec![],
-                vec![settings_pkg, bot_pkg, wechat_pkg, gateway_pkg],
-            )
-            .await
-            .unwrap();
-
-        let configuration = Configuration::PublicHost {
-            endpoints: serde_json::from_value(json!({
-                "settings": {
-                    "consumer": [gateway_key],
-                    "import": "settings",
-                    "grant": {
-                        "methods": ["channelQuery", "channelSave", "channelRemove", "channelPair", "channelBumpGeneration"],
-                        "recovery": true
-                    }
-                },
-                "wechat": {
-                    "consumer": [gateway_key],
-                    "import": "wechat",
-                    "grant": {
-                        "methods": ["startQrLogin", "pollQrLogin", "cancelQrLogin", "reconcileNow", "accountProfiles"],
-                        "recovery": false
-                    }
-                }
-            }))
-            .unwrap(),
-            product_methods: Default::default(),
-        };
-        store
-            .select_committed_application_launch(
-                source,
-                serde_json::to_value(&configuration).unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let host = Host::open_with_options(
-            store.clone(),
+        let ChannelBoundaryHost {
+            _dir,
+            root,
+            store,
+            bot_key,
             deployment,
-            native,
-            Some(maka_host_js::factory(Default::default())),
-            configuration,
-            Options {
-                lifecycle_mode: LifecycleMode::Ephemeral,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        let sock_dir = dir.path().join("sock");
-        private_directory(&sock_dir).unwrap();
-        let address = sock_dir.join("host.sock");
-        let local = LocalListener::bind(&address).unwrap();
-        let stop = CancellationToken::new();
-        let server = tokio::spawn({
-            let stop = stop.clone();
-            async move { host.serve(local, None, stop).await }
-        });
-
-        let client = Client::connect(&address, None).await.unwrap();
+            client,
+            host_stop: stop,
+            server,
+        } = ChannelBoundaryHost::start(ChannelHostSpec {
+            channel: "wechat",
+            contract_export: "WECHAT_CONTROL_CONTRACT",
+            config_values: json!({
+                "allowLoopbackHttp": true,
+                "reconcileIntervalMs": 200,
+                "longPollTimeoutMs": 5000,
+                "sendMessageTimeoutMs": 5000,
+                "outboxIdlePollMs": 50,
+                "outboxBusyPollMs": 25,
+                "backoffBaseMs": 50,
+                "backoffMaxMs": 200
+            }),
+            grant_methods: &["startQrLogin", "pollQrLogin", "cancelQrLogin", "reconcileNow", "accountProfiles"],
+        })
+        .await;
         let account_id = Uuid::new_v4();
 
         // 1. Create a WeChat account with clean config (no post-confirm config mutation).
@@ -948,23 +486,11 @@ async fn channel_wechat_real_host_js_qr_inbound_pairing_and_outbox_boundary() {
         drop(store);
 
         // Verify neither bot_token nor qrToken leaked into application_operations.
-        let event_db_path = dir
-            .path()
-            .join("root")
-            .join(maka_event_log::root::ROOT_DATABASE);
-        let conn = rusqlite::Connection::open(&event_db_path).unwrap();
-        let leaked: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM application_operations
-                 WHERE COALESCE(request_json, '') LIKE '%bot-secret-token-boundary%'
-                    OR COALESCE(outcome_json, '') LIKE '%bot-secret-token-boundary%'
-                    OR COALESCE(request_json, '') LIKE '%qr-tok-boundary-secret%'
-                    OR COALESCE(outcome_json, '') LIKE '%qr-tok-boundary-secret%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(leaked, 0, "plaintext secret leaked into application_operations");
+        assert_secrets_not_leaked(
+            &root,
+            &["bot-secret-token-boundary", "qr-tok-boundary-secret"],
+            "wechat secret",
+        );
     })
     .await
     .expect("channel-wechat real host-js boundary test timed out");

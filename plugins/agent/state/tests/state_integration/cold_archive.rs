@@ -36,8 +36,7 @@ use uuid::Uuid;
     dead_code,
     reason = "the shared corpus emits differential probes as well as archive fixtures"
 )]
-#[path = "support/recall_corpus.rs"]
-mod recall_corpus;
+use crate::recall_corpus;
 use recall_corpus::{Fixture, open_root, root_namespaces, step_spec};
 
 const MS_PER_DAY: u64 = 86_400_000;
