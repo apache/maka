@@ -683,11 +683,13 @@ export function BotChoiceCard(props: {
         const hasSelectedLabels =
           !dismissed && settled.selectedLabels.some((label) => label.trim().length > 0);
         const summary = dismissed ? '' : formatChoiceResolutionSummary(settled, props.choices());
-        const note = settled.note?.trim() ?? '';
+        const note = settled.dismissedBy === 'system' ? '' : (settled.note?.trim() ?? '');
         const settledLabel = dismissed
           ? settled.dismissedBy === 'bot'
             ? tr('Dismissed by Baka')
-            : tr('Dismissed')
+            : settled.dismissedBy === 'system'
+              ? tr('Expired')
+              : tr('Dismissed')
           : tr('Decided');
         return (
           <View

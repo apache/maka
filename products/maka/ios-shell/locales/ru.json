@@ -1077,5 +1077,6 @@
   "Running {detail}": "Выполняется {detail}",
   "Editing {detail}": "Редактируется {detail}",
   "Reading {detail}": "Читается {detail}",
-  "Worker running": "В работе"
+  "Worker running": "В работе",
+  "Expired": "Истёк срок"
 }

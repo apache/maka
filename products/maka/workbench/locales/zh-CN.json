@@ -5034,6 +5034,9 @@
   "Expand task checklist": "展开任务清单",
   "Hide task checklist": "隐藏任务清单",
   "{completed}/{total} completed": "已完成 {completed}/{total}",
+  "3 days": "3 天",
+  "Auto-dismiss pending choices": "自动关闭未处理选择",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "超过该时间未处理的 Baka 选择卡将自动关闭，不会唤醒 Baka。",
   "Hold input to dictate": "按住输入框语音输入",
   "Press and hold in any text field to record, then release to insert.": "在任意输入框中按住不放开始录音，松开后自动转写并插入光标处。",
   "Release to insert · Esc to cancel": "松开插入 · Esc 取消"

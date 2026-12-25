@@ -5034,6 +5034,9 @@
   "Expand task checklist": "Déplier la liste de tâches",
   "Hide task checklist": "Masquer la liste de tâches",
   "{completed}/{total} completed": "{completed}/{total} terminées",
+  "3 days": "3 jours",
+  "Auto-dismiss pending choices": "Fermer automatiquement les choix en attente",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Ferme automatiquement les cartes de choix Baka sans réponse après ce délai sans réveiller Baka.",
   "Hold input to dictate": "Maintenir dans un champ pour dicter",
   "Press and hold in any text field to record, then release to insert.": "Maintenez appuyé dans n'importe quel champ de texte pour enregistrer, puis relâchez pour insérer.",
   "Release to insert · Esc to cancel": "Relâcher pour insérer · Échap pour annuler"
