@@ -875,6 +875,10 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "externalAcpCandidates" => json_rpc(&mut args, |owner, input, context| async move {
+                let _: maka_agent_api::external::ExternalAcpCandidatesRead = decode(input)?;
+                encode(owner.external_acp_candidates(context.scope()).await?)
+            }),
             "externalUsageLimits" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::external::ExternalUsageLimitsRead = decode(input)?;
                 owner

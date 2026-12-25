@@ -94,6 +94,8 @@ export type RuntimeProtocol =
   | AgentExecutors
   | AgentExternalAgentsRead
   | AgentExternalAgents
+  | AgentExternalAcpCandidatesRead
+  | AgentExternalAcpCandidates
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -6985,6 +6987,15 @@ export interface AgentExternalRuntime {
   installation: AgentExternalInstallation;
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
+}
+export interface AgentExternalAcpCandidatesRead {}
+export interface AgentExternalAcpCandidates {
+  candidates: AgentExternalAcpCandidate[];
+}
+export interface AgentExternalAcpCandidate {
+  name: string;
+  executable: string;
+  args: string[];
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.

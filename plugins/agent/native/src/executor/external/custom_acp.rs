@@ -723,6 +723,40 @@ pub(super) async fn discover(
     }
 }
 
+pub(super) async fn probe(
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<bool, Error> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+    if cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let spec = match runtime::resolve(config, cwd).await {
+        runtime::Resolution::Native(resolved) => ProbeSpec::from_resolved(resolved, config, cwd),
+        runtime::Resolution::Missing => return Ok(false),
+        #[cfg(windows)]
+        runtime::Resolution::UnsupportedBatch => return Ok(false),
+    };
+    let guard = ProbeGuard::new();
+    let signals = ExecSignals::probe(cancellation);
+    let mut connection = Connection::from_spawner(spec, guard.children.clone());
+    let outcome = wait_initialized(&mut connection, PROBE_TIMEOUT, &signals).await;
+    connection.close();
+    drop(connection);
+    guard.cleanup().await?;
+    match outcome {
+        Ok(()) => Ok(true),
+        Err(
+            error @ (Error::Cancelled
+            | Error::Unknown
+            | Error::CleanupUnconfirmed
+            | Error::ObservationRetired),
+        ) => Err(error),
+        Err(_) => Ok(false),
+    }
+}
+
 async fn discover_connected(
     id: &str,
     display_name: &str,
@@ -3863,6 +3897,45 @@ rl.on('line', (line) => {
             serde_json::from_value(json!({"runtimes": {"codex": true}})).expect("legacy config");
         assert!(legacy.acp_agents.is_empty());
         assert!(legacy.has_enabled_runtime());
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_only_initialized_acp_peers() {
+        let dir = TempDir::new().expect("temp dir");
+        let acp_script = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'probe-v1', version: '1.0.0' },
+        agentCapabilities: {},
+        authMethods: [],
+      },
+    });
+  }
+});
+"#;
+        let acp = node_script_command(dir.path(), "probe_acp.cjs", acp_script);
+        let plain = node_script_command(dir.path(), "probe_plain.cjs", "process.exit(1);");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        assert!(
+            probe(&acp, &cwd, CancellationToken::new())
+                .await
+                .expect("ACP probe")
+        );
+        assert!(
+            !probe(&plain, &cwd, CancellationToken::new())
+                .await
+                .expect("non-ACP probe")
+        );
     }
 
     #[tokio::test]
