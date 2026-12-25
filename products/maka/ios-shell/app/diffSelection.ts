@@ -93,5 +93,8 @@ export function diffLines(patch: string) {
   }
 
   const defaultQuote = rows[sides.new[0]?.row ?? 0];
-  return { defaultQuote, move, label, snippet, headText };
+  function revealLine(selection: Selection) {
+    return sides[selection.side][headIndex(selection)].number - 1;
+  }
+  return { defaultQuote, move, label, snippet, revealLine, headText };
 }

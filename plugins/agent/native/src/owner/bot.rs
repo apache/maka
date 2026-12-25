@@ -1797,7 +1797,7 @@ impl Owner {
     /// Whether a non-Bot session carries inherited Bot history (`SendUser` / `sleep`):
     /// either it is a restored former Bot itself, or any ancestor along its bounded
     /// lineage chain (fork-of-fork / revision) is or was a Bot.
-    async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
+    pub(super) async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
         const MAX_LINEAGE_HOPS: usize = 32;
         if self.has_bot_history(session).await? {
             return Ok(true);
@@ -1835,46 +1835,6 @@ impl Owner {
         Ok(false)
     }
 
-    /// Append the Bot's standing instructions to the behavior frozen for a message
-    /// admitted to the Bot Session, or clarify direct-reply behavior for sessions
-    /// that inherited Bot history (`SendUser` / `sleep`), including restored former
-    /// Bots and nested forks.
-    pub(super) async fn bot_behavior(
-        &self,
-        session: &str,
-        behavior: Option<maka_agent_facts::execution::SystemPrompt>,
-        snapshot: &RuntimePolicySnapshot,
-        language: Language,
-        held: Option<&[String]>,
-        modalities: Option<maka_agent_facts::configuration::InputModalities>,
-    ) -> Result<Option<maka_agent_facts::execution::SystemPrompt>, String> {
-        if !self.settings.bot {
-            return Ok(behavior);
-        }
-        let text = if self.bot.is(session) {
-            // The instructions name only what the Session really holds.
-            bot_prompt(language, held.unwrap_or_default(), modalities)
-        } else if self.inherits_bot_history(session).await? {
-            "Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.".to_owned()
-        } else {
-            return Ok(behavior);
-        };
-        Ok(Some(match behavior {
-            Some(mut prompt) => {
-                prompt.text = format!("{}\n\n{text}", prompt.text);
-                prompt
-            }
-            None => {
-                let mut source = self.revision.clone();
-                source.kind = maka_agent_facts::composition::SourceKind::PromptSection;
-                maka_agent_facts::execution::SystemPrompt {
-                    text,
-                    policy_revision: snapshot.revision,
-                    sources: vec![source],
-                }
-            }
-        }))
-    }
     pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.bot.changed.subscribe()
     }
@@ -2170,9 +2130,33 @@ fn bot_modality_fact(
     }
 }
 
-/// The Bot's standing instructions: identity, runtime visibility/turn boundary,
-/// execution boundary, and (only when missing native inputs) a single modality fact.
-/// Per-tool contracts live in each tool's own description (Single Source of Truth).
+pub(super) fn ordinary_prompt(
+    language: Language,
+    settings: &Configuration,
+    allowed_tools: Option<&[String]>,
+    inherited_bot_history: bool,
+) -> String {
+    use maka_agent_facts::i18n::assistant;
+
+    let mut text = String::new();
+    if settings.assistant.is_some() {
+        text.push_str(assistant::main_prompt(language));
+        if settings.scheduled_tasks
+            && allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "ScheduledTask"))
+        {
+            text.push('\n');
+            text.push_str(assistant::scheduled_task(language));
+        }
+    }
+    if inherited_bot_history {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.");
+    }
+    text
+}
+
 pub(super) fn bot_prompt(
     language: Language,
     held: &[String],
@@ -2181,26 +2165,41 @@ pub(super) fn bot_prompt(
     use maka_agent_facts::i18n::bot as bot_i18n;
 
     let has = |name: &str| held.iter().any(|held| held == name);
-    let can_delegate = has("SessionCreate") && has("SessionSend");
-
-    let mut paragraphs = vec![
-        bot_i18n::prompt_identity(language).to_owned(),
-        bot_i18n::prompt_runtime(language).to_owned(),
-        if can_delegate {
-            bot_i18n::prompt_delegation(language)
-        } else {
-            bot_i18n::prompt_no_delegation(language)
-        }
-        .to_owned(),
-    ];
-    if has("SessionSend") {
-        paragraphs.push(bot_i18n::room_reply(language).to_owned());
-    }
+    let can_send = has("SessionSend");
+    let room = if can_send {
+        bot_i18n::room_reply(language)
+    } else {
+        ""
+    };
+    let mut text = bot_i18n::prompt_identity(language).to_owned();
+    text.push_str("\n\n");
+    text.push_str(&bot_i18n::prompt_runtime(language, room));
+    text.push('\n');
+    text.push_str(if can_send && has("SessionCreate") {
+        bot_i18n::prompt_delegation(language)
+    } else {
+        bot_i18n::prompt_no_delegation(language)
+    });
     if let Some(fact) = bot_modality_fact(language, modalities) {
-        paragraphs.push(fact);
+        text.push('\n');
+        text.push_str(&fact);
     }
 
-    paragraphs.join("\n\n")
+    let notes = ["NoteSearch", "NoteRead", "NotePatch"].into_iter().all(has);
+    if notes {
+        let recall = if has("Recall") {
+            bot_i18n::prompt_recall(language)
+        } else {
+            ""
+        };
+        text.push_str("\n\n");
+        text.push_str(&bot_i18n::prompt_notes(language, recall));
+    }
+    if has("ScheduledTask") {
+        text.push_str(if notes { "\n" } else { "\n\n" });
+        text.push_str(bot_i18n::prompt_scheduled_task(language));
+    }
+    text
 }
 
 fn send_user_fingerprint(
@@ -2244,128 +2243,200 @@ fn storage(error: StoreError) -> ToolError {
 }
 
 #[cfg(test)]
+pub(super) fn prompt_settings() -> Configuration {
+    serde_json::from_value(serde_json::json!({
+        "assistant": {},
+        "scheduledTasks": true,
+        "permissions": {"access": "read_only", "requestPermissions": false},
+        "tools": []
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     #[test]
-    fn bot_prompt_stays_minimal_localized_and_switches_on_delegation_and_modalities() {
-        use maka_agent_facts::configuration::InputModalities;
-
-        let delegating = held(&[
-            SEND_USER,
-            DISMISS_CHOICE,
-            SLEEP,
-            "Read",
-            "VideoView",
-            "ModelList",
+    fn bot_prompt_matches_held_tools_in_every_language() {
+        let settings = prompt_settings();
+        let full = held(&[
             "SessionCreate",
             "SessionSend",
+            "NoteSearch",
+            "NoteRead",
+            "NotePatch",
+            "Recall",
             "ScheduledTask",
+            "ModelList",
+            "VideoView",
+            DISMISS_CHOICE,
             "DiscoveryMemory",
             settings_tools::GET,
-            settings_tools::UPDATE,
             super::super::quick_tools_tools::GET,
-            super::super::quick_tools_tools::UPDATE,
         ]);
-        let all_modalities = InputModalities {
+        for language in Language::all() {
+            let prompt = bot_prompt(language, &full, None);
+            let minimal = bot_prompt(language, &[], None);
+            for name in ["Baka", "Maka", SEND_USER, SLEEP] {
+                assert!(
+                    prompt.contains(name) && minimal.contains(name),
+                    "{language:?}: {name}"
+                );
+            }
+            for name in [
+                "SessionSend",
+                "NoteSearch",
+                "NoteRead",
+                "NotePatch",
+                "Recall",
+                "ScheduledTask",
+                "Shell",
+            ] {
+                assert_eq!(prompt.matches(name).count(), 1, "{prompt}");
+                assert!(!minimal.contains(name), "{minimal}");
+            }
+            for name in [
+                "ModelList",
+                "VideoView",
+                "DismissChoice",
+                "SettingsGet",
+                "QuickToolsSettingsGet",
+                "DiscoveryMemory",
+                "Settings → Channels",
+            ] {
+                assert!(!prompt.contains(name), "{prompt}");
+            }
+            let ordinary = ordinary_prompt(language, &settings, None, false);
+            assert_eq!(
+                ordinary_prompt(language, &settings, Some(&full), false),
+                ordinary
+            );
+            let restricted = ordinary_prompt(language, &settings, Some(&held(&["Read"])), false);
+            let (base, task) = ordinary.rsplit_once('\n').unwrap();
+            assert_eq!(restricted, base);
+            assert!(base.contains("Maka") && !base.contains("ScheduledTask"));
+            assert!(task.contains("ScheduledTask"));
+            for name in [
+                "Baka",
+                "SendUser",
+                "github.com",
+                "maka://",
+                "tool_search",
+                "ALL_TOOLS",
+                "token",
+            ] {
+                assert!(!ordinary.contains(name), "{ordinary}");
+            }
+        }
+    }
+
+    #[test]
+    fn room_replies_and_delegation_require_different_grants() {
+        let create = bot_prompt(Language::ZH_CN, &held(&["SessionCreate"]), None);
+        assert!(create.contains("其余输出都是内部过程。当前无事可做时"));
+        assert!(!create.contains("SessionSend"));
+        let send = bot_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
+        assert!(send.contains("；房间里的交流通过 SessionSend 回复，不要用 SendUser。"));
+        for prompt in [create, send] {
+            assert!(prompt.contains("当前也无法委派"));
+            assert!(!prompt.contains("worker"));
+        }
+        let both = bot_prompt(
+            Language::ZH_CN,
+            &held(&["SessionCreate", "SessionSend"]),
+            None,
+        );
+        assert!(both.contains("委派给 worker 会话并行推进"));
+        assert!(!both.contains("当前也无法委派"));
+    }
+
+    #[test]
+    fn notes_need_the_full_tool_set_and_recall_is_optional() {
+        let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
+        let notes = bot_prompt(Language::ZH_CN, &tools, None);
+        assert!(notes.contains("先查笔记；"));
+        assert!(!notes.contains("Recall"));
+        assert!(!notes.contains("ScheduledTask"));
+        tools.extend(held(&["Recall", "ScheduledTask"]));
+        let full = bot_prompt(Language::ZH_CN, &tools, None);
+        assert!(full.contains("先查笔记（需要翻历史对话原话再用 Recall）；"));
+        assert!(full.contains("制造噪音。\n需要定时提醒"));
+        for index in 0..3 {
+            let mut partial = tools.clone();
+            partial.remove(index);
+            let prompt = bot_prompt(Language::ZH_CN, &partial, None);
+            assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
+            assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
+        }
+    }
+
+    #[test]
+    fn modality_limits_follow_delegation_before_notes() {
+        use maka_agent_facts::configuration::InputModalities;
+
+        let tools = held(&[
+            "SessionCreate",
+            "SessionSend",
+            "NoteSearch",
+            "NoteRead",
+            "NotePatch",
+        ]);
+        let all = InputModalities {
             image: true,
             audio: true,
             video: true,
             pdf: true,
         };
-        let image_only = InputModalities {
-            image: true,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let text_only = InputModalities {
+        let text = InputModalities {
             image: false,
             audio: false,
             video: false,
             pdf: false,
         };
+        let image = InputModalities {
+            image: true,
+            ..text
+        };
+        let full = bot_prompt(Language::ZH_CN, &tools, Some(all));
+        assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
+        assert!(full.contains("不授予这些能力）。\n\n个人笔记"));
+        assert!(!full.contains("当前模型"));
+        let partial = bot_prompt(Language::ZH_CN, &tools, Some(image));
+        assert!(partial.contains(
+            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人笔记"
+        ));
+        let text_only = bot_prompt(Language::EN, &[], Some(text));
+        assert!(text_only.contains("cannot delegate"));
+        assert!(text_only.contains("Your current model accepts text only"));
+    }
 
-        let en_full = bot_prompt(Language::EN, &delegating, Some(all_modalities));
-        assert!(
-            en_full.starts_with(
-                "You are the user's persistent personal Agent in Maka. Here, you can have a soul of your own."
-            ),
-            "{en_full}"
-        );
-        assert!(en_full.contains("SendUser"), "{en_full}");
-        assert!(en_full.contains("sleep"), "{en_full}");
-        assert!(en_full.contains("delegate hands-on work"), "{en_full}");
-        for forbidden in [
-            "ModelList",
-            "VideoView",
-            "DismissChoice",
-            "SettingsGet",
-            "QuickToolsSettingsGet",
-            "DiscoveryMemory",
-            "ScheduledTask",
-            "Settings → Channels",
-            "natively accepts",
-        ] {
-            assert!(
-                !en_full.contains(forbidden),
-                "bot_prompt must not duplicate per-tool instructions ({forbidden}): {en_full}"
-            );
-        }
-
-        let en_no_del = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
-        assert!(en_no_del.contains("cannot delegate"), "{en_no_del}");
-        assert!(!en_no_del.contains("worker sessions"), "{en_no_del}");
-
-        let en_partial = bot_prompt(Language::EN, &delegating, Some(image_only));
-        assert!(
-            en_partial
-                .contains("Your current model natively accepts images, not audio, video, PDF."),
-            "{en_partial}"
-        );
-        assert!(!en_partial.contains("VideoView"), "{en_partial}");
-        assert!(!en_partial.contains("ModelList"), "{en_partial}");
-
-        let en_text_only = bot_prompt(Language::EN, &delegating, Some(text_only));
-        assert!(
-            en_text_only.contains("Your current model accepts text only"),
-            "{en_text_only}"
-        );
-
-        let zh_partial = bot_prompt(Language::ZH_CN, &delegating, Some(image_only));
-        assert!(
-            zh_partial
-                .starts_with("你是用户在 Maka 里的常驻个人 Agent。在这里，你可以有自己的灵魂。"),
-            "{zh_partial}"
-        );
-        assert!(
-            zh_partial.contains("当前模型原生支持图片，不支持音频、视频、PDF。"),
-            "{zh_partial}"
-        );
-        assert!(
-            !zh_partial.contains("Your current model")
-                && !zh_partial.contains("User action queue")
-                && !zh_partial.contains("Worker completion notices"),
-            "zh-CN prompt must not contain hardcoded English patches: {zh_partial}"
-        );
-
-        let zh_no_del = bot_prompt(Language::ZH_CN, &[], None);
-        assert!(zh_no_del.contains("当前也无法委派"), "{zh_no_del}");
-
-        let ordinary = maka_assistant::prompt::compose(
-            maka_agent_ports::preferences::Snapshot {
-                revision: 0,
-                personalization: Default::default(),
-                workspace_instructions: false,
-            },
-            Language::EN,
-            "",
-        );
-        assert!(!ordinary.text.contains("SendUser"), "{}", ordinary.text);
+    #[test]
+    fn ordinary_forks_clarify_direct_replies_without_becoming_baka() {
+        let mut settings = prompt_settings();
+        let ordinary = ordinary_prompt(Language::ZH_CN, &settings, None, false);
+        assert!(ordinary.starts_with("你是 Maka，一个 AI Agent。\n在多步骤任务中"));
+        assert_eq!(ordinary.lines().count(), 3);
+        let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(fork.starts_with(&ordinary));
+        assert!(!fork.contains("Baka"));
+        settings.scheduled_tasks = false;
+        let managed = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(managed.starts_with("你是 Maka"));
+        assert!(!managed.contains("ScheduledTask"));
+        settings.assistant = None;
+        let clarification = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(clarification.contains(
+            "reply directly to the user in plain text and do not call SendUser or sleep"
+        ));
+        assert!(fork.ends_with(&clarification));
+        assert!(managed.ends_with(&clarification));
+        assert!(ordinary_prompt(Language::ZH_CN, &settings, None, false).is_empty());
     }
 
     #[test]

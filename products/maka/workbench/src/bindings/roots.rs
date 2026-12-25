@@ -178,6 +178,16 @@ pub(super) fn fleet_owner(this: &Instance<ApplicationHost>) -> Result<Arc<Owner>
     })
 }
 
+pub(super) async fn desktop_fleet_owner(
+    this: &Instance<ApplicationHost>,
+) -> Result<Arc<Owner>, String> {
+    let owner = fleet_owner(this)?;
+    if !owner.is_desktop_local_host().await {
+        return Err("Fleet management requires the primary desktop Host".into());
+    }
+    Ok(owner)
+}
+
 #[class]
 pub struct RootSubscription {
     owner: Arc<Owner>,
