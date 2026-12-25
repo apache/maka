@@ -4,7 +4,7 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Point, Points, Size},
+    geometry::{Axis, Bounds, Point, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
@@ -157,8 +157,6 @@ pub enum AudioSession {
 pub struct VideoProps {
     /// The video's URL (or `asset:/` URI).
     pub source: Option<Arc<str>>,
-    /// MIME and shared bytes captured when a live video object URL was set.
-    pub blob: Option<(Arc<str>, crate::ImageData)>,
     /// An image (URL or `asset:/` URI) shown while the video loads, until
     /// its first frame is ready.
     pub poster: Option<Arc<str>>,
@@ -186,7 +184,6 @@ impl Default for VideoProps {
     fn default() -> Self {
         Self {
             source: None,
-            blob: None,
             poster: None,
             audio_session: AudioSession::default(),
             paused: false,
@@ -478,6 +475,11 @@ impl StickyCell {
 /// (`title`, `headerLeft`, `headerStyle`, ...) are ignored.
 pub const NO_NATIVE_HEADER: (Points, Points) = (Points::ZERO, Points::ZERO);
 
+/// Measures the platform's header bar, normal and with a large title
+/// ([`crate::Core::__set_header_heights_source`]).
+#[doc(hidden)]
+pub type HeaderHeightsSource = Box<dyn FnOnce() -> (Points, Points)>;
+
 /// Options of a screen: its header and transitions.
 ///
 /// The header options are the native header's (iOS, Android); a platform
@@ -535,11 +537,12 @@ pub struct ScreenConfig {
     /// back into when the page is popped, as the core pairs them for a pop
     /// it makes, in the order they stack, the lowest first: a hero inside
     /// another listed one above it, the others by the size their sources
-    /// end at. The order is the one when the links were last sent: sizes
-    /// changing alone do not send them again. A platform that pops the page
-    /// itself, following the user's back gesture or a back button, can move
-    /// each hero into its source along its own transition, and then tells
-    /// the engine so before the page's [`crate::EventKind::Dismiss`]
+    /// end at, equal ones in their sources' tree order. The order is the
+    /// one when the links were last sent: sizes changing alone do not send
+    /// them again. A platform that pops the page itself, following the
+    /// user's back gesture or a back button, can move each hero into its
+    /// source along its own transition, and then tells the engine so before
+    /// the page's [`crate::EventKind::Dismiss`]
     /// (`EngineControl::heroes_returned`):
     /// the core does not move them again when the app takes the page out.
     /// Empty on other pages, with reduced motion, and while no hero has a
@@ -710,6 +713,11 @@ pub struct ModalConfig {
     /// iOS sheets: up to this detent what is behind is not dimmed and
     /// takes touches (`largestUndimmedDetent`).
     pub largest_undimmed_detent: Option<crate::SheetDetent>,
+    /// Web: it is on its way out, mounted only for its component's own exit
+    /// motion ([`crate::ModalProp::Closing`]), so it is no page to go back
+    /// from any more.
+    #[doc(hidden)]
+    pub closing: bool,
 }
 
 impl Default for ModalConfig {
@@ -730,6 +738,7 @@ impl Default for ModalConfig {
             default_detent: None,
             grabber: false,
             largest_undimmed_detent: None,
+            closing: false,
         }
     }
 }
@@ -907,6 +916,35 @@ pub struct ImageOptions {
     pub current_color: Option<crate::style::Color>,
 }
 
+/// How far the frame of a view that goes on with another's move
+/// ([`MountItem::FrameFrom`]) is from its own place, by how far that one is
+/// from where its move goes. The same holds for their speeds.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCarry {
+    /// `None`: each number by the same number of the other's. A side: all
+    /// four by that side alone (a view in the other's content, which its
+    /// size lays out).
+    pub side: Option<Axis>,
+    /// Of `x`, `y`, width and height.
+    pub rates: [f32; 4],
+}
+
+impl FrameCarry {
+    /// `[x, y, width, height]` (distances, or speeds) of the other's frame,
+    /// carried over.
+    pub fn carry(&self, by: [f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|i| {
+            self.rates[i]
+                * match self.side {
+                    None => by[i],
+                    Some(Axis::Horizontal) => by[2],
+                    Some(Axis::Vertical) => by[3],
+                }
+        })
+    }
+}
+
 /// One instruction for the platform backend.
 ///
 /// Items must be applied in order: [`MountItem::Insert`] refers to views
@@ -976,6 +1014,24 @@ pub enum MountItem {
         id: NodeId,
         /// New frame.
         frame: Bounds<Points>,
+    },
+    /// `id` goes on with the frame move of `from`, whose place it takes (a
+    /// shared element sent back on its way): its next [`MountItem::Frame`]
+    /// in this batch, which does not animate, says where it would start had
+    /// that move ended. It starts as far from there as `from` shows from
+    /// where its move goes, and the frame after that, which animates, goes
+    /// on at the speeds `from` moves at. Before anything the batch changes,
+    /// so that `from` still shows and moves; nothing when it does not move.
+    /// Several for one view add up to where it starts (a view carried by
+    /// another on its way), with the speeds of the first that moves.
+    FrameFrom {
+        /// View.
+        id: NodeId,
+        /// The view whose move it goes on with (itself, when it is put in
+        /// another view on its way).
+        from: NodeId,
+        /// What that move's numbers are to its own.
+        by: FrameCarry,
     },
     /// How the content of a view follows its next [`MountItem::Frame`] in
     /// this batch, which moves it as a shared element

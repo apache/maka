@@ -261,7 +261,7 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `headerTitle` | `JSX.Element` | | iOS and Android: views replacing the title. |
 | `headerLargeTitle` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls. |
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
-| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. |
+| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"default"` is the system's transition on mobile and no animation on desktop; `"slide"` slides the page in on desktop too. |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS and Android: the status bar while the page is on top ([Status bar](../modules/nsh-base.md#status-bar)). |
 | `popOnSwipe` | `boolean` | `true` | The interactive back gesture (iOS swipe back, Android predictive back) pops; the page follows the finger ([Following the back gesture](#following-the-back-gesture)). The back buttons pop either way. |
 | `popOnBack` | `boolean` | `true` | Every way back pops the page: the back buttons, Android's back, the desktops' back keys, the browser's back button and the swipe. |

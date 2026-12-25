@@ -497,3 +497,19 @@ test("the keyboard moves through the plans and the tabs, each one stop of Tab", 
   await desk.keyboard.press("home");
   await desk.waitFor("Tab: Overview");
 });
+
+test("a shortcut records the next keys pressed, Backspace clears it and the defaults come back", async () => {
+  const app = await open("../App.tsx", { clock: {}, platform: "linux" });
+  await app.press("role:button[ShortcutInput]");
+  await app.waitFor("Keyboard shortcuts");
+  expect(app.enabled("Restore defaults")).toBe(false);
+  await app.press("label:New Tab");
+  await app.waitFor("New Tab: recording");
+  await app.keyboard.press("ctrl+shift+k");
+  await app.waitFor("New Tab: ctrl+shift+k");
+  expect(app.enabled("Restore defaults")).toBe(true);
+  await app.keyboard.press("backspace");
+  await app.waitFor("New Tab: none");
+  await app.press("Restore defaults");
+  await app.waitFor("Shortcuts: defaults");
+});

@@ -225,6 +225,54 @@ pub(crate) fn unused_app_parts(
         .collect())
 }
 
+/// What of a TSX app's runtime makes a shader view or a shader transition
+/// ([`shader_users`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShaderUsers<'a> {
+    /// The main module's code does.
+    pub(crate) main: bool,
+    /// The gates split off whose code does, in the given order.
+    pub(crate) gates: Vec<&'a str>,
+}
+
+/// Which code of `wasm`, a TSX app's linkable runtime, makes a shader view or
+/// a shader transition ([`SHADER_MARK`]), which only Rust code does this way
+/// (a shader the app's JS shows, the bundler finds): what `main` (the exports
+/// the main module keeps) reaches, and what each of `gates` (those split off)
+/// does. A gate's code does not reach the components it makes by name: each
+/// of those is its own gate's.
+pub(crate) fn shader_users<'a>(
+    wasm: &[u8],
+    main: &[&str],
+    gates: &[&'a str],
+) -> anyhow::Result<ShaderUsers<'a>> {
+    let module = Module::parse(wasm)?;
+    let is_use = module.marked(SHADER_MARK);
+    let shows = |names: &[&str]| -> anyhow::Result<bool> {
+        let roots = module
+            .exports
+            .iter()
+            .filter(|e| e.kind == ExternalKind::Func && names.contains(&e.name))
+            .map(|e| e.index)
+            .collect();
+        let live = module.mark_from(roots, Vec::new())?;
+        Ok(is_use
+            .iter()
+            .zip(&live.funcs)
+            .any(|(is, live)| *is && *live))
+    };
+    let mut users = ShaderUsers {
+        main: shows(main)?,
+        gates: Vec::new(),
+    };
+    for gate in gates {
+        if shows(&[gate])? {
+            users.gates.push(gate);
+        }
+    }
+    Ok(users)
+}
+
 /// What an element of a component made by type takes for its `make`, and
 /// what registering the component takes: one function per component.
 /// Found like [`TYPE_ID_MARK`], and `nsh-core` tests its name too.
@@ -1176,6 +1224,78 @@ pub(super) mod tests {
         let mut reloc = Vec::new();
         name(&mut reloc, "reloc.DATA");
         reloc.extend_from_slice(&[code_index + 1, 1, 5, pointer_at as u8, 3, 4]);
+        section(&mut wasm, 0, &reloc);
+        wasm
+    }
+
+    /// A runtime as wasm-ld writes it with `--emit-relocs` whose functions
+    /// only call each other: each one's name, whether it is exported, and
+    /// the indices of those it calls.
+    pub(in crate::web) fn module_calling(funcs: &[(&str, bool, Vec<usize>)]) -> Vec<u8> {
+        fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
+            out.push(id);
+            put_uleb(out, contents.len() as u64);
+            out.extend_from_slice(contents);
+        }
+        fn name(out: &mut Vec<u8>, name: &str) {
+            put_uleb(out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+        }
+        let count = funcs.len() as u8;
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+        let mut types = vec![count];
+        types.extend(std::iter::repeat_n(0, funcs.len()));
+        section(&mut wasm, 3, &types);
+        section(&mut wasm, 4, &[1, 0x70, 0, 1]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        let mut exports = vec![funcs.iter().filter(|(_, exported, _)| *exported).count() as u8 + 1];
+        for (index, (export, exported, _)) in funcs.iter().enumerate() {
+            if *exported {
+                name(&mut exports, export);
+                exports.extend_from_slice(&[0, index as u8]);
+            }
+        }
+        name(&mut exports, "memory");
+        exports.extend_from_slice(&[2, 0]);
+        section(&mut wasm, 7, &exports);
+        let mut code = vec![count];
+        let mut relocs = Vec::new();
+        for (.., calls) in funcs {
+            let mut body = vec![0];
+            let mut at = Vec::new();
+            for &callee in calls {
+                body.push(0x10);
+                at.push((body.len(), callee));
+                let mut padded = [0; 5];
+                put_uleb5(&mut padded, callee as u32);
+                body.extend_from_slice(&padded);
+            }
+            body.push(0x0b);
+            put_uleb(&mut code, body.len() as u64);
+            relocs.extend(at.iter().map(|(at, callee)| (code.len() + at, *callee)));
+            code.extend_from_slice(&body);
+        }
+        section(&mut wasm, 10, &code);
+        let mut symbols = vec![count];
+        for (index, (func, ..)) in funcs.iter().enumerate() {
+            symbols.extend_from_slice(&[0, 0, index as u8]);
+            name(&mut symbols, func);
+        }
+        let mut linking = Vec::new();
+        name(&mut linking, "linking");
+        linking.extend_from_slice(&[2, 8]);
+        put_uleb(&mut linking, symbols.len() as u64);
+        linking.extend_from_slice(&symbols);
+        section(&mut wasm, 0, &linking);
+        let mut reloc = Vec::new();
+        name(&mut reloc, "reloc.CODE");
+        reloc.extend_from_slice(&[5, relocs.len() as u8]);
+        for (at, symbol) in relocs {
+            reloc.push(0);
+            put_uleb(&mut reloc, at as u64);
+            put_uleb(&mut reloc, symbol as u64);
+        }
         section(&mut wasm, 0, &reloc);
         wasm
     }

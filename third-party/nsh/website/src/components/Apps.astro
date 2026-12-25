@@ -39,8 +39,7 @@ const byNewest = [...apps].sort((a, b) => (Date.parse(b.publishedAt ?? '') || 0)
 
 const t = zh
   ? {
-      kicker: '应用案例',
-      title: '用 Native Shell 做出来的真实应用。',
+      title: '用 Native Shell 做出来的真实应用',
       lead: '探索基于 Native Shell 构建的应用：手机、桌面与 Web 上的原生界面，从文件传输、系统监控到 Markdown 阅读。',
       selectionLabel: '应用收录与精选规则',
       selectionPolicy: '向 Showcase 仓库提交 PR，审核合并后，应用都会列在应用案例中，但不保证进入 Featured。',
@@ -73,7 +72,6 @@ const t = zh
       results: '找到 {count} 个应用',
     }
   : {
-      kicker: 'App Stories',
       title: 'Real apps, shipped with Native Shell.',
       lead: 'Explore apps built with Native Shell: native UI on phones, desktops and the web, from file sharing and system monitoring to reading Markdown.',
       selectionLabel: 'How apps are selected',
@@ -119,11 +117,10 @@ const data = JSON.stringify({
 <div class="apps-page" data-apps>
   <script type="application/json" data-apps-json set:html={data.replace(/</g, '\\u003c')} />
   <div class="apps-hero page-head">
-    <span class="apps-kicker page-head__kicker">{t.kicker}</span>
     <h1>{t.title}</h1>
     <p class="apps-lead page-head__lead">{t.lead}</p>
     <details class="apps-policy">
-      <summary>{t.selectionLabel}</summary>
+      <summary><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6" /></svg>{t.selectionLabel}</summary>
       <p>{t.selectionPolicy}</p>
       <p>{t.rankingPolicy}</p>
     </details>
@@ -343,9 +340,7 @@ const data = JSON.stringify({
 </script>
 
 <style is:global>
-  /* Wider than the docs shell so three screenshots a row stay large; the nav and footer
-     take the same width on this page, so the grid lines up with them. */
-  :root:has(.apps-page) { --layout-max-width: 1440px; }
+  /* The nav's width, as every page: a wider page here moved the nav when it opened. */
   .apps-page {
     width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
@@ -353,10 +348,13 @@ const data = JSON.stringify({
     color: var(--foreground);
   }
   .apps-hero { max-width: 46rem; margin-bottom: 2.5rem; }
-  .apps-kicker { display: block; margin-bottom: 1rem; color: var(--muted-foreground); font: 600 0.6875rem/1 var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; }
   .apps-lead { margin: 1rem 0 0; color: var(--muted-foreground); font-size: 1rem; line-height: 1.65; }
   .apps-policy { margin: 1rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; }
-  .apps-policy summary { width: fit-content; cursor: pointer; border-radius: var(--radius-control); }
+  .apps-policy summary { display: flex; align-items: center; gap: 0.375rem; width: fit-content; cursor: pointer; border-radius: var(--radius-control); list-style: none; }
+  .apps-policy summary::-webkit-details-marker { display: none; }
+  .apps-policy summary svg { width: 0.875rem; height: 0.875rem; transition: transform 150ms ease; }
+  .apps-policy[open] summary svg { transform: rotate(90deg); }
+  @media (prefers-reduced-motion: reduce) { .apps-policy summary svg { transition: none; } }
   .apps-policy summary:hover { color: var(--foreground); }
   .apps-policy p { margin: 0.75rem 0 0; line-height: 1.6; }
   .apps-signals { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin: 1rem 0 0; padding: 0; list-style: none; color: var(--muted-foreground); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
@@ -402,9 +400,8 @@ const data = JSON.stringify({
   .app-card__header { display: flex; align-items: start; justify-content: space-between; gap: 0.75rem; }
   .app-card__identity { min-width: 0; }
   .app-card__name { margin: 0; font-size: 1.0625rem; font-weight: 620; letter-spacing: -0.015em; line-height: 1.3; }
-  .app-card__author { display: flex; flex-wrap: wrap; column-gap: 0.5rem; margin: 0.25rem 0 0; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.5; }
+  .app-card__author { display: flex; flex-wrap: wrap; column-gap: 0.75rem; margin: 0.25rem 0 0; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.5; }
   .app-card__author > time { font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .app-card__author > time::before { content: '·'; margin-right: 0.5rem; }
   .app-card__blurb { margin: 0.5rem 0 auto; padding-bottom: 0.75rem; color: var(--foreground); font-size: 0.875rem; line-height: 1.5; }
   /* One line in every card, so the divider and footer line up across a row of cards. */
   .app-card__platforms { margin: 0 0 0.5rem; overflow: hidden; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; }
@@ -421,7 +418,6 @@ const data = JSON.stringify({
   .apps-page :is(a, summary):not([data-slot]):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
   .apps-page .app-card__shot:focus-visible { outline-offset: -2px; }
   html[lang^="zh"] :is(.apps-hero h1, .app-card__name, .apps-cta h2) { letter-spacing: normal; }
-  html[lang^="zh"] .apps-kicker { letter-spacing: 0.06em; }
   @media (prefers-reduced-motion: no-preference) {
     .app-card { transition: border-color 150ms ease; }
   }

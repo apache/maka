@@ -11,8 +11,16 @@
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   Lists keep their rows themselves.
+- **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
+  component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
+  relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one
+  `MountItem::ScrollBy`), so no platform sees the command and a drag, a glide or an animation going on moves along;
+  a `ScrollTo` ends them. The scrolls of one commit reach the platform in the order they were asked: a `ScrollTo` sends
+  what was asked before it first, so a relative scroll then an absolute one ends at the absolute one, and an animated
+  `ScrollTo` after a relative one starts from the moved offset.
 - **Content extent** (`scroll_extent` in `core/text_measure.rs`): a scroll view's content size is its content's own extent along
-  its axis, below the viewport too. A platform adds its own insets around the viewport (iOS's bars under a large
+  its axis, below the viewport too, with the view's borders at both ends: the platforms scroll it in the view's whole
+  frame. A platform adds its own insets around the viewport (iOS's bars under a large
   title), so a floor there would leave it a range to scroll over content that fits. The cross axis keeps the
   viewport's length, which the content spans, except in a zoomable view with `centerContent`: there the content's own
   extent on both axes is what every platform centers (an image narrower than the viewport).
@@ -79,12 +87,22 @@
 - **Zooming** (`<Scroll>`, not lists): `maximumZoomScale` above `minimumZoomScale` makes the content zoomable; `zoomScale`
   zooms when it changes, `bouncesZoom`, `zoomable`, `centerContent` (content smaller than the viewport is centered);
   ref `zoomTo({ scale, x, y, animated })` (content point `x`, `y` in the middle); `onScroll` reports `zoomScale` and the zoomed
-  content size. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales (`viewForZoomingInScrollView:`), its
-  bounds the unzoomed content size, so the core's frames stay valid; texts and canvases are drawn again at the zoomed
-  resolution when a zoom ends. Android has no zooming scroll view: `ScrollBox` switches to its `ZScroll`, which scales the
+  content size. A first `zoomScale` is a zoom command, and the platforms zoom only a view their behavior item made
+  zoomable: a scroll view made after layout (culled until then, such as a pager's page) sends its behavior with its
+  creation, before the commands of that round. iOS: the children live in a `NshZoomView` (`zoom.rs`) that UIKit scales
+  (`viewForZoomingInScrollView:`), its bounds the unzoomed content size, so the core's frames stay valid; when a zoom
+  ends, texts and canvases are drawn again at the zoomed resolution and images that need no download decoded again at
+  their zoomed size (`Mounter::sharpen_zoomed_images`; one from a file or the app only once it is in sight, after the
+  zoom or after a pan of the zoomed content). A zoom command sets the scale and then the offset (in a `UIView` animation when animated), not `zoomToRect`:
+  along an axis where the zoomed content fits the viewport the offset rests at the start, where the zoom view's position
+  centers it, while `zoomToRect` pins it to the content's end less the viewport, which moved centered content off its
+  place by the margin again. UIKit reports the end of a zoom only after a pinch or its own zoom animation, so a zoom
+  command ends its zoom itself, once the scale is set or when its animation ends. Android has no zooming scroll view:
+  `ScrollBox` switches to its `ZScroll`, which scales the
   content around its top left and scrolls both ways itself (ScaleGestureDetector around the focal point, panning with any
   number of fingers, OverScroller flings, rubber bands past the edges and the zoom limits). Pinches start only after
-  Android's minimum span (about 27 mm between the fingers). In a pager, as UIKit's nesting does: a `ZScroll` with
+  Android's minimum span (about 27 mm between the fingers). Once a zoom, a pan or a glide comes to rest, the images
+  in sight that need no download are decoded again at the size they show at (`Mounter.zoomRested`); texts and canvases are drawn at it on every frame. In a pager, as UIKit's nesting does: a `ZScroll` with
   content to pan keeps a scroll view around from intercepting until its drag passes the slop, then keeps the drag if it
   has content that way and leaves it otherwise; panning into an edge, it hands the rest of the drag to a scroll view
   around that can go on (the next or previous page). The web does the same with its own touch pans (`chainDrag` in
@@ -92,7 +110,10 @@
   zoom scale (AppKit shows it as the container layer's scale, and hit tests and converts the zoomed children), committed
   on every move; the offset is UIKit's zoomed `contentOffset`, along both axes; trackpad pinches and Control + wheel zoom
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
-  texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
+  texts and canvases are drawn again at the zoomed resolution when a zoom ends, and the still images in
+  sight that need no download are decoded again at their zoomed size, then and when a pan ends (`image::sharpen_in`); a
+  zoom raises none past about 64 MiB of pixels.
+  GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
   `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
   which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
@@ -123,7 +144,7 @@
   `viewabilityConfig` (`viewportInset` clips only the viewability viewport along the scroll axis, before `itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
-  made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
+  made; their values follow their getters, in one effect but for an element, a `tooltip`'s: `docs/dev/elements.md`). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
   are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
 origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
 `value` the cell's animated offset or 0);
@@ -182,6 +203,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
+  hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
   anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
@@ -235,6 +258,10 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   position without adding up row sizes of its own, which would miss the rows the list measured but whose cells it
   recycled before placing them, and the estimates it uses for the rest. `scrollToIndex` with `viewOffset: -offset`
   restores it. Platforms never see the command.
+- **Borders of a list** (`Core::list_border`): a list that scrolls itself computes its window, offsets, columns and
+  scroll targets inside its borders, as a browser's scrollport is. The borders come in where it meets the platforms,
+  which scroll it in its whole frame: its cells' frames start at the border's inner edge, and its content size holds
+  the borders on both sides. A sticky range has no border in it, so a pinned cell stops at the border's inner edge.
 - **Lists in their parent's viewport** (`viewport="parent"`, `ListLayout::viewport(ListViewport::Parent)`; `own`,
   the default, is a scroll view of its own): fixed when the list's native view is made (a change in the batch that
   makes it counts; later ones warn once). The list mounts as a plain view clipping its cells and lies in its parent's layout at its full length (padding,

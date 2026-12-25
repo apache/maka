@@ -38,6 +38,8 @@ static NOTES: EditorLanguage = EditorLanguage::new("Notes")
 struct Notes {
     /// The first line that is not current.
     dirty: usize,
+    /// It highlights up to the line asked for in one call.
+    at_once: bool,
 }
 
 impl EditorHighlighter for Notes {
@@ -72,7 +74,9 @@ impl EditorHighlighter for Notes {
                     true => index + 1,
                     false => usize::MAX,
                 };
-                return self.dirty > last_line;
+                if self.dirty > last_line || !self.at_once {
+                    return self.dirty > last_line;
+                }
             }
             if !newline {
                 return true;
@@ -327,4 +331,123 @@ fn each_engine_keeps_its_own_languages() {
     other.press_key("mod+/").unwrap();
     other.wait(Duration::from_millis(50)).unwrap();
     assert!(other.shows(&format!("Value {:?}", "a note")));
+}
+
+/// An editor of notes whose layout the app changes: a press on
+/// `font-size`, `line-height`, `font-family`, `tab-size` or `folding`
+/// changes that prop alone, one on `fold` folds the first block.
+#[component]
+fn Relaid(props: RelaidProps) -> impl IntoElement {
+    register();
+    register_highlighter("notes", || {
+        Box::new(Notes {
+            at_once: true,
+            ..Notes::default()
+        })
+    });
+    let font_size = signal(px(26.0));
+    let line_height = signal(px(40.0));
+    let family = signal(SharedString::from("monospace"));
+    let tab_size = signal(2u32);
+    let folding = signal(true);
+    let ed = component_ref::<Editor>();
+    let button = |id: &'static str, press: Box<dyn Fn()>| {
+        view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(press)
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                editor()
+                    .component_ref(&ed)
+                    .language("notes")
+                    .default_value(props.text.clone())
+                    .font_size(move || font_size.get())
+                    .line_height(move || line_height.get())
+                    .font_family(move || family.get())
+                    .tab_size(move || tab_size.get())
+                    .folding(move || folding.get())
+                    .size_full(),
+            ),
+        )
+        .child(button(
+            "font-size",
+            Box::new(move || font_size.set(px(13.0))),
+        ))
+        .child(button(
+            "line-height",
+            Box::new(move || line_height.set(px(20.0))),
+        ))
+        .child(button(
+            "font-family",
+            Box::new(move || family.set("serif".into())),
+        ))
+        .child(button("tab-size", Box::new(move || tab_size.set(8))))
+        .child(button("folding", Box::new(move || folding.set(false))))
+        .child(button(
+            "fold",
+            Box::new(move || {
+                if let Some(api) = ed.api::<EditorApi>() {
+                    api.fold(0);
+                }
+            }),
+        ))
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct RelaidProps {
+    text: String,
+}
+
+fn start_relaid(text: String) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Relaid>(move || {
+            RelaidProps { text: text.clone() }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    Headless::start(config).expect("the engine starts")
+}
+
+/// A new font, line height or tab size, and folding turned off, lay the
+/// same text out again: it keeps its colors without a scroll or an edit
+/// (#7269).
+#[test]
+fn a_layout_change_keeps_the_highlighting() {
+    for change in [
+        "font-size",
+        "line-height",
+        "font-family",
+        "tab-size",
+        "folding",
+    ] {
+        let mut app = start_relaid("\ta note\n".into());
+        see_comment(&mut app, "note");
+        app.press(&format!("id:{change}")).unwrap();
+        app.wait(Duration::from_millis(200)).unwrap();
+        assert!(italic(&app, "note"), "{change} dropped the highlighting");
+    }
+}
+
+/// Folding a block longer than what is highlighted ahead of the view
+/// brings lines never highlighted into it: they are highlighted without a
+/// scroll or an edit.
+#[test]
+fn lines_a_fold_brings_into_view_are_highlighted() {
+    let block = "  line\n".repeat(1200);
+    let mut app = start_relaid(format!("a note\n{block}\nthe done\n"));
+    see_comment(&mut app, "note");
+    // The highlighting ahead of the view ends.
+    app.wait(Duration::from_millis(500)).unwrap();
+    app.press("id:fold").unwrap();
+    app.wait_until("done highlighted", Duration::from_secs(5), |screen| {
+        let color = |word: &str| {
+            screen
+                .span_style(&format!("id:editor >> text:{word}"))
+                .map(|style| style.color)
+        };
+        matches!((color("done"), color("the")), (Ok(done), Ok(the)) if done != the)
+    })
+    .unwrap();
 }

@@ -28,6 +28,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     ffi::c_void,
+    path::Path,
     rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
@@ -54,38 +55,43 @@ use windows::{
                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_LINE_JOIN_ROUND, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
                 D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
-                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Brush,
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
-                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
-                DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-                DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
-                DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
-                DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
-                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
-                DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_AXIS_TAG,
+                DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
+                DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
+                DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_HIT_TEST_METRICS,
+                DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_INLINE_OBJECT_METRICS,
+                DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
+                DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_READING_DIRECTION,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_UNDERLINE, DWRITE_UNICODE_RANGE,
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-                IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
-                IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
+                IDWriteFactory2, IDWriteFactory6, IDWriteFont, IDWriteFontCollection,
+                IDWriteFontCollection2, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
-                IDWriteInlineObject_Impl, IDWriteNumberSubstitution, IDWritePixelSnapping_Impl,
-                IDWriteRenderingParams, IDWriteRenderingParams1, IDWriteRenderingParams2,
-                IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl, IDWriteTextFormat,
-                IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1, IDWriteTextRenderer,
-                IDWriteTextRenderer_Impl, IDWriteTypography,
+                IDWriteInlineObject_Impl, IDWriteLocalizedStrings, IDWriteNumberSubstitution,
+                IDWritePixelSnapping_Impl, IDWriteRenderingParams, IDWriteRenderingParams1,
+                IDWriteRenderingParams2, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl,
+                IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
+                IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+                IDWriteTypography,
             },
-            Gdi::{AddFontMemResourceEx, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+            Gdi::{
+                AddFontMemResourceEx, AddFontResourceExW, FR_PRIVATE, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+            },
         },
     },
     core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement},
@@ -99,6 +105,7 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+mod font_set;
 mod grown;
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
@@ -145,27 +152,30 @@ unsafe impl<T> Sync for Shared<T> {}
 
 // --- Custom fonts ---------------------------------------------------------------------
 
-/// Fonts registered by any engine (`register_font`): one collection every
-/// engine searches before the system's.
+/// Fonts registered by any engine (`register_font` or `register_font_file`):
+/// one collection every engine searches before the system's.
 struct Registry {
     /// The loader of in-memory font files (registered once with the
     /// shared factory).
     loader: Option<IDWriteInMemoryFontFileLoader>,
-    /// The registered files, with a hash of their data.
-    files: Vec<(u64, IDWriteFontFile)>,
-    /// A collection of all of them.
-    collection: Option<IDWriteFontCollection1>,
+    /// Hashes of the registered files' data.
+    files: Vec<u64>,
+    /// The faces of all of them, the last registered first.
+    faces: Option<font_set::Faces>,
+    /// The families of `faces`.
+    collection: Option<IDWriteFontCollection2>,
     /// Process-private GDI font handles for windowless RichEdit (`<Input>`),
     /// kept alive for the process lifetime.
     gdi_handles: Vec<HANDLE>,
     /// Lowercased family names successfully loaded into GDI via
-    /// `AddFontMemResourceEx`.
+    /// `AddFontMemResourceEx` or `AddFontResourceExW`.
     gdi_families: Option<FxHashSet<String>>,
 }
 
 static REGISTRY: Mutex<Shared<Registry>> = Mutex::new(Shared(Registry {
     loader: None,
     files: Vec::new(),
+    faces: None,
     collection: None,
     gdi_handles: Vec::new(),
     gdi_families: None,
@@ -179,6 +189,24 @@ pub(crate) fn font_generation() -> u64 {
     FONT_GENERATION.load(Ordering::Acquire)
 }
 
+/// The tests share the process's registered fonts: each registration holds this
+/// exclusively, a test that needs the fonts to stay the same holds it shared.
+#[cfg(test)]
+static TEST_FONTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Keeps parallel tests from registering a font until dropped. A test holds
+/// one at a time, and registers none itself meanwhile (it would wait forever).
+#[cfg(test)]
+pub(crate) fn hold_fonts() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_FONTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until no test holds the fonts, and keeps them from it until dropped.
+#[cfg(test)]
+fn hold_fonts_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_FONTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn hash(data: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -186,22 +214,133 @@ fn hash(data: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// Records every family name of the font or font collection in `data` as
+/// registered in GDI.
+fn record_gdi_families(r: &mut Registry, data: &[u8]) {
+    let Ok(fonts) = skrifa::raw::FileRef::new(data) else {
+        return;
+    };
+    let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
+    for font in fonts.fonts().flatten() {
+        for s in font_family_names(&font) {
+            set.insert(s.to_lowercase());
+        }
+    }
+}
+
+/// Exposes `data` to GDI privately via `AddFontMemResourceEx` so windowless
+/// RichEdit (`<Input>`) can resolve process-private memory fonts. A GDI
+/// rejection never fails DirectWrite registration.
+fn register_gdi_mem(r: &mut Registry, data: &[u8]) {
+    let Ok(len) = u32::try_from(data.len()) else {
+        return;
+    };
+    let mut installed = 0u32;
+    // SAFETY: `AddFontMemResourceEx` copies `data` into session memory and
+    // writes the installed count to our local `u32`.
+    let handle = unsafe {
+        AddFontMemResourceEx(
+            data.as_ptr().cast(),
+            len,
+            None,
+            (&raw mut installed).cast_const(),
+        )
+    };
+    if !handle.is_invalid() && installed > 0 {
+        r.gdi_handles.push(handle);
+        record_gdi_families(r, data);
+    } else {
+        log::debug!("GDI AddFontMemResourceEx could not register custom font");
+    }
+}
+
+/// Exposes the font file at `wide` to GDI privately via `AddFontResourceExW`
+/// so windowless RichEdit (`<Input>`) can resolve it without copying bytes
+/// into session memory, falling back to [`register_gdi_mem`] if GDI rejects
+/// the path. A GDI rejection never fails DirectWrite registration.
+fn register_gdi_file_or_mem(r: &mut Registry, wide: &HSTRING, data: &[u8]) {
+    // SAFETY: `wide` is a live null-terminated UTF-16 path and `FR_PRIVATE`
+    // scopes the registration to this process.
+    let installed = unsafe { AddFontResourceExW(wide, FR_PRIVATE, None) };
+    if installed > 0 {
+        record_gdi_families(r, data);
+    } else {
+        log::debug!(
+            "GDI AddFontResourceExW could not register custom font file, falling back to memory"
+        );
+        register_gdi_mem(r, data);
+    }
+}
+
+/// Adds `file` (whose bytes are `data`) to DirectWrite's custom font
+/// collection under `key`.
+fn register_in_dwrite(
+    factory: &IDWriteFactory6,
+    r: &mut Registry,
+    key: u64,
+    file: &IDWriteFontFile,
+    data: &[u8],
+) -> Result<(), String> {
+    let faces = font_set::add_faces(factory, file, data, r.faces.as_ref())
+        .map_err(|e| format!("font rejected: {e}"))?;
+    let collection = font_set::collection(factory, &faces).map_err(|e| e.to_string())?;
+    r.files.push(key);
+    r.faces = Some(faces);
+    r.collection = Some(collection);
+    Ok(())
+}
+
+/// Resolves `path` to an absolute Win32 path for DirectWrite and GDI.
+///
+/// Strips a verbatim local drive prefix (`\\?\X:\…`) when the plain path is
+/// shorter than `MAX_PATH` (260 UTF-16 code units) because
+/// `AddFontResourceExW` can reject `\\?\` on some Windows configurations,
+/// while keeping verbatim paths for long paths and UNC shares.
+fn win32_font_path(path: &Path) -> Result<HSTRING, String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    const MAX_PATH: usize = 260;
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+
+    let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let wide = match units.as_slice() {
+        [
+            BACKSLASH,
+            BACKSLASH,
+            QUESTION,
+            BACKSLASH,
+            drive,
+            COLON,
+            BACKSLASH,
+            ..,
+        ] if u8::try_from(*drive).is_ok_and(|c| c.is_ascii_alphabetic())
+            && units.len() - 4 < MAX_PATH =>
+        {
+            &units[4..]
+        }
+        _ => units.as_slice(),
+    };
+    Ok(HSTRING::from_wide(wide))
+}
+
 /// Adds the font in `data` to the registry's collection.
 fn add_font(data: &[u8]) -> Result<(), String> {
-    let factory: IDWriteFactory5 = crate::gfx::dwrite()
+    let factory: IDWriteFactory6 = crate::gfx::dwrite()
         .cast()
-        .map_err(|_| "custom fonts need Windows 10 1703 or later".to_owned())?;
+        .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
     let key = hash(data);
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
-    if r.files.iter().any(|(k, _)| *k == key) {
+    if r.files.contains(&key) {
         return Ok(());
     }
-    // SAFETY: COM calls on live objects; without an owner object
-    // DirectWrite copies the font data, which only has to live through the
-    // call. `AddFontMemResourceEx` likewise copies `data` into session memory
-    // and writes the installed count to our local `u32`.
-    unsafe {
+    // SAFETY: COM calls on live objects; without an owner object DirectWrite
+    // copies the font data, which only has to live through the call.
+    let file = unsafe {
         if r.loader.is_none() {
             let loader = factory
                 .CreateInMemoryFontFileLoader()
@@ -214,57 +353,92 @@ fn add_font(data: &[u8]) -> Result<(), String> {
         let Some(loader) = &r.loader else {
             return Err("no font loader".to_owned());
         };
-        let file = loader
-            .CreateInMemoryFontFileReference(
-                &factory,
-                data.as_ptr() as *const c_void,
-                data.len() as u32,
-                None::<&IUnknown>,
-            )
-            .map_err(|e| e.to_string())?;
-        let builder = factory.CreateFontSetBuilder().map_err(|e| e.to_string())?;
-        builder
-            .AddFontFile(&file)
-            .map_err(|e| format!("font rejected: {e}"))?;
-        for (_, f) in &r.files {
-            let _ = builder.AddFontFile(f);
-        }
-        let set = builder.CreateFontSet().map_err(|e| e.to_string())?;
-        let collection = factory
-            .CreateFontCollectionFromFontSet(&set)
-            .map_err(|e| e.to_string())?;
-        r.files.push((key, file));
-        r.collection = Some(collection);
-        // Also expose the decoded TrueType/OpenType bytes to GDI so windowless
-        // RichEdit (`<Input>`) can resolve process-private memory fonts. A GDI
-        // rejection never fails DirectWrite registration.
-        if let Ok(len) = u32::try_from(data.len()) {
-            let mut installed = 0u32;
-            let handle = AddFontMemResourceEx(
-                data.as_ptr().cast(),
-                len,
-                None,
-                (&raw mut installed).cast_const(),
-            );
-            if !handle.is_invalid() && installed > 0 {
-                r.gdi_handles.push(handle);
-                if let Ok(font) = parse_font(data) {
-                    let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
-                    for s in font_family_names(&font) {
-                        set.insert(s.to_lowercase());
-                    }
-                }
-            } else {
-                log::debug!("GDI AddFontMemResourceEx could not register custom font");
-            }
-        }
-    }
+        let len = u32::try_from(data.len()).map_err(|_| "font data too large".to_owned())?;
+        loader
+            .CreateInMemoryFontFileReference(&factory, data.as_ptr().cast(), len, None::<&IUnknown>)
+            .map_err(|e| e.to_string())?
+    };
+    register_in_dwrite(&factory, r, key, &file, data)?;
+    register_gdi_mem(r, data);
     FONT_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
+/// Registers a local TrueType / OpenType font file directly by path so
+/// DirectWrite and GDI map it from disk instead of keeping duplicate copies in
+/// private memory.
+///
+/// Returns `Ok(true)` if the font was registered (or was already registered by
+/// content hash), `Ok(false)` if the file must go through the in-memory bytes
+/// path (WOFF / WOFF2, shorter than a header, or larger than
+/// [`nsh_core::image::loader::MAX_BYTES`]), and `Err` if reading or
+/// registering the path failed.
+fn add_font_file(path: &Path) -> Result<bool, String> {
+    use std::io::Read as _;
+
+    let max_bytes = nsh_core::image::loader::MAX_BYTES;
+    let mut disk_file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = disk_file.metadata().map_err(|e| e.to_string())?.len();
+    if file_len > max_bytes {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 4];
+    match disk_file.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    }
+    if matches!(&magic, b"wOFF" | b"wOF2") {
+        return Ok(false);
+    }
+    // Allocate one extra byte so `read_to_end`'s final EOF probe fits without
+    // doubling a large CJK font buffer.
+    let cap = usize::try_from(file_len)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(magic.len());
+    let mut data = Vec::with_capacity(cap);
+    data.extend_from_slice(&magic);
+    let remaining_limit = max_bytes - magic.len() as u64 + 1;
+    disk_file
+        .take(remaining_limit)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > max_bytes {
+        return Ok(false);
+    }
+
+    let font = parse_font(&data)?;
+    if font_family_names(&font).next().is_none() {
+        return Err("the font has no family name".to_owned());
+    }
+    let key = hash(&data);
+    let wide = win32_font_path(path)?;
+    let factory: IDWriteFactory6 = crate::gfx::dwrite()
+        .cast()
+        .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
+
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
+    let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let r = &mut registry.0;
+    if r.files.contains(&key) {
+        return Ok(true);
+    }
+    // SAFETY: COM call on a live factory with a null-terminated UTF-16 path.
+    let file = unsafe {
+        factory
+            .CreateFontFileReference(&wide, None)
+            .map_err(|e| e.to_string())?
+    };
+    register_in_dwrite(&factory, r, key, &file, &data)?;
+    register_gdi_file_or_mem(r, &wide, &data);
+    FONT_GENERATION.fetch_add(1, Ordering::Release);
+    Ok(true)
+}
+
 /// Whether `family` was successfully registered in GDI via
-/// `AddFontMemResourceEx`.
+/// `AddFontMemResourceEx` or `AddFontResourceExW`.
 fn has_gdi_family(family: &str) -> bool {
     let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry
@@ -807,6 +981,18 @@ thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
 }
 
+/// Drops the system fonts this UI thread keeps for emoji presentation. They
+/// belong to DirectWrite, not to the graphics device, so losing the device
+/// keeps them.
+pub(crate) fn clear_presentation_fonts() {
+    let _ = PRESENTATION_FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn presentation_fonts_cached() -> bool {
+    PRESENTATION_FONTS.with_borrow(Option::is_some)
+}
+
 #[derive(Debug)]
 struct PresentationFamily {
     name: HSTRING,
@@ -1026,9 +1212,10 @@ pub(crate) struct ResolvedFamily {
     pub(crate) name: HSTRING,
     /// The face name for RichEdit `CHARFORMAT2W.szFaceName`.
     pub(crate) gdi_name: String,
-    /// True when `gdi_name` is an app-registered memory font loaded via GDI
-    /// `AddFontMemResourceEx` (RichEdit must render in GDI mode because
-    /// `TXTBIT_D2DDWRITE` only sees DirectWrite's system font collection).
+    /// True when `gdi_name` is an app-registered font loaded via GDI
+    /// (`AddFontMemResourceEx` or `AddFontResourceExW`; RichEdit must render in
+    /// GDI mode because `TXTBIT_D2DDWRITE` only sees DirectWrite's system font
+    /// collection).
     pub(crate) gdi_custom: bool,
     /// The custom font collection when the primary family is app-registered.
     pub(crate) collection: Option<IDWriteFontCollection>,
@@ -1056,12 +1243,13 @@ impl ResolvedFamily {
     }
 }
 
-/// Builds a DirectWrite fallback chain over `families` followed by the
-/// system's fallback (`None` when `families` is empty).
-fn build_fallback(
+/// Builds a DirectWrite fallback chain over `families`, optionally followed
+/// by the system's fallback (`None` when `families` is empty).
+fn build_fallback_chain(
     factory: &IDWriteFactory2,
     families: &[(HSTRING, bool)],
     custom: Option<&IDWriteFontCollection>,
+    include_system: bool,
 ) -> Option<IDWriteFontFallback> {
     if families.is_empty() {
         return None;
@@ -1087,11 +1275,21 @@ fn build_fallback(
                 )
                 .ok()?;
         }
-        if let Ok(system) = factory.GetSystemFontFallback() {
+        if include_system && let Ok(system) = factory.GetSystemFontFallback() {
             let _ = builder.AddMappings(&system);
         }
         builder.CreateFontFallback().ok()
     }
+}
+
+/// Builds a DirectWrite fallback chain over `families` followed by the
+/// system's fallback (`None` when `families` is empty).
+fn build_fallback(
+    factory: &IDWriteFactory2,
+    families: &[(HSTRING, bool)],
+    custom: Option<&IDWriteFontCollection>,
+) -> Option<IDWriteFontFallback> {
+    build_fallback_chain(factory, families, custom, true)
 }
 
 /// Resolves a `fontFamily` stack (with CSS generics, Apple-platform aliases,
@@ -1164,13 +1362,10 @@ pub(crate) fn resolve_family(family: Option<&str>, weight: u16, italic: bool) ->
     }
 }
 
-/// The DirectWrite family name of `font` (English when it has one): the
-/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
-/// weight of the family.
-fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+/// Reads the English name (or the first available) from `strings`.
+fn localized_name(strings: &IDWriteLocalizedStrings) -> Option<String> {
     // SAFETY: COM calls on live objects with local out values and sized buffers.
     unsafe {
-        let strings = font.GetFontFamily().ok()?.GetFamilyNames().ok()?;
         if strings.GetCount() == 0 {
             return None;
         }
@@ -1193,13 +1388,23 @@ fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
     }
 }
 
-/// Text for DirectWrite's font fallback ([`fallback_faces`]): one
-/// left-to-right paragraph in one locale.
+/// The DirectWrite family name of `font` (English when it has one): the
+/// name `fontFamily` and RichEdit's DirectWrite mode use, the same for every
+/// weight of the family.
+fn dwrite_family_name(font: &IDWriteFont) -> Option<String> {
+    // SAFETY: COM calls on live objects.
+    let strings = unsafe { font.GetFontFamily().ok()?.GetFamilyNames().ok()? };
+    localized_name(&strings)
+}
+
+/// Text for DirectWrite's font fallback ([`fallback_faces`] and per-span
+/// fallback mapping): one paragraph direction and locale.
 #[implement(IDWriteTextAnalysisSource)]
 struct FallbackSource {
     text: Vec<u16>,
     /// NUL-terminated.
     locale: Vec<u16>,
+    reading_direction: DWRITE_READING_DIRECTION,
 }
 
 impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
@@ -1245,7 +1450,7 @@ impl IDWriteTextAnalysisSource_Impl for FallbackSource_Impl {
     }
 
     fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
-        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+        self.reading_direction
     }
 
     fn GetLocaleName(
@@ -1323,6 +1528,7 @@ pub(crate) fn fallback_faces(
         let source: IDWriteTextAnalysisSource = FallbackSource {
             text: text.to_vec(),
             locale: locale_w,
+            reading_direction: DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
         }
         .into();
         let len = text.len() as u32;
@@ -1357,6 +1563,12 @@ pub(crate) fn fallback_faces(
             {
                 let lower = name.to_lowercase();
                 if lower != primary && lower != gdi {
+                    // GDI has its own names for registered fonts.
+                    let name = if has_gdi_family(&name) {
+                        win32_family_name(&font).unwrap_or(name)
+                    } else {
+                        name
+                    };
                     match out.last_mut() {
                         Some((start, n, face)) if *start + *n == pos && *face == name => {
                             *n += mapped;
@@ -1380,10 +1592,15 @@ struct Face {
     custom: bool,
     /// Its primary font's metrics.
     metrics: Metrics,
+    /// The other installed/registered families of its `fontFamily` list, in order.
+    fallback_families: Box<[(HSTRING, bool)]>,
     /// The other families of its `fontFamily` list the system has, which
     /// characters the first lacks are taken from before the system's
     /// fallback (`None`: the system's alone).
     fallback: Option<IDWriteFontFallback>,
+    /// The other families alone (without the system fallback), built lazily
+    /// when a paragraph applies fallback chains per span.
+    span_fallback: OnceCell<Option<IDWriteFontFallback>>,
     /// Resolve color and coverage only for faces used by presentation clusters.
     presentation: OnceCell<PresentationStack>,
 }
@@ -1489,6 +1706,15 @@ struct Line {
     info: TextLine,
     /// Its runs in [`WinLayout::runs`].
     runs: std::ops::Range<usize>,
+    /// Inclusive-exclusive UTF-16 offset span across all non-sign stops on
+    /// this line (`min_index..max_index + 1`), or `0..0` when none exist.
+    stop_range: std::ops::Range<u32>,
+    /// Conservative vertical ink extent `(top, bottom)` in content
+    /// coordinates across the line box and every run's font extents/offsets.
+    ink_y: (f32, f32),
+    /// Largest font em size on the line (points), used as a conservative
+    /// overhang pad when culling off-clip lines.
+    max_em: f32,
 }
 
 /// An attachment as placed in a final layout.
@@ -1785,8 +2011,9 @@ impl IDWriteInlineObject_Impl for Placeholder_Impl {
 
 // --- The engine ---------------------------------------------------------------------------
 
-/// A span's line box: its primary font's ascent and descent (points) and
-/// its `lineHeight` (0: the font's).
+/// A span's line box: its primary font's ascent and descent (points),
+/// its `lineHeight` (0: the font's), and its `verticalAlign` baseline shift
+/// (points; positive raises).
 #[derive(Debug, Clone, Copy)]
 struct SpanBox {
     start: u32,
@@ -1794,14 +2021,22 @@ struct SpanBox {
     ascent: f32,
     descent: f32,
     line_height: f32,
+    baseline_shift: f32,
 }
 
 impl SpanBox {
-    /// Its extent above and below the baseline: the font's, with an
-    /// explicit line height spread evenly above and below (as Pango and
-    /// CSS do).
+    /// Its extent above and below the baseline: the font's, shifted by
+    /// `baseline_shift` when non-zero (matching CoreText and Android so a
+    /// small shifted span keeps a fixed `lineHeight` when it fits), else
+    /// with an explicit line height spread evenly above and below (as Pango
+    /// and CSS do).
     fn extents(&self) -> (f32, f32) {
-        if self.line_height > 0.0 {
+        if self.baseline_shift != 0.0 {
+            (
+                (self.ascent + self.baseline_shift).max(0.0),
+                (self.descent - self.baseline_shift).max(0.0),
+            )
+        } else if self.line_height > 0.0 {
             let half = (self.line_height - self.ascent - self.descent) / 2.0;
             (self.ascent + half, self.descent + half)
         } else {
@@ -1844,6 +2079,20 @@ struct Cut {
     pieces: Vec<Piece>,
     /// Its text.
     text: Vec<u16>,
+    /// Original UTF-16 offset where this cut begins (`0` for whole-layout cuts).
+    origin: u32,
+    /// The synthetic ellipsis's laid-out UTF-16 offset and baseline shift.
+    ellipsis: Option<(u32, f32)>,
+}
+
+/// Result of cutting a text for an ellipsis.
+enum LastLineCut {
+    /// `head` / `middle` cut replacing only the last visible line, plus the
+    /// line-box metrics of the ellipsis style.
+    Last(Cut, SpanBox),
+    /// Paragraph-end tail fallback replacing the whole layout (`None` when
+    /// only measuring).
+    Whole(Option<Cut>),
 }
 
 /// The paragraphs of `text` as `(start, content end, end)` UTF-16 ranges:
@@ -1883,6 +2132,7 @@ fn paragraphs(text: &[u16]) -> Vec<(u32, u32, u32)> {
 /// A text with its leading margins (`textIndent`): what a layout is made of,
 /// the parts of the original in it, the original offset of each of its
 /// offsets, and where its margins are.
+#[derive(Clone)]
 struct Indented {
     /// The text the layout is made of (empty when there are no margins: the
     /// original text is then the layout's).
@@ -1982,14 +2232,14 @@ fn indented(text: &[u16], indent: f32) -> Indented {
     }
 }
 
-/// The original offset of each offset of a layout made of `pieces`: each
-/// piece's own offsets, and the character before it for what stands
-/// between pieces (a margin's paragraph starts right after it, and an
-/// ellipsis stands for the first character it cuts), as [`from_cut`].
-fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
-    let mut map = vec![0u32; len + 1];
+/// The original offset of each offset of a layout made of `pieces` starting
+/// at `origin`: each piece's own offsets, and the character before it for what
+/// stands between pieces (a margin's paragraph starts right after it, and an
+/// ellipsis stands for the first character it cuts), as [`from_cut_from`].
+fn offset_map_from(pieces: &[Piece], len: usize, origin: u32) -> Vec<u32> {
+    let mut map = vec![origin; len + 1];
     let mut next = 0usize;
-    let mut before = 0u32;
+    let mut before = origin;
     for &(s, e, at) in pieces {
         let (s, e, at) = (s as usize, e as usize, at as usize);
         map[next..at].fill(before);
@@ -2001,6 +2251,41 @@ fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
     }
     map[next.min(len)..].fill(before);
     map
+}
+
+/// The original offset of each offset of a layout made of `pieces`: each
+/// piece's own offsets, and the character before it for what stands
+/// between pieces (a margin's paragraph starts right after it, and an
+/// ellipsis stands for the first character it cuts), as [`from_cut`].
+fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
+    offset_map_from(pieces, len, 0)
+}
+
+/// True for paragraph separators handled by [`paragraphs`] and last-line cuts.
+fn is_para_sep(unit: u16) -> bool {
+    matches!(unit, 0x0A | 0x0D | 0x2029)
+}
+
+/// Cluster-safe UTF-16 boundaries in `units`, offset by `start`, keeping
+/// surrogate pairs and emoji sequences intact.
+fn cluster_bounds(units: &[u16], start: u32) -> Vec<u32> {
+    let mut bounds = Vec::with_capacity(units.len() + 1);
+    let mut i = 0usize;
+    while i < units.len() {
+        bounds.push(start + i as u32);
+        let (len, _) = emoji_cluster_utf16(&units[i..]);
+        i += len.max(1);
+    }
+    bounds.push(start + units.len() as u32);
+    bounds
+}
+
+/// True when `metrics` (the first `shown` lines of a layout with `total` lines)
+/// need truncation on the last visible line.
+fn needs_cut(metrics: &[DWRITE_LINE_METRICS], total: usize) -> bool {
+    metrics
+        .last()
+        .is_some_and(|last| total > metrics.len() || last.isTrimmed.as_bool())
 }
 
 /// True for the characters that end a line (DirectWrite gives them
@@ -2052,6 +2337,18 @@ struct DWriteState {
     indents: Vec<(u32, IDWriteInlineObject)>,
     /// The width of an ellipsis at the end of a paragraph (0: none).
     ellipsis_width: f32,
+    /// Whether spans have different fallback family lists and need per-span
+    /// `MapCharacters` resolution instead of a format-wide fallback.
+    per_span_fallback: bool,
+}
+
+/// Shared context for mapping explicit per-span fallback families in `build`.
+struct SpanFallback<'a> {
+    layout: &'a IDWriteTextLayout,
+    text: &'a [u16],
+    custom: Option<&'a IDWriteFontCollection>,
+    locale: &'a [u16],
+    reading_direction: DWRITE_READING_DIRECTION,
 }
 
 /// Engine-thread-only transient shaping state shared weakly with
@@ -2217,7 +2514,7 @@ pub struct Prepared {
     attachments: Vec<AttachmentBox>,
     no_wrap: bool,
     max_lines: u32,
-    /// `head` / `middle` ellipses are made by cutting the text (one line).
+    /// `head` / `middle` ellipses are made by cutting the last visible line.
     cut: bool,
     /// The content, kept to build DirectWrite state lazily on demand (and
     /// rebuild after `layout` releases it, e.g. on resize) and for cut layouts.
@@ -2227,6 +2524,16 @@ pub struct Prepared {
     /// The paragraphs before this text, kept typeset: it is the tail of a
     /// text that grew ([`grown`]).
     grown: Option<Rc<grown::Grown>>,
+    /// Per-direction chunks when `writing_direction` is `None` and paragraphs
+    /// resolve to both LTR and RTL. `None` keeps the single-layout fast path.
+    bidi: Option<Vec<BidiChunk>>,
+}
+
+/// A maximal contiguous run of paragraphs sharing one resolved base direction.
+struct BidiChunk {
+    start: u32,
+    rtl: bool,
+    prepared: Prepared,
 }
 
 impl Prepared {
@@ -2246,6 +2553,10 @@ impl Prepared {
 
     fn has_dwrite(&self) -> bool {
         self.transient.dwrite.borrow().is_some()
+            || self
+                .bidi
+                .as_ref()
+                .is_some_and(|chunks| chunks.iter().any(|c| c.prepared.has_dwrite()))
     }
 
     #[cfg(test)]
@@ -2284,20 +2595,100 @@ pub struct DWriteTextEngine {
     grown: RefCell<Vec<Rc<grown::Grown>>>,
 }
 
-/// The first strong direction of `s`: right to left for Hebrew and Arabic
-/// letters, left to right for other letters.
-fn first_strong(s: &str) -> Option<bool> {
-    s.chars().find_map(|c| {
-        let u = c as u32;
-        if matches!(u, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
-        {
-            Some(true)
-        } else if c.is_alphabetic() {
-            Some(false)
-        } else {
-            None
+/// The paragraph's base direction from its first strong character outside
+/// directional isolates (UAX #9 rules P2 and P3): `Some(true)` for `R`/`AL`,
+/// `Some(false)` for `L`, or `None` when none appears before a paragraph
+/// separator.
+fn paragraph_strong_rtl(units: &[u16]) -> Option<bool> {
+    use unicode_bidi::BidiClass::{AL, B, FSI, L, LRI, PDI, R, RLI};
+    let mut isolates = 0u32;
+    for c in char::decode_utf16(units.iter().copied()) {
+        // An unpaired surrogate is no strong character.
+        let Ok(c) = c else { continue };
+        match unicode_bidi::bidi_class(c) {
+            LRI | RLI | FSI => isolates += 1,
+            PDI => isolates = isolates.saturating_sub(1),
+            L if isolates == 0 => return Some(false),
+            R | AL if isolates == 0 => return Some(true),
+            B => break,
+            _ => {}
         }
-    })
+    }
+    None
+}
+
+/// Maximal contiguous UTF-16 ranges `(start, end, rtl)` of paragraphs sharing
+/// a resolved base direction when `writing_direction` is `None`.
+///
+/// Reuses [`paragraphs`] (`\r`, `\n`, `\r\n`, and `U+2029`) so chunks match
+/// DirectWrite's paragraph breaks and keep `U+2028` within its paragraph.
+/// `U+0085` is not split here to stay aligned with [`paragraphs`] and `grown`.
+fn direction_chunks(units: &[u16], default_rtl: bool) -> Vec<(u32, u32, bool)> {
+    let mut chunks: Vec<(u32, u32, bool)> = Vec::new();
+    for (start, content_end, end) in paragraphs(units) {
+        let rtl = paragraph_strong_rtl(&units[start as usize..content_end as usize])
+            .unwrap_or(default_rtl);
+        if let Some(last) = chunks.last_mut()
+            && last.2 == rtl
+        {
+            last.1 = end;
+        } else {
+            chunks.push((start, end, rtl));
+        }
+    }
+    chunks
+}
+
+/// `t`'s UTF-16 units `start..end` as a standalone [`AttributedText`] with
+/// `writing_direction` and `t`'s root strut, plus their rebased alignments
+/// (`align` and `baseline`; pass the original alignments with `start` as
+/// `alignment_base` to `prepare_single` to preserve `shift`, whose setter is
+/// crate-private in `nsh-core`).
+fn slice_text(
+    t: &AttributedText,
+    units: &[u16],
+    alignments: &nsh_core::AttachmentAlignments,
+    writing_direction: Option<bool>,
+    (start, end): (u32, u32),
+) -> (AttributedText, nsh_core::AttachmentAlignments) {
+    let mut own = nsh_core::AttachmentAlignments::default();
+    let mut attachments = Vec::new();
+    for a in t
+        .attachments
+        .iter()
+        .filter(|a| (start..end).contains(&a.index))
+    {
+        own.set(a.index - start, alignments.get(a.index));
+        own.set_baseline(a.index - start, alignments.baseline(a.index));
+        attachments.push(nsh_core::TextAttachment {
+            index: a.index - start,
+            ..*a
+        });
+    }
+    let text = AttributedText {
+        text: String::from_utf16_lossy(&units[start as usize..end as usize]),
+        spans: t
+            .spans
+            .iter()
+            .filter(|s| s.start < end && s.end > start)
+            .map(|s| TextSpan {
+                start: s.start.max(start) - start,
+                end: s.end.min(end) - start,
+                style: s.style,
+            })
+            .collect(),
+        attachments,
+        paragraph_strut: Some(t.paragraph_strut_or_first()),
+        align: t.align,
+        max_lines: t.max_lines,
+        ellipsize: t.ellipsize,
+        no_wrap: t.no_wrap,
+        writing_direction,
+        rtl: t.rtl,
+        locale: t.locale,
+        ..AttributedText::default()
+    };
+    (text, own)
 }
 
 /// The index of the span containing the UTF-16 offset `index` (the last
@@ -2308,6 +2699,15 @@ fn span_at(spans: &[TextSpan], index: u32) -> usize {
         .min(spans.len().saturating_sub(1))
 }
 
+/// The baseline shift (points; positive raises) of the span containing the
+/// UTF-16 offset `index` (the last one past the end).
+fn span_shift(spans: &[SpanBox], index: u32) -> f32 {
+    let i = spans
+        .partition_point(|s| s.end <= index)
+        .min(spans.len().saturating_sub(1));
+    spans.get(i).map_or(0.0, |s| s.baseline_shift)
+}
+
 /// Where the original offset `index` is in a layout made of `pieces`.
 fn to_cut(pieces: &[Piece], index: u32) -> Option<u32> {
     pieces
@@ -2316,10 +2716,10 @@ fn to_cut(pieces: &[Piece], index: u32) -> Option<u32> {
         .map(|&(s, _, at)| at + index - s)
 }
 
-/// The original offset of `index` in a layout made of `pieces`: an
-/// ellipsis between them stands for the first character cut.
-fn from_cut(pieces: &[Piece], index: u32) -> u32 {
-    let mut gap = 0;
+/// The original offset of `index` in a layout made of `pieces` starting at
+/// `origin`: an ellipsis between them stands for the first character cut.
+fn from_cut_from(pieces: &[Piece], index: u32, origin: u32) -> u32 {
+    let mut gap = origin;
     for &(s, e, at) in pieces {
         if index < at {
             return gap;
@@ -2330,6 +2730,12 @@ fn from_cut(pieces: &[Piece], index: u32) -> u32 {
         gap = e;
     }
     gap
+}
+
+/// The original offset of `index` in a layout made of `pieces`: an
+/// ellipsis between them stands for the first character cut.
+fn from_cut(pieces: &[Piece], index: u32) -> u32 {
+    from_cut_from(pieces, index, 0)
 }
 
 fn range(start: u32, end: u32) -> DWRITE_TEXT_RANGE {
@@ -2356,6 +2762,35 @@ fn create_typography(
     }
 }
 
+/// Sets the variable font axes of `style` on a range of `layout`. The weight
+/// and the italic go with them: axis values take the place of the weight and
+/// style set on the layout.
+fn apply_axes(layout: &IDWriteTextLayout, style: &ResolvedTextStyle, r: DWRITE_TEXT_RANGE) {
+    let axes = style.font_variation_settings.axes();
+    if axes.is_empty() {
+        return;
+    }
+    // Windows 10 1709 and later: any Windows NSH runs on.
+    let Ok(layout) = layout.cast::<IDWriteTextLayout4>() else {
+        return;
+    };
+    let mut values = vec![(*b"wght", f32::from(style.font_weight))];
+    if style.italic {
+        values.extend([(*b"ital", 1.0), (*b"slnt", -20.0)]);
+    }
+    values.retain(|(tag, _)| axes.iter().all(|(set, _)| set != tag));
+    values.extend_from_slice(axes);
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|(tag, value)| DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag)),
+            value,
+        })
+        .collect();
+    // SAFETY: a COM call on a live object with a range of its text.
+    let _ = unsafe { layout.SetFontAxisValues(&values, r) };
+}
+
 /// Inputs draw their placeholders with DirectWrite, separately from the
 /// native RichEdit body. Keep the legacy placeholder typography unchanged
 /// when only `fontVariant` is set.
@@ -2370,6 +2805,7 @@ pub(crate) fn apply_placeholder_typography(
         // SAFETY: COM calls on live objects with the placeholder's text range.
         let _ = unsafe { layout.SetTypography(&typography, range(0, len)) };
     }
+    apply_axes(layout, style, range(0, len));
 }
 
 impl DWriteTextEngine {
@@ -2475,7 +2911,9 @@ impl DWriteTextEngine {
                     name: name.into(),
                     custom: true,
                     metrics,
+                    fallback_families: Box::new([]),
                     fallback: None,
+                    span_fallback: OnceCell::new(),
                     presentation: OnceCell::new(),
                 });
             }
@@ -2484,7 +2922,9 @@ impl DWriteTextEngine {
                 name: name.into(),
                 custom: false,
                 metrics,
+                fallback_families: Box::new([]),
                 fallback: None,
+                span_fallback: OnceCell::new(),
                 presentation: OnceCell::new(),
             })
         };
@@ -2504,7 +2944,9 @@ impl DWriteTextEngine {
                     name: names[0].as_str().into(),
                     custom: false,
                     metrics,
+                    fallback_families: Box::new([]),
                     fallback: None,
+                    span_fallback: OnceCell::new(),
                     presentation: OnceCell::new(),
                 }
             });
@@ -2519,6 +2961,7 @@ impl DWriteTextEngine {
             }
         }
         face.fallback = self.fallback(&others, custom);
+        face.fallback_families = others.into_boxed_slice();
         let face = Rc::new(face);
         self.faces.borrow_mut().insert(key, face.clone());
         face
@@ -2549,8 +2992,126 @@ impl DWriteTextEngine {
         Some(typography)
     }
 
-    /// The paragraph format of `t`.
-    fn format(&self, t: &AttributedText, rtl: bool) -> Option<IDWriteTextFormat> {
+    /// Whether any non-empty span has a different fallback family list from
+    /// the paragraph base (so a single `IDWriteTextFormat1::SetFontFallback`
+    /// would apply the wrong chain to some spans).
+    fn needs_per_span_fallback(
+        &self,
+        t: &AttributedText,
+        custom: Option<&IDWriteFontCollection>,
+    ) -> bool {
+        let base = t.paragraph_strut_or_first();
+        let mut base_face: Option<Rc<Face>> = None;
+        t.spans.iter().any(|span| {
+            if span.start >= span.end {
+                return false;
+            }
+            if span.style.font_family == base.font_family
+                && span.style.font_weight == base.font_weight
+                && span.style.italic == base.italic
+            {
+                return false;
+            }
+            let base_face = base_face.get_or_insert_with(|| self.face_in(&base, custom));
+            self.face_in(&span.style, custom).fallback_families != base_face.fallback_families
+        })
+    }
+
+    /// Maps characters in `r` that `face`'s primary font lacks through
+    /// `face.fallback_families` alone, leaving uncovered characters for
+    /// `format`'s native system fallback.
+    fn apply_span_fallback(
+        &self,
+        ctx: &SpanFallback<'_>,
+        r: DWRITE_TEXT_RANGE,
+        face: &Face,
+        style: &ResolvedTextStyle,
+    ) {
+        let Some(fallback) = face.span_fallback.get_or_init(|| {
+            build_fallback_chain(&self.factory, &face.fallback_families, ctx.custom, false)
+        }) else {
+            return;
+        };
+        let base_collection = if face.custom {
+            ctx.custom
+        } else {
+            self.system.as_ref()
+        };
+        // `MapCharacters` looks the base family up only in the collection it
+        // is given (#6596), never falling back to the system collection.
+        let Some(base_collection) = base_collection else {
+            return;
+        };
+        let start = r.startPosition as usize;
+        let Some(span_units) = ctx.text.get(start..start + r.length as usize) else {
+            return;
+        };
+        let source: IDWriteTextAnalysisSource = FallbackSource {
+            text: span_units.to_vec(),
+            locale: ctx.locale.to_vec(),
+            reading_direction: ctx.reading_direction,
+        }
+        .into();
+        let len = r.length;
+        let weight = DWRITE_FONT_WEIGHT(i32::from(style.font_weight));
+        let style = font_style(style.italic);
+        let primary = face.name.to_string_lossy();
+        let mut pos = 0u32;
+        // SAFETY: COM calls on live objects; `source` owns its buffers for
+        // the loop and sub-ranges stay within `r` (inside `ctx.layout`).
+        unsafe {
+            while pos < len {
+                let mut mapped = 0u32;
+                let mut mapped_font: Option<IDWriteFont> = None;
+                let mut scale = 1.0f32;
+                if fallback
+                    .MapCharacters(
+                        &source,
+                        pos,
+                        len - pos,
+                        Some(base_collection),
+                        &face.name,
+                        weight,
+                        style,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        &mut mapped,
+                        &mut mapped_font,
+                        &mut scale,
+                    )
+                    .is_err()
+                    || mapped == 0
+                {
+                    break;
+                }
+                if let Some(font) = mapped_font
+                    && let Ok(family) = font.GetFontFamily()
+                    && let Ok(names) = family.GetFamilyNames()
+                    && let Some(mapped_name) = localized_name(&names)
+                    && let Ok(mapped_collection) = family.GetFontCollection()
+                {
+                    let same_collection = mapped_collection.as_raw() == base_collection.as_raw();
+                    if !same_collection || !mapped_name.eq_ignore_ascii_case(&primary) {
+                        let sub = range(r.startPosition + pos, r.startPosition + pos + mapped);
+                        let _ = ctx.layout.SetFontCollection(Some(&mapped_collection), sub);
+                        let _ = ctx
+                            .layout
+                            .SetFontFamilyName(&HSTRING::from(&mapped_name), sub);
+                    }
+                }
+                pos += mapped;
+            }
+        }
+    }
+
+    /// The paragraph format of `t`. When `format_fallback` is false, the
+    /// format keeps Windows's system fallback so per-span chains can resolve
+    /// without the paragraph base's fallback bleeding into other spans.
+    fn format(
+        &self,
+        t: &AttributedText,
+        rtl: bool,
+        format_fallback: bool,
+    ) -> Option<IDWriteTextFormat> {
         let base = t.paragraph_strut_or_first();
         let face = self.face(&base);
         let custom = if face.custom { self.custom() } else { None };
@@ -2572,7 +3133,8 @@ impl DWriteTextEngine {
                     &locale_name,
                 )
                 .ok()?;
-            if let Some(fallback) = &face.fallback
+            if format_fallback
+                && let Some(fallback) = &face.fallback
                 && let Ok(format1) = format.cast::<IDWriteTextFormat1>()
             {
                 let _ = format1.SetFontFallback(fallback);
@@ -2634,6 +3196,7 @@ impl DWriteTextEngine {
         t: &AttributedText,
         format: &IDWriteTextFormat,
         block: &Block<'_>,
+        per_span_fallback: bool,
     ) -> Option<IDWriteTextLayout> {
         // SAFETY: COM calls on live objects with ranges inside the text.
         unsafe {
@@ -2641,6 +3204,32 @@ impl DWriteTextEngine {
                 .factory
                 .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
+            let custom = self.custom();
+            let locale: Vec<u16> = if per_span_fallback {
+                t.locale
+                    .as_ref()
+                    .map(|l| {
+                        l.as_str()
+                            .encode_utf16()
+                            .chain(std::iter::once(0))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| vec![0])
+            } else {
+                Vec::new()
+            };
+            let reading_direction = if per_span_fallback {
+                format.GetReadingDirection()
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            };
+            let fallback_ctx = per_span_fallback.then(|| SpanFallback {
+                layout: &layout,
+                text: block.text,
+                custom: custom.as_ref(),
+                locale: &locale,
+                reading_direction,
+            });
             let spacing: Option<IDWriteTextLayout1> = layout.cast().ok();
             let set_font_style = |r, style: &ResolvedTextStyle, reset_spacing: bool| {
                 let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
@@ -2657,23 +3246,29 @@ impl DWriteTextEngine {
                 if r.length == 0 {
                     return;
                 }
-                let face = self.face(style);
+                let face = self.face_in(style, custom.as_ref());
                 let _ = layout.SetFontFamilyName(&face.name, r);
                 // Restate the collection for every span: the range before it
                 // may have been set in the registered fonts, and a family
                 // name is only looked up in the collection in force.
                 let collection = if face.custom {
-                    self.custom()
+                    custom.as_ref()
                 } else {
-                    self.system.clone()
+                    self.system.as_ref()
                 };
-                let _ = layout.SetFontCollection(collection.as_ref(), r);
+                let _ = layout.SetFontCollection(collection, r);
+                if let Some(ctx) = &fallback_ctx
+                    && !face.fallback_families.is_empty()
+                {
+                    self.apply_span_fallback(ctx, r, &face, style);
+                }
                 set_font_style(r, style, false);
                 if (style.font_variant.0 != 0 || style.font_feature_settings != Default::default())
                     && let Some(typography) = self.typography(style)
                 {
                     let _ = layout.SetTypography(&typography, r);
                 }
+                apply_axes(&layout, style, r);
             };
             // A merge walk: spans and pieces in order, whatever their
             // number (an indented text has a piece per paragraph).
@@ -2705,7 +3300,6 @@ impl DWriteTextEngine {
                 let _ = layout.SetInlineObject(object, range(*at, *at + 1));
             }
             if let Some(first) = next_presentation(block.text, 0) {
-                let custom = self.custom();
                 let default = ResolvedTextStyle::default();
                 let mut pieces = block.pieces;
                 apply_variation_selectors(
@@ -2752,11 +3346,16 @@ impl DWriteTextEngine {
     /// Builds `p`'s DirectWrite layout and format on demand if not currently
     /// resident; false when DirectWrite cannot create them.
     fn ensure_dwrite(&self, p: &Prepared) -> bool {
+        if p.bidi.is_some() {
+            return false;
+        }
         if p.transient.dwrite.borrow().is_some() {
             return true;
         }
         let t = &p.attributed;
-        let Some(format) = self.format(t, p.rtl) else {
+        let custom = self.custom();
+        let per_span_fallback = self.needs_per_span_fallback(t, custom.as_ref());
+        let Some(format) = self.format(t, p.rtl, !per_span_fallback) else {
             return false;
         };
         let placeholders: Vec<IDWriteInlineObject> = t
@@ -2781,6 +3380,7 @@ impl DWriteTextEngine {
                 placeholders: &placeholders,
                 indents: &indents,
             },
+            per_span_fallback,
         ) else {
             return false;
         };
@@ -2795,6 +3395,7 @@ impl DWriteTextEngine {
             placeholders,
             indents,
             ellipsis_width,
+            per_span_fallback,
         });
         true
     }
@@ -2825,6 +3426,19 @@ impl DWriteTextEngine {
 
     #[cfg(test)]
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
+        if let Some(chunks) = &p.bidi {
+            let mut total = 0usize;
+            for (k, chunk) in chunks.iter().enumerate() {
+                let is_last = k + 1 == chunks.len();
+                total += self
+                    .configure(&chunk.prepared, width)
+                    .saturating_sub(usize::from(!is_last));
+            }
+            return match p.max_lines {
+                0 => total,
+                n => total.min(n as usize),
+            };
+        }
         if !self.ensure_dwrite(p) {
             return 0;
         }
@@ -2863,6 +3477,61 @@ impl DWriteTextEngine {
             && !lines[shown - 1].isTrimmed.as_bool()
     }
 
+    /// The line-box metrics of `style` for the UTF-16 range `start..end`.
+    fn span_box(&self, start: u32, end: u32, style: &ResolvedTextStyle) -> SpanBox {
+        let m = self.face(style).metrics;
+        let size = style.font_size.0;
+        SpanBox {
+            start,
+            end,
+            ascent: m.ascent * size,
+            descent: m.descent * size,
+            line_height: style.line_height.0,
+            baseline_shift: style.baseline_shift.0,
+        }
+    }
+
+    /// The extents above and below the baseline of a last-line cut made from
+    /// `pieces` and an ellipsis with `ellipsis` metrics.
+    fn cut_line_box(p: &Prepared, pieces: &[Piece], ellipsis: SpanBox) -> (f32, f32) {
+        let (mut ascent, mut descent) = p.strut.unwrap_or((f32::NEG_INFINITY, f32::NEG_INFINITY));
+        let (e_up, e_down) = ellipsis.extents();
+        ascent = ascent.max(e_up);
+        descent = descent.max(e_down);
+        let placeholders = |a: u32, b: u32| {
+            p.attachments
+                .iter()
+                .filter(|t| t.index >= a && t.index < b)
+                .count() as u32
+        };
+        for &(start, end, _) in pieces {
+            if start >= end {
+                continue;
+            }
+            let first = p.spans.partition_point(|s| s.end <= start);
+            for s in p.spans[first..].iter().take_while(|s| s.start < end) {
+                let (a, b) = (s.start.max(start), s.end.min(end));
+                if (s.line_height <= 0.0 || s.baseline_shift != 0.0) && placeholders(a, b) >= b - a
+                {
+                    continue;
+                }
+                let (up, down) = s.extents();
+                ascent = ascent.max(up);
+                descent = descent.max(down);
+            }
+            for t in &p.attachments {
+                if t.index >= start && t.index < end {
+                    ascent = ascent.max(t.up);
+                    descent = descent.max(t.down);
+                }
+            }
+        }
+        if ascent == f32::NEG_INFINITY {
+            return p.base;
+        }
+        (ascent, descent)
+    }
+
     /// The extents above and below the baseline of the line of `p` from
     /// `start` to `end` (UTF-16): those of the spans in it (spans that only
     /// hold attachments there aside) and of its attachments.
@@ -2890,7 +3559,8 @@ impl DWriteTextEngine {
             let first = p.spans.partition_point(|s| s.end <= start);
             for s in p.spans[first..].iter().take_while(|s| s.start < end) {
                 let (a, b) = (s.start.max(start), s.end.min(end));
-                if s.line_height <= 0.0 && placeholders(a, b) >= b - a {
+                if (s.line_height <= 0.0 || s.baseline_shift != 0.0) && placeholders(a, b) >= b - a
+                {
                     continue;
                 }
                 let (up, down) = s.extents();
@@ -3176,6 +3846,7 @@ impl DWriteTextEngine {
                 placeholders: &placeholders,
                 indents: &indents,
             },
+            dw.per_span_fallback,
         )?;
         // SAFETY: COM calls on a layout of this thread.
         unsafe {
@@ -3188,48 +3859,154 @@ impl DWriteTextEngine {
             indents,
             pieces,
             text,
+            origin: 0,
+            ellipsis: Some((laid_end, style.baseline_shift.0)),
         })
     }
 
-    /// A layout of `p`'s single line with its middle or head cut out for
-    /// an ellipsis, as wide as fits in `width`; the pieces it is made of.
-    fn cut(&self, p: &Prepared, dw: &DWriteState, width: f32) -> Option<Cut> {
+    /// A single-line layout replacing the last visible line of `p` with its
+    /// head or middle cut out for an ellipsis to fit in `width` (`None`:
+    /// unbounded, keeping every cluster in the prefix and suffix slices).
+    /// Prefix lines `0..shown - 1` stay untouched in `dw.layout`.
+    fn cut_last(
+        &self,
+        p: &Prepared,
+        dw: &DWriteState,
+        metrics: &[DWRITE_LINE_METRICS],
+        width: Option<f32>,
+        build_fallback: bool,
+    ) -> Option<LastLineCut> {
+        let shown = metrics.len();
+        let last = metrics.last()?;
+        let prefix_laid_end = metrics[..shown - 1].iter().map(|l| l.length).sum::<u32>();
+        let last_orig_start = p.orig(prefix_laid_end);
+        let text_len = p.text.len() as u32;
+        let para_end = (last_orig_start as usize..p.text.len())
+            .find(|&i| is_para_sep(p.text[i]))
+            .map_or(text_len, |i| i as u32);
+        let mut last_para_end = text_len;
+        while last_para_end > 0 && is_para_sep(p.text[last_para_end as usize - 1]) {
+            last_para_end -= 1;
+        }
+        // Only a trailing empty line (no non-empty text past `para_end`, and
+        // the last shown line ends at a paragraph break untrimmed) falls back
+        // to the tail paragraph cut.
+        if last_para_end <= para_end && last.newlineLength > 0 && !last.isTrimmed.as_bool() {
+            if !build_fallback {
+                return Some(LastLineCut::Whole(None));
+            }
+            let laid_end = prefix_laid_end + last.length - last.newlineLength;
+            let cut = self.paragraph_cut(
+                p,
+                dw,
+                p.orig(laid_end),
+                width.unwrap_or(UNBOUNDED_WIDTH),
+                shown,
+            );
+            return Some(LastLineCut::Whole(cut));
+        }
+        let single_para = last_para_end <= para_end;
+        let (last_para_start, last_para_end) = if single_para {
+            (last_orig_start, para_end)
+        } else {
+            let start = (last_orig_start as usize..last_para_end as usize)
+                .rfind(|&i| is_para_sep(p.text[i]))
+                .map_or(last_orig_start, |i| i as u32 + 1);
+            (start, last_para_end)
+        };
         let t = &p.attributed;
         let format = &dw.format;
         let head = t.ellipsize == EllipsizeMode::Head;
-        // The leading margin the layout starts with (`textIndent`).
-        let shift = u32::from(dw.indents.first().is_some_and(|&(at, _)| at == 0));
-        // Character boundaries (UTF-16).
-        let mut bounds: Vec<u32> = Vec::with_capacity(t.text.len() + 1);
-        let mut at = 0u32;
-        for c in t.text.chars() {
-            bounds.push(at);
-            at += c.len_utf16() as u32;
-        }
-        bounds.push(at);
-        let chars = bounds.len() - 1;
+        // Preserve `textIndent` only when line `shown - 1` starts an indented paragraph.
+        let indent_obj = dw
+            .indents
+            .iter()
+            .find(|&&(at, _)| at == prefix_laid_end)
+            .map(|(_, obj)| obj);
+        let shift = u32::from(indent_obj.is_some());
+        let prefix_bounds = if single_para || !head {
+            cluster_bounds(
+                &p.text[last_orig_start as usize..para_end as usize],
+                last_orig_start,
+            )
+        } else {
+            Vec::new()
+        };
+        let suffix_bounds = if single_para {
+            Vec::new()
+        } else {
+            cluster_bounds(
+                &p.text[last_para_start as usize..last_para_end as usize],
+                last_para_start,
+            )
+        };
+        let (prefix_chars, suffix_chars) = if single_para {
+            let chars = prefix_bounds.len() - 1;
+            (chars, chars)
+        } else {
+            (
+                prefix_bounds.len().saturating_sub(1),
+                suffix_bounds.len() - 1,
+            )
+        };
         let style_at = |i: u32| {
             t.spans
                 .get(span_at(&t.spans, i))
                 .map_or_else(ResolvedTextStyle::default, |s| s.style)
         };
+        let is_attachment = |i: u32| t.attachments.iter().any(|a| a.index == i);
+        let cap = if single_para {
+            (para_end - last_orig_start) as usize
+        } else {
+            (para_end - last_orig_start + last_para_end - last_para_start) as usize
+        };
         let make = |keep: usize| {
-            let (mut pieces, ellipsis_at): (Vec<Piece>, u32) = if head {
-                (vec![(bounds[chars - keep], at, 1)], 0)
-            } else {
-                let front = keep.div_ceil(2);
-                let a = bounds[front];
+            let (pieces, ellipsis_at): (Vec<Piece>, u32) = if single_para {
+                if head {
+                    (
+                        vec![(prefix_bounds[prefix_chars - keep], para_end, 1 + shift)],
+                        shift,
+                    )
+                } else {
+                    let front = keep.div_ceil(2);
+                    let back = keep - front;
+                    let a = prefix_bounds[front] - last_orig_start;
+                    (
+                        vec![
+                            (last_orig_start, prefix_bounds[front], shift),
+                            (prefix_bounds[prefix_chars - back], para_end, shift + a + 1),
+                        ],
+                        shift + a,
+                    )
+                }
+            } else if head {
                 (
-                    vec![(0, a, 0), (bounds[chars - (keep - front)], at, a + 1)],
-                    a,
+                    vec![(suffix_bounds[suffix_chars - keep], last_para_end, 1 + shift)],
+                    shift,
+                )
+            } else {
+                let mut front = keep.div_ceil(2).min(prefix_chars);
+                let mut back = (keep - front).min(suffix_chars);
+                let rem = keep - front - back;
+                if front < prefix_chars {
+                    front += rem;
+                } else {
+                    back += rem;
+                }
+                let a = prefix_bounds[front] - last_orig_start;
+                (
+                    vec![
+                        (last_orig_start, prefix_bounds[front], shift),
+                        (
+                            suffix_bounds[suffix_chars - back],
+                            last_para_end,
+                            shift + a + 1,
+                        ),
+                    ],
+                    shift + a,
                 )
             };
-            // The margin stands in front of them, one unit.
-            for piece in &mut pieces {
-                piece.2 += shift;
-            }
-            let ellipsis_at = ellipsis_at + shift;
-            let mut text = Vec::with_capacity(keep * 2 + 1 + shift as usize);
+            let mut text = Vec::with_capacity(cap + 1 + shift as usize);
             if shift == 1 {
                 text.push(0xFFFC);
             }
@@ -3239,11 +4016,22 @@ impl DWriteTextEngine {
                 }
                 text.extend_from_slice(&p.text[s as usize..e as usize]);
             }
-            let first_cut = from_cut(&pieces, ellipsis_at);
-            let indents: Vec<(u32, IDWriteInlineObject)> = match shift {
-                1 => vec![(0, dw.indents[0].1.clone())],
-                _ => Vec::new(),
+            let first_cut = from_cut_from(&pieces, ellipsis_at, last_orig_start);
+            let ellipsis_style = if !is_attachment(first_cut) {
+                style_at(first_cut)
+            } else if let Some(i) = pieces
+                .iter()
+                .flat_map(|&(s, e, _)| s..e)
+                .find(|&i| !is_attachment(i))
+            {
+                style_at(i)
+            } else {
+                t.paragraph_strut_or_first()
             };
+            let ellipsis_box = self.span_box(0, 0, &ellipsis_style);
+            let indents: Vec<(u32, IDWriteInlineObject)> = indent_obj
+                .map(|obj| vec![(0, obj.clone())])
+                .unwrap_or_default();
             let placeholders: Vec<IDWriteInlineObject> = t
                 .attachments
                 .iter()
@@ -3255,16 +4043,18 @@ impl DWriteTextEngine {
                     .into()
                 })
                 .collect();
+            let ellipsis_shift = style_at(first_cut).baseline_shift.0;
             let layout = self.build(
                 t,
                 format,
                 &Block {
                     text: &text,
                     pieces: &pieces,
-                    ellipsis: Some((ellipsis_at, style_at(first_cut))),
+                    ellipsis: Some((ellipsis_at, ellipsis_style)),
                     placeholders: &placeholders,
                     indents: &indents,
                 },
+                dw.per_span_fallback,
             )?;
             // SAFETY: COM calls on a layout of this thread.
             let fits = unsafe {
@@ -3277,10 +4067,10 @@ impl DWriteTextEngine {
                     },
                     None::<&IDWriteInlineObject>,
                 );
-                let _ = layout.SetMaxWidth(width.max(0.0));
+                let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
                 let mut m = DWRITE_TEXT_METRICS::default();
                 let _ = layout.GetMetrics(&mut m);
-                m.widthIncludingTrailingWhitespace <= width
+                width.is_none_or(|w| m.widthIncludingTrailingWhitespace <= w)
             };
             Some((
                 Cut {
@@ -3289,20 +4079,34 @@ impl DWriteTextEngine {
                     indents,
                     pieces,
                     text,
+                    origin: last_orig_start,
+                    ellipsis: Some((ellipsis_at, ellipsis_shift)),
                 },
+                ellipsis_box,
                 fits,
             ))
         };
-        // The most characters that fit with the ellipsis.
-        let (mut lo, mut hi) = (0usize, chars.saturating_sub(1));
+        let max_keep = if single_para {
+            prefix_chars.saturating_sub(1)
+        } else if head {
+            suffix_chars
+        } else {
+            prefix_chars + suffix_chars
+        };
+        if width.is_none() {
+            return make(max_keep)
+                .map(|(cut, ellipsis_box, _)| LastLineCut::Last(cut, ellipsis_box));
+        }
+        // The most clusters that fit with the ellipsis.
+        let (mut lo, mut hi) = (0usize, max_keep);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
             match make(mid) {
-                Some((_, true)) => lo = mid,
+                Some((_, _, true)) => lo = mid,
                 _ => hi = mid - 1,
             }
         }
-        make(lo).map(|(cut, _)| cut)
+        make(lo).map(|(cut, ellipsis_box, _)| LastLineCut::Last(cut, ellipsis_box))
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
@@ -3315,6 +4119,108 @@ impl DWriteTextEngine {
         TextLayout(Arc::new(out))
     }
 
+    /// A copy of a single-direction chunk configured to stop at `max_lines`
+    /// while keeping `parent_max_lines` on `attributed` so single-line
+    /// `NO_WRAP` trimming matches the whole text rather than turning on for
+    /// a remaining-line budget of 1 inside a multi-line text.
+    fn capped_chunk(cp: &Prepared, max_lines: u32, parent_max_lines: u32) -> Prepared {
+        let mut attributed = (*cp.attributed).clone();
+        attributed.max_lines = parent_max_lines;
+        let ellipsis = parent_max_lines > 0 && attributed.ellipsize != EllipsizeMode::Clip;
+        Prepared {
+            text: cp.text.clone(),
+            indented: cp.indented.clone(),
+            rtl: cp.rtl,
+            paragraphs: cp.paragraphs,
+            ellipsis,
+            transient: PreparedTransient::new(),
+            pending_measure_width: Cell::new(None),
+            last_layout_key: Cell::new(None),
+            spans: cp.spans.clone(),
+            base: cp.base,
+            strut: cp.strut,
+            attachments: cp.attachments.clone(),
+            no_wrap: cp.no_wrap,
+            max_lines,
+            cut: false,
+            attributed: Box::new(attributed),
+            base_size: cp.base_size,
+            grown: None,
+            bidi: None,
+        }
+    }
+
+    fn lay_out_bidi(
+        &self,
+        p: &Prepared,
+        chunks: &[BidiChunk],
+        size: Size<Points>,
+        policy: ReleasePolicy,
+        from: (u32, f32),
+    ) -> WinLayout {
+        let mut out = WinLayout::default();
+        let mut remaining = if p.max_lines == 0 {
+            usize::MAX
+        } else {
+            p.max_lines as usize
+        };
+        let mut y = from.1;
+        for (k, chunk) in chunks.iter().enumerate() {
+            let is_last = k + 1 == chunks.len();
+            let cp = &chunk.prepared;
+            let needs_cap = if remaining == usize::MAX {
+                false
+            } else {
+                if !self.ensure_dwrite(cp) {
+                    out.attachments
+                        .resize(out.attachments.len() + cp.attachments.len(), None);
+                    continue;
+                }
+                let dwrite = cp.transient.dwrite.borrow();
+                let Some(dw) = dwrite.as_ref() else {
+                    out.attachments
+                        .resize(out.attachments.len() + cp.attachments.len(), None);
+                    continue;
+                };
+                let shown = self.configure_layout(cp, &dw.layout, Some(size.width.0));
+                // Non-final chunks end in a paragraph break, so DirectWrite
+                // appends a trailing empty line that belongs to the next chunk.
+                let real_lines = shown.saturating_sub(usize::from(!is_last));
+                real_lines > remaining || (real_lines == remaining && !is_last)
+            };
+            let chunk_from = (from.0 + chunk.start, y);
+            if needs_cap {
+                if matches!(policy, ReleasePolicy::Adaptive) {
+                    cp.transient.release();
+                }
+                let capped = Self::capped_chunk(cp, remaining as u32, p.max_lines);
+                let laid = self.lay_out(&capped, size, ReleasePolicy::Adaptive, chunk_from);
+                out.append(&laid);
+                out.attachments.resize(p.attachments.len(), None);
+                break;
+            }
+            let mut laid = self.lay_out(cp, size, policy, chunk_from);
+            if !is_last {
+                let Some(last) = laid.lines.pop() else {
+                    out.attachments
+                        .resize(out.attachments.len() + cp.attachments.len(), None);
+                    continue;
+                };
+                y = last.info.y.0;
+            }
+            let count = laid.lines.len();
+            out.append(&laid);
+            if remaining != usize::MAX {
+                remaining = remaining.saturating_sub(count);
+                if remaining == 0 {
+                    out.attachments.resize(p.attachments.len(), None);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// `p` laid out at `size`, its offsets and y starting from `from` (a
     /// grown text's pieces and tail start where those before them end).
     fn lay_out(
@@ -3324,6 +4230,9 @@ impl DWriteTextEngine {
         policy: ReleasePolicy,
         from: (u32, f32),
     ) -> WinLayout {
+        if let Some(chunks) = &p.bidi {
+            return self.lay_out_bidi(p, chunks, size, policy, from);
+        }
         if !self.ensure_dwrite(p) {
             return WinLayout::default();
         }
@@ -3334,12 +4243,13 @@ impl DWriteTextEngine {
             };
             let layout = &dw.layout;
             let shown = self.configure_layout(p, layout, Some(size.width.0));
-            let metrics: Vec<DWRITE_LINE_METRICS> = p.transient.lines.borrow()[..shown].to_vec();
+            let (total, metrics) = {
+                let lines = p.transient.lines.borrow();
+                (lines.len(), lines[..shown].to_vec())
+            };
             let cut = if p.cut {
-                metrics
-                    .first()
-                    .is_some_and(|l| l.isTrimmed.as_bool())
-                    .then(|| self.cut(p, dw, size.width.0))
+                needs_cut(&metrics, total)
+                    .then(|| self.cut_last(p, dw, &metrics, Some(size.width.0), true))
                     .flatten()
             } else if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
                 // DirectWrite (as Pango) only trims a line its paragraph goes
@@ -3348,49 +4258,21 @@ impl DWriteTextEngine {
                 let laid_end = metrics.iter().map(|l| l.length).sum::<u32>()
                     - metrics.last().map_or(0, |l| l.newlineLength);
                 self.paragraph_cut(p, dw, p.orig(laid_end), size.width.0, shown)
+                    .map(|c| LastLineCut::Whole(Some(c)))
             } else {
                 None
             };
-            let (drawn, mut recording, text) = match &cut {
-                Some(c) => (
-                    &c.layout,
-                    Self::record(&c.layout, &c.placeholders, &c.indents),
-                    &c.text[..],
-                ),
-                None => (
-                    layout,
-                    Self::record(layout, &dw.placeholders, &dw.indents),
-                    p.laid(),
-                ),
-            };
-            // The original offset of each offset of the drawn text (the same
-            // offsets when nothing stands in it). A cut has a text of its own,
-            // whose offsets are not the layout's.
-            let drawn_map: std::borrow::Cow<'_, [u32]> = match &cut {
-                Some(c) => offset_map(&c.pieces, c.text.len()).into(),
-                None if !p.indented.map.is_empty() => p.indented.map.as_slice().into(),
-                _ => (&[][..]).into(),
-            };
-            let drawn_orig = |laid: u32| drawn_map.get(laid as usize).copied().unwrap_or(laid);
-            // Where each line's trailing whitespace and line break start, in
-            // the drawn layout's text (a cut one has its own).
-            let mut ends = Vec::new();
-            line_metrics(drawn, &mut ends);
-            let mut at = 0;
-            let ends: Vec<(u32, u32)> = ends
-                .iter()
-                .map(|l| {
-                    at += l.length;
-                    (at - l.trailingWhitespaceLength, at - l.newlineLength)
-                })
-                .collect();
             // The lines stacked from their spans, and their ranges in the
             // original text.
             let mut tops = Vec::with_capacity(shown);
             let mut origins = Vec::with_capacity(shown);
             let mut y = from.1;
             let mut start = 0;
-            for l in &metrics {
+            let prefix_len = match &cut {
+                Some(LastLineCut::Last(..)) => shown - 1,
+                _ => shown,
+            };
+            for l in &metrics[..prefix_len] {
                 let end = start + l.length;
                 // The line's range in the original text: its layout offsets
                 // leave out the margins a cut may have removed.
@@ -3404,267 +4286,396 @@ impl DWriteTextEngine {
                 y += a + d;
                 start = end;
             }
-            let line_of = |dwrite_baseline: f32| {
-                ((dwrite_baseline - PITCH_BASELINE) / PITCH)
-                    .round()
-                    .max(0.0) as usize
-            };
-            // DirectWrite's character trimming on an unwrapped line can end
-            // right after a space ("Cache layer …"). Strip trailing whitespace
-            // before any trimming sign and close the gap in line alignment.
-            if cut.is_none() && recording.runs.iter().any(|r| r.sign) {
-                let align = match p.attributed.align {
-                    TextAlign::Auto if p.attributed.rtl || p.rtl => 1.0f32,
-                    TextAlign::Justify if p.rtl => 1.0,
-                    TextAlign::Auto | TextAlign::Left | TextAlign::Justify => 0.0,
-                    TextAlign::Center => 0.5,
-                    TextAlign::Right => 1.0,
-                };
-                for line_idx in 0..shown {
-                    if !recording
-                        .runs
-                        .iter()
-                        .any(|r| r.sign && line_of(r.y) == line_idx)
-                    {
-                        continue;
-                    }
-                    let last_attachment_index = recording
-                        .objects
-                        .iter()
-                        .filter_map(|&(n, _, oy)| {
-                            let a = p.attachments.get(n)?;
-                            (line_of(oy + a.height) == line_idx).then_some(a.index)
-                        })
-                        .max();
-                    let mut non_sign: Vec<usize> = recording
-                        .runs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, r)| {
-                            (!r.sign && line_of(r.y) == line_idx && !r.indices.is_empty())
-                                .then_some(i)
-                        })
-                        .collect();
-                    non_sign.sort_by_key(|&i| {
-                        recording.runs[i].indices.iter().copied().max().unwrap_or(0)
+            if let Some(LastLineCut::Last(c, ellipsis_box)) = &cut {
+                let (a, d) = Self::cut_line_box(p, &c.pieces, *ellipsis_box);
+                tops.push((0, c.text.len() as u32, y, a, d));
+                origins.push((c.origin + from.0, p.text.len() as u32 + from.0));
+            }
+            struct Pass<'a> {
+                layout: &'a IDWriteTextLayout,
+                placeholders: &'a [IDWriteInlineObject],
+                indents: &'a [(u32, IDWriteInlineObject)],
+                text: &'a [u16],
+                drawn_map: std::borrow::Cow<'a, [u32]>,
+                fixed_line: Option<usize>,
+                max_line: usize,
+                strip_trim_space: bool,
+                /// The cut's synthetic ellipsis offset and baseline shift.
+                ellipsis: Option<(u32, f32)>,
+            }
+            let mut passes: Vec<Pass<'_>> = Vec::with_capacity(2);
+            match &cut {
+                Some(LastLineCut::Whole(Some(c))) => {
+                    passes.push(Pass {
+                        layout: &c.layout,
+                        placeholders: &c.placeholders,
+                        indents: &c.indents,
+                        text: &c.text,
+                        drawn_map: offset_map_from(&c.pieces, c.text.len(), c.origin).into(),
+                        fixed_line: None,
+                        max_line: shown,
+                        strip_trim_space: false,
+                        ellipsis: c.ellipsis,
                     });
-                    let mut removed = 0.0f32;
-                    let mut cut_at: Option<u32> = None;
-                    for &run_idx in non_sign.iter().rev() {
-                        let raw = &mut recording.runs[run_idx];
-                        let mut keep = raw.indices.len();
-                        while keep > 0 {
-                            let idx = raw.indices[keep - 1];
-                            if last_attachment_index.is_some_and(|a| p.orig(idx) <= a) {
-                                break;
-                            }
-                            if !is_trim_space(text.get(idx as usize)) {
-                                break;
-                            }
-                            removed += raw.advances[keep - 1];
-                            cut_at = Some(idx);
-                            keep -= 1;
-                        }
-                        if keep < raw.indices.len() {
-                            raw.glyphs.truncate(keep);
-                            raw.advances.truncate(keep);
-                            raw.offsets.truncate(keep);
-                            raw.indices.truncate(keep);
-                        }
-                        if keep > 0 {
-                            break;
-                        }
-                    }
-                    if removed > 0.0 {
-                        let (non_sign_shift, sign_shift) = if p.rtl {
-                            (-removed * (1.0 - align), removed * align)
-                        } else {
-                            (removed * align, -removed * (1.0 - align))
-                        };
-                        for raw in &mut recording.runs {
-                            if line_of(raw.y) != line_idx {
-                                continue;
-                            }
-                            if raw.sign {
-                                raw.x += sign_shift;
-                                if let Some(at) = cut_at {
-                                    raw.indices.fill(at);
-                                }
-                            } else {
-                                raw.x += non_sign_shift;
-                            }
-                        }
-                        for &mut (n, ref mut ox, oy) in &mut recording.objects {
-                            if let Some(a) = p.attachments.get(n)
-                                && line_of(oy + a.height) == line_idx
-                            {
-                                *ox += non_sign_shift;
-                            }
-                        }
-                    }
                 }
-                recording.runs.retain(|r| !r.glyphs.is_empty());
+                Some(LastLineCut::Last(c, _)) => {
+                    if prefix_len > 0 {
+                        passes.push(Pass {
+                            layout,
+                            placeholders: &dw.placeholders,
+                            indents: &dw.indents,
+                            text: p.laid(),
+                            drawn_map: p.indented.map.as_slice().into(),
+                            fixed_line: None,
+                            max_line: prefix_len,
+                            strip_trim_space: true,
+                            ellipsis: None,
+                        });
+                    }
+                    passes.push(Pass {
+                        layout: &c.layout,
+                        placeholders: &c.placeholders,
+                        indents: &c.indents,
+                        text: &c.text,
+                        drawn_map: offset_map_from(&c.pieces, c.text.len(), c.origin).into(),
+                        fixed_line: Some(prefix_len),
+                        max_line: shown,
+                        strip_trim_space: false,
+                        ellipsis: c.ellipsis,
+                    });
+                }
+                None | Some(LastLineCut::Whole(None)) => {
+                    passes.push(Pass {
+                        layout,
+                        placeholders: &dw.placeholders,
+                        indents: &dw.indents,
+                        text: p.laid(),
+                        drawn_map: p.indented.map.as_slice().into(),
+                        fixed_line: None,
+                        max_line: shown,
+                        strip_trim_space: true,
+                        ellipsis: None,
+                    });
+                }
             }
-            // Runs by line, with the extent of their glyphs that are not
-            // trailing whitespace.
-            let has_vs_text = text.contains(&VS_TEXT);
-            let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
-            for mut raw in recording.runs {
-                let line = line_of(raw.y);
-                let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
-                    continue;
-                };
-                let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
-                if !raw.sign {
-                    // Line breaks have glyphs too, at the end in text order.
-                    let keep = raw
-                        .indices
-                        .iter()
-                        .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
-                        .map_or(0, |k| k + 1);
-                    if keep == 0 {
-                        continue;
-                    }
-                    raw.glyphs.truncate(keep);
-                    raw.advances.truncate(keep);
-                    raw.offsets.truncate(keep);
-                    raw.indices.truncate(keep);
-                }
-                let font = self.font_info(&raw.face, raw.size);
-                if font.color
-                    && has_vs_text
-                    && raw.indices.iter().any(|&idx| cluster_has_vs15(text, idx))
-                {
-                    // Even when a character has no glyph in a non-color symbol
-                    // font (or the caller explicitly named a color font),
-                    // `U+FE0E` suppresses COLR color layers for its cluster so
-                    // Direct2D draws the monochrome outline in the span color.
-                    let rtl = raw.bidi % 2 == 1;
-                    let n = raw.glyphs.len();
-                    let mut pen = 0.0f32;
-                    let mut i = 0;
-                    while i < n {
-                        let vs15 = cluster_has_vs15(text, raw.indices[i]);
-                        let mut j = i + 1;
-                        while j < n && cluster_has_vs15(text, raw.indices[j]) == vs15 {
-                            j += 1;
-                        }
-                        let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
-                        let mut sub_pen = 0.0f32;
-                        let mut ink: Option<(f32, f32)> = None;
-                        for (&w, &idx) in raw.advances[i..j].iter().zip(&raw.indices[i..j]) {
-                            let gx = if rtl {
-                                sub_x - sub_pen - w
-                            } else {
-                                sub_x + sub_pen
-                            };
-                            sub_pen += w;
-                            if raw.sign || idx < blank {
-                                ink = Some(
-                                    ink.map_or((gx, gx + w), |(a, b)| (a.min(gx), b.max(gx + w))),
-                                );
-                            }
-                        }
-                        pen += sub_pen;
-                        let layers = if vs15 {
-                            None
-                        } else {
-                            self.color_layers_slice(&raw, i..j)
-                        };
-                        let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
-                            raw.indices[i..j].into()
-                        } else {
-                            raw.indices[i..j]
-                                .iter()
-                                .map(|&idx| drawn_orig(idx) + from.0)
-                                .collect()
-                        };
-                        runs.push((
-                            line,
-                            Run {
-                                font: font.clone(),
-                                x: sub_x,
-                                baseline: top + ascent,
-                                bidi: raw.bidi,
-                                glyphs: raw.glyphs[i..j].into(),
-                                advances: raw.advances[i..j].into(),
-                                offsets: raw.offsets[i..j].into(),
-                                indices,
-                                layers,
-                                sign: raw.sign,
-                            },
-                            ink,
-                        ));
-                        i = j;
-                    }
-                    continue;
-                }
-                let layers = if font.color {
-                    self.color_layers_slice(&raw, 0..raw.glyphs.len())
-                } else {
-                    None
-                };
-                let ink = {
-                    let rtl = raw.bidi % 2 == 1;
-                    let mut pen = 0.0;
-                    let mut ink: Option<(f32, f32)> = None;
-                    for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
-                        let x = if rtl { raw.x - pen - w } else { raw.x + pen };
-                        pen += w;
-                        if raw.sign || i < blank {
-                            ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
-                        }
-                    }
-                    ink
-                };
-                let indices: Box<[u32]> = if drawn_map.is_empty() && from.0 == 0 {
-                    raw.indices.into()
-                } else {
-                    raw.indices
-                        .iter()
-                        .map(|&i| drawn_orig(i) + from.0)
-                        .collect()
-                };
-                runs.push((
-                    line,
-                    Run {
-                        font,
-                        x: raw.x,
-                        baseline: top + ascent,
-                        bidi: raw.bidi,
-                        glyphs: raw.glyphs.into(),
-                        advances: raw.advances.into(),
-                        offsets: raw.offsets.into(),
-                        indices,
-                        layers,
-                        sign: raw.sign,
-                    },
-                    ink,
-                ));
-            }
-            runs.sort_by_key(|(line, _, _)| *line);
+            let mut runs: Vec<(usize, Run, Ink)> = Vec::new();
             let mut out = WinLayout {
                 attachments: vec![None; p.attachments.len()],
                 ..WinLayout::default()
             };
             let mut objects = vec![None; p.attachments.len()];
-            for &(n, x, oy) in &recording.objects {
-                let Some(a) = p.attachments.get(n) else {
-                    continue;
+            let mut ends_buf = Vec::new();
+            for pass in &passes {
+                let mut recording = Self::record(pass.layout, pass.placeholders, pass.indents);
+                let drawn_orig =
+                    |laid: u32| pass.drawn_map.get(laid as usize).copied().unwrap_or(laid);
+                // Where each line's trailing whitespace and line break start, in
+                // the drawn layout's text (a cut one has its own).
+                ends_buf.clear();
+                line_metrics(pass.layout, &mut ends_buf);
+                let mut at = 0;
+                let ends: Vec<(u32, u32)> = ends_buf
+                    .iter()
+                    .map(|l| {
+                        at += l.length;
+                        (at - l.trailingWhitespaceLength, at - l.newlineLength)
+                    })
+                    .collect();
+                let line_of = |dwrite_baseline: f32| {
+                    pass.fixed_line.unwrap_or_else(|| {
+                        ((dwrite_baseline - PITCH_BASELINE) / PITCH)
+                            .round()
+                            .max(0.0) as usize
+                    })
                 };
-                // The placeholder stands on DirectWrite's baseline (its
-                // `GetMetrics`); the lines are stacked from their boxes.
-                let line = line_of(oy + a.height);
-                if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
-                    out.attachments[n] = Some((x, top + ascent - a.top));
-                    out.inline.push(Inline {
-                        index: a.index + from.0,
-                        x,
-                        width: a.width,
-                    });
-                    objects[n] = Some((line, x));
+                // DirectWrite's character trimming on an unwrapped line can end
+                // right after a space ("Cache layer …"). Strip trailing whitespace
+                // before any trimming sign and close the gap in line alignment.
+                if pass.strip_trim_space && recording.runs.iter().any(|r| r.sign) {
+                    let align = match p.attributed.align {
+                        TextAlign::Auto if p.attributed.rtl || p.rtl => 1.0f32,
+                        TextAlign::Justify if p.rtl => 1.0,
+                        TextAlign::Auto | TextAlign::Left | TextAlign::Justify => 0.0,
+                        TextAlign::Center => 0.5,
+                        TextAlign::Right => 1.0,
+                    };
+                    for line_idx in 0..pass.max_line {
+                        if !recording
+                            .runs
+                            .iter()
+                            .any(|r| r.sign && line_of(r.y) == line_idx)
+                        {
+                            continue;
+                        }
+                        let last_attachment_index = recording
+                            .objects
+                            .iter()
+                            .filter_map(|&(n, _, oy)| {
+                                let a = p.attachments.get(n)?;
+                                (line_of(oy + a.height) == line_idx).then_some(a.index)
+                            })
+                            .max();
+                        let mut non_sign: Vec<usize> = recording
+                            .runs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, r)| {
+                                (!r.sign && line_of(r.y) == line_idx && !r.indices.is_empty())
+                                    .then_some(i)
+                            })
+                            .collect();
+                        non_sign.sort_by_key(|&i| {
+                            recording.runs[i].indices.iter().copied().max().unwrap_or(0)
+                        });
+                        let mut removed = 0.0f32;
+                        let mut cut_at: Option<u32> = None;
+                        for &run_idx in non_sign.iter().rev() {
+                            let raw = &mut recording.runs[run_idx];
+                            let mut keep = raw.indices.len();
+                            while keep > 0 {
+                                let idx = raw.indices[keep - 1];
+                                if last_attachment_index.is_some_and(|a| p.orig(idx) <= a) {
+                                    break;
+                                }
+                                if !is_trim_space(pass.text.get(idx as usize)) {
+                                    break;
+                                }
+                                removed += raw.advances[keep - 1];
+                                cut_at = Some(idx);
+                                keep -= 1;
+                            }
+                            if keep < raw.indices.len() {
+                                raw.glyphs.truncate(keep);
+                                raw.advances.truncate(keep);
+                                raw.offsets.truncate(keep);
+                                raw.indices.truncate(keep);
+                            }
+                            if keep > 0 {
+                                break;
+                            }
+                        }
+                        if removed > 0.0 {
+                            let (non_sign_shift, sign_shift) = if p.rtl {
+                                (-removed * (1.0 - align), removed * align)
+                            } else {
+                                (removed * align, -removed * (1.0 - align))
+                            };
+                            for raw in &mut recording.runs {
+                                if line_of(raw.y) != line_idx {
+                                    continue;
+                                }
+                                if raw.sign {
+                                    raw.x += sign_shift;
+                                    if let Some(at) = cut_at {
+                                        raw.indices.fill(at);
+                                    }
+                                } else {
+                                    raw.x += non_sign_shift;
+                                }
+                            }
+                            for &mut (n, ref mut ox, oy) in &mut recording.objects {
+                                if let Some(a) = p.attachments.get(n)
+                                    && line_of(oy + a.height) == line_idx
+                                {
+                                    *ox += non_sign_shift;
+                                }
+                            }
+                        }
+                    }
+                    recording.runs.retain(|r| !r.glyphs.is_empty());
+                }
+                // Runs by line, with the extent of their glyphs that are not
+                // trailing whitespace.
+                let has_vs_text = pass.text.contains(&VS_TEXT);
+                let has_shift = p.spans.iter().any(|s| s.baseline_shift != 0.0);
+                for mut raw in recording.runs {
+                    let line = line_of(raw.y);
+                    if line >= pass.max_line {
+                        continue;
+                    }
+                    let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
+                        continue;
+                    };
+                    let end_idx = if pass.fixed_line.is_some() { 0 } else { line };
+                    let (blank, newline) =
+                        ends.get(end_idx).copied().unwrap_or((u32::MAX, u32::MAX));
+                    if !raw.sign {
+                        // Line breaks have glyphs too, at the end in text order.
+                        let keep = raw
+                            .indices
+                            .iter()
+                            .rposition(|&i| i < newline && !is_break(pass.text.get(i as usize)))
+                            .map_or(0, |k| k + 1);
+                        if keep == 0 {
+                            continue;
+                        }
+                        raw.glyphs.truncate(keep);
+                        raw.advances.truncate(keep);
+                        raw.offsets.truncate(keep);
+                        raw.indices.truncate(keep);
+                    }
+                    let font = self.font_info(&raw.face, raw.size);
+                    let shift_at = |laid_idx: u32| {
+                        if !has_shift || raw.sign {
+                            return 0.0;
+                        }
+                        if let Some((at, shift)) = pass.ellipsis
+                            && laid_idx == at
+                        {
+                            return shift;
+                        }
+                        span_shift(&p.spans, drawn_orig(laid_idx))
+                    };
+                    let split_vs15 = font.color
+                        && has_vs_text
+                        && raw
+                            .indices
+                            .iter()
+                            .any(|&idx| cluster_has_vs15(pass.text, idx));
+                    let first_shift = raw.indices.first().map_or(0.0, |&idx| shift_at(idx));
+                    let needs_shift_split = has_shift
+                        && !raw.sign
+                        && raw
+                            .indices
+                            .iter()
+                            .skip(1)
+                            .any(|&idx| shift_at(idx).to_bits() != first_shift.to_bits());
+                    if split_vs15 || needs_shift_split {
+                        // Split runs when either `U+FE0E` suppresses COLR color
+                        // layers for a cluster or adjacent spans carry different
+                        // `baseline_shift` values.
+                        let rtl = raw.bidi % 2 == 1;
+                        let n = raw.glyphs.len();
+                        let mut pen = 0.0f32;
+                        let mut i = 0;
+                        while i < n {
+                            let vs15 = split_vs15 && cluster_has_vs15(pass.text, raw.indices[i]);
+                            let shift = shift_at(raw.indices[i]);
+                            let mut j = i + 1;
+                            while j < n
+                                && (split_vs15 && cluster_has_vs15(pass.text, raw.indices[j]))
+                                    == vs15
+                                && shift_at(raw.indices[j]).to_bits() == shift.to_bits()
+                            {
+                                j += 1;
+                            }
+                            let sub_x = if rtl { raw.x - pen } else { raw.x + pen };
+                            let mut sub_pen = 0.0f32;
+                            let mut ink: Option<(f32, f32)> = None;
+                            for (&w, &idx) in raw.advances[i..j].iter().zip(&raw.indices[i..j]) {
+                                let gx = if rtl {
+                                    sub_x - sub_pen - w
+                                } else {
+                                    sub_x + sub_pen
+                                };
+                                sub_pen += w;
+                                if raw.sign || idx < blank {
+                                    ink =
+                                        Some(ink.map_or((gx, gx + w), |(a, b)| {
+                                            (a.min(gx), b.max(gx + w))
+                                        }));
+                                }
+                            }
+                            pen += sub_pen;
+                            let layers = if font.color && !vs15 {
+                                self.color_layers_slice(&raw, i..j)
+                            } else {
+                                None
+                            };
+                            let indices: Box<[u32]> = if pass.drawn_map.is_empty() && from.0 == 0 {
+                                raw.indices[i..j].into()
+                            } else {
+                                raw.indices[i..j]
+                                    .iter()
+                                    .map(|&idx| drawn_orig(idx) + from.0)
+                                    .collect()
+                            };
+                            runs.push((
+                                line,
+                                Run {
+                                    font: font.clone(),
+                                    x: sub_x,
+                                    baseline: top + ascent - shift,
+                                    bidi: raw.bidi,
+                                    glyphs: raw.glyphs[i..j].into(),
+                                    advances: raw.advances[i..j].into(),
+                                    offsets: raw.offsets[i..j].into(),
+                                    indices,
+                                    layers,
+                                    sign: raw.sign,
+                                },
+                                ink,
+                            ));
+                            i = j;
+                        }
+                        continue;
+                    }
+                    let layers = if font.color {
+                        self.color_layers_slice(&raw, 0..raw.glyphs.len())
+                    } else {
+                        None
+                    };
+                    let ink = {
+                        let rtl = raw.bidi % 2 == 1;
+                        let mut pen = 0.0;
+                        let mut ink: Option<(f32, f32)> = None;
+                        for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
+                            let x = if rtl { raw.x - pen - w } else { raw.x + pen };
+                            pen += w;
+                            if raw.sign || i < blank {
+                                ink =
+                                    Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
+                            }
+                        }
+                        ink
+                    };
+                    let indices: Box<[u32]> = if pass.drawn_map.is_empty() && from.0 == 0 {
+                        raw.indices.into()
+                    } else {
+                        raw.indices
+                            .iter()
+                            .map(|&i| drawn_orig(i) + from.0)
+                            .collect()
+                    };
+                    runs.push((
+                        line,
+                        Run {
+                            font,
+                            x: raw.x,
+                            baseline: top + ascent - first_shift,
+                            bidi: raw.bidi,
+                            glyphs: raw.glyphs.into(),
+                            advances: raw.advances.into(),
+                            offsets: raw.offsets.into(),
+                            indices,
+                            layers,
+                            sign: raw.sign,
+                        },
+                        ink,
+                    ));
+                }
+                for &(n, x, oy) in &recording.objects {
+                    let Some(a) = p.attachments.get(n) else {
+                        continue;
+                    };
+                    // The placeholder stands on DirectWrite's baseline (its
+                    // `GetMetrics`); the lines are stacked from their boxes.
+                    let line = line_of(oy + a.height);
+                    if line >= pass.max_line {
+                        continue;
+                    }
+                    if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
+                        out.attachments[n] = Some((x, top + ascent - a.top));
+                        out.inline.push(Inline {
+                            index: a.index + from.0,
+                            x,
+                            width: a.width,
+                        });
+                        objects[n] = Some((line, x));
+                    }
                 }
             }
+            runs.sort_by_key(|(line, _, _)| *line);
             let mut runs = runs.into_iter().peekable();
             for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
                 tops.iter().zip(&origins).enumerate()
@@ -3674,6 +4685,11 @@ impl DWriteTextEngine {
                 let mut right = f32::NEG_INFINITY;
                 let mut em = 0.0f32;
                 let mut cap_x = None;
+                let mut min_stop = u32::MAX;
+                let mut max_stop = 0u32;
+                let mut has_stop = false;
+                let mut ink_top = top;
+                let mut ink_bottom = top + ascent + descent;
                 while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
                     if let Some((a, b)) = ink {
                         left = left.min(a);
@@ -3683,28 +4699,64 @@ impl DWriteTextEngine {
                         em = run.font.size;
                         cap_x = Some(run.font.cap_x);
                     }
+                    if !run.sign {
+                        for &idx in run.indices.iter() {
+                            min_stop = min_stop.min(idx);
+                            max_stop = max_stop.max(idx);
+                            has_stop = true;
+                        }
+                    }
+                    let (ext_a, ext_d) = run.font.extents;
+                    let (mut max_up, mut max_down) = (0.0f32, 0.0f32);
+                    for offset in run.offsets.iter() {
+                        if offset.ascenderOffset > 0.0 {
+                            max_up = max_up.max(offset.ascenderOffset);
+                        } else if offset.ascenderOffset < 0.0 {
+                            max_down = max_down.max(-offset.ascenderOffset);
+                        }
+                    }
+                    ink_top = ink_top.min(run.baseline - ext_a - max_up);
+                    ink_bottom = ink_bottom.max(run.baseline + ext_d + max_down);
+                    if run.layers.is_some() {
+                        ink_top = ink_top.min(run.baseline - 2.0 * run.font.size);
+                        ink_bottom = ink_bottom.max(run.baseline + 2.0 * run.font.size);
+                    }
                     out.runs.push(Arc::new(run));
                 }
                 for (i, o) in objects.iter().enumerate() {
                     if let Some((line, x)) = o
                         && *line == k
+                        && let Some(a) = p.attachments.get(i)
                     {
-                        let w = p.attachments.get(i).map_or(0.0, |a| a.width);
+                        let idx = a.index + from.0;
+                        min_stop = min_stop.min(idx);
+                        max_stop = max_stop.max(idx);
+                        has_stop = true;
                         left = left.min(*x);
-                        right = right.max(*x + w);
+                        right = right.max(*x + a.width);
                     }
                 }
                 if left > right {
+                    let hit_layout = match &cut {
+                        Some(LastLineCut::Whole(Some(c))) => &c.layout,
+                        Some(LastLineCut::Last(c, _)) if k + 1 == shown => &c.layout,
+                        _ => layout,
+                    };
                     let (mut px, mut py) = (0.0, 0.0);
                     let mut m = DWRITE_HIT_TEST_METRICS::default();
                     // SAFETY: a COM call with local out values.
                     let _ = unsafe {
-                        layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
+                        hit_layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
                     };
                     (left, right) = (px, px);
                 }
                 let (cap_height, x_height) =
                     cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
+                let stop_range = if has_stop {
+                    min_stop..max_stop.saturating_add(1)
+                } else {
+                    0..0
+                };
                 out.lines.push(Line {
                     info: TextLine {
                         text: String::new(),
@@ -3720,6 +4772,9 @@ impl DWriteTextEngine {
                         x_height: Points(x_height),
                     },
                     runs: first..out.runs.len(),
+                    stop_range,
+                    ink_y: (ink_top, ink_bottom),
+                    max_em: em,
                 });
             }
             out
@@ -3780,10 +4835,53 @@ impl DWriteTextEngine {
         alignments: &nsh_core::AttachmentAlignments,
         indent: Option<Points>,
     ) -> Prepared {
+        self.prepare_single(t, alignments, 0, indent)
+    }
+
+    /// Like [`Self::prepare_alone`], resolving attachment alignments at
+    /// `alignment_base + a.index` so sliced bidi chunks preserve
+    /// `AttachmentAlignments::shift`.
+    fn prepare_single(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        alignment_base: u32,
+        indent: Option<Points>,
+    ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
-        let rtl = t
-            .writing_direction
-            .unwrap_or_else(|| first_strong(&t.text).unwrap_or(t.rtl));
+        let (rtl, bidi) = match t.writing_direction {
+            Some(rtl) => (rtl, None),
+            None => {
+                let chunks = direction_chunks(&text, t.rtl);
+                if chunks.len() <= 1 {
+                    (chunks.first().map_or(t.rtl, |c| c.2), None)
+                } else {
+                    let first_rtl = chunks[0].2;
+                    let chunks = chunks
+                        .into_iter()
+                        .map(|(start, end, chunk_rtl)| {
+                            let (chunk_text, _) =
+                                slice_text(t, &text, alignments, Some(chunk_rtl), (start, end));
+                            let chunk_text = AttributedText {
+                                max_lines: 0,
+                                ..chunk_text
+                            };
+                            BidiChunk {
+                                start,
+                                rtl: chunk_rtl,
+                                prepared: self.prepare_single(
+                                    &chunk_text,
+                                    alignments,
+                                    alignment_base + start,
+                                    indent,
+                                ),
+                            }
+                        })
+                        .collect();
+                    (first_rtl, Some(chunks))
+                }
+            }
+        };
         let spans: Vec<SpanBox> = t
             .spans
             .iter()
@@ -3796,6 +4894,7 @@ impl DWriteTextEngine {
                     ascent: m.ascent * size,
                     descent: m.descent * size,
                     line_height: s.style.line_height.0,
+                    baseline_shift: s.style.baseline_shift.0,
                 }
             })
             .collect();
@@ -3817,17 +4916,15 @@ impl DWriteTextEngine {
         // which DirectWrite breaks and justifies the first line within.
         let indent = indent.map_or(0.0, |indent| indent.0);
         let margin = indent > 0.0 && !text.is_empty();
-        let indented = if margin {
+        let indented = if margin && bidi.is_none() {
             indented(&text, indent)
         } else {
             Indented::plain(len)
         };
         let paragraphs = t.text.contains(['\n', '\r', '\u{2029}']);
         let ellipsis = t.max_lines > 0 && t.ellipsize != EllipsizeMode::Clip;
-        let cut = matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
-            && t.max_lines > 0
-            && (t.max_lines == 1 || t.no_wrap)
-            && !paragraphs;
+        let cut =
+            matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle) && t.max_lines > 0;
         self.sweep_hot_reflow();
         Prepared {
             text,
@@ -3845,7 +4942,11 @@ impl DWriteTextEngine {
                 .attachments
                 .iter()
                 .map(|a| {
-                    let font = if alignments.get(a.index) == nsh_core::VerticalAlign::Baseline {
+                    let orig = nsh_core::TextAttachment {
+                        index: a.index + alignment_base,
+                        ..*a
+                    };
+                    let font = if alignments.get(orig.index) == nsh_core::VerticalAlign::Baseline {
                         nsh_core::FontExtent::default()
                     } else {
                         let style = t
@@ -3859,12 +4960,12 @@ impl DWriteTextEngine {
                             Points(m.x * size),
                         )
                     };
-                    let (up, down) = alignments.extent(a, font);
+                    let (up, down) = alignments.extent(&orig, font);
                     AttachmentBox {
                         index: a.index,
                         width: a.width.0,
                         height: a.height.0,
-                        top: alignments.ascent(a, font).0,
+                        top: alignments.ascent(&orig, font).0,
                         up: up.0,
                         down: down.0,
                     }
@@ -3876,7 +4977,75 @@ impl DWriteTextEngine {
             attributed: Box::new(t.clone()),
             base_size: root_strut.font_size.0,
             grown: None,
+            bidi,
         }
+    }
+
+    fn measure_bidi(
+        &self,
+        p: &Prepared,
+        chunks: &[BidiChunk],
+        max_width: Option<f32>,
+        mut height: f32,
+        mut width_acc: grown::PiecesWidth,
+    ) -> Size<Points> {
+        let mut remaining = if p.max_lines == 0 {
+            usize::MAX
+        } else {
+            p.max_lines as usize
+        };
+        for (k, chunk) in chunks.iter().enumerate() {
+            let is_last = k + 1 == chunks.len();
+            let cp = &chunk.prepared;
+            cp.pending_measure_width.set(max_width.map(width_bits));
+            if !self.ensure_dwrite(cp) {
+                continue;
+            }
+            let measured = {
+                let dwrite = cp.transient.dwrite.borrow();
+                let Some(dw) = dwrite.as_ref() else {
+                    continue;
+                };
+                let shown = self.configure_layout(cp, &dw.layout, max_width);
+                let real_lines = shown.saturating_sub(usize::from(!is_last));
+                if real_lines > remaining || (real_lines == remaining && !is_last) {
+                    None
+                } else {
+                    let lines = cp.transient.lines.borrow();
+                    for h in Self::line_heights(cp, &lines[..real_lines]) {
+                        height += h;
+                    }
+                    let m = Self::metrics(&dw.layout);
+                    Some((
+                        real_lines,
+                        (m.left, m.left + m.widthIncludingTrailingWhitespace),
+                        m.widthIncludingTrailingWhitespace,
+                    ))
+                }
+            };
+            if let Some((real_lines, extent, w)) = measured {
+                width_acc.push(chunk.rtl, extent, w);
+                if remaining != usize::MAX {
+                    remaining -= real_lines;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            } else {
+                let capped = Self::capped_chunk(cp, remaining as u32, p.max_lines);
+                let size = self.measure_exact(&capped, max_width.map(Points));
+                height += size.height.0;
+                width_acc.push_width(size.width.0);
+                break;
+            }
+        }
+        let mut width = width_acc.finish();
+        if let Some(max) = max_width
+            && !p.no_wrap
+        {
+            width = width.min(max.max(0.0));
+        }
+        Size::new(Points(width), Points(height))
     }
 
     fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -3888,6 +5057,9 @@ impl DWriteTextEngine {
             .grown
             .as_ref()
             .map(|grown| self.measure_pieces(grown, max_width, &mut height));
+        if let Some(chunks) = &p.bidi {
+            return self.measure_bidi(p, chunks, max_width, height, pieces.unwrap_or_default());
+        }
         if !self.ensure_dwrite(p) {
             return Size::new(px(0.0), px(0.0));
         }
@@ -3897,28 +5069,63 @@ impl DWriteTextEngine {
         };
         let layout = &dw.layout;
         let shown = self.configure_layout(p, layout, max_width);
-        let total = {
+        let (total, last_cut) = {
             let lines = p.transient.lines.borrow();
-            for h in Self::line_heights(p, &lines[..shown]) {
-                height += h;
-            }
-            lines.len()
-        };
-        let mut width = if shown < total {
-            let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
-                dw.ellipsis_width
+            let shown_metrics = &lines[..shown];
+            let total = lines.len();
+            let last_cut = if p.cut && needs_cut(shown_metrics, total) {
+                self.cut_last(p, dw, shown_metrics, max_width, false)
             } else {
-                0.0
+                None
             };
-            Self::lines_width(p, layout, shown, extra)
-        } else {
-            let m = Self::metrics(layout);
-            // DirectWrite's width spans all lines, trailing whitespace as aligned.
-            match pieces {
-                Some((left, right)) => {
-                    right.max(m.left + m.widthIncludingTrailingWhitespace) - left.min(m.left)
+            match &last_cut {
+                Some(LastLineCut::Last(cut, ellipsis_box)) => {
+                    for h in Self::line_heights(p, &shown_metrics[..shown - 1]) {
+                        height += h;
+                    }
+                    let (a, d) = Self::cut_line_box(p, &cut.pieces, *ellipsis_box);
+                    height += a + d;
                 }
-                None => m.widthIncludingTrailingWhitespace,
+                _ => {
+                    for h in Self::line_heights(p, shown_metrics) {
+                        height += h;
+                    }
+                }
+            }
+            (total, last_cut)
+        };
+        let mut width = match &last_cut {
+            Some(LastLineCut::Last(cut, _)) => {
+                let prefix = if shown > 1 {
+                    Self::lines_width(p, layout, shown - 1, 0.0)
+                } else {
+                    0.0
+                };
+                prefix.max(Self::metrics(&cut.layout).widthIncludingTrailingWhitespace)
+            }
+            Some(LastLineCut::Whole(_)) => Self::lines_width(p, layout, shown, dw.ellipsis_width),
+            None if shown < total => {
+                let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                    dw.ellipsis_width
+                } else {
+                    0.0
+                };
+                Self::lines_width(p, layout, shown, extra)
+            }
+            None => {
+                let m = Self::metrics(layout);
+                // DirectWrite's width spans all lines, trailing whitespace as aligned.
+                match pieces {
+                    Some(mut acc) => {
+                        acc.push(
+                            p.rtl,
+                            (m.left, m.left + m.widthIncludingTrailingWhitespace),
+                            m.widthIncludingTrailingWhitespace,
+                        );
+                        acc.finish()
+                    }
+                    None => m.widthIncludingTrailingWhitespace,
+                }
             }
         };
         if let Some(max) = max_width
@@ -3934,7 +5141,8 @@ impl TextEngine for DWriteTextEngine {
     type Prepared = Prepared;
 
     fn supports_input_font_features(&self) -> bool {
-        // Native RichEdit inputs do not apply explicit OpenType features.
+        // Native RichEdit inputs do not apply explicit OpenType features or
+        // variable font axes.
         false
     }
 
@@ -4046,6 +5254,20 @@ impl TextEngine for DWriteTextEngine {
         self.fonts.borrow_mut().clear();
         Ok(())
     }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        let Some(path) = resolve() else {
+            return Ok(false);
+        };
+        if add_font_file(&path)? {
+            self.fonts.borrow_mut().clear();
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 // --- Drawing --------------------------------------------------------------------------------
@@ -4065,6 +5287,12 @@ pub(crate) struct DrawnText {
     pub(crate) area_range: Cell<Option<(u32, u32)>>,
     /// The text shadow's effect, cached for the recording's settings.
     shadow: RefCell<Option<CachedShadow>>,
+    /// Cached `paint_overflow` keyed by `(frame.width.to_bits(), frame.height.to_bits())`
+    /// so repeated draw and damage queries stay O(1).
+    overflow: Cell<Option<((u32, u32), TextOverflow)>>,
+    /// Cached vertical reach `(above, below)` of underline / strikethrough
+    /// decorations relative to a line's baseline, for vertical line culling.
+    decoration_reach: Cell<Option<(f32, f32)>>,
 }
 
 struct CachedShadow {
@@ -4110,6 +5338,8 @@ pub(crate) fn set(
         selection,
         area_range: Cell::new(area_range),
         shadow: RefCell::new(None),
+        overflow: Cell::new(None),
+        decoration_reach: Cell::new(None),
     });
     if was != text.is_selectable() {
         // The I-beam.
@@ -4146,6 +5376,7 @@ thread_local! {
 /// updated ClearType, font-smoothing, or monitor settings.
 pub(crate) fn invalidate_rendering_params() {
     let _ = RENDERING_PARAMS.try_with(|m| m.borrow_mut().clear());
+    let _ = LIGHT_TEXT_PARAMS.try_with(|m| m.borrow_mut().clear());
     let _ = RENDERING_PARAMS_GENERATION.try_with(|g| g.set(g.get() + 1));
 }
 
@@ -4288,6 +5519,99 @@ struct Resources {
     brush: ID2D1SolidColorBrush,
 }
 
+/// How much of NSH's extra gamma (above the system's) and of the enhanced
+/// contrast text of `color` keeps. Windows itself draws light text on a
+/// dark background with more ink than dark text on light (about +15%
+/// grayscale, +20% ClearType at the system gamma of 1.8); NSH's gamma floor
+/// of 2.0 adds more on top, so light text on a dark background (a
+/// terminal's) looks bold next to other Windows apps. The extra eases off
+/// as the color gets light and is gone at 75% luminance, the light-on-dark
+/// factor Windows Terminal applies to enhanced contrast; the system gamma
+/// itself is kept, so light text stays as heavy as native apps draw it.
+fn light_text_contrast_scale(r: f32, g: f32, b: f32) -> f32 {
+    let luminance = 0.30 * r + 0.59 * g + 0.11 * b;
+    (4.0 * (0.75 - luminance)).clamp(0.0, 1.0)
+}
+
+thread_local! {
+    /// `params` with the gamma and enhanced contrast eased for light text, per
+    /// `(params, quantized scale)`; cleared with the rendering params.
+    static LIGHT_TEXT_PARAMS: RefCell<FxHashMap<(usize, u8), IDWriteRenderingParams>> =
+        RefCell::new(FxHashMap::default());
+}
+
+fn light_text_params(params: &IDWriteRenderingParams, level: u8) -> Option<IDWriteRenderingParams> {
+    let key = (params.as_raw() as usize, level);
+    if let Some(p) = LIGHT_TEXT_PARAMS.with_borrow(|m| m.get(&key).cloned()) {
+        return Some(p);
+    }
+    let scale = level as f32 / 8.0;
+    // SAFETY: COM calls on the live factory and params.
+    let custom: IDWriteRenderingParams = unsafe {
+        let contrast = params.GetEnhancedContrast() * scale;
+        let grayscale = params
+            .cast::<IDWriteRenderingParams1>()
+            .map_or(params.GetEnhancedContrast(), |p1| {
+                p1.GetGrayscaleEnhancedContrast()
+            })
+            * scale;
+        let grid_fit = params
+            .cast::<IDWriteRenderingParams2>()
+            .map_or(DWRITE_GRID_FIT_MODE_DEFAULT, |p2| p2.GetGridFitMode());
+        crate::gfx::dwrite()
+            .CreateCustomRenderingParams(
+                eased_gamma(params.GetGamma(), system_gamma(), scale),
+                contrast,
+                grayscale,
+                params.GetClearTypeLevel(),
+                params.GetPixelGeometry(),
+                params.GetRenderingMode(),
+                grid_fit,
+            )
+            .ok()?
+            .into()
+    };
+    LIGHT_TEXT_PARAMS.with_borrow_mut(|m| {
+        m.insert(key, custom.clone());
+    });
+    Some(custom)
+}
+
+/// The display gamma Windows itself renders text with (1.8 unless tuned).
+fn system_gamma() -> f32 {
+    // SAFETY: a COM call on the live free-threaded factory.
+    unsafe { crate::gfx::dwrite().CreateRenderingParams() }.map_or(1.8, |p| unsafe { p.GetGamma() })
+}
+
+/// `gamma` with `1 - scale` of its excess over the system's `system` taken
+/// off; never below the system gamma.
+fn eased_gamma(gamma: f32, system: f32, scale: f32) -> f32 {
+    system.min(gamma) + (gamma - system).max(0.0) * scale
+}
+
+/// Runs `draw` with `dc`'s text rendering params eased for text of
+/// `color` (see [`light_text_contrast_scale`]), then restores them.
+pub(crate) fn with_text_color<R>(
+    dc: &ID2D1DeviceContext,
+    color: &windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    draw: impl FnOnce() -> R,
+) -> R {
+    let level = (light_text_contrast_scale(color.r, color.g, color.b) * 8.0).round() as u8;
+    if level >= 8 {
+        return draw();
+    }
+    // SAFETY: a COM call on the live context.
+    let current = unsafe { dc.GetTextRenderingParams() }.ok();
+    let Some(eased) = current.as_ref().and_then(|p| light_text_params(p, level)) else {
+        return draw();
+    };
+    // SAFETY: COM calls on the live context and params.
+    unsafe { dc.SetTextRenderingParams(&eased) };
+    let r = draw();
+    unsafe { dc.SetTextRenderingParams(current.as_ref()) };
+    r
+}
+
 thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
 }
@@ -4352,10 +5676,84 @@ fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
     }
 }
 
+/// Local vertical intervals (view coordinates, points) covered by the current
+/// visible window/clip and any partial-frame damage rects.
+struct YClip {
+    spans: [(f32, f32); 8],
+    len: usize,
+}
+
+impl YClip {
+    /// Computes local vertical intervals for `cx` when the current transform
+    /// is axis-aligned and the pass is bounded by a window. Returns `None`
+    /// during offscreen recordings or rotated/skewed transforms (draw all).
+    fn from_cx(cx: &DrawCx<'_>) -> Option<Self> {
+        let visible = cx.visible_window_bounds()?;
+        if !visible.top.is_finite() || !visible.bottom.is_finite() {
+            return None;
+        }
+        if !cx.transform.is_affine() {
+            return None;
+        }
+        let t = cx.transform.to_3x2();
+        if t.M12.abs() > 1e-5 || t.M21.abs() > 1e-5 || t.M22.abs() <= 1e-5 {
+            return None;
+        }
+        let map_y = |w0: f32, w1: f32| {
+            let a = (w0 - t.M32) / t.M22;
+            let b = (w1 - t.M32) / t.M22;
+            (a.min(b), a.max(b))
+        };
+        let mut spans = [(0.0f32, 0.0f32); 8];
+        let mut len = 0usize;
+        if let Some(damage) = cx.damage_rects() {
+            if damage.len() <= spans.len() {
+                for d in damage {
+                    let top = d.top.max(visible.top);
+                    let bottom = d.bottom.min(visible.bottom);
+                    if top < bottom {
+                        spans[len] = map_y(top, bottom);
+                        len += 1;
+                    }
+                }
+            } else {
+                let mut min_top = f32::INFINITY;
+                let mut max_bottom = f32::NEG_INFINITY;
+                for d in damage {
+                    let top = d.top.max(visible.top);
+                    let bottom = d.bottom.min(visible.bottom);
+                    if top < bottom {
+                        min_top = min_top.min(top);
+                        max_bottom = max_bottom.max(bottom);
+                    }
+                }
+                if min_top < max_bottom {
+                    spans[0] = map_y(min_top, max_bottom);
+                    len = 1;
+                }
+            }
+        } else if visible.top < visible.bottom {
+            spans[0] = map_y(visible.top, visible.bottom);
+            len = 1;
+        }
+        Some(Self { spans, len })
+    }
+
+    fn intersects(&self, top: f32, bottom: f32) -> bool {
+        self.spans[..self.len]
+            .iter()
+            .any(|&(y0, y1)| bottom >= y0 && top <= y1)
+    }
+}
+
 /// Draws glyph runs and decorations into one context.
 struct Painter<'a> {
     dc: &'a ID2D1DeviceContext,
     brush: &'a ID2D1SolidColorBrush,
+    /// `backgroundClip: "text"`: the view's background brush. A painter
+    /// with one paints only that background, inside the glyphs, and leaves
+    /// their colors and decorations to the text's own pass.
+    fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
     /// Context world transform, to snap glyph baselines and decorations to
     /// device pixels under axis-aligned transforms.
@@ -4421,7 +5819,7 @@ impl Painter<'_> {
         y: f32,
         color: Color,
     ) {
-        if glyphs.is_empty() || color.is_transparent() {
+        if glyphs.is_empty() || (self.fill.is_none() && color.is_transparent()) {
             return;
         }
         let run = DWRITE_GLYPH_RUN {
@@ -4436,10 +5834,25 @@ impl Painter<'_> {
             isSideways: false.into(),
             bidiLevel: bidi,
         };
+        if let Some(fill) = self.fill {
+            // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
+            // outlive it.
+            unsafe {
+                self.dc.DrawGlyphRun(
+                    Vector2 { X: x, Y: y },
+                    &run,
+                    None,
+                    fill,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                )
+            };
+            return;
+        }
         let brush = self.color(color);
+        let color_f = crate::render::color_f(color);
         // SAFETY: a COM call between BeginDraw and EndDraw; the arrays
         // outlive it.
-        unsafe {
+        with_text_color(self.dc, &color_f, || unsafe {
             self.dc.DrawGlyphRun(
                 Vector2 { X: x, Y: y },
                 &run,
@@ -4447,7 +5860,7 @@ impl Painter<'_> {
                 brush,
                 DWRITE_MEASURING_MODE_NATURAL,
             )
-        };
+        });
     }
 
     /// Draws `layout`'s glyphs at `(ox, oy)`, colored by `text`'s spans (or
@@ -4460,6 +5873,22 @@ impl Painter<'_> {
         oy: f32,
         over: Option<Color>,
     ) {
+        self.paint_clipped(text, layout, ox, oy, over, None, (0.0, 0.0));
+    }
+
+    /// [`Self::paint`] skipping lines whose padded ink and decoration bounds
+    /// fall outside every interval of `y_clip`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_clipped(
+        &self,
+        text: &AttributedText,
+        layout: &WinLayout,
+        ox: f32,
+        oy: f32,
+        over: Option<Color>,
+        y_clip: Option<&YClip>,
+        deco_reach: (f32, f32),
+    ) {
         let default = ResolvedTextStyle::default();
         let style = |index: u32| {
             text.spans
@@ -4470,6 +5899,16 @@ impl Painter<'_> {
         // glyphs.
         let mut pieces = Vec::new();
         for line in &layout.lines {
+            if let Some(clip) = y_clip {
+                let glyph_pad = (line.max_em * 0.5).max(4.0);
+                let top = oy + line.ink_y.0 - glyph_pad - deco_reach.0;
+                let bottom = oy + line.ink_y.1 + glyph_pad + deco_reach.1;
+                if !clip.intersects(top, bottom) {
+                    continue;
+                }
+            }
+            #[cfg(test)]
+            LINES_DRAWN.with(|n| n.set(n.get() + 1));
             // Shift the whole line by one sub-pixel delta so its left edge
             // lands on a whole device pixel without disturbing spacing between
             // adjacent runs on the same line (font fallbacks, weight changes,
@@ -4621,6 +6060,9 @@ impl Painter<'_> {
                 &pieces,
                 |p| ((p.span, p.baseline), Points(p.x), Points(p.x + p.width)),
                 |run, left, right| {
+                    if self.fill.is_some() {
+                        return;
+                    }
                     for piece in run {
                         self.decorate(piece, (left.0, (right - left).0));
                     }
@@ -4889,42 +6331,302 @@ fn selection_tint(text: &AttributedText) -> Color {
     nsh_core::selection::highlight_color(base, nsh_core::geometry::percentage(0.3))
 }
 
-/// How far below the bottom of its frame a text's underlines may reach
-/// (points; 0 without underlines), at most: a font's underline, an
-/// `underlineOffset` or a thick `decorationThickness` can pass the line's
-/// descent, and its view widens the clip of its content by this much, as
-/// a browser draws decorations outside the box (`overflow: hidden` still
-/// cuts them). Counted from the baseline, more than it can pass the frame
-/// by.
-pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
-    let Some(drawn) = &state.text else { return 0.0 };
-    let underlined = || {
-        drawn
-            .text
-            .spans
-            .iter()
-            .filter(|s| s.style.decoration.underline)
+/// How far a text view's decorations and `textShadow` may reach beyond each
+/// edge of its frame box (points, non-negative).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TextOverflow {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+}
+
+/// How far a text view's decorations and `textShadow` may reach beyond each
+/// edge of its frame box (points; zero without either).
+///
+/// Underlines (`Double`, `Wavy`, thick or offset ones) and `textShadow` (blur
+/// radius and positive/negative offsets) can paint outside the layout box;
+/// unclipped text views widen their content clip, damage and layer bounds by
+/// this much (`overflow: hidden` still clips to the frame).
+pub(crate) fn paint_overflow(state: &ViewState) -> TextOverflow {
+    let Some(drawn) = &state.text else {
+        return TextOverflow::default();
     };
-    if underlined().next().is_none() {
-        return 0.0;
+    let key = (
+        state.frame.size.width.0.to_bits(),
+        state.frame.size.height.0.to_bits(),
+    );
+    if let Some((cached_key, cached)) = drawn.overflow.get()
+        && cached_key == key
+    {
+        return cached;
+    }
+    let mut out = decoration_overflow(state);
+    // Glyphs under a tight `lineHeight` may reach above and below the frame
+    // too.
+    let (above, below) = vertical_overflow(state);
+    out.top = out.top.max(above.ceil());
+    out.bottom = out.bottom.max(below.ceil());
+    drawn.overflow.set(Some((key, out)));
+    out
+}
+
+/// Maximum vertical reach `(above, below)` of underline / strikethrough
+/// decorations relative to a line's baseline, cached on `DrawnText` so
+/// vertical line culling never clips tall or offset decorations.
+fn decoration_reach(drawn: &DrawnText, layout: &WinLayout) -> (f32, f32) {
+    if let Some(cached) = drawn.decoration_reach.get() {
+        return cached;
+    }
+    let has_decoration = drawn.text.spans.iter().any(|s| {
+        !s.style.hidden
+            && s.start < s.end
+            && (s.style.decoration.underline || s.style.decoration.line_through)
+    });
+    if !has_decoration || layout.runs.is_empty() {
+        drawn.decoration_reach.set(Some((0.0, 0.0)));
+        return (0.0, 0.0);
+    }
+    let mut max_under_pos = 0.0_f32;
+    let mut min_under_pos = f32::INFINITY;
+    let mut max_under_t = 0.0_f32;
+    let mut max_strike_pos = 0.0_f32;
+    let mut min_strike_pos = f32::INFINITY;
+    let mut max_strike_t = 0.0_f32;
+    for run in &layout.runs {
+        max_under_pos = max_under_pos.max(run.font.underline.0);
+        min_under_pos = min_under_pos.min(run.font.underline.0);
+        max_under_t = max_under_t.max(run.font.underline.1);
+        max_strike_pos = max_strike_pos.max(run.font.strikethrough.0);
+        min_strike_pos = min_strike_pos.min(run.font.strikethrough.0);
+        max_strike_t = max_strike_t.max(run.font.strikethrough.1);
+    }
+    let (mut above, mut below) = (0.0_f32, 0.0_f32);
+    let mut add = |top_below_baseline: f32, raw_t: f32, deco_style: DecorationStyle| {
+        let t = (raw_t.max(0.0) + 0.5).max(1.0);
+        let (extra_above, extra_below) = match deco_style {
+            DecorationStyle::Solid | DecorationStyle::Dashed | DecorationStyle::Dotted => {
+                (0.0, 0.0)
+            }
+            DecorationStyle::Double => (t, t),
+            DecorationStyle::Wavy => {
+                let amp = (t * 1.5).max(2.0) + 0.5;
+                (amp, amp)
+            }
+        };
+        above = above.max((-(top_below_baseline - extra_above - 1.0)).max(0.0));
+        below = below.max((top_below_baseline + t + extra_below + 1.0).max(0.0));
+    };
+    for s in &drawn.text.spans {
+        if s.style.hidden || s.start >= s.end {
+            continue;
+        }
+        let d = s.style.decoration;
+        if d.underline {
+            let (auto_top, auto_t) = nsh_core::TextDecoration::auto_underline(
+                s.style.font_size.0,
+                s.style.decoration_thickness.map(|t| t.0),
+            );
+            let raw_t = s
+                .style
+                .decoration_thickness
+                .map_or(auto_t.max(max_under_t), |t| t.0);
+            match s.style.underline_offset {
+                Some(offset) => add(offset.0, raw_t, s.style.decoration_style),
+                None => {
+                    add(auto_top, raw_t, s.style.decoration_style);
+                    add(-max_under_pos, raw_t, s.style.decoration_style);
+                    if min_under_pos < max_under_pos {
+                        add(-min_under_pos, raw_t, s.style.decoration_style);
+                    }
+                }
+            }
+        }
+        if d.line_through {
+            let raw_t = s.style.decoration_thickness.map_or(max_strike_t, |t| t.0);
+            add(-max_strike_pos, raw_t, s.style.decoration_style);
+            if min_strike_pos < max_strike_pos {
+                add(-min_strike_pos, raw_t, s.style.decoration_style);
+            }
+        }
+    }
+    drawn.decoration_reach.set(Some((above, below)));
+    (above, below)
+}
+
+fn decoration_overflow(state: &ViewState) -> TextOverflow {
+    let Some(drawn) = &state.text else {
+        return TextOverflow::default();
+    };
+    let shadow = drawn.text.shadow.filter(|s| !s.color.is_transparent());
+    let has_decoration = drawn.text.spans.iter().any(|s| {
+        !s.style.hidden
+            && s.start < s.end
+            && (s.style.decoration.underline || s.style.decoration.line_through)
+    });
+    if shadow.is_none() && !has_decoration {
+        return TextOverflow::default();
     }
     let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
-        return 0.0;
+        return TextOverflow::default();
     };
-    // The font's line: its bottom below the baseline, a point more for the
-    // thickness rounded to pixels (more than it can pass the frame by).
-    let font = layout
-        .runs
-        .iter()
-        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
-        .fold(0.0, f32::max);
-    // An explicit `underlineOffset` or `decorationThickness` (as
-    // `Painter::decorate` draws them) may reach further.
-    underlined().fold(font, |most, s| {
-        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
-        let offset = s.style.underline_offset.map_or(font, |o| o.0);
-        most.max(offset.max(0.0) + thickness)
-    })
+    if layout.runs.is_empty() {
+        return TextOverflow::default();
+    }
+
+    let mut out = TextOverflow::default();
+    if has_decoration {
+        let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+        let w = state.frame.size.width.0;
+        let mut min_baseline = f32::INFINITY;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_strike_pos = 0.0_f32;
+        let mut min_strike_pos = f32::INFINITY;
+        let mut max_strike_thickness = 0.0_f32;
+        for run in &layout.runs {
+            min_baseline = min_baseline.min(oy + run.baseline);
+            let left = ox + run.left();
+            min_x = min_x.min(left);
+            max_x = max_x.max(left + run.width());
+            max_strike_pos = max_strike_pos.max(run.font.strikethrough.0);
+            min_strike_pos = min_strike_pos.min(run.font.strikethrough.0);
+            max_strike_thickness = max_strike_thickness.max(run.font.strikethrough.1);
+        }
+
+        let mut add_line = |top_below_baseline: f32, raw_t: f32, deco_style: DecorationStyle| {
+            // `Painter::decorate` snaps thickness to whole device pixels (at
+            // least 1 px). Across all scales >= 1.0 (`px <= 1.0`),
+            // `pixels(raw_t) <= (raw_t + 0.5).max(1.0)`.
+            let t = (raw_t.max(0.0) + 0.5).max(1.0);
+            let (extra_above, extra_below, extra_horiz) = match deco_style {
+                DecorationStyle::Solid | DecorationStyle::Dashed => (0.0, 0.0, 0.0),
+                // Round dot caps (`t >= 3 * px`) reach `t / 2` past the line ends.
+                DecorationStyle::Dotted => (0.0, 0.0, t / 2.0),
+                // Two lines of thickness `t` at `top - t` and `top + t`.
+                DecorationStyle::Double => (t, t, 0.0),
+                // Wave centered at `top + t / 2` with
+                // `amplitude = pixels((t * 1.5).max(2 * px))` and round-capped
+                // stroke width `t`. Worst-case `px = 1.0` for scales >= 1.0.
+                DecorationStyle::Wavy => {
+                    let amplitude = (t * 1.5).max(2.0) + 0.5;
+                    (amplitude, amplitude, t / 2.0)
+                }
+            };
+            // +1 pt covers `snap_y` (up to 0.5 px) and stroke antialiasing.
+            let reach_below = (top_below_baseline + t + extra_below + 1.0).max(0.0);
+            out.bottom = out.bottom.max(reach_below);
+            let top_y = min_baseline + top_below_baseline - extra_above - 1.0;
+            if top_y < 0.0 {
+                out.top = out.top.max(-top_y);
+            }
+            if extra_horiz > 0.0 {
+                // Round caps plus `snap_x` (up to 0.5 px).
+                let cap = extra_horiz + 0.5;
+                if min_x - cap < 0.0 {
+                    out.left = out.left.max(cap - min_x);
+                }
+                if max_x + cap > w {
+                    out.right = out.right.max(max_x + cap - w);
+                }
+            }
+        };
+
+        for s in &drawn.text.spans {
+            if s.style.hidden || s.start >= s.end {
+                continue;
+            }
+            let d = s.style.decoration;
+            if d.underline {
+                let (auto_top, auto_thickness) = nsh_core::TextDecoration::auto_underline(
+                    s.style.font_size.0,
+                    s.style.decoration_thickness.map(|t| t.0),
+                );
+                let top_below = s.style.underline_offset.map_or(auto_top, |o| o.0);
+                let raw_t = s.style.decoration_thickness.map_or(auto_thickness, |t| t.0);
+                add_line(top_below, raw_t, s.style.decoration_style);
+            }
+            if d.line_through {
+                let raw_t = s
+                    .style
+                    .decoration_thickness
+                    .map_or(max_strike_thickness, |t| t.0);
+                add_line(-max_strike_pos, raw_t, s.style.decoration_style);
+                if min_strike_pos < max_strike_pos {
+                    add_line(-min_strike_pos, raw_t, s.style.decoration_style);
+                }
+            }
+        }
+    }
+
+    if let Some(shadow) = shadow {
+        // `draw_shadow` uses `CLSID_D2D1Shadow` with `sigma = radius / 2.0`,
+        // whose 3-sigma Gaussian kernel reaches `1.5 * radius` (matching
+        // `decor::outset`), plus 1 pt for linear-filter and snapping AA.
+        let blur = if shadow.radius.0 > 0.0 {
+            1.5 * shadow.radius.0 + 1.0
+        } else {
+            0.0
+        };
+        let dx = shadow.offset_x.0;
+        let dy = shadow.offset_y.0;
+        // Unblurred offset shadows can also snap up by up to 1 px at
+        // fractional DPI scales.
+        let unblurred_snap = if blur == 0.0 { 1.0 } else { 0.0 };
+        let side = |reach: f32| {
+            if reach > 0.0 {
+                reach + unblurred_snap
+            } else {
+                0.0
+            }
+        };
+        // Shadow paints both glyphs and decorations, so its reach stacks on
+        // top of any decoration overflow.
+        out.left += side(blur - dx);
+        out.top += side(blur - dy);
+        out.right += side(blur + dx);
+        out.bottom += side(blur + dy);
+    }
+
+    TextOverflow {
+        left: out.left.ceil(),
+        top: out.top.ceil(),
+        right: out.right.ceil(),
+        bottom: out.bottom.ceil(),
+    }
+}
+
+/// How far above and below its frame a text's glyphs (under a tight
+/// `lineHeight`) may reach (points, `(above, below)`); decorations are
+/// `decoration_overflow`'s.
+/// A view with visible overflow widens its content clip and painted area
+/// by this much (`overflow: hidden` still cuts them).
+pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
+    let Some(drawn) = &state.text else {
+        return (0.0, 0.0);
+    };
+    let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
+        return (0.0, 0.0);
+    };
+    layout_vertical_overflow(layout, drawn.content.origin.y.0, state.frame.size.height.0)
+}
+
+fn layout_vertical_overflow(layout: &WinLayout, oy: f32, h: f32) -> (f32, f32) {
+    let (mut above, mut below) = (0.0_f32, 0.0_f32);
+    for line in &layout.lines {
+        let line_baseline = oy + line.info.y.0 + line.info.ascender.0;
+        // Only widen for lines whose baseline sits inside the frame, so a
+        // fixed-height box still clips extra lines that overflow it, while
+        // shifted runs on a visible line keep their vertical reach.
+        if line_baseline >= 0.0 && line_baseline <= h {
+            for run in &layout.runs[line.runs.clone()] {
+                let baseline = oy + run.baseline;
+                above = above.max((run.font.extents.0 - baseline).max(0.0));
+                below = below.max((baseline + run.font.extents.1 - h).max(0.0));
+            }
+        }
+    }
+    (above.ceil(), below.ceil())
 }
 
 /// Draws a text view's text.
@@ -4934,8 +6636,11 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         return;
     };
     let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    let y_clip = YClip::from_cx(cx);
+    let y_clip = y_clip.as_ref();
+    draw_clipped_background(cx, state, drawn, layout, y_clip);
     if drawn.text.has_backgrounds() {
-        layout.background_rects(&drawn.text, |x, y, w, h, r, color| {
+        layout.background_rects_clipped(&drawn.text, oy, y_clip, |x, y, w, h, r, color| {
             let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
                 rect: rect_f(ox + x, oy + y, w, h),
                 radiusX: r,
@@ -4950,7 +6655,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         let brush = cx.solid(selection_tint(&drawn.text));
         // Hidden characters show no highlight, as nothing of them shows.
         for shown in drawn.text.visible_ranges(range.0..range.1) {
-            layout.range_rects((shown.start, shown.end), |x, y, w, h| {
+            layout.range_rects_clipped((shown.start, shown.end), oy, y_clip, |x, y, w, h| {
                 // SAFETY: a COM call between BeginDraw and EndDraw.
                 unsafe { cx.dc.FillRectangle(&rect_f(ox + x, oy + y, w, h), brush) };
             });
@@ -4963,6 +6668,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
     let brush = cx.solid(Color::BLACK).clone();
     let scale = cx.scale.max(0.01);
     let painter = Painter {
+        fill: None,
         dc: cx.dc,
         brush: &brush,
         res: &res,
@@ -4970,16 +6676,19 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         scale,
         px: 1.0 / scale,
     };
+    let deco = decoration_reach(drawn, layout);
     if let Some(shadow) = drawn.text.shadow
         && !shadow.color.is_transparent()
     {
         if shadow.radius <= Points::ZERO {
-            painter.paint(
+            painter.paint_clipped(
                 &drawn.text,
                 layout,
                 ox + shadow.offset_x.0,
                 oy + shadow.offset_y.0,
                 Some(shadow.color),
+                y_clip,
+                deco,
             );
         } else {
             draw_shadow(cx, &res, drawn, layout, shadow);
@@ -4991,7 +6700,36 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         .anim
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    painter.paint(&drawn.text, layout, ox, oy, color);
+    painter.paint_clipped(&drawn.text, layout, ox, oy, color, y_clip, deco);
+}
+
+/// `backgroundClip: "text"`: paints the view's background inside its
+/// text's glyphs, under everything the text draws, as in CSS: a text color
+/// that is not transparent covers it.
+fn draw_clipped_background(
+    cx: &mut DrawCx<'_>,
+    state: &ViewState,
+    drawn: &DrawnText,
+    layout: &WinLayout,
+    y_clip: Option<&YClip>,
+) {
+    let Some(fill) = crate::decor::text_clip_brush(cx, state) else {
+        return;
+    };
+    let Some(res) = resources(cx.gfx) else { return };
+    let brush = cx.solid(Color::BLACK).clone();
+    let scale = cx.scale.max(0.01);
+    let painter = Painter {
+        fill: Some(&fill),
+        dc: cx.dc,
+        brush: &brush,
+        res: &res,
+        transform: cx.transform.to_3x2(),
+        scale,
+        px: 1.0 / scale,
+    };
+    let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+    painter.paint_clipped(&drawn.text, layout, ox, oy, None, y_clip, (0.0, 0.0));
 }
 
 /// Draws a blurred text shadow from a cached glyph recording through
@@ -5012,6 +6750,7 @@ fn draw_shadow(
             || shadow.text_params != cx.text_params
     }) {
         let painter = Painter {
+            fill: None,
             dc: &res.recorder,
             brush: &res.brush,
             res,
@@ -5200,16 +6939,130 @@ fn forget_selected(view: &NshView) {
     });
 }
 
+/// Symmetric difference of two normalized UTF-16 selection ranges (`a < b`):
+/// at most two disjoint half-open ranges whose highlight state flipped.
+fn selection_delta(old: Option<(u32, u32)>, new: Option<(u32, u32)>) -> [Option<(u32, u32)>; 2] {
+    let old = old.filter(|(a, b)| a < b);
+    let new = new.filter(|(a, b)| a < b);
+    match (old, new) {
+        (None, None) => [None, None],
+        (Some(r), None) | (None, Some(r)) => [Some(r), None],
+        (Some((a1, b1)), Some((a2, b2))) if b1 <= a2 || b2 <= a1 => {
+            [Some((a1, b1)), Some((a2, b2))]
+        }
+        (Some((a1, b1)), Some((a2, b2))) => {
+            let left = (a1 != a2).then(|| (a1.min(a2), a1.max(a2)));
+            let right = (b1 != b2).then(|| (b1.min(b2), b1.max(b2)));
+            [left, right]
+        }
+    }
+}
+
+/// Invalidates only the local highlight rectangles whose selection state
+/// changed between `old` and `new`, falling back to `view.changed()` when a
+/// narrow rect cannot be trusted (no `WinLayout`, filters/effects, shader, or
+/// popup).
+fn invalidate_selection_delta(view: &NshView, old: Option<(u32, u32)>, new: Option<(u32, u32)>) {
+    let deltas = selection_delta(old, new);
+    if deltas[0].is_none() && deltas[1].is_none() {
+        return;
+    }
+    let mut rects = [None; 2];
+    let fallback = {
+        let state = view.state();
+        if state.style.effects.is_some() || state.shader.is_some() || view.in_popup() {
+            true
+        } else if let Some(drawn) = &state.text
+            && let Some(layout) = drawn.layout.downcast::<WinLayout>()
+        {
+            let (ox, oy) = (drawn.content.origin.x.0, drawn.content.origin.y.0);
+            // Margin covers the 0.5 pt span-merge bridge in `range_rects` and
+            // subpixel AA along highlight edges at any DPI scale.
+            const MARGIN: f32 = 2.0;
+            let clip = state.clips();
+            let (vw, vh) = (state.frame.size.width.0, state.frame.size.height.0);
+            for (slot, delta) in rects.iter_mut().zip(deltas) {
+                let Some((da, db)) = delta else { continue };
+                let mut bounds: Option<(f32, f32, f32, f32)> = None;
+                for shown in drawn.text.visible_ranges(da..db) {
+                    layout.range_rects((shown.start, shown.end), |x, y, w, h| {
+                        let (l, t, r, b) = (ox + x, oy + y, ox + x + w, oy + y + h);
+                        bounds = Some(match bounds {
+                            Some((bl, bt, br, bb)) => (bl.min(l), bt.min(t), br.max(r), bb.max(b)),
+                            None => (l, t, r, b),
+                        });
+                    });
+                }
+                if let Some((l, t, r, b)) = bounds {
+                    let mut l = l - MARGIN;
+                    let mut t = t - MARGIN;
+                    let mut r = r + MARGIN;
+                    let mut b = b + MARGIN;
+                    if clip {
+                        l = l.max(0.0);
+                        t = t.max(0.0);
+                        r = r.min(vw);
+                        b = b.min(vh);
+                    }
+                    if r > l && b > t {
+                        *slot = Some(crate::geom::rect(l, t, r - l, b - t));
+                    }
+                }
+            }
+            false
+        } else {
+            true
+        }
+    };
+    if fallback {
+        view.changed();
+        return;
+    }
+    match rects {
+        [Some(a), Some(b)] => {
+            // Merge overlapping or vertically adjacent delta bands into one
+            // dirty rect so flip-sequential partial frames keep a single clip.
+            if a.top().0 <= b.bottom().0 + 2.0 && b.top().0 <= a.bottom().0 + 2.0 {
+                view.changed_rect(a.union(&b));
+            } else {
+                view.changed_rect(a);
+                view.changed_rect(b);
+            }
+        }
+        [Some(r), None] | [None, Some(r)] => view.changed_rect(r),
+        [None, None] => {}
+    }
+}
+
+/// Updates the selectable-view highlight range on `view` and invalidates only
+/// the changed selection band.
+pub(crate) fn set_area_range(view: &NshView, range: Option<(u32, u32)>) {
+    let range = range.filter(|(a, b)| a < b);
+    let old = {
+        let state = view.state();
+        let Some(drawn) = &state.text else {
+            return;
+        };
+        let prev = drawn.area_range.replace(range);
+        if prev == range {
+            return;
+        }
+        prev
+    };
+    invalidate_selection_delta(view, old, range);
+}
+
 /// Sets `view`'s selection (`None` or empty clears it).
 fn select(surface: u64, view: &NshView, range: Option<(u32, u32)>) {
     let Some(s) = view_selection(view) else {
         return;
     };
     let range = range.filter(|(a, b)| a < b);
-    if s.range.replace(range) == range {
+    let old = s.range.replace(range);
+    if old == range {
         return;
     }
-    view.changed();
+    invalidate_selection_delta(view, old, range);
     if range.is_some() {
         // One selection at a time, a selectable view's too.
         crate::selectable_view::clear();
@@ -5227,9 +7080,9 @@ fn select(surface: u64, view: &NshView, range: Option<(u32, u32)>) {
     if let Some((_, other)) = previous
         && other != *view
         && let Some(s) = view_selection(&other)
-        && s.range.take().is_some()
+        && let Some(prev_other) = s.range.take()
     {
-        other.changed();
+        invalidate_selection_delta(&other, Some(prev_other), None);
     }
 }
 
@@ -5782,26 +7635,47 @@ impl WinLayout {
 
     /// Calls `f(x, y, width, height, radius, color)` with the boxes
     /// (content coordinates) of the span backgrounds of `text`.
+    #[cfg(test)]
     fn background_rects(
         &self,
         text: &AttributedText,
+        f: impl FnMut(f32, f32, f32, f32, f32, Color),
+    ) {
+        self.background_rects_clipped(text, 0.0, None, f);
+    }
+
+    /// Calls `f(x, y, width, height, radius, color)` with the boxes
+    /// (content coordinates) of the span backgrounds of `text`, skipping
+    /// lines outside `y_clip` (view coordinates, shifted by `oy`).
+    fn background_rects_clipped(
+        &self,
+        text: &AttributedText,
+        oy: f32,
+        y_clip: Option<&YClip>,
         mut f: impl FnMut(f32, f32, f32, f32, f32, Color),
     ) {
         let mut pieces = Vec::new();
         for line in &self.lines {
-            let runs = &self.runs[line.runs.clone()];
-            let Some(baseline) = runs.first().map(|r| r.baseline) else {
+            if let Some(clip) = y_clip
+                && !clip.intersects(oy + line.ink_y.0 - 2.0, oy + line.ink_y.1 + 2.0)
+            {
                 continue;
-            };
+            }
+            let runs = &self.runs[line.runs.clone()];
+            if runs.is_empty() {
+                continue;
+            }
+            let baseline = (line.info.y + line.info.ascender).0;
             pieces.clear();
             for run in runs {
                 let (ascent, descent) = run.font.extents;
+                let shift = baseline - run.baseline;
                 pieces.extend(run.boxes().map(|(x, width, index)| nsh_core::LinePiece {
                     x: Points(x),
                     width: Points(width),
                     background: text.background_at(index),
-                    ascent: Points(ascent),
-                    descent: Points(descent),
+                    ascent: Points(ascent + shift),
+                    descent: Points(descent - shift),
                 }));
             }
             // Attachments hold no glyphs: their room (a span's padding
@@ -5811,12 +7685,17 @@ impl WinLayout {
                 self.inline
                     .iter()
                     .filter(|a| range.contains(&a.index))
-                    .map(|a| nsh_core::LinePiece {
-                        x: Points(a.x),
-                        width: Points(a.width),
-                        background: text.background_at(a.index),
-                        ascent: Points(0.0),
-                        descent: Points(0.0),
+                    .map(|a| {
+                        let shift = text
+                            .span_at(a.index)
+                            .map_or(0.0, |s| s.style.baseline_shift.0);
+                        nsh_core::LinePiece {
+                            x: Points(a.x),
+                            width: Points(a.width),
+                            background: text.background_at(a.index),
+                            ascent: Points(shift),
+                            descent: Points(-shift),
+                        }
                     }),
             );
             pieces.sort_by(|a, b| a.x.0.total_cmp(&b.x.0));
@@ -5838,10 +7717,35 @@ impl WinLayout {
     /// coordinates) that highlight the characters of `range`: per line,
     /// the spans of selected glyphs and attachments, line high. The
     /// trimming ellipsis is never selected.
-    fn range_rects(&self, (a, b): (u32, u32), mut f: impl FnMut(f32, f32, f32, f32)) {
+    fn range_rects(&self, range: (u32, u32), f: impl FnMut(f32, f32, f32, f32)) {
+        self.range_rects_clipped(range, 0.0, None, f);
+    }
+
+    /// [`Self::range_rects`] skipping lines whose UTF-16 stop span does not
+    /// intersect `a..b` or whose vertical box lies outside `y_clip`.
+    fn range_rects_clipped(
+        &self,
+        (a, b): (u32, u32),
+        oy: f32,
+        y_clip: Option<&YClip>,
+        mut f: impl FnMut(f32, f32, f32, f32),
+    ) {
+        if a >= b {
+            return;
+        }
         let mut spans: Vec<(f32, f32)> = Vec::new();
         for line in &self.lines {
+            if line.stop_range.end <= a || line.stop_range.start >= b {
+                continue;
+            }
             let (y, h) = (line.info.y.0, line.info.height.0);
+            if let Some(clip) = y_clip
+                && !clip.intersects(oy + y - 2.0, oy + y + h + 2.0)
+            {
+                continue;
+            }
+            #[cfg(test)]
+            RANGE_RECT_LINES.with(|n| n.set(n.get() + 1));
             spans.clear();
             for s in self.line_stops(line) {
                 if !s.sign && s.index >= a && s.index < b {
@@ -5896,7 +7800,31 @@ fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = Str
 }
 
 #[cfg(test)]
+thread_local! {
+    static LINES_DRAWN: Cell<usize> = const { Cell::new(0) };
+    static RANGE_RECT_LINES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn lines_drawn_count() -> usize {
+    LINES_DRAWN.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn range_rect_lines_count() -> usize {
+    RANGE_RECT_LINES.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_draw_counts() {
+    LINES_DRAWN.with(|n| n.set(0));
+    RANGE_RECT_LINES.with(|n| n.set(0));
+}
+
+#[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::DirectWrite::IDWriteFontFace3;
+
     use super::*;
 
     /// #6452: Simplified Chinese characters a Japanese face has no glyph
@@ -6145,10 +8073,465 @@ mod tests {
 
     #[test]
     fn directions() {
-        assert_eq!(first_strong("123 hello"), Some(false));
-        assert_eq!(first_strong("123 שלום"), Some(true));
-        assert_eq!(first_strong("مرحبا hello"), Some(true));
-        assert_eq!(first_strong("123 !"), None);
+        let u16s = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        assert_eq!(paragraph_strong_rtl(&u16s("123 hello")), Some(false));
+        assert_eq!(paragraph_strong_rtl(&u16s("123 שלום")), Some(true));
+        assert_eq!(paragraph_strong_rtl(&u16s("مرحبا hello")), Some(true));
+        assert_eq!(paragraph_strong_rtl(&u16s("123 !")), None);
+        // UAX #9 P2: skip LRI/RLI/FSI..PDI isolates and unpaired surrogates.
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2067}Hello\u{2069} مرحبا")),
+            Some(true)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2067}مرحبا\u{2069} Hello")),
+            Some(false)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2066}\u{2067}مرحبا\u{2069} x\u{2069} مرحبا")),
+            Some(true)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("\u{2068}Hello\u{2069} שלום")),
+            Some(true)
+        );
+        assert_eq!(paragraph_strong_rtl(&u16s("\u{2067}Hello")), None);
+        assert_eq!(paragraph_strong_rtl(&u16s("\u{2069}Hello")), Some(false));
+        assert_eq!(paragraph_strong_rtl(&[0xD800, 'م' as u16]), Some(true));
+        // U+2028 stays within the paragraph; BidiClass::B terminates the scan.
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("Hello\u{2028}مرحبا")),
+            Some(false)
+        );
+        assert_eq!(
+            paragraph_strong_rtl(&u16s("مرحبا\u{2028}Hello")),
+            Some(true)
+        );
+        assert_eq!(paragraph_strong_rtl(&u16s("123\nمرحبا")), None);
+        assert_eq!(paragraph_strong_rtl(&u16s("123\u{0085}مرحبا")), None);
+    }
+
+    #[test]
+    fn per_paragraph_bidi_direction_and_alignment() {
+        let engine = engine();
+        let box_w = 260.0;
+        let sample = "Hello world\nمرحبا بالعالم\nAnother English\nשלום עולם";
+        let first_bidi = |l: &WinLayout, k: usize| {
+            let line = &l.lines[k];
+            l.runs[line.runs.clone()]
+                .iter()
+                .find(|r| !r.sign)
+                .expect("line has a run")
+                .bidi
+        };
+
+        // Natural direction with Auto alignment in an LTR container.
+        let mut t = text(&[(sample, plain(14.0))]);
+        t.align = TextAlign::Auto;
+        t.writing_direction = None;
+        t.rtl = false;
+        let p = engine.prepare(&t);
+        assert!(p.bidi.is_some());
+        let measured = engine.measure(&p, Some(px(box_w)));
+        let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 4);
+        for (k, expected_rtl) in [false, true, false, true].into_iter().enumerate() {
+            let info = &l.lines[k].info;
+            assert_eq!(first_bidi(l, k), u32::from(expected_rtl), "line {k}");
+            if expected_rtl {
+                assert!(
+                    (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                    "line {k}: {info:?}"
+                );
+            } else {
+                assert!(info.x.0 < 2.0, "line {k}: {info:?}");
+            }
+        }
+
+        // Explicit writing_direction overrides every paragraph on the fast path.
+        for forced_rtl in [false, true] {
+            let mut t = text(&[(sample, plain(14.0))]);
+            t.align = TextAlign::Auto;
+            t.writing_direction = Some(forced_rtl);
+            t.rtl = false;
+            let p = engine.prepare(&t);
+            assert!(p.bidi.is_none());
+            let measured = engine.measure(&p, Some(px(box_w)));
+            let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+            let l = laid.downcast::<WinLayout>().expect("laid");
+            assert_eq!(l.lines.len(), 4);
+            for (k, line) in l.lines.iter().enumerate() {
+                let info = &line.info;
+                if forced_rtl {
+                    assert!(
+                        (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                        "forced rtl line {k}: {info:?}"
+                    );
+                } else {
+                    assert!(info.x.0 < 2.0, "forced ltr line {k}: {info:?}");
+                }
+            }
+        }
+
+        // Explicit physical alignments apply uniformly while keeping per-paragraph bidi levels.
+        for align in [TextAlign::Left, TextAlign::Right, TextAlign::Center] {
+            let mut t = text(&[(sample, plain(14.0))]);
+            t.align = align;
+            t.writing_direction = None;
+            t.rtl = false;
+            let p = engine.prepare(&t);
+            assert!(p.bidi.is_some());
+            let measured = engine.measure(&p, Some(px(box_w)));
+            let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+            let l = laid.downcast::<WinLayout>().expect("laid");
+            assert_eq!(l.lines.len(), 4);
+            for (k, expected_rtl) in [false, true, false, true].into_iter().enumerate() {
+                let info = &l.lines[k].info;
+                assert_eq!(
+                    first_bidi(l, k),
+                    u32::from(expected_rtl),
+                    "{align:?} line {k}"
+                );
+                match align {
+                    TextAlign::Left => assert!(info.x.0 < 2.0, "{align:?} line {k}: {info:?}"),
+                    TextAlign::Right => assert!(
+                        (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                        "{align:?} line {k}: {info:?}"
+                    ),
+                    TextAlign::Center => assert!(
+                        (info.x.0 + info.width.0 / 2.0 - box_w / 2.0).abs() < 2.0,
+                        "{align:?} line {k}: {info:?}"
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        // Auto alignment in an RTL container aligns all lines right while
+        // preserving each paragraph's own reading direction.
+        let mut t = text(&[(sample, plain(14.0))]);
+        t.align = TextAlign::Auto;
+        t.writing_direction = None;
+        t.rtl = true;
+        let p = engine.prepare(&t);
+        assert!(p.bidi.is_some());
+        let measured = engine.measure(&p, Some(px(box_w)));
+        let laid = engine.layout(&p, Size::new(px(box_w), measured.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 4);
+        for (k, expected_rtl) in [false, true, false, true].into_iter().enumerate() {
+            let info = &l.lines[k].info;
+            assert_eq!(
+                first_bidi(l, k),
+                u32::from(expected_rtl),
+                "rtl container line {k}"
+            );
+            assert!(
+                (info.x.0 + info.width.0 - box_w).abs() < 2.0,
+                "rtl container line {k}: {info:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn per_paragraph_bidi_isolates_neutral_and_line_separator() {
+        let engine = engine();
+        let box_w = 260.0;
+
+        // Isolates hide the leading opposite-direction word during direction resolution.
+        let mut isolated = text(&[(
+            "\u{2067}Hello\u{2069} مرحبا\n\u{2067}مرحبا\u{2069} Hello",
+            plain(14.0),
+        )]);
+        isolated.align = TextAlign::Auto;
+        let p = engine.prepare(&isolated);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].x.0 + lines[0].width.0 - box_w).abs() < 2.0);
+        assert!(lines[1].x.0 < 2.0);
+
+        // Neutral paragraph falls back to container `rtl`.
+        let mut neutral_ltr = text(&[("12345\nمرحبا", plain(14.0))]);
+        neutral_ltr.align = TextAlign::Auto;
+        neutral_ltr.rtl = false;
+        let p = engine.prepare(&neutral_ltr);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].x.0 < 2.0);
+        assert!((lines[1].x.0 + lines[1].width.0 - box_w).abs() < 2.0);
+
+        let mut neutral_rtl = text(&[("12345\nمرحبا", plain(14.0))]);
+        neutral_rtl.align = TextAlign::Auto;
+        neutral_rtl.rtl = true;
+        let p = engine.prepare(&neutral_rtl);
+        assert!(p.bidi.is_none());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].x.0 + lines[0].width.0 - box_w).abs() < 2.0);
+        assert!((lines[1].x.0 + lines[1].width.0 - box_w).abs() < 2.0);
+
+        // U+2028 splits lines without resetting the paragraph direction.
+        let mut line_sep = text(&[("Hello\u{2028}مرحبا\nمرحبا\u{2028}Hello", plain(14.0))]);
+        line_sep.align = TextAlign::Auto;
+        let p = engine.prepare(&line_sep);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].x.0 < 2.0 && lines[1].x.0 < 2.0, "{lines:?}");
+        assert!(
+            (lines[2].x.0 + lines[2].width.0 - box_w).abs() < 2.0
+                && (lines[3].x.0 + lines[3].width.0 - box_w).abs() < 2.0,
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn per_paragraph_bidi_indent() {
+        let engine = engine();
+        let box_w = 260.0;
+        let indent = 24.0;
+        let mut t = text(&[("Hello world\nمرحبا بالعالم", plain(14.0))]);
+        t.align = TextAlign::Auto;
+        let mut options = nsh_core::TextOptions::default();
+        options.indent = Some(px(indent));
+        let p = engine.prepare_with(&t, &nsh_core::AttachmentAlignments::default(), &options);
+        assert!(p.bidi.is_some());
+        let m = engine.measure(&p, Some(px(box_w)));
+        let lines = engine.lines(&engine.layout(&p, Size::new(px(box_w), m.height)));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].x.0 >= indent - 1.0, "{:?}", lines[0]);
+        assert!(lines[0].x.0 < indent + 8.0, "{:?}", lines[0]);
+        assert!(
+            lines[1].x.0 + lines[1].width.0 <= box_w - indent + 1.0,
+            "{:?}",
+            lines[1]
+        );
+        assert!(lines[1].x.0 > 100.0, "{:?}", lines[1]);
+    }
+
+    #[test]
+    fn per_paragraph_bidi_max_lines_and_attachments() {
+        let engine = engine();
+
+        // Truncation inside chunk 0.
+        let mut inside0 = text(&[(
+            "Hello world wraps across lines here\nمرحبا بالعالم",
+            plain(14.0),
+        )]);
+        inside0.max_lines = 1;
+        inside0.ellipsize = EllipsizeMode::Tail;
+        let p = engine.prepare(&inside0);
+        let m = engine.measure(&p, Some(px(100.0)));
+        let laid = engine.layout(&p, Size::new(px(100.0), m.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 1);
+        assert!(l.runs.iter().any(|r| r.sign));
+
+        // Boundary truncation (`real_lines == remaining && !is_last`) plus attachments.
+        let style = plain(14.0);
+        let single_with_att = |prefix: &str| {
+            let mut single = AttributedText::default();
+            let mut single_align = nsh_core::AttachmentAlignments::default();
+            single.push(prefix, style);
+            single_align.push(
+                &mut single,
+                nsh_core::geometry::size(Points(12.0), Points(12.0)),
+                nsh_core::VerticalAlign::Baseline,
+                style,
+            );
+            engine
+                .measure_exact(&engine.prepare_aligned(&single, &single_align), None)
+                .width
+                .0
+        };
+        let hello_w = single_with_att("Hi ");
+        let arabic_w = single_with_att("م ");
+        let mut at_boundary = AttributedText::default();
+        let mut alignments = nsh_core::AttachmentAlignments::default();
+        at_boundary.push("Hi ", style);
+        alignments.push(
+            &mut at_boundary,
+            nsh_core::geometry::size(Points(12.0), Points(12.0)),
+            nsh_core::VerticalAlign::Baseline,
+            style,
+        );
+        at_boundary.push("\nم ", style);
+        alignments.push(
+            &mut at_boundary,
+            nsh_core::geometry::size(Points(12.0), Points(12.0)),
+            nsh_core::VerticalAlign::Baseline,
+            style,
+        );
+        at_boundary.push("\nW ", style);
+        alignments.push(
+            &mut at_boundary,
+            nsh_core::geometry::size(Points(12.0), Points(12.0)),
+            nsh_core::VerticalAlign::Baseline,
+            style,
+        );
+        at_boundary.ellipsize = EllipsizeMode::Tail;
+        at_boundary.align = TextAlign::Auto;
+
+        // Uncapped: all 3 attachments placed on their respective lines.
+        let p0 = engine.prepare_aligned(&at_boundary, &alignments);
+        assert!(p0.bidi.is_some());
+        let m0 = engine.measure(&p0, Some(px(260.0)));
+        let l0 = engine.layout(&p0, Size::new(px(260.0), m0.height));
+        let a0 = engine.attachments(&l0);
+        assert_eq!(a0.len(), 3);
+        let y0 = a0[0].expect("att 0").y;
+        let y1 = a0[1].expect("att 1").y;
+        let y2 = a0[2].expect("att 2").y;
+        assert!(y0 < y1 && y1 < y2, "{a0:?}");
+
+        // Capped at chunk 0 boundary: paragraph_cut ellipsis and trailing attachments None.
+        let mut c1 = at_boundary.clone();
+        c1.max_lines = 1;
+        let p1 = engine.prepare_aligned(&c1, &alignments);
+        let m1 = engine.measure(&p1, Some(px(260.0)));
+        let l1 = engine.layout(&p1, Size::new(px(260.0), m1.height));
+        let lines1 = engine.lines(&l1);
+        assert_eq!(lines1.len(), 1);
+        assert!(
+            lines1[0].width.0 > hello_w + 1.0,
+            "expected paragraph_cut ellipsis: {:?} vs {hello_w}",
+            lines1[0]
+        );
+        let a1 = engine.attachments(&l1);
+        assert_eq!(a1.len(), 3);
+        assert!(
+            a1[0].is_some() && a1[1].is_none() && a1[2].is_none(),
+            "{a1:?}"
+        );
+
+        // Capped at chunk 1 boundary: line 1 keeps RTL alignment and gets ellipsis.
+        let mut c2 = at_boundary.clone();
+        c2.max_lines = 2;
+        let p2 = engine.prepare_aligned(&c2, &alignments);
+        let m2 = engine.measure(&p2, Some(px(260.0)));
+        let l2 = engine.layout(&p2, Size::new(px(260.0), m2.height));
+        let lines2 = engine.lines(&l2);
+        assert_eq!(lines2.len(), 2);
+        assert!(lines2[0].x.0 < 2.0);
+        assert!((lines2[1].x.0 + lines2[1].width.0 - 260.0).abs() < 2.0);
+        assert!(
+            lines2[1].width.0 > arabic_w + 1.0,
+            "expected paragraph_cut ellipsis on line 1: {:?} vs {arabic_w}",
+            lines2[1]
+        );
+        let a2 = engine.attachments(&l2);
+        assert_eq!(a2.len(), 3);
+        assert!(
+            a2[0].is_some() && a2[1].is_some() && a2[2].is_none(),
+            "{a2:?}"
+        );
+
+        // Truncation inside chunk 1.
+        let mut inside1 = text(&[(
+            "Hello\nمرحبا بالعالم الطويل جدا جدا جدا جدا جدا جدا",
+            plain(14.0),
+        )]);
+        inside1.max_lines = 2;
+        inside1.ellipsize = EllipsizeMode::Tail;
+        let p = engine.prepare(&inside1);
+        let m = engine.measure(&p, Some(px(120.0)));
+        let laid = engine.layout(&p, Size::new(px(120.0), m.height));
+        let l = laid.downcast::<WinLayout>().expect("laid");
+        assert_eq!(l.lines.len(), 2);
+        assert!(l.lines[0].info.x.0 < 2.0);
+        assert!((l.lines[1].info.x.0 + l.lines[1].info.width.0 - 120.0).abs() < 2.0);
+        assert!(l.runs[l.lines[1].runs.clone()].iter().any(|r| r.sign));
+    }
+
+    #[test]
+    fn per_paragraph_bidi_measure_first_baseline_and_geometry() {
+        let engine = engine();
+        let line0 = "Hello world";
+        let line1 = "مرحبا بالعالم";
+        let combined = format!("{line0}\n{line1}");
+        let split = (line0.encode_utf16().count() + 1) as u32;
+        let total_len = combined.encode_utf16().count() as u32;
+
+        let mut t = text(&[(&combined, plain(14.0))]);
+        t.align = TextAlign::Auto;
+        let p = engine.prepare(&t);
+        assert!(p.bidi.is_some());
+
+        // Unbounded measure must stay finite and match the wider paragraph.
+        let natural = engine.measure(&p, None);
+        let w0 = engine
+            .measure_exact(&engine.prepare(&text(&[(line0, plain(14.0))])), None)
+            .width
+            .0;
+        let w1 = engine
+            .measure_exact(&engine.prepare(&text(&[(line1, plain(14.0))])), None)
+            .width
+            .0;
+        let expected_w = w0.max(w1).ceil();
+        assert!(
+            natural.width.0 > 0.0 && natural.width.0 < 1000.0,
+            "{natural:?}"
+        );
+        assert!(
+            (natural.width.0 - expected_w).abs() <= 1.0,
+            "{natural:?} vs {expected_w}"
+        );
+
+        // first_baseline agrees with line 0.
+        let box_w = 260.0;
+        let baseline = engine
+            .first_baseline(&p, px(box_w))
+            .expect("first baseline");
+        let m = engine.measure(&p, Some(px(box_w)));
+        let laid = engine.layout(&p, Size::new(px(box_w), m.height));
+        let lines = engine.lines(&laid);
+        assert_eq!(lines.len(), 2);
+        assert!((baseline.0 - (lines[0].y + lines[0].ascender).0).abs() < 0.01);
+
+        // caret_rect, hit_test, and range_rects span both chunks cleanly.
+        let c0 = engine
+            .caret_rect(&laid, TextPosition::new(0, Affinity::Downstream))
+            .expect("caret 0");
+        let c1 = engine
+            .caret_rect(&laid, TextPosition::new(split, Affinity::Downstream))
+            .expect("caret split");
+        assert!(c0.origin.x.0 < 2.0, "{c0:?}");
+        assert!(c1.origin.x.0 > 100.0, "{c1:?}");
+
+        let hit0 = engine.hit_test(
+            &laid,
+            nsh_core::geometry::point(Points(0.5), Points(lines[0].y.0 + 1.0)),
+        );
+        let hit1 = engine.hit_test(
+            &laid,
+            nsh_core::geometry::point(
+                Points(lines[1].x.0 + lines[1].width.0 / 2.0),
+                Points(lines[1].y.0 + 1.0),
+            ),
+        );
+        assert_eq!(hit0.offset, 0);
+        assert!(hit1.offset >= split && hit1.offset <= total_len, "{hit1:?}");
+
+        let mut rects = Vec::new();
+        engine.range_rects(&laid, 0..total_len, &mut rects);
+        assert!(rects.len() >= 2, "{rects:?}");
+        assert!(
+            rects
+                .iter()
+                .any(|r| (r.origin.y.0 - lines[0].y.0).abs() < 0.5)
+        );
+        assert!(
+            rects
+                .iter()
+                .any(|r| (r.origin.y.0 - lines[1].y.0).abs() < 0.5)
+        );
     }
 
     /// [`offset_map`] answers what [`from_cut`] does, margins and cuts alike.
@@ -6313,6 +8696,55 @@ mod tests {
     }
 
     #[test]
+    fn tight_line_height_reports_glyph_vertical_overflow() {
+        let engine = engine();
+        let overflow = |t: &AttributedText, width: Option<f32>, frame_height: Option<f32>| {
+            let (size, layout) = layout_of(&engine, t, width);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            layout_vertical_overflow(win, 0.0, frame_height.unwrap_or(size.height.0))
+        };
+
+        // M3 displayLarge (57 / 64) on Segoe UI (~1.33em natural height) has
+        // negative half-leading, so both ascenders and descenders reach outside
+        // the 64pt line box.
+        let tight = text(&[(
+            "Aa Large",
+            ResolvedTextStyle {
+                font_size: px(57.0),
+                line_height: px(64.0),
+                ..Default::default()
+            },
+        )]);
+        let (above, below) = overflow(&tight, None, None);
+        assert!(
+            above > 0.0 && below > 0.0,
+            "expected overhang: ({above}, {below})"
+        );
+
+        // Loose line height needs no extra clip room.
+        let loose = text(&[(
+            "Aa Large",
+            ResolvedTextStyle {
+                font_size: px(16.0),
+                line_height: px(30.0),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(overflow(&loose, None, None), (0.0, 0.0));
+
+        // Extra lines below a fixed-height frame stay clipped.
+        let multi = text(&[(
+            "First line\nSecond line\nThird line",
+            ResolvedTextStyle {
+                font_size: px(16.0),
+                line_height: px(30.0),
+                ..Default::default()
+            },
+        )]);
+        assert_eq!(overflow(&multi, Some(200.0), Some(30.0)), (0.0, 0.0));
+    }
+
+    #[test]
     fn letter_spacing_widens() {
         let engine = engine();
         let t = text(&[("Spacing", plain(15.0))]);
@@ -6358,6 +8790,547 @@ mod tests {
         assert_eq!(digits(variant, "normal"), proportional);
     }
 
+    fn test_font_bytes(rel: &str) -> Option<Vec<u8>> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).ok()
+    }
+
+    #[test]
+    fn font_variations_apply() {
+        let (Some(bare_variable), Some(variable)) = (
+            test_font_bytes("../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"),
+            test_font_bytes("tests/fonts/InterVariable-Stat-Subset.ttf"),
+        ) else {
+            return;
+        };
+        for (family, data) in [
+            ("Adwaita Sans", bare_variable.as_slice()),
+            ("NSH Test Variable", variable.as_slice()),
+        ] {
+            add_font(data).unwrap();
+            let engine = engine();
+            let width = |axes: &str, weight| {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new(family)),
+                    font_weight: weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..plain(40.0)
+                };
+                engine
+                    .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                    .width
+            };
+            let normal = width("normal", 400);
+            // Both ends of the axis: the platform may pick one by the font size.
+            let small = width("'opsz' 14", 400);
+            let display = width("'opsz' 32", 400);
+            assert!((display - small).abs() > px(1.0), "{display} {small}");
+            // The weight stays, and a `wght` axis wins over it, as in CSS.
+            let bold = width("normal", 900);
+            assert!((bold - normal).abs() > px(1.0), "{bold} {normal}");
+            assert_eq!(width("'opsz' 14", 900), bold);
+            assert!((width("'opsz' 32", 900) - display).abs() > px(1.0));
+            let wght = width("'wght' 900", 400);
+            assert!((wght - bold).abs() < px(0.5), "{wght} {bold}");
+            // An axis the font lacks does nothing.
+            assert!((width("'GRAD' 150", 400) - normal).abs() < px(0.5));
+            assert_eq!(width("normal", 400), normal);
+        }
+    }
+
+    #[test]
+    fn registered_variable_fonts_take_the_weights_of_the_file() {
+        use skrifa::{MetadataProvider as _, instance::Size};
+        let (Some(bare_variable), Some(variable)) = (
+            test_font_bytes("../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf"),
+            test_font_bytes("tests/fonts/InterVariable-Stat-Subset.ttf"),
+        ) else {
+            return;
+        };
+        // Without a `STAT` table, and with one.
+        for (family, data) in [
+            ("Adwaita Sans", bare_variable.as_slice()),
+            ("NSH Test Variable", variable.as_slice()),
+        ] {
+            add_font(data).unwrap();
+            let engine = engine();
+            let file = parse_font(data).unwrap();
+            let glyph = file.charmap().map('H').unwrap();
+            for weight in (100..=900).step_by(100) {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new(family)),
+                    font_weight: weight,
+                    ..plain(40.0)
+                };
+                let prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+                let size = engine.measure(&prepared, None);
+                let at = file.axes().location([("wght", f32::from(weight))]);
+                let advance = file
+                    .glyph_metrics(Size::new(40.0), &at)
+                    .advance_width(glyph);
+                let expected = advance.unwrap() * 8.0;
+                assert!(
+                    (size.width.0 - expected).abs() <= 1.0,
+                    "{family} {weight}: {size:?}, {expected} in the file"
+                );
+                let layout = engine.layout(&prepared, size);
+                let layout = layout.downcast::<WinLayout>().unwrap();
+                // SAFETY: a COM call on a live font face.
+                let simulated = unsafe { layout.runs[0].font.face.0.GetSimulations() };
+                assert_eq!(simulated.0, 0, "{family} {weight}");
+            }
+        }
+    }
+
+    #[test]
+    fn registered_fonts_are_found_by_the_family_in_the_file() {
+        let (Some(variable), Some(black)) = (
+            test_font_bytes("tests/fonts/InterVariable-Stat-Subset.ttf"),
+            test_font_bytes("tests/fonts/Inter-Black-Subset.ttf"),
+        ) else {
+            return;
+        };
+        add_font(&variable).unwrap();
+        add_font(&black).unwrap();
+        for family in ["NSH Test Variable", "NSH Test Black", "nsh test black"] {
+            for weight in [300, 400, 700] {
+                let found = resolve_family(Some(family), weight, false);
+                assert!(found.collection.is_some(), "{family} {weight}");
+                // Inputs draw it too.
+                assert!(found.gdi_custom, "{family} {weight}");
+            }
+        }
+        assert_eq!(
+            resolve_family(Some("NSH Test Black"), 400, false).gdi_name,
+            "NSH Test Black"
+        );
+        // What DirectWrite calls them.
+        for family in ["NSH Test Variable Text", "NSH Test"] {
+            let found = resolve_family(Some(family), 400, false);
+            assert!(found.collection.is_some(), "{family}");
+        }
+    }
+
+    /// DirectWrite has the display face in a family of its own, "NSH Test Serif
+    /// Display": the family in the file has it too, after its regular face.
+    #[test]
+    fn a_display_face_does_not_replace_the_regular_one() {
+        let engine = engine();
+        let width = |family| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                ..plain(40.0)
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                .width
+        };
+        let (Some(regular_font), Some(display_font)) = (
+            test_font_bytes("tests/fonts/Inter-Regular-Subset.ttf"),
+            test_font_bytes("tests/fonts/Inter-Display-Subset.ttf"),
+        ) else {
+            return;
+        };
+        add_font(&regular_font).unwrap();
+        let regular = width("NSH Test Serif");
+        add_font(&display_font).unwrap();
+        assert_eq!(width("NSH Test Serif"), regular);
+        assert!(width("NSH Test Serif Display") < regular - px(5.0));
+    }
+
+    /// Inputs take the names GDI has for registered fonts.
+    #[test]
+    fn fallback_faces_of_registered_fonts_have_their_gdi_names() {
+        let (Some(variable), Some(black)) = (
+            test_font_bytes("tests/fonts/InterVariable-Stat-Subset.ttf"),
+            test_font_bytes("tests/fonts/Inter-Black-Subset.ttf"),
+        ) else {
+            return;
+        };
+        add_font(&variable).unwrap();
+        add_font(&black).unwrap();
+        let family = resolve_family(Some("'NSH Test Black', 'NSH Test Variable'"), 400, false);
+        let text: Vec<u16> = "HΔ".encode_utf16().collect();
+        assert_eq!(
+            fallback_faces(&text, &family, 400, false, ""),
+            [(1, 1, "NSH Test Variable Text".to_owned())]
+        );
+    }
+
+    struct TempFontDir(std::path::PathBuf);
+
+    impl TempFontDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("nsh-font-test-{}-{tag}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempFontDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Clones a TrueType fixture and replaces `old_family` (plus its
+    /// space-stripped PostScript name) with `new_family` of the same length,
+    /// updating table and `head` checksums so the font stays spec-compliant.
+    fn rename_ttf(base: &[u8], old_family: &str, new_family: &str) -> Vec<u8> {
+        let mut data = base.to_vec();
+        let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let checksum = |slice: &[u8]| -> u32 {
+            let mut sum = 0u32;
+            for chunk in slice.chunks(4) {
+                let mut word = [0u8; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(word));
+            }
+            sum
+        };
+        let encode_utf16be =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let replace_utf16be = |table: &mut [u8], from: &str, to: &str| -> usize {
+            let from = encode_utf16be(from);
+            let to = encode_utf16be(to);
+            assert_eq!(from.len(), to.len(), "replacement must keep byte length");
+            let mut replaced = 0;
+            let mut i = 0;
+            while i + from.len() <= table.len() {
+                if table[i..].starts_with(&from) {
+                    table[i..i + from.len()].copy_from_slice(&to);
+                    replaced += 1;
+                    i += from.len();
+                } else {
+                    i += 1;
+                }
+            }
+            replaced
+        };
+
+        let mut head_offset = None;
+        let mut name_record = None;
+        for idx in 0..num_tables {
+            let rec = 12 + idx * 16;
+            let tag = &data[rec..rec + 4];
+            let offset = u32::from_be_bytes(data[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(data[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            if tag == b"head" {
+                head_offset = Some(offset);
+            } else if tag == b"name" {
+                name_record = Some((rec, offset, len));
+            }
+        }
+        let (rec, name_off, name_len) = name_record.expect("fixture has name table");
+        let head_off = head_offset.expect("fixture has head table");
+
+        let count = replace_utf16be(
+            &mut data[name_off..name_off + name_len],
+            old_family,
+            new_family,
+        );
+        assert!(count > 0, "expected {old_family:?} in fixture name table");
+        let old_ps = old_family.replace(' ', "");
+        let new_ps = new_family.replace(' ', "");
+        if old_ps != old_family {
+            let ps_count =
+                replace_utf16be(&mut data[name_off..name_off + name_len], &old_ps, &new_ps);
+            assert!(ps_count > 0, "expected {old_ps:?} in fixture name table");
+        }
+
+        let name_sum = checksum(&data[name_off..name_off + name_len]);
+        data[rec + 4..rec + 8].copy_from_slice(&name_sum.to_be_bytes());
+        data[head_off + 8..head_off + 12].copy_from_slice(&0u32.to_be_bytes());
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&data));
+        data[head_off + 8..head_off + 12].copy_from_slice(&adj.to_be_bytes());
+        data
+    }
+
+    fn registry_key_count(key: u64) -> usize {
+        let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        registry.0.files.iter().filter(|&&k| k == key).count()
+    }
+
+    #[test]
+    fn file_backed_variable_font_matches_weights_families_and_gdi() {
+        use skrifa::{MetadataProvider as _, instance::Size};
+
+        let (Some(variable), Some(black)) = (
+            test_font_bytes("tests/fonts/InterVariable-Stat-Subset.ttf"),
+            test_font_bytes("tests/fonts/Inter-Black-Subset.ttf"),
+        ) else {
+            return;
+        };
+        let var_bytes = rename_ttf(&variable, "NSH Test Variable", "NSH File Variable");
+        let black_bytes = rename_ttf(&black, "NSH Test Black", "NSH File Black");
+        let dir = TempFontDir::new("var-file");
+        let var_path = dir.write("variable.ttf", &var_bytes);
+        let black_path = dir.write("black.ttf", &black_bytes);
+
+        let engine = engine();
+        assert_eq!(
+            engine.register_font_file(&mut || Some(var_path.clone())),
+            Ok(true)
+        );
+        assert_eq!(
+            engine.register_font_file(&mut || Some(black_path.clone())),
+            Ok(true)
+        );
+
+        let file = parse_font(&var_bytes).unwrap();
+        let glyph = file.charmap().map('H').unwrap();
+        for weight in (100..=900).step_by(100) {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("NSH File Variable")),
+                font_weight: weight,
+                ..plain(40.0)
+            };
+            let prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+            let size = engine.measure(&prepared, None);
+            let at = file.axes().location([("wght", f32::from(weight))]);
+            let advance = file
+                .glyph_metrics(Size::new(40.0), &at)
+                .advance_width(glyph);
+            let expected = advance.unwrap() * 8.0;
+            assert!(
+                (size.width.0 - expected).abs() <= 1.0,
+                "NSH File Variable {weight}: {size:?}, {expected} in the file"
+            );
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<WinLayout>().unwrap();
+            // SAFETY: a COM call on a live font face.
+            let simulated = unsafe { layout.runs[0].font.face.0.GetSimulations() };
+            assert_eq!(simulated.0, 0, "NSH File Variable {weight}");
+        }
+
+        for family in ["NSH File Variable", "NSH File Black", "nsh file black"] {
+            for weight in [300, 400, 700] {
+                let found = resolve_family(Some(family), weight, false);
+                assert!(found.collection.is_some(), "{family} {weight}");
+                assert!(found.gdi_custom, "{family} {weight}");
+                assert!(has_gdi_family(family), "{family} {weight}");
+            }
+        }
+        assert_eq!(
+            resolve_family(Some("NSH File Black"), 400, false).gdi_name,
+            "NSH File Black"
+        );
+        for family in ["NSH File Variable Text", "NSH File"] {
+            let found = resolve_family(Some(family), 400, false);
+            assert!(found.collection.is_some(), "{family}");
+        }
+
+        let family = resolve_family(Some("'NSH File Black', 'NSH File Variable'"), 400, false);
+        let units: Vec<u16> = "HΔ".encode_utf16().collect();
+        assert_eq!(
+            fallback_faces(&units, &family, 400, false, ""),
+            [(1, 1, "NSH File Variable Text".to_owned())]
+        );
+    }
+
+    #[test]
+    fn file_then_memory_registration_deduplicates() {
+        let Some(regular) = test_font_bytes("tests/fonts/Inter-Regular-Subset.ttf") else {
+            return;
+        };
+        let bytes = rename_ttf(&regular, "NSH Test Serif", "NSH Dedup F2M1");
+        let key = hash(&bytes);
+        let dir = TempFontDir::new("dedup-f2m");
+        let path = dir.write("font.ttf", &bytes);
+
+        assert_eq!(registry_key_count(key), 0);
+
+        assert_eq!(add_font_file(&path), Ok(true));
+        assert_eq!(registry_key_count(key), 1);
+
+        add_font(&bytes).unwrap();
+        assert_eq!(registry_key_count(key), 1);
+    }
+
+    #[test]
+    fn memory_then_file_registration_deduplicates() {
+        let Some(regular) = test_font_bytes("tests/fonts/Inter-Regular-Subset.ttf") else {
+            return;
+        };
+        let bytes = rename_ttf(&regular, "NSH Test Serif", "NSH Dedup M2F1");
+        let key = hash(&bytes);
+        let dir = TempFontDir::new("dedup-m2f");
+        let path = dir.write("font.ttf", &bytes);
+
+        assert_eq!(registry_key_count(key), 0);
+
+        add_font(&bytes).unwrap();
+        assert_eq!(registry_key_count(key), 1);
+
+        assert_eq!(add_font_file(&path), Ok(true));
+        assert_eq!(registry_key_count(key), 1);
+    }
+
+    #[test]
+    fn add_font_file_defers_woff_and_rejects_missing_or_invalid() {
+        let dir = TempFontDir::new("woff-invalid");
+        let woff = dir.write("font.woff", b"wOFF\x00\x01\x00\x00payload");
+        let woff2 = dir.write("font.woff2", b"wOF2\x00\x01\x00\x00payload");
+        let short = dir.write("short.ttf", b"ab");
+        let invalid = dir.write("invalid.ttf", b"not a valid font file");
+        let missing = dir.0.join("missing.ttf");
+
+        assert_eq!(add_font_file(&woff), Ok(false));
+        assert_eq!(add_font_file(&woff2), Ok(false));
+        assert_eq!(add_font_file(&short), Ok(false));
+        assert!(add_font_file(&missing).is_err());
+        assert!(add_font_file(&invalid).is_err());
+    }
+
+    #[test]
+    fn win32_font_path_strips_short_verbatim_drive_only() {
+        assert_eq!(
+            win32_font_path(Path::new(r"\\?\C:\fonts\demo.ttf"))
+                .unwrap()
+                .to_string_lossy(),
+            r"C:\fonts\demo.ttf"
+        );
+        let unc = r"\\?\UNC\server\share\demo.ttf";
+        assert_eq!(
+            win32_font_path(Path::new(unc)).unwrap().to_string_lossy(),
+            unc
+        );
+        let boundary_short = format!(r"C:\{}.ttf", "a".repeat(252));
+        assert_eq!(boundary_short.len(), 259);
+        assert_eq!(
+            win32_font_path(Path::new(&format!(r"\\?\{boundary_short}")))
+                .unwrap()
+                .to_string_lossy(),
+            boundary_short
+        );
+        let boundary_long = format!(r"\\?\C:\{}.ttf", "a".repeat(253));
+        assert_eq!(boundary_long.len() - 4, 260);
+        assert_eq!(
+            win32_font_path(Path::new(&boundary_long))
+                .unwrap()
+                .to_string_lossy(),
+            boundary_long
+        );
+    }
+
+    #[test]
+    fn file_backed_font_accepts_canonicalized_verbatim_path() {
+        let Some(regular) = test_font_bytes("tests/fonts/Inter-Regular-Subset.ttf") else {
+            return;
+        };
+        let bytes = rename_ttf(&regular, "NSH Test Serif", "NSH Verbatim 1");
+        let dir = TempFontDir::new("verbatim");
+        let path = dir.write("verbatim.ttf", &bytes);
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "expected verbatim path from canonicalize: {canonical:?}"
+        );
+        if canonical.as_os_str().len() - 4 < 260 {
+            assert!(
+                !win32_font_path(&canonical)
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(r"\\?\")
+            );
+        }
+
+        assert_eq!(add_font_file(&canonical), Ok(true));
+        let found = resolve_family(Some("NSH Verbatim 1"), 400, false);
+        assert!(found.collection.is_some());
+        assert!(found.gdi_custom);
+        assert!(has_gdi_family("NSH Verbatim 1"));
+    }
+
+    #[test]
+    fn file_backed_font_allows_rename_and_temp_dir_removal_while_active() {
+        use skrifa::{
+            MetadataProvider as _,
+            instance::{LocationRef, Size},
+        };
+
+        let Some(regular) = test_font_bytes("tests/fonts/Inter-Regular-Subset.ttf") else {
+            return;
+        };
+        let bytes = rename_ttf(&regular, "NSH Test Serif", "NSH LiveMove 1");
+        let dir = TempFontDir::new("live-move");
+        let font_path = dir.write("live.ttf", &bytes);
+        let engine = engine();
+        assert_eq!(
+            engine.register_font_file(&mut || Some(font_path.clone())),
+            Ok(true)
+        );
+
+        let file = parse_font(&bytes).unwrap();
+        let glyph = file.charmap().map('H').unwrap();
+        let expected_h = file
+            .glyph_metrics(Size::new(40.0), LocationRef::default())
+            .advance_width(glyph)
+            .unwrap();
+
+        let style = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("NSH LiveMove 1")),
+            ..plain(40.0)
+        };
+        let before_prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+        let before_size = engine.measure(&before_prepared, None);
+        assert!(
+            (before_size.width.0 - expected_h * 8.0).abs() <= 1.0,
+            "{before_size:?}, expected {}",
+            expected_h * 8.0
+        );
+        let active_layout = engine.layout(&before_prepared, before_size);
+        let active_win = active_layout.downcast::<WinLayout>().unwrap();
+        assert!(!active_win.runs.is_empty());
+
+        let renamed_path = dir.0.join("live-renamed.ttf");
+        std::fs::rename(&font_path, &renamed_path).unwrap();
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        assert!(!dir.0.exists());
+
+        let after_prepared = engine.prepare(&text(&[("HHHH", style)]));
+        let after_size = engine.measure(&after_prepared, None);
+        assert!(
+            (after_size.width.0 - expected_h * 4.0).abs() <= 1.0,
+            "{after_size:?}, expected {}",
+            expected_h * 4.0
+        );
+        let after_layout = engine.layout(&after_prepared, after_size);
+        let after_win = after_layout.downcast::<WinLayout>().unwrap();
+        assert!(!after_win.runs.is_empty());
+        drop(active_layout);
+    }
+
+    #[test]
+    fn gdi_file_failure_falls_back_to_memory_registration() {
+        let Some(regular) = test_font_bytes("tests/fonts/Inter-Regular-Subset.ttf") else {
+            return;
+        };
+        let bytes = rename_ttf(&regular, "NSH Test Serif", "NSH Gdi Fallbk");
+        let missing = HSTRING::from(r"C:\nsh-nonexistent-gdi-fallback-test.ttf");
+
+        assert!(!has_gdi_family("NSH Gdi Fallbk"));
+        let (handles_before, handles_after) = {
+            let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = &mut registry.0;
+            let before = r.gdi_handles.len();
+            register_gdi_file_or_mem(r, &missing, &bytes);
+            (before, r.gdi_handles.len())
+        };
+
+        assert_eq!(handles_after, handles_before + 1);
+        assert!(has_gdi_family("NSH Gdi Fallbk"));
+    }
+
     #[test]
     fn input_placeholder_applies_explicit_font_features() {
         let engine = engine();
@@ -6369,7 +9342,7 @@ mod tests {
                 ..plain(20.0)
             };
             let t = text(&[("1111 abc", style)]);
-            let format = engine.format(&t, false).unwrap();
+            let format = engine.format(&t, false, true).unwrap();
             let units: Vec<u16> = t.text.encode_utf16().collect();
             // SAFETY: COM calls with valid text and live objects.
             let layout = unsafe {
@@ -6428,9 +9401,332 @@ mod tests {
             near(top + 30.0, up + down) && near(top, 0.0),
             "{top} {up} {down}"
         );
-        // Its middle above the baseline.
+        // Middle above the baseline.
         let (top, up, _) = place(nsh_core::VerticalAlign::Middle);
         assert!(top + 15.0 < up, "{top} {up}");
+    }
+
+    #[test]
+    fn baseline_shift_grows_the_line_of_a_shifted_run() {
+        let engine = engine();
+        let measure = |shift: f32, line_height: f32| {
+            let base = ResolvedTextStyle {
+                font_size: px(14.0),
+                line_height: px(line_height),
+                ..Default::default()
+            };
+            let t = text(&[
+                ("x", base),
+                (
+                    "2",
+                    ResolvedTextStyle {
+                        font_size: px(10.0),
+                        baseline_shift: px(shift),
+                        ..base
+                    },
+                ),
+                ("y", base),
+            ]);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let baseline = engine
+                .first_baseline(&prepared, size.width)
+                .expect("a first line");
+            let layout = engine.layout(&prepared, size);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let baselines: Vec<f32> = win.runs.iter().map(|r| r.baseline).collect();
+            (size.height.0, baseline.0, baselines)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+
+        let (flat, flat_base, _) = measure(0.0, 0.0);
+        // A small superscript keeps the 10 pt run inside the 14 pt line.
+        let (small_h, small_base, small_runs) = measure(4.0, 0.0);
+        assert!(near(small_h, flat), "{small_h} vs {flat}");
+        assert!(near(small_base, flat_base), "{small_base} vs {flat_base}");
+        assert_eq!(small_runs.len(), 3, "{small_runs:?}");
+        assert!(near(small_runs[0], small_base), "{small_runs:?}");
+        assert!(near(small_runs[1], small_base - 4.0), "{small_runs:?}");
+        assert!(near(small_runs[2], small_base), "{small_runs:?}");
+
+        // Raised past ascent: line grows above and baseline moves down.
+        let (up_h, up_base, up_runs) = measure(12.0, 0.0);
+        assert!(up_h >= flat + 7.0, "{up_h} vs {flat}");
+        assert!(up_base > flat_base + 7.0, "{up_base} vs {flat_base}");
+        assert!(near(up_runs[1], up_base - 12.0), "{up_runs:?}");
+
+        // Lowered past descent: line grows below while baseline stays put.
+        let (down_h, down_base, down_runs) = measure(-9.0, 0.0);
+        assert!(down_h >= flat + 5.0, "{down_h} vs {flat}");
+        assert!(near(down_base, flat_base), "{down_base} vs {flat_base}");
+        assert!(near(down_runs[1], down_base + 9.0), "{down_runs:?}");
+
+        // A fixed line height keeps shifts that fit and grows for those
+        // that reach past it.
+        let (fit_h, _, _) = measure(4.0, 24.0);
+        assert!(near(fit_h, 24.0), "{fit_h}");
+        let (tall_up_h, _, _) = measure(20.0, 24.0);
+        assert!(tall_up_h > 24.0, "{tall_up_h}");
+        let (tall_down_h, _, _) = measure(-12.0, 24.0);
+        assert!(tall_down_h > 24.0, "{tall_down_h}");
+    }
+
+    #[test]
+    fn baseline_shift_splits_same_font_runs_ltr_and_rtl() {
+        let engine = engine();
+        let body = plain(14.0);
+        let shifted = |shift: f32| ResolvedTextStyle {
+            baseline_shift: px(shift),
+            ..body
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+
+        // Same font, size and weight across all three spans (LTR).
+        let ltr = text(&[("x", body), ("2", shifted(6.0)), ("y", body)]);
+        let (_, layout) = layout_of(&engine, &ltr, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.runs.len(), 3, "expected 3 split runs");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base));
+        assert!(near(win.runs[1].baseline, base - 6.0));
+        assert!(near(win.runs[2].baseline, base));
+        assert!(near(
+            win.runs[1].left(),
+            win.runs[0].left() + win.runs[0].width()
+        ));
+        assert!(near(
+            win.runs[2].left(),
+            win.runs[1].left() + win.runs[1].width()
+        ));
+
+        // Same font, size and weight across all three spans (RTL).
+        let rtl = text(&[
+            ("\u{05D0}\u{05D1}", body),
+            ("\u{05D2}", shifted(-5.0)),
+            ("\u{05D3}\u{05D4}", body),
+        ]);
+        let (_, layout) = layout_of(&engine, &rtl, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.runs.len(), 3, "expected 3 split RTL runs");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let run_for = |offset: u32| {
+            win.runs
+                .iter()
+                .find(|r| r.indices.contains(&offset))
+                .expect("run for offset")
+        };
+        let (r0, r1, r2) = (run_for(0), run_for(2), run_for(3));
+        assert!(near(r0.baseline, base));
+        assert!(near(r1.baseline, base + 5.0));
+        assert!(near(r2.baseline, base));
+        assert!(r1.left() + r1.width() <= r0.left() + 0.02);
+        assert!(r2.left() + r2.width() <= r1.left() + 0.02);
+
+        // Same font, size and weight with differing non-zero shifts (LTR).
+        let diff_shifts = text(&[("x", shifted(6.0)), ("2", shifted(-5.0))]);
+        let (_, layout) = layout_of(&engine, &diff_shifts, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(
+            win.runs.len(),
+            2,
+            "expected 2 split runs for differing shifts"
+        );
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(near(win.runs[0].baseline, base - 6.0));
+        assert!(near(win.runs[1].baseline, base + 5.0));
+
+        // Superscript-sized "f" + shifted "i" stays split on installed fonts
+        // without calling `SetTypography` for `baseline_shift`.
+        for family in ["Calibri", "Georgia"] {
+            let fbody = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                ..plain(16.0)
+            };
+            let fsup = ResolvedTextStyle {
+                font_size: px(11.0),
+                baseline_shift: px(6.0),
+                ..fbody
+            };
+            let lig = text(&[("f", fbody), ("i", fsup)]);
+            let (_, layout) = layout_of(&engine, &lig, None);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+            assert!(
+                win.runs.len() == 2
+                    && win.runs[0].indices.contains(&0)
+                    && win.runs[1].indices.contains(&1),
+                "{family}: expected f and superscript i in separate runs, got {} runs with indices {:?}",
+                win.runs.len(),
+                win.runs.iter().map(|r| &r.indices).collect::<Vec<_>>()
+            );
+            assert!(near(win.runs[0].baseline, base));
+            assert!(near(win.runs[1].baseline, base - 6.0));
+            // Same non-zero shift stays together in one run.
+            let lig_same = text(&[("fi", fsup)]);
+            let (_, layout) = layout_of(&engine, &lig_same, None);
+            let win = layout.downcast::<WinLayout>().expect("WinLayout");
+            assert_eq!(
+                win.runs.len(),
+                1,
+                "{family}: expected fi within one shifted span to stay in one run, got {}",
+                win.runs.len()
+            );
+        }
+
+        // Keeping `baseline_shift` off `SetTypography` preserves identical
+        // `Segoe UI` kerning on `"Water is "` whether laid out alone or after
+        // a paragraph containing a shifted span.
+        let segoe = DWriteTextEngine::new("Segoe UI".into());
+        let segoe_body = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("Segoe UI")),
+            ..plain(15.0)
+        };
+        let segoe_sub = ResolvedTextStyle {
+            baseline_shift: px(-3.0),
+            ..segoe_body
+        };
+        let alone = text(&[("Water is ", segoe_body)]);
+        let after_shift = text(&[
+            ("H", segoe_body),
+            ("2", segoe_sub),
+            ("O\n", segoe_body),
+            ("Water is ", segoe_body),
+        ]);
+        let (_, alone_layout) = layout_of(&segoe, &alone, None);
+        let (_, after_layout) = layout_of(&segoe, &after_shift, None);
+        let alone_win = alone_layout.downcast::<WinLayout>().expect("WinLayout");
+        let after_win = after_layout.downcast::<WinLayout>().expect("WinLayout");
+        let tail_line = &after_win.lines[1];
+        assert_eq!(
+            alone_win.runs[0].advances,
+            after_win.runs[tail_line.runs.start].advances
+        );
+    }
+
+    #[test]
+    fn baseline_shift_moves_span_backgrounds_and_padding() {
+        let engine = engine();
+        let bg = |node, color| {
+            Some(nsh_core::TextBackground {
+                color: Color(color),
+                radius: px(2.0),
+                node,
+                top: Default::default(),
+                bottom: Default::default(),
+            })
+        };
+        let body = plain(14.0);
+        let up = ResolvedTextStyle {
+            font_size: px(10.0),
+            baseline_shift: px(6.0),
+            background: bg(1, 0xff00_00ff),
+            ..body
+        };
+        let normal = ResolvedTextStyle {
+            background: bg(2, 0x00ff_00ff),
+            ..body
+        };
+        // Shifted span starts the line; the unshifted span's background must
+        // stay anchored to the line baseline rather than the first run's.
+        let t = text(&[("sup", up), ("base", normal)]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let mut rects = Vec::new();
+        win.background_rects(&t, |x, y, w, h, _, c| rects.push((x, y, w, h, c)));
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        let sup_rect = rects.iter().find(|r| r.4 == Color(0xff00_00ff)).unwrap();
+        let base_rect = rects.iter().find(|r| r.4 == Color(0x00ff_00ff)).unwrap();
+        let sup_run = &win.runs[0];
+        let base_run = &win.runs[1];
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        assert!(near(sup_run.baseline, base - 6.0));
+        assert!(near(base_run.baseline, base));
+        assert!(near(sup_rect.1, sup_run.baseline - sup_run.font.extents.0));
+        assert!(near(
+            sup_rect.3,
+            sup_run.font.extents.0 + sup_run.font.extents.1
+        ));
+        assert!(near(
+            base_rect.1,
+            base_run.baseline - base_run.font.extents.0
+        ));
+        assert!(near(
+            base_rect.3,
+            base_run.font.extents.0 + base_run.font.extents.1
+        ));
+
+        // Padded shifted span: `[U+FFFC]\u{2060}2\u{2060}[U+FFFC]`.
+        let mut padded = AttributedText::default();
+        padded.push("x", body);
+        let pad = nsh_core::geometry::size(px(5.0), px(0.0));
+        padded.push_attachment(pad, up);
+        padded.push("\u{2060}2\u{2060}", up);
+        padded.push_attachment(pad, up);
+        padded.push("y", body);
+        let (_, layout) = layout_of(&engine, &padded, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        let shifted_run = win
+            .runs
+            .iter()
+            .find(|r| (r.baseline - (base - 6.0)).abs() < 0.02)
+            .expect("shifted run");
+        let mut rects = Vec::new();
+        win.background_rects(&padded, |x, y, w, h, _, c| rects.push((x, y, w, h, c)));
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        let (_, y, w, h, _) = rects[0];
+        assert!(
+            w > shifted_run.width() + 8.0,
+            "{w} vs {}",
+            shifted_run.width()
+        );
+        assert!(near(y, shifted_run.baseline - shifted_run.font.extents.0));
+        assert!(near(
+            h,
+            shifted_run.font.extents.0 + shifted_run.font.extents.1
+        ));
+    }
+
+    #[test]
+    fn baseline_shift_updates_ink_y_and_paragraph_cut_ellipsis() {
+        let engine = engine();
+        let body = plain(14.0);
+        let up = ResolvedTextStyle {
+            baseline_shift: px(14.0),
+            ..body
+        };
+        let t = text(&[("a", body), ("b", up)]);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        let shifted = &win.runs[1];
+        assert!(
+            win.lines[0].ink_y.0 <= shifted.baseline - shifted.font.extents.0 + 0.02,
+            "{:?} vs {}",
+            win.lines[0].ink_y,
+            shifted.baseline - shifted.font.extents.0
+        );
+
+        // First paragraph is unshifted; second paragraph starts shifted.
+        // The ellipsis ending line 1 must stay on paragraph 1's baseline.
+        let mut cut_text = text(&[("First line\n", body), ("Second line", up)]);
+        cut_text.max_lines = 1;
+        cut_text.ellipsize = EllipsizeMode::Tail;
+        let (_, layout) = layout_of(&engine, &cut_text, Some(200.0));
+        let win = layout.downcast::<WinLayout>().expect("WinLayout");
+        assert_eq!(win.lines.len(), 1);
+        let base = (win.lines[0].info.y + win.lines[0].info.ascender).0;
+        assert!(
+            !win.runs.is_empty(),
+            "expected paragraph-cut runs including ellipsis"
+        );
+        for run in &win.runs {
+            assert!(
+                (run.baseline - base).abs() < 0.02,
+                "ellipsis or first line shifted: {} vs {base}",
+                run.baseline
+            );
+        }
     }
 
     /// The paragraph's fixed line height is its root strut's, not the line
@@ -6643,6 +9939,482 @@ mod tests {
             let shown = drawn(&t, &layout);
             assert_eq!(shown.starts_with("Start"), keeps_start, "{mode:?}: {shown}");
             assert_eq!(shown.ends_with(", end"), keeps_end, "{mode:?}: {shown}");
+        }
+    }
+
+    fn line_drawn(t: &AttributedText, l: &WinLayout, k: usize) -> String {
+        let units: Vec<u16> = t.text.encode_utf16().collect();
+        let mut seen = Vec::new();
+        for run in &l.runs[l.lines[k].runs.clone()] {
+            for &i in run.indices.iter() {
+                if seen.last() != Some(&i) {
+                    seen.push(i);
+                }
+            }
+        }
+        seen.iter()
+            .filter_map(|&i| units.get(i as usize))
+            .map(|&u| char::from_u32(u32::from(u)).unwrap_or('?'))
+            .collect()
+    }
+
+    fn line_indices(l: &WinLayout, k: usize) -> Vec<u32> {
+        l.runs[l.lines[k].runs.clone()]
+            .iter()
+            .flat_map(|r| r.indices.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn multiline_head_and_middle_ellipses() {
+        let engine = engine();
+        let long = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma, end";
+        let width = px(150.0);
+        for max_lines in [2u32, 3] {
+            let mut full_t = text(&[(long, plain(14.0))]);
+            let full_p = engine.prepare(&full_t);
+            let full_size = engine.measure(&full_p, Some(width));
+            let full_layout = engine.layout(&full_p, full_size);
+            let full_win = full_layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                full_win.lines.len() > max_lines as usize,
+                "fixture must exceed {max_lines} lines: {}",
+                full_win.lines.len()
+            );
+            let last = max_lines as usize - 1;
+            let last_orig_start = full_win.lines[last].info.start;
+            let text_len = long.encode_utf16().count() as u32;
+
+            for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+                full_t.max_lines = max_lines;
+                full_t.ellipsize = mode;
+                let p = engine.prepare(&full_t);
+                let size = engine.measure(&p, Some(width));
+                let layout = engine.layout(&p, size);
+                let l = layout.downcast::<WinLayout>().unwrap();
+                assert_eq!(
+                    l.lines.len(),
+                    max_lines as usize,
+                    "{mode:?} max={max_lines}"
+                );
+                // Prefix lines must match the uncut layout without reflowing.
+                for k in 0..last {
+                    assert_eq!(
+                        l.lines[k].info.start, full_win.lines[k].info.start,
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                    assert_eq!(
+                        l.lines[k].info.end, full_win.lines[k].info.end,
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                    assert_eq!(
+                        line_drawn(&full_t, l, k),
+                        line_drawn(&full_t, full_win, k),
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                    assert!(
+                        (l.lines[k].info.width - full_win.lines[k].info.width)
+                            .0
+                            .abs()
+                            < 0.01,
+                        "{mode:?} max={max_lines} line={k}"
+                    );
+                }
+                let last_info = &l.lines[last].info;
+                assert!(
+                    (last_info.x + last_info.width).0 <= width.0 + 1.0,
+                    "{mode:?} max={max_lines} {last_info:?}"
+                );
+                assert_eq!(
+                    (last_info.start, last_info.end),
+                    (last_orig_start, text_len),
+                    "{mode:?} max={max_lines}"
+                );
+                let indices = line_indices(l, last);
+                let last_text = line_drawn(&full_t, l, last);
+                assert!(
+                    last_text.ends_with(", end"),
+                    "{mode:?} max={max_lines}: {last_text:?}"
+                );
+                assert_eq!(
+                    indices[0], last_orig_start,
+                    "{mode:?} max={max_lines}: {indices:?}"
+                );
+                assert_eq!(
+                    *indices.last().unwrap(),
+                    text_len - 1,
+                    "{mode:?} max={max_lines}: {indices:?}"
+                );
+                assert!(
+                    indices.windows(2).any(|w| w[1] > w[0] + 1),
+                    "expected omitted gap in {mode:?} max={max_lines}: {indices:?}"
+                );
+                if mode == EllipsizeMode::Head {
+                    assert!(
+                        indices[1] > last_orig_start + 1,
+                        "head must omit start of last line: {indices:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        indices[1],
+                        last_orig_start + 1,
+                        "middle must keep start of last line: {indices:?}"
+                    );
+                }
+                // Hit testing and range_rects operate in original UTF-16 offsets.
+                let hit_y = (last_info.y + last_info.height * 0.5).0;
+                let hit_end = l.hit_test((last_info.x + last_info.width).0, hit_y);
+                assert_eq!(hit_end.offset, text_len, "{mode:?} max={max_lines}");
+                let hit_start = l.hit_test(last_info.x.0, hit_y);
+                assert_eq!(
+                    hit_start.offset, last_orig_start,
+                    "{mode:?} max={max_lines}"
+                );
+                let mut suffix_rects = Vec::new();
+                l.range_rects((text_len - 5, text_len), |x, y, w, h| {
+                    suffix_rects.push((x, y, w, h));
+                });
+                assert!(!suffix_rects.is_empty(), "{mode:?} max={max_lines}");
+                assert!(
+                    (suffix_rects[0].1 - last_info.y.0).abs() < 0.01,
+                    "{mode:?} max={max_lines}: {suffix_rects:?}"
+                );
+                let mut prefix_rects = Vec::new();
+                l.range_rects((0, 5), |x, y, w, h| {
+                    prefix_rects.push((x, y, w, h));
+                });
+                assert!(!prefix_rects.is_empty(), "{mode:?} max={max_lines}");
+                assert!(prefix_rects[0].1.abs() < 0.01, "{mode:?} max={max_lines}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_multi_paragraph() {
+        let engine = engine();
+        let src = "First\nSecond paragraph content\nThird end";
+        let second_start = src.find("Second").unwrap() as u32;
+        let third_start = src.find("Third").unwrap() as u32;
+        let text_len = src.encode_utf16().count() as u32;
+
+        // Wide box: intervening paragraph(s) omitted without trimming kept paragraphs.
+        for max_lines in [1u32, 2] {
+            for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+                let mut t = text(&[(src, plain(14.0))]);
+                t.max_lines = max_lines;
+                t.ellipsize = mode;
+                let p = engine.prepare(&t);
+                let size = engine.measure(&p, Some(px(400.0)));
+                let layout = engine.layout(&p, size);
+                let l = layout.downcast::<WinLayout>().unwrap();
+                assert_eq!(
+                    l.lines.len(),
+                    max_lines as usize,
+                    "wide {mode:?} max={max_lines}"
+                );
+                let last = max_lines as usize - 1;
+                let indices = line_indices(l, last);
+                let last_text = line_drawn(&t, l, last);
+                assert!(
+                    last_text.ends_with("Third end"),
+                    "wide {mode:?} max={max_lines}: {last_text:?}"
+                );
+                assert!(
+                    indices.windows(2).all(|w| w[0] <= w[1]),
+                    "wide {mode:?} max={max_lines}: {indices:?}"
+                );
+                // The synthetic ellipsis glyph carries the start of the omitted range
+                // (which is a paragraph separator offset in multi-paragraph middle cuts).
+                let ellipsis_pos = if mode == EllipsizeMode::Head {
+                    0
+                } else if max_lines == 1 {
+                    "First".len()
+                } else {
+                    "Second paragraph content".len()
+                };
+                assert!(
+                    indices
+                        .iter()
+                        .enumerate()
+                        .filter(|&(k, _)| k != ellipsis_pos)
+                        .all(|(_, &i)| !is_para_sep(src.as_bytes()[i as usize] as u16)),
+                    "no paragraph separator kept in cut line: {indices:?}"
+                );
+                if max_lines == 2 {
+                    assert_eq!(line_drawn(&t, l, 0), "First");
+                    assert_eq!(indices[0], second_start);
+                } else {
+                    assert_eq!(indices[0], 0);
+                }
+                if mode == EllipsizeMode::Head {
+                    assert_eq!(
+                        indices[1], third_start,
+                        "wide head max={max_lines}: {indices:?}"
+                    );
+                } else {
+                    let expected_prefix = if max_lines == 1 {
+                        "First"
+                    } else {
+                        "Second paragraph content"
+                    };
+                    assert!(
+                        last_text.starts_with(expected_prefix),
+                        "wide middle max={max_lines}: {last_text:?}"
+                    );
+                }
+                assert_eq!(*indices.last().unwrap(), text_len - 1);
+            }
+        }
+
+        // Unbounded width with max_lines < paragraph count matches laid-out height and content.
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(src, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let unbounded = engine.measure(&p, None);
+            let layout = engine.layout(&p, unbounded);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "unbounded {mode:?}");
+            assert!(
+                line_drawn(&t, l, 1).ends_with("Third end"),
+                "unbounded {mode:?}"
+            );
+        }
+
+        // Narrow box: trims within the remaining paragraph(s).
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(src, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(90.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "narrow {mode:?}");
+            let last_info = &l.lines[1].info;
+            assert!(
+                (last_info.x + last_info.width).0 <= 91.0,
+                "narrow {mode:?}: {last_info:?}"
+            );
+            let last_text = line_drawn(&t, l, 1);
+            assert!(last_text.ends_with("end"), "narrow {mode:?}: {last_text:?}");
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("Second"),
+                    "narrow middle: {last_text:?}"
+                );
+            }
+        }
+
+        // Trailing newline: wide box at max_lines = 2 falls back to paragraph_cut.
+        let trailing = "First\nSecond\n";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(trailing, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(200.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "trailing wide {mode:?}");
+            assert_eq!(line_drawn(&t, l, 0), "First");
+            let last_indices = line_indices(l, 1);
+            assert!(
+                last_indices.contains(&(trailing.len() as u32 - 1)),
+                "trailing wide fallback keeps tail ellipsis at trailing break: {last_indices:?}"
+            );
+        }
+
+        // Trailing newline on a trimmed line stays head/middle instead of tail fallback.
+        let trailing_long = "First\nSecond very long line\n";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(trailing_long, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(80.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "trailing narrow {mode:?}");
+            let last_text = line_drawn(&t, l, 1);
+            assert!(
+                last_text.ends_with("line"),
+                "trailing narrow {mode:?}: {last_text:?}"
+            );
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("Sec"),
+                    "trailing narrow middle: {last_text:?}"
+                );
+            }
+        }
+
+        // Trailing newline at max_lines = 1 still keeps the second paragraph.
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(trailing, plain(14.0))]);
+            t.max_lines = 1;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(200.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 1, "trailing max=1 {mode:?}");
+            let last_text = line_drawn(&t, l, 0);
+            assert!(
+                last_text.ends_with("Second"),
+                "trailing max=1 {mode:?}: {last_text:?}"
+            );
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("First"),
+                    "trailing max=1 middle: {last_text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_with_indent() {
+        let engine = engine();
+        let options = nsh_core::TextOptions::default().indent(Some(px(24.0)));
+        // Case A: indent applies to line 0 only (line 1 is a soft-wrapped continuation).
+        let wrapped = "Alpha beta gamma delta epsilon zeta eta theta iota kappa end";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(wrapped, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare_with(&t, &Default::default(), &options);
+            let size = engine.measure(&p, Some(px(140.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "wrapped indent {mode:?}");
+            assert!(
+                l.lines[0].info.x.0 >= 23.0,
+                "line 0 indented: {:?}",
+                l.lines[0].info
+            );
+            assert!(
+                l.lines[1].info.x.0 < 1.0,
+                "line 1 flush: {:?}",
+                l.lines[1].info
+            );
+            assert!(
+                line_drawn(&t, l, 1).ends_with("end"),
+                "wrapped indent {mode:?}: {}",
+                line_drawn(&t, l, 1)
+            );
+            assert!(
+                (l.lines[1].info.x + l.lines[1].info.width).0 <= 141.0,
+                "wrapped indent {mode:?}: {:?}",
+                l.lines[1].info
+            );
+        }
+
+        // Case B: line 1 starts a new indented paragraph.
+        let paras = "First\nSecond long paragraph that must be truncated end";
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[(paras, plain(14.0))]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare_with(&t, &Default::default(), &options);
+            let size = engine.measure(&p, Some(px(140.0)));
+            let layout = engine.layout(&p, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert_eq!(l.lines.len(), 2, "para indent {mode:?}");
+            assert!(
+                l.lines[0].info.x.0 >= 23.0,
+                "line 0 indented: {:?}",
+                l.lines[0].info
+            );
+            assert!(
+                l.lines[1].info.x.0 >= 23.0,
+                "line 1 indented: {:?}",
+                l.lines[1].info
+            );
+            assert!(
+                (l.lines[1].info.x + l.lines[1].info.width).0 <= 141.0,
+                "para indent {mode:?}: {:?}",
+                l.lines[1].info
+            );
+            let last_text = line_drawn(&t, l, 1);
+            assert!(
+                last_text.ends_with("end"),
+                "para indent {mode:?}: {last_text:?}"
+            );
+            if mode == EllipsizeMode::Middle {
+                assert!(
+                    last_text.starts_with("Second"),
+                    "para indent middle: {last_text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_with_attachments() {
+        let engine = engine();
+        let style = plain(14.0);
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[("A ", style)]);
+            t.push_attachment(nsh_core::geometry::size(px(14.0), px(14.0)), style);
+            t.push("\nStart middle words ", style);
+            t.push_attachment(nsh_core::geometry::size(px(14.0), px(14.0)), style);
+            t.push(" more filler words that get cut out ", style);
+            t.push_attachment(nsh_core::geometry::size(px(14.0), px(14.0)), style);
+            t.push(" Z", style);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(160.0)));
+            let layout = engine.layout(&p, size);
+            let points = engine.attachments(&layout);
+            assert_eq!(points.len(), 3, "{mode:?}");
+            assert!(points[0].is_some(), "prefix attachment kept: {mode:?}");
+            assert!(points[1].is_none(), "cut attachment dropped: {mode:?}");
+            let end_pt = points[2].expect("suffix attachment kept");
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 2, "{mode:?}");
+            assert!(
+                end_pt.y >= lines[1].y - px(1.0) && end_pt.y < lines[1].y + lines[1].height,
+                "suffix attachment on line 1: {end_pt:?} vs {:?}",
+                lines[1]
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_head_and_middle_large_suffix_font() {
+        let engine = engine();
+        let small = plain(14.0);
+        let large = plain(28.0);
+        let mut uniform_t = text(&[("First line\nSecond line", small)]);
+        uniform_t.max_lines = 2;
+        uniform_t.ellipsize = EllipsizeMode::Tail;
+        let uniform_h = engine
+            .measure(&engine.prepare(&uniform_t), Some(px(200.0)))
+            .height;
+
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut t = text(&[
+                ("First\nSecond line with plenty of small words ", small),
+                ("BIG", large),
+            ]);
+            t.max_lines = 2;
+            t.ellipsize = mode;
+            let p = engine.prepare(&t);
+            let size = engine.measure(&p, Some(px(160.0)));
+            let layout = engine.layout(&p, size);
+            let lines = engine.lines(&layout);
+            assert_eq!(lines.len(), 2, "{mode:?}");
+            assert!(
+                size.height > uniform_h + px(4.0),
+                "{mode:?}: measured height {size:?} should grow past uniform {uniform_h:?}"
+            );
+            assert!(
+                lines[1].height > lines[0].height + px(4.0),
+                "{mode:?}: line 1 should grow for large suffix: {lines:?}"
+            );
         }
     }
 
@@ -6908,6 +10680,318 @@ mod tests {
         assert!(face.custom);
         assert!(face.fallback.is_some());
         an_inline_system_span_is_set_in_the_system_collection(&engine);
+        a_registered_font_works_in_span_fallback_chains(&engine);
+    }
+
+    fn run_family_name(face: &IDWriteFontFace) -> Option<String> {
+        // SAFETY: COM calls on a live font face.
+        unsafe {
+            let face3: IDWriteFontFace3 = face.cast().ok()?;
+            let names = face3.GetFamilyNames().ok()?;
+            localized_name(&names)
+        }
+    }
+
+    fn family_at_utf16(layout: &WinLayout, offset: u32) -> Option<String> {
+        layout.runs.iter().find_map(|run| {
+            run.indices
+                .contains(&offset)
+                .then(|| run_family_name(&run.font.face.0))
+                .flatten()
+        })
+    }
+
+    fn glyph_at_utf16(layout: &WinLayout, offset: u32) -> Option<u16> {
+        layout.runs.iter().find_map(|run| {
+            let idx = run.indices.iter().position(|&i| i == offset)?;
+            run.glyphs.get(idx).copied()
+        })
+    }
+
+    fn system_fallback_family(
+        engine: &DWriteTextEngine,
+        system: &IDWriteFontCollection,
+        base_name: &str,
+        ch: char,
+    ) -> Option<String> {
+        // SAFETY: COM calls on live objects with local out values.
+        let fallback = unsafe { engine.factory.GetSystemFontFallback().ok()? };
+        let mut units = [0u16; 2];
+        let len = ch.encode_utf16(&mut units).len() as u32;
+        let source: IDWriteTextAnalysisSource = FallbackProbe { units, len }.into();
+        let base = HSTRING::from(base_name);
+        let mut mapped_len = 0u32;
+        let mut mapped_font: Option<IDWriteFont> = None;
+        let mut scale = 1.0f32;
+        // SAFETY: as above; `source` holds `units` for the call.
+        unsafe {
+            fallback
+                .MapCharacters(
+                    &source,
+                    0,
+                    len,
+                    Some(system),
+                    &base,
+                    DWRITE_FONT_WEIGHT(400),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    &mut mapped_len,
+                    &mut mapped_font,
+                    &mut scale,
+                )
+                .ok()?;
+        }
+        dwrite_family_name(&mapped_font?)
+    }
+
+    fn find_fallback_pair(
+        engine: &DWriteTextEngine,
+        avoid_system_match: bool,
+    ) -> Option<(String, String, String, char)> {
+        let system = engine.system.as_ref()?;
+        let primaries = [
+            "Impact",
+            "Arial",
+            "Georgia",
+            "Courier New",
+            "Consolas",
+            "Times New Roman",
+            "Segoe UI",
+        ];
+        let fallbacks = [
+            "Consolas",
+            "Times New Roman",
+            "Georgia",
+            "Courier New",
+            "Segoe UI",
+            "Segoe UI Symbol",
+            "Microsoft YaHei",
+            "SimSun",
+            "Arial",
+        ];
+        let chars = [
+            '\u{2500}', '\u{2502}', '\u{25A0}', '\u{25CF}', '\u{2190}', '\u{2192}', '\u{2260}',
+            '\u{2264}', '\u{03B1}', '\u{03A9}', '\u{0416}', '\u{4E2D}',
+        ];
+        for p in primaries {
+            let Some(p_font) = find_matching_font(system, p, 400, false) else {
+                continue;
+            };
+            let Some(p_name) = dwrite_family_name(&p_font) else {
+                continue;
+            };
+            if !font_has_char(&p_font, u32::from('A')) {
+                continue;
+            }
+            for ch in chars {
+                if font_has_char(&p_font, u32::from(ch)) {
+                    continue;
+                }
+                let sys_fb = avoid_system_match
+                    .then(|| system_fallback_family(engine, system, &p_name, ch))
+                    .flatten();
+                let mut chosen: Vec<String> = Vec::new();
+                for f in fallbacks {
+                    let Some(f_font) = find_matching_font(system, f, 400, false) else {
+                        continue;
+                    };
+                    let Some(f_name) = dwrite_family_name(&f_font) else {
+                        continue;
+                    };
+                    if f_name.eq_ignore_ascii_case(&p_name)
+                        || !font_has_char(&f_font, u32::from(ch))
+                        || chosen.iter().any(|c| c.eq_ignore_ascii_case(&f_name))
+                    {
+                        continue;
+                    }
+                    if chosen.is_empty()
+                        && avoid_system_match
+                        && sys_fb
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&f_name))
+                    {
+                        continue;
+                    }
+                    chosen.push(f_name);
+                    if chosen.len() == 2 {
+                        let f2 = chosen.pop()?;
+                        let f1 = chosen.pop()?;
+                        return Some((p_name, f1, f2, ch));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn per_span_font_fallback_chains() {
+        let engine = engine();
+        let Some((p, f1, f2, ch)) = find_fallback_pair(&engine, false) else {
+            eprintln!("no suitable (primary, fallback1, fallback2, char) tuple found: skipped");
+            return;
+        };
+        let style = |family: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(family)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let chunk = format!("A{ch}");
+        let mut t = text(&[
+            (&chunk, style(&format!("{p}, {f1}"))),
+            (&chunk, style(&format!("{p}, {f2}"))),
+        ]);
+        t.paragraph_strut = Some(style("Segoe UI"));
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let fam = |offset| family_at_utf16(l, offset).unwrap_or_default();
+        assert!(fam(0).eq_ignore_ascii_case(&p), "{} vs {p}", fam(0));
+        assert!(fam(1).eq_ignore_ascii_case(&f1), "{} vs {f1}", fam(1));
+        assert!(fam(2).eq_ignore_ascii_case(&p), "{} vs {p}", fam(2));
+        assert!(fam(3).eq_ignore_ascii_case(&f2), "{} vs {f2}", fam(3));
+    }
+
+    #[test]
+    fn root_fallback_does_not_bleed_into_other_spans() {
+        let engine = engine();
+        let Some((p, f1, f2, ch)) = find_fallback_pair(&engine, true) else {
+            eprintln!("no suitable (primary, fallback1, fallback2, char) tuple found: skipped");
+            return;
+        };
+        let style = |family: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(family)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let root = style(&format!("{p}, {f1}"));
+        let chunk = format!("A{ch}");
+        let mut t = text(&[
+            (&chunk, root),
+            (&chunk, style(&format!("{p}, {f2}"))),
+            (&chunk, style(&p)),
+        ]);
+        t.paragraph_strut = Some(root);
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let fam = |offset| family_at_utf16(l, offset).unwrap_or_default();
+        assert!(fam(0).eq_ignore_ascii_case(&p), "{} vs {p}", fam(0));
+        assert!(fam(1).eq_ignore_ascii_case(&f1), "{} vs {f1}", fam(1));
+        assert!(fam(2).eq_ignore_ascii_case(&p), "{} vs {p}", fam(2));
+        assert!(fam(3).eq_ignore_ascii_case(&f2), "{} vs {f2}", fam(3));
+        assert!(fam(4).eq_ignore_ascii_case(&p), "{} vs {p}", fam(4));
+        let plain_fb = fam(5);
+        assert!(!plain_fb.is_empty());
+        assert!(
+            !plain_fb.eq_ignore_ascii_case(&f1),
+            "root fallback {f1} bled into plain span ({plain_fb})"
+        );
+        assert!(!plain_fb.eq_ignore_ascii_case(&p), "{plain_fb} vs {p}");
+    }
+
+    #[test]
+    fn unlisted_glyphs_still_use_system_fallback() {
+        let engine = engine();
+        let Some(system) = engine.system.as_ref() else {
+            return;
+        };
+        let (Some(impact), Some(georgia)) = (
+            find_matching_font(system, "Impact", 400, false),
+            find_matching_font(system, "Georgia", 400, false),
+        ) else {
+            eprintln!("Impact or Georgia is not installed: skipped");
+            return;
+        };
+        if !font_has_char(&impact, u32::from('A'))
+            || font_has_char(&impact, u32::from('中'))
+            || font_has_char(&georgia, u32::from('中'))
+            || font_has_char(&impact, u32::from('文'))
+            || font_has_char(&georgia, u32::from('文'))
+        {
+            eprintln!("Impact/Georgia CJK coverage differs from expected: skipped");
+            return;
+        }
+        let style = |family: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(family)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let mut t = text(&[("A中文", style("Impact, Georgia"))]);
+        t.paragraph_strut = Some(style("Segoe UI"));
+        let (_, layout) = layout_of(&engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        let fam = |offset| family_at_utf16(l, offset).unwrap_or_default();
+        assert!(fam(0).eq_ignore_ascii_case("Impact"), "{}", fam(0));
+        for (offset, ch) in [(1, '中'), (2, '文')] {
+            let f = fam(offset);
+            assert!(!f.is_empty(), "no font for {ch}");
+            assert!(!f.eq_ignore_ascii_case("Impact"), "{ch} used {f}");
+            assert!(!f.eq_ignore_ascii_case("Georgia"), "{ch} used {f}");
+            assert_ne!(glyph_at_utf16(l, offset), Some(0), "tofu glyph for {ch}");
+        }
+    }
+
+    /// Registered fonts work as both primary and fallback inside inline spans
+    /// when a paragraph uses per-span fallback chains.
+    ///
+    /// Part of `registered_fonts_lay_out`, after it registers Pacifico.
+    fn a_registered_font_works_in_span_fallback_chains(engine: &DWriteTextEngine) {
+        let family = |name: &str| ResolvedTextStyle {
+            font_family: Some(FontFamily::new(name)),
+            font_size: px(20.0),
+            ..Default::default()
+        };
+        let custom = engine.custom().expect("custom collection");
+        let system = engine.system.as_ref().expect("system collection");
+        let pacifico = find_matching_font(&custom, "Pacifico", 400, false).expect("Pacifico");
+        let consolas = find_matching_font(system, "Consolas", 400, false).expect("Consolas");
+        let ch = [
+            '\u{2500}', '\u{2502}', '\u{2190}', '\u{2192}', '\u{2260}', '\u{03B1}', '\u{0416}',
+        ]
+        .into_iter()
+        .find(|&c| {
+            !font_has_char(&pacifico, u32::from(c)) && font_has_char(&consolas, u32::from(c))
+        })
+        .expect("character missing from Pacifico and present in Consolas");
+        let chunk = format!("A{ch}");
+        let mut t = text(&[(&chunk, family("Pacifico, Consolas"))]);
+        t.paragraph_strut = Some(family("Segoe UI"));
+        let (_, layout) = layout_of(engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert_eq!(family_at_utf16(l, 0).as_deref(), Some("Pacifico"));
+        assert_eq!(family_at_utf16(l, 1).as_deref(), Some("Consolas"));
+
+        // System primary with registered Pacifico as fallback, including ASCII
+        // when the primary font lacks it (for example an icon or symbol font).
+        let primaries = [
+            "Segoe MDL2 Assets",
+            "Segoe Fluent Icons",
+            "Marlett",
+            "Symbol",
+            "Impact",
+            "Consolas",
+            "Times New Roman",
+        ];
+        let chars = [
+            'A', 'g', 'e', '\u{00E9}', '\u{0101}', '\u{0142}', '\u{20AC}',
+        ];
+        let pair = primaries.into_iter().find_map(|p| {
+            let font = find_matching_font(system, p, 400, false)?;
+            let p_name = dwrite_family_name(&font)?;
+            let c = chars.into_iter().find(|&c| {
+                !font_has_char(&font, u32::from(c)) && font_has_char(&pacifico, u32::from(c))
+            })?;
+            Some((p_name, c))
+        });
+        let (p_name, c) = pair.expect("system font lacking a glyph Pacifico provides");
+        let mut t = text(&[(&c.to_string(), family(&format!("{p_name}, Pacifico")))]);
+        t.paragraph_strut = Some(family("Segoe UI"));
+        let (_, layout) = layout_of(engine, &t, None);
+        let l = layout.downcast::<WinLayout>().unwrap();
+        assert_eq!(
+            family_at_utf16(l, 0).as_deref(),
+            Some("Pacifico"),
+            "primary={p_name}, char={c:?}"
+        );
     }
 
     /// An inline span whose family is a system font is looked up in the
@@ -7204,6 +11288,21 @@ mod tests {
     }
 
     #[test]
+    fn light_text_keeps_the_system_gamma() {
+        assert_eq!(eased_gamma(2.0, 1.8, 0.0), 1.8);
+        assert_eq!(eased_gamma(2.0, 1.8, 1.0), 2.0);
+        assert_eq!(eased_gamma(2.2, 2.2, 0.0), 2.2);
+    }
+
+    #[test]
+    fn light_text_eases_gamma_and_contrast() {
+        assert_eq!(light_text_contrast_scale(0.0, 0.0, 0.0), 1.0);
+        assert_eq!(light_text_contrast_scale(1.0, 1.0, 1.0), 0.0);
+        let green = light_text_contrast_scale(0.42, 0.78, 0.42);
+        assert!(green > 0.0 && green < 1.0, "{green}");
+    }
+
+    #[test]
     fn rendering_params_use_grayscale_antialiasing_scale_modes_and_floors() {
         let factory = crate::gfx::dwrite();
         // SAFETY: COM calls on the live DirectWrite factory.
@@ -7286,6 +11385,7 @@ mod tests {
                 M32: m32,
             };
             let painter = Painter {
+                fill: None,
                 dc: &gfx.dc,
                 brush: &brush,
                 res: &res,
@@ -7300,6 +11400,7 @@ mod tests {
                 "scale={scale} m32={m32} y={y}: dev_y={dev_y}"
             );
             let x_painter = Painter {
+                fill: None,
                 transform: Matrix3x2 {
                     M31: m32,
                     M32: 0.0,
@@ -7315,6 +11416,7 @@ mod tests {
             );
         }
         let rotated = Painter {
+            fill: None,
             dc: &gfx.dc,
             brush: &brush,
             res: &res,
@@ -7387,6 +11489,7 @@ mod tests {
                         255, 255, 255, 255,
                     ))));
                     let painter = Painter {
+                        fill: None,
                         dc: &gfx.dc,
                         brush: &brush,
                         res: &res,
@@ -7450,6 +11553,8 @@ mod tests {
     #[test]
     fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
         let engine = engine();
+        // So that no retained layout expires on a runner that stalls.
+        engine.set_hot_reflow_clock(Instant::now());
         let t = text(&[(
             "Lazy DirectWrite state should not sit on resting text nodes",
             plain(14.0),
@@ -7566,6 +11671,8 @@ mod tests {
         // nodes. The loop stamps each retention touch with a pinned clock:
         // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
         // stamps would let early entries expire before the loop ends.
+        // A parallel test's font registration would clear `hot_reflow`.
+        let _fonts = hold_fonts();
         let reflow_clock = Instant::now();
         engine.set_hot_reflow_clock(reflow_clock);
         for p in &nodes {
@@ -8283,7 +12390,7 @@ mod tests {
         let state = prepared.transient.dwrite.borrow();
         let text_layout = &state.as_ref().unwrap().layout;
         let units = prepared.laid();
-        let format = engine.format(&attributed, false).unwrap();
+        let format = engine.format(&attributed, false, true).unwrap();
         // SAFETY: the format and UTF-16 buffer are live for the call.
         let layout = unsafe {
             engine
@@ -8441,6 +12548,7 @@ mod tests {
                     255, 255, 255, 255,
                 ))));
                 let painter = Painter {
+                    fill: None,
                     dc: &gfx.dc,
                     brush: &brush,
                     res: &res,
@@ -8688,5 +12796,174 @@ mod tests {
             ink > 20 && chromatic > 50,
             "♥\\uFE0F: ink={ink}, chromatic={chromatic}"
         );
+    }
+
+    #[test]
+    fn selection_delta_computes_exact_symmetric_difference() {
+        assert_eq!(selection_delta(None, None), [None, None]);
+        assert_eq!(selection_delta(Some((5, 5)), Some((5, 5))), [None, None]);
+        assert_eq!(selection_delta(None, Some((2, 8))), [Some((2, 8)), None]);
+        assert_eq!(selection_delta(Some((2, 8)), None), [Some((2, 8)), None]);
+        // Extending forward from anchor 2.
+        assert_eq!(
+            selection_delta(Some((2, 8)), Some((2, 14))),
+            [None, Some((8, 14))]
+        );
+        // Contracting back toward anchor 2.
+        assert_eq!(
+            selection_delta(Some((2, 14)), Some((2, 8))),
+            [None, Some((8, 14))]
+        );
+        // Extending backward from anchor 10.
+        assert_eq!(
+            selection_delta(Some((6, 10)), Some((1, 10))),
+            [Some((1, 6)), None]
+        );
+        // Flipping across anchor 10 (6..10 -> 10..15).
+        assert_eq!(
+            selection_delta(Some((6, 10)), Some((10, 15))),
+            [Some((6, 10)), Some((10, 15))]
+        );
+        // Disjoint jump (2..5 -> 20..25).
+        assert_eq!(
+            selection_delta(Some((2, 5)), Some((20, 25))),
+            [Some((2, 5)), Some((20, 25))]
+        );
+    }
+
+    #[test]
+    fn range_rects_stop_range_matches_full_scan_on_edge_cases() {
+        let engine = engine();
+        let brute_force = |l: &WinLayout, (a, b): (u32, u32)| -> Vec<(u32, u32, u32, u32)> {
+            let mut out = Vec::new();
+            let mut spans: Vec<(f32, f32)> = Vec::new();
+            for line in &l.lines {
+                let (y, h) = (line.info.y.0, line.info.height.0);
+                spans.clear();
+                for s in l.line_stops(line) {
+                    if !s.sign && s.index >= a && s.index < b {
+                        spans.push((s.x, s.x + s.width));
+                    }
+                }
+                spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+                let mut current: Option<(f32, f32)> = None;
+                for &(x0, x1) in &spans {
+                    current = match current {
+                        Some((c0, c1)) if x0 <= c1 + 0.5 => Some((c0, c1.max(x1))),
+                        Some((c0, c1)) => {
+                            out.push((c0.to_bits(), y.to_bits(), (c1 - c0).to_bits(), h.to_bits()));
+                            Some((x0, x1))
+                        }
+                        None => Some((x0, x1)),
+                    };
+                }
+                if let Some((c0, c1)) = current {
+                    out.push((c0.to_bits(), y.to_bits(), (c1 - c0).to_bits(), h.to_bits()));
+                }
+            }
+            out
+        };
+
+        let check = |name: &str, t: &AttributedText, width: Option<f32>, indent: Option<Points>| {
+            let mut options = nsh_core::TextOptions::default();
+            options.indent = indent;
+            let prepared =
+                engine.prepare_with(t, &nsh_core::AttachmentAlignments::default(), &options);
+            let size = engine.measure(&prepared, width.map(px));
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            let len = t.text.encode_utf16().count() as u32;
+            let probes = [
+                (0, 0),
+                (0, 1),
+                (0, len),
+                (0, len + 5),
+                (len / 4, len / 2),
+                (len / 3, len),
+                (len.saturating_sub(3), len),
+                (len.saturating_sub(1), len + 2),
+                (len, len + 2),
+            ];
+            for r in probes {
+                let mut fast = Vec::new();
+                l.range_rects(r, |x, y, w, h| {
+                    fast.push((x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()));
+                });
+                assert_eq!(fast, brute_force(l, r), "{name} range={r:?}");
+            }
+        };
+
+        // Multi-line Latin + CJK + mixed RTL bidi.
+        let bidi = text(&[(
+            "Alpha beta gamma\nשלום עולם hello مرحبا 123\n中文测试文本换行排版验证\nFinal line here",
+            plain(14.0),
+        )]);
+        check("bidi_multiline", &bidi, Some(140.0), None);
+        check("bidi_indented", &bidi, Some(140.0), Some(Points(24.0)));
+
+        // Paragraph cut (tail ellipsis on multi-paragraph max_lines).
+        let mut pcut = text(&[(
+            "First paragraph\nSecond paragraph\nThird paragraph",
+            plain(14.0),
+        )]);
+        pcut.max_lines = 2;
+        pcut.ellipsize = EllipsizeMode::Tail;
+        check("paragraph_cut", &pcut, Some(220.0), None);
+
+        // Head & middle single-line and multi-line cuts.
+        for mode in [EllipsizeMode::Head, EllipsizeMode::Middle] {
+            let mut cut = text(&[(
+                "A very long single line of text that must be trimmed with an ellipsis",
+                plain(14.0),
+            )]);
+            cut.max_lines = 1;
+            cut.ellipsize = mode;
+            check(
+                &format!("cut_{mode:?}"),
+                &cut,
+                Some(120.0),
+                Some(Points(12.0)),
+            );
+
+            let mut multiline = cut.clone();
+            multiline.max_lines = 2;
+            check(
+                &format!("cut_multiline_{mode:?}"),
+                &multiline,
+                Some(120.0),
+                Some(Points(12.0)),
+            );
+
+            let mut multipara =
+                text(&[("First\nSecond paragraph content\nThird end", plain(14.0))]);
+            multipara.max_lines = 2;
+            multipara.ellipsize = mode;
+            check(
+                &format!("cut_multipara_wide_{mode:?}"),
+                &multipara,
+                Some(400.0),
+                Some(Points(12.0)),
+            );
+            check(
+                &format!("cut_multipara_narrow_{mode:?}"),
+                &multipara,
+                Some(90.0),
+                Some(Points(12.0)),
+            );
+        }
+
+        // Inline attachments.
+        let mut attached = text(&[("Before \u{FFFC} middle \u{FFFC} after", plain(14.0))]);
+        attached.attachments.push(nsh_core::TextAttachment {
+            index: 7,
+            width: Points(18.0),
+            height: Points(18.0),
+        });
+        attached.attachments.push(nsh_core::TextAttachment {
+            index: 16,
+            width: Points(18.0),
+            height: Points(18.0),
+        });
+        check("attachments", &attached, Some(110.0), None);
     }
 }

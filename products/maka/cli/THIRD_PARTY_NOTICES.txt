@@ -4062,7 +4062,7 @@ khronos_api@3.1.0 (Apache-2.0); authors declared by package: Brendan Zabarauskas
 kurbo@0.13.1 (Apache-2.0 OR MIT)
 lru-slab@0.1.3 (MIT OR Apache-2.0 OR Zlib); authors declared by package: Benjamin Saunders <ben.e.saunders@gmail.com>
 nohash-hasher@0.2.0 (Apache-2.0 OR MIT); authors declared by package: Parity Technologies <admin@parity.io>
-nsh-js@0.10.0 (Apache-2.0)
+nsh-js@0.11.0 (Apache-2.0)
 numtoa@0.2.4 (MIT OR Apache-2.0); authors declared by package: Michael Aaron Murphy <mmstickman@gmail.com>
 polycool@0.4.0 (MIT OR Apache-2.0)
 quickjs-jit-stdlib@0.15.1 (Apache-2.0)
@@ -27322,13 +27322,16 @@ windows-result@0.4.1 (MIT OR Apache-2.0)
 windows-strings@0.4.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.5.1 (MIT OR Apache-2.0)
 windows-sys@0.101.0 (MIT OR Apache-2.0)
+windows-sys@0.48.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-sys@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-sys@0.61.2 (MIT OR Apache-2.0)
+windows-targets@0.48.5 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-targets@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.2.1 (MIT OR Apache-2.0)
 windows@0.61.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.62.2 (MIT OR Apache-2.0)
+windows_x86_64_msvc@0.48.5 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 
 https://crates.io/api/v1/crates/msvc_spectre_libs/0.1.3/download :: LICENSE
@@ -27351,13 +27354,16 @@ https://crates.io/api/v1/crates/windows-result/0.4.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.4.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.5.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-sys/0.101.0/download :: license-mit
+https://crates.io/api/v1/crates/windows-sys/0.48.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-sys/0.59.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-sys/0.61.2/download :: license-mit
+https://crates.io/api/v1/crates/windows-targets/0.48.5/download :: license-mit
 https://crates.io/api/v1/crates/windows-targets/0.52.6/download :: license-mit
 https://crates.io/api/v1/crates/windows-threading/0.1.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-threading/0.2.1/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.61.3/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.62.2/download :: license-mit
+https://crates.io/api/v1/crates/windows_x86_64_msvc/0.48.5/download :: license-mit
 https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download :: license-mit
 https://raw.githubusercontent.com/microsoft/mxc/6ed7dd96129b1acce9abcf612a353e5ef93cf20c/LICENSE.md
 
@@ -29327,7 +29333,7 @@ For these and/or other purposes and motivations, and without any expectation of 
 
 ================================================================================
 
-nsh-base@0.10.0 (Apache-2.0)
+nsh-base@0.11.0 (Apache-2.0)
 
 https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-base) :: fonts/katex.LICENSE.txt
 
@@ -29429,7 +29435,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ================================================================================
 
-nsh-base@0.10.0 (Apache-2.0)
+nsh-base@0.11.0 (Apache-2.0)
 
 https://github.com/longbridge/nsh#e5dddd00330542ae7f1d0543913ec7e40a168841 (adapted; third-party/nsh/crates/nsh-base) :: src/emoji_picker/emoji.LICENSE.txt
 
@@ -29504,25 +29510,26 @@ authorization of the copyright holder.
 
 ================================================================================
 
-nsh-base@0.10.0 (Apache-2.0)
-nsh-bundler@0.10.0 (Apache-2.0)
-nsh-core@0.10.0 (Apache-2.0)
-nsh-engine@0.10.0 (Apache-2.0)
-nsh-gpu@0.10.0 (Apache-2.0)
-nsh-i18n@0.10.0 (Apache-2.0)
-nsh-js@0.10.0 (Apache-2.0)
-nsh-macros@0.10.0 (Apache-2.0)
-nsh-package@0.10.0 (Apache-2.0)
-nsh-platform-apple@0.10.0 (Apache-2.0)
-nsh-platform-linux@0.10.0 (Apache-2.0)
-nsh-platform-macos@0.10.0 (Apache-2.0)
-nsh-platform-tui@0.10.0 (Apache-2.0)
-nsh-platform-windows@0.10.0 (Apache-2.0)
-nsh-updater@0.10.0 (Apache-2.0)
+nsh-base@0.11.0 (Apache-2.0)
+nsh-bundler@0.11.0 (Apache-2.0)
+nsh-core@0.11.0 (Apache-2.0)
+nsh-engine@0.11.0 (Apache-2.0)
+nsh-gpu@0.11.0 (Apache-2.0)
+nsh-i18n@0.11.0 (Apache-2.0)
+nsh-js@0.11.0 (Apache-2.0)
+nsh-macros@0.11.0 (Apache-2.0)
+nsh-package@0.11.0 (Apache-2.0)
+nsh-platform-apple@0.11.0 (Apache-2.0)
+nsh-platform-linux@0.11.0 (Apache-2.0)
+nsh-platform-macos@0.11.0 (Apache-2.0)
+nsh-platform-tui@0.11.0 (Apache-2.0)
+nsh-platform-windows@0.11.0 (Apache-2.0)
+nsh-updater@0.11.0 (Apache-2.0)
 
 https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/ca5e3ec5a5375f62b813e8cdd7d6c81964353b03/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/e5dddd00330542ae7f1d0543913ec7e40a168841/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/f8a22fdf3201f2e95e7190604a991b509adf8dcb/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/ff39f3a8a2796f3ceb03630dbbc7d1678e08a181/LICENSE-APACHE
@@ -51772,13 +51779,16 @@ windows-result@0.4.1 (MIT OR Apache-2.0)
 windows-strings@0.4.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.5.1 (MIT OR Apache-2.0)
 windows-sys@0.101.0 (MIT OR Apache-2.0)
+windows-sys@0.48.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-sys@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-sys@0.61.2 (MIT OR Apache-2.0)
+windows-targets@0.48.5 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-targets@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.2.1 (MIT OR Apache-2.0)
 windows@0.61.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.62.2 (MIT OR Apache-2.0)
+windows_x86_64_msvc@0.48.5 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
 
 https://crates.io/api/v1/crates/windows-collections/0.2.0/download :: license-apache-2.0
@@ -51800,13 +51810,16 @@ https://crates.io/api/v1/crates/windows-result/0.4.1/download :: license-apache-
 https://crates.io/api/v1/crates/windows-strings/0.4.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-strings/0.5.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-sys/0.101.0/download :: license-apache-2.0
+https://crates.io/api/v1/crates/windows-sys/0.48.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-sys/0.59.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-sys/0.61.2/download :: license-apache-2.0
+https://crates.io/api/v1/crates/windows-targets/0.48.5/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-targets/0.52.6/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-threading/0.1.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-threading/0.2.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.61.3/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.62.2/download :: license-apache-2.0
+https://crates.io/api/v1/crates/windows_x86_64_msvc/0.48.5/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download :: license-apache-2.0
 
 Apache License

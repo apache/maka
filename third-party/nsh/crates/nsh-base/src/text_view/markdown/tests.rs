@@ -2498,3 +2498,10 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
         ]
     );
 }
+
+/// Text `markdown-rs` panics on is shown as it is.
+#[test]
+fn a_text_the_parser_fails_on_is_shown_as_its_source() {
+    let source = "- | a |\n  | --- |\n- <";
+    assert_eq!(blocks(source), [p(vec![t("- | a |   | --- | - <")])]);
+}

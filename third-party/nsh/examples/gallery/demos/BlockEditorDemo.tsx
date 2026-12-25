@@ -366,6 +366,10 @@ function rowTop(items: Block[], i: number): number {
 }
 
 /** A line of text in a preview: a bar of the text's color. */
+/** The rounded ends of a run of inline code, drawn beside its text. */
+const CodeStart = () => <View class="w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-l" />;
+const CodeEnd = () => <View class="w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-r" />;
+
 function Bar(props: { width: number; height?: number; strong?: boolean }) {
   return <View style={{ width: props.width, height: props.height ?? 6, borderRadius: 3, backgroundColor: alpha(colors.text, props.strong ? 0.55 : 0.18) }} />;
 }
@@ -381,7 +385,7 @@ function Sample(props: { id: string }) {
   const dot = () => <View style={{ width: 5, height: 5, borderRadius: 3, backgroundColor: alpha(colors.text, 0.55) }} />;
   const number = (n: number) => <Text style={{ width: 10, fontSize: 10, fontWeight: "600", color: colors.muted }}>{`${n}.`}</Text>;
   const box = (on: boolean) => (
-    <View style={{ width: 10, height: 10, borderRadius: 3, borderWidth: 1, borderColor: on ? colors.accent : alpha(colors.text, 0.35), backgroundColor: on ? colors.accent : undefined }} />
+    <View style={{ width: 10, height: 10, borderRadius: 3, borderWidth: 1, borderColor: on ? colors.text : alpha(colors.text, 0.35), backgroundColor: on ? colors.accent : undefined }} />
   );
   switch (props.id) {
     case "h1":
@@ -511,13 +515,14 @@ function SlashMenu(props: { shift: number; items: Block[]; index: number; onPick
           when={props.items.length > 0}
           else={<Text style={{ padding: 10, fontSize: 13, color: colors.muted }}>No blocks match</Text>}
         >
-          <Scroll ref={props.scroll} onScroll={(e) => props.onScroll(e.offset.y)} style={{ maxHeight: MENU_HEIGHT }}>
+          {/* A tap on a block picks it while the keyboard is up: it does not only put the keyboard away. */}
+          <Scroll ref={props.scroll} onScroll={(e) => props.onScroll(e.offset.y)} keyboardShouldPersistTaps="handled" style={{ maxHeight: MENU_HEIGHT }}>
             <Each of={props.items}>
               {(block, i) => (
                 // The pointer moves the highlight, as the arrows do: one row is lit, not a hovered one and a chosen one.
                 <View onMouseMove={(e) => i() !== props.index && props.onHover(i(), e.pagePosition)}>
                   <If when={startsGroup(props.items, i())}>
-                    <Text style={{ height: HEADING, paddingHorizontal: 8, paddingTop: 8, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, color: colors.muted }}>{block().group.toUpperCase()}</Text>
+                    <Text style={{ height: HEADING, paddingHorizontal: 8, paddingTop: 8, fontSize: 11, fontWeight: "600", color: colors.muted }}>{block().group}</Text>
                   </If>
                   <Button
                     role="option"
@@ -740,8 +745,8 @@ export function BlockEditorDemo() {
     editor.setDecorations(
       "codePads",
       markRuns(editor.doc as DocNode, "code").flatMap((run) => [
-        { from: run.from, kind: "widget" as const, side: -1, spec: { class: "w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-l" } },
-        { from: run.to, kind: "widget" as const, side: 1, spec: { class: "w-1 h-[16.5px] translate-y-[3.5px] bg-muted rounded-r" } },
+        { from: run.from, kind: "view" as const, side: -1, view: CodeStart, spec: { key: "start" } },
+        { from: run.to, kind: "view" as const, side: 1, view: CodeEnd, spec: { key: "end" } },
       ]),
     );
   padCode();
@@ -1131,7 +1136,17 @@ export function BlockEditorDemo() {
                 <BarRule />
               </If>
               <Each of={MARKS}>
-                {(mark) => <BarButton icon={mark().icon} label={mark().label} active={editor.isActive(mark().name)} onPress={() => editor.run(command(mark().toggle))} />}
+                {(mark) => (
+                  <BarButton
+                    icon={mark().icon}
+                    label={mark().label}
+                    active={editor.isActive(mark().name)}
+                    onPress={() => {
+                      editor.run(command(mark().toggle));
+                      editor.focus();
+                    }}
+                  />
+                )}
               </Each>
               <BarButton icon="link" label="Link" onPress={link.edit} />
               <BarButton icon="type" label="Text color" onPress={() => coloring.set(true)} />
@@ -1148,6 +1163,7 @@ export function BlockEditorDemo() {
                 onPress={() => {
                   editor.run(command("setTextStyle", { color: color().name }));
                   coloring.set(false);
+                  editor.focus();
                 }}
                 {...feedback()}
                 style={{ width: 30, height: 30, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
@@ -1161,6 +1177,7 @@ export function BlockEditorDemo() {
             onPress={() => {
               editor.run(command("unsetTextStyle"));
               coloring.set(false);
+              editor.focus();
             }}
             {...feedback()}
             style={{ height: 30, paddingHorizontal: 8, borderRadius: 6, justifyContent: "center" }}
@@ -1212,7 +1229,8 @@ export function BlockEditorDemo() {
         />
         <If when={!pointer}>
           <View testID="block-bar" role="toolbar" accessibilityLabel="Block" style={{ borderTopWidth: 1, borderColor: colors.line }}>
-            <Scroll horizontal>
+            {/* The bar acts on the caret's block while the keyboard is up: a tap is the button's, not the keyboard's. */}
+            <Scroll horizontal keyboardShouldPersistTaps="handled">
               <View style={{ flexDirection: "row", alignItems: "center", gap: 2, paddingHorizontal: 8, paddingVertical: 6 }}>
                 <Each of={TOUCH_ACTIONS}>
                   {(action) => (

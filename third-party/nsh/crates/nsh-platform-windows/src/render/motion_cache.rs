@@ -449,17 +449,21 @@ fn subtree_bounds(
     }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let mut area = if include_own_outset {
-        let o = crate::decor::outset(state).max(crate::shader::overflow(state)) + 1.0;
-        D2D_RECT_F {
-            left: -o,
-            top: -o,
-            right: w + o,
-            bottom: h + o,
-        }
+        crate::render::own_box(state)
     } else {
-        rect_f(0.0, 0.0, w, h)
+        let text = if state.clips() || crate::decor::masked(state) {
+            crate::text::TextOverflow::default()
+        } else {
+            crate::text::paint_overflow(state)
+        };
+        D2D_RECT_F {
+            left: -text.left,
+            top: -text.top,
+            right: w + text.right,
+            bottom: h + text.bottom,
+        }
     };
-    if state.clips() {
+    if state.clips() || crate::decor::masked(state) {
         return Some(area);
     }
     if state.has_unclipped_natives() {
@@ -504,11 +508,12 @@ fn subtree_bounds(
 
 fn has_solid_opaque_bg(state: &ViewState) -> Option<Color> {
     let bg = state.background();
+    // `backgroundClip: "text"` paints the background only in the glyphs.
     let has_gradients = state
         .style
         .effects
         .as_deref()
-        .is_some_and(|e| !e.background_images.is_empty());
+        .is_some_and(|e| !e.background_images.is_empty() || e.background_clip_text);
     ((bg.0 & 0xff) == 0xff && !has_gradients).then_some(bg)
 }
 

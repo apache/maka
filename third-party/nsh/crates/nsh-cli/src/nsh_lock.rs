@@ -7,6 +7,12 @@
 //! out, or fails to select a version when a crates.io crate asks for a newer
 //! `nsh-base` than the patched one. Updating just those packages lets Cargo
 //! pick the patches again; nothing else in the lock moves.
+//!
+//! Built with a release, the generated crates ask crates.io for exactly that
+//! release, but a crate whose requirement also accepts others
+//! (`nsh-core = ">=0.7"`) gets whichever Cargo likes: the newest one without a
+//! lock, the one an earlier nsh locked with it. [`share_release`] moves those
+//! to the release too.
 
 use std::{
     path::Path,
@@ -53,7 +59,7 @@ pub(crate) fn follow_patches(ws: &Path, names: &[&str], version: &str) {
     if stale.is_empty() {
         return;
     }
-    let mut cmd = Command::new(crate::rust_app::cargo());
+    let mut cmd = crate::rust_app::cargo_command();
     cmd.arg("update")
         .arg("--manifest-path")
         .arg(ws.join("Cargo.toml"));
@@ -73,6 +79,60 @@ pub(crate) fn follow_patches(ws: &Path, names: &[&str], version: &str) {
             minor(version),
         );
     }
+}
+
+/// Has every crate of the workspace `ws` take nsh's crates (`names`) from
+/// crates.io at `version`, the release its generated crates ask for, so the
+/// app links one `nsh-core`. A lock without that `nsh-core` yet is resolved
+/// here first, as the build would. Runs no Cargo command when `version`'s is
+/// the only one in it.
+///
+/// A crate whose requirement does not accept `version` keeps the lock as it
+/// is: the build stops with that crate's name (`rust_app::linked_twice`).
+pub(crate) fn share_release(ws: &Path, names: &[&str], version: &str) {
+    share_release_with(ws, names, version, crate::rust_app::cargo_command);
+}
+
+/// [`share_release`] with the `cargo` that `cargo` makes.
+fn share_release_with(ws: &Path, names: &[&str], version: &str, cargo: impl Fn() -> Command) {
+    let run = |args: &[&str]| {
+        // Cargo reports a failure again, with the reason, when the build
+        // resolves the workspace.
+        let _ = cargo()
+            .args(args)
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    let lock = ws.join("Cargo.lock");
+    let read = |names: &[&str]| {
+        registry_packages(&std::fs::read_to_string(&lock).unwrap_or_default(), names)
+    };
+    let shared = || read(&["nsh-core"]) == [format!("nsh-core@{version}")];
+    if shared() {
+        return;
+    }
+    // Brings the lock up to the manifests, moving nothing else: `--precise`
+    // on one an earlier nsh wrote, without `version` in it yet, leaves some
+    // crates on the other release.
+    run(&["update", "--workspace"]);
+    if shared() {
+        return;
+    }
+    // All in one command: `nsh-base` of another release asks for that
+    // release's `nsh-core`, so neither moves alone.
+    let mut others = read(names);
+    others.retain(|spec| !spec.ends_with(&format!("@{version}")));
+    if others.is_empty() {
+        return;
+    }
+    let mut args = vec!["update", "--precise", version];
+    for spec in &others {
+        args.extend(["-p", spec]);
+    }
+    run(&args);
 }
 
 /// `0.7` of `0.7.1`: the requirement any patch release of the series meets.
@@ -119,6 +179,107 @@ version = "0.7.0"
             ["nsh-platform-tui@0.7.1", "nsh-tui-host@0.7.1"]
         );
         assert!(registry_packages("", &names).is_empty());
+    }
+
+    /// Adds `name` at `version` to the index of the local registry `dir`
+    /// (Cargo's `local-registry` source), depending on `dependencies`
+    /// (names and requirements). Resolving reads nothing but the index.
+    fn publish(dir: &Path, name: &str, version: &str, dependencies: &[(&str, &str)]) {
+        use std::io::Write as _;
+
+        let deps: Vec<_> = dependencies
+            .iter()
+            .map(|(name, req)| {
+                serde_json::json!({
+                    "name": name, "req": req, "features": [], "optional": false,
+                    "default_features": true, "target": null, "kind": "normal"
+                })
+            })
+            .collect();
+        let line = serde_json::json!({
+            "name": name, "vers": version, "deps": deps, "cksum": "0".repeat(64),
+            "features": {}, "yanked": false
+        });
+        let index = dir.join("index").join(&name[..2]).join(&name[2..4]);
+        std::fs::create_dir_all(&index).unwrap();
+        let mut file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(index.join(name))
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// An nshm asking for `nsh-core >=0.7` takes the release the app builds
+    /// with, not the newest one (a workspace with no lock) nor the one an
+    /// earlier nsh locked (longbridge/nsh#7410).
+    #[test]
+    fn an_open_requirement_takes_the_release_that_builds_the_app() {
+        let dir = std::env::temp_dir().join(format!("nsh-lock-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let registry = dir.join("registry");
+        for version in ["0.8.0", "0.9.0", "0.10.1"] {
+            let same = format!("^{version}");
+            publish(&registry, "nsh-macros", version, &[]);
+            publish(&registry, "nsh-core", version, &[("nsh-macros", &same)]);
+            publish(&registry, "nsh-base", version, &[("nsh-core", &same)]);
+        }
+        let open = [("nsh-core", ">=0.7"), ("nsh-base", ">=0.7")];
+        publish(&registry, "acme-icon", "0.2.4", &open);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "").unwrap();
+        let cargo = || {
+            let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or("cargo".into()));
+            cmd.args(["--config", "source.crates-io.replace-with='local'"])
+                .arg("--config")
+                .arg(format!(
+                    "source.local.local-registry='{}'",
+                    registry.to_string_lossy()
+                ));
+            cmd
+        };
+        let names = ["nsh-base", "nsh-core", "nsh-macros"];
+
+        // No lock; then the app built with a later nsh, and an earlier one;
+        // then a lock with none of nsh's crates.
+        for (version, no_nsh) in [
+            ("0.9.0", false),
+            ("0.10.1", false),
+            ("0.8.0", false),
+            ("0.9.0", true),
+        ] {
+            if no_nsh {
+                std::fs::write(ws.join("Cargo.lock"), "version = 4\n").unwrap();
+            }
+            std::fs::write(
+                ws.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"host\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nnsh-core = \"={version}\"\nacme-icon = \"0.2\"\n"
+                ),
+            )
+            .unwrap();
+            share_release_with(&ws, &names, version, cargo);
+            // Resolved as the build does next, moving nothing it need not.
+            let resolved = cargo()
+                .args(["update", "--workspace", "--manifest-path"])
+                .arg(ws.join("Cargo.toml"))
+                .output()
+                .unwrap();
+            assert!(
+                resolved.status.success(),
+                "{}",
+                String::from_utf8_lossy(&resolved.stderr)
+            );
+            let lock = std::fs::read_to_string(ws.join("Cargo.lock")).unwrap();
+            assert_eq!(
+                registry_packages(&lock, &names),
+                names.map(|name| format!("{name}@{version}"))
+            );
+        }
+        // Nothing to move: no Cargo command.
+        share_release_with(&ws, &names, "0.9.0", || panic!("runs Cargo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

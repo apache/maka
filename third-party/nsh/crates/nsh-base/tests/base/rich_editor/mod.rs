@@ -13,13 +13,17 @@ mod desktop_menu;
 mod details;
 mod edit_cost;
 mod extensions;
+mod images;
+mod keyboard;
 mod layout_hits;
 mod link_clicks;
+mod long_documents;
 mod marks_clipboard_history;
 mod node_view_presses;
 mod outer_scroll;
+mod position_scrolls;
 mod selection;
-mod sizing;
+pub(crate) mod sizing;
 mod structure;
 mod tables;
 mod tiptap;
@@ -33,8 +37,8 @@ use std::{sync::Arc, time::Duration};
 
 use nsh_base::rich_editor::{
     commands::{BoxCommand, registry::CommandRegistry},
-    extensions::{markdown::markdown, starter, suggestion::mention_node},
-    model::{Node, NodeSpec, Schema},
+    extensions::{ExtensionManager, kit, markdown::markdown, starter, suggestion::mention_node},
+    model::{Node, NodeSpec, Schema, SchemaSpec},
     state::{EditorState, EditorStateConfig, NodeSelection},
     view::{EditorSession, NodeView, NodeViewCx, NodeViews, rich_editor},
 };
@@ -86,10 +90,18 @@ impl NodeView for TagView {
     }
 }
 
+/// The starter schema's spec with images in the text (`image`'s option
+/// `inline`), which the tests of inline atoms use.
+fn inline_image_spec() -> SchemaSpec {
+    let kit = kit::starter_kit().configure(json!({ "image": { "inline": true } }));
+    let manager = ExtensionManager::with_core(vec![kit]).unwrap();
+    ExtensionManager::schema_spec(manager.extensions())
+}
+
 /// The starter schema with a block atom `stock`, an inline atom `tag` and
 /// Tiptap's `mention`.
 fn schema() -> Schema {
-    let mut spec = starter::schema_spec();
+    let mut spec = inline_image_spec();
     let mut stock = NodeSpec::default();
     stock.group = Some("block".into());
     stock.atom = true;
@@ -894,7 +906,7 @@ fn TypedStyles(props: HarnessProps) -> impl IntoElement {
 fn typed_session(doc: Value) -> EditorSession {
     use nsh_base::rich_editor::model::AttrSpec;
 
-    let mut spec = starter::schema_spec();
+    let mut spec = inline_image_spec();
     let mut chip = NodeSpec::default();
     chip.group = Some("inline".into());
     chip.inline = true;

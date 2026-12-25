@@ -17,7 +17,8 @@ import java.util.function.BooleanSupplier;
  * the app's content whose tap (or TalkBack's activation, or Enter on it)
  * opens the system menu below the content at once, without asking
  * JS ({@link SystemMenus}). A chosen action emits {@code select} with the
- * app's id. The button is what TalkBack reaches (named by
+ * app's id, or {@code selectOpen} when it keeps the menu open, and new items
+ * change an open menu at once. The button is what TalkBack reaches (named by
  * {@code accessibilityLabel}, with {@code accessibilityHint} describing its
  * action): the content under it is drawn, not read twice
  * ({@link Box#addChildrenForAccessibility}).
@@ -66,11 +67,12 @@ final class MenuButtonComponent implements NshComponent {
     public void setProp(String name, Object value) {
         switch (name) {
             case "items":
-                // New items change the menu the next time it opens.
                 items = SystemMenus.parse(value);
+                if (shown != null) shown.update(title, items);
                 break;
             case "title":
                 title = value instanceof String ? (String) value : null;
+                if (shown != null) shown.update(title, items);
                 break;
             case "disabled":
                 button.setEnabled(!Boolean.TRUE.equals(value));
@@ -99,7 +101,8 @@ final class MenuButtonComponent implements NshComponent {
     private void show() {
         if (shown != null || items.isEmpty() || !button.isAttachedToWindow()) return;
         SystemMenus.Popup popup = SystemMenus.popup(context, night.getAsBoolean(), button,
-                SystemMenus.gravity(button), title, items, id -> events.emit("select", id));
+                SystemMenus.gravity(button), title, items,
+                e -> events.emit(e.closeOnSelect ? "select" : "selectOpen", e.id));
         popup.setOnDismissListener(() -> {
             if (shown == popup) shown = null;
         });

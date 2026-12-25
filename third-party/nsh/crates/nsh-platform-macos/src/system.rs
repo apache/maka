@@ -1024,7 +1024,12 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             crate::audio::command(&surface.audio, c, command, base.as_ref())
         }),
         Command::Notification(command) => {
-            surface.control(|c| crate::notifications::command(c, command))
+            use crate::notifications::{self, ICON_PIXELS};
+            surface.control(|c| {
+                notifications::command(c, command, |source, done| {
+                    crate::image::load_notification_icon(surface, source, ICON_PIXELS, done);
+                })
+            })
         }
         Command::MediaSession(command) => {
             surface.control(|c| crate::media_session::command(&surface.media_session, c, command))

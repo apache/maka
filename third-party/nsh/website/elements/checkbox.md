@@ -189,6 +189,13 @@ sides named (`{ top: 8, bottom: 8 }`), as a [view's `hitSlop`](./index.md#presse
 - On macOS and the web a checkbox is a stop of the keyboard focus: Tab reaches it, Space and Return toggle it, and
   `focus-visible:` styles show where the focus is.
 
+`Checkbox` inherits the component host's `focusable` prop. Set `focusable={false}`
+(Rust: `.focusable(false)`) when a composite widget owns the keyboard interaction.
+This removes the checkbox's separate Tab stop, not its pointer presses, role,
+name or checked state. Without the prop, the checkbox keeps its normal focus behavior.
+The composite must provide a keyboard action for checking the item. See
+[checkboxes inside a DataTable](./data-table.md#checkboxes-and-the-keyboard).
+
 See [Accessibility](../docs/accessibility.md) for labels, roles and announcements in general.
 
 ## Platform notes

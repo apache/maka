@@ -12,7 +12,8 @@ use rolldown::{
     RawMinifyOptionsDetailed, SourceMapType, plugin::Pluginable,
 };
 use rolldown_common::{
-    ChunkFilenamesOutputOption, CodeSplittingMode, ExperimentalOptions, Output, ScanMode,
+    ChunkFilenamesOutputOption, CodeSplittingMode, ExperimentalOptions, Output, SanitizeFilename,
+    ScanMode,
 };
 
 use crate::{app_dir::app_dir, compile, compile::strip_ansi, plugin};
@@ -1961,6 +1962,13 @@ fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> 
         // exporting module too, which then runs again.
         treeshake: rolldown_common::TreeshakeOptions::Boolean(false),
         sourcemap: Some(SourceMapType::Hidden),
+        // A module outside the modules' common directory gets a `../` name
+        // (an app on D: importing an nshm on C: and `../../shared`, #7101),
+        // which Rolldown rejects as leaving the output directory.
+        sanitize_filename: Some(SanitizeFilename::Fn(Arc::new(|name| {
+            let name = hot_chunk_name(name);
+            Box::pin(async move { Ok(name) })
+        }))),
         experimental,
         ..Default::default()
     };
@@ -2000,6 +2008,51 @@ fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> 
     .map_err(|e| BundleError::new(e.into_vec()))
 }
 
+/// A hot chunk name that stays inside the output directory: Rolldown's
+/// default sanitizing (every character a file name cannot carry becomes
+/// `_`), plus each `..` path segment becomes `__` and a leading `/`
+/// (a module on a UNC share or another root) is dropped.
+fn hot_chunk_name(name: &str) -> String {
+    name.trim_start_matches('/')
+        .split('/')
+        .map(|segment| {
+            if segment == ".." {
+                return "__".to_owned();
+            }
+            segment
+                .chars()
+                .map(|c| match c {
+                    '\0'..='\x1f'
+                    | '"'
+                    | '#'
+                    | '$'
+                    | '%'
+                    | '&'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '<'
+                    | '='
+                    | '>'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '^'
+                    | '`'
+                    | '{'
+                    | '|'
+                    | '}'
+                    | '\x7f' => '_',
+                    c => c,
+                })
+                .collect()
+        })
+        .collect::<Vec<String>>()
+        .join("/")
+}
+
 fn extract_live_module_ids(output: &rolldown::BundleOutput) -> Vec<String> {
     output
         .assets
@@ -2010,6 +2063,39 @@ fn extract_live_module_ids(output: &rolldown::BundleOutput) -> Vec<String> {
         })
         .flatten()
         .collect()
+}
+
+/// Returns whether `output` references any external import not backed by a
+/// local chunk, a linked native module, or (for dynamic imports) an optional
+/// target-excluded native module. Rolldown's `ScanMode::Partial` incremental
+/// pass can leave unresolved bare specifiers as externals without emitting an
+/// `UnresolvedImport` warning, so checking the generated chunk imports catches
+/// them before mutating incremental state.
+fn has_unresolved_external_imports(
+    output: &rolldown::BundleOutput,
+    modules: &compile::NativeModules,
+    left_out: &std::collections::HashSet<String>,
+) -> bool {
+    let chunk_files: std::collections::HashSet<&str> = output
+        .assets
+        .iter()
+        .filter_map(|a| match a {
+            Output::Chunk(c) => Some(c.filename.as_str()),
+            _ => None,
+        })
+        .collect();
+    output.assets.iter().any(|asset| {
+        let Output::Chunk(chunk) = asset else {
+            return false;
+        };
+        chunk.imports.iter().any(|spec| {
+            let spec = spec.as_str();
+            !chunk_files.contains(spec) && !modules.contains(spec)
+        }) || chunk.dynamic_imports.iter().any(|spec| {
+            let spec = spec.as_str();
+            !chunk_files.contains(spec) && !modules.contains(spec) && !left_out.contains(spec)
+        })
+    })
 }
 
 /// Persistent hot-reload bundler that reuses its Tokio runtime, native module
@@ -2034,6 +2120,7 @@ struct HotBundlerState {
     bundler: Bundler,
     plugin_error: Arc<Mutex<Option<String>>>,
     deps: Arc<Mutex<plugin::IncrementalDeps>>,
+    left_out: std::collections::HashSet<String>,
     capabilities: Option<nsh_core::access::Capabilities>,
     links: nsh_core::url_scheme::AppLinks,
     config_stamps: Vec<(PathBuf, Option<FileStamp>)>,
@@ -2462,90 +2549,121 @@ impl HotBundler {
                     return Err(err);
                 }
             };
-            let live_ids = extract_live_module_ids(&output);
-            let live_set: std::collections::HashSet<&str> =
-                live_ids.iter().map(String::as_str).collect();
-            let (natives, preloads, raw_assets) = state
-                .deps
-                .lock()
-                .expect("deps lock")
-                .prune_and_collect(&live_set);
-            let bundle = assemble_hot_bundle(
-                output,
-                &state.bundler,
-                HotAssembly {
-                    app: &self.app,
-                    natives,
-                    preloads,
-                    raw_assets: raw_assets.clone(),
-                    capabilities: state.capabilities.clone(),
-                    links: state.links.clone(),
-                    start,
-                },
-            )?;
-            self.transform_cache
-                .lock()
-                .expect("transform cache lock")
-                .retain_live(&live_set);
-            // Reuse stamps for unchanged assets; only sample newly added ones.
-            let mut next_assets = std::collections::HashMap::with_capacity(raw_assets.len());
-            for path in raw_assets {
-                if next_assets.contains_key(&path) {
-                    continue;
-                }
-                if let Some(prev) = state.asset_stamps.get(&path) {
-                    next_assets.insert(path, prev.clone());
-                } else {
-                    let canon = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    let stamp = asset_stamp(&path);
-                    next_assets.insert(path, AssetEntry { canon, stamp });
-                }
-            }
-            let asset_canons: std::collections::HashSet<&std::path::Path> =
-                next_assets.values().map(|e| e.canon.as_path()).collect();
-            let changed_set: std::collections::HashSet<&std::path::Path> =
-                changed_paths.iter().map(PathBuf::as_path).collect();
-            // Refresh stamps for currently live source modules, reusing
-            // canonical paths and stamps for unchanged modules and skipping
-            // static assets tracked in `next_assets`.
-            let id_to_canon: std::collections::HashMap<&str, PathBuf> = state
-                .module_stamps
+            let has_unresolved = output
+                .warnings
                 .iter()
-                .map(|(canon, (id, _))| (id.as_str(), canon.clone()))
-                .collect();
-            let mut next_modules = std::collections::HashMap::with_capacity(live_ids.len());
-            for id in &live_ids {
-                if id.starts_with('\0') {
-                    continue;
-                }
-                let canon = if let Some(c) = id_to_canon.get(id.as_str()) {
-                    c.clone()
-                } else {
-                    let path = PathBuf::from(id);
-                    if !path.is_file() {
+                .any(|w| matches!(w.kind(), rolldown_error::EventKind::UnresolvedImport))
+                || has_unresolved_external_imports(&output, &self.modules, &state.left_out);
+            if has_unresolved {
+                // Drop the incremental graph and fall through to a clean full
+                // rebuild so `UnresolvedImport` is reported accurately and
+                // untouched modules' deps/assets are never pruned on failure.
+                self.state = None;
+            } else {
+                let live_ids = extract_live_module_ids(&output);
+                let live_set: std::collections::HashSet<&str> =
+                    live_ids.iter().map(String::as_str).collect();
+                let (natives, preloads, raw_assets) = state
+                    .deps
+                    .lock()
+                    .expect("deps lock")
+                    .prune_and_collect(&live_set);
+                let mut bundle = match assemble_hot_bundle(
+                    output,
+                    &state.bundler,
+                    HotAssembly {
+                        app: &self.app,
+                        natives,
+                        preloads,
+                        raw_assets: raw_assets.clone(),
+                        capabilities: state.capabilities.clone(),
+                        links: state.links.clone(),
+                        start,
+                    },
+                ) {
+                    Ok(bundle) => bundle,
+                    Err(err) => {
+                        self.state = None;
+                        return Err(err);
+                    }
+                };
+                self.transform_cache
+                    .lock()
+                    .expect("transform cache lock")
+                    .retain_live(&live_set);
+                // Reuse stamps for unchanged assets; only sample newly added ones.
+                let mut next_assets = std::collections::HashMap::with_capacity(raw_assets.len());
+                for path in raw_assets {
+                    if next_assets.contains_key(&path) {
                         continue;
                     }
-                    dunce::canonicalize(&path).unwrap_or(path)
-                };
-                if asset_canons.contains(canon.as_path()) {
-                    continue;
+                    if let Some(prev) = state.asset_stamps.get(&path) {
+                        next_assets.insert(path, prev.clone());
+                    } else {
+                        let canon = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        let stamp = asset_stamp(&path);
+                        next_assets.insert(path, AssetEntry { canon, stamp });
+                    }
                 }
-                let stamp = if !changed_set.contains(canon.as_path())
-                    && let Some((_, old)) = state.module_stamps.get(&canon)
-                {
-                    old.clone()
-                } else if let Some(s) = file_stamp(&canon) {
-                    s
-                } else {
-                    continue;
-                };
-                next_modules.insert(canon, (id.clone(), stamp));
+                let asset_canons: std::collections::HashSet<&std::path::Path> =
+                    next_assets.values().map(|e| e.canon.as_path()).collect();
+                let changed_set: std::collections::HashSet<&std::path::Path> =
+                    changed_paths.iter().map(PathBuf::as_path).collect();
+                // Refresh stamps for currently live source modules, reusing
+                // canonical paths and stamps for unchanged modules and skipping
+                // static assets tracked in `next_assets`.
+                let id_to_canon: std::collections::HashMap<&str, PathBuf> = state
+                    .module_stamps
+                    .iter()
+                    .map(|(canon, (id, _))| (id.as_str(), canon.clone()))
+                    .collect();
+                let mut next_modules = std::collections::HashMap::with_capacity(live_ids.len());
+                for id in &live_ids {
+                    if id.starts_with('\0') {
+                        continue;
+                    }
+                    let canon = if let Some(c) = id_to_canon.get(id.as_str()) {
+                        c.clone()
+                    } else {
+                        let path = PathBuf::from(id);
+                        if !path.is_file() {
+                            continue;
+                        }
+                        dunce::canonicalize(&path).unwrap_or(path)
+                    };
+                    if asset_canons.contains(canon.as_path()) {
+                        continue;
+                    }
+                    let stamp = if !changed_set.contains(canon.as_path())
+                        && let Some((_, old)) = state.module_stamps.get(&canon)
+                    {
+                        old.clone()
+                    } else if let Some(s) = file_stamp(&canon) {
+                        s
+                    } else {
+                        continue;
+                    };
+                    next_modules.insert(canon, (id.clone(), stamp));
+                }
+                state.module_stamps = next_modules;
+                state.asset_stamps = next_assets;
+                // Rolldown's `watch_files()` only lists the modules scanned by
+                // this partial pass. The dev watcher filters edits against
+                // `watch_files`, so keep every live module and asset from the
+                // refreshed graph; otherwise edits to untouched modules are
+                // ignored until a full rebuild.
+                bundle
+                    .watch_files
+                    .extend(state.module_stamps.keys().cloned());
+                bundle
+                    .watch_files
+                    .extend(state.asset_stamps.values().map(|entry| entry.canon.clone()));
+                bundle.watch_files.sort();
+                bundle.watch_files.dedup();
+                state.last_bundle = Some(bundle.clone());
+                state.last_build = Instant::now();
+                return Ok(bundle);
             }
-            state.module_stamps = next_modules;
-            state.asset_stamps = next_assets;
-            state.last_bundle = Some(bundle.clone());
-            state.last_build = Instant::now();
-            return Ok(bundle);
         }
 
         // Full rebuild (initial build, config/asset change, or deleted file).
@@ -2658,10 +2776,12 @@ impl HotBundler {
                 module_stamps.insert(canon, (id.clone(), stamp));
             }
         }
+        let left_out = resolve.left_out(&self.modules).into_keys().collect();
         self.state = Some(HotBundlerState {
             bundler,
             plugin_error,
             deps,
+            left_out,
             capabilities,
             links,
             config_stamps: current_config,
@@ -2735,6 +2855,19 @@ mod windows_bundler_path_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hot_chunk_names_stay_in_the_output_directory() {
+        assert_eq!(
+            super::hot_chunk_name("../../packages/shared/helper"),
+            "__/__/packages/shared/helper"
+        );
+        assert_eq!(super::hot_chunk_name("src/app"), "src/app");
+        assert_eq!(super::hot_chunk_name("a/..b/c"), "a/..b/c");
+        assert_eq!(super::hot_chunk_name("C:/x?y"), "C_/x_y");
+        assert_eq!(super::hot_chunk_name("//server/share/x"), "server/share/x");
+        assert_eq!(super::hot_chunk_name("/abs/x"), "abs/x");
+    }
+
     #[test]
     fn apps_calling_the_host_without_a_grant_are_warned() {
         use nsh_core::access::Capabilities;
@@ -5036,6 +5169,59 @@ mod tests {
     }
 
     #[test]
+    fn hot_bundler_partial_rebuild_keeps_every_live_module_watched() {
+        let dir = config_dir("hot-bundler-partial-watch-files");
+        std::fs::write(
+            dir.join("leaf.tsx"),
+            "import { Text } from \"nsh\";\nexport function Leaf() { return <Text>v1</Text>; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, View } from \"nsh\";\nimport { Leaf } from \"./leaf\";\n\
+             function App() { return <View><Leaf /></View>; }\nmount(App);\n",
+        )
+        .unwrap();
+        let entry = dunce::canonicalize(dir.join("App.tsx")).unwrap();
+        let leaf = dunce::canonicalize(dir.join("leaf.tsx")).unwrap();
+        let mut hb = HotBundler::new(&entry, &[]).unwrap();
+        let initial = hb.rebuild().unwrap();
+        assert!(initial.watch_files.contains(&entry));
+        assert!(initial.watch_files.contains(&leaf));
+
+        std::fs::write(
+            &leaf,
+            "import { Text } from \"nsh\";\nexport function Leaf() { return <Text>v2</Text>; }\n",
+        )
+        .unwrap();
+        let partial = hb.rebuild_changed(std::slice::from_ref(&leaf)).unwrap();
+        assert!(
+            partial.watch_files.contains(&entry),
+            "partial rebuild dropped the entry from watch_files: {:?}",
+            partial.watch_files
+        );
+        assert!(partial.watch_files.contains(&leaf));
+
+        // An edit to the previously untouched entry is picked up by the next
+        // incremental rebuild without an explicit hint.
+        std::fs::write(
+            &entry,
+            "import { mount, View, Text } from \"nsh\";\nimport { Leaf } from \"./leaf\";\n\
+             function App() { return <View><Leaf /><Text>entry-v3</Text></View>; }\nmount(App);\n",
+        )
+        .unwrap();
+        let next = hb.rebuild().unwrap();
+        assert!(
+            next.modules
+                .iter()
+                .any(|module| module.code.contains("entry-v3")),
+            "entry edit was not rebuilt"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn hot_bundler_evicts_deleted_and_unimported_modules_from_transform_cache() {
         let dir = config_dir("hot-transform-cache-evict");
         std::fs::write(
@@ -5225,6 +5411,101 @@ mod tests {
         // Deleting a tracked asset invalidates and reports an error rather than returning stale cache.
         std::fs::remove_file(&extra_path).unwrap();
         assert!(hb.rebuild().is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hot_bundler_unresolved_import_recovery_preserves_assets_and_natives() {
+        let dir = config_dir("hot-unresolved-recovery");
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend(32u32.to_be_bytes());
+        png.extend(24u32.to_be_bytes());
+        png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let icon_path = dir.join("assets/icon.png");
+        std::fs::write(&icon_path, &png).unwrap();
+
+        let leaf_path = dir.join("leaf.tsx");
+        std::fs::write(
+            &leaf_path,
+            "import { View, Image, Text } from \"nsh\";\n\
+             import { Buffer } from \"buffer\";\n\
+             import icon from \"./assets/icon.png\";\n\
+             export function Leaf() {\n\
+               return <View><Image src={icon} /><Text>{Buffer.from(\"ok\").toString()}</Text></View>;\n\
+             }\n",
+        )
+        .unwrap();
+
+        let good_app = "import { mount, View } from \"nsh\";\n\
+                        import { Leaf } from \"./leaf\";\n\
+                        function App() { return <View><Leaf /></View>; }\n\
+                        mount(App);\n";
+        let broken_app = "import { mount, View } from \"nsh\";\n\
+                          import { Leaf } from \"missing-pkg\";\n\
+                          function App() { return <View><Leaf /></View>; }\n\
+                          mount(App);\n";
+        let entry = dir.join("App.tsx");
+        std::fs::write(&entry, good_app).unwrap();
+
+        let icon_canon = dunce::canonicalize(&icon_path).unwrap();
+        let leaf_canon = dunce::canonicalize(&leaf_path).unwrap();
+        let mut hb = HotBundler::new(&entry, &[]).unwrap();
+        let b1 = hb.rebuild().unwrap();
+        assert_eq!(b1.assets, vec![PathBuf::from("assets/icon.png")]);
+        assert!(b1.natives().iter().any(|n| n == "buffer"));
+        assert!(b1.watch_files.contains(&leaf_canon));
+        assert!(b1.watch_files.contains(&icon_canon));
+
+        // 1. Typo introducing an unresolved bare package import must fail the
+        //    incremental hot rebuild with the same diagnostic as a full build.
+        std::fs::write(&entry, broken_app).unwrap();
+        let err = hb
+            .rebuild_changed(std::slice::from_ref(&entry))
+            .unwrap_err()
+            .plain;
+        assert!(err.contains("missing-pkg"), "{err}");
+
+        // 2. Fixing the typo with a hinted rebuild must keep leaf's assets and
+        //    native module dependencies intact.
+        let fixed_app = "import { mount, View, Text } from \"nsh\";\n\
+                         import { Leaf } from \"./leaf\";\n\
+                         function App() { return <View><Leaf /><Text>recovered</Text></View>; }\n\
+                         mount(App);\n";
+        std::fs::write(&entry, fixed_app).unwrap();
+        let b2 = hb.rebuild_changed(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(
+            b2.assets,
+            vec![PathBuf::from("assets/icon.png")],
+            "recovering from an unresolved import must not drop untouched leaf assets"
+        );
+        assert!(
+            b2.natives().iter().any(|n| n == "buffer"),
+            "recovering from an unresolved import must not drop untouched leaf natives: {:?}",
+            b2.natives()
+        );
+        assert!(b2.watch_files.contains(&leaf_canon));
+        assert!(b2.watch_files.contains(&icon_canon));
+
+        // 3. Unresolved dynamic import must also fail the incremental rebuild,
+        //    and reverting back to the exact previous file contents must
+        //    rebuild cleanly without a hint.
+        std::fs::write(
+            &entry,
+            "import { mount, View, Text } from \"nsh\";\n\
+             function App() { return <View><Text onPress={() => import(\"missing-dyn-pkg\")}>go</Text></View>; }\n\
+             mount(App);\n",
+        )
+        .unwrap();
+        let dyn_err = hb.rebuild().unwrap_err().plain;
+        assert!(dyn_err.contains("missing-dyn-pkg"), "{dyn_err}");
+        std::fs::write(&entry, fixed_app).unwrap();
+        let b3 = hb.rebuild().unwrap();
+        assert_eq!(b3.assets, vec![PathBuf::from("assets/icon.png")]);
+        assert!(b3.natives().iter().any(|n| n == "buffer"));
+        assert!(b3.watch_files.contains(&leaf_canon));
+        assert!(b3.watch_files.contains(&icon_canon));
 
         let _ = std::fs::remove_dir_all(dir);
     }

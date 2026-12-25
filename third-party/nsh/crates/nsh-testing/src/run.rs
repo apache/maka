@@ -1486,7 +1486,7 @@ fn check_launch(entry: &str, launch: &Launch, target: Option<&HostTarget>) -> Re
     }
     if launch.url_scheme.is_some() {
         return unsupported(
-            "url",
+            "urlScheme",
             "the system hands links to packaged apps: run the test without --target",
         );
     }
@@ -2077,7 +2077,7 @@ mod tests {
         linked.url_scheme = Some("myapp://item/42".into());
         let error = check(&linked, &macos).unwrap_err();
         assert!(
-            error.contains("`url` is unsupported on --target macos"),
+            error.contains("`urlScheme` is unsupported on --target macos"),
             "{error}"
         );
         assert_eq!(code_of(&error), Some(UNSUPPORTED));

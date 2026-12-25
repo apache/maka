@@ -104,7 +104,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -4265,7 +4264,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23347fa4a29a440eebf045d0bc21da465c0dc70434c2a4bcdfcc658f16c9e27e"
 dependencies = [
  "bstr",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -4930,7 +4929,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.24",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -5459,7 +5458,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -9680,7 +9679,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "html5ever 0.27.0",
@@ -9712,7 +9711,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-bundler"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "dunce",
@@ -9742,7 +9741,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -9782,7 +9781,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -9812,7 +9811,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-extra"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9825,6 +9824,7 @@ dependencies = [
  "nsh-platform-apple",
  "nsh-platform-ios",
  "nsh-platform-macos",
+ "nsh-platform-windows",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -9834,11 +9834,12 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "windows 0.62.2",
+ "windows-collections 0.3.2",
 ]
 
 [[package]]
 name = "nsh-gpu"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
@@ -9855,7 +9856,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-i18n"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "jiff-tzdb 1.0.0",
  "rust-i18n-support",
@@ -9864,7 +9865,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-js"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "futures-util",
  "getrandom 0.4.4",
@@ -9889,7 +9890,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-macros"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -9901,7 +9902,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-package"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -9915,7 +9916,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-android"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "jni 0.21.1",
  "libc",
@@ -9932,7 +9933,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2 0.6.2",
  "cc",
@@ -9957,7 +9958,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-ios"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -9984,7 +9985,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crossbeam-channel",
  "gdk4-x11",
@@ -10004,7 +10005,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -10034,7 +10035,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-tui"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -10051,8 +10052,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
+ "cc",
  "crossbeam-channel",
  "image",
  "log",
@@ -10064,6 +10066,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "skrifa 0.44.0",
+ "unicode-bidi",
  "unicode-properties",
  "url",
  "webview2-com",
@@ -10091,7 +10094,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-terminal"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -10103,7 +10106,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-testing"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -10116,7 +10119,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-updater"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -14420,7 +14423,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -15580,7 +15583,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.7",
  "windows-sys 0.61.2",
@@ -17565,7 +17568,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -18201,7 +18204,7 @@ dependencies = [
  "log",
  "serde",
  "thiserror 2.0.24",
- "windows 0.62.2",
+ "windows 0.61.3",
  "windows-core 0.62.2",
 ]
 

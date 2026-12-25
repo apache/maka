@@ -112,6 +112,51 @@ fn moving_back_between_controls_keeps_the_groups_focus_within_style() {
 }
 
 #[component]
+fn MultilineField() -> impl IntoElement {
+    let selection = signal(String::new());
+    view()
+        .child(
+            nsh_core::element::input()
+                .multiline(true)
+                .auto_focus(true)
+                .default_value("one\ntwo\nthree")
+                .selected_range((5, 5))
+                .on_selection_change(move |s: &Selection| {
+                    selection.set(format!("{}-{}", s.start, s.end))
+                }),
+        )
+        .child(text(move || selection.get()))
+}
+
+#[test]
+fn field_shortcuts_select_to_document_edges_and_ignore_extra_modifiers() {
+    use nsh_core::keymap::Keystroke;
+
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(24, 6)).unwrap();
+    view.load(Root::new::<MultilineField>(|| ())).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "three");
+    let shortcut = |keys: &str| Input::Key {
+        key: keys.rsplit_once('+').unwrap().1.into(),
+        modifiers: Keystroke::parse_with(keys, false).unwrap().modifiers,
+        release: false,
+    };
+    for (keys, range) in [("ctrl+shift+home", "0-5"), ("ctrl+shift+end", "5-13")] {
+        assert_eq!(view.handle(shortcut(keys)), Handled::Yes, "{keys}");
+        draw_until(&mut view, &mut terminal, &rx, range);
+    }
+    for keys in [
+        "ctrl+alt+shift+left",
+        "ctrl+alt+shift+end",
+        "cmd+alt+c",
+        "cmd+ctrl+a",
+        "cmd+shift+x",
+    ] {
+        assert_eq!(view.handle(shortcut(keys)), Handled::Ignored, "{keys}");
+    }
+}
+
+#[component]
 fn ValueControls() -> impl IntoElement {
     let checked = signal(false);
     let mixed = signal(true);

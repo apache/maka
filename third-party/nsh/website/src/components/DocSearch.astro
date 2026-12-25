@@ -1,14 +1,18 @@
 ---
 import '@pagefind/default-ui/css/ui.css';
-import type { Lang } from '../lib/site';
+import { url, type Lang } from '../lib/site';
 
 export interface Props { lang?: Lang }
 const { lang = 'en' } = Astro.props;
 const isZh = lang === 'zh-CN';
 
 const copy = isZh
-  ? { label: '搜索', title: '搜索文档', emptyTitle: '搜索文档', emptyBody: '查找指南、元素与 API。', navigate: '选择', enter: '打开', esc: '关闭' }
-  : { label: 'Search', title: 'Search documentation', emptyTitle: 'Search documentation', emptyBody: 'Find guides, elements and API references.', navigate: 'Navigate', enter: 'Open', esc: 'Close' };
+  ? { label: '搜索', title: '搜索文档', navigate: '选择', enter: '打开', esc: '关闭' }
+  : { label: 'Search', title: 'Search documentation', navigate: 'Navigate', enter: 'Open', esc: 'Close' };
+// Where the empty field leads.
+const starts = isZh
+  ? [['docs/getting-started', '快速开始', '创建第一个应用并在本地运行'], ['elements', '元素', '界面的基础元素与组件'], ['docs/styling', '样式', '颜色、布局、边框与过渡'], ['docs/packaging', '打包', '为各平台构建安装包']]
+  : [['docs/getting-started', 'Getting started', 'Create an app and run it'], ['elements', 'Elements', 'The parts every UI is built from'], ['docs/styling', 'Styling', 'Colors, layout, borders and transitions'], ['docs/packaging', 'Packaging', 'Build installers for every platform']];
 ---
 
 <div class="docsearch">
@@ -23,10 +27,9 @@ const copy = isZh
   <dialog id="search-modal" aria-labelledby="search-modal-title">
     <h2 id="search-modal-title" class="sr-only">{copy.title}</h2>
     <div id="search-ui"></div>
-    <div id="search-empty" class="search-blank" hidden>
-      <p class="search-blank__title">{copy.emptyTitle}</p>
-      <p class="search-blank__body">{copy.emptyBody}</p>
-    </div>
+    <ul id="search-empty" class="search-start">
+      {starts.map(([path, name, what]) => <li><a href={url(isZh ? `zh-CN/${path}` : path)}>{name}<span>{what}</span></a></li>)}
+    </ul>
     <p class="search-footer" aria-hidden="true">
       <span><kbd data-slot="kbd">↑</kbd><kbd data-slot="kbd">↓</kbd> {copy.navigate}</span>
       <span><kbd data-slot="kbd">↵</kbd> {copy.enter}</span>
@@ -67,7 +70,11 @@ const copy = isZh
       showSubResults: true,
       processResult: (result: any) => {
         result.url = withoutTrailingSlash(result.url);
-        for (const sub of result.sub_results ?? []) sub.url = withoutTrailingSlash(sub.url);
+        for (const sub of result.sub_results ?? []) {
+          sub.url = withoutTrailingSlash(sub.url);
+          // The index holds a heading with its anchor's `#`.
+          sub.title = sub.title.replace(/^#/, '');
+        }
         return result;
       },
     });
@@ -97,10 +104,13 @@ const copy = isZh
 
   modal?.addEventListener('keydown', (event) => {
     if (event.isComposing) return;
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-    const links = [...modal.querySelectorAll<HTMLAnchorElement>('.pagefind-ui__result-link')].filter((link) => link.getClientRects().length > 0);
+    const enter = event.key === 'Enter' && event.target === input();
+    if (!enter && event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const links = [...modal.querySelectorAll<HTMLAnchorElement>('.pagefind-ui__result-link, .search-start a')].filter((link) => link.getClientRects().length > 0);
     if (links.length === 0) return;
     event.preventDefault();
+    // Enter in the field opens the first row.
+    if (enter) return links[0].click();
     const at = links.indexOf(document.activeElement as HTMLAnchorElement);
     const next = event.key === 'ArrowDown' ? (at < links.length - 1 ? at + 1 : 0) : at > 0 ? at - 1 : links.length - 1;
     links[next].focus();

@@ -797,6 +797,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         release_prepared_renderer();
         crate::session::end();
     });
+    crate::links::remove_leftover(&options.app_id);
     if links {
         let mut mime_types: Vec<String> = Vec::new();
         for mime in options.file_types.iter().flat_map(|t| &t.mime_types) {

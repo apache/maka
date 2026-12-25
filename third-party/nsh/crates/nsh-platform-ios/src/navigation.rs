@@ -1208,8 +1208,90 @@ pub(crate) struct NavIvars {
     /// on screen; one off screen leaves it to its next showing, whose end
     /// then comes as late.
     settles_in: Cell<f64>,
-    /// The outgoing page of a programmatic pop, until UIKit calls willShow.
-    pop_from: RefCell<Option<Retained<UIViewController>>>,
+    /// Which page the change of screens `reconcile` just made brings to the
+    /// top, and whether it pops: taken by the next `willShow`, as
+    /// `settles_in`.
+    change: RefCell<Option<TopChange>>,
+}
+
+/// A change of the page on top that the app made (`StackHost::reconcile`).
+struct TopChange {
+    /// The page on top from now on.
+    arriving: Weak<UIViewController>,
+    /// The page a pop takes off the top; `None` for a push or a replace,
+    /// where the page that arrives was not in the stack before.
+    popped: Option<Weak<UIViewController>>,
+}
+
+/// Shows the hidden bar of `nav` for the page an animated transition
+/// brings in, where UIKit keeps the bar at rest; `false` when it does not
+/// apply (the bar shows already, or no animated transition runs), for the
+/// caller to show the bar UIKit's way.
+///
+/// UIKit's animated `setNavigationBarHidden(false, animated: true)` slides
+/// the bar in at the top of the stack's view, but a stack that does not
+/// start under the status bar keeps its bar lower at rest: 16 points down
+/// in an iPhone page sheet with a grabber, 10 in an iPad stack below the
+/// status bar. The page that arrives gets the safe area of the bar where it
+/// slides in, so the page's content, and the bar with it, dropped by those
+/// points as the transition ended (`didShow` lays the page out again for
+/// that). Shown without
+/// animation, UIKit puts the bar at its place at once; it slides in here
+/// along the transition, from the side the page comes in from, as UIKit's
+/// own does.
+pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
+    if !nav.isNavigationBarHidden() {
+        return false;
+    }
+    let Some(coordinator) = nav.transitionCoordinator() else {
+        return false;
+    };
+    let Some(view) = nav.viewIfLoaded() else {
+        return false;
+    };
+    if !coordinator.isAnimated() || view.window().is_none() {
+        return false;
+    }
+    // A push keeps the page that leaves on the stack.
+    // SAFETY: UIKit's immutable key.
+    let push =
+        unsafe { coordinator.viewControllerForKey(UITransitionContextFromViewControllerKey) }
+            .is_some_and(|from| {
+                nav.viewControllers()
+                    .iter()
+                    .any(|c| std::ptr::eq::<UIViewController>(&*c, &*from))
+            });
+    let rtl =
+        view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft;
+    nav.setNavigationBarHidden_animated(false, false);
+    // Laid out now, before the transition's animation starts: a pass while
+    // it runs puts the bar at the top again.
+    view.layoutIfNeeded();
+    let bar = nav.navigationBar();
+    let width = bar.bounds().size.width;
+    // A push comes in from the trailing edge, a pop from the leading one.
+    let dx = if push != rtl { width } else { -width };
+    let rest = CATransform3D::new_translation(0.0, 0.0, 0.0);
+    bar.layer()
+        .setTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
+    let sliding = bar.clone();
+    let along = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            sliding.layer().setTransform(rest);
+        },
+    );
+    // A cancelled transition runs the slide back; the page that stays then
+    // hides the bar again (`willShow` comes for it once more).
+    let settling = bar.clone();
+    let done = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            settling.layer().setTransform(rest);
+        },
+    );
+    if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
+        bar.layer().setTransform(rest);
+    }
+    true
 }
 
 /// iOS 26's full-screen content pop gesture recognizer, when present.
@@ -1727,7 +1809,7 @@ impl NavController {
             applying: Cell::new(false),
             compensating: Cell::new(false),
             settles_in: Cell::new(0.0),
-            pop_from: RefCell::new(None),
+            change: RefCell::new(None),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
@@ -1812,9 +1894,15 @@ define_class!(
         fn did_show(
             &self,
             nav: &UINavigationController,
-            controller: &UIViewController,
+            controller: Option<&UIViewController>,
             _animated: bool,
         ) {
+            // UIKit passes nil for a stack laid out with no page: a column
+            // of a split that expands, before its pages come back from the
+            // compact stack. UIKit calls again once a page is shown.
+            let Some(controller) = controller else {
+                return;
+            };
             if let Some(editor) = self.ivars().editor.borrow_mut().take()
                 && let Some(editor) = editor.load()
                 && let Some(view) = controller.view()
@@ -2669,8 +2757,12 @@ impl StackDelegate {
     ///
     /// What `willShow` sees differs by how the screens change, so the
     /// page and the moment of the end are not read off one state:
-    /// - a programmatic pop captures its outgoing page before UIKit mutates
-    ///   the stack. A native back action instead uses the last shown page;
+    /// - a change the app made is told by `reconcile` ([`TopChange`]): in
+    ///   an animated `setViewControllers` that pops, `viewControllers`
+    ///   still lists the page that leaves, in an order UIKit does not
+    ///   promise (iOS 27 puts it below the page it reveals);
+    /// - a pop the user makes has already taken the page that leaves out
+    ///   of `viewControllers`;
     /// - a change without UIKit's animation (a fade, a shared-element
     ///   move, a shader) has no coordinator: its end comes once the
     ///   motion `reconcile` ran is over (`settles_in`);
@@ -2678,33 +2770,40 @@ impl StackDelegate {
     ///   that stays, with the coordinator cancelled: the completion of
     ///   the first call already tells the cancel.
     fn tell_transition(&self, nav: &UINavigationController, controller: &UIViewController) {
-        let native = nav.downcast_ref::<NavController>();
-        let settles_in = native.map_or(0.0, |n| n.ivars().settles_in.replace(0.0));
-        let pop_from = native.and_then(|n| n.ivars().pop_from.take());
+        let (settles_in, change) = nav
+            .downcast_ref::<NavController>()
+            .map_or((0.0, None), |n| {
+                let ivars = n.ivars();
+                (ivars.settles_in.replace(0.0), ivars.change.take())
+            });
+        let same = |a: &UIViewController, b: &UIViewController| std::ptr::eq(a, b);
         let coordinator = nav.transitionCoordinator();
         if coordinator.as_ref().is_some_and(|c| c.isCancelled()) {
             return;
         }
-        let (page, closing) = if let Some(leaving) = pop_from {
-            (leaving, true)
-        } else {
-            let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
-            if previous
-                .as_deref()
-                .is_some_and(|p| std::ptr::eq(p, controller))
-            {
-                return;
-            }
-            let shown = nav.viewControllers();
-            let index = |c: &UIViewController| shown.iter().position(|s| std::ptr::eq(&*s, c));
-            match previous.filter(|p| match index(p) {
-                None => true,
-                Some(top) => index(controller).is_some_and(|below| below < top),
-            }) {
-                Some(leaving) => (leaving, true),
-                None => (controller.retain(), false),
+        // Left by a change UIKit showed nothing for: not this one's.
+        let change = change.filter(|c| c.arriving.load().is_some_and(|a| same(&a, controller)));
+        let leaving = match change {
+            Some(TopChange { popped: None, .. }) => None,
+            Some(TopChange {
+                popped: Some(popped),
+                ..
+            }) => match popped.load() {
+                Some(popped) => Some(popped),
+                // Already gone: no page is left to tell.
+                None => return,
+            },
+            None => {
+                let previous = self.ivars().top.borrow().as_ref().and_then(Weak::load);
+                if previous.as_ref().is_some_and(|p| same(p, controller)) {
+                    return;
+                }
+                let shown = nav.viewControllers();
+                previous.filter(|p| !shown.iter().any(|s| same(&s, p)))
             }
         };
+        let closing = leaving.is_some();
+        let page = leaving.unwrap_or_else(|| controller.retain());
         // A change made before the motion of the last one was over: that
         // one ends now, before this one starts.
         self.flush_end();
@@ -3154,8 +3253,9 @@ impl StackHost {
             (Some(shader), Some(view)) => before(&view, shader, !pushing),
             _ => false,
         };
-        let animated =
-            !through && top_changed && current.count() > 0 && animation == ScreenAnimation::Default;
+        // UIKit's own push or pop.
+        let slides = matches!(animation, ScreenAnimation::Default | ScreenAnimation::Slide);
+        let animated = !through && top_changed && current.count() > 0 && slides;
         // Without UIKit's animation no coordinator says when the change is
         // over: the pages hear its end after the motion run here.
         let settles_in = match shader {
@@ -3170,17 +3270,21 @@ impl StackHost {
             _ => 0.0,
         };
         self.nav.ivars().settles_in.set(settles_in);
-        // By willShow the old top may already be absent from viewControllers
-        // and no longer owned by its NSH slot. Keep it through that hand-off.
-        let pop_from = if top_changed && !pushing && !desired.is_empty() {
-            current.lastObject().filter(|page| {
-                page.viewIfLoaded()
-                    .is_some_and(|view| view.window().is_some())
-            })
-        } else {
-            None
-        };
-        self.nav.ivars().pop_from.replace(pop_from);
+        // A change below the top leaves the last one's to the `willShow` that
+        // is still to come: UIKit may call it in a later layout pass.
+        if top_changed {
+            let change = current
+                .lastObject()
+                .zip(desired.last())
+                .map(|(old, new)| TopChange {
+                    arriving: Weak::from_retained(new),
+                    popped: current
+                        .iter()
+                        .any(|c| std::ptr::eq::<UIViewController>(&*c, &**new))
+                        .then(|| Weak::from_retained(&old)),
+                });
+            self.nav.ivars().change.replace(change);
+        }
         if !through && top_changed && current.count() > 0 && fades {
             let fade = CATransition::new();
             fade.setDuration(FADE_SECONDS);
@@ -4297,16 +4401,28 @@ pub(crate) fn bar_button(
 /// animating, which takes no gesture for a sheet until it ends.
 #[cfg(feature = "dev")]
 pub(crate) fn navigation_transitioning(window: &objc2_ui_kit::UIWindow) -> bool {
-    fn walk(c: &UIViewController) -> bool {
+    navigation_transition(window).is_some()
+}
+
+/// The transition of the stack in `window` that pushes or pops a page.
+#[cfg(feature = "dev")]
+pub(crate) fn navigation_transition(
+    window: &objc2_ui_kit::UIWindow,
+) -> Option<Retained<ProtocolObject<dyn UIViewControllerTransitionCoordinator>>> {
+    fn walk(
+        c: &UIViewController,
+    ) -> Option<Retained<ProtocolObject<dyn UIViewControllerTransitionCoordinator>>> {
         if c.isKindOfClass(<UINavigationController as objc2::ClassType>::class())
-            && c.transitionCoordinator().is_some()
+            && let Some(coordinator) = c.transitionCoordinator()
         {
-            return true;
+            return Some(coordinator);
         }
-        c.childViewControllers().iter().any(|c| walk(&c))
-            || c.presentedViewController().is_some_and(|p| walk(&p))
+        c.childViewControllers()
+            .iter()
+            .find_map(|c| walk(&c))
+            .or_else(|| c.presentedViewController().and_then(|p| walk(&p)))
     }
-    window.rootViewController().is_some_and(|root| walk(&root))
+    window.rootViewController().and_then(|root| walk(&root))
 }
 
 /// The deepest stack with more than one page that shows in `window`.
@@ -4409,7 +4525,41 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
 mod tests {
     use nsh_core::{PanActivation, PanDirection, PanEdge, Points};
 
-    use super::{activation_competes_with_content_pop, badge_symbol};
+    use super::{
+        DefinedClass, SharedMounter, StackDelegate, UINavigationController,
+        activation_competes_with_content_pop, badge_symbol,
+    };
+
+    /// UIKit tells a stack laid out with no page that it shows nil (a column
+    /// of a split that expands, before its pages come back).
+    #[test]
+    fn a_stack_shown_with_no_page_is_left_alone() {
+        use std::cell::RefCell;
+
+        use dispatch2::MainThreadBound;
+        use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+
+        // SAFETY: the controller and the delegate are made, told and dropped
+        // on this test thread only; the controller loads no view.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Kept: the last one waits for the main queue as it drops, which a
+        // test never runs.
+        std::mem::forget(mounter.clone());
+        let delegate = StackDelegate::new(mtm, 1, mounter);
+        let nav = UINavigationController::new(mtm);
+        let page: Option<&AnyObject> = None;
+        // SAFETY: the delegate's own method, with the arguments UIKit gives.
+        let _: () = unsafe {
+            msg_send![
+                &*delegate,
+                navigationController: &*nav,
+                didShowViewController: page,
+                animated: false,
+            ]
+        };
+        assert!(delegate.ivars().top.borrow().is_none());
+    }
 
     #[test]
     fn the_badge_symbol_goes_before_fill() {
