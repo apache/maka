@@ -739,10 +739,11 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
 
 /// Keyboard scrolling (arrows by a line, Page Up / Page Down and Space /
 /// Shift+Space by a page, Home / End to the edges) of the innermost
-/// scroll view under `(x, y)` (in the window the key came to, as the
-/// pointer's input; its middle when the pointer is outside it) that can
-/// move that way. Fields keep their keys, also those they do not use: Down
-/// in a one-line field is no scroll. True when handled.
+/// scroll view around the focused view, or under `(x, y)` (in the window
+/// the key came to, as the pointer's input; its middle when the pointer
+/// is outside it) that can move that way. Fields keep their keys, also
+/// those they do not use: Down in a one-line field is no scroll. True
+/// when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bool {
     let Some((horizontal, m)) = key_move(event) else {
         return false;
@@ -754,17 +755,23 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     if crate::text_input::focused_in(surface, root.id()).is_some() {
         return false;
     }
-    let (w, h) = {
-        let size = root.state().frame.size;
-        (size.width.0, size.height.0)
-    };
-    let (x, y) = if x >= 0.0 && y >= 0.0 && x < w && y < h {
-        (x, y)
-    } else {
-        (w / 2.0, h / 2.0)
-    };
-    let Some(view) = pick(&root, x, y).and_then(|v| key_scroll_view(&v, horizontal, m.sign()))
-    else {
+    let sign = m.sign();
+    let target = crate::keyboard::focused_in(surface, root.id())
+        .filter(|v| crate::navigation::in_focus_scope(surface, v))
+        .and_then(|v| key_scroll_view(&v, horizontal, sign))
+        .or_else(|| {
+            let (w, h) = {
+                let size = root.state().frame.size;
+                (size.width.0, size.height.0)
+            };
+            let (x, y) = if x >= 0.0 && y >= 0.0 && x < w && y < h {
+                (x, y)
+            } else {
+                (w / 2.0, h / 2.0)
+            };
+            crate::input::pick_view(&root, x, y).and_then(|v| key_scroll_view(&v, horizontal, sign))
+        });
+    let Some(view) = target else {
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
@@ -804,44 +811,11 @@ pub(crate) fn listens_to_scroll_intent(view: &NshView) -> bool {
         && state.scroll.as_ref().is_some_and(|s| s.behavior.enabled)
 }
 
-/// The innermost view at `(x, y)` (`view`'s coordinates).
-fn pick(view: &NshView, x: f32, y: f32) -> Option<NshView> {
-    let state = view.state();
-    if state.style.hidden || state.concealed {
-        return None;
-    }
-    let inside =
-        x >= 0.0 && y >= 0.0 && x < state.frame.size.width.0 && y < state.frame.size.height.0;
-    if !inside && (state.clips() || state.overflow.is_none()) {
-        return None;
-    }
-    // Outside its clip path, neither it nor anything in it.
-    if state.style.clip_path().is_some_and(|c| {
-        !c.contains(
-            state.frame.size,
-            nsh_core::geometry::point(Points(x), Points(y)),
-        )
-    }) {
-        return None;
-    }
-    let hit = view.with_children(|children| {
-        children.iter().rev().find_map(|child| {
-            let local = {
-                let cs = child.state();
-                state.child_matrix(&cs)
-            };
-            let (cx, cy) = local.unproject(x, y)?;
-            pick(child, cx, cy)
-        })
-    });
-    hit.or_else(|| inside.then(|| view.clone()))
-}
-
 #[cfg(test)]
 mod tests {
-    use nsh_core::{Bounds, Point, Points, Size, scroll::KEY_LINE};
+    use nsh_core::{Bounds, Point, PointerEvents, Points, Size, scroll::KEY_LINE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_SPACE,
+        VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_SPACE, VK_UP,
     };
 
     use super::*;
@@ -1055,8 +1029,206 @@ mod tests {
             },
         };
         cell.insert_before(&scroll, None);
-        assert_eq!(pick(&root, 10.0, 10.0), Some(scroll.clone()));
+        assert_eq!(
+            crate::input::pick_view(&root, 10.0, 10.0),
+            Some(scroll.clone())
+        );
         scroll.state_mut().scroll.as_mut().unwrap().y = Points(480.0);
-        assert_eq!(pick(&root, 10.0, 30.0), Some(cell.clone()));
+        assert_eq!(
+            crate::input::pick_view(&root, 10.0, 30.0),
+            Some(cell.clone())
+        );
+    }
+
+    fn settle_key_scroll(surface: &Rc<Surface>, view: &NshView) -> Points {
+        let end = surface.clock() * 1000.0 + 10_000.0;
+        let _ = shared::frame(&Host::new(surface, view), end);
+        view.state().scroll.as_ref().unwrap().y
+    }
+
+    #[test]
+    fn key_scroll_penetrates_box_none_and_none_overlays() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(300.0),
+                height: Points(400.0),
+            },
+        };
+        let scroll = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        scroll.state_mut().scroll.as_mut().unwrap().behavior.enabled = true;
+        scroll.insert_before(&surface.root, None);
+
+        let box_none = NshView::new(4, ViewKind::View);
+        {
+            let mut s = box_none.state_mut();
+            s.frame = surface.root.state().frame;
+            s.props.pointer_events = PointerEvents::BoxNone;
+        }
+        box_none.insert_before(&surface.root, None);
+
+        let none_overlay = NshView::new(6, ViewKind::View);
+        {
+            let mut s = none_overlay.state_mut();
+            s.frame = surface.root.state().frame;
+            s.props.pointer_events = PointerEvents::None;
+        }
+        none_overlay.insert_before(&surface.root, None);
+
+        let none = Modifiers::default();
+        assert!(super::key(&surface, &key(VK_DOWN.0, none), 150.0, 200.0));
+        assert_eq!(settle_key_scroll(&surface, &scroll), KEY_LINE);
+
+        assert!(super::key(&surface, &key(VK_UP.0, none), 150.0, 200.0));
+        assert_eq!(settle_key_scroll(&surface, &scroll), Points(0.0));
+    }
+
+    #[test]
+    fn key_scroll_prefers_focused_descendant_over_pointer_position() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(600.0),
+                height: Points(400.0),
+            },
+        };
+
+        let left_scroll = NshView::new(2, ViewKind::Scroll);
+        {
+            let mut s = left_scroll.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(0.0),
+                    y: Points(0.0),
+                },
+                size: Size {
+                    width: Points(200.0),
+                    height: Points(400.0),
+                },
+            };
+            let sc = s.scroll.as_mut().unwrap();
+            sc.content = nsh_core::geometry::size(Points(200.0), Points(1000.0));
+            sc.behavior.enabled = true;
+        }
+        left_scroll.insert_before(&surface.root, None);
+
+        let right_scroll = NshView::new(4, ViewKind::Scroll);
+        {
+            let mut s = right_scroll.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(200.0),
+                    y: Points(0.0),
+                },
+                size: Size {
+                    width: Points(400.0),
+                    height: Points(400.0),
+                },
+            };
+            let sc = s.scroll.as_mut().unwrap();
+            sc.content = nsh_core::geometry::size(Points(400.0), Points(1000.0));
+            sc.behavior.enabled = true;
+            sc.y = Points(200.0);
+        }
+        right_scroll.insert_before(&surface.root, None);
+
+        let focused = NshView::new(6, ViewKind::View);
+        {
+            let mut s = focused.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(20.0),
+                    y: Points(250.0),
+                },
+                size: Size {
+                    width: Points(100.0),
+                    height: Points(30.0),
+                },
+            };
+            s.props.focusable = Some(true);
+        }
+        focused.insert_before(&right_scroll, None);
+
+        assert!(crate::keyboard::focus_control(&surface, &focused));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, surface.root.id()),
+            Some(focused)
+        );
+
+        let none = Modifiers::default();
+        assert!(super::key(&surface, &key(VK_DOWN.0, none), 50.0, 50.0));
+        assert_eq!(
+            settle_key_scroll(&surface, &right_scroll),
+            Points(200.0 + KEY_LINE.0)
+        );
+        assert_eq!(settle_key_scroll(&surface, &left_scroll), Points(0.0));
+
+        assert!(super::key(&surface, &key(VK_UP.0, none), 50.0, 50.0));
+        assert_eq!(settle_key_scroll(&surface, &right_scroll), Points(200.0));
+        assert_eq!(settle_key_scroll(&surface, &left_scroll), Points(0.0));
+    }
+
+    #[test]
+    fn key_scroll_ignores_focused_descendant_behind_modal() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(300.0),
+                height: Points(400.0),
+            },
+        };
+
+        let bg_scroll = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        {
+            let mut s = bg_scroll.state_mut();
+            let sc = s.scroll.as_mut().unwrap();
+            sc.behavior.enabled = true;
+            sc.y = Points(200.0);
+        }
+        bg_scroll.insert_before(&surface.root, None);
+
+        let focused = NshView::new(4, ViewKind::View);
+        {
+            let mut s = focused.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(20.0),
+                    y: Points(250.0),
+                },
+                size: Size {
+                    width: Points(100.0),
+                    height: Points(30.0),
+                },
+            };
+            s.props.focusable = Some(true);
+        }
+        focused.insert_before(&bg_scroll, None);
+
+        let modal = NshView::new(6, ViewKind::Modal);
+        modal.state_mut().frame = surface.root.state().frame;
+        modal.insert_before(&surface.root, None);
+        crate::navigation::present(&surface, &modal);
+
+        assert!(crate::keyboard::focus_control(&surface, &focused));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, surface.root.id()),
+            Some(focused)
+        );
+
+        let none = Modifiers::default();
+        assert!(!super::key(&surface, &key(VK_DOWN.0, none), 150.0, 200.0));
+        assert_eq!(settle_key_scroll(&surface, &bg_scroll), Points(200.0));
     }
 }
