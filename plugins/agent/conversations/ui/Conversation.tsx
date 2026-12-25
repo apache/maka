@@ -2508,10 +2508,12 @@ export function Conversation(props: ConversationProps) {
       visit: chatVisit(),
       ticket: chatVisits,
       interrupted: placingInterrupted,
+      pausedAtUnread,
     };
     const updated = next(current);
     chatVisits = updated.ticket;
     placingInterrupted = updated.interrupted;
+    pausedAtUnread = updated.pausedAtUnread;
     if (updated.visit !== current.visit) chatVisit.set(updated.visit);
   };
   const stopPlacing = () => applyPlacingControl(stopPlacingVisit);
@@ -2747,7 +2749,6 @@ export function Conversation(props: ConversationProps) {
     cancelScrollSave();
     cancelPlacing();
     if (clearBookmark && !props.compact) clearSessionReadingPosition(sessionId);
-    pausedAtUnread = false;
     historyFollowPaused.set(false);
     innerReader.set(null);
     // Replace the list's reading anchor when manual scrolling reaches the end.

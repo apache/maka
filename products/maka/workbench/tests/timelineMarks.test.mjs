@@ -404,24 +404,28 @@ test('cancelPlacingVisit and clearReadVisitState exit placing without setting sc
     visit: { phase: 'placing', boundary },
     ticket: 3,
     interrupted: false,
+    pausedAtUnread: true,
   };
 
   // Explicit navigation (jumpLatest, navigateTurn, ToC, Recall, chooseReading) cancels placing
-  // cleanly while preserving the New line boundary and keeping interrupted false.
+  // cleanly, preserves the New line boundary, and clears pausedAtUnread with interrupted false.
   const cancelled = cancelPlacingVisit(placing);
   assert.deepEqual(cancelled, {
     visit: { phase: 'reading', boundary },
     ticket: 3,
     interrupted: false,
+    pausedAtUnread: false,
   });
   assert.notEqual(cancelled.visit, placing.visit);
 
-  // Sending (including sendExternalPrompt) clears the visit and bumps the ticket.
+  // Sending (including sendExternalPrompt) clears the visit, bumps the ticket, and preserves
+  // pausedAtUnread so the send handler can still resume following when the user never navigated.
   const cleared = clearReadVisitState(placing);
   assert.deepEqual(cleared, {
     visit: { phase: 'reading', boundary: null },
     ticket: 4,
     interrupted: false,
+    pausedAtUnread: true,
   });
 
   // Clearing while capturing invalidates the in-flight capture ticket; away stays away.
@@ -429,34 +433,40 @@ test('cancelPlacingVisit and clearReadVisitState exit placing without setting sc
     visit: { phase: 'capturing' },
     ticket: 5,
     interrupted: true,
+    pausedAtUnread: false,
   });
   assert.deepEqual(clearedCapture, {
     visit: { phase: 'reading', boundary: null },
     ticket: 6,
     interrupted: false,
+    pausedAtUnread: false,
   });
   const clearedAway = clearReadVisitState({
     visit: { phase: 'away' },
     ticket: 6,
     interrupted: true,
+    pausedAtUnread: false,
   });
   assert.deepEqual(clearedAway, {
     visit: { phase: 'away' },
     ticket: 6,
     interrupted: false,
+    pausedAtUnread: false,
   });
 
-  // User scroll gesture stops placing and marks interrupted=true; leaving clears it.
+  // User scroll gesture stops placing and marks interrupted=true; leaving clears all flags.
   const stopped = stopPlacingVisit(placing);
   assert.deepEqual(stopped, {
     visit: { phase: 'reading', boundary },
     ticket: 3,
     interrupted: true,
+    pausedAtUnread: true,
   });
   assert.deepEqual(endReadVisitState(stopped), {
     visit: { phase: 'away' },
     ticket: 4,
     interrupted: false,
+    pausedAtUnread: false,
   });
 });
 
@@ -485,4 +495,21 @@ test('compact scroll helpers clear sticky placingInterrupted on 0-delta end and 
   assert.equal(compactScrollIntentCancelsPlacing('scroll', 0, 'idle'), false);
   assert.equal(compactScrollIntentCancelsPlacing('scroll', undefined, 'idle'), false);
   assert.equal(compactScrollIntentCancelsPlacing('start', undefined, 'idle'), false);
+});
+
+test('explicit navigation clears pausedAtUnread so a later send keeps the chosen reading position', () => {
+  const boundary = { kind: 'after', rowId: 'r-1' };
+  const settledAtUnread = {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: false,
+    pausedAtUnread: true,
+  };
+  // Jumping to an earlier turn in the loaded tail window clears pausedAtUnread.
+  const afterJump = cancelPlacingVisit(settledAtUnread);
+  assert.equal(afterJump.pausedAtUnread, false);
+  // A subsequent send clears the visit without re-enabling pausedAtUnread.
+  const afterSend = clearReadVisitState(afterJump);
+  assert.equal(afterSend.pausedAtUnread, false);
+  assert.deepEqual(afterSend.visit, { phase: 'reading', boundary: null });
 });

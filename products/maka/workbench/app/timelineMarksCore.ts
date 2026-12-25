@@ -296,6 +296,7 @@ export type PlacingControl<R, B> = {
   readonly visit: UnreadVisitPhase<R, B>;
   readonly ticket: number;
   readonly interrupted: boolean;
+  readonly pausedAtUnread: boolean;
 };
 
 export function stopPlacingVisit<R, B>(control: PlacingControl<R, B>): PlacingControl<R, B> {
@@ -304,6 +305,7 @@ export function stopPlacingVisit<R, B>(control: PlacingControl<R, B>): PlacingCo
     visit: { phase: 'reading', boundary: control.visit.boundary },
     ticket: control.ticket,
     interrupted: true,
+    pausedAtUnread: control.pausedAtUnread,
   };
 }
 
@@ -313,9 +315,12 @@ export function cancelPlacingVisit<R, B>(control: PlacingControl<R, B>): Placing
       visit: { phase: 'reading', boundary: control.visit.boundary },
       ticket: control.ticket,
       interrupted: false,
+      pausedAtUnread: false,
     };
   }
-  return control.interrupted ? { ...control, interrupted: false } : control;
+  return control.interrupted || control.pausedAtUnread
+    ? { ...control, interrupted: false, pausedAtUnread: false }
+    : control;
 }
 
 export function clearReadVisitState<R, B>(control: PlacingControl<R, B>): PlacingControl<R, B> {
@@ -326,6 +331,7 @@ export function clearReadVisitState<R, B>(control: PlacingControl<R, B>): Placin
     visit: { phase: 'reading', boundary: null },
     ticket: control.ticket + 1,
     interrupted: false,
+    pausedAtUnread: control.pausedAtUnread,
   };
 }
 
@@ -334,6 +340,7 @@ export function endReadVisitState<R, B>(control: PlacingControl<R, B>): PlacingC
     visit: { phase: 'away' },
     ticket: control.ticket + 1,
     interrupted: false,
+    pausedAtUnread: false,
   };
 }
 
