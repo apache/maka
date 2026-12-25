@@ -3207,7 +3207,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           height: groupHeight(),
                           flexDirection: hasHeaderComputer() ? 'column' : 'row',
                           alignItems: hasHeaderComputer() ? 'stretch' : 'center',
-                          justifyContent: 'center',
+                          justifyContent: hasHeaderComputer() ? 'center' : 'flex-start',
                           gap: hasHeaderComputer() ? 1 : pinned ? 6 : 8,
                           paddingHorizontal: 8,
                           borderRadius: radius(CONTROL_RADIUS),
