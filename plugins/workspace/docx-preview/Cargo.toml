@@ -24,4 +24,4 @@ publish.workspace = true
 
 [dependencies]
 quick-xml = { version = "0.42", default-features = false }
-zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }

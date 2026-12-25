@@ -50,7 +50,7 @@ rusqlite = { workspace = true, features = ["functions"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.7", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
