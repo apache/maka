@@ -31,6 +31,7 @@ import { mkdtempDisposableSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
+import { resolveObjectURL } from 'node:buffer';
 import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -168,7 +169,9 @@ function chat(t, bytes, intercept, attachmentRange) {
     if (!rowFirst) row.refresh();
   }
   function mount(id) {
-    const image = preview.inlineImage(() => ({ kind: 'artifact', id }));
+    const image = preview.inlineImage(() =>
+      typeof id === 'string' ? { kind: 'artifact', id } : id,
+    );
     const render = effects.pop();
     let release = cleanups.pop();
     return {
@@ -181,7 +184,7 @@ function chat(t, bytes, intercept, attachmentRange) {
       },
     };
   }
-  return { preview, mount, reads, data, transition };
+  return { preview, mount, reads, data, transition, replyGallery: mod.exports.replyGallery };
 }
 
 test('chat links keep workspace files in the source session and web links in the browser', async (t) => {
@@ -333,6 +336,108 @@ test('retry publishes the current workspace file metadata after replacement', as
     assert.equal(state.kind, 'ready');
     assert.deepEqual(state.request.info, { name: 'latest', mimeType, bytes });
   }
+});
+
+test('reply gallery selects the exact session and only requests worker pages on navigation', async (t) => {
+  const owners = [];
+  const { preview, replyGallery } = chat(t, 5, (_, owner) => owners.push(owner));
+  const local = { kind: 'artifact', id: 'shot' };
+  const worker = { ...local, sessionId: 'worker' };
+  const other = { ...local, sessionId: 'other' };
+  const sources = [worker, local, other];
+  assert.equal(replyGallery([local], local).gallery, undefined);
+  assert.equal(replyGallery(sources, { ...other }).gallery.index, 2);
+  await preview.open(replyGallery(sources, { ...local }));
+  const parent = preview.state().url;
+  assert.equal(preview.state().request.gallery.index, 1);
+  assert.equal(preview.cachedImage(0), undefined);
+  assert.equal(preview.cachedImage(2), undefined);
+  assert.deepEqual(owners, ['chat']);
+  preview.goTo(2);
+  await setImmediate();
+  assert.equal(preview.cachedImage(1), parent);
+  assert.notEqual(preview.state().url, parent);
+  assert.equal(preview.replyImage(), undefined);
+  preview.goTo(1);
+  assert.equal(preview.state().url, parent);
+  assert.equal(preview.replyImage().artifactId, 'shot');
+  assert.deepEqual(owners, ['chat', 'other']);
+});
+
+test('workspace thumbnails share a pinned read with a tap and revalidate on remount', async (t) => {
+  const source = { kind: 'workspace', path: 'images/screen.png' };
+  const calls = [];
+  let version = 'sha256:' + 'a'.repeat(64);
+  const { preview, mount, replyGallery } = chat(t, 1, undefined, async (root, epoch, input) => {
+    calls.push([input.offset, input.expectedVersion]);
+    assert.equal(input.sessionId, 'chat');
+    assert.equal(Buffer.from(input.path.bytesBase64, 'base64').toString(), source.path);
+    return { version, mimeType: 'image/png', totalBytes: 2, dataBase64: 'QQ==' };
+  });
+  const row = mount(source);
+  const single = replyGallery([source], source);
+  await preview.open(single);
+  await setImmediate();
+  const original = preview.state().url;
+  assert.equal(row.image().url, original);
+  assert.deepEqual(calls, [
+    [0, undefined],
+    [1, version],
+  ]);
+  row.unmount();
+  version = 'sha256:' + 'b'.repeat(64);
+  const again = mount(source);
+  await setImmediate();
+  assert.ok(resolveObjectURL(original));
+  preview.close();
+  await setImmediate();
+  assert.notEqual(again.image().url, original);
+  assert.equal(resolveObjectURL(original), undefined);
+  const replacement = again.image().url;
+  await preview.open(single);
+  assert.equal(preview.state().url, replacement);
+  assert.deepEqual(calls.slice(2), [
+    [0, undefined],
+    [1, version],
+    [0, undefined],
+  ]);
+  again.unmount();
+});
+
+test('invalid workspace thumbnails cannot replace a preview or trap a gallery on a failed page', async (t) => {
+  const local = { kind: 'artifact', id: 'shot' };
+  const file = { kind: 'workspace', path: 'shot' };
+  let mimeType = 'application/pdf';
+  let totalBytes = 100;
+  const calls = [];
+  const { preview, mount, replyGallery } = chat(t, 5, undefined, async (_, __, input) => {
+    calls.push(input.limit);
+    return { version: 'sha256:' + 'f'.repeat(64), mimeType, totalBytes, dataBase64: 'QQ==' };
+  });
+  await preview.open(replyGallery([local, file], local));
+  const original = preview.state();
+  const row = mount(file);
+  await setImmediate();
+  assert.equal(row.image(), undefined);
+  assert.equal(preview.state(), original);
+  mimeType = 'image/png';
+  totalBytes = 100 * 1024 * 1024;
+  preview.goTo(1);
+  await setImmediate();
+  assert.equal(preview.state().kind, 'failed');
+  assert.equal(preview.cachedImage(0), original.url);
+  preview.goTo(0);
+  assert.equal(preview.state().url, original.url);
+  preview.goTo(1);
+  await setImmediate();
+  assert.deepEqual(calls, [1, 1, 1]);
+  totalBytes = 1;
+  preview.retry();
+  await setImmediate();
+  assert.equal(preview.state().kind, 'ready');
+  assert.equal(row.image().url, preview.state().url);
+  assert.equal(preview.replyImage(), undefined);
+  row.unmount();
 });
 
 test('worker images wait for a tap and page and cache separately from local images', async (t) => {

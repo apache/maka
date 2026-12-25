@@ -46,7 +46,12 @@ import {
 import { ChatMarkdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { ReplyArtifact } from '../../state/replyAttachment';
-import type { AttachmentPreview } from '../../state/attachmentPreview';
+import {
+  replyGallery,
+  type AttachmentPreview,
+  type ReplyImageSource,
+} from '../../state/attachmentPreview';
+import { collectReplyImages, type GalleryTile } from './replyGallery';
 import { formatCount, tr } from '../../locale';
 import {
   isCompleteHistoryRow,
@@ -55,7 +60,7 @@ import {
   type HistoryRow,
   type SideAnchor,
 } from '../../state/chat';
-import { showToast } from '../../state/hostPool';
+import { chatLinkTarget, showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
 import {
@@ -88,7 +93,7 @@ type ReplyImages = {
 let nextReplyImage = 0;
 
 function ReplyImage(
-  props: ReplyImages & { source: ReplyArtifact; name: string; context: TextViewImageContext },
+  props: ReplyImages & { source: ReplyImageSource; name: string; context: TextViewImageContext },
 ) {
   const loaded = props.inlineImage(() => props.source);
   const instance = ++nextReplyImage;
@@ -112,7 +117,7 @@ function ReplyImage(
   const failed = signal<string | undefined>(undefined);
   const zoomSource = () =>
     loaded()?.url && loaded()?.url !== failed() && !linked()
-      ? 'reply-image-' + instance + ':' + props.source.id
+      ? 'reply-image-' + instance
       : undefined;
   const open = () =>
     props.onPreviewImage({
@@ -122,7 +127,9 @@ function ReplyImage(
   const file = () => {
     const url = loaded()?.url;
     if (!url || failed() === url) return;
-    const actions = props.imageActions?.(props.source.id, url);
+    const source = props.source;
+    if (source.kind === 'workspace') return { url, name: source.path.split('/').at(-1)! };
+    const actions = props.imageActions?.(source.id, url);
     if (actions) return { url, ...actions };
   };
   const content = () => (
@@ -187,14 +194,21 @@ function ReplyImage(
   );
 }
 
-export function renderReplyImage(
+function renderReplyImage(
   image: TextViewImage,
   context: TextViewImageContext,
-  resolve: () => ReplyArtifact | undefined,
+  resolve: () => ReplyImageSource | undefined,
   props: ReplyImages,
 ) {
   const source = computed(resolve, {
-    equals: (a, b) => a?.id === b?.id && a?.sessionId === b?.sessionId,
+    equals: (a, b) =>
+      a === b ||
+      (a?.kind === 'workspace' && b?.kind === 'workspace'
+        ? a.path === b.path
+        : a?.kind === 'artifact' &&
+          b?.kind === 'artifact' &&
+          a.id === b.id &&
+          a.sessionId === b.sessionId),
   });
   if (!source()) {
     return (
@@ -216,6 +230,139 @@ export function renderReplyImage(
   );
 }
 
+type ReplyMedia = ReplyImages & { artifact: (url: string) => ReplyArtifact | undefined };
+
+function GalleryThumbnail(props: { tile: GalleryTile; media: ReplyMedia; open: () => void }) {
+  const loaded = props.media.inlineImage(() => props.tile.source);
+  const file = () => {
+    const url = loaded()?.url;
+    if (!url) return;
+    const source = props.tile.source;
+    if (source.kind === 'workspace') return { url, name: source.path.split('/').at(-1)! };
+    const actions = props.media.imageActions?.(source.id, url);
+    if (actions) return { url, ...actions };
+  };
+  return (
+    <AttachmentMenu name={props.tile.label} image={loaded()?.url} file={file()} open={props.open}>
+      <Button
+        accessibilityLabel={tr('Preview {name}', { name: props.tile.label })}
+        onPress={props.open}
+        style={{ width: 104, gap: 5 }}
+      >
+        <View
+          style={{
+            width: 104,
+            height: 128,
+            overflow: 'hidden',
+            borderRadius: 10,
+            backgroundColor: token('inline-card'),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <If
+            when={loaded()?.url}
+            else={<Icon name="photo" size={22} color={token('muted-foreground')} />}
+          >
+            {(url) => (
+              <Image
+                src={url()}
+                style={{ width: 104, height: 128, objectFit: 'cover', pointerEvents: 'none' }}
+              />
+            )}
+          </If>
+        </View>
+        <Text
+          style={{
+            ...type.caption,
+            color: token('muted-foreground'),
+            numberOfLines: 1,
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {props.tile.label}
+        </Text>
+      </Button>
+    </AttachmentMenu>
+  );
+}
+
+export function ReplyMarkdown(
+  props: TextViewProps & {
+    body: string;
+    media?: ReplyMedia;
+    onLink: (url: string) => void;
+    onShareFile?: (path: string) => void;
+  },
+) {
+  const resolve = (url: string): ReplyImageSource | undefined => {
+    const artifact = props.media?.artifact(url);
+    if (artifact) return artifact;
+    const target = chatLinkTarget(url);
+    if (typeof target === 'object' && /\.(?:png|jpe?g|gif|webp|avif)$/i.test(target.path))
+      return { kind: 'workspace', path: target.path };
+  };
+  const candidate = () =>
+    !!props.media &&
+    /(?:attachment:|\/attachments\/|\.(?:png|jpe?g|gif|webp|avif)\b|%2e)/i.test(props.body);
+  const gallery = computed(() =>
+    candidate() && !props.options?.streaming
+      ? collectReplyImages(TextView.parse(props.body, props.options), resolve)
+      : undefined,
+  );
+  const open = (source: ReplyImageSource, zoomSource?: string) =>
+    props.media!.onPreviewImage({ ...replyGallery(gallery()?.sources ?? [], source), zoomSource });
+  const link = (url: string) => {
+    const source = resolve(url);
+    if (source) open(source);
+    else props.onLink(url);
+  };
+  return (
+    <ChatMarkdown
+      {...props}
+      markdown={gallery()?.groups.length ? undefined : props.body}
+      document={gallery()?.groups.length ? gallery()?.document : undefined}
+      onLinkPress={({ url }) => link(url)}
+      renderImage={
+        candidate()
+          ? (image, context) =>
+              renderReplyImage(image, context, () => resolve(image.src), {
+                ...props.media!,
+                onPreviewImage: (request) => {
+                  const source = resolve(image.src);
+                  if (source) open(source, request.zoomSource);
+                },
+              })
+          : undefined
+      }
+      renderCustom={(node) => {
+        const group = gallery()?.groups[Number(node.attributes?.group)];
+        if (node.name !== 'reply-gallery' || !group) return null;
+        return (
+          <Scroll
+            horizontal
+            scrollbar={false}
+            keyboardShouldPersistTaps="handled"
+            style={{ flexGrow: 0 }}
+          >
+            <View style={{ flexDirection: 'row', gap: 8, paddingVertical: 4 }}>
+              <Each of={group}>
+                {(tile) => (
+                  <GalleryThumbnail
+                    tile={tile()}
+                    media={props.media!}
+                    open={() => open(tile().source)}
+                  />
+                )}
+              </Each>
+            </View>
+          </Scroll>
+        );
+      }}
+    />
+  );
+}
+
 export type ReplyOutline = {
   key: string;
   view: TextViewRef;
@@ -229,7 +376,7 @@ export function MessageBody(props: {
   onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
-  renderImage?: TextViewProps['renderImage'];
+  media?: ReplyMedia;
   share?: ReplyShare;
   selecting?: boolean;
   details?: MessageDetailsAction;
@@ -329,21 +476,21 @@ export function MessageBody(props: {
         <If
           when={props.row.first.role === 'user'}
           else={
-            <ChatMarkdown
+            <ReplyMarkdown
               codeBlockActions={props.selecting ? [] : undefined}
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>
                 outline.set(headings.length >= 2 ? headings : undefined)
               }
-              markdown={props.row.text}
-              renderImage={props.renderImage}
+              body={props.row.text}
+              media={props.media}
               sourceId={sourceId()}
               sourceOffset={props.row.first.offset}
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
               onShareFile={props.onShareFile}
-              onLinkPress={({ url }) => props.onLink(url)}
+              onLink={props.onLink}
             />
           }
         >
