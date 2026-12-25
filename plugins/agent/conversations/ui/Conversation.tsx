@@ -8281,12 +8281,19 @@ export function Conversation(props: ConversationProps) {
       } else turnToc.jumpTo(id, key);
     },
   };
+  const turnHasInlineSections = (key: string) => {
+    if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;
+    if (railShown() && navigationItems().some((item) => item.turnKey === key)) return false;
+    return sections.items(key).length > 0;
+  };
+  const turnHasSummaryRow = (key: string) => displayEntry(`turn/${key}`)?.kind === 'summary';
   const inlineSections = (rowId: string) => {
     if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;
     const key = entryTurn(rowId);
     if (!key || (railShown() && navigationItems().some((item) => item.turnKey === key)))
       return false;
-    return sections.items(key)[0]?.rowKey === rowId;
+    if (sections.items(key)[0]?.rowKey !== rowId) return false;
+    return !turnHasSummaryRow(key);
   };
   const transcriptSize = props.compact ? compactTranscriptSize() : undefined;
   const entryRow = (key: () => string, index: () => number) => (
@@ -8540,6 +8547,15 @@ export function Conversation(props: ConversationProps) {
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
                 }}
+                toc={
+                  <If when={turnHasInlineSections(initial.turnKey)}>
+                    <InlineSections
+                      turnKey={() => initial.turnKey}
+                      sections={sections}
+                      align="end"
+                    />
+                  </If>
+                }
               />
             );
           }
@@ -9053,7 +9069,7 @@ export function Conversation(props: ConversationProps) {
               <NewDivider />
             </If>
             <If when={inlineSections(rowId)}>
-              <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} />
+              <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} align="end" />
             </If>
             {body}
           </View>
@@ -9908,7 +9924,7 @@ export function Conversation(props: ConversationProps) {
     </View>
   );
 }
-const historyEdgeFadeHeight = 16;
+const historyEdgeFadeHeight = 14;
 
 /** Softens where the history list is cut off by the header or the composer. */
 function HistoryEdgeFade(props: { inset: () => number; bottom?: boolean }) {
@@ -9927,7 +9943,9 @@ function HistoryEdgeFade(props: { inset: () => number; bottom?: boolean }) {
       draw={(cx, size) => {
         const fade = cx.createLinearGradient(0, 0, 0, size.height);
         const clear = `${C.panel}00`;
+        const mid = `${C.panel}73`;
         fade.addColorStop(0, props.bottom ? clear : C.panel);
+        fade.addColorStop(props.bottom ? 0.55 : 0.45, mid);
         fade.addColorStop(1, props.bottom ? C.panel : clear);
         cx.fillStyle = fade;
         cx.fillRect(0, 0, size.width, size.height);

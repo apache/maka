@@ -40,7 +40,7 @@ export function codeBlockStyles(color: string, corner: number) {
   return {
     codeBlock: {
       backgroundColor: C.card,
-      borderColor: C.line,
+      borderColor: C.lineSoft,
       borderRadius: radius(corner),
       borderWidth: lineWidth(),
     },

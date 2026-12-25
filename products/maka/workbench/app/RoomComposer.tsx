@@ -1094,7 +1094,7 @@ export function RoomComposer(props: {
         alignSelf: 'center',
         gap: 6,
         paddingHorizontal: 24,
-        paddingBottom: 20,
+        paddingBottom: 13,
       }}
     >
       <If when={pickerOpen() && composerCard() !== null}>
@@ -1435,9 +1435,9 @@ export function RoomComposer(props: {
                   ...sheetElevation(),
                 }),
             borderRadius: radius(18),
-            paddingHorizontal: 12,
+            paddingHorizontal: 10,
             paddingTop: 11,
-            paddingBottom: 9,
+            paddingBottom: 10,
             gap: 8,
           }}
         >
@@ -1447,6 +1447,7 @@ export function RoomComposer(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
+                marginHorizontal: 6,
                 borderLeftWidth: 2,
                 borderLeftColor: C.accent,
                 paddingLeft: 10,
@@ -1487,7 +1488,7 @@ export function RoomComposer(props: {
               return extraMentions().some((id) => !inline.has(id));
             })()}
           >
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 6 }}>
               <Each
                 of={(() => {
                   const inline = new Set(extractInlineMentionIds(text()));
@@ -1532,11 +1533,13 @@ export function RoomComposer(props: {
           </If>
 
           <If when={projection}>
-            <DraftAttachments
-              draft={projection!}
-              preview={props.preview}
-              openAttachment={props.openAttachment}
-            />
+            <View style={{ paddingHorizontal: 6 }}>
+              <DraftAttachments
+                draft={projection!}
+                preview={props.preview}
+                openAttachment={props.openAttachment}
+              />
+            </View>
           </If>
           <RichInput
             ref={(node) => editor.set(node)}
@@ -1546,7 +1549,7 @@ export function RoomComposer(props: {
             readonly={!ready() || busy() || pending() !== null}
             placeholder={tr('Message this room…')}
             autoFocus={false}
-            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200 }}
+            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
             onChange={({ value }) => {
               text.set(value);
               changed();

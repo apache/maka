@@ -33,6 +33,7 @@ import {
   type ViewRef,
 } from 'nsh';
 import { Popover, Tooltip } from 'nsh/base';
+import { Icon } from './Icon';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
 import {
@@ -41,6 +42,8 @@ import {
   captionTextStyle,
   dropdownMotionProps,
   floatingStyle,
+  quietActiveStyle,
+  quietHoverStyle,
   tooltipMotionProps,
   quietFocusStyle,
   radius,
@@ -305,21 +308,55 @@ export function SectionList(props: {
   );
 }
 
-export function InlineSections(props: { turnKey(): string; sections: TurnSections }) {
+export function InlineSections(props: {
+  turnKey(): string;
+  sections: TurnSections;
+  align?: 'start' | 'end';
+}) {
   const open = signal(false);
+  const terminal = platform.idiom === 'terminal';
+  const align = props.align ?? 'start';
   return (
-    <View style={{ alignItems: 'flex-start' }}>
+    <View style={{ alignItems: align === 'end' ? 'flex-end' : 'flex-start', flexShrink: 0 }}>
       <Popover
         open={open()}
         onOpenChange={({ open: next }) => open.set(next)}
         onCancel={() => open.set(false)}
         placement="bottom"
-        align="start"
-        {...dropdownMotionProps('bottom', 'start')}
+        align={align}
+        offset={6}
+        margin={8}
+        {...dropdownMotionProps('bottom', align)}
         popupStyle={{ ...floatingStyle(), padding: 6 }}
         trigger={
-          <Button accessibilityLabel={tr('Table of contents')} style={{ padding: 8 }}>
-            <Text style={{ ...captionTextStyle, color: C.accentText }}>
+          <Button
+            accessibilityLabel={tr('Table of contents')}
+            selected={open()}
+            style={
+              terminal
+                ? { padding: 8 }
+                : {
+                    height: 24,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(6),
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                  }
+            }
+            hoverStyle={terminal ? undefined : quietHoverStyle()}
+            activeStyle={terminal ? undefined : quietActiveStyle()}
+            focusVisibleStyle={terminal ? undefined : quietFocusStyle()}
+          >
+            <If when={!terminal}>
+              <Icon name="inspector" size={12} color={open() ? C.text : C.muted} />
+            </If>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: terminal ? C.accentText : open() ? C.text : C.muted,
+              }}
+            >
               {tr('Table of contents')}
             </Text>
           </Button>

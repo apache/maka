@@ -35,7 +35,7 @@ import {
   untracked,
   View,
 } from 'nsh';
-import type { ListRef, Signal, ViewRef } from 'nsh';
+import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
 import type { AnimatedValue } from 'nsh';
 import { platform, windowSize } from 'nsh';
 import { activityMessage, type Row } from './history';
@@ -235,6 +235,8 @@ export function TurnSummary(props: {
   recovery?: () => string | null;
   loaderState?: () => AgentLoaderState;
   toggle(open: boolean): void;
+  /** Inline table-of-contents trigger docked on the right side of the summary row. */
+  toc?: JSX.Element;
   /** Folded work keeps its images in reach; open work shows them on each tool. */
   images?: {
     sessionId: string;
@@ -408,15 +410,18 @@ export function TurnSummary(props: {
           open: !props.expanded(),
         })}
         trailing={
-          <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
-            <ToolImageStrip
-              sessionId={props.images!.sessionId}
-              through={props.images!.through}
-              images={props.images!.refs}
-              total={props.images!.total}
-              all={props.images!.all}
-            />
-          </If>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <If when={props.images && !props.expanded() && props.images.refs().length > 0}>
+              <ToolImageStrip
+                sessionId={props.images!.sessionId}
+                through={props.images!.through}
+                images={props.images!.refs}
+                total={props.images!.total}
+                all={props.images!.all}
+              />
+            </If>
+            {props.toc}
+          </View>
         }
       >
         <If
