@@ -1755,6 +1755,7 @@ export function RoomTimeline(props: {
   const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
   const inspectorTab = signal<'members' | 'pinned' | 'connection'>('members');
   const canDockInspector = () =>
+    Boolean(props.browser) &&
     platform.idiom !== 'terminal' &&
     !isTouchIdiom() &&
     !props.inspecting?.() &&

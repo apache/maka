@@ -596,7 +596,11 @@ fn admits_swipe(
     };
     let bounds = view.bounds();
     let x = touch.locationInView(Some(view)).x - bounds.origin.x;
-    swipe.admits(x as f32, bounds.size.width as f32, touch_count(event))
+    swipe.admits(
+        Points(x as f32),
+        Points(bounds.size.width as f32),
+        touch_count(event),
+    )
 }
 
 pub(crate) struct ActivatedPanIvars {
