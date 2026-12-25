@@ -5454,4 +5454,117 @@ mod readable_context_tail_tests {
         assert_eq!(human_anchor_work.work, tail_work.work);
         assert_eq!(sleep_anchor_work.work, tail_work.work);
     }
+
+    #[tokio::test]
+    async fn reverse_pagination_avoids_splitting_older_row_and_still_splits_single_oversized_row() {
+        let mut fx = Fixture::open().await;
+        let stop = CancellationToken::new();
+
+        // Two 20 KiB messages together exceed the 32 KiB reverse page budget, but each fits whole.
+        let older_text = "A".repeat(20 * 1024);
+        let newer_text = "B".repeat(20 * 1024);
+        let _ = fx.admit_message(&older_text, None).await;
+        let _ = fx.admit_message(&newer_text, None).await;
+
+        let cut = fx.history.capture().await.unwrap();
+        let tree = SourceTree::live(&fx.history, &cut).await.unwrap();
+
+        let wire::Page::Ready {
+            chunks: tail_chunks,
+            before: tail_before,
+            after: tail_after,
+            ..
+        } = Box::pin(tree_window(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(tail_chunks.len(), 1);
+        assert_eq!(tail_chunks[0].offset, 0);
+        assert_eq!(tail_chunks[0].text, newer_text);
+        assert!(tail_after.is_none());
+        let before_cursor = tail_before.expect("older 20 KiB row remains before tail page");
+        assert_eq!(before_cursor.offset, 0);
+
+        let wire::Page::Ready {
+            chunks: prev_chunks,
+            before: prev_before,
+            ..
+        } = Box::pin(tree_window(
+            &tree,
+            Some(cut.through_sequence),
+            wire::Position::Before {
+                cursor: before_cursor,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(prev_chunks.len(), 1);
+        assert_eq!(prev_chunks[0].offset, 0);
+        assert_eq!(prev_chunks[0].text, older_text);
+        assert!(prev_before.is_none());
+
+        // A single 48 KiB newest row exceeds the 32 KiB budget and must still paginate cleanly.
+        let oversized = format!("{}{}", "C".repeat(24 * 1024), "D".repeat(24 * 1024));
+        let _ = fx.admit_message(&oversized, None).await;
+
+        let cut2 = fx.history.capture().await.unwrap();
+        let tree2 = SourceTree::live(&fx.history, &cut2).await.unwrap();
+        let wire::Page::Ready {
+            chunks: over_tail,
+            before: over_before,
+            ..
+        } = Box::pin(tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::Tail,
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(over_tail.len(), 1);
+        assert!(over_tail[0].offset > 0);
+        let over_cursor = over_before.expect("prefix of oversized row remains before tail");
+        assert_eq!(over_cursor.offset, over_tail[0].offset);
+
+        let wire::Page::Ready {
+            chunks: over_prefix,
+            ..
+        } = Box::pin(tree_window(
+            &tree2,
+            Some(cut2.through_sequence),
+            wire::Position::Before {
+                cursor: over_cursor,
+            },
+            None,
+            None,
+            true,
+            wire::HistoryView::Chat,
+            &stop,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(over_prefix.len(), 1);
+        assert_eq!(over_prefix[0].offset, 0);
+        assert_eq!(
+            format!("{}{}", over_prefix[0].text, over_tail[0].text),
+            oversized
+        );
+    }
 }

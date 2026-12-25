@@ -39,16 +39,19 @@ export function touchHotSession(
   id: string | null,
   limit: number,
   protectedIds?: ReadonlySet<string>,
+  pinnedIds?: ReadonlySet<string>,
 ): { pool: HotSessionPool; evicted: readonly string[] } {
   const max = Math.max(1, limit);
+  const hardPinned = new Set<string>(pinnedIds);
+  if (id !== null) hardPinned.add(id);
   if (id === null) {
     if (pool.mounted.length <= max) return { pool, evicted: [] };
-    return pruneHotPool(pool, max, null, protectedIds);
+    return pruneHotPool(pool, max, hardPinned, protectedIds);
   }
   const has = pool.mounted.includes(id);
   const mounted = has ? pool.mounted : [...pool.mounted, id];
   const recency = [...pool.recency.filter((item) => item !== id), id];
-  return pruneHotPool({ mounted, recency }, max, id, protectedIds);
+  return pruneHotPool({ mounted, recency }, max, hardPinned, protectedIds);
 }
 
 export function evictHotSession(pool: HotSessionPool, id: string): HotSessionPool {
@@ -62,16 +65,18 @@ export function evictHotSession(pool: HotSessionPool, id: string): HotSessionPoo
 function pruneHotPool(
   pool: HotSessionPool,
   max: number,
-  pinned: string | null,
+  hardPinned: ReadonlySet<string>,
   protectedIds?: ReadonlySet<string>,
 ): { pool: HotSessionPool; evicted: readonly string[] } {
   if (pool.mounted.length <= max) return { pool, evicted: [] };
   const recency = [...pool.recency];
   const evicted: string[] = [];
   while (recency.length > max) {
-    let victimIndex = recency.findIndex((item) => item !== pinned && !protectedIds?.has(item));
+    let victimIndex = recency.findIndex(
+      (item) => !hardPinned.has(item) && !protectedIds?.has(item),
+    );
     if (victimIndex < 0) {
-      victimIndex = recency.findIndex((item) => item !== pinned);
+      victimIndex = recency.findIndex((item) => !hardPinned.has(item));
     }
     if (victimIndex < 0) break;
     const [victim] = recency.splice(victimIndex, 1);
@@ -127,6 +132,13 @@ export function expireRevealGrace(state: SessionRevealState, targetId: string): 
   return { selected: targetId, presented: targetId, fallbackToSelected: true };
 }
 
+export function evictRevealSession(state: SessionRevealState, id: string): SessionRevealState {
+  if (state.presented !== id && state.selected !== id) return state;
+  const nextSelected = state.selected === id ? null : state.selected;
+  const nextPresented = state.presented === id ? nextSelected : state.presented;
+  return { selected: nextSelected, presented: nextPresented, fallbackToSelected: false };
+}
+
 export function sessionSlotPresentation(
   state: SessionRevealState,
   id: string,
@@ -154,6 +166,14 @@ type CacheRecord<TPage> = {
 export type SessionHistoryCache<TPage> = {
   get(sessionId: string, view: string): TPage | null;
   set(sessionId: string, view: string, page: TPage, sizeChars: number): void;
+  setIfGeneration(
+    sessionId: string,
+    view: string,
+    page: TPage,
+    sizeChars: number,
+    expectedGeneration: number,
+  ): boolean;
+  generation(sessionId: string): number;
   invalidate(sessionId: string): void;
   clear(): void;
   getInFlight(sessionId: string, view: string): Promise<TPage | null> | null;
@@ -181,8 +201,10 @@ export function createSessionHistoryCache<TPage>(
   const generations = new Map<string, number>();
   let totalChars = 0;
 
+  let clearEpoch = 0;
+  let nextGeneration = 0;
   const keyOf = (sessionId: string, view: string) => sessionId + KEY_SEP + view;
-  const generationOf = (sessionId: string) => generations.get(sessionId) ?? 0;
+  const generation = (sessionId: string): number => generations.get(sessionId) ?? clearEpoch;
 
   const removeKey = (key: string) => {
     const existing = entries.get(key);
@@ -224,7 +246,7 @@ export function createSessionHistoryCache<TPage>(
   };
 
   const invalidate = (sessionId: string): void => {
-    generations.set(sessionId, generationOf(sessionId) + 1);
+    generations.set(sessionId, ++nextGeneration);
     for (const [key, record] of entries) {
       if (record.sessionId === sessionId) removeKey(key);
     }
@@ -235,6 +257,7 @@ export function createSessionHistoryCache<TPage>(
   };
 
   const clear = (): void => {
+    clearEpoch = ++nextGeneration;
     entries.clear();
     inFlight.clear();
     generations.clear();
@@ -255,10 +278,10 @@ export function createSessionHistoryCache<TPage>(
     const key = keyOf(sessionId, view);
     const running = inFlight.get(key);
     if (running) return running;
-    const expectedGeneration = generationOf(sessionId);
+    const expectedGeneration = generation(sessionId);
     const task = load()
       .then((page) => {
-        if (page !== null && generationOf(sessionId) === expectedGeneration) {
+        if (page !== null && generation(sessionId) === expectedGeneration) {
           set(sessionId, view, page, sizeOf(page));
         }
         return page;
@@ -274,6 +297,12 @@ export function createSessionHistoryCache<TPage>(
   return {
     get,
     set,
+    setIfGeneration: (sessionId, view, page, sizeChars, expected) => {
+      if (generation(sessionId) !== expected) return false;
+      set(sessionId, view, page, sizeChars);
+      return true;
+    },
+    generation,
     invalidate,
     clear,
     getInFlight,

@@ -23,6 +23,7 @@ import {
   createSessionHistoryCache,
   EMPTY_HOT_POOL,
   evictHotSession,
+  evictRevealSession,
   expireRevealGrace,
   hotSessionPoolLimit,
   INITIAL_REVEAL_STATE,
@@ -63,6 +64,18 @@ test('touchHotSession preserves mount order, enforces LRU eviction, and respects
   const dropped = evictHotSession(protectedEvict.pool, 's4');
   assert.deepEqual(dropped.mounted, ['s1', 's2', 's5']);
   assert.deepEqual(dropped.recency, ['s2', 's1', 's5']);
+
+  // Hard-pinned ids (e.g., presented during Hold-Previous) are never evicted even when all slots are protected.
+  let full = EMPTY_HOT_POOL;
+  for (const id of ['p1', 'p2', 'p3', 'p4']) {
+    full = touchHotSession(full, id, 4).pool;
+  }
+  const allStreaming = new Set(['p1', 'p2', 'p3', 'p4']);
+  const hardPinned = new Set(['p1', 'p5']);
+  const withHold = touchHotSession(full, 'p5', 4, allStreaming, hardPinned);
+  assert.deepEqual(withHold.evicted, ['p2']);
+  assert.ok(withHold.pool.mounted.includes('p1'));
+  assert.ok(withHold.pool.mounted.includes('p5'));
 });
 
 test('reveal state machine holds previous on cold switch, swaps atomically on ready, and ignores stale switches', () => {
@@ -96,6 +109,14 @@ test('reveal state machine holds previous on cold switch, swaps atomically on re
   state = selectRevealSession(state, 'd', false, true);
   state = expireRevealGrace(state, 'd');
   assert.deepEqual(state, { selected: 'd', presented: 'd', fallbackToSelected: true });
+
+  // Evicting the held presented session snaps presented to selected immediately.
+  state = selectRevealSession(state, 'e', false, true);
+  assert.deepEqual(state, { selected: 'e', presented: 'd', fallbackToSelected: false });
+  state = evictRevealSession(state, 'd');
+  assert.deepEqual(state, { selected: 'e', presented: 'e', fallbackToSelected: false });
+  state = evictRevealSession(state, 'e');
+  assert.deepEqual(state, { selected: null, presented: null, fallbackToSelected: false });
 });
 
 test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and invalidation race safety', async () => {
@@ -157,4 +178,23 @@ test('SessionHistoryCache enforces LRU, char budget, TTL, inflight dedupe, and i
   resolveStale({ id: 's5-stale' });
   await staleTask;
   assert.equal(cache.get('s5', 'chat'), null);
+
+  // Generation-guarded writes reject stale results after invalidate() or clear().
+  const genBeforeInvalidate = cache.generation('s6');
+  cache.invalidate('s6');
+  assert.equal(
+    cache.setIfGeneration('s6', 'chat', { id: 'stale' }, 50, genBeforeInvalidate),
+    false,
+  );
+  assert.equal(cache.get('s6', 'chat'), null);
+
+  const genBeforeClear = cache.generation('s7');
+  cache.clear();
+  assert.equal(
+    cache.setIfGeneration('s7', 'chat', { id: 'stale-clear' }, 50, genBeforeClear),
+    false,
+  );
+  const genAfterClear = cache.generation('s7');
+  assert.equal(cache.setIfGeneration('s7', 'chat', { id: 'fresh' }, 50, genAfterClear), true);
+  assert.deepEqual(cache.get('s7', 'chat'), { id: 'fresh' });
 });

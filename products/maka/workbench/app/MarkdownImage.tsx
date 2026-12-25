@@ -28,30 +28,45 @@ import { tr } from './locale';
 import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
 
 type CachedMarkdownImage = {
+  kind: 'immutable' | 'disk';
   uri: string;
-  actions?: FileActions;
   dimensions?: { width: number; height: number };
 };
 const MARKDOWN_IMAGE_CACHE_MAX = 128;
 const IMAGE_KEY_SEP = '\u0000';
-const markdownImageCache = new Map<string, CachedMarkdownImage>();
+const markdownImageCaches = new WeakMap<Host, Map<string, CachedMarkdownImage>>();
 
-function getCachedImage(key: string): CachedMarkdownImage | undefined {
-  const hit = markdownImageCache.get(key);
+function cacheForHost(host: Host): Map<string, CachedMarkdownImage> {
+  let cache = markdownImageCaches.get(host);
+  if (!cache) {
+    cache = new Map();
+    markdownImageCaches.set(host, cache);
+  }
+  return cache;
+}
+
+function getCachedImage(host: Host, key: string): CachedMarkdownImage | undefined {
+  const cache = cacheForHost(host);
+  const hit = cache.get(key);
   if (!hit) return undefined;
-  markdownImageCache.delete(key);
-  markdownImageCache.set(key, hit);
+  cache.delete(key);
+  cache.set(key, hit);
   return hit;
 }
 
-function setCachedImage(key: string, entry: CachedMarkdownImage): void {
-  markdownImageCache.delete(key);
-  markdownImageCache.set(key, entry);
-  while (markdownImageCache.size > MARKDOWN_IMAGE_CACHE_MAX) {
-    const oldest = markdownImageCache.keys().next().value;
+function setCachedImage(host: Host, key: string, entry: CachedMarkdownImage): void {
+  const cache = cacheForHost(host);
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > MARKDOWN_IMAGE_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
-    markdownImageCache.delete(oldest);
+    cache.delete(oldest);
   }
+}
+
+function deleteCachedImage(host: Host, key: string): void {
+  markdownImageCaches.get(host)?.delete(key);
 }
 
 type Reading = { stream: Awaited<ReturnType<Host['readFile']>> | null };
@@ -74,25 +89,30 @@ export function MarkdownImageView(props: {
   const target = props.image().src;
   const sessionId = props.sessionId;
   const cacheKey = sessionId + IMAGE_KEY_SEP + target;
-  const cached = getCachedImage(cacheKey);
-  const source = signal<{ uri: string; actions?: FileActions } | null>(
-    cached ? { uri: cached.uri, actions: cached.actions } : null,
+  const cached = getCachedImage(host, cacheKey);
+  const source = signal<{ uri: string; actions?: FileActions; kind: 'immutable' | 'disk' } | null>(
+    cached ? { uri: cached.uri, kind: cached.kind } : null,
   );
   const dimensions = signal<{ width: number; height: number } | null>(cached?.dimensions ?? null);
   const error = createText();
   const viewing = signal(false);
+  let fromCache = cached !== undefined;
   let reading: Reading | null = null;
   let button: ViewRef | undefined;
   let alive = true;
   const owns = () => alive && props.sessionId === sessionId && props.image().src === target;
-  const read = () => {
+  const read = (options?: { silent?: boolean }) => {
     if (!owns()) return;
+    const silent = options?.silent === true;
     const previous = reading;
     const request: Reading = { stream: null };
     reading = request;
     error.set('');
-    source.set(null);
-    dimensions.set(null);
+    if (!silent) {
+      fromCache = false;
+      source.set(null);
+      dimensions.set(null);
+    }
     void (async () => {
       await close(previous);
       if (!owns() || reading !== request) return;
@@ -106,8 +126,19 @@ export function MarkdownImageView(props: {
             ? await host.resolveImageUri(selected.uri)
             : selected.uri;
         if (!owns() || reading !== request) return;
-        setCachedImage(cacheKey, { uri, dimensions: getCachedImage(cacheKey)?.dimensions });
-        source.set({ uri });
+        fromCache = false;
+        const previousCached = getCachedImage(host, cacheKey);
+        const preservedDimensions =
+          previousCached?.uri === uri ? previousCached.dimensions : undefined;
+        setCachedImage(host, cacheKey, {
+          kind: 'immutable',
+          uri,
+          dimensions: preservedDimensions,
+        });
+        if (source()?.uri !== uri) {
+          if (!preservedDimensions) dimensions.set(null);
+          source.set({ uri, kind: 'immutable' });
+        }
         return;
       }
       const stream = await host.readFile({ sessionId, path: selected.path, imageOnly: true });
@@ -125,25 +156,43 @@ export function MarkdownImageView(props: {
             'This file changed while it was being read. Refresh to capture it again.',
           );
         if (captured.kind !== 'image') throw new UiError('This file is not a supported image.');
+        fromCache = false;
         const actions = diskFileActions(host, platform.idiom, sessionId, selected.path);
-        setCachedImage(cacheKey, {
+        const previousCached = getCachedImage(host, cacheKey);
+        const preservedDimensions =
+          previousCached?.uri === captured.uri ? previousCached.dimensions : undefined;
+        setCachedImage(host, cacheKey, {
+          kind: 'disk',
           uri: captured.uri,
-          actions,
-          dimensions: getCachedImage(cacheKey)?.dimensions,
+          dimensions: preservedDimensions,
         });
-        source.set({ uri: captured.uri, actions });
+        if (source()?.uri !== captured.uri || !source()?.actions) {
+          if (!preservedDimensions) dimensions.set(null);
+          source.set({ uri: captured.uri, actions, kind: 'disk' });
+        }
       } finally {
         await close(request);
       }
-    })().catch((reason) => {
-      if (owns() && reading === request) error.set(errorText(reason, 'Image unavailable'));
-    });
+    })()
+      .catch((reason) => {
+        if (owns() && reading === request) {
+          fromCache = false;
+          deleteCachedImage(host, cacheKey);
+          source.set(null);
+          dimensions.set(null);
+          error.set(errorText(reason, 'Image unavailable'));
+        }
+      })
+      .finally(() => {
+        if (reading === request) reading = null;
+      });
   };
   cleanup(() => {
     alive = false;
     void close(reading).catch(() => {});
   });
   if (!cached) read();
+  else if (cached.kind === 'disk') read({ silent: true });
   const name = () => props.image().alt || target;
   const width = () => dimensions()?.width;
   const aspectRatio = () => {
@@ -172,9 +221,9 @@ export function MarkdownImageView(props: {
               accessibilityLabel={name()}
               onLoad={({ size }) => {
                 if (current()) {
-                  setCachedImage(cacheKey, {
+                  setCachedImage(host, cacheKey, {
+                    kind: captured.kind,
                     uri: captured.uri,
-                    actions: captured.actions,
                     dimensions: size,
                   });
                   dimensions.set(size);
@@ -182,7 +231,12 @@ export function MarkdownImageView(props: {
               }}
               onError={(reason) => {
                 if (current()) {
-                  markdownImageCache.delete(cacheKey);
+                  deleteCachedImage(host, cacheKey);
+                  if (fromCache) {
+                    fromCache = false;
+                    if (!reading) read();
+                    return;
+                  }
                   dimensions.set(null);
                   error.set(reason.message);
                 }

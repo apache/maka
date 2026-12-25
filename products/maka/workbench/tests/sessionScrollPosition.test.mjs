@@ -95,8 +95,14 @@ test('store isolates conversation and room positions, persists trajectory mode, 
   assert.equal(await store.loadConversation('s-conv'), null);
 
   const reloaded = createSessionScrollPositionStore(storage, { keyPrefix: 'scroll.' });
+  assert.equal(reloaded.isKnown('s-conv'), false);
   assert.equal(await reloaded.loadConversation('s-conv'), null);
+  assert.equal(reloaded.isKnown('s-conv'), true);
   assert.deepEqual(await reloaded.loadRoom('s-room'), roomPos);
+  assert.equal(reloaded.isKnown('s-room'), true);
+
+  const memoryOnly = createSessionScrollPositionStore(null);
+  assert.equal(memoryOnly.isKnown('never-loaded'), true);
 });
 
 test('per-session storage keys prevent concurrent tabs from clobbering each other and observe fresh cross-tab updates', async () => {

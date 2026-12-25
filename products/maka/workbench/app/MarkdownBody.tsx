@@ -18,7 +18,7 @@
  */
 
 import type { JSX } from 'nsh';
-import { cleanup, computed, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
@@ -176,6 +176,29 @@ export function MarkdownBody(props: {
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
 
+  const isPrefixlessAssistantBody = () => {
+    if (props.text !== undefined) return false;
+    const row = props.row();
+    return (
+      row.role === 'assistant' &&
+      row.field === 'body' &&
+      !row.tool &&
+      !row.sourceCitation &&
+      !hasTextPrefix(row)
+    );
+  };
+  const prefixFallbackExpired = signal(false);
+  effect(() => {
+    if (!isPrefixlessAssistantBody()) {
+      prefixFallbackExpired.set(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (alive) prefixFallbackExpired.set(true);
+    }, 300);
+    cleanup(() => clearTimeout(timer));
+  });
+
   const ownsSelection = props.selectable !== false;
   const body = (
     <View
@@ -195,7 +218,7 @@ export function MarkdownBody(props: {
         when={props.text !== undefined || hasTextPrefix(props.row())}
         else={
           <If
-            when={props.row().role === 'assistant' && props.row().field === 'body'}
+            when={isPrefixlessAssistantBody() && !prefixFallbackExpired()}
             else={
               <Text style={{ ...readingStyle(), color: color() }}>
                 <SourceText row={props.row} sourceId={props.sourceId} />

@@ -21,6 +21,7 @@ import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessa
 import {
   clearSessionReadingPosition,
   loadConversationReadingPosition,
+  peekConversationReadingPosition,
   whenSessionScrollIdle,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
@@ -177,6 +178,7 @@ import {
   createSessionHistoryCache,
   EMPTY_HOT_POOL,
   evictHotSession,
+  evictRevealSession,
   expireRevealGrace,
   hotSessionPoolLimit,
   INITIAL_REVEAL_STATE,
@@ -543,7 +545,8 @@ export function createConversationUi(
   const hotPool = signal<HotSessionPool>(EMPTY_HOT_POOL);
   const readySessions = new Set<string>();
   const revealState = signal<SessionRevealState>(INITIAL_REVEAL_STATE);
-  const poolLimit = signal(hotSessionPoolLimit(platform.idiom, false));
+  const poolLimit = signal(hotSessionPoolLimit(platform.idiom, side !== undefined));
+  const seenCatalogRevisions = new Map<string, number>();
   let revealGraceTimer: ReturnType<typeof setTimeout> | undefined;
   const clearRevealGrace = () => {
     if (revealGraceTimer !== undefined) {
@@ -553,8 +556,15 @@ export function createConversationUi(
   };
   const evictMountedSession = (sessionId: string) => {
     readySessions.delete(sessionId);
+    seenCatalogRevisions.delete(sessionId);
     historyCache.invalidate(sessionId);
     hotPool.set(evictHotSession(untracked(hotPool), sessionId));
+    const prevReveal = untracked(revealState);
+    const nextReveal = evictRevealSession(prevReveal, sessionId);
+    if (nextReveal !== prevReveal) {
+      clearRevealGrace();
+      revealState.set(nextReveal);
+    }
   };
   const markSessionVisualReady = (sessionId: string) => {
     if (!alive) return;
@@ -570,19 +580,27 @@ export function createConversationUi(
     const nextId = selected();
     const limit = poolLimit();
     const prevReveal = untracked(revealState);
+    const currentHandles = untracked(handles);
+    const prevPresentedEmpty =
+      prevReveal.presented !== null
+        ? (currentHandles.get(prevReveal.presented)?.empty() ?? true)
+        : true;
     const canHoldPrevious =
       limit > 1 &&
       nextId !== null &&
       !prefills.has(nextId) &&
       pendingReveal?.sessionId !== nextId &&
       prevReveal.presented !== null &&
+      !prevPresentedEmpty &&
       untracked(hotPool).mounted.includes(prevReveal.presented);
     const nextReady = nextId !== null && readySessions.has(nextId);
     const nextReveal = selectRevealSession(prevReveal, nextId, nextReady, canHoldPrevious);
     revealState.set(nextReveal);
+    const pinnedIds = new Set<string>();
+    if (nextId !== null) pinnedIds.add(nextId);
+    if (nextReveal.presented !== null) pinnedIds.add(nextReveal.presented);
     const protectedIds = new Set<string>();
-    if (nextReveal.presented !== null) protectedIds.add(nextReveal.presented);
-    for (const [id, owner] of untracked(handles)) {
+    for (const [id, owner] of currentHandles) {
       if (untracked(owner.run) !== null) protectedIds.add(id);
     }
     const { pool: nextPool, evicted } = touchHotSession(
@@ -590,6 +608,7 @@ export function createConversationUi(
       nextId,
       limit,
       protectedIds,
+      pinnedIds,
     );
     for (const dropped of evicted) readySessions.delete(dropped);
     hotPool.set(nextPool);
@@ -605,8 +624,18 @@ export function createConversationUi(
     }
   });
   effect(() => {
+    if (connectionLost()) historyCache.clear();
+  });
+  effect(() => {
     const catalog = browsing.sessions();
     if (catalog.length === 0) return;
+    for (const session of catalog) {
+      const prevRevision = seenCatalogRevisions.get(session.id);
+      if (prevRevision !== undefined && session.revision > prevRevision) {
+        historyCache.invalidate(session.id);
+      }
+      seenCatalogRevisions.set(session.id, session.revision);
+    }
     const activeId = untracked(selected);
     const mounted = untracked(hotPool).mounted;
     if (mounted.length === 0) return;
@@ -620,14 +649,17 @@ export function createConversationUi(
   cleanup(() => {
     clearRevealGrace();
     readySessions.clear();
+    seenCatalogRevisions.clear();
     historyCache.clear();
   });
   const prefetchSession = (sessionId: string) => {
-    if (!alive || connectionLost()) return;
+    if (!alive || connectionLost() || reloading()) return;
     if (sessionId === untracked(selected)) return;
     if (untracked(hotPool).mounted.includes(sessionId)) return;
     void loadConversationReadingPosition(sessionId).catch(() => {});
-    const view = platform.idiom === 'terminal' ? 'conversation' : 'chat';
+    const peeked = peekConversationReadingPosition(sessionId);
+    const view =
+      platform.idiom === 'terminal' || peeked?.reading === 'trajectory' ? 'conversation' : 'chat';
     void historyCache.prefetch(
       sessionId,
       view,
@@ -1718,11 +1750,13 @@ export function createConversationUi(
         throw new UiError(
           'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
         );
+      evictMountedSession(sessionId);
       clearSessionReadingPosition(sessionId);
       return;
     }
     const owner = handle();
     if (!alive || selected() !== sessionId || owner?.sessionId !== sessionId) {
+      evictMountedSession(sessionId);
       clearSessionReadingPosition(sessionId);
       return;
     }
@@ -1730,6 +1764,7 @@ export function createConversationUi(
       throw new UiError(
         'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
       );
+    evictMountedSession(sessionId);
     clearSessionReadingPosition(sessionId);
   };
   const prefills = new Map<
@@ -3031,7 +3066,19 @@ export function createConversationUi(
     }
   };
   const paneFocused = signal(false);
-  const transcriptNavActive = signal(false);
+  const turnNavActiveSessions = signal<ReadonlySet<string>>(new Set());
+  const transcriptNavActive = computed(() => {
+    const activeId = selected();
+    return activeId !== null && turnNavActiveSessions().has(activeId);
+  });
+  const setTurnNavActive = (sessionId: string, active: boolean) => {
+    const current = untracked(turnNavActiveSessions);
+    if (current.has(sessionId) === active) return;
+    const next = new Set(current);
+    if (active) next.add(sessionId);
+    else next.delete(sessionId);
+    turnNavActiveSessions.set(next);
+  };
   const requestFocused = signal(false);
   const computerViewport = signal({ width: 0, height: 0 });
   if (!side) {
@@ -3875,9 +3922,29 @@ export function createConversationUi(
   });
   const composerTarget = context.configuration.composer as UiTarget;
   const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
+    const presentedHandle = () => {
+      if (poolLimit() > 1) {
+        const presented = revealState().presented;
+        if (presented !== null) {
+          const current = handles().get(presented);
+          if (current) return current;
+        }
+      }
+      return handle();
+    };
+    const composerEmpty = () => {
+      if (poolLimit() > 1) {
+        const presented = revealState().presented;
+        if (presented !== null) {
+          const current = handles().get(presented);
+          if (current) return current.empty();
+        }
+      }
+      return input.session()?.empty() ?? true;
+    };
     let container: ViewRef | undefined;
     let lastInset = untracked(() => {
-      const current = handle();
+      const current = presentedHandle();
       return {
         handle: current,
         inset: current?.inspectorInset() ?? 0,
@@ -3885,7 +3952,7 @@ export function createConversationUi(
       };
     });
     effect(() => {
-      const current = handle();
+      const current = presentedHandle();
       const next = {
         handle: current,
         inset: current?.inspectorInset() ?? 0,
@@ -3911,10 +3978,10 @@ export function createConversationUi(
           container = node;
         }}
         style={{
-          flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
+          flex: composerEmpty() ? 1 : 'initial',
           flexShrink: 1,
           minHeight: 0,
-          paddingRight: handle()?.inspectorInset() ?? 0,
+          paddingRight: presentedHandle()?.inspectorInset() ?? 0,
         }}
       >
         {runtime.renderView(composerTarget, composerViewContract, input)}
@@ -4420,6 +4487,8 @@ export function createConversationUi(
       return workspaceView;
     },
     session(input: ConversationSessionInput) {
+      const nextLimit = hotSessionPoolLimit(platform.idiom, input.compact !== undefined);
+      if (untracked(poolLimit) !== nextLimit) poolLimit.set(nextLimit);
       if (input.firstMessage !== undefined)
         prefills.set(input.shell.sessionId()!, {
           text: input.firstMessage,
@@ -4837,9 +4906,8 @@ export function createConversationUi(
                 </View>
               </If>
               {(() => {
-                const nextLimit = hotSessionPoolLimit(platform.idiom, input.compact !== undefined);
-                if (untracked(poolLimit) !== nextLimit) poolLimit.set(nextLimit);
-                const usePool = nextLimit > 1;
+                const usePool =
+                  hotSessionPoolLimit(platform.idiom, input.compact !== undefined) > 1;
                 const renderConversation = (id: () => string) => (
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
@@ -4925,7 +4993,7 @@ export function createConversationUi(
                     }
                     compact={input.compact !== undefined}
                     side={input.compact?.side !== undefined}
-                    onTurnNavActive={(active) => transcriptNavActive.set(active)}
+                    onTurnNavActive={(active) => setTurnNavActive(id(), active)}
                     askBeside={shell()?.askBeside}
                     openSideQuestion={shell()?.openSideQuestion}
                     sideQuestionId={shell()?.sideQuestionId}
@@ -4938,6 +5006,9 @@ export function createConversationUi(
                       markBotChoiceSettled(id(), sequence, choiceId)
                     }
                     historyCache={historyCache}
+                    staging={() =>
+                      usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
+                    }
                     onVisualReady={markSessionVisualReady}
                     visible={() =>
                       (usePool
@@ -5688,6 +5759,11 @@ export function createConversationUi(
                       }}
                       close={() => closeOverlay(current.instance)}
                       removed={async ({ archivedSessions, archivedProject }) => {
+                        const activeId = selected();
+                        for (const archivedId of archivedSessions) {
+                          if (archivedId === activeId) historyCache.invalidate(archivedId);
+                          else evictMountedSession(archivedId);
+                        }
                         const owner = handle();
                         if (owner && archivedSessions.includes(owner.sessionId))
                           await owner.refresh();

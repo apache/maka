@@ -81,9 +81,11 @@ const DARK_PALETTE: DiagramPalette = {
 };
 
 const MERMAID_CACHE_MAX = 64;
+const MERMAID_CACHE_MAX_CHARS = 8_000_000;
 const MERMAID_KEY_SEP = '\u0000';
 const mermaidCache = new Map<string, RenderedDiagram>();
-const latestMermaidByTheme = new Map<string, RenderedDiagram>();
+const latestMermaidKeyByTheme = new Map<string, string>();
+let mermaidCacheChars = 0;
 
 function currentMermaidPalette(): DiagramPalette {
   return {
@@ -113,6 +115,13 @@ function mermaidPaletteKey(palette: DiagramPalette): string {
   ].join('|');
 }
 
+function cacheRemoveMermaid(key: string): void {
+  const existing = mermaidCache.get(key);
+  if (!existing) return;
+  mermaidCache.delete(key);
+  mermaidCacheChars -= existing.uri.length;
+}
+
 function cacheGetMermaid(key: string): RenderedDiagram | undefined {
   const hit = mermaidCache.get(key);
   if (!hit) return undefined;
@@ -121,20 +130,35 @@ function cacheGetMermaid(key: string): RenderedDiagram | undefined {
   return hit;
 }
 
+function cacheGetLatestMermaid(themeKey: string): RenderedDiagram | undefined {
+  const exactKey = latestMermaidKeyByTheme.get(themeKey);
+  if (exactKey === undefined) return undefined;
+  const hit = cacheGetMermaid(exactKey);
+  if (!hit) {
+    latestMermaidKeyByTheme.delete(themeKey);
+    return undefined;
+  }
+  latestMermaidKeyByTheme.delete(themeKey);
+  latestMermaidKeyByTheme.set(themeKey, exactKey);
+  return hit;
+}
+
 function cacheSetMermaid(exactKey: string, themeKey: string, value: RenderedDiagram): void {
-  mermaidCache.delete(exactKey);
+  if (value.uri.length > MERMAID_CACHE_MAX_CHARS / 4) return;
+  cacheRemoveMermaid(exactKey);
   mermaidCache.set(exactKey, value);
-  latestMermaidByTheme.delete(themeKey);
-  latestMermaidByTheme.set(themeKey, value);
-  while (mermaidCache.size > MERMAID_CACHE_MAX) {
+  mermaidCacheChars += value.uri.length;
+  latestMermaidKeyByTheme.delete(themeKey);
+  latestMermaidKeyByTheme.set(themeKey, exactKey);
+  while (mermaidCache.size > MERMAID_CACHE_MAX || mermaidCacheChars > MERMAID_CACHE_MAX_CHARS) {
     const oldest = mermaidCache.keys().next().value;
     if (oldest === undefined) break;
-    mermaidCache.delete(oldest);
+    cacheRemoveMermaid(oldest);
   }
-  while (latestMermaidByTheme.size > MERMAID_CACHE_MAX) {
-    const oldest = latestMermaidByTheme.keys().next().value;
+  while (latestMermaidKeyByTheme.size > MERMAID_CACHE_MAX) {
+    const oldest = latestMermaidKeyByTheme.keys().next().value;
     if (oldest === undefined) break;
-    latestMermaidByTheme.delete(oldest);
+    latestMermaidKeyByTheme.delete(oldest);
   }
 }
 
@@ -157,7 +181,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
   const initialThemeKey = untracked(
     () => mermaidPaletteKey(currentMermaidPalette()) + MERMAID_KEY_SEP + initialSource,
   );
-  const initialCached = latestMermaidByTheme.get(initialThemeKey);
+  const initialCached = cacheGetLatestMermaid(initialThemeKey);
   const state = signal<Presentation>(
     initialCached ? { kind: 'image', ...initialCached } : { kind: 'loading' },
   );
@@ -272,7 +296,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
         return;
       }
     }
-    const warm = latestMermaidByTheme.get(themeKey);
+    const warm = cacheGetLatestMermaid(themeKey);
     if (warm) {
       state.set({ kind: 'image', ...warm });
     } else if (sourceChanged || untracked(state).kind !== 'image') {

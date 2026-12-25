@@ -43,6 +43,10 @@ export function whenSessionScrollIdle(): Promise<void> {
   return store.whenIdle();
 }
 
+export function isConversationReadingPositionKnown(sessionId: string): boolean {
+  return store.isKnown(sessionId);
+}
+
 export function peekConversationReadingPosition(
   sessionId: string,
 ): ConversationReadingPosition | null {

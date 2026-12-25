@@ -402,6 +402,9 @@ export function createSessionScrollPositionStore(
     peek(sessionId: string): SessionReadingPosition | null {
       return cache.get(sessionId) ?? null;
     },
+    isKnown(sessionId: string): boolean {
+      return !storage || cache.has(sessionId);
+    },
     peekConversation(sessionId: string): ConversationReadingPosition | null {
       const value = cache.get(sessionId);
       return value?.kind === 'conversation' ? value : null;

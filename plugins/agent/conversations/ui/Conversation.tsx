@@ -483,6 +483,7 @@ import {
 } from '../../../../products/maka/workbench/app/attachmentDraft';
 import {
   clearSessionReadingPosition,
+  isConversationReadingPositionKnown,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
   loadConversationReadingPosition,
@@ -658,6 +659,8 @@ type ConversationProps = {
   onTurnNavActive?(active: boolean): void;
   /** Shared tail-page SWR cache and hover prefetch coordinator. */
   historyCache?: SessionHistoryCache<CachedHistoryPage>;
+  /** True while this session is staging off-paint ahead of an atomic reveal. */
+  staging?(): boolean;
   /** Fires once after initial rows and opening scroll settle so the host can reveal atomically. */
   onVisualReady?(sessionId: string): void;
 };
@@ -2626,6 +2629,7 @@ export function Conversation(props: ConversationProps) {
     } else jumpTrajectoryEntry(key);
   };
 
+  const readingPositionKnown = props.compact ? true : isConversationReadingPositionKnown(sessionId);
   const peekedRestore = props.compact ? null : peekConversationReadingPosition(sessionId);
   const opensAwayFromTail = Boolean(peekedRestore && !peekedRestore.nearTail);
   let pendingRestore: ConversationReadingPosition | null = null;
@@ -2637,15 +2641,15 @@ export function Conversation(props: ConversationProps) {
     initialScrollDone = true;
     initialScrolled.set(true);
   };
-  let visualReadyNotified = false;
+  const visualReadySettled = signal(false);
   let visualReadyFrame: ReturnType<typeof requestAnimationFrame> | undefined;
   const notifyVisualReady = () => {
-    if (visualReadyNotified || !alive) return;
-    visualReadyNotified = true;
+    if (untracked(visualReadySettled) || !alive) return;
+    visualReadySettled.set(true);
     props.onVisualReady?.(sessionId);
   };
   const scheduleVisualReady = () => {
-    if (visualReadyNotified || visualReadyFrame !== undefined || !alive) return;
+    if (untracked(visualReadySettled) || visualReadyFrame !== undefined || !alive) return;
     if (typeof requestAnimationFrame === 'function') {
       visualReadyFrame = requestAnimationFrame(() => {
         visualReadyFrame = undefined;
@@ -2663,15 +2667,73 @@ export function Conversation(props: ConversationProps) {
   });
   const hasMissingAssistantPrefix = () =>
     historyRows().ordered.some(
-      (row) => row.role === 'assistant' && row.field === 'body' && !hasTextPrefix(row),
+      (row) =>
+        row.role === 'assistant' &&
+        row.field === 'body' &&
+        !row.tool &&
+        !row.sourceCitation &&
+        !hasTextPrefix(row),
     );
+  const prefixFillExhausted = signal(false);
+  let prefixFillOwner: object | null = null;
+  const PREFIX_FILL_MAX_PAGES = 8;
+  const isActiveOrStaging = () => props.visible() || Boolean(props.staging?.());
+  const fillMissingAssistantPrefixes = () => {
+    const owner = historyWindow();
+    if (
+      !alive ||
+      !owner ||
+      !owner.before ||
+      !ownsWindow(owner.identity) ||
+      !isActiveOrStaging() ||
+      !hasMissingAssistantPrefix()
+    ) {
+      return;
+    }
+    if (prefixFillOwner === owner.identity) return;
+    prefixFillOwner = owner.identity;
+    prefixFillExhausted.set(false);
+    void (async () => {
+      try {
+        for (let pages = 0; pages < PREFIX_FILL_MAX_PAGES; pages++) {
+          const current = historyWindow();
+          if (
+            !alive ||
+            !current ||
+            current.identity !== owner.identity ||
+            !ownsWindow(owner.identity) ||
+            !current.before ||
+            !hasMissingAssistantPrefix()
+          ) {
+            return;
+          }
+          const loaded = await loadOlder();
+          if (!loaded) break;
+        }
+        if (alive && ownsWindow(owner.identity) && hasMissingAssistantPrefix()) {
+          prefixFillExhausted.set(true);
+        }
+      } finally {
+        if (prefixFillOwner === owner.identity) prefixFillOwner = null;
+      }
+    })();
+  };
   effect(() => {
+    if (visualReadySettled()) return;
     if (transcriptStatus() === 'failed') {
       untracked(notifyVisualReady);
       return;
     }
     if (!ready() || !initialScrolled()) return;
-    if (props.visible() && historyWindow()?.before != null && hasMissingAssistantPrefix()) return;
+    if (
+      isActiveOrStaging() &&
+      historyWindow()?.before != null &&
+      !prefixFillExhausted() &&
+      hasMissingAssistantPrefix()
+    ) {
+      untracked(fillMissingAssistantPrefixes);
+      return;
+    }
     untracked(scheduleVisualReady);
   });
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2990,6 +3052,7 @@ export function Conversation(props: ConversationProps) {
     followTask = null;
     followAgain = false;
     refreshFrom = null;
+    const cacheGeneration = props.historyCache?.generation(sessionId);
     const task = (async () => {
       let location = position;
       let page: Awaited<ReturnType<typeof history>>;
@@ -3068,12 +3131,18 @@ export function Conversation(props: ConversationProps) {
           loadTurnWork(key);
       }
       syncBotOutboxCoverage();
-      if (position.kind === 'tail' && page.after === null) {
-        props.historyCache?.set(sessionId, view, page, historyPageChars(page));
+      if (position.kind === 'tail' && page.after === null && cacheGeneration !== undefined) {
+        props.historyCache?.setIfGeneration(
+          sessionId,
+          view,
+          page,
+          historyPageChars(page),
+          cacheGeneration,
+        );
       }
       if (page.before !== null && hasMissingAssistantPrefix()) {
         deferOlderUntilScroll = false;
-        prefetchOlder();
+        fillMissingAssistantPrefixes();
       }
       if (subscription && page.after === null && latestKnown > page.through)
         void follow().catch(report);
@@ -4037,43 +4106,62 @@ export function Conversation(props: ConversationProps) {
       requestMetadata(
         rows().find((row) => row.position?.kind === 'live' && row.turnId === previousTurn),
       );
-    let opening: Promise<void> | undefined;
-    if (!ready() && !historyDestination.explicit && windowTask === null && !opensAwayFromTail) {
-      const view = chatHistoryView();
+    const hydrateTailFromCache = (view: HistoryListView): number | null => {
       const cachedTail = props.historyCache?.get(sessionId, view) ?? null;
-      if (cachedTail !== null) {
-        const identity = {};
-        historyIdentity = identity;
-        latestKnown = Math.max(latestKnown, cachedTail.through);
-        batch(() => {
-          deferOlderUntilScroll = false;
-          historyRows.set(new HistoryRows());
-          toolSettlements.clear();
-          reconcilePendingOnTail = false;
-          turnPages.clear();
-          stepWindows.clear();
-          historyWindow.set({
-            identity,
-            view,
-            through: cachedTail.through,
-            before: cachedTail.before,
-            after: cachedTail.after,
-          });
-          publishHistory(
-            cachedTail.chunks,
-            cachedTail.through,
-            false,
-            cachedTail.after === null && cachedTail.before === null ? 0 : undefined,
-          );
-          ready.set(true);
-          historyFollowPaused.set(false);
-          innerReader.set(null);
+      if (cachedTail === null) return null;
+      const identity = {};
+      historyIdentity = identity;
+      latestKnown = Math.max(latestKnown, cachedTail.through);
+      batch(() => {
+        deferOlderUntilScroll = false;
+        historyRows.set(new HistoryRows());
+        toolSettlements.clear();
+        reconcilePendingOnTail = false;
+        turnPages.clear();
+        stepWindows.clear();
+        historyWindow.set({
+          identity,
+          view,
+          through: cachedTail.through,
+          before: cachedTail.before,
+          after: cachedTail.after,
         });
-        markInitialScrollDone();
-        if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
-          prefetchOlder();
+        publishHistory(
+          cachedTail.chunks,
+          cachedTail.through,
+          false,
+          cachedTail.after === null && cachedTail.before === null ? 0 : undefined,
+        );
+        if (!liveMotion.isHydrated()) {
+          liveMotion.seed(historyRows().byId.keys());
+          liveMotion.seed(liveRows().byId.keys());
+          liveMotion.seed(shownPending().map(stableRowId));
+          liveMotion.markHydrated();
         }
+        ready.set(true);
+        historyFollowPaused.set(false);
+        innerReader.set(null);
+      });
+      syncBotOutboxCoverage();
+      markInitialScrollDone();
+      if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
+        fillMissingAssistantPrefixes();
       }
+      return cachedTail.through;
+    };
+    let swrThrough: number | null = null;
+    let opening: Promise<void> | undefined;
+    if (
+      !ready() &&
+      !historyDestination.explicit &&
+      windowTask === null &&
+      readingPositionKnown &&
+      !opensAwayFromTail
+    ) {
+      if (peekedRestore?.reading === 'trajectory' && reading() !== 'trajectory') {
+        reading.set('trajectory');
+      }
+      swrThrough = hydrateTailFromCache(chatHistoryView());
     }
     if (!ready() && !historyDestination.explicit && windowTask === null) {
       if (!props.compact && !initialScrollDone && pendingRestore === null) {
@@ -4111,13 +4199,28 @@ export function Conversation(props: ConversationProps) {
         windowTask === null &&
         historyDestination.position.kind === 'tail'
       ) {
-        opening = resetHistory(historyDestination.position, null).then((opened) =>
-          finishInitialScroll(opened),
-        );
+        swrThrough = hydrateTailFromCache(chatHistoryView());
+        if (swrThrough !== null) {
+          list?.scrollToEnd({ animated: false });
+        } else {
+          opening = resetHistory(historyDestination.position, null).then((opened) =>
+            finishInitialScroll(opened),
+          );
+        }
       }
     }
     const [observed] = await Promise.all([observe(), opening]);
     if (!alive) return;
+    if (
+      swrThrough !== null &&
+      observed.through < swrThrough &&
+      !historyDestination.explicit &&
+      navigation() === null
+    ) {
+      props.historyCache?.invalidate(sessionId);
+      const reset = await resetHistory({ kind: 'tail' }, observed.through);
+      if (reset && alive) list?.scrollToEnd({ animated: false });
+    }
     const tailThrough = atHistoryTail() ? historyWindow()?.through : undefined;
     const after = replayStartCursor(
       Math.min(tailThrough ?? observed.through, observed.through),
