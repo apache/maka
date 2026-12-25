@@ -223,6 +223,7 @@ export type MessageDetailsAction = { label: string; onSelect: () => void };
 
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
+  onShareFile?: (path: string) => void;
   onLink: (url: string) => void;
   row: HistoryRow;
   imageActions?: ReplyImages['imageActions'];
@@ -346,6 +347,7 @@ export function MessageBody(props: {
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
+              onShareFile={props.onShareFile}
               onLinkPress={({ url }) => props.onLink(url)}
             />
           }

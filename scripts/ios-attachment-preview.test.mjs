@@ -123,8 +123,12 @@ function chat(t, bytes, intercept, attachmentRange) {
       cleanup: (fn) => cleanups.push(fn),
       Image: { getSize: async () => ({ width: 100, height: 80 }) },
     },
-    './chat': {},
-    './attachments': { isPreviewableImage: (mime) => mime === 'image/png' },
+    './chat': { historyAddressKey: JSON.stringify },
+    'maka/host': { iosAttachments: { supportsDocument: (mime) => mime === 'application/pdf' } },
+    './attachments': {
+      isPreviewableImage: (mime) => mime === 'image/png',
+      isVideo: (mime) => mime.startsWith('video/'),
+    },
     '../bridge': {
       attachmentRange,
       async hostQuery(endpoint, method, { source, offset }, rootId, generation) {
@@ -232,6 +236,29 @@ test('chat links keep workspace files in the source session and web links in the
   assert.deepEqual(currentDeepLink(), { target: 'roomInvite', uri });
   openChatLink('maka://room-invite/joined');
   assert.equal(currentDeepLink().uri, 'maka://room-invite/joined');
+});
+
+test('opening an unsupported or oversized workspace file reads metadata without starting a download', async (t) => {
+  for (const [path, mimeType, totalBytes] of [
+    ['dist/app.ipa', 'application/octet-stream', 12345],
+    ['huge.pdf', 'application/pdf', 500 * 1024 * 1024],
+  ]) {
+    const read = t.mock.fn(async () => ({
+      version: 'v1',
+      mimeType,
+      totalBytes,
+      dataBase64: 'QQ==',
+    }));
+    const { preview } = chat(t, 0, undefined, read);
+    await preview.open({ location: { kind: 'remote', source: { kind: 'workspace', path } } });
+    assert.equal(preview.state().kind, 'file');
+    assert.equal(preview.state().request.info.bytes, totalBytes);
+    assert.equal(preview.state().version, 'v1');
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(read.mock.calls[0].arguments[2].limit, 1);
+    preview.close();
+    assert.equal(preview.state(), null);
+  }
 });
 
 test('workspace movies pin range versions and revalidate the path when reopened', async (t) => {
@@ -670,4 +697,103 @@ test('a rejected export blocks the draft until replacement; a late export cannot
   releaseLocal(movie.local);
   assert.equal(existsSync(path), false);
   releaseLocal(photo.local);
+});
+
+test('workspace export sanitizes staging filenames while preserving the Host read path', async () => {
+  const staged = [];
+  const reads = [];
+  const modules = {
+    nsh: { signal, effect: () => {}, untracked: (fn) => fn(), cleanup: () => {}, Image: {} },
+    './chat': { historyAddressKey: JSON.stringify },
+    './attachments': {
+      isPreviewableImage: (mime) => mime === 'image/png',
+      isVideo: (mime) => mime.startsWith('video/'),
+    },
+    'maka/host': {
+      iosAttachments: {
+        supportsDocument: (mime) => mime === 'application/pdf',
+        async workspaceExport(name) {
+          if (!name || name === '.' || name === '..' || /[\\/:\p{Cc}]/u.test(name)) {
+            throw new Error('Invalid attachment name');
+          }
+          const entry = { name, chunks: [], shared: 0, disposed: 0 };
+          staged.push(entry);
+          return {
+            async append(dataBase64, length) {
+              const bytes = Buffer.from(dataBase64, 'base64');
+              assert.equal(bytes.length, length);
+              entry.chunks.push(bytes);
+            },
+            async share() {
+              entry.shared++;
+            },
+            dispose() {
+              entry.disposed++;
+            },
+          };
+        },
+      },
+    },
+    '../bridge': {
+      async attachmentRange(rootId, generation, input) {
+        reads.push({ rootId, generation, input });
+        const payload = Buffer.from('col1,col2\n1,2\n');
+        const chunk = payload.subarray(input.offset, input.offset + 8);
+        const eof = input.offset + chunk.length >= payload.length;
+        return {
+          version: 'sha256:v1',
+          totalBytes: payload.length,
+          bytesRead: chunk.length,
+          dataBase64: chunk.toString('base64'),
+          eof,
+        };
+      },
+      hostQuery: () => assert.fail('unexpected hostQuery'),
+    },
+  };
+  const mod = { exports: {} };
+  run(mod, (name) => modules[name], crypto);
+  const { workspaceExportName, exportWorkspaceFile } = mod.exports;
+
+  assert.equal(workspaceExportName('clips/浅 v2.mp4'), '浅 v2.mp4');
+  assert.equal(workspaceExportName('dir/'), 'file');
+  assert.equal(workspaceExportName(''), 'file');
+  assert.equal(workspaceExportName('.'), 'file');
+  assert.equal(workspaceExportName('..'), 'file');
+  assert.equal(workspaceExportName('a/..'), 'file');
+
+  for (const [path, expectedName] of [
+    ['reports/record-06:30.csv', 'record-06_30.csv'],
+    ['logs/a\\b:c\x07.txt', 'a_b_c_.txt'],
+  ]) {
+    reads.length = 0;
+    const progress = [];
+    await exportWorkspaceFile({
+      rootId: 'root',
+      sessionId: 'chat',
+      generation: 3,
+      path,
+      current: () => true,
+      onProgress: (percent) => progress.push(percent),
+    });
+    const entry = staged.at(-1);
+    assert.equal(entry.name, expectedName);
+    assert.equal(Buffer.concat(entry.chunks).toString(), 'col1,col2\n1,2\n');
+    assert.equal(entry.shared, 1);
+    assert.equal(entry.disposed, 1);
+    assert.deepEqual(
+      reads.map((r) => [
+        r.rootId,
+        r.generation,
+        r.input.sessionId,
+        r.input.path.bytesBase64,
+        r.input.expectedVersion,
+      ]),
+      [
+        ['root', 3, 'chat', Buffer.from(path).toString('base64'), undefined],
+        ['root', 3, 'chat', Buffer.from(path).toString('base64'), 'sha256:v1'],
+      ],
+    );
+    assert.ok(progress.length >= 1);
+  }
 });

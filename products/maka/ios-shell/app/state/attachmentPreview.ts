@@ -19,6 +19,7 @@
 
 /// <reference lib="es2024.arraybuffer" />
 
+import { iosAttachments } from 'maka/host';
 import { cleanup, effect, Image, signal, untracked, type Accessor } from 'nsh';
 import type {
   AgentAttachmentImagePage,
@@ -26,7 +27,7 @@ import type {
   AgentAttachmentImageSource,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import { attachmentRange, hostQuery } from '../bridge';
-import { isPreviewableImage, type AttachmentInfo } from './attachments';
+import { isPreviewableImage, isVideo, type AttachmentInfo } from './attachments';
 import { historyAddressKey } from './chat';
 
 export type { AgentAttachmentImageSource } from '../../../../../packages/plugin-sdk/src/generated/runtime';
@@ -53,6 +54,7 @@ type Preview = (Attachment | Unresolved) & {
 };
 type PreviewState =
   | { kind: 'loading' | 'failed'; request: Preview }
+  | { kind: 'file'; request: Preview & Attachment; path: string; version: string }
   | { kind: 'ready'; request: Preview & Attachment; url: string };
 
 function isRemote(preview: Preview): preview is Preview & Remote {
@@ -202,7 +204,9 @@ async function queryPage(
           ? { bytesBase64: Buffer.from(source.path).toString('base64') }
           : { attachment: source },
       offset,
-      limit: pageLimit(source, info),
+      // readFileRange also returns the MIME type, size and version. Request only
+      // its minimum range until we know whether the file has a preview.
+      limit: source.kind === 'workspace' && offset === 0 ? 1 : pageLimit(source, info),
       expectedVersion,
     });
     return {
@@ -509,6 +513,23 @@ export function createAttachmentPreview(
               bytes: input.totalBytes,
             }
           : (job.preview?.info ?? replyImageInfo(input));
+      if (
+        source.kind === 'workspace' &&
+        job.preview &&
+        (!info.bytes ||
+          info.bytes > maxPreviewBytes ||
+          (!isPreviewableImage(info.mimeType) &&
+            !isVideo(info.mimeType) &&
+            !iosAttachments.supportsDocument(info.mimeType)))
+      ) {
+        state.set({
+          kind: 'file',
+          request: { ...job.preview, info },
+          path: source.path,
+          version: input.digest,
+        });
+        return;
+      }
       const { page } = decodePage(input, expectedSource, 0, info);
       const row = rows.get(key);
       if (row) row.bytes = info.bytes;
@@ -804,3 +825,49 @@ export function createAttachmentPreview(
 }
 
 export type AttachmentPreview = ReturnType<typeof createAttachmentPreview>;
+
+// StagedFile::new rejects path separators, colons and control characters;
+// derive a safe temporary filename while retaining the original workspace path for Host reads.
+export function workspaceExportName(path: string): string {
+  const base = path.split('/').at(-1) ?? '';
+  const safe = base.replace(/[\\:\p{Cc}]/gu, '_');
+  return !safe || safe === '.' || safe === '..' ? 'file' : safe;
+}
+
+export async function exportWorkspaceFile(input: {
+  rootId: string;
+  sessionId: string;
+  generation: number;
+  path: string;
+  expectedVersion?: string;
+  current: () => boolean;
+  onProgress: (percent: number) => void;
+}): Promise<void> {
+  const file = await iosAttachments.workspaceExport(workspaceExportName(input.path));
+  try {
+    const target = { bytesBase64: Buffer.from(input.path).toString('base64') };
+    let offset = 0;
+    let version = input.expectedVersion;
+    while (input.current()) {
+      const page = await attachmentRange(input.rootId, input.generation, {
+        sessionId: input.sessionId,
+        path: target,
+        offset,
+        limit: 256 * 1024,
+        expectedVersion: version,
+      });
+      if (!input.current()) return;
+      version = page.version;
+      await file.append(page.dataBase64, page.bytesRead);
+      if (!input.current()) return;
+      offset += page.bytesRead;
+      if (page.eof) {
+        await file.share();
+        return;
+      }
+      input.onProgress(Math.floor((offset * 100) / page.totalBytes));
+    }
+  } finally {
+    file.dispose();
+  }
+}
