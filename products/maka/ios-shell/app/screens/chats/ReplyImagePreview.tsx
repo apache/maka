@@ -26,6 +26,7 @@ import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
+import { chatDrag } from './chatDrag';
 import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
 import { PreviewImage } from './PreviewImage';
 
@@ -76,8 +77,13 @@ export function ReplyImagePreview(props: {
   };
   void render();
 
+  // Exports read the rendered PNG, not the preview view's decoded pixels.
   const ready = () =>
     alive && image() !== null && (phase() === 'idle' || phase() === 'shareFailed');
+  const drag = chatDrag(() => {
+    const current = image();
+    if (current && ready()) return { image: current.url };
+  });
   const share = async () => {
     const current = image();
     if (!current || !ready()) return;
@@ -102,13 +108,16 @@ export function ReplyImagePreview(props: {
     }
   };
 
+  const pageSheet = () => reduceMotion();
+
   return (
     <Dialog
-      presentation={reduceMotion() ? 'pageSheet' : 'fullScreen'}
-      detents={reduceMotion() ? ['large'] : undefined}
-      ios={{ zoomTransition: reduceMotion() ? undefined : props.zoomSource }}
+      presentation={pageSheet() ? 'pageSheet' : 'fullScreen'}
+      detents={pageSheet() ? ['large'] : undefined}
+      grabber={pageSheet()}
+      ios={{ zoomTransition: pageSheet() ? undefined : props.zoomSource }}
       closeOnSwipe={!zoomed()}
-      animation={reduceMotion() ? 'none' : 'fade'}
+      animation={pageSheet() ? 'none' : 'fade'}
       accessibilityLabel={tr('Image preview')}
       onOpenChange={({ open }) => {
         if (!open) close();
@@ -118,7 +127,9 @@ export function ReplyImagePreview(props: {
       <View
         style={{
           flex: 1,
-          paddingTop: 'env(safe-area-inset-top)',
+          paddingTop: pageSheet()
+            ? 'calc(env(safe-area-inset-top) + 12px)'
+            : 'env(safe-area-inset-top)',
           paddingBottom: 'calc(env(safe-area-inset-bottom) + 8px)',
           paddingLeft: 'env(safe-area-inset-left)',
           paddingRight: 'env(safe-area-inset-right)',
@@ -150,6 +161,7 @@ export function ReplyImagePreview(props: {
                 centerContent
               >
                 <PreviewImage
+                  ref={drag}
                   src={preview().url}
                   accessibilityLabel={preview().accessible}
                   style={{

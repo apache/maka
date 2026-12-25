@@ -19,20 +19,23 @@ use objc2::{
     rc::{Retained, Weak},
     runtime::ProtocolObject,
 };
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSCopying, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    UIContextMenuConfiguration, UIContextMenuInteraction, UIContextMenuInteractionAnimating,
+    NSLineBreakMode, NSTextAlignment, UIBezierPath, UIColor, UIContextMenuConfiguration,
+    UIContextMenuInteraction, UIContextMenuInteractionAnimating,
     UIContextMenuInteractionAppearance, UIContextMenuInteractionCommitAnimating,
-    UIContextMenuInteractionCommitStyle, UIContextMenuInteractionDelegate, UIInteraction, UIMenu,
-    UIMenuElement, UIPreviewParameters, UIResponder, UITargetedPreview, UIView, UIViewController,
-    UIWindow,
+    UIContextMenuInteractionCommitStyle, UIContextMenuInteractionDelegate, UIFont,
+    UIFontTextStyleBody, UIInteraction, UILabel, UIMenu, UIMenuElement, UIPreviewParameters,
+    UIResponder, UITargetedPreview, UIView, UIViewAutoresizing, UIViewController, UIWindow,
 };
 
 use crate::{
     component::{ComponentContext, ComponentFactory, NativeComponent},
     decor::PreviewBorder,
+    press::PressAt,
     system_menu_button::{Choose, Entry, elements, keep_item_order, parse_items},
+    text_view::TextView,
 };
 
 /// One opening of the menu. UIKit runs a chosen action's handler around
@@ -42,6 +45,7 @@ use crate::{
 struct Opening {
     /// The chosen action's id (or the preview pressed), not told yet.
     chosen: RefCell<Option<Choice>>,
+    link: Option<Link>,
     /// The dismissal was told: a choice now is told at once.
     ended: Cell<bool>,
 }
@@ -69,6 +73,7 @@ pub(crate) struct Ivars {
     disabled: Cell<bool>,
     /// The app gives a preview (`ContextMenu`'s `preview`).
     previews: Cell<bool>,
+    open_text_link: Cell<bool>,
     /// The menu is up: from `willDisplay` to `willEnd`.
     shown: Cell<bool>,
     /// Menus going away: from `willEnd` until their `close` is told, after
@@ -83,6 +88,7 @@ pub(crate) struct Ivars {
     preview_border: RefCell<Option<PreviewBorder>>,
     /// The opening the last configuration made, until its menu ends.
     opening: RefCell<Option<Rc<Opening>>>,
+    preview_controller: RefCell<Option<Weak<UIViewController>>>,
 }
 
 define_class!(
@@ -212,6 +218,7 @@ define_class!(
         ) {
             let ivars = self.ivars();
             ivars.shown.set(false);
+            self.end_preview();
             let ending = ivars.ending.clone();
             ending.begin();
             // Told once the menu went, a turn later, by when a chosen
@@ -236,7 +243,7 @@ define_class!(
                     if let Some(opening) = opening {
                         opening.ended.set(true);
                         if let Some(choice) = opening.chosen.take() {
-                            choice.tell(&context);
+                            opening.tell(choice, &context);
                         }
                     }
                     context.emit("close", JsonValue::Null);
@@ -274,11 +281,113 @@ impl Ending {
     }
 }
 
+struct Link {
+    view: Weak<TextView>,
+    node: nsh_core::NodeId,
+    href: String,
+    point: CGPoint,
+}
+
+// Only a link with an enabled menu takes the area's long press.
+pub(crate) fn handles_link(area: &UIView, at: CGPoint) -> bool {
+    let Some(link) = Link::at(area, at) else {
+        return false;
+    };
+    let mut parent = link.view.load().and_then(|v| v.superview());
+    while let Some(view) = parent {
+        if view.interactions().iter().any(|interaction| {
+            let object: &objc2::runtime::AnyObject = (*interaction).as_ref();
+            let Some(delegate) = object
+                .downcast_ref::<UIContextMenuInteraction>()
+                .and_then(|menu| menu.delegate())
+            else {
+                return false;
+            };
+            let object: &objc2::runtime::AnyObject = (*delegate).as_ref();
+            object.downcast_ref::<NshContextMenu>().is_some_and(|menu| {
+                let ivars = menu.ivars();
+                ivars.open_text_link.get()
+                    && !ivars.disabled.get()
+                    && !ivars.entries.borrow().is_empty()
+            })
+        }) {
+            return true;
+        }
+        if std::ptr::eq(&*view, area) {
+            break;
+        }
+        parent = view.superview();
+    }
+    false
+}
+
+impl Link {
+    fn at(host: &UIView, location: CGPoint) -> Option<Self> {
+        let view = host
+            .hitTest_withEvent(location, None)?
+            .downcast::<TextView>()
+            .ok()?;
+        if view.has_selection() || view.has_area_highlight() {
+            return None;
+        }
+        let point = view.convertPoint_fromView(location, Some(host));
+        let link = view.link_at(point)?;
+        let text = view.text()?;
+        let index = text.links.iter().position(|l| l.node == link.node)?;
+        let href = text
+            .link_href(index)
+            .filter(|href| !href.trim().is_empty())?;
+        Some(Self {
+            view: Weak::from_retained(&view),
+            node: link.node,
+            href: href.to_owned(),
+            point,
+        })
+    }
+
+    fn press(&self) {
+        // The menu may outlive a recycled row or a streaming edit.
+        let Some(view) = self.view.load() else { return };
+        let Some(text) = view.text() else { return };
+        let Some((index, link)) = text
+            .links
+            .iter()
+            .enumerate()
+            .find(|(_, l)| l.node == self.node)
+        else {
+            return;
+        };
+        if view.window().is_none() || text.link_href(index) != Some(self.href.as_str()) {
+            return;
+        }
+        if let Some(target) = view.keyboard_target() {
+            target.link_event(
+                link,
+                nsh_core::EventKind::Press,
+                view.id(),
+                PressAt {
+                    in_window: view.convertPoint_toView(self.point, None),
+                    modifiers: 0,
+                    clicks: 1,
+                },
+            );
+        }
+    }
+}
+
 impl Opening {
+    fn tell(&self, choice: Choice, context: &ComponentContext) {
+        if let Some(link) = &self.link {
+            link.press();
+        } else {
+            choice.tell(context);
+        }
+    }
+
     /// The user chose: told now when the dismissal was, else with it.
     fn choose(&self, choice: Choice, context: &ComponentContext) {
         if self.ended.get() {
-            choice.tell(context);
+            self.tell(choice, context);
         } else {
             self.chosen.replace(Some(choice));
         }
@@ -292,6 +401,7 @@ impl NshContextMenu {
             title: RefCell::default(),
             disabled: Cell::new(false),
             previews: Cell::new(false),
+            open_text_link: Cell::new(false),
             shown: Cell::new(false),
             ending: Rc::default(),
             context,
@@ -299,6 +409,7 @@ impl NshContextMenu {
             trigger: RefCell::default(),
             preview_border: RefCell::default(),
             opening: RefCell::default(),
+            preview_controller: RefCell::default(),
         });
         // SAFETY: UIView's designated initializer.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -359,6 +470,7 @@ impl NshContextMenu {
     }
 
     fn detach(&self) {
+        self.end_preview();
         self.restore_preview_border();
         if let Some((interaction, view)) = self.ivars().interaction.take()
             && let Some(view) = view.load()
@@ -388,18 +500,35 @@ impl NshContextMenu {
         }
         let host = interaction.view()?;
         let (_, wrapper) = self.host()?;
-        let trigger = drawn(trigger_at(&host, &wrapper, location)?);
         self.restore_preview_border();
-        ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
         let mtm = self.mtm();
-        let opening = Rc::new(Opening::default());
+        let link = if ivars.open_text_link.get() {
+            Some(Link::at(&host, location)?)
+        } else {
+            None
+        };
+        let trigger = if let Some(link) = &link {
+            Retained::into_super(Retained::into_super(link.view.load()?))
+        } else {
+            drawn(trigger_at(&host, &wrapper, location)?)
+        };
+        ivars.trigger.replace(Some(Weak::from_retained(&trigger)));
+        let caption = link.as_ref().map(|link| {
+            nsh_core::open_url::preview_origin(&link.href)
+                .unwrap_or_else(|| ivars.title.borrow().clone())
+        });
+        let opening = Rc::new(Opening {
+            link,
+            ..Opening::default()
+        });
         ivars.opening.replace(Some(opening.clone()));
         let context = ivars.context.clone();
         // A menu made on each open shows the app's checks without help.
         let choose: Choose = Rc::new(move |id, _| opening.choose(Choice::Action(id), &context));
         let children = elements(&ivars.entries.borrow(), false, &choose, mtm);
+        let title = ivars.title.borrow();
         let menu = UIMenu::menuWithTitle_children(
-            &NSString::from_str(&ivars.title.borrow()),
+            &NSString::from_str(if caption.is_some() { "" } else { &title }),
             &children,
             mtm,
         );
@@ -413,14 +542,52 @@ impl NshContextMenu {
         // (it is made when the finger went down): a picture of it, as it
         // is then. None (the trigger lifts) when it is not laid out yet.
         let this = Weak::from_retained(&self.retain());
-        let content = ivars.previews.get().then(|| {
+        let content = (caption.is_some() || ivars.previews.get()).then(|| {
             RcBlock::new(move || -> *mut UIViewController {
-                let picture = this
-                    .load()
-                    .and_then(|menu| menu.preview_view())
-                    .and_then(|view| picture(&view, mtm));
-                // A block returns its object autoreleased.
-                picture.map_or(std::ptr::null_mut(), Retained::autorelease_return)
+                let Some(menu) = this.load() else {
+                    return std::ptr::null_mut();
+                };
+                if let Some(caption) = &caption {
+                    let label = UILabel::new(mtm);
+                    label.setText(Some(&NSString::from_str(caption)));
+                    label.setTextAlignment(NSTextAlignment::Center);
+                    label.setNumberOfLines(0);
+                    label.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
+                    // SAFETY: UIKit's immutable text style and a non-null font.
+                    unsafe {
+                        label.setFont(Some(&UIFont::preferredFontForTextStyle(
+                            UIFontTextStyleBody,
+                        )));
+                    }
+
+                    let controller = UIViewController::new(mtm);
+                    let height = label.sizeThatFits(CGSize::new(260., 320.)).height.ceil();
+                    let size = CGSize::new(292., height + 40.);
+                    let card = UIView::new(mtm);
+                    card.setFrame(CGRect::new(CGPoint::ZERO, size));
+                    card.setBackgroundColor(Some(&UIColor::systemBackgroundColor()));
+                    label.setFrame(CGRect::new(
+                        CGPoint::new(16., 20.),
+                        CGSize::new(260., height),
+                    ));
+                    label.setAutoresizingMask(
+                        UIViewAutoresizing::FlexibleWidth | UIViewAutoresizing::FlexibleHeight,
+                    );
+                    card.addSubview(&label);
+                    controller.setView(Some(&card));
+                    controller.setPreferredContentSize(size);
+                    return Retained::autorelease_return(controller);
+                }
+                let Some(controller) = menu.preview_view().and_then(|view| picture(&view, mtm))
+                else {
+                    return std::ptr::null_mut();
+                };
+                menu.end_preview();
+                menu.ivars()
+                    .preview_controller
+                    .replace(Some(Weak::from_retained(&controller)));
+                menu.ivars().context.emit("previewShow", JsonValue::Null);
+                Retained::autorelease_return(controller)
             })
         });
         // SAFETY: no identifier (the system makes one), a preview provider
@@ -440,6 +607,35 @@ impl NshContextMenu {
         };
         keep_item_order(&configuration);
         Some(configuration)
+    }
+
+    fn end_preview(&self) {
+        if self.ivars().preview_controller.take().is_some() {
+            self.ivars().context.emit("previewHide", JsonValue::Null);
+        }
+    }
+
+    fn refresh_preview(&self) {
+        let Some(controller) = self
+            .ivars()
+            .preview_controller
+            .borrow()
+            .as_ref()
+            .and_then(Weak::load)
+        else {
+            return;
+        };
+        let Some(source) = self.preview_view() else {
+            return;
+        };
+        let Some(image) = preview_image(&source) else {
+            return;
+        };
+        let size = source.bounds().size;
+        // SAFETY: picture() installs a UIImageView as this controller's view.
+        let () =
+            unsafe { msg_send![&*controller.view().expect("preview view"), setImage: &*image] };
+        controller.setPreferredContentSize(size);
     }
 
     /// The trigger as the system lifts it: itself, clipped to its outline
@@ -462,7 +658,22 @@ impl NshContextMenu {
         }
         let mtm = self.mtm();
         let parameters = UIPreviewParameters::new(mtm);
-        parameters.setVisiblePath(Some(&crate::decor::outline(&trigger)));
+        if self.ivars().open_text_link.get() {
+            let view = trigger.downcast_ref::<TextView>()?;
+            let opening = self.ivars().opening.borrow();
+            let link = opening.as_ref()?.link.as_ref()?;
+            let span = view.link_at(link.point)?;
+            if span.node != link.node {
+                return None;
+            }
+            let path = UIBezierPath::bezierPath();
+            for (rect, ..) in view.range_rects(span.start as usize, span.end as usize) {
+                path.appendPath(&UIBezierPath::bezierPathWithRect(rect));
+            }
+            parameters.setVisiblePath(Some(&path));
+        } else {
+            parameters.setVisiblePath(Some(&crate::decor::outline(&trigger)));
+        }
         Some(UITargetedPreview::initWithView_parameters(
             UITargetedPreview::alloc(mtm),
             &trigger,
@@ -475,29 +686,35 @@ impl NshContextMenu {
 /// lifts beside the menu.
 fn picture(view: &UIView, mtm: MainThreadMarker) -> Option<Retained<UIViewController>> {
     let bounds = view.bounds();
-    view.layoutIfNeeded();
-    // SAFETY: UIGraphicsImageRenderer draws on this (main) thread; the
-    // block runs inside `imageWithActions:`. UIImageView takes the image.
+    let image = preview_image(view)?;
+    // SAFETY: UIImageView accepts the UIImage returned by the renderer.
     let shown: Retained<UIView> = unsafe {
-        let renderer_class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
+        let class = objc2::runtime::AnyClass::get(c"UIImageView")?;
+        msg_send![msg_send![class, alloc], initWithImage: &*image]
+    };
+    let controller = UIViewController::new(mtm);
+    shown.setFrame(bounds);
+    shown.setContentMode(objc2_ui_kit::UIViewContentMode::ScaleAspectFit);
+    controller.setView(Some(&shown));
+    controller.setPreferredContentSize(bounds.size);
+    Some(controller)
+}
+
+fn preview_image(view: &UIView) -> Option<Retained<objc2::runtime::AnyObject>> {
+    view.layoutIfNeeded();
+    let bounds = view.bounds();
+    // SAFETY: the renderer invokes the drawing block on this main thread.
+    unsafe {
+        let class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
         let renderer: Retained<objc2::runtime::AnyObject> =
-            msg_send![msg_send![renderer_class, alloc], initWithBounds: bounds];
+            msg_send![msg_send![class, alloc], initWithBounds: bounds];
         let source = view.retain();
         let draw = RcBlock::new(move |_context: *mut objc2::runtime::AnyObject| {
             let _: bool =
                 msg_send![&*source, drawViewHierarchyInRect: bounds, afterScreenUpdates: true];
         });
-        let image: Option<Retained<objc2::runtime::AnyObject>> =
-            msg_send![&*renderer, imageWithActions: &*draw];
-        let image = image?;
-        let image_view_class = objc2::runtime::AnyClass::get(c"UIImageView")?;
-        msg_send![msg_send![image_view_class, alloc], initWithImage: &*image]
-    };
-    let controller = UIViewController::new(mtm);
-    shown.setFrame(bounds);
-    controller.setView(Some(&shown));
-    controller.setPreferredContentSize(bounds.size);
-    Some(controller)
+        msg_send![&*renderer, imageWithActions: &*draw]
+    }
 }
 
 /// The trigger at `location` in `host`: its topmost subview there, other
@@ -584,10 +801,39 @@ impl NativeComponent for SystemContextMenu {
                         .to_owned(),
                 );
             }
+            "openTextLink" => ivars
+                .open_text_link
+                .set(value.and_then(JsonValue::as_bool).unwrap_or(false)),
             "preview" => {
-                ivars
-                    .previews
-                    .set(value.and_then(JsonValue::as_bool).unwrap_or(false));
+                let enabled = value.and_then(JsonValue::as_bool).unwrap_or(false);
+                ivars.previews.set(enabled);
+                if !enabled {
+                    if let Some(controller) = ivars
+                        .preview_controller
+                        .borrow()
+                        .as_ref()
+                        .and_then(Weak::load)
+                    {
+                        // SAFETY: the controller's view is a UIImageView.
+                        let () = unsafe {
+                            msg_send![&*controller.view().expect("preview view"), setImage: std::ptr::null::<objc2::runtime::AnyObject>()]
+                        };
+                    }
+                    self.view.end_preview();
+                }
+            }
+            "previewRevision" if value.is_some_and(|v| !v.is_null()) => {
+                if ivars.preview_controller.borrow().is_some() {
+                    let view = Weak::from_retained(&self.view);
+                    let mtm = self.view.mtm();
+                    let view = MainThreadBound::new(view, mtm);
+                    DispatchQueue::main().exec_async(move || {
+                        let mtm = MainThreadMarker::new().expect("main queue");
+                        if let Some(view) = view.into_inner(mtm).load() {
+                            view.refresh_preview();
+                        }
+                    });
+                }
             }
             "disabled" => {
                 ivars

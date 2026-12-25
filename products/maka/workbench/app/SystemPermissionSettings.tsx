@@ -336,7 +336,14 @@ export function SystemPermissionSettings({
       <If when={desktop()}>
         <SettingsSection
           title={tr('File access')}
-          description={<SettingsLede>{tr('permissionSettings.filesInfo')}</SettingsLede>}
+          description={
+            <>
+              <SettingsLede>{tr('permissionSettings.filesInfo')}</SettingsLede>
+              <SettingsLede>
+                {tr('permissionSettings.filesReadd', { application: desktop()!.application })}
+              </SettingsLede>
+            </>
+          }
         >
           {row('desktop', 'files', 'Desktop, Documents and Downloads')}
           {row('desktop', 'disk', 'Access protected data when a task requires it.')}

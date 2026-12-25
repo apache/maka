@@ -4614,6 +4614,10 @@ impl DriverModel {
             .publish_confirmed(attempt, witnessed_at()?)
             .await
             .map_err(|cleanup| {
+                if matches!(cleanup.as_ref(), RunError::PublicationUncertain { .. }) {
+                    tracing::error!(%cleanup, ?error, "Model start cleanup publication retained after uncertain original commit");
+                    return RunError::CleanupUnconfirmed;
+                }
                 RunError::ReconciliationRequired(match &error {
                     Some(error) => {
                         format!("model source stopped before dispatch: {error}; {cleanup}")
@@ -5213,6 +5217,10 @@ impl DriverModel {
                             .publish_confirmed(attempt, witnessed_at()?)
                             .await
                             .map_err(|error| {
+                                if matches!(error.as_ref(), RunError::PublicationUncertain { .. }) {
+                                    tracing::error!(%error, %attempt, "Model cleanup publication retained after uncertain original commit");
+                                    return RunError::CleanupUnconfirmed;
+                                }
                                 RunError::ReconciliationRequired(format!(
                                     "original model cleanup metadata unresolved: {error}"
                                 ))

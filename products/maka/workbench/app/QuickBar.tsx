@@ -255,6 +255,7 @@ export function QuickFooter(props: {
   const hint = () => ({ fontSize: fontSizes.small, lineHeight: 16, color: C.muted });
   return (
     <View
+      desktop={{ windowDrag: true }}
       style={{
         flexDirection: 'row',
         justifyContent: 'flex-end',
@@ -401,7 +402,7 @@ export function CompactInputBar(props: {
 }) {
   const height = signal<number>(quickInputStyle().lineHeight);
   return (
-    <View style={quickBarStyle}>
+    <View desktop={{ windowDrag: true }} style={quickBarStyle}>
       <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
         <MakaMark />
       </View>

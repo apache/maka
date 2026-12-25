@@ -186,7 +186,9 @@ impl Scheduler {
                 description: concat!(
                     "Watch for events with a JS condition or set a timer to wake this conversation without spending model tokens on background checks. The Bot can manage automations across conversations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
-                    "Async Code Mode scripts inherit the session’s preapproved nestable tools, including Room, plugin and MCP tools (see ALL_TOOLS). Interactive and Run-only tools, ScheduledTask and RequestMemoryExtraction are excluded. Checks default to every 60 seconds and run for up to 30 seconds. Shell is synchronous only, without PTY or extra permissions. ",
+                    "Async Code Mode scripts inherit the session’s preapproved nestable tools, including Room, plugin and MCP tools (see ALL_TOOLS). ",
+                    "In Bot sessions, scripts bypass the chat’s coordination-only limit and can use all preapproved workspace, Shell, network, plugin and MCP tools within the sandbox (use test_script to inspect live schemas for the full set in ALL_TOOLS). ",
+                    "Interactive and Run-only tools, ScheduledTask and RequestMemoryExtraction are excluded. Checks default to every 60 seconds and run for up to 30 seconds. Shell is synchronous only, without PTY or extra permissions. ",
                     "A failed script check wakes the owning conversation once per failure streak, even for agent_run, without consuming maxFires. ",
                     "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Without dedupeKey, boolean checks fire on the first true and rearm only after a false check. With dedupeKey (string up to 64 KiB; empty/null omitted), a true check fires whenever dedupeKey differs from the last fired key, even on consecutive true checks or across false checks—use an event-specific key (e.g. commit SHA, comment ID, or state fingerprint), not a static constant (a static key fires once and never again). Summary and data accompany the message. Use text(...) for diagnostic output. ",
                     "Use state for the persisted JSON cursor/snapshot (up to 64 KiB): read it with load(\"state\"), update it via the returned state field or store(\"state\", value), omit state to keep it, or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task); pass a synthetic prior state to test the trigger: true branch (including dedupeKey, summary, and data) before creating the task. ",
@@ -1061,9 +1063,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automation_bot_delegates_worker_tools_with_remembered_backend() {
+    async fn automation_bot_runs_workspace_tools_and_delegates_with_remembered_backend() {
         let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
-        let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, false).await;
+        let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, true).await;
         let bot = fx
             .mutate(
                 "openBot",
@@ -1076,22 +1078,50 @@ mod tests {
             .await;
         fx.wait_done(id, &sent).await;
         fx.wait_idle(id).await;
-        let result = preview(
-            &fx,
-            id,
+        let path = std::path::Path::new(&fx.ws_path).join("watch.txt");
+        tokio::fs::write(&path, "ready").await.unwrap();
+        let source = format!(
             r#"
-            const worker=await tools.SessionCreate({title:"Worker",tools:["Shell"]});
-            text({botShell:typeof tools.Shell, worker});
+            const names = ALL_TOOLS.map(t => t.name);
+            const listed = ["Shell", "Read", "DiscoveryMemory"].filter(n => names.includes(n));
+            const leaked = ["SendUser", "DismissChoice", "sleep", "ScheduledTask"]
+                .filter(n => names.includes(n) || typeof tools[n] === "function");
+            const shell = await tools.Shell({{command:"echo foreground", login:false}});
+            const read = await tools.Read({{path:{}}});
+            const worker = await tools.SessionCreate({{title:"Worker", tools:["Shell"]}});
+            text({{listed, leaked, stdout:shell.value.output.stdout.trim(), content:read.value.content, worker}});
             return true;
         "#,
-        )
-        .await;
-        assert_eq!(result["botShell"], "undefined", "{result}");
+            json!(path)
+        );
+        let result = preview(&fx, id, &source).await;
+        assert_eq!(
+            result["listed"],
+            json!(["Shell", "Read", "DiscoveryMemory"]),
+            "{result}"
+        );
+        assert_eq!(result["leaked"], json!([]), "{result}");
+        assert_eq!(result["stdout"], "foreground", "{result}");
+        assert_eq!(result["content"], "ready", "{result}");
         assert_eq!(result["worker"]["kind"], "created", "{result}");
         let worker = &result["worker"]["session"];
         assert_eq!(worker["parentSessionId"], id);
         assert_eq!(worker["tools"], json!(["Shell"]));
         assert_eq!(worker["backend"]["connectionId"], fx.connection_id);
+
+        let restricted = fx
+            .create_session_with_tools("restricted", &["ScheduledTask", "Recall"])
+            .await;
+        let tools = preview(
+            &fx,
+            &restricted,
+            r#"
+            text([ALL_TOOLS.map(t => t.name), typeof tools.Shell]);
+            return true;
+        "#,
+        )
+        .await;
+        assert_eq!(tools, json!([["Recall"], "undefined"]));
         fx.shutdown().await;
     }
 

@@ -131,10 +131,7 @@ impl PendingPublication {
         }
         if self.claim.is_some() && (!original.claim_current || original.head != self.head) {
             if self.steering.is_none() && self.changes.iter().all(|change| change.fact.is_late()) {
-                return store
-                    .observe(self.run, self.changes.clone(), self.contents.clone())
-                    .await
-                    .map(PublicationResolution::Committed);
+                return self.observe_late(store).await;
             }
             return Ok(PublicationResolution::NotCommitted);
         }
@@ -162,16 +159,29 @@ impl PendingPublication {
                     if self.steering.is_none()
                         && self.changes.iter().all(|change| change.fact.is_late())
                     {
-                        return store
-                            .observe(self.run, self.changes.clone(), self.contents.clone())
-                            .await
-                            .map(PublicationResolution::Committed);
+                        return self.observe_late(store).await;
                     }
                     return Ok(PublicationResolution::NotCommitted);
                 }
                 Err(source)
             }
             Err(source) => Err(source),
+        }
+    }
+    pub(super) async fn receipt(
+        &self,
+        store: &Store,
+    ) -> Result<Option<PublicationResolution>, StoreError> {
+        let original = store
+            .publication(self.run, self.fact_ids().collect(), self.claim.as_ref())
+            .await?;
+        if self.original_recorded(&original.facts)? {
+            Ok(Some(PublicationResolution::Committed(Commit {
+                head: original.head,
+                facts: original.facts,
+            })))
+        } else {
+            Ok(None)
         }
     }
     fn original_recorded(&self, facts: &[RecordedFact]) -> Result<bool, StoreError> {
@@ -194,6 +204,12 @@ impl PendingPublication {
             return Err(StoreError::EventConflict);
         }
         Ok(false)
+    }
+    async fn observe_late(&self, store: &Store) -> Result<PublicationResolution, StoreError> {
+        store
+            .observe(self.run, self.changes.clone(), self.contents.clone())
+            .await
+            .map(PublicationResolution::Committed)
     }
     async fn submit(&self, store: &Store) -> Result<Commit, StoreError> {
         match &self.claim {
@@ -3041,6 +3057,9 @@ impl Engine {
                 }
                 other => {
                     live.work.remove(&WorkKey::Model(attempt));
+                    if let Some(Err(error @ RunError::PublicationUncertain { .. })) = other {
+                        return Err(error);
+                    }
                     if retiring {
                         return Ok(());
                     }
