@@ -87,7 +87,7 @@ type Answer = { request: Request; results: Result[]; gaps: string[] };
 type SearchState =
   | { kind: 'empty' }
   | { kind: 'loading'; request: Request }
-  | { kind: 'failed'; request: Request; error: UiText }
+  | ({ kind: 'failed'; error: UiText } & Answer)
   | ({ kind: 'ready' } & Answer);
 type Row =
   | {
@@ -160,7 +160,8 @@ export function RecallSearch(props: {
   const release = (request: Request) => {
     if (!request.stream) return Promise.resolve();
     return (request.closing ??= request.stream.close().catch((reason) => {
-      if (alive) openError.set(errorText(reason, 'Could not search conversations.'));
+      if (alive && wanted === request && state().kind !== 'failed')
+        openError.set(errorText(reason, 'Could not search conversations.'));
     }));
   };
   const cancel = () => {
@@ -184,7 +185,7 @@ export function RecallSearch(props: {
   });
   const answer = computed<Answer | null>(() => {
     const current = state();
-    return current.kind === 'ready' ? current : null;
+    return current.kind === 'ready' || current.kind === 'failed' ? current : null;
   });
   const results = () => answer()?.results ?? [];
   const rows = computed<Row[]>(() => {
@@ -244,20 +245,24 @@ export function RecallSearch(props: {
       if (!previous && (items.length || page.gaps.length))
         list?.scrollToIndex({ index: 0, animated: false });
     } catch (reason) {
-      if (alive && wanted === request)
+      if (alive && wanted === request) {
+        const previous = answer();
         state.set({
           kind: 'failed',
           request,
+          results: previous?.results ?? [],
+          gaps: previous?.gaps ?? [],
           error: errorText(reason, 'Could not search conversations.'),
         });
+      }
       await release(request);
     } finally {
       if (!alive || wanted !== request) await release(request);
     }
   };
   const loadMore = () => {
-    const current = answer();
-    if (current && wanted === current.request) void read(current.request);
+    const current = state();
+    if (current.kind === 'ready' && wanted === current.request) void read(current.request);
   };
   const search = (text: string, immediate = false) => {
     if (!alive || opening()) return;
@@ -305,7 +310,7 @@ export function RecallSearch(props: {
     if (alive && current.kind === 'failed' && current.request.id === request) search(query(), true);
   };
   const move = (delta: number) => {
-    if (!alive || opening() || state().kind !== 'ready' || !results().length) return;
+    if (!alive || opening() || !results().length) return;
     const next = Math.max(0, Math.min(results().length - 1, index() + delta));
     selected.set(next);
     list?.scrollToIndex({
@@ -317,10 +322,9 @@ export function RecallSearch(props: {
   const open = signal(true);
   const choose = async (selection: Selection) => {
     if (!untracked(open)) return;
-    const current = state();
-    if (!alive || opening() || current.kind !== 'ready' || current.request.id !== selection.request)
-      return;
-    const result = results()[selection.index];
+    const current = answer();
+    if (!alive || opening() || !current || current.request.id !== selection.request) return;
+    const result = current.results[selection.index];
     if (!result) return;
     const target = recallDestination(current.request.rootId, result);
     batch(() => {
@@ -346,7 +350,8 @@ export function RecallSearch(props: {
       if (wanted === current.request) void read(current.request);
       return;
     }
-    if (current.kind === 'ready') void choose({ request: current.request.id, index: index() });
+    if (current.kind === 'ready' || current.kind === 'failed')
+      void choose({ request: current.request.id, index: index() });
   };
   const close = () => {
     if (!alive) return;
@@ -515,7 +520,7 @@ export function RecallSearch(props: {
             ref={(node) => {
               list = node;
             }}
-            style={{ flex: 1, minHeight: 0, opacity: state().kind === 'ready' ? 1 : 0.5 }}
+            style={{ flex: 1, minHeight: 0 }}
             empty={
               <If when={state().kind === 'ready'}>
                 <Text style={{ ...bodyTextStyle, color: C.muted }}>
@@ -551,7 +556,7 @@ export function RecallSearch(props: {
                         request: row.request,
                         index: row.index,
                       })}
-                      disabled={opening() || state().kind !== 'ready'}
+                      disabled={opening()}
                       selected={index() === row.index}
                       style={{
                         height: result.kind === 'title' || row.within ? 72 : 128,
