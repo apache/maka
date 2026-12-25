@@ -109,6 +109,7 @@ export type RuntimeProtocol =
   | ComputerStageSnapshot
   | HostCapabilities
   | DecisionPolicy
+  | BotChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -1383,6 +1384,7 @@ export type StorageRef =
       absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
+export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -2063,6 +2065,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'dictation';
       value: DictationPolicy;
+    }
+  | {
+      kind: 'bot_choice_auto_expire';
+      value: BotChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -7630,6 +7636,7 @@ export interface SettingsAssistantPreferences {
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
   dictation: DictationPolicy;
+  botChoiceAutoExpire?: BotChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;

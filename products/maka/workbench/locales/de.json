@@ -5019,5 +5019,8 @@
   "Use {path}": "{path} verwenden",
   "Detected Git Bash": "Erkanntes Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "Nicht automatisch erkannt. Gib den Pfad zu bash.exe ein.",
-  "Choose file…": "Datei auswählen…"
+  "Choose file…": "Datei auswählen…",
+  "3 days": "3 Tage",
+  "Auto-dismiss pending choices": "Offene Auswahlkarten automatisch schließen",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Schließt unbeantwortete Baka-Auswahlkarten nach diesem Zeitraum automatisch, ohne Baka zu wecken."
 }

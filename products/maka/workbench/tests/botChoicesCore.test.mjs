@@ -1032,6 +1032,19 @@ test('single-option CTA, dismissedBy formatting, action queue derivation, and cl
     },
   };
   assert.equal(isBotChoiceDismissed(dismissedByBot.resolution), true);
+  const dismissedBySystem = {
+    ...singlePrompt,
+    id: 'D4',
+    resolution: {
+      selectedOptionIds: [],
+      selectedLabels: [],
+      note: 'Expired after 24h',
+      resolvedAt: 910,
+      dismissedBy: 'system',
+    },
+  };
+  assert.equal(isBotChoiceDismissed(dismissedBySystem.resolution), true);
+  assert.match(formatBotChoicePlainText(dismissedBySystem, 4), /Closed: Expired after 24h/);
   assert.equal(
     isBotChoiceDismissed({
       selectedOptionIds: ['done'],

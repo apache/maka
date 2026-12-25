@@ -687,7 +687,9 @@ export function BotChoiceCard(props: {
         const settledLabel = dismissed
           ? settled.dismissedBy === 'bot'
             ? tr('Dismissed by Baka')
-            : tr('Dismissed')
+            : settled.dismissedBy === 'system'
+              ? tr('Expired')
+              : tr('Dismissed')
           : tr('Decided');
         return (
           <View

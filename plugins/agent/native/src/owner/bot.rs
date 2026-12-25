@@ -1933,6 +1933,9 @@ impl Owner {
             Some(session) => self.bot.is_or_was(session).await?,
             None => false,
         };
+        if let Some(session) = target.as_deref().filter(|_| is_bot) {
+            let _ = self.sweep_expired_bot_choices_for_session(session).await?;
+        }
         let limit = (input.limit as usize).min(PAGE);
         let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_bot) {
             Some(session) if input.tail || input.before.is_some() => {
@@ -4204,5 +4207,232 @@ mod prompt_tests {
         let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
         assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
         assert_eq!(sp_nb2, None);
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_choices_handles_off_unexpired_expiry_shortening_and_idempotency() {
+        use crate::contract::{
+            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+        };
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let (_dir, root, bot) = temp_bot_store("s_expire_").await;
+        let session = "s_expire_bot";
+        let writer = root.data_writer().unwrap();
+        let storage = &bot.storage;
+
+        let base_ms = 1_700_000_000_000i64;
+        let hour_ms = 60 * 60 * 1_000i64;
+        let day_ms = 24 * hour_ms;
+        let ages = [
+            (1u64, "c_4d", base_ms - 4 * day_ms),
+            (2u64, "c_30h", base_ms - 30 * hour_ms),
+            (3u64, "c_2h", base_ms - 2 * hour_ms),
+        ];
+        let mut open_items = Vec::new();
+        let mut mutations = Vec::new();
+        for (seq, id, at) in ages {
+            let prompt = BotChoicePrompt {
+                id: id.into(),
+                prompt: format!("Prompt {id}"),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "ok".into(),
+                    label: "OK".into(),
+                    description: None,
+                }],
+                allow_other: false,
+                resolution: None,
+            };
+            open_items.push(BotOpenChoice {
+                sequence: seq,
+                turn_id: Some(format!("turn-{seq}")),
+                at,
+                choices: prompt.clone(),
+            });
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 3,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        mutations.push(Mutation {
+            key: open_choices_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(OpenChoicesIndex { items: open_items }).unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let mut changes = bot.changed.subscribe();
+        changes.borrow_and_update();
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::Off,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+        assert!(!changes.has_changed().unwrap());
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After7d,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After3d,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        let remaining_after_3d = bot.open_choices(session).await.unwrap();
+        assert_eq!(
+            remaining_after_3d
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        let msg1 = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let res1 = msg1.choices.unwrap().resolution.expect("seq 1 expired");
+        assert_eq!(res1.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res1.note.as_deref(), Some("Expired after 3d"));
+        assert_eq!(res1.resolved_at, base_ms);
+        assert_eq!(res1.message_id, None);
+        assert_eq!(res1.turn_id, None);
+
+        let head_after_3d = bot
+            .read::<Head>(&head_key(session))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let rev_after_3d = head_after_3d.choice_resolution.as_ref().unwrap().revision;
+        assert_eq!(rev_after_3d, 1);
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After3d,
+                base_ms + 1_000,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(!changes.has_changed().unwrap());
+        let head_idempotent = bot
+            .read::<Head>(&head_key(session))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(
+            head_idempotent.choice_resolution.as_ref().unwrap().revision,
+            rev_after_3d
+        );
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After24h,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(changes.has_changed().unwrap());
+        let remaining_after_24h = bot.open_choices(session).await.unwrap();
+        assert_eq!(
+            remaining_after_24h
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        let msg2 = bot.outbox_message(session, 2).await.unwrap().unwrap();
+        let res2 = msg2.choices.unwrap().resolution.expect("seq 2 expired");
+        assert_eq!(res2.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res2.note.as_deref(), Some("Expired after 24h"));
+
+        let seq3_created = base_ms - 2 * hour_ms;
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After24h,
+                seq3_created + day_ms - 1,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 1);
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer,
+                session,
+                BotChoiceAutoExpire::After24h,
+                seq3_created + day_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(bot.open_choices(session).await.unwrap().is_empty());
     }
 }

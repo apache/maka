@@ -5019,5 +5019,8 @@
   "Use {path}": "使用 {path}",
   "Detected Git Bash": "检测到的 Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "未自动检测到 Git Bash，请输入 bash.exe 的路径。",
-  "Choose file…": "选择文件…"
+  "Choose file…": "选择文件…",
+  "3 days": "3 天",
+  "Auto-dismiss pending choices": "自动关闭未处理选择",
+  "Automatically close unanswered Baka choice cards after this period without waking Baka.": "超过该时间未处理的 Baka 选择卡将自动关闭，不会唤醒 Baka。"
 }

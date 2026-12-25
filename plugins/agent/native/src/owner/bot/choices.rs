@@ -28,6 +28,7 @@ use crate::contract::{
     BotChoiceRespondResult, BotMessage, BotOpenChoice, Send, SendDelivery, SendResult,
 };
 use crate::owner::send::{NativeMutation, PreparedAgentSend, PreparedSend};
+use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
 use maka_agent_facts::input::QuoteRef;
 use maka_agent_state::queue::QueueEdit;
 use maka_event_log::{
@@ -1472,6 +1473,243 @@ impl Bot {
             .map_err(|error| append_root_error(&error))?;
         Ok(Some(result))
     }
+
+    pub(in crate::owner) async fn sweep_expired_choices_for_session(
+        self: &Arc<Self>,
+        writer: DataWriter,
+        session: &str,
+        policy: BotChoiceAutoExpire,
+        now_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let Some(reason) = format_bot_choice_expired_reason(policy) else {
+            return Ok(0);
+        };
+        let open = self.open_choices(session).await?;
+        let expired: Vec<(u64, String)> = open
+            .into_iter()
+            .filter(|item| item.choices.is_open() && is_bot_choice_expired(item.at, now_ms, policy))
+            .map(|item| (item.sequence, item.choices.id))
+            .collect();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        let mut dismissed = 0usize;
+        for (sequence, choice_id) in expired {
+            for attempt in 0..BOT_CHOICE_EXPIRY_RETRY_LIMIT {
+                let guard = Arc::new(self.choice_locks.lock(session, sequence).await);
+                match writer
+                    .write(DismissBotChoice {
+                        bot: self.clone(),
+                        writer: writer.clone(),
+                        session: session.to_owned(),
+                        sequence,
+                        choice_id: choice_id.clone(),
+                        actor: BotChoiceDismissActor::System,
+                        reason: Some(reason.clone()),
+                        resolved_at: now_ms,
+                        guard,
+                    })
+                    .await
+                {
+                    Ok(BotChoiceDismissResult::Dismissed { .. }) => {
+                        dismissed += 1;
+                        break;
+                    }
+                    Ok(BotChoiceDismissResult::AlreadyResolved { .. }) => break,
+                    Err(error)
+                        if matches!(error.underlying(), RootError::RevisionConflict { .. })
+                            && attempt + 1 < BOT_CHOICE_EXPIRY_RETRY_LIMIT =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(StoreError::Unavailable(error.to_string())),
+                }
+            }
+        }
+        Ok(dismissed)
+    }
+}
+
+const BOT_CHOICE_EXPIRY_MIN_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
+const BOT_CHOICE_EXPIRY_MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const BOT_CHOICE_EXPIRY_ERROR_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+const BOT_CHOICE_EXPIRY_RETRY_LIMIT: usize = 3;
+
+pub(in crate::owner) fn is_bot_choice_expired(
+    created_at_ms: i64,
+    now_ms: i64,
+    policy: BotChoiceAutoExpire,
+) -> bool {
+    let Some(ttl_ms) = policy.ttl_ms() else {
+        return false;
+    };
+    now_ms.saturating_sub(created_at_ms) >= ttl_ms
+}
+
+pub(in crate::owner) fn format_bot_choice_expired_reason(
+    policy: BotChoiceAutoExpire,
+) -> Option<String> {
+    policy.ttl_ms()?;
+    Some(format!("Expired after {}", policy.label()))
+}
+
+pub(in crate::owner) fn next_bot_choice_expiry_delay(
+    open_choices: &[BotOpenChoice],
+    now_ms: i64,
+    policy: BotChoiceAutoExpire,
+) -> Option<std::time::Duration> {
+    let ttl_ms = policy.ttl_ms()?;
+    let earliest_remaining_ms = open_choices
+        .iter()
+        .filter(|item| item.choices.is_open())
+        .map(|item| item.at.saturating_add(ttl_ms).saturating_sub(now_ms))
+        .min()?;
+    let clamped_ms = earliest_remaining_ms.max(0) as u64;
+    Some(
+        std::time::Duration::from_millis(clamped_ms)
+            .clamp(BOT_CHOICE_EXPIRY_MIN_SLEEP, BOT_CHOICE_EXPIRY_MAX_SLEEP),
+    )
+}
+
+impl Owner {
+    pub(in crate::owner) async fn bot_choice_auto_expire_policy(
+        &self,
+    ) -> Result<BotChoiceAutoExpire, String> {
+        self.configuration
+            .runtime_policy()
+            .await
+            .map(|snapshot| snapshot.policy.bot_choice_auto_expire)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::owner) async fn sweep_expired_bot_choices_for_session(
+        &self,
+        session: &str,
+    ) -> Result<usize, String> {
+        let now_ms = i64::try_from(now()).map_err(|_| "agent_clock_invalid".to_owned())?;
+        self.sweep_expired_bot_choices_at(session, now_ms).await
+    }
+
+    pub(in crate::owner) async fn sweep_expired_bot_choices_at(
+        &self,
+        session: &str,
+        now_ms: i64,
+    ) -> Result<usize, String> {
+        if !self.settings.bot || self.store.checkpoint_execution().is_some() {
+            return Ok(0);
+        }
+        let policy = self.bot_choice_auto_expire_policy().await?;
+        if policy.ttl_ms().is_none() {
+            return Ok(0);
+        }
+        let open = self
+            .bot
+            .open_choices(session)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !open
+            .iter()
+            .any(|item| item.choices.is_open() && is_bot_choice_expired(item.at, now_ms, policy))
+        {
+            return Ok(0);
+        }
+        let writer = self
+            .store
+            .data_writer()
+            .map_err(|error| error.to_string())?;
+        self.bot
+            .sweep_expired_choices_for_session(writer, session, policy, now_ms)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::owner) async fn open_bot_choices(
+        &self,
+        session: &str,
+    ) -> Result<Vec<BotOpenChoice>, String> {
+        let _ = self.sweep_expired_bot_choices_for_session(session).await?;
+        self.bot
+            .open_choices(session)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(in crate::owner) fn start_bot_choice_expiry(self: &Arc<Self>) {
+        if !self.settings.bot {
+            return;
+        }
+        let owner = self.clone();
+        self.background(move |stop| async move {
+            let mut policy_changes = owner.configuration.subscribe_runtime_policy();
+            let mut bot_changes = owner.bot_changes();
+            let mut previous_error: Option<String> = None;
+            loop {
+                policy_changes.borrow_and_update();
+                bot_changes.borrow_and_update();
+                if stop.is_cancelled() {
+                    return;
+                }
+                let Some(producer) = owner.producer().await else {
+                    return;
+                };
+                let pass = async {
+                    let policy = owner.bot_choice_auto_expire_policy().await?;
+                    if policy.ttl_ms().is_none() {
+                        return Ok::<Option<std::time::Duration>, String>(None);
+                    }
+                    owner.bot.load().await.map_err(|error| error.to_string())?;
+                    let Some(session) = owner.bot.session() else {
+                        return Ok(None);
+                    };
+                    let now_ms =
+                        i64::try_from(now()).map_err(|_| "agent_clock_invalid".to_owned())?;
+                    let _ = owner.sweep_expired_bot_choices_at(&session, now_ms).await?;
+                    let remaining = owner
+                        .bot
+                        .open_choices(&session)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(next_bot_choice_expiry_delay(&remaining, now_ms, policy))
+                }
+                .await;
+                drop(producer);
+                let next_sleep = match pass {
+                    Ok(delay) => {
+                        previous_error = None;
+                        delay
+                    }
+                    Err(error) => {
+                        if previous_error.as_ref() != Some(&error) && !stop.is_cancelled() {
+                            tracing::warn!(
+                                stage = "bot_choice_expiry",
+                                cause = %error,
+                                "Bot choice auto-expiry sweep failed"
+                            );
+                        }
+                        previous_error = Some(error);
+                        Some(BOT_CHOICE_EXPIRY_ERROR_RETRY)
+                    }
+                };
+                match next_sleep {
+                    Some(delay) => {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            () = tokio::time::sleep(delay) => {},
+                            result = policy_changes.changed() => if result.is_err() { return; },
+                            result = bot_changes.changed() => if result.is_err() { return; },
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            result = policy_changes.changed() => if result.is_err() { return; },
+                            result = bot_changes.changed() => if result.is_err() { return; },
+                        }
+                    }
+                }
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1991,5 +2229,85 @@ mod tests {
             turn_id: Some("turn-1".into()),
         };
         assert_eq!(preview_message(&choice_only), "Deploy to production?");
+    }
+
+    #[test]
+    fn bot_choice_expiry_boundary_clock_and_next_delay() {
+        let ttl_24h = BotChoiceAutoExpire::After24h.ttl_ms().unwrap();
+        let ttl_3d = BotChoiceAutoExpire::After3d.ttl_ms().unwrap();
+        let ttl_7d = BotChoiceAutoExpire::After7d.ttl_ms().unwrap();
+        assert_eq!(ttl_24h, 24 * 60 * 60 * 1_000);
+        assert_eq!(ttl_3d, 3 * 24 * 60 * 60 * 1_000);
+        assert_eq!(ttl_7d, 7 * 24 * 60 * 60 * 1_000);
+        assert_eq!(BotChoiceAutoExpire::Off.ttl_ms(), None);
+
+        let created = 1_700_000_000_000i64;
+        assert!(!is_bot_choice_expired(
+            created,
+            created + ttl_7d * 10,
+            BotChoiceAutoExpire::Off
+        ));
+        assert!(!is_bot_choice_expired(
+            created,
+            created - 60_000,
+            BotChoiceAutoExpire::After24h
+        ));
+        assert!(!is_bot_choice_expired(
+            created,
+            created + ttl_24h - 1,
+            BotChoiceAutoExpire::After24h
+        ));
+        assert!(is_bot_choice_expired(
+            created,
+            created + ttl_24h,
+            BotChoiceAutoExpire::After24h
+        ));
+
+        let prompt = validate_and_normalize_choice(&sample_choice_input())
+            .unwrap()
+            .into_prompt(1);
+        let open = vec![
+            BotOpenChoice {
+                sequence: 1,
+                turn_id: Some("t1".into()),
+                at: created,
+                choices: prompt.clone(),
+            },
+            BotOpenChoice {
+                sequence: 2,
+                turn_id: Some("t2".into()),
+                at: created + 3_600_000,
+                choices: prompt,
+            },
+        ];
+
+        assert_eq!(
+            next_bot_choice_expiry_delay(&open, created, BotChoiceAutoExpire::Off),
+            None
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(&[], created, BotChoiceAutoExpire::After24h),
+            None
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(&open, created, BotChoiceAutoExpire::After24h),
+            Some(BOT_CHOICE_EXPIRY_MAX_SLEEP)
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(
+                &open,
+                created + ttl_24h - 300_000,
+                BotChoiceAutoExpire::After24h
+            ),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(
+            next_bot_choice_expiry_delay(
+                &open,
+                created + ttl_24h + 10_000,
+                BotChoiceAutoExpire::After24h
+            ),
+            Some(BOT_CHOICE_EXPIRY_MIN_SLEEP)
+        );
     }
 }

@@ -138,6 +138,7 @@ pub struct BotChoiceOption {
 pub enum BotChoiceDismissActor {
     Bot,
     User,
+    System,
 }
 
 /// Durable terminal record on a `BotChoicePrompt` (user decision or dismissal).
