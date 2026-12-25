@@ -100,17 +100,19 @@ export function bindStageShortcuts(
 ) {
   effect(() => {
     const bindings: (() => void)[] = [];
-    bindings.push(
-      keymap.bind(
-        'ctrl+`',
-        () => {
-          if (options?.active && !options.active()) return;
-          const sid = options?.sessionId ? options.sessionId() : null;
-          resources.toggleTerminal(sid);
-        },
-        { when: 'always', overFocused: true },
-      ),
-    );
+    if (platform.os !== 'web') {
+      bindings.push(
+        keymap.bind(
+          'ctrl+`',
+          () => {
+            if (options?.active && !options.active()) return;
+            const sid = options?.sessionId ? options.sessionId() : null;
+            resources.toggleTerminal(sid);
+          },
+          { when: 'always', overFocused: true },
+        ),
+      );
+    }
     if (runtime) {
       for (const item of runtime.stages()) {
         if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
@@ -1043,7 +1045,9 @@ export function ResourcePane(props: {
               finished={resources.finishedAgentTerminals()}
               open={resources.showTerminal}
               openShellInDir={
-                sessionId !== null ? (cwd) => resources.openShellInDir(sessionId, cwd) : undefined
+                sessionId !== null && platform.os !== 'web'
+                  ? (cwd) => resources.openShellInDir(sessionId, cwd)
+                  : undefined
               }
             />
           </If>

@@ -348,7 +348,9 @@ export function StageLaunchpad(props: {
             },
           ]
         : [];
-    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace);
+    const declared = filterLaunchpadStages(props.runtime?.stages() ?? [], allowWorkspace, {
+      allowInteractiveTerminal: platform.os !== 'web',
+    });
     if (declared.length > 0) {
       return [
         ...quickTerminalCards,
