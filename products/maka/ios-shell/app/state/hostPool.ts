@@ -18,6 +18,7 @@
  */
 
 import { createUsageHosts } from './usageHosts';
+import { isPendingDeepLink } from './pendingDeepLink';
 import {
   batch,
   computed,
@@ -101,6 +102,9 @@ export function openNotification(target: { rootId: string; sessionId: string; bi
 
 export const currentDeepLink = () => deepLinkRequest();
 export const clearDeepLink = () => deepLinkRequest.set(null);
+export function clearPendingDeepLink() {
+  if (isPendingDeepLink(currentDeepLink())) clearDeepLink();
+}
 
 // Inline notices & transient feedback toast.
 const toastMessage = signal<string | null>(null);
@@ -419,7 +423,7 @@ export function handleIncomingUrl(url: string) {
     deepLinkRequest.set(link);
     return;
   }
-  if (currentDeepLink()?.target === 'session') clearDeepLink();
+  clearPendingDeepLink();
   const trimmed = url.trim();
   if (trimmed.startsWith('maka://room-invite/')) {
     deepLinkRequest.set({ target: 'roomInvite', uri: trimmed });

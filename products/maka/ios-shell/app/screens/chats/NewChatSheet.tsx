@@ -18,6 +18,7 @@
  */
 
 import {
+  batch,
   cleanup,
   computed,
   effect,
@@ -245,19 +246,33 @@ export function NewChatSheet(props: {
         subtitle: session.appliedRole?.name ?? undefined,
       })),
   ]);
+  const clearForm = () => {
+    batch(() => {
+      submission.set(null);
+      initialRootId = '';
+      targetRootId.set('');
+      createdRoom.set(null);
+      title.set('');
+      modeIndex.set(0);
+      advanced.set(false);
+      workspaces.set([]);
+      selectedWorkspaceId.set('');
+      roles.set([]);
+      selectedRoleSlug.set('');
+      memberIds.set([]);
+      readyGeneration.set(null);
+      loadingWorkspaces.set(false);
+      loadingRoles.set(false);
+      error.set(null);
+    });
+  };
   const reset = () => {
-    submission.set(null);
-    initialRootId = '';
-    targetRootId.set('');
-    createdRoom.set(null);
-    title.set('');
-    modeIndex.set(0);
-    advanced.set(false);
-    selectedRoleSlug.set('');
-    readyGeneration.set(null);
-    error.set(null);
+    clearForm();
     props.onClose();
   };
+  effect(() => {
+    if (!props.open) untracked(clearForm);
+  });
   const dirty = () =>
     targetRootId() !== initialRootId ||
     !!title().trim() ||
