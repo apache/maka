@@ -54,9 +54,8 @@ import {
   type Subject,
 } from './permissionSettingsState';
 import {
-  createAutoCopyAppPathStore,
-  createPathCopyController,
-  maybeAutoCopyAppPath,
+  AUTO_COPY_APP_PATH_STORAGE_KEY,
+  parseAutoCopyAppPathPreference,
   permissionBundlePath,
 } from './systemPermissionsCore';
 
@@ -143,28 +142,71 @@ export function SystemPermissionSettings({
     );
   }
   const copiedSubject = signal<Subject | null>(null);
-  const pathCopy = createPathCopyController<Subject>({
-    writeText: writeClipboardText,
-    onCopiedChange: copiedSubject.set,
-    onError: reportClipboardError,
-  });
-  cleanup(pathCopy.dispose);
-
   const autoCopyAppPath = signal(false);
   const autoCopyError = signal('');
-  const autoCopyStore = createAutoCopyAppPathStore({
-    storage: Storage,
-    onChange: (enabled) => {
-      autoCopyAppPath.set(enabled);
-      autoCopyError.set('');
-    },
-    onError: (reason) => {
-      console.warn('Could not persist auto-copy app path preference', reason);
-      autoCopyError.set(String(reason));
-    },
+  let alive = true;
+  let copyGeneration = 0;
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoCopyDirty = false;
+  let autoCopySaving: Promise<void> = Promise.resolve();
+
+  const clearCopyReset = () => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+  };
+  cleanup(() => {
+    alive = false;
+    copyGeneration++;
+    clearCopyReset();
   });
-  cleanup(autoCopyStore.dispose);
-  void autoCopyStore.hydrate();
+
+  void Storage.getItem(AUTO_COPY_APP_PATH_STORAGE_KEY)
+    .then((raw) => {
+      if (!alive || autoCopyDirty) return;
+      autoCopyAppPath.set(parseAutoCopyAppPathPreference(raw));
+      autoCopyError.set('');
+    })
+    .catch((reason) => {
+      if (!alive || autoCopyDirty) return;
+      console.warn('Could not read auto-copy app path preference', reason);
+      autoCopyError.set(String(reason));
+    });
+
+  const setAutoCopyAppPath = (next: boolean) => {
+    autoCopyDirty = true;
+    autoCopyAppPath.set(next);
+    autoCopyError.set('');
+    autoCopySaving = autoCopySaving
+      .then(() => Storage.setItem(AUTO_COPY_APP_PATH_STORAGE_KEY, next ? 'true' : 'false'))
+      .catch((reason) => {
+        if (!alive) return;
+        console.warn('Could not persist auto-copy app path preference', reason);
+        autoCopyError.set(String(reason));
+      });
+  };
+
+  const copyBundlePath = async (subject: Subject, path: string | null) => {
+    if (!alive || !path) return;
+    const token = ++copyGeneration;
+    try {
+      await writeClipboardText(path);
+      if (!alive || token !== copyGeneration) return;
+      clearCopyReset();
+      copiedSubject.set(subject);
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        if (alive && token === copyGeneration) copiedSubject.set(null);
+      }, 1500);
+    } catch (reason) {
+      if (alive && token === copyGeneration) {
+        clearCopyReset();
+        copiedSubject.set(null);
+        reportClipboardError(reason);
+      }
+    }
+  };
 
   const desktop = () => {
     const d = owner.desktop();
@@ -179,12 +221,9 @@ export function SystemPermissionSettings({
   );
   const hasCopyablePath = computed(() => Boolean(desktopBundlePath() || hostBundlePath()));
   const maybeAutoCopy = (subject: Subject) => {
-    void maybeAutoCopyAppPath({
-      enabled: autoCopyAppPath(),
-      subject,
-      path: subject === 'desktop' ? desktopBundlePath() : hostBundlePath(),
-      copyPath: pathCopy,
-    });
+    if (!autoCopyAppPath()) return;
+    const path = subject === 'desktop' ? desktopBundlePath() : hostBundlePath();
+    if (path) void copyBundlePath(subject, path);
   };
   const autoCopySwitch = () => (
     <SettingsSwitch
@@ -196,7 +235,7 @@ export function SystemPermissionSettings({
         </If>
       }
       checked={autoCopyAppPath()}
-      onPress={() => void autoCopyStore.setEnabled(!autoCopyAppPath())}
+      onPress={() => setAutoCopyAppPath(!autoCopyAppPath())}
     />
   );
   const row = (subject: Subject, grant: Exclude<Grant, 'notifications'>, purpose: MessageKey) => {
@@ -335,7 +374,7 @@ export function SystemPermissionSettings({
         ' · ' +
         tr(sectionTitle)
       }
-      onPress={() => void pathCopy.copy(subject, path())}
+      onPress={() => void copyBundlePath(subject, path())}
     />
   );
   const finder = (subject: Subject) => (
