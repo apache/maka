@@ -8288,10 +8288,8 @@ export function Conversation(props: ConversationProps) {
   };
   const turnHasSummaryRow = (key: string) => displayEntry(`turn/${key}`)?.kind === 'summary';
   const inlineSections = (rowId: string) => {
-    if (!leftTurnRail() || props.compact || turnToc.mode().kind === 'docked') return false;
     const key = entryTurn(rowId);
-    if (!key || (railShown() && navigationItems().some((item) => item.turnKey === key)))
-      return false;
+    if (!key || !turnHasInlineSections(key)) return false;
     if (sections.items(key)[0]?.rowKey !== rowId) return false;
     return !turnHasSummaryRow(key);
   };
@@ -8547,15 +8545,16 @@ export function Conversation(props: ConversationProps) {
                   animateDisclosure();
                   turnState(initial.turnKey).expanded.set(open);
                 }}
-                toc={
+                toc={({ iconOnly }) => (
                   <If when={turnHasInlineSections(initial.turnKey)}>
                     <InlineSections
                       turnKey={() => initial.turnKey}
                       sections={sections}
                       align="end"
+                      iconOnly={iconOnly}
                     />
                   </If>
-                }
+                )}
               />
             );
           }
@@ -9069,7 +9068,13 @@ export function Conversation(props: ConversationProps) {
               <NewDivider />
             </If>
             <If when={inlineSections(rowId)}>
-              <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} align="end" />
+              <View
+                style={
+                  platform.idiom === 'terminal' ? undefined : { marginRight: -8, marginBottom: 4 }
+                }
+              >
+                <InlineSections turnKey={() => entryTurn(rowId)!} sections={sections} align="end" />
+              </View>
             </If>
             {body}
           </View>

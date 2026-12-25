@@ -98,14 +98,13 @@ export function chatMarkdownStyles(options: {
   return {
     root: { ...reading, color },
     paragraph: reading,
-    strong: { fontWeight: fontWeights.semibold, color },
     heading: {
       ...headingStyle(fontSizes.title, 24, 22, -0.2, 2),
       fontWeight: fontWeights.semibold,
       color,
     },
     heading1: headingStyle(fontSizes.heading, 28, 26, -0.35, 2),
-    heading2: headingStyle(17, 25, 23, -0.25, 2),
+    heading2: headingStyle(fontSizes.title, 24, 22, -0.2, 2),
     heading3: headingStyle(fontSizes.subtitle, 23, 21, -0.15, 2),
     heading4: headingStyle(fontSizes.body, 22, 20, -0.1, 1),
     heading5: headingStyle(fontSizes.body, 22, 20, -0.1, 1),

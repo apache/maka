@@ -1564,7 +1564,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   <ContextMenu
                     offset={8}
                     margin={8}
-                    {...dropdownMotionProps('bottom', 'start')}
+                    {...dropdownMotionProps('top', 'end')}
                     popupStyle={floatingStyle()}
                     trigger={primaryButton()}
                   >
@@ -1832,8 +1832,8 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
                 alignItems: 'center',
               }
             : {
-                height: 19,
-                paddingHorizontal: 6,
+                height: isTouchIdiom() ? 32 : 19,
+                paddingHorizontal: isTouchIdiom() ? 10 : 6,
                 borderRadius: radius(5),
                 borderWidth: lineWidth(),
                 borderColor: C.lineSoft,
@@ -1851,7 +1851,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
         <Text
           style={{
             fontSize: terminal ? inputTextStyle.fontSize : fontSizes.caption,
-            lineHeight: terminal ? inputTextStyle.lineHeight : 14,
+            lineHeight: terminal ? inputTextStyle.lineHeight : isTouchIdiom() ? 18 : 14,
             fontWeight: fontWeights.medium,
             ...(terminal ? {} : { letterSpacing: 0.2 }),
             color: terminal ? C.secondary : C.muted,

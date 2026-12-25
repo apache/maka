@@ -40,10 +40,13 @@ import {
   Button,
   C,
   captionTextStyle,
+  compact,
   dropdownMotionProps,
   floatingStyle,
+  isTouchIdiom,
   quietActiveStyle,
   quietHoverStyle,
+  textTooltip,
   tooltipMotionProps,
   quietFocusStyle,
   radius,
@@ -312,12 +315,25 @@ export function InlineSections(props: {
   turnKey(): string;
   sections: TurnSections;
   align?: 'start' | 'end';
+  iconOnly?: boolean | (() => boolean);
 }) {
   const open = signal(false);
   const terminal = platform.idiom === 'terminal';
+  const touch = isTouchIdiom();
   const align = props.align ?? 'start';
+  const showIconOnly = () =>
+    !terminal &&
+    (compact() ||
+      (typeof props.iconOnly === 'function' ? props.iconOnly() : Boolean(props.iconOnly)));
+  const buttonHeight = touch ? 34 : 24;
   return (
-    <View style={{ alignItems: align === 'end' ? 'flex-end' : 'flex-start', flexShrink: 0 }}>
+    <View
+      style={{
+        alignItems: align === 'end' ? 'flex-end' : 'flex-start',
+        flexShrink: showIconOnly() ? 0 : 1,
+        minWidth: 0,
+      }}
+    >
       <Popover
         open={open()}
         onOpenChange={({ open: next }) => open.set(next)}
@@ -331,34 +347,51 @@ export function InlineSections(props: {
         trigger={
           <Button
             accessibilityLabel={tr('Table of contents')}
+            tooltip={showIconOnly() ? textTooltip(() => tr('Table of contents')) : undefined}
             selected={open()}
             style={
               terminal
                 ? { padding: 8 }
-                : {
-                    height: 24,
-                    paddingHorizontal: 8,
-                    borderRadius: radius(6),
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 4,
-                  }
+                : showIconOnly()
+                  ? {
+                      width: buttonHeight,
+                      height: buttonHeight,
+                      borderRadius: radius(6),
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }
+                  : {
+                      height: buttonHeight,
+                      paddingHorizontal: touch ? 10 : 8,
+                      borderRadius: radius(6),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      maxWidth: '100%',
+                    }
             }
             hoverStyle={terminal ? undefined : quietHoverStyle()}
             activeStyle={terminal ? undefined : quietActiveStyle()}
             focusVisibleStyle={terminal ? undefined : quietFocusStyle()}
           >
             <If when={!terminal}>
-              <Icon name="inspector" size={12} color={open() ? C.text : C.muted} />
+              <Icon name="inspector" size={touch ? 14 : 12} color={open() ? C.text : C.muted} />
             </If>
-            <Text
-              style={{
-                ...captionTextStyle,
-                color: terminal ? C.accentText : open() ? C.text : C.muted,
-              }}
-            >
-              {tr('Table of contents')}
-            </Text>
+            <If when={!showIconOnly()}>
+              <Text
+                style={[
+                  {
+                    ...captionTextStyle,
+                    color: terminal ? C.accentText : open() ? C.text : C.muted,
+                    flexShrink: 1,
+                    minWidth: 0,
+                  },
+                  { numberOfLines: 1, textOverflow: 'ellipsis' },
+                ]}
+              >
+                {tr('Table of contents')}
+              </Text>
+            </If>
           </Button>
         }
       >
