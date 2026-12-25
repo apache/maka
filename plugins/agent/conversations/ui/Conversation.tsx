@@ -97,7 +97,7 @@ import {
   View,
 } from 'nsh';
 import type { JSX, ListRef, ReadonlyListSource, ViewRef } from 'nsh';
-import { MenuItem, TextView } from 'nsh/base';
+import { MenuItem, Presence, TextView } from 'nsh/base';
 import { immutableAsset } from '../../../../products/maka/workbench/app/immutableAsset';
 import {
   buildTurnWindowBounds,
@@ -161,6 +161,8 @@ import {
   ViewSegmentGroup,
   captionTextStyle,
   controlStyle,
+  inspectorLayoutTransition,
+  inspectorPanelMotionProps,
   toolbarControlStyle,
   type BrowserHeader,
   fontWeights,
@@ -507,6 +509,7 @@ export type ConversationHandle = Omit<
   'attachments' | 'modelDetails' | 'permissions' | 'projectMcp' | 'completion' | 'checklist'
 > & {
   inspectorInset(): number;
+  inspectorSideBySide(): boolean;
   attachments: AttachmentDraft;
   sendExternalPrompt(
     input: string | { text?: string; quotes?: QuoteRef[] },
@@ -6032,6 +6035,7 @@ export function Conversation(props: ConversationProps) {
   const STREAMING_EXTRACT_DEBOUNCE_MS = 1200;
   const SCAN_PUBLISH_THROTTLE_MS = 250;
   const inspectorOpen = signal(false);
+  const inspectorMounted = signal(false);
   const assetsFocusTick = signal(0);
   const olderScanComplete = signal(false);
   const assetsScanError = createText();
@@ -6502,22 +6506,28 @@ export function Conversation(props: ConversationProps) {
     }, fullReset);
   };
 
+  const clearInspectorAssetIndex = () => {
+    clearStreamingFlushTimer();
+    deferredStreamingRows.clear();
+    indexedRowCoverage.clear();
+    workerReportsByTurn.clear();
+    turnFallbackPositions.clear();
+    botTurnReportState.clear();
+    assetIndex.clear();
+    assetSourceOrder.clear();
+    nextAssetSourceOrder = 0;
+    indexedHistoryRef = null;
+    indexedBotView = null;
+    indexedWorkspace = undefined;
+    assetsScanError.set('');
+    inspectorLinks.set([]);
+  };
+
   effect(() => {
     if (!inspectorOpen()) {
       clearStreamingFlushTimer();
       deferredStreamingRows.clear();
-      indexedRowCoverage.clear();
-      workerReportsByTurn.clear();
-      turnFallbackPositions.clear();
-      botTurnReportState.clear();
-      assetIndex.clear();
-      assetSourceOrder.clear();
-      nextAssetSourceOrder = 0;
-      indexedHistoryRef = null;
-      indexedBotView = null;
-      indexedWorkspace = undefined;
-      assetsScanError.set('');
-      inspectorLinks.set([]);
+      if (!untracked(inspectorMounted)) clearInspectorAssetIndex();
       return;
     }
     const known = historyRows();
@@ -7470,6 +7480,7 @@ export function Conversation(props: ConversationProps) {
     jumpToBotChoice,
     inspectorInset: () =>
       inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
+    inspectorSideBySide: () => inspectorSideBySide(),
     sessionId,
     prediction,
     title: () => (title() === null ? null : title() || tr('Untitled conversation')),
@@ -9034,6 +9045,39 @@ export function Conversation(props: ConversationProps) {
       stage: props.stage?.(),
     }),
   );
+  let inspectorSlot: ViewRef | undefined;
+  const inspectorShown = () =>
+    inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal';
+  const inspectorDocked = () => inspectorShown() && inspectorSideBySide();
+  const inspectorMotion = computed(() =>
+    inspectorPanelMotionProps(inspectorSideBySide() ? 'docked' : 'floating'),
+  );
+  let lastInspectorLayout = untracked(() => ({
+    docked: inspectorDocked(),
+    sideBySide: inspectorSideBySide(),
+    empty: ownHandle.empty(),
+  }));
+  effect(() => {
+    const next = {
+      docked: inspectorDocked(),
+      sideBySide: inspectorSideBySide(),
+      empty: ownHandle.empty(),
+    };
+    const prev = lastInspectorLayout;
+    lastInspectorLayout = next;
+    if (inspectorShown()) inspectorMounted.set(true);
+    if (
+      prev.docked === next.docked ||
+      prev.sideBySide !== next.sideBySide ||
+      prev.empty !== next.empty ||
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !untracked(props.visible)
+    ) {
+      return;
+    }
+    inspectorSlot?.animateLayout(inspectorLayoutTransition(next.docked));
+  });
   return (
     <View
       onFocusIn={() => focused.set(true)}
@@ -9247,10 +9291,7 @@ export function Conversation(props: ConversationProps) {
           display: ownHandle.empty() ? 'none' : 'flex',
           flex: 1,
           flexDirection:
-            (selectedTrajectory() !== null && trajectorySideBySide()) ||
-            (inspectorOpen() && inspectorSideBySide())
-              ? 'row'
-              : 'column',
+            selectedTrajectory() !== null && !trajectorySideBySide() ? 'column' : 'row',
           minHeight: 0,
           width: '100%',
         }}
@@ -9629,39 +9670,64 @@ export function Conversation(props: ConversationProps) {
             );
           }}
         </Each>
-        <If
-          when={
-            inspectorOpen() &&
-            !inspectorSideBySide() &&
-            !ownHandle.empty() &&
-            platform.idiom !== 'terminal'
-          }
-        >
+        <If when={inspectorShown() && !inspectorSideBySide()}>
           <View
             accessibilityElementsHidden
             onPress={() => inspectorOpen.set(false)}
             style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
           />
         </If>
-        <If when={inspectorOpen() && !ownHandle.empty() && platform.idiom !== 'terminal'}>
+        <If when={platform.idiom !== 'terminal'}>
           <View
+            ref={(node) => {
+              inspectorSlot = node;
+            }}
+            disabled={!inspectorShown()}
+            accessibilityElementsHidden={!inspectorShown()}
             style={
               inspectorSideBySide()
-                ? { width: inspectorWidth, flexShrink: 0, minHeight: 0 }
+                ? [
+                    {
+                      position: 'relative',
+                      width: inspectorDocked() ? inspectorWidth : 0,
+                      flexShrink: 0,
+                      minHeight: 0,
+                      overflow: 'hidden',
+                    },
+                    { pointerEvents: inspectorDocked() ? 'box-none' : 'none' },
+                  ]
                 : [
                     { position: 'absolute', top: 0, bottom: 0, right: 0 },
-                    { pointerEvents: 'box-none' },
+                    { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
                   ]
             }
           >
-            <View
+            <Presence
+              when={inspectorShown()}
+              onClose={() => {
+                inspectorMounted.set(false);
+                if (!untracked(inspectorOpen)) clearInspectorAssetIndex();
+              }}
+              class={inspectorMotion().class}
+              startingClass={inspectorMotion().startingClass}
+              endingClass={inspectorMotion().endingClass}
               style={
                 inspectorSideBySide()
                   ? [
-                      { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
-                      { pointerEvents: 'box-none' },
+                      {
+                        position: 'absolute',
+                        top: 0,
+                        bottom: 0,
+                        left: 0,
+                        width: inspectorWidth,
+                        minHeight: 0,
+                      },
+                      { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
                     ]
-                  : [{ flex: 1, minHeight: 0 }, { pointerEvents: 'box-none' }]
+                  : [
+                      { flex: 1, minHeight: 0 },
+                      { pointerEvents: inspectorShown() ? 'box-none' : 'none' },
+                    ]
               }
             >
               <SessionInspector
@@ -9689,7 +9755,7 @@ export function Conversation(props: ConversationProps) {
                 openLaunchpad={isBotHeader() ? undefined : props.openLaunchpad}
                 openPullRequest={isBotHeader() ? undefined : props.openPullRequest}
               />
-            </View>
+            </Presence>
           </View>
         </If>
       </View>

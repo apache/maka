@@ -37,6 +37,7 @@ import {
   type InputRef,
   type JSX,
   type ScrollRef,
+  type ViewRef,
 } from 'nsh';
 import { Checkbox, Menu, MenuItem, Presence } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
@@ -89,6 +90,8 @@ import {
   dropdownMotionProps,
   floatingStyle,
   Header,
+  inspectorLayoutTransition,
+  inspectorPanelMotionProps,
   inputBorderRadius,
   inputTextStyle,
   isTouchIdiom,
@@ -2811,6 +2814,40 @@ export function RoomTimeline(props: {
     </>
   );
 
+  const ROOM_INSPECTOR_WIDTH = 264;
+  const roomInspectorMotion = inspectorPanelMotionProps('docked');
+  const inspectorEntryAnimated = signal(false);
+  const setInspectorOpen = (next: boolean) => {
+    inspectorEntryAnimated.set(true);
+    inspectorOpen.set(next);
+  };
+  let inspectorSlot: ViewRef | undefined;
+  let lastInspectorLayout = untracked(() => ({
+    dockable: canDockInspector() && !pluginSpaceActive(),
+    shown: showInspector(),
+  }));
+  effect(() => {
+    const next = {
+      dockable: canDockInspector() && !pluginSpaceActive(),
+      shown: showInspector(),
+    };
+    const prev = lastInspectorLayout;
+    lastInspectorLayout = next;
+    if (prev.dockable !== next.dockable) {
+      inspectorEntryAnimated.set(false);
+      return;
+    }
+    if (
+      prev.shown === next.shown ||
+      platform.idiom === 'terminal' ||
+      reduceMotion() ||
+      !untracked(props.visible)
+    ) {
+      return;
+    }
+    inspectorSlot?.animateLayout(inspectorLayoutTransition(next.shown));
+  });
+
   return (
     <View
       onFocusIn={() => focused.set(true)}
@@ -2839,14 +2876,14 @@ export function RoomTimeline(props: {
               inspectorOpen={showInspector}
               onToggleInspector={
                 canDockInspector() && !pluginSpaceActive()
-                  ? () => inspectorOpen.set(!inspectorOpen())
+                  ? () => setInspectorOpen(!inspectorOpen())
                   : undefined
               }
               onOpenConnection={
                 canDockInspector() && !pluginSpaceActive()
                   ? () => {
                       inspectorTab.set('connection');
-                      inspectorOpen.set(true);
+                      setInspectorOpen(true);
                     }
                   : undefined
               }
@@ -2875,7 +2912,7 @@ export function RoomTimeline(props: {
         style={{
           flex: 1,
           minHeight: 0,
-          flexDirection: pluginSpaceActive() || showInspector() ? 'row' : 'column',
+          flexDirection: 'row',
         }}
       >
         <If when={pluginSpaceActive()}>
@@ -3417,26 +3454,64 @@ export function RoomTimeline(props: {
           />
         </View>
 
-        <If when={showInspector()}>
-          <RoomInspectorPane
-            guest={Boolean(guest)}
-            hostName={guest?.hostName}
-            link={guest ? guestLink : undefined}
-            reconnecting={() =>
-              Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
-            }
-            tab={inspectorTab}
-            onSelectTab={(next) => inspectorTab.set(next)}
-            sessionId={props.sessionId}
-            members={members}
-            pinned={pinnedMessages}
-            inspecting={() => props.inspecting?.() ?? null}
-            name={name}
-            onOpenAgent={openAgent}
-            onOpenMembers={() => membersOpen.set(true)}
-            onJump={(id) => void focusMessage(id)}
-            onUnpin={(id) => togglePin(id, false)}
-          />
+        <If when={platform.idiom !== 'terminal'}>
+          <View
+            ref={(node) => {
+              inspectorSlot = node;
+            }}
+            disabled={!showInspector()}
+            accessibilityElementsHidden={!showInspector()}
+            style={[
+              {
+                position: 'relative',
+                width: showInspector() ? ROOM_INSPECTOR_WIDTH : 0,
+                flexShrink: 0,
+                minHeight: 0,
+                overflow: 'hidden',
+              },
+              { pointerEvents: showInspector() ? 'auto' : 'none' },
+            ]}
+          >
+            <Presence
+              when={showInspector()}
+              class={roomInspectorMotion.class}
+              startingClass={
+                inspectorEntryAnimated() ? roomInspectorMotion.startingClass : undefined
+              }
+              endingClass={roomInspectorMotion.endingClass}
+              style={[
+                {
+                  position: 'absolute',
+                  top: 0,
+                  bottom: 0,
+                  left: 0,
+                  width: ROOM_INSPECTOR_WIDTH,
+                  flexDirection: 'row',
+                },
+                { pointerEvents: showInspector() ? 'auto' : 'none' },
+              ]}
+            >
+              <RoomInspectorPane
+                guest={Boolean(guest)}
+                hostName={guest?.hostName}
+                link={guest ? guestLink : undefined}
+                reconnecting={() =>
+                  Boolean(guest) && (streamBroken() || (connecting() && !guestLink()))
+                }
+                tab={inspectorTab}
+                onSelectTab={(next) => inspectorTab.set(next)}
+                sessionId={props.sessionId}
+                members={members}
+                pinned={pinnedMessages}
+                inspecting={() => props.inspecting?.() ?? null}
+                name={name}
+                onOpenAgent={openAgent}
+                onOpenMembers={() => membersOpen.set(true)}
+                onJump={(id) => void focusMessage(id)}
+                onUnpin={(id) => togglePin(id, false)}
+              />
+            </Presence>
+          </View>
         </If>
       </View>
 
