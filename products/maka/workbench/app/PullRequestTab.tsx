@@ -448,6 +448,7 @@ export function PullRequestTab(props: {
                     ...menuDetailTextStyle,
                     color: C.success,
                     fontWeight: fontWeights.medium,
+                    fontVariant: ['tabular-nums'],
                   }}
                 >
                   {`+${formatCount(detail()!.additions)}`}
@@ -457,6 +458,7 @@ export function PullRequestTab(props: {
                     ...menuDetailTextStyle,
                     color: C.danger,
                     fontWeight: fontWeights.medium,
+                    fontVariant: ['tabular-nums'],
                   }}
                 >
                   {`-${formatCount(detail()!.deletions)}`}

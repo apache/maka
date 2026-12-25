@@ -43,6 +43,7 @@ import {
   controlStyle,
   dialogElevation,
   fontSizes,
+  prettyTextClass,
   fontWeights,
   lineWidth,
   motion,
@@ -315,7 +316,9 @@ export function DialogHeader(props: {
         {props.trailing}
       </View>
       <If when={props.detail}>
-        <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
+        <Text class={prettyTextClass} style={{ ...textStyle, color: C.secondary }}>
+          {props.detail}
+        </Text>
       </If>
     </View>
   );
