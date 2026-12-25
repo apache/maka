@@ -33,6 +33,7 @@ mod agy;
 mod agy_acp;
 pub mod agy_front;
 mod attachments;
+mod candidates;
 pub(super) mod catalog;
 mod claude;
 mod codex;
@@ -54,6 +55,7 @@ pub(crate) use attachments::{
     MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
     remove_materialized_dir,
 };
+pub(crate) use candidates::acp_candidates;
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 

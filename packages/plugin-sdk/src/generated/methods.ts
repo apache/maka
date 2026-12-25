@@ -6088,6 +6088,11 @@ export interface ServiceMethods {
       input: Runtime.AgentExecutorsRead;
       output: Runtime.AgentExecutors;
     };
+    externalAcpCandidates: {
+      mode: 'query';
+      input: Runtime.AgentExternalAcpCandidatesRead;
+      output: Runtime.AgentExternalAcpCandidates;
+    };
     externalAgents: {
       mode: 'query';
       input: Runtime.AgentExternalAgentsRead;

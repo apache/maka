@@ -19,6 +19,7 @@
 
 import { batch, cleanup, signal } from 'nsh';
 import type {
+  AgentExternalAcpCandidate,
   AgentExternalAgents,
   AgentExternalRuntime,
   DeploymentRef,
@@ -76,6 +77,12 @@ export type CustomAcpRemoveState = {
   basis: Basis;
   id: string;
   name: string;
+};
+
+export type AcpDiscoveryState = {
+  loading: boolean;
+  candidates: AgentExternalAcpCandidate[];
+  error: string | null;
 };
 
 const RESERVED_RUNTIME_IDS = new Set(['antigravity', 'codex', 'claude']);
@@ -235,6 +242,8 @@ export function createExternalAgentSettings(
   } | null>(null);
   const editor = signal<CustomAcpEditorState | null>(null);
   const removeTarget = signal<CustomAcpRemoveState | null>(null);
+  const discovery = signal<AcpDiscoveryState>({ loading: false, candidates: [], error: null });
+  let discoveryRead = 0;
   const binding = signal<Binding>({ kind: 'current' });
   const readFailure = signal<string | null>(null);
   const reading = signal(false);
@@ -283,6 +292,10 @@ export function createExternalAgentSettings(
       },
     };
   };
+  const resetDiscovery = () => {
+    discoveryRead += 1;
+    discovery.set({ loading: false, candidates: [], error: null });
+  };
   const clearView = () => {
     view.set(view() + 1);
     const observed = configuration();
@@ -291,6 +304,7 @@ export function createExternalAgentSettings(
     editor.set(null);
     removeTarget.set(null);
     catalog.set(null);
+    resetDiscovery();
   };
   const invalidate = () => {
     read += 1;
@@ -588,6 +602,24 @@ export function createExternalAgentSettings(
       enabled,
     };
   };
+  const loadCandidates = async (reset: boolean) => {
+    const token = ++discoveryRead;
+    batch(() => {
+      discovery.set({
+        loading: true,
+        candidates: reset ? [] : discovery().candidates,
+        error: null,
+      });
+    });
+    try {
+      const result = await host.query('agent', 'externalAcpCandidates', {});
+      if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
+      discovery.set({ loading: false, candidates: result.candidates, error: null });
+    } catch (error) {
+      if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
+      discovery.set({ loading: false, candidates: [], error: errorMessage(error) });
+    }
+  };
   const openAddAcp = (request: ExternalAgentAction) => {
     if (!current(request) || disabled() || !basis()) return;
     view.set(view() + 1);
@@ -606,12 +638,14 @@ export function createExternalAgentSettings(
       acknowledged: false,
       error: null,
     });
+    void loadCandidates(true);
   };
   const openEditAcp = (request: ExternalAgentAction & { runtime: string }) => {
     const original = basis();
     if (!current(request) || disabled() || !original) return;
     const item = runtimes().find((r) => r.id === request.runtime && r.kind === 'acp');
     if (!item) return;
+    resetDiscovery();
     void (async () => {
       try {
         readFailure.set(null);
@@ -651,6 +685,23 @@ export function createExternalAgentSettings(
     view.set(view() + 1);
     editor.set(null);
     removeTarget.set(null);
+    resetDiscovery();
+  };
+  const refreshAcpDiscovery = (request: ExternalAgentAction) => {
+    if (!current(request) || disabled() || editor()?.mode !== 'add') return;
+    void loadCandidates(false);
+  };
+  const useAcpCandidate = (
+    request: ExternalAgentAction & { candidate: AgentExternalAcpCandidate },
+  ) => {
+    if (!current(request) || disabled() || editor()?.mode !== 'add') return;
+    const { name, executable, args } = request.candidate;
+    if (!name.trim() || !executable.trim()) return;
+    updateEditor({
+      name,
+      executable,
+      argsText: formatCommandArgs(args),
+    });
   };
   const keepEditorOnConflict = async (draft: CustomAcpEditorState, latest?: Basis) => {
     try {
@@ -915,6 +966,7 @@ export function createExternalAgentSettings(
     confirmation.set(null);
     editor.set(null);
     removeTarget.set(null);
+    resetDiscovery();
     view.set(view() + 1);
   };
   const reset = () => {
@@ -933,6 +985,7 @@ export function createExternalAgentSettings(
     confirmation,
     editor,
     removeTarget,
+    discovery,
     loading,
     checking,
     disabled,
@@ -947,6 +1000,8 @@ export function createExternalAgentSettings(
     openEditAcp,
     updateEditor,
     closeEditor,
+    refreshAcpDiscovery,
+    useAcpCandidate,
     saveAcp,
     requestRemoveAcp,
     cancelRemoveAcp,

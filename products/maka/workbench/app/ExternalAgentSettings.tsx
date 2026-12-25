@@ -266,6 +266,61 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
       <If when={!!draft().error}>
         <InlineCallout tone="danger" message={draft().error!} />
       </If>
+      <If when={draft().mode === 'add'}>
+        <SettingsSection
+          title={tr('Detected ACP agents')}
+          trailing={
+            <SettingsButton
+              label={tr('Refresh')}
+              tone="quiet"
+              disabled={owner.disabled() || owner.discovery().loading}
+              onPress={inputAction(owner.refreshAcpDiscovery, owner.action())}
+            />
+          }
+        >
+          <If when={owner.discovery().loading}>
+            <SettingsRow label={tr('Checking local ACP agents…')} tone="muted" />
+          </If>
+          <If when={!owner.discovery().loading && !!owner.discovery().error}>
+            <InlineCallout tone="danger" message={owner.discovery().error!} />
+          </If>
+          <If
+            when={
+              !owner.discovery().loading &&
+              !owner.discovery().error &&
+              owner.discovery().candidates.length === 0
+            }
+          >
+            <SettingsRow
+              label={tr('No local ACP agents detected. Enter the command manually.')}
+              tone="muted"
+            />
+          </If>
+          <Each
+            of={owner.discovery().candidates}
+            key={(candidate) => `${candidate.executable}\0${candidate.args.join('\0')}`}
+          >
+            {(candidate) => (
+              <SettingsRow
+                label={candidate().name}
+                description={[candidate().executable, ...candidate().args].join(' ')}
+                trailing={
+                  <SettingsButton
+                    label={tr('Use')}
+                    accessibilityLabel={tr('Use {name}', { name: candidate().name })}
+                    tone="quiet"
+                    disabled={owner.disabled()}
+                    onPress={inputAction(owner.useAcpCandidate, {
+                      ...owner.action(),
+                      candidate: candidate(),
+                    })}
+                  />
+                }
+              />
+            )}
+          </Each>
+        </SettingsSection>
+      </If>
       <SettingsSection title={tr('Agent command')}>
         <SettingsInput
           label={tr('Name')}
