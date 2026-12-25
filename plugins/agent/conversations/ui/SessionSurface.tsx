@@ -5367,6 +5367,7 @@ export function createConversationUi(
                     !automationsOpen() &&
                     overlay() === null &&
                     !reloading() &&
+                    !holdingPrevious() &&
                     (shell()?.visible() ?? false)
                   }
                   session={presentedComposerSession}
