@@ -24,14 +24,6 @@ export interface ClipboardEntry {
   dimensions?: string | null;
 }
 
-export interface CommunityRoomSpace {
-  id: string;
-  displayName: string;
-  description: string;
-  defaultCompanionSpaces: (string)[];
-  capabilities: (string)[];
-}
-
 export interface ComposerChange {
   value: string;
   count: number;
@@ -87,14 +79,6 @@ export interface ConnectRoot {
   clientInstance?: string | null;
 }
 
-/** Normalized USD-based exchange rates snapshot returned to the calculator UI. */
-export interface ExchangeRates {
-  base: string;
-  date: string;
-  fetchedAt: number;
-  rates: Record<string, number>;
-}
-
 /** One original source line, including its original line ending. */
 export interface FileLine {
   /** Byte offset in the verified UTF-8 source. */
@@ -116,25 +100,9 @@ export interface InstalledApplication {
   removable: boolean;
 }
 
-export interface Page {
-  repositories: (Repository)[];
-  more: boolean;
-}
-
 export interface Preview {
   id: string;
   preview: string;
-}
-
-export interface Repository {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-  version?: string | null;
-  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -499,12 +467,8 @@ export declare class ApplicationHost {
   builtinServerInvite(request: unknown): Promise<unknown>;
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
-  communityPlugins(query: string, page: number, locale: string): Promise<Page>;
-  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
   registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
   unregisterSpaceWebAssets(mountId: string): void;
-  communityPlugin(repo: string, locale: string): Promise<Repository>;
-  exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;
   applicationIcon(id: string): Promise<string>;
   startMenuApplications(): Promise<(StartMenuApplication)[]>;

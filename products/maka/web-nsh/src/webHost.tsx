@@ -1257,10 +1257,6 @@ class WebHostRuntime {
       requestSystemPermission: async () => {},
       openSystemPermissionSetup: () => {},
       revealPermissionApplication: () => {},
-      communityPlugins: async () => [],
-      communityPlugin: async () => {
-        throw new Error('Community plugin inspection is not supported in this client.');
-      },
       canManageHost: async () => false,
       setHostAdmin: async () => {
         throw new Error('Host administration unavailable on web');
