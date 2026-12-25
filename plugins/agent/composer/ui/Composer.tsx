@@ -1243,6 +1243,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                           };
                           props.attach({
                             focus: () => node.focus(),
+                            blur: () => {
+                              if (untracked(editorFocused)) node.blur();
+                            },
                             bindKey: (key, action, options) => node.bindKey(key, action, options),
                             insertReference: (token: string) =>
                               applyEditorInsert((text, currentSelection) =>

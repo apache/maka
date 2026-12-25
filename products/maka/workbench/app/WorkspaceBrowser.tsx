@@ -215,6 +215,8 @@ export type WorkspaceBrowserProps = {
   collapse(expectedSessionId: string | null): void;
   /** Resolves whether it opened; a side question opens as its card beside its conversation. */
   selectSession(id: string, expectedSessionId: string | null): Promise<boolean | 'superseded'>;
+  /** Warms a hovered or pressed local session ahead of selection. */
+  prefetchSession?(id: string): void;
   create(
     workspace: BrowserWorkspace,
     expectedSessionId: string | null,
@@ -1373,6 +1375,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
   const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   let selectSequence = 0;
+  let hoverPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimer !== undefined) {
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = undefined;
+    }
+  };
+  cleanup(cancelHoverPrefetch);
+  const schedulePrefetch = (id: string) => {
+    cancelHoverPrefetch();
+    if (!props.prefetchSession || id === props.selected()) return;
+    hoverPrefetchTimer = setTimeout(() => {
+      hoverPrefetchTimer = undefined;
+      if (alive && id !== props.selected()) props.prefetchSession?.(id);
+    }, 80);
+  };
+  const prefetchNow = (id: string) => {
+    cancelHoverPrefetch();
+    if (!props.prefetchSession || id === props.selected()) return;
+    props.prefetchSession(id);
+  };
   const select = async ({ id }: { id: string; origin: string | null }) => {
     if (!alive) return;
     const sequence = ++selectSequence;
@@ -3849,6 +3872,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       : undefined;
                                 })
                           }
+                          onMouseEnter={() => {
+                            if (!isRemote()) schedulePrefetch(key());
+                          }}
+                          onMouseLeave={cancelHoverPrefetch}
+                          onPressDown={() => {
+                            if (!isRemote()) prefetchNow(key());
+                          }}
                           onPress={() => {
                             if (isRemote()) {
                               selectSequence += 1;

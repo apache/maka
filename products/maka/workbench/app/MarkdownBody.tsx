@@ -18,7 +18,7 @@
  */
 
 import type { JSX } from 'nsh';
-import { cleanup, computed, platform, signal, Text, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
 import { hasTextPrefix, messageBytes, type Row } from './history';
@@ -76,6 +76,8 @@ export function MarkdownBody(props: {
   fullColor?: boolean;
   /** The complete text, read apart from the row, shown in place of the row's own. */
   text?(): string;
+  /** True while the owning conversation is actively fetching older pages to fill a missing prefix. */
+  fillingPrefix?(): boolean;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
@@ -210,6 +212,29 @@ export function MarkdownBody(props: {
       : { fontSize: (props.compact ? secondaryTextStyle.fontSize : fontSizes.body) * 0.875 }),
   });
 
+  const deferPrefixlessSource = () => {
+    if (props.text !== undefined || !props.fillingPrefix?.()) return false;
+    const row = props.row();
+    return (
+      row.role === 'assistant' &&
+      row.field === 'body' &&
+      !row.tool &&
+      !row.sourceCitation &&
+      !hasTextPrefix(row)
+    );
+  };
+  const prefixFallbackExpired = signal(false);
+  effect(() => {
+    if (!deferPrefixlessSource()) {
+      prefixFallbackExpired.set(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (alive) prefixFallbackExpired.set(true);
+    }, 300);
+    cleanup(() => clearTimeout(timer));
+  });
+
   const ownsSelection = props.selectable !== false;
   const body = (
     <View
@@ -228,9 +253,16 @@ export function MarkdownBody(props: {
       <If
         when={props.text !== undefined || hasTextPrefix(props.row())}
         else={
-          <Text style={{ ...readingStyle(), color: color() }}>
-            <SourceText row={props.row} sourceId={props.sourceId} />
-          </Text>
+          <If
+            when={deferPrefixlessSource() && !prefixFallbackExpired()}
+            else={
+              <Text style={{ ...readingStyle(), color: color() }}>
+                <SourceText row={props.row} sourceId={props.sourceId} />
+              </Text>
+            }
+          >
+            <View style={{ minHeight: 24, width: '100%' }} />
+          </If>
         }
       >
         <View style={{ width: '100%', gap: blockGap }}>

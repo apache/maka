@@ -18,11 +18,11 @@
  */
 
 import { ComposerInput, type ComposerInputRef, type ComposerInputState } from 'maka/host';
-import { cleanup, effect, keymap, signal, untracked, View } from 'nsh';
+import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from 'nsh';
 import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
-import { materialSymbols } from './materialSymbols';
+import { Icon } from './Icon';
 import { C, inputTextStyle, isTouchIdiom } from './ui';
 
 type Selection = { start: number; end: number };
@@ -231,13 +231,38 @@ export function RichInput(props: Props) {
         sourceOffset={props.sourceOffset ?? 0}
         valueCount={valueCount()}
         readOnly={props.readonly}
-        openSessionReferences={props.onOpenSessionReference !== undefined}
         pasteFiles={props.onPaste !== undefined}
-        onOpenSessionReference={props.onOpenSessionReference}
         placeholder={props.placeholder}
-        tokenColor={C.accentText}
-        tokenBackgroundColor={`${C.accent}20`}
-        tokenIcon={materialSymbols.menu_book.outline}
+        linkColor={C.accentText}
+        renderReference={({ name, session }) => {
+          const open = computed(() => {
+            const handler = props.onOpenSessionReference;
+            return session && props.readonly && handler ? () => handler(session) : undefined;
+          });
+          return (
+            <View
+              role={open() ? 'link' : undefined}
+              accessibilityLabel={open() ? name : undefined}
+              onPress={open()}
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                verticalAlign: 'text-bottom',
+                gap: 4,
+                paddingHorizontal: props.readonly ? 0 : 4,
+                borderRadius: 4,
+                backgroundColor: props.readonly ? 'transparent' : `${C.accent}20`,
+                cursor: open() ? 'pointer' : undefined,
+                pointerEvents: open() ? 'auto' : 'none',
+              }}
+            >
+              <If when={!session}>
+                <Icon name="book" size={13} color={C.accentText} />
+              </If>
+              <Text style={{ color: C.accentText, lineHeight: 16 }}>{name}</Text>
+            </View>
+          );
+        }}
         captureKeys={captureKeys()}
         styles={{
           root: { ...inputTextStyle, color: C.text },

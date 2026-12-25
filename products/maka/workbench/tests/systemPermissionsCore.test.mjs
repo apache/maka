@@ -20,7 +20,12 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
-import { offersSystemPermissions, revealFromLauncher } from '../app/systemPermissionsCore.ts';
+import {
+  offersSystemPermissions,
+  parseAutoCopyAppPathPreference,
+  permissionBundlePath,
+  revealFromLauncher,
+} from '../app/systemPermissionsCore.ts';
 
 const denied = { kind: 'failed', permissionDenied: true };
 const mac = { os: 'macos', idiom: 'desktop' };
@@ -76,6 +81,96 @@ test('settings wait for the launcher to close, and stay shut if it refuses', asy
   }
 });
 
+test('permissionBundlePath exposes only valid local macOS .app bundle paths', () => {
+  const desktop = { supported: true, bundlePath: '/Applications/Maka Nightly.app' };
+  const localHost = {
+    local: true,
+    status: { supported: true, bundlePath: '/Applications/Maka Host.app' },
+  };
+  const remoteHost = {
+    local: false,
+    status: { supported: true, bundlePath: '/Applications/Remote.app' },
+  };
+
+  assert.equal(
+    permissionBundlePath('desktop', desktop, localHost),
+    '/Applications/Maka Nightly.app',
+  );
+  assert.equal(permissionBundlePath('host', desktop, localHost), '/Applications/Maka Host.app');
+  assert.equal(
+    permissionBundlePath(
+      'desktop',
+      { supported: true, bundlePath: '/Applications/Maka.APP' },
+      null,
+    ),
+    '/Applications/Maka.APP',
+  );
+  assert.equal(permissionBundlePath('host', desktop, remoteHost), null);
+  assert.equal(
+    permissionBundlePath('host', desktop, {
+      local: true,
+      status: { supported: false, bundlePath: '/Applications/Maka Host.app' },
+    }),
+    null,
+  );
+  assert.equal(
+    permissionBundlePath('host', desktop, {
+      local: true,
+      status: { bundlePath: '/Applications/Maka Host.app' },
+    }),
+    null,
+  );
+  assert.equal(
+    permissionBundlePath(
+      'desktop',
+      { supported: false, bundlePath: '/Applications/Maka Nightly.app' },
+      localHost,
+    ),
+    null,
+  );
+
+  for (const invalid of [
+    null,
+    '',
+    '   ',
+    '/usr/bin/node',
+    'C:\\Program Files\\Maka.exe',
+    ' /Applications/Maka.app ',
+    '/Applications/Maka.app\n',
+    '/Applications/Maka\0.app',
+    '/Applications/Maka\t.app',
+    '/.app',
+    '/Applications/.app',
+    'Maka.app',
+    '/Applications/Maka.app/',
+    '/Applications/Maka.app/Contents/MacOS/maka',
+  ]) {
+    assert.equal(
+      permissionBundlePath('desktop', { supported: true, bundlePath: invalid }, null),
+      null,
+      `desktop invalid: ${JSON.stringify(invalid)}`,
+    );
+    assert.equal(
+      permissionBundlePath('host', desktop, {
+        local: true,
+        status: { supported: true, bundlePath: invalid },
+      }),
+      null,
+      `host invalid: ${JSON.stringify(invalid)}`,
+    );
+  }
+});
+
+test('auto-copy app path preference defaults to off and rejects corrupt values', () => {
+  assert.equal(parseAutoCopyAppPathPreference(null), false);
+  assert.equal(parseAutoCopyAppPathPreference(undefined), false);
+  assert.equal(parseAutoCopyAppPathPreference(''), false);
+  assert.equal(parseAutoCopyAppPathPreference('false'), false);
+  assert.equal(parseAutoCopyAppPathPreference('1'), false);
+  assert.equal(parseAutoCopyAppPathPreference('yes'), false);
+  assert.equal(parseAutoCopyAppPathPreference('true'), true);
+});
+
 test('permission guidance names the settings labels each locale actually shows', () => {
   const directory = new URL('../locales/', import.meta.url);
   const read = (file) => JSON.parse(readFileSync(new URL(file, directory), 'utf8'));
@@ -87,5 +182,13 @@ test('permission guidance names the settings labels each locale actually shows',
         `${file}: ${label}`,
       );
     assert.ok(catalog['permissionSettings.filesReadd'].includes(catalog['Full disk access']), file);
+    for (const key of [
+      'permissionSettings.copyPath',
+      'permissionSettings.autoCopyPath',
+      'permissionSettings.autoCopyPathDescription',
+    ]) {
+      assert.equal(typeof catalog[key], 'string', `${file}: ${key}`);
+      assert.ok(catalog[key].trim().length > 0, `${file}: ${key}`);
+    }
   }
 });

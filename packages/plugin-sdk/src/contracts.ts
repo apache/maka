@@ -27620,9 +27620,12 @@ export const contracts: {
                     type: 'string',
                     const: 'unavailable',
                   },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind'],
               },
               {
                 type: 'object',
@@ -27631,9 +27634,12 @@ export const contracts: {
                     type: 'string',
                     const: 'invalid',
                   },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
                 },
-                required: ['kind'],
                 additionalProperties: false,
+                required: ['kind'],
               },
             ],
             $defs: {

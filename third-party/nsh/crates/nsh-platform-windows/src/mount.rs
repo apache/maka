@@ -373,7 +373,6 @@ impl Mounter {
             }
             MountItem::Remove { id } => {
                 if let Some(view) = self.get(*id) {
-                    crate::text_input::removing(surface, &view);
                     self.content_changed = true;
                     if let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.push((focused, false));
@@ -391,7 +390,6 @@ impl Mounter {
                 self.terminal_windows.remove(id);
                 crate::file_drop::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
-                    crate::text_input::removing(surface, &view);
                     self.content_changed = true;
                     if let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.push((focused, false));

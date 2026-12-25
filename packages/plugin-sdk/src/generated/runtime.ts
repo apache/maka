@@ -3628,9 +3628,11 @@ export type AgentImportsPage =
     }
   | {
       kind: 'unavailable';
+      detail?: string | null;
     }
   | {
       kind: 'invalid';
+      detail?: string | null;
     };
 export type AgentImportLocation =
   | {

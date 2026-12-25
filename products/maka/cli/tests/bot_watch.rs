@@ -4208,3 +4208,288 @@ async fn bot_chat_history_skips_room_turns_and_folds_completed_direct_turns() {
     host.cleanup().await.unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_sleep_with_reply_publishes_the_final_reply_in_one_model_step() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let model_calls_mock = model_calls.clone();
+    let nonce_mock = nonce.clone();
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let text = message_text(request);
+            if text.contains(&format!("sleep-reply-{nonce_mock}"))
+                && request.tools.iter().any(|tool| tool.name == "sleep")
+            {
+                model_calls_mock.fetch_add(1, Ordering::SeqCst);
+                let sleep = request
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "sleep")
+                    .expect("Bot request must expose sleep");
+                assert!(
+                    sleep
+                        .parameters
+                        .as_ref()
+                        .is_some_and(|parameters| parameters
+                            .pointer("/properties/reply")
+                            .is_some()),
+                    "sleep schema must expose reply: {:?}",
+                    sleep.parameters
+                );
+                let system = request
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == NormalizedRole::System)
+                    .map(|message| message.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    system.contains("sleep") && system.contains("reply"),
+                    "Bot instructions must describe the sleep reply option: {system}"
+                );
+                return TurnPlan::new()
+                    .with_response_id("bot-sleep-reply")
+                    .push_tool_call(
+                        format!("sleep-reply-{nonce_mock}"),
+                        "sleep",
+                        json!({
+                            "reply": {
+                                "messageId": format!("final-{nonce_mock}"),
+                                "messages": [{ "text": format!("Final reply {nonce_mock}") }]
+                            }
+                        }),
+                    )
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::new()
+                .with_response_id("auxiliary")
+                .push_text("auxiliary complete")
+                .with_usage(Usage::new(10, 5))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot sleep reply" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+    let sent = call(
+        &client,
+        "agent",
+        "send",
+        json!({
+            "sessionId": bot,
+            "message": format!("sleep-reply-{nonce}"),
+            "delivery": "queue",
+            "backend": backend,
+        }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(sent["kind"], "queued", "{sent}");
+    wait_completed(&client, &bot, &sent["messageId"]).await;
+
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        1,
+        "sleep with reply must finish the turn without another model request"
+    );
+    let outbox = call(
+        &client,
+        "agent",
+        "botOutbox",
+        json!({ "sessionId": bot, "tail": true }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(outbox["through"], 1, "{outbox}");
+    assert_eq!(
+        outbox["messages"][0]["text"],
+        format!("Final reply {nonce}"),
+        "{outbox}"
+    );
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_sleep_reply_deduplicates_and_rejects_reused_message_id_for_different_content() {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let mismatch_reported = Arc::new(AtomicUsize::new(0));
+    let mismatch_reported_mock = mismatch_reported.clone();
+    let nonce_mock = nonce.clone();
+    let reply_text = format!("Final {nonce}");
+    let reply_text_mock = reply_text.clone();
+
+    let server = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("gpt-4.1")],
+            ..Default::default()
+        })
+        .handler_fn(move |request: &NormalizedRequest, _ctx: &TurnContext| {
+            let text = request
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == NormalizedRole::User)
+                .map(|message| message.text.clone())
+                .unwrap_or_default();
+            let tool_results: Vec<(&str, &str)> = request
+                .messages
+                .iter()
+                .filter(|message| message.role == NormalizedRole::Tool)
+                .map(|message| {
+                    (
+                        message.tool_call_id.as_deref().unwrap_or(""),
+                        message.text.as_str(),
+                    )
+                })
+                .collect();
+            let has_result = |id: &str| tool_results.iter().any(|(tool_id, _)| *tool_id == id);
+            if text.contains(&format!("dup-first-{nonce_mock}"))
+                || text.contains(&format!("dup-second-{nonce_mock}"))
+            {
+                let call_id = if text.contains(&format!("dup-first-{nonce_mock}")) {
+                    format!("sleep-dup-first-{nonce_mock}")
+                } else {
+                    format!("sleep-dup-second-{nonce_mock}")
+                };
+                return TurnPlan::new()
+                    .with_response_id("bot-sleep-reply-dup")
+                    .push_tool_call(
+                        call_id,
+                        "sleep",
+                        json!({
+                            "reply": {
+                                "messageId": format!("reply-{nonce_mock}"),
+                                "messages": [{ "text": reply_text_mock }]
+                            }
+                        }),
+                    )
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            if text.contains(&format!("dup-mismatch-{nonce_mock}")) {
+                if !has_result("sleep-mismatch") {
+                    return TurnPlan::new()
+                        .with_response_id("bot-sleep-reply-mismatch")
+                        .push_tool_call(
+                            "sleep-mismatch",
+                            "sleep",
+                            json!({
+                                "reply": {
+                                    "messageId": format!("reply-{nonce_mock}"),
+                                    "messages": [{ "text": format!("Different {nonce_mock}") }]
+                                }
+                            }),
+                        )
+                        .with_usage(Usage::new(10, 5))
+                        .finish(FinishReason::ToolCalls);
+                }
+                if tool_results
+                    .iter()
+                    .any(|(id, body)| *id == "sleep-mismatch" && body.contains("different content"))
+                {
+                    mismatch_reported_mock.fetch_add(1, Ordering::SeqCst);
+                }
+                return TurnPlan::new()
+                    .with_response_id("bot-sleep-reply-mismatch-finish")
+                    .push_tool_call("sleep-finish", "sleep", json!({}))
+                    .with_usage(Usage::new(10, 5))
+                    .finish(FinishReason::ToolCalls);
+            }
+            TurnPlan::new()
+                .with_response_id("auxiliary")
+                .push_text("auxiliary complete")
+                .with_usage(Usage::new(10, 5))
+                .finish(FinishReason::Stop)
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let sandbox = Sandbox::new().await.unwrap();
+    let mut host = Host::spawn(&sandbox).unwrap();
+    let (client, _) = host.ready().await.unwrap();
+    let connection = save_connection(&client, &server.base_url()).await;
+    let backend = json!({
+        "kind": "model",
+        "connectionId": connection,
+        "modelId": "gpt-4.1",
+        "thinkingLevel": null,
+    });
+    let opened = call(
+        &client,
+        "agent",
+        "openBot",
+        json!({ "title": "Bot sleep reply dedupe" }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(opened["kind"], "opened", "{opened}");
+    let bot = opened["sessionId"].as_str().unwrap().to_owned();
+
+    for tag in ["dup-first", "dup-second", "dup-mismatch"] {
+        let sent = call(
+            &client,
+            "agent",
+            "send",
+            json!({
+                "sessionId": bot,
+                "message": format!("{tag}-{nonce}"),
+                "delivery": "queue",
+                "backend": backend,
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(sent["kind"], "queued", "{sent}");
+        wait_completed(&client, &bot, &sent["messageId"]).await;
+    }
+
+    assert_eq!(
+        mismatch_reported.load(Ordering::SeqCst),
+        1,
+        "reusing a messageId with different content must fail the sleep reply and return to the model"
+    );
+    let outbox = call(
+        &client,
+        "agent",
+        "botOutbox",
+        json!({ "sessionId": bot, "tail": true }),
+        Attachments::new(),
+    )
+    .await;
+    assert_eq!(outbox["through"], 1, "{outbox}");
+    assert_eq!(outbox["messages"][0]["text"], reply_text, "{outbox}");
+
+    server.assert_no_panics();
+    host.cleanup().await.unwrap();
+    server.shutdown().await;
+}

@@ -188,3 +188,14 @@ fn rich_input_height_tracks_font_scale_resize_and_external_value_updates() {
     )
     .unwrap();
 }
+
+#[test]
+fn message_references_open_the_session_in_their_own_root() {
+    let mut app = start_rich_input_height_app();
+    app.wait_for("text:build").unwrap();
+    app.press("label:@Local").unwrap();
+    app.wait_for("text:here/one").unwrap();
+    app.press("label:#Remote").unwrap();
+    app.wait_for(&format!("text:{}/two", "a".repeat(64)))
+        .unwrap();
+}

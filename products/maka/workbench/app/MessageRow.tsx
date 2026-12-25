@@ -253,9 +253,11 @@ export function MessageRow({
   multiSelect,
   multiSelectId,
   isLive,
+  fillingPrefix,
   testID,
 }: {
   item: () => Row;
+  fillingPrefix?(): boolean;
   compactChat?: boolean;
   /** Drawn in a card beside the conversation, on the sidebar's tone. */
   beside?: boolean;
@@ -853,6 +855,7 @@ export function MessageRow({
                               sessionId={sessionId}
                               row={row}
                               sourceId={sourceId()}
+                              fillingPrefix={fillingPrefix}
                               openLink={openLink}
                               userScroll={userScroll}
                               menu={menu ? withMenu : undefined}

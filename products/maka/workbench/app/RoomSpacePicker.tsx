@@ -74,7 +74,7 @@ import {
   type RoomLayout,
 } from './roomSpacesCore';
 import { formatVersionLabel, formatVersionTransition } from './pluginLifecycle';
-import type { CommunityPluginRepo } from './pluginSettingsState';
+import { communityProblem, searchCommunity, type CommunityPluginRepo } from './community';
 import {
   ActionButton,
   Button,
@@ -713,16 +713,12 @@ export function RoomSpacesModal(props: {
     discoverBusy.set(true);
     discoverError.set('');
     try {
-      const page = await nativeHost.communityRoomPlugins(term.trim(), 1, currentLocale());
+      const page = await searchCommunity(term.trim(), 1, currentLocale(), 'room');
       if (ticket !== discoverGeneration) return;
       discoverRows.set(page.repositories);
     } catch (reason) {
       if (ticket !== discoverGeneration) return;
-      discoverError.set(
-        String(reason).includes('GitHub rate limit')
-          ? tr('GitHub rate limit reached. Try again later.')
-          : String(reason),
-      );
+      discoverError.set(communityProblem(reason, tr));
     } finally {
       if (ticket === discoverGeneration) discoverBusy.set(false);
     }

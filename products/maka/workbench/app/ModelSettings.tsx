@@ -1081,7 +1081,12 @@ export function ModelSettings(props: {
                 <SettingsAnchorProvider value={() => anchor()}>
                   <SettingsAnchorHighlightProvider value={setAnchorHighlight}>
                     <SettingsDraftFocusProvider value={{}}>
-                      {runtime.render(item(), { sessionId: null, input: input(item()) })}
+                      {(() => {
+                        const current = item();
+                        return untracked(() =>
+                          runtime.render(current, { sessionId: null, input: input(current) }),
+                        );
+                      })()}
                     </SettingsDraftFocusProvider>
                   </SettingsAnchorHighlightProvider>
                 </SettingsAnchorProvider>

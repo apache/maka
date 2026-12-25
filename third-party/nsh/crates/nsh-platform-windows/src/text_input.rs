@@ -2642,6 +2642,7 @@ pub(crate) fn composing_focused(surface: &Surface) -> bool {
 
 pub(crate) fn composing_focused_in(surface: &Surface, window: NodeId) -> bool {
     focused_in(surface, window).is_some_and(|view| composing_view(surface, &view))
+        || ime_composing_in(surface, window)
 }
 
 pub(crate) fn wants_text(surface: &Surface) -> bool {
@@ -2745,6 +2746,19 @@ pub(crate) fn blink_caret_for_test(view: &NshView) {
 /// `view` was removed ([`crate::input::removed`]): a field in it loses the
 /// focus without a blur, its `FOCUSED` state cleared. Returns that field.
 pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<NshView> {
+    if crate::app_window::is_window(surface, view.id()) {
+        forget_window(surface, view.id());
+    }
+    FOCUS.with(|f| {
+        if let Some(focus) = f.borrow_mut().get_mut(&surface.key())
+            && focus
+                .auto_focus
+                .as_ref()
+                .is_some_and(|af| crate::input::holds(view, af))
+        {
+            focus.auto_focus = None;
+        }
+    });
     let field = FOCUS
         .with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))
         .filter(|field| crate::input::holds(view, field))?;
