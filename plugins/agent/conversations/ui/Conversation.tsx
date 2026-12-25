@@ -487,6 +487,7 @@ import {
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
   loadConversationReadingPosition,
+  needsPrefixFillForRestore,
   peekConversationReadingPosition,
   resolveConversationRestoreTarget,
   saveSessionReadingPosition,
@@ -2677,6 +2678,8 @@ export function Conversation(props: ConversationProps) {
   const prefixFillExhausted = signal(false);
   const fillingAssistantPrefix = signal(false);
   let prefixFillOwner: object | null = null;
+  let prefixFillTask: Promise<void> | null = null;
+  let prefixFillForce = false;
   const PREFIX_FILL_MAX_PAGES = 8;
   const isActiveOrStaging = () => props.visible() || Boolean(props.staging?.());
   const pendingPrefixFill = () =>
@@ -2686,29 +2689,34 @@ export function Conversation(props: ConversationProps) {
       historyWindow()?.before != null &&
       !prefixFillExhausted() &&
       hasMissingAssistantPrefix());
-  const fillMissingAssistantPrefixes = () => {
+  const fillMissingAssistantPrefixes = (options?: { force?: boolean }): Promise<void> => {
+    const force = options?.force === true;
     const owner = historyWindow();
     if (
       !alive ||
       !owner ||
       !owner.before ||
       !ownsWindow(owner.identity) ||
-      !isActiveOrStaging() ||
+      (!force && !isActiveOrStaging()) ||
       !hasMissingAssistantPrefix()
     ) {
-      return;
+      return Promise.resolve();
     }
-    if (prefixFillOwner === owner.identity) return;
+    if (prefixFillOwner === owner.identity && prefixFillTask !== null) {
+      if (force) prefixFillForce = true;
+      return prefixFillTask;
+    }
     prefixFillOwner = owner.identity;
+    prefixFillForce = force;
     prefixFillExhausted.set(false);
     fillingAssistantPrefix.set(true);
-    void (async () => {
+    const task = (async () => {
       try {
         for (let pages = 0; pages < PREFIX_FILL_MAX_PAGES; pages++) {
           const current = historyWindow();
           if (
             !alive ||
-            !untracked(isActiveOrStaging) ||
+            (!prefixFillForce && !untracked(isActiveOrStaging)) ||
             !current ||
             current.identity !== owner.identity ||
             !ownsWindow(owner.identity) ||
@@ -2726,10 +2734,14 @@ export function Conversation(props: ConversationProps) {
       } finally {
         if (prefixFillOwner === owner.identity) {
           prefixFillOwner = null;
+          prefixFillTask = null;
+          prefixFillForce = false;
           fillingAssistantPrefix.set(false);
         }
       }
     })();
+    prefixFillTask = task;
+    return task;
   };
   effect(() => {
     if (visualReadySettled()) return;
@@ -3964,10 +3976,14 @@ export function Conversation(props: ConversationProps) {
     }
     return 0;
   };
+  effect(() => {
+    if (!props.visible()) cancelScrollSave();
+  });
   const scheduleScrollSave = () => {
     if (
       props.compact ||
       !alive ||
+      !props.visible() ||
       !ready() ||
       !initialScrollDone ||
       pendingRestore !== null ||
@@ -3982,7 +3998,7 @@ export function Conversation(props: ConversationProps) {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
       scrollSaveTimer = undefined;
-      void captureScrollPosition();
+      if (untracked(props.visible)) void captureScrollPosition();
     }, 150);
   };
   const applyRestoredTarget = (resolved: { index: number; offset: number }) => {
@@ -4032,6 +4048,28 @@ export function Conversation(props: ConversationProps) {
     await bot.whenIdentified;
     if (!alive || pendingRestore !== target || navigation() !== null || historyDestination.explicit)
       return;
+    if (hasMissingAssistantPrefix() && historyWindow()?.before != null) {
+      const keys = displayKeys();
+      if (
+        needsPrefixFillForRestore(
+          target,
+          {
+            indexOfEntryKey: (entryKey) => keys.indexOf(entryKey),
+            fragmentOffsetAt: (index) => entryFragmentOffset(displayEntry(keys[index]!)),
+          },
+          true,
+        )
+      ) {
+        await fillMissingAssistantPrefixes({ force: true });
+        if (
+          !alive ||
+          pendingRestore !== target ||
+          navigation() !== null ||
+          historyDestination.explicit
+        )
+          return;
+      }
+    }
     const onTailPage = historyDestination.position.kind === 'tail';
     const direct = resolveRestoredIndex(target, { allowTurnFallback: !onTailPage });
     if (direct) {
@@ -6770,6 +6808,8 @@ export function Conversation(props: ConversationProps) {
     const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
     if (modeChanged || indexedHistoryRef !== known) {
       untracked(() => syncWindowIntoAssetIndex(modeChanged));
+    } else if (deferredStreamingRows.size > 0 && streamingFlushTimer === undefined) {
+      scheduleStreamingFlush();
     }
   });
 
@@ -9977,6 +10017,7 @@ export function Conversation(props: ConversationProps) {
               <SessionInspector
                 sessionId={sessionId}
                 workspacePath={isBotHeader() ? undefined : workspace() || undefined}
+                visible={props.visible}
                 floating={!inspectorSideBySide()}
                 assetsFocusTick={assetsFocusTick}
                 activeWorktree={isBotHeader() ? undefined : props.activeWorktree}

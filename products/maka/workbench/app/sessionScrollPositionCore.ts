@@ -443,6 +443,21 @@ export function createSessionScrollPositionStore(
   };
 }
 
+export function needsPrefixFillForRestore(
+  saved: ConversationReadingPosition,
+  lookup: {
+    indexOfEntryKey(entryKey: string): number;
+    fragmentOffsetAt(index: number): number | undefined;
+  },
+  hasOlderPage: boolean,
+): boolean {
+  if (!hasOlderPage || saved.entryKey === null) return false;
+  const exact = lookup.indexOfEntryKey(saved.entryKey);
+  if (exact < 0) return false;
+  const loadedFragmentOffset = lookup.fragmentOffsetAt(exact);
+  return loadedFragmentOffset !== undefined && loadedFragmentOffset > saved.fragmentOffset;
+}
+
 export function resolveConversationRestoreTarget(
   saved: ConversationReadingPosition,
   lookup: {

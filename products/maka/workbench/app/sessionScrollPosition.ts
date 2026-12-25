@@ -30,6 +30,7 @@ export {
   computeRoomRestoreScrollY,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
+  needsPrefixFillForRestore,
   resolveConversationRestoreTarget,
   type ConversationReadingMode,
   type ConversationReadingPosition,

@@ -25,6 +25,7 @@ import {
   createSessionScrollPositionStore,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
+  needsPrefixFillForRestore,
   parseSessionReadingPosition,
   resolveConversationRestoreTarget,
 } from '../app/sessionScrollPositionCore.ts';
@@ -278,16 +279,28 @@ test('resolveConversationRestoreTarget respects allowTurnFallback and fragmentOf
     { index: 4, offset: 215.5 },
   );
 
-  // Suffix-only fragment must not reuse an offset measured from the message start.
-  assert.deepEqual(
-    resolveConversationRestoreTarget(saved, {
-      indexOfEntryKey: (key) => (key === 'row:15' ? 4 : -1),
-      fragmentOffsetAt: () => 32768,
-      indexOfAnchor: () => 2,
-      indexOfTurnKey: () => 1,
-    }),
-    { index: 4, offset: 0 },
+  // Suffix-only fragment must wait for prefix fill before restoring when older pages exist,
+  // preserving the exact offset once fragmentOffset reaches 0 instead of degrading to 0 early.
+  const partialLookup = {
+    indexOfEntryKey: (key) => (key === 'row:15' ? 4 : -1),
+    fragmentOffsetAt: () => 32768,
+    indexOfAnchor: () => 2,
+    indexOfTurnKey: () => 1,
+  };
+  assert.equal(needsPrefixFillForRestore(saved, partialLookup, true), true);
+  assert.equal(needsPrefixFillForRestore(saved, partialLookup, false), false);
+  assert.equal(
+    needsPrefixFillForRestore(
+      saved,
+      { indexOfEntryKey: (key) => (key === 'row:15' ? 4 : -1), fragmentOffsetAt: () => 0 },
+      true,
+    ),
+    false,
   );
+  assert.deepEqual(resolveConversationRestoreTarget(saved, partialLookup), {
+    index: 4,
+    offset: 0,
+  });
 
   // Tail fast path disables turn fallback so a growing turn does not skip the exact row fetch.
   assert.equal(

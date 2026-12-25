@@ -975,6 +975,7 @@ export function createConversationUi(
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
   const composerEditor = signal<ComposerFocusHandle | null>(null);
+  const composerEditorOwner = signal<string | null>(null);
   let focusStageDraft: (() => void) | null = null;
   const composerSession = computed(() => {
     const owner = handle();
@@ -986,6 +987,54 @@ export function createConversationUi(
           () => botSession() ?? null,
         )
       : null;
+  });
+  const presentedComposerSession = computed(() => {
+    if (poolLimit() > 1) {
+      const presented = revealState().presented;
+      if (presented !== null && presented !== selected()) {
+        const held = handles().get(presented);
+        if (held) {
+          return projectComposerSession(
+            held,
+            host,
+            () => shell()?.roomDirectory,
+            () => botSession() ?? null,
+          );
+        }
+      }
+    }
+    return composerSession();
+  });
+  const pendingFocusSessionId = signal<string | null>(null);
+  const focusSelectedSession = (id: string) => {
+    if (
+      (poolLimit() > 1 && untracked(revealState).presented !== id) ||
+      (compactInput === undefined && untracked(composerEditorOwner) !== id)
+    ) {
+      pendingFocusSessionId.set(id);
+      return;
+    }
+    const owner = untracked(handles).get(id);
+    if (owner) {
+      pendingFocusSessionId.set(null);
+      owner.focus();
+    } else {
+      pendingFocusSessionId.set(id);
+    }
+  };
+  effect(() => {
+    const target = pendingFocusSessionId();
+    if (target === null) return;
+    if (selected() !== target || overlay() !== null || automationsOpen() || !paneVisible()) {
+      pendingFocusSessionId.set(null);
+      return;
+    }
+    if (poolLimit() > 1 && revealState().presented !== target) return;
+    const owner = handles().get(target);
+    if (!owner) return;
+    if (compactInput === undefined && composerEditorOwner() !== target) return;
+    pendingFocusSessionId.set(null);
+    untracked(() => owner.focus());
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
@@ -3547,7 +3596,7 @@ export function createConversationUi(
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
     if (isCompactViewport()) sidebarExpanded.set(false);
-    else if (side === null || side === 'opened-standalone') handle()?.focus();
+    else if (side === null || side === 'opened-standalone') focusSelectedSession(id);
     return true;
   };
   const selectBrowsed = async (
@@ -5334,7 +5383,7 @@ export function createConversationUi(
                     !reloading() &&
                     (shell()?.visible() ?? false)
                   }
-                  session={composerSession}
+                  session={presentedComposerSession}
                   pending={() =>
                     selected() === null && pendingWorkspace() ? pendingComposer() : null
                   }
@@ -5345,10 +5394,12 @@ export function createConversationUi(
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
                     composerEditor.set(node);
+                    composerEditorOwner.set(untracked(presentedComposerSession)?.sessionId ?? null);
                     bindKeys(node);
                     cleanup(() => {
                       if (composerEditor() !== node) return;
                       composerEditor.set(null);
+                      composerEditorOwner.set(null);
                       for (const unbind of unbindEditorKeys.splice(0)) unbind();
                     });
                   }}

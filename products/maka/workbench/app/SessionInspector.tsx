@@ -120,6 +120,7 @@ function actorLabel(actor: SessionAssetActor): string {
 export function SessionInspector(props: {
   sessionId: string;
   workspacePath?: string;
+  visible?(): boolean;
   floating: boolean;
   assetsFocusTick?(): number;
   activeWorktree?(): string | null;
@@ -297,7 +298,12 @@ export function SessionInspector(props: {
     ]);
   };
 
+  const isVisible = () => props.visible?.() ?? true;
   effect(() => {
+    if (!isVisible()) {
+      repoMenuOpen.set(false);
+      return;
+    }
     void props.workspacePath;
     void selectedWorktree();
     untracked(() => {
