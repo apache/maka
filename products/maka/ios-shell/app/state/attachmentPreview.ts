@@ -269,7 +269,8 @@ async function readAttachment(
         throw new Error('Attachment exceeded its page budget');
       // The Host may shorten a page to fit the envelope. Restart at the
       // actual end, not the next speculative offset; never hash across a gap.
-      if (offset - before !== pageBytes) {
+      const expected = before === 0 && source.kind === 'workspace' ? 1 : pageBytes;
+      if (offset - before !== expected) {
         shortened = true;
         break;
       }
@@ -868,10 +869,13 @@ export async function exportWorkspaceFile(input: {
       if (!input.current()) return;
       offset += page.bytesRead;
       if (page.eof) {
+        input.onProgress(100);
         await file.share();
         return;
       }
-      input.onProgress(Math.floor((offset * 100) / page.totalBytes));
+      input.onProgress(
+        page.totalBytes > 0 ? Math.min(99, Math.floor((offset * 100) / page.totalBytes)) : 0,
+      );
     }
   } finally {
     file.dispose();

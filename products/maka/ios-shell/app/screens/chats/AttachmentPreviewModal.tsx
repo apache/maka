@@ -60,6 +60,7 @@ function previewGlass(interactive = false) {
 type PreviewProps = {
   preview: AttachmentPreview;
   onShareFile: (path: string, version: string) => void;
+  exporting?: boolean;
   onRemove?: () => void;
   markup?: (file: File) => boolean | { issue: string };
   draftAction?: { issue?: string; add(): void };
@@ -589,8 +590,9 @@ function PreviewBody(
               <PreviewAction
                 icon="share"
                 label={tr('Download and share…')}
-                disabled={false}
+                disabled={!!props.exporting}
                 onPress={() => {
+                  if (props.exporting) return;
                   const { path, version } = file();
                   props.preview.close();
                   props.onShareFile(path, version);
