@@ -7097,11 +7097,11 @@ impl Mounter {
                     .slot(id)
                     .and_then(|s| s.pan_activation.and_then(|a| a.swipe_x))
                 {
-                    let (value, rebased) = swipe.apply(start[0], translation);
+                    let (value, rebased) = swipe.apply(Points(start[0]), Points(translation));
                     if let Some(s) = self.slot_mut(id) {
-                        s.gesture_start[0] = rebased;
+                        s.gesture_start[0] = rebased.0;
                     }
-                    value
+                    value.0
                 } else {
                     start[0] + translation
                 };

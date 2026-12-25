@@ -702,14 +702,14 @@ pub struct SwipeX {
 impl SwipeX {
     /// Whether a single touch at the view-local coordinate can start the pan.
     #[doc(hidden)]
-    pub fn admits(self, x: f32, width: f32, touches: usize) -> bool {
-        touches == 1 && x >= self.inset.0 && x <= width - self.inset.0
+    pub fn admits(self, x: Points, width: Points, touches: usize) -> bool {
+        touches == 1 && x >= self.inset && x <= width - self.inset
     }
 
     /// Clamp a value and rebase the gesture so reversing immediately moves it.
     #[doc(hidden)]
-    pub fn apply(self, start: f32, translation: f32) -> (f32, f32) {
-        let value = (start + translation).clamp(self.min.0, self.max.0);
+    pub fn apply(self, start: Points, translation: Points) -> (Points, Points) {
+        let value = (start + translation).clamp(self.min, self.max);
         (value, value - translation)
     }
 }
@@ -1108,17 +1108,17 @@ mod swipe_x_tests {
                 max: px(max),
                 inset: px(24.0),
             };
-            assert!(!swipe.admits(23.9, 300.0, 1));
-            assert!(swipe.admits(24.0, 300.0, 1));
-            assert!(swipe.admits(276.0, 300.0, 1));
-            assert!(!swipe.admits(276.1, 300.0, 1));
-            assert!(!swipe.admits(150.0, 300.0, 2));
-            let (value, start) = swipe.apply(0.0, -200.0);
-            assert_eq!(value, -144.0);
-            assert_eq!(swipe.apply(start, -199.0).0, -143.0);
-            let (value, start) = swipe.apply(0.0, 200.0);
-            assert_eq!(value, max);
-            assert_eq!(swipe.apply(start, 199.0).0, max - 1.0);
+            assert!(!swipe.admits(px(23.9), px(300.0), 1));
+            assert!(swipe.admits(px(24.0), px(300.0), 1));
+            assert!(swipe.admits(px(276.0), px(300.0), 1));
+            assert!(!swipe.admits(px(276.1), px(300.0), 1));
+            assert!(!swipe.admits(px(150.0), px(300.0), 2));
+            let (value, start) = swipe.apply(px(0.0), px(-200.0));
+            assert_eq!(value, px(-144.0));
+            assert_eq!(swipe.apply(start, px(-199.0)).0, px(-143.0));
+            let (value, start) = swipe.apply(px(0.0), px(200.0));
+            assert_eq!(value, px(max));
+            assert_eq!(swipe.apply(start, px(199.0)).0, px(max - 1.0));
         }
     }
 }
