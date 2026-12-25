@@ -68,46 +68,49 @@ export function WorkbenchInput(props: WorkbenchInputProps): JSX.Element {
     !rest.disabled &&
     isHoldDictationListeningEnabled();
 
-  const hold = bindHoldDictationTarget({
-    readonly: () => Boolean(rest.readonly),
-    masked: () => Boolean(rest.masked) || own.holdToDictate === false,
-    disabled: () => Boolean(rest.disabled),
-    composing,
-    scrollable: () => Boolean(rest.multiline),
-    selection,
-    captureSnapshot: (): InputHoldSnapshot => ({
-      editEpoch,
-      selection: selection() ? { ...selection()! } : null,
-      value: rest.value,
-    }),
-    insertText(text, rawSnapshot) {
-      const snap = rawSnapshot as InputHoldSnapshot | null;
-      if (
-        !node ||
-        !snap ||
-        !focused() ||
-        composing() ||
-        rest.readonly ||
-        rest.masked ||
-        own.holdToDictate === false ||
-        rest.disabled
-      ) {
-        return false;
-      }
-      if (editEpoch !== snap.editEpoch) return false;
-      if (snap.value !== undefined && rest.value !== snap.value) return false;
-      const curSel = selection();
-      if (
-        snap.selection &&
-        curSel &&
-        (curSel.start !== snap.selection.start || curSel.end !== snap.selection.end)
-      ) {
-        return false;
-      }
-      node.insertText(text);
-      return true;
+  const hold = bindHoldDictationTarget(
+    {
+      readonly: () => Boolean(rest.readonly),
+      masked: () => Boolean(rest.masked) || own.holdToDictate === false,
+      disabled: () => Boolean(rest.disabled),
+      composing,
+      scrollable: () => Boolean(rest.multiline),
+      selection,
+      captureSnapshot: (): InputHoldSnapshot => ({
+        editEpoch,
+        selection: selection() ? { ...selection()! } : null,
+        value: rest.value,
+      }),
+      insertText(text, rawSnapshot) {
+        const snap = rawSnapshot as InputHoldSnapshot | null;
+        if (
+          !node ||
+          !snap ||
+          !focused() ||
+          composing() ||
+          rest.readonly ||
+          rest.masked ||
+          own.holdToDictate === false ||
+          rest.disabled
+        ) {
+          return false;
+        }
+        if (editEpoch !== snap.editEpoch) return false;
+        if (snap.value !== undefined && rest.value !== snap.value) return false;
+        const curSel = selection();
+        if (
+          snap.selection &&
+          curSel &&
+          (curSel.start !== snap.selection.start || curSel.end !== snap.selection.end)
+        ) {
+          return false;
+        }
+        node.insertText(text);
+        return true;
+      },
     },
-  });
+    holdEnabled,
+  );
 
   const handleLayout: BaseInputProps['onLayout'] = (event) => {
     hold.onLayout(event);

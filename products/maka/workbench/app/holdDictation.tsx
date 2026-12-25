@@ -131,10 +131,11 @@ function createHoldDictationController() {
     });
   };
 
-  const openRecorder = (): Recording => {
+  const openRecorder = (quickLauncher: boolean): Recording => {
     const native = host.messageDictation();
     return {
-      start: async () => native.start(await dictationPreferences.recordingConnection(), false),
+      start: async () =>
+        native.start(await dictationPreferences.recordingConnection(), quickLauncher),
       level: () => native.level(),
       cancel: () => native.cancel(),
       finish: () => native.finish(),
@@ -161,6 +162,7 @@ function createHoldDictationController() {
         return;
       }
       const token = ++sessionToken;
+      const isQuickLauncher = windowId() === 'quick-launcher';
       capturedSnapshot = target.captureSnapshot();
       setHoldDictationActive(true);
       anchor.set(pos);
@@ -179,7 +181,7 @@ function createHoldDictationController() {
       void (async () => {
         let native: Recording;
         try {
-          native = openRecorder();
+          native = openRecorder(isQuickLauncher);
         } catch (reason) {
           if (token !== sessionToken) return;
           machine.cancel();
@@ -336,6 +338,14 @@ function createHoldDictationController() {
       if (activeTarget !== target) return;
       machine.blur();
     },
+    cancelPendingOrRecording(target: HoldDictationTarget) {
+      if (activeTarget !== target) return;
+      const phase = machine.phase();
+      if (phase === 'pending' || phase === 'recording') {
+        machine.cancel();
+        activeTarget = null;
+      }
+    },
     detach(target: HoldDictationTarget) {
       if (activeTarget !== target) return;
       machine.cancel();
@@ -356,9 +366,17 @@ const globals = globalThis as Record<
 
 export const holdDictation = (globals[symbol] ??= createHoldDictationController());
 
-export function bindHoldDictationTarget(target: HoldDictationTarget) {
+export function bindHoldDictationTarget(target: HoldDictationTarget, enabled?: () => boolean) {
   let width = 0;
   const hostWindowId = holdDictationWindowContext();
+  if (enabled) {
+    let wasEnabled = false;
+    effect(() => {
+      const next = enabled();
+      if (wasEnabled && !next) holdDictation.cancelPendingOrRecording(target);
+      wasEnabled = next;
+    });
+  }
   cleanup(() => holdDictation.detach(target));
   return {
     onLayout(event: { bounds: { size: { width: number } } }) {

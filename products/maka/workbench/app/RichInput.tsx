@@ -83,6 +83,7 @@ export function RichInput(props: Props) {
   let alive = true;
   let frame: ReturnType<typeof requestAnimationFrame> | undefined;
   const focused = signal(false);
+  let focusEpoch = 0;
   const captureKeys = signal<{ key: string; fallback: boolean }[]>([]);
   const bindings = new Map<object, Binding>();
   const keymapBindings = new Map<object, Binding>();
@@ -215,30 +216,45 @@ export function RichInput(props: Props) {
   type RichHoldSnapshot = {
     expectedText: string;
     expectedSelection: Selection;
+    focusEpoch: number;
   };
   const holdEnabled = () => !props.readonly && isHoldDictationListeningEnabled();
-  const hold = bindHoldDictationTarget({
-    readonly: () => props.readonly,
-    composing: () => Boolean(composition() || status()?.composing),
-    scrollable: () => true,
-    selection: () => liveSelection(),
-    captureSnapshot: (): RichHoldSnapshot => ({
-      expectedText: props.value,
-      expectedSelection: { ...liveSelection() },
-    }),
-    async insertText(text, rawSnapshot) {
-      const node = native();
-      const snap = rawSnapshot as RichHoldSnapshot | null;
-      if (!node || !snap || props.readonly || composition() || status()?.composing) return false;
-      return node.replaceRange({
-        expectedText: snap.expectedText,
-        expectedSelection: snap.expectedSelection,
-        start: snap.expectedSelection.start,
-        end: snap.expectedSelection.end,
-        text,
-      });
+  const hold = bindHoldDictationTarget(
+    {
+      readonly: () => props.readonly,
+      composing: () => Boolean(composition() || status()?.composing),
+      scrollable: () => true,
+      selection: () => liveSelection(),
+      captureSnapshot: (): RichHoldSnapshot => ({
+        expectedText: props.value,
+        expectedSelection: { ...liveSelection() },
+        focusEpoch,
+      }),
+      async insertText(text, rawSnapshot) {
+        const node = native();
+        const snap = rawSnapshot as RichHoldSnapshot | null;
+        if (
+          !node ||
+          !snap ||
+          !focused() ||
+          focusEpoch !== snap.focusEpoch ||
+          props.readonly ||
+          composition() ||
+          status()?.composing
+        ) {
+          return false;
+        }
+        return node.replaceRange({
+          expectedText: snap.expectedText,
+          expectedSelection: snap.expectedSelection,
+          start: snap.expectedSelection.start,
+          end: snap.expectedSelection.end,
+          text,
+        });
+      },
     },
-  });
+    holdEnabled,
+  );
   return (
     <View
       style={[
@@ -342,6 +358,7 @@ export function RichInput(props: Props) {
         }}
         onBlur={() => {
           focused.set(false);
+          focusEpoch += 1;
           hold.onBlur();
           props.onBlur?.();
         }}
