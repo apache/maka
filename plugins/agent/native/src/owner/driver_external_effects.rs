@@ -2086,6 +2086,7 @@ mod tests {
             host.owner.models(
                 ModelsRead::Start {
                     query: "Zephyr".into(),
+                    limit: None,
                 },
                 &stop,
             )
@@ -2176,6 +2177,7 @@ mod tests {
             host.owner.models(
                 ModelsRead::Start {
                     query: "Zephyr".into(),
+                    limit: None,
                 },
                 &stop,
             )

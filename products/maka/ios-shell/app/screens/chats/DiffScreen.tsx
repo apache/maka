@@ -46,7 +46,7 @@ import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, Icon, ScreenHeader } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
-import { fileQuote } from '../../state/fileQuotes';
+import { fileQuote } from '../../draftQuotes';
 import { QuoteNoteEditor } from './QuoteNoteEditor';
 import { findDraftQuote } from '../../state/draftQuotes';
 
@@ -126,7 +126,9 @@ export function DiffScreen(props: {
       if (!next) return;
       selected.set(next);
       const { side, start, end } = next;
-      diffScroll()?.setSelectedLines({ side, start, end });
+      const view = diffScroll();
+      view?.setSelectedLines({ side, start, end });
+      view?.revealLine(side, lines().revealLine(next), { path: props.file.path, animated: false });
       if (screenReaderEnabled()) announce(rangeValue(next));
     }
     effect(() => {

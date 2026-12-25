@@ -601,9 +601,15 @@ impl Dv {
             };
             (st.geometry.top(row), st.geometry.text_height(row))
         };
-        let view = self.viewport.get_untracked().height;
-        if let Some(y) = reveal_y(top, height, self.row_scroll_y(), view, vertical) {
-            let offset = self.scroll_to_y(y, None, animated);
+        // Insets scroll with the rows, but the controls they reserve stay over the viewport.
+        let inset = self.content_inset_untracked();
+        let view = self.viewport.get_untracked().height - inset.top - inset.bottom;
+        if view <= Points::ZERO {
+            return;
+        }
+        let scrolled = self.content_scroll_y.get_untracked();
+        if let Some(y) = reveal_y(top, height, scrolled, view, vertical) {
+            let offset = self.scroll_to_y(y - inset.top, None, animated);
             if !animated {
                 // As `set_scroll_offset`: the rows in view follow now, and a
                 // reveal right after this one places from here.

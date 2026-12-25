@@ -250,7 +250,7 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
             source_session_id: None,
         };
         // Never truncate an identity or drop just its session qualifier. Reserve
-        // 448 bytes per quote (28 KiB / 16 minus excerpt and label), keys included.
+        // 512 bytes per quote (28 KiB / 16 minus excerpt and label), keys included.
         if quote.source_message_id.is_some() || quote.source_turn_id.is_some() {
             let session = quote.source.as_ref().map(|s| &s.session_id);
             let ids = [

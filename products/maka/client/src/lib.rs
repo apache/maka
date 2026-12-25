@@ -595,7 +595,7 @@ impl Client {
         self.0.host.lock().await.is_local_owner()
     }
 
-    pub async fn local_owner_control(
+    pub async fn host_control(
         &self,
         request: maka_host_runtime::application::host::protocol::Request,
     ) -> Result<maka_host_runtime::application::host::protocol::Response> {
@@ -604,7 +604,7 @@ impl Client {
             if self.0.opening_stop.is_cancelled() {
                 return Err("client scope is closing".into());
             }
-            host.local_owner_control(request)
+            host.host_control(request)
         };
         call.await
     }

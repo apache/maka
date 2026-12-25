@@ -39,7 +39,7 @@ import type {
 import { ChangesStudio } from '../ChangesStudio';
 import { hasOpenModalSurface } from '../ModalDialog';
 import type { FileDrag } from '../NativeFileTree';
-import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
+import { headerInsets, inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
 import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
 import {
@@ -56,7 +56,7 @@ import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
-import { tr } from '../locale';
+import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
 import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
 import { basenameLabel } from '../reviewState';
@@ -145,6 +145,7 @@ export function StageOverlays(props: { resources: Resources; visible?(): boolean
 export function ResourcePane(props: {
   resources: Resources;
   docked: boolean;
+  sidebarDocked?: boolean;
   fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
 }) {
   const resources = props.resources;
@@ -157,15 +158,12 @@ export function ResourcePane(props: {
 
   const showTerminals = (kind: 'terminals' | 'agent-terminals') =>
     inputAction(resources.inventory, {
-      sessionId: closeTarget.sessionId,
+      sessionId,
       kind,
     });
 
   const tabs = resources.tabs;
-  const closeTarget = {
-    sessionId,
-    instance: resources.instance(),
-  };
+  const closeTarget = () => ({ sessionId, instance: resources.instance() });
   const symbolBatch = () =>
     sessionId !== null ? resources.reviewStore.symbolBatch(sessionId) : null;
 
@@ -175,7 +173,7 @@ export function ResourcePane(props: {
     resources.setFocused(false);
   });
   effect(() => {
-    if (!focused() || hasOpenModalSurface()) return;
+    if (!focused() || !resources.shown() || hasOpenModalSurface()) return;
     cleanup(
       keymap.bind(
         'escape',
@@ -188,7 +186,7 @@ export function ResourcePane(props: {
             resources.setFullscreen(false);
             return;
           }
-          resources.close(closeTarget);
+          resources.close(closeTarget());
         },
         { when: 'notEditing' },
       ),
@@ -210,20 +208,20 @@ export function ResourcePane(props: {
       !canCloseActiveWithShortcut ||
       !resources.shown() ||
       resources.blocked() ||
-      hasOpenModalSurface(!props.docked) ||
+      hasOpenModalSurface() ||
       resources.imageViewer() !== null ||
       resources.overlays().length > 0
     )
       return;
     // Keep default `overFocused: false` so a focused Terminal on Windows/Linux retains `Ctrl+W`
     // via its own `for_focus` binding instead of closing the tab.
-    return keymap.bind('mod+w', () => resources.closeActive(closeTarget), { when: 'always' });
+    return keymap.bind('mod+w', () => resources.closeActive(closeTarget()), { when: 'always' });
   });
 
   effect(() => {
     if (resources.focusRequest() && firstControl) {
       resources.focusHandled();
-      if (props.docked) firstControl.focus();
+      if (props.docked || platform.idiom !== 'terminal') firstControl.focus();
     }
   });
 
@@ -422,6 +420,12 @@ export function ResourcePane(props: {
           height: PANEL_HEADER_HEIGHT,
           paddingLeft: 8,
           paddingRight: paddingRight(),
+          ...headerInsets(
+            !props.sidebarDocked && (!props.docked || resources.fullscreen()),
+            true,
+            8,
+            paddingRight(),
+          ),
           borderBottomWidth: 1,
           borderBottomColor: C.lineSoft,
           flexDirection: 'row',
@@ -564,7 +568,8 @@ export function ResourcePane(props: {
                                     firstControl = node;
                                     if (resources.focusRequest()) {
                                       resources.focusHandled();
-                                      if (props.docked) node.focus();
+                                      if (props.docked || platform.idiom !== 'terminal')
+                                        node.focus();
                                     }
                                   }
                                 : undefined
@@ -731,7 +736,8 @@ export function ResourcePane(props: {
                                     firstControl = node;
                                     if (resources.focusRequest()) {
                                       resources.focusHandled();
-                                      if (props.docked) node.focus();
+                                      if (props.docked || platform.idiom !== 'terminal')
+                                        node.focus();
                                     }
                                   }
                                 : undefined
@@ -885,7 +891,7 @@ export function ResourcePane(props: {
               </If>
               <Button
                 accessibilityLabel={tr('Close workspace preview')}
-                onPress={inputAction(resources.close, closeTarget)}
+                onPress={inputAction(resources.close, closeTarget())}
                 tooltip={textTooltip(() => tr('Close workspace preview · Esc'), 'bottom')}
                 style={{
                   width: 28,
@@ -899,7 +905,9 @@ export function ResourcePane(props: {
                 focusStyle={quietFocusStyle()}
               >
                 <Icon
-                  name={props.docked ? 'panelRightClose' : 'close'}
+                  name={
+                    props.docked ? (isRtlLayout() ? 'sidebarCollapse' : 'panelRightClose') : 'close'
+                  }
                   size={props.docked ? 15 : 14}
                   color={C.secondary}
                 />
@@ -1174,7 +1182,7 @@ export function ResourcePane(props: {
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
                   canAsk={resources.canPrompt}
                   selectionAsk={{
-                    insideDialog: !props.docked,
+                    insideDialog: platform.idiom === 'terminal' && !props.docked,
                     mode: () => resources.selectionAskMode(current.sessionId, current.instance),
                     get viewChat() {
                       return resources.fullscreen()

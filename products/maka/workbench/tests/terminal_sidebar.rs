@@ -377,6 +377,53 @@ fn hidden_shell_cleanup_does_not_unmount_the_command_inspector() {
 }
 
 #[test]
+fn dragging_in_a_focused_terminal_keeps_keyboard_control() {
+    use nsh_core::prelude::point;
+
+    let mut app = start(1.0);
+    let controls = calls(&mut app, "control");
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.type_text("id:composer-input", "draft").unwrap();
+    click_canvas(&mut app);
+    app.press_key("enter").unwrap();
+    app.wait_for("text:1: Enter reached shell-1").unwrap();
+    let first = controls.try_recv().unwrap();
+
+    app.drag(
+        "id:terminal-canvas",
+        point(px(48.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:2: Enter reached shell-1").unwrap();
+    let second = controls.try_recv().unwrap();
+    assert_eq!(first["controller"], second["controller"]);
+}
+
+#[test]
+fn refocusing_waits_for_the_previous_controller_and_preserves_new_input() {
+    for phase in ["release", "close", "acquire", "failed-release"] {
+        let mut app = start(1.0);
+        app.send_host_event("controller-delay", phase.into())
+            .unwrap();
+        shells(&mut app, 1);
+        app.wait_for("id:terminal-cursor").unwrap();
+        for _ in 0..2 {
+            app.type_text("id:composer-input", "draft").unwrap();
+            click_canvas(&mut app);
+        }
+        app.press_key("enter").unwrap();
+        absent(&app, "text:/already has a connected controller/");
+        absent(&app, "text:1: Enter reached shell-1");
+        app.send_host_event("controller-delay", serde_json::Value::Null)
+            .unwrap();
+        app.wait_for("text:1: Enter reached shell-1").unwrap();
+    }
+}
+
+#[test]
 fn a_refused_shell_recovers_control_via_retry_once_unoccupied() {
     let mut app = start(1.0);
     let leases = calls(&mut app, "acquire");

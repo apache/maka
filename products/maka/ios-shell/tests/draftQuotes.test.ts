@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { consumeSentQuotes, findDraftQuote, saveQuoteComment } from '../app/state/draftQuotes.ts';
-import { fileQuote } from '../app/state/fileQuotes.ts';
+import { fileQuote } from '../app/draftQuotes.ts';
 
 const message = {
   id: 1,
