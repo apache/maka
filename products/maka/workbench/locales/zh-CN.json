@@ -5053,5 +5053,6 @@
   "Automatically close unanswered Baka choice cards after this period without waking Baka.": "超过该时间未处理的 Baka 选择卡将自动关闭，不会唤醒 Baka。",
   "Hold input to dictate": "按住输入框语音输入",
   "Press and hold in any text field to record, then release to insert.": "在任意输入框中按住不放开始录音，松开后自动转写并插入光标处。",
-  "Release to insert · Esc to cancel": "松开插入 · Esc 取消"
+  "Release to insert · Esc to cancel": "松开插入 · Esc 取消",
+  "Used for permission checks and quick automatic decisions.": "用于权限校验与快速自动判断。"
 }

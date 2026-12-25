@@ -5053,5 +5053,6 @@
   "Automatically close unanswered Baka choice cards after this period without waking Baka.": "Chiude automaticamente le schede di scelta di Baka senza risposta dopo questo periodo senza risvegliare Baka.",
   "Hold input to dictate": "Tieni premuto nel campo per dettare",
   "Press and hold in any text field to record, then release to insert.": "Tieni premuto in qualsiasi campo di testo per registrare, poi rilascia per inserire.",
-  "Release to insert · Esc to cancel": "Rilascia per inserire · Esc per annullare"
+  "Release to insert · Esc to cancel": "Rilascia per inserire · Esc per annullare",
+  "Used for permission checks and quick automatic decisions.": "Utilizzato per i controlli delle autorizzazioni e le decisioni automatiche rapide."
 }
