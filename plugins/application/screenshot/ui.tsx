@@ -19,6 +19,7 @@
 
 import {
   host,
+  keymap,
   nativeComponent,
   type NativeComponentRef,
   platform,
@@ -47,7 +48,7 @@ import {
   fontSizes,
   fontWeights,
 } from '../../../products/maka/workbench/app/ui';
-import { currentWindow, displays, Window, type WindowRef } from 'nsh/desktop';
+import { currentWindow, displays, Menu, Window, type WindowRef } from 'nsh/desktop';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -79,7 +80,6 @@ type Failure = {
 type Rect = { x: number; y: number; width: number; height: number };
 type Size = { width: number; height: number };
 
-/** The desktop shell's frozen display: it selects a region, takes marks on it, and copies, saves or pins it. */
 const Stage = nativeComponent<
   {
     folder: string | null;
@@ -89,6 +89,7 @@ const Stage = nativeComponent<
   {
     ready: { elements: boolean };
     selection: Rect | null;
+    pin: Rect;
     done: null;
     cancel: null;
     saveCancelled: null;
@@ -97,7 +98,7 @@ const Stage = nativeComponent<
   }
 >('maka.screenshot', {
   props: ['folder', 'pictureBoxes', 'viewport'],
-  events: ['ready', 'selection', 'done', 'cancel', 'saveCancelled', 'failed', 'text'],
+  events: ['ready', 'selection', 'pin', 'done', 'cancel', 'saveCancelled', 'failed', 'text'],
 });
 
 const TOOLS = [
@@ -353,23 +354,98 @@ function Toolbar(props: {
   );
 }
 
+function Pin(props: { size: Size; opacity: Signal<number>; command(name: 'copy' | 'save'): void }) {
+  const window = currentWindow();
+  const windows = platform.os === 'windows';
+  const copy = () => props.command('copy');
+  const save = () => props.command('save');
+  const close = () => window.close();
+  let scale = 1;
+  const zoom = (next: number) => {
+    scale = Math.max(0.1, Math.min(windows ? 4 : 8, next));
+    window.setBounds({
+      size: { width: props.size.width * scale, height: props.size.height * scale },
+    });
+  };
+  const reset = () => zoom(1);
+  keymap.bind({ escape: close, 'mod+c': copy, 'mod+s': save });
+  if (windows) keymap.bind('ctrl+0', reset);
+  else keymap.bind('cmd+w', close);
+  let grab: { x: number; y: number };
+  const drag = ({ pageX, pageY }: import('nsh').GestureResponderEvent) => {
+    if (pageX === grab.x && pageY === grab.y) return;
+    const origin = window.state()!.bounds.origin;
+    window.setBounds({
+      origin: { x: origin.x + pageX - grab.x, y: origin.y + pageY - grab.y },
+    });
+  };
+  return (
+    <View
+      style={{
+        position: 'absolute',
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+        borderWidth: windows ? 0 : lineWidth(),
+        borderColor: '#80808080',
+      }}
+      onTouchStart={({ pageX, pageY }) => {
+        grab = { x: pageX, y: pageY };
+      }}
+      onTouchMove={drag}
+      onTouchEnd={drag}
+      onPress={({ clickCount }) => {
+        if (clickCount === 2) {
+          if (windows) reset();
+          else close();
+        }
+      }}
+      onWheel={({ delta, modifiers }) => {
+        if (!delta.y) return;
+        if (windows && modifiers.control) {
+          props.opacity.set(Math.max(48, Math.min(255, props.opacity() - Math.sign(delta.y) * 16)));
+        } else zoom(delta.y < 0 ? scale * 1.1 : scale / 1.1);
+      }}
+      onContextMenu={
+        windows
+          ? (event) => {
+              void Menu.popup(
+                [
+                  { label: tr('Copy'), shortcut: 'ctrl+c', onSelect: copy },
+                  { label: tr('Save'), shortcut: 'ctrl+s', onSelect: save },
+                  { label: '100%', shortcut: 'ctrl+0', onSelect: reset },
+                  { label: tr('Close'), shortcut: 'escape', onSelect: close },
+                ],
+                event.pagePosition,
+              );
+            }
+          : undefined
+      }
+    />
+  );
+}
+
 function Overlay(props: {
   screen: Size;
   preferences: Preferences;
   freeze?: string;
   initialFailure?: Failure;
   scale: number;
-  finish(): void;
+  finish(keep?: WindowRef): void;
   openSystemPermissions(): void;
   setVisible(visible: boolean): void;
 }) {
   let stage: NativeComponentRef | undefined;
   let canvas: import('nsh').ViewRef | undefined;
   // The stage takes the keys without activating Maka, which would bring its main window forward.
-  currentWindow().focus();
+  const window = currentWindow();
+  window.focus();
   const failure = signal<Failure | null>(props.initialFailure ?? null);
   const selection = signal<Rect | null>(null);
   const elements = signal(true);
+  const pinned = signal<Size | null>(null);
+  const opacity = signal(255);
   const textAt = signal<{ x: number; y: number } | null>(null);
   let draft = '';
   const settleText = (value?: string) => {
@@ -383,12 +459,11 @@ function Overlay(props: {
     props.finish();
     props.openSystemPermissions();
   };
-  const window = currentWindow();
   let saving = false;
   const resume = () => {
     if (!saving) return;
     saving = false;
-    if (!props.preferences.folder) {
+    if (!pinned() && !props.preferences.folder) {
       props.setVisible(true);
       window.focus();
       canvas?.focus();
@@ -397,24 +472,19 @@ function Overlay(props: {
   const command = (name: string, args: Record<string, unknown> = {}) => {
     if (platform.os === 'windows') {
       if (saving) return;
-      if (name === 'pin')
-        args = {
-          title: tr('Pin to screen'),
-          copy: tr('Copy'),
-          save: tr('Save'),
-          close: tr('Close'),
-        };
       settleText(draft);
       if (name === 'save') {
         saving = true;
-        if (!props.preferences.folder) props.setVisible(false);
+        if (!pinned() && !props.preferences.folder) props.setVisible(false);
       }
     }
+    if (pinned()) failure.set(null);
     stage?.command(name, args);
   };
   const viewport = () => {
+    if (!props.freeze || pinned()) return null;
     const bounds = window.state()?.nativeContentBounds;
-    return props.freeze && bounds
+    return bounds
       ? {
           id: props.freeze,
           bounds,
@@ -432,9 +502,11 @@ function Overlay(props: {
   return (
     <View
       style={{ flex: 1 }}
-      captureKeys={platform.os === 'windows' ? (failure() ? 'all' : ['escape']) : 'none'}
+      captureKeys={
+        !pinned() && platform.os === 'windows' ? (failure() ? 'all' : ['escape']) : 'none'
+      }
       onKeyDown={(event) => {
-        if (platform.os !== 'windows' || (!failure() && event.key !== 'Escape')) return;
+        if (pinned() || platform.os !== 'windows' || (!failure() && event.key !== 'Escape')) return;
         if (textAt() === null) props.finish();
         else {
           settleText();
@@ -444,7 +516,14 @@ function Overlay(props: {
     >
       <Stage
         ref={(node) => (stage = node)}
-        style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          opacity: opacity() / 255,
+        }}
         folder={props.preferences.folder}
         pictureBoxes={props.preferences.pictureBoxes}
         viewport={viewport()}
@@ -453,8 +532,24 @@ function Overlay(props: {
           stage?.command('ink', { color: ink.color(), size: ink.size() });
         }}
         onSelection={(rect) => selection.set(rect)}
-        onDone={props.finish}
-        onCancel={props.finish}
+        onPin={({ x, y, width, height }) => {
+          const { origin } = window.state()!.contentBounds;
+          const size = { width, height };
+          props.finish(window);
+          pinned.set(size);
+          window.set({
+            title: tr('Pin to screen'),
+            level: 'floating',
+            shadow: platform.os === 'macos',
+          });
+          window.setBounds({ origin: { x: origin.x + x, y: origin.y + y }, size });
+          window.focus();
+        }}
+        onDone={() => {
+          if (pinned()) resume();
+          else props.finish();
+        }}
+        onCancel={() => props.finish()}
         onSaveCancelled={resume}
         onFailed={(failed) => {
           resume();
@@ -462,7 +557,10 @@ function Overlay(props: {
         }}
         onText={(point) => textAt.set(point)}
       />
-      <If when={platform.os === 'windows'}>
+      <If when={pinned() !== null}>
+        <Pin size={pinned()!} opacity={opacity} command={command} />
+      </If>
+      <If when={!pinned() && platform.os === 'windows'}>
         <View
           style={{ position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 }}
           focusable
@@ -524,7 +622,7 @@ function Overlay(props: {
           focusStyle={{ borderColor: C.accent }}
         />
       </If>
-      <If when={selection() !== null && failure() === null}>
+      <If when={!pinned() && selection() !== null && failure() === null}>
         <Toolbar
           command={command}
           focusCanvas={() => canvas?.focus()}
@@ -533,7 +631,7 @@ function Overlay(props: {
           ink={ink}
         />
       </If>
-      <If when={!elements() && selection() === null && failure() === null}>
+      <If when={!pinned() && !elements() && selection() === null && failure() === null}>
         <View
           style={[
             { position: 'absolute', top: 12, left: 0, right: 0, alignItems: 'center' },
@@ -586,7 +684,12 @@ function Overlay(props: {
                 <CardButton label={tr('System permissions')} primary onPress={openPermissions} />
               </View>
             </If>
-            <Text style={hint()}>{tr('Press any key to close')}</Text>
+            <If when={pinned() !== null}>
+              <CardButton label={tr('Close')} onPress={() => failure.set(null)} />
+            </If>
+            <If when={!pinned()}>
+              <Text style={hint()}>{tr('Press any key to close')}</Text>
+            </If>
           </View>
         </View>
       </If>
@@ -594,7 +697,7 @@ function Overlay(props: {
   );
 }
 
-/** One frozen stage per display; finishing on any of them closes them all. */
+let captureId = 0;
 let capturing = false;
 
 function capture(
@@ -603,12 +706,13 @@ function capture(
   freeze?: string,
   initialFailure?: Failure,
 ) {
+  const id = ++captureId;
   const windows: WindowRef[] = [];
   let finished = false;
-  const finish = () => {
+  const finish = (keep?: WindowRef) => {
     if (finished) return;
     finished = true;
-    windows.splice(0).forEach((window) => window.close());
+    for (const window of windows.splice(0)) if (window !== keep) window.close();
     if (freeze) void host.call('screenshot.release', { id: freeze });
     capturing = false;
   };
@@ -633,7 +737,7 @@ function capture(
           />
         ),
         {
-          id: `maka.screenshot.${display.id}`,
+          id: `maka.screenshot.${id}.${display.id}`,
           kind: 'popup',
           title: tr('Capture a screen region'),
           display: display.id,
