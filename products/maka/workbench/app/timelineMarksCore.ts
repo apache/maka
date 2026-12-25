@@ -340,7 +340,7 @@ export function endReadVisitState<R, B>(control: PlacingControl<R, B>): PlacingC
     visit: { phase: 'away' },
     ticket: control.ticket + 1,
     interrupted: false,
-    pausedAtUnread: false,
+    pausedAtUnread: control.pausedAtUnread,
   };
 }
 

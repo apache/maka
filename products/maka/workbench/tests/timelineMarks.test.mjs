@@ -454,7 +454,8 @@ test('cancelPlacingVisit and clearReadVisitState exit placing without setting sc
     pausedAtUnread: false,
   });
 
-  // User scroll gesture stops placing and marks interrupted=true; leaving clears all flags.
+  // User scroll gesture stops placing and marks interrupted=true; blur/hide clears interrupted
+  // while preserving pausedAtUnread for the still-mounted conversation.
   const stopped = stopPlacingVisit(placing);
   assert.deepEqual(stopped, {
     visit: { phase: 'reading', boundary },
@@ -466,7 +467,7 @@ test('cancelPlacingVisit and clearReadVisitState exit placing without setting sc
     visit: { phase: 'away' },
     ticket: 4,
     interrupted: false,
-    pausedAtUnread: false,
+    pausedAtUnread: true,
   });
 });
 
@@ -511,5 +512,28 @@ test('explicit navigation clears pausedAtUnread so a later send keeps the chosen
   // A subsequent send clears the visit without re-enabling pausedAtUnread.
   const afterSend = clearReadVisitState(afterJump);
   assert.equal(afterSend.pausedAtUnread, false);
+  assert.deepEqual(afterSend.visit, { phase: 'reading', boundary: null });
+});
+
+test('endReadVisitState preserves pausedAtUnread across blur and refocus so a later send resumes following', () => {
+  const boundary = { kind: 'after', rowId: 'r-1' };
+  const settledAtUnread = {
+    visit: { phase: 'reading', boundary },
+    ticket: 3,
+    interrupted: true,
+    pausedAtUnread: true,
+  };
+  // Window blur / hide triggers endReadVisit while the conversation stays mounted and paused.
+  const blurred = endReadVisitState(settledAtUnread);
+  assert.deepEqual(blurred, {
+    visit: { phase: 'away' },
+    ticket: 4,
+    interrupted: false,
+    pausedAtUnread: true,
+  });
+  // Returning to the window and sending without scrolling or jumping still sees pausedAtUnread.
+  const refocused = { ...blurred, visit: { phase: 'reading', boundary } };
+  const afterSend = clearReadVisitState(refocused);
+  assert.equal(afterSend.pausedAtUnread, true);
   assert.deepEqual(afterSend.visit, { phase: 'reading', boundary: null });
 });
