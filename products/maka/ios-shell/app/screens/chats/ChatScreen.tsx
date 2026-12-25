@@ -152,7 +152,11 @@ import {
 } from '../../ui';
 import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 
-import { conversationImage, createAttachmentPreview } from '../../state/attachmentPreview';
+import {
+  conversationImage,
+  createAttachmentPreview,
+  exportWorkspaceFile,
+} from '../../state/attachmentPreview';
 import {
   createAttachmentComposer,
   isPreviewableImage,
@@ -1233,33 +1237,15 @@ export function ChatScreen(
     exporting.set(job);
     const current = () => exporting() === job && props.active() && generation() === epoch;
     try {
-      const file = await iosAttachments.workspaceExport(name);
-      try {
-        const target = { bytesBase64: Buffer.from(path).toString('base64') };
-        let offset = 0;
-        let version = expectedVersion;
-        while (current()) {
-          const page = await attachmentRange(rootId, epoch, {
-            sessionId,
-            path: target,
-            offset,
-            limit: 256 * 1024,
-            expectedVersion: version,
-          });
-          if (!current()) return;
-          version = page.version;
-          await file.append(page.dataBase64, page.bytesRead);
-          if (!current()) return;
-          offset += page.bytesRead;
-          if (page.eof) {
-            await file.share();
-            return;
-          }
-          progress.set(Math.floor((offset * 100) / page.totalBytes));
-        }
-      } finally {
-        file.dispose();
-      }
+      await exportWorkspaceFile({
+        rootId,
+        sessionId,
+        generation: epoch,
+        path,
+        expectedVersion,
+        current,
+        onProgress: (percent) => progress.set(percent),
+      });
     } catch (cause) {
       console.warn('Could not share workspace file', cause);
       if (current()) showToast(tr('Could not share attachment'));
