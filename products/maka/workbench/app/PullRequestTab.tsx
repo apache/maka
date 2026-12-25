@@ -19,7 +19,8 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Input, Popover, Tab, Tabs, TextView } from 'nsh/base';
+import { Popover, Tab, Tabs, TextView } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
 import { Icon } from './Icon';

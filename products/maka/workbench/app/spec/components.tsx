@@ -29,7 +29,8 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { WorkbenchInput as Input } from '../WorkbenchInput';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';

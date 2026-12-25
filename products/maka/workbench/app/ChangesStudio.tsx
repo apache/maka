@@ -36,9 +36,9 @@ import {
   type DiffFile,
   type DiffLineRange,
   type DiffViewRef,
-  Input,
   Popover,
 } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   GitArea,
   GitStatus,

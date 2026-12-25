@@ -30,7 +30,8 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover, Tab } from 'nsh/base';
+import { Popover, Tab } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 
 import type {
   WorkspacePullRequestTarget,

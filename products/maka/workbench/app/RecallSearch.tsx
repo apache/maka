@@ -31,7 +31,8 @@ import {
   View,
   windowSize,
 } from 'nsh';
-import { Input, Select } from 'nsh/base';
+import { Select } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {

@@ -20,7 +20,7 @@
 import { errorText, message, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { SessionMenuAction } from './SessionMenu';
 import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
