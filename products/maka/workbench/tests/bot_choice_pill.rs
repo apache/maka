@@ -347,6 +347,18 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
     app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
         .unwrap();
 
+    // Switching from a regular (non-Bot) session into the Bot session keeps Dismiss All available.
+    app.press("role:button[Scenario regular-session]").unwrap();
+    app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for_gone("text:Choices·2", Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Dismiss all pending choices]")
+            .unwrap()
+    );
+
     // Dismiss All two-step confirmation: first click arms confirm, nav click cancels, second confirms.
     app.press("role:button[Scenario choice-only]").unwrap();
     app.wait_for("text:Choices·2").unwrap();

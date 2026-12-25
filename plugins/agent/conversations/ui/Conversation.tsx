@@ -7175,13 +7175,68 @@ export function Conversation(props: ConversationProps) {
 
   const orderedDisplayKeys = computed<readonly string[]>(() => displayKeys());
   const loadedEntryKeySet = computed<ReadonlySet<string>>(() => new Set(orderedDisplayKeys()));
-  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => ({
-    inChatView: reading() === 'chat',
-    loadedEntryKeys: loadedEntryKeySet(),
-    visibleRowKeys: visibleRows(),
-    orderedEntryKeys: orderedDisplayKeys(),
-    measuredCardPlacement: platform.idiom === 'terminal' ? undefined : measuredChoicePlacement(),
-  }));
+  const orderedChoiceTurnKeys = computed<readonly string[] | undefined>(() => {
+    const win = historyWindow();
+    if (!win || win.after === null) return undefined;
+    return navigationItems().map((item) => item.turnKey);
+  });
+  const loadedChoiceWindowBounds = computed<{
+    readonly loadedTurnKeys: ReadonlySet<string>;
+    readonly sequenceRange: readonly [number, number] | null;
+    readonly timeRange: readonly [number, number] | null;
+  } | null>(() => {
+    const win = historyWindow();
+    if (!win || win.after === null) return null;
+    const keys = orderedDisplayKeys();
+    const loadedTurnKeys = new Set<string>();
+    let minSeq = Infinity;
+    let maxSeq = -Infinity;
+    let minAt = Infinity;
+    let maxAt = -Infinity;
+    for (const key of keys) {
+      const entry = displayEntry(key);
+      if (!entry) continue;
+      const turn = turnOf(entry);
+      if (turn) loadedTurnKeys.add(turn);
+      if (entry.kind === 'bot') {
+        for (const msg of bot.forTurn(entry.turnId)) {
+          if (msg.sequence < minSeq) minSeq = msg.sequence;
+          if (msg.sequence > maxSeq) maxSeq = msg.sequence;
+          if (msg.at < minAt) minAt = msg.at;
+          if (msg.at > maxAt) maxAt = msg.at;
+        }
+      } else {
+        const at = entryAccess.time(entry);
+        if (at !== undefined) {
+          if (at < minAt) minAt = at;
+          if (at > maxAt) maxAt = at;
+        }
+      }
+    }
+    return {
+      loadedTurnKeys,
+      sequenceRange: Number.isFinite(minSeq) ? [minSeq, maxSeq] : null,
+      timeRange: Number.isFinite(minAt) ? [minAt, maxAt] : null,
+    };
+  });
+  const botChoiceVisibility = computed<BotChoiceVisibilitySnapshot>(() => {
+    const win = historyWindow();
+    const hasNewerHistory = win !== null && win.after !== null;
+    const bounds = hasNewerHistory ? loadedChoiceWindowBounds() : null;
+    return {
+      inChatView: reading() === 'chat',
+      loadedEntryKeys: loadedEntryKeySet(),
+      visibleRowKeys: visibleRows(),
+      orderedEntryKeys: orderedDisplayKeys(),
+      hasNewerHistory,
+      hasOlderHistory: win === null ? true : win.before !== null,
+      orderedTurnKeys: hasNewerHistory ? orderedChoiceTurnKeys() : undefined,
+      loadedTurnKeys: bounds?.loadedTurnKeys,
+      loadedSequenceRange: bounds?.sequenceRange ?? null,
+      loadedTimeRange: bounds?.timeRange ?? null,
+      measuredCardPlacement: platform.idiom === 'terminal' ? undefined : measuredChoicePlacement(),
+    };
+  });
 
   const dismissAllBotChoices = async (): Promise<BotChoiceDismissAllResult> => {
     if (!alive || formerBot()) {
@@ -7190,7 +7245,6 @@ export function Conversation(props: ConversationProps) {
         dismissed: 0,
         alreadyResolved: 0,
         failed: 0,
-        settled: [],
         firstError: null,
       };
     }

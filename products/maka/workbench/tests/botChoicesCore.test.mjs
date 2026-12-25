@@ -48,7 +48,6 @@ import {
   isSingleActionChoice,
   mapBotChoiceErrorKey,
   resolveBotChoiceNavPosition,
-  resolveBotChoiceStripStepTarget,
   resolveOpenChoiceViewportPlacement,
   resolveChoiceSubmitDraft,
   setChoiceNote,
@@ -1372,8 +1371,8 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(partialStrip.activeIsColdHistory, false);
 
   // Only turn-1 is above viewport and turn-2 is visible at the bottom: ↑ jumps to 10, ↓ is disabled (null).
-  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, -1)?.sequence, 10);
-  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, 1), null);
+  assert.equal(partialStrip.prevTarget?.sequence, 10);
+  assert.equal(partialStrip.nextTarget, null);
 
   // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardPlacement says card is below viewport.
   const tallTurnSnap = {
@@ -1397,7 +1396,7 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   };
   assert.equal(deriveBotChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
 
-  // Stale measured 'visible' after the row leaves visibleRowKeys must not keep the card visible.
+  // After a row leaves visibleRowKeys, rowRange takes precedence over any stale measuredCardPlacement ('visible', 'above', or 'below').
   const staleVisibleSnap = {
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
@@ -1406,6 +1405,11 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
     measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
   };
   assert.equal(resolveOpenChoiceViewportPlacement(c1, staleVisibleSnap), 'above');
+  const staleBelowSnap = {
+    ...staleVisibleSnap,
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'below']]),
+  };
+  assert.equal(resolveOpenChoiceViewportPlacement(c1, staleBelowSnap), 'above');
 
   // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as above viewport even when loaded cards are visible.
   const coldStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
@@ -1419,15 +1423,13 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(coldStrip.prevTarget?.sequence, 2);
   assert.equal(coldStrip.nextTarget, null);
   // When user focused visible D12, ↑ steps to D10 (its predecessor) and ↓ hits bottom boundary (null).
-  assert.equal(
-    resolveBotChoiceStripStepTarget(coldStrip, [cold, c1, c2], botChoiceItemKey(12, 'D12'), -1)
-      ?.sequence,
-    10,
+  const coldFocusedStrip = deriveBotChoiceViewportStrip(
+    [cold, c1, c2],
+    allVisibleSnap,
+    botChoiceItemKey(12, 'D12'),
   );
-  assert.equal(
-    resolveBotChoiceStripStepTarget(coldStrip, [cold, c1, c2], botChoiceItemKey(12, 'D12'), 1),
-    null,
-  );
+  assert.equal(coldFocusedStrip.prevTarget?.sequence, 10);
+  assert.equal(coldFocusedStrip.nextTarget, null);
 
   // 5. Empty viewport positioned strictly between D10 (above) and D12 (below): both ↑ and ↓ work from anywhere.
   const middleViewportSnap = {
@@ -1457,16 +1459,13 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(middleStrip.prevTarget?.sequence, 10);
   assert.equal(middleStrip.nextTarget?.sequence, 12);
   // Stale lastFocusedKey (off-viewport cold card) is ignored in favor of current viewport position.
-  assert.equal(
-    resolveBotChoiceStripStepTarget(middleStrip, [cold, c1, c2], botChoiceItemKey(2, 'D2'), -1)
-      ?.sequence,
-    10,
+  const middleStaleFocusStrip = deriveBotChoiceViewportStrip(
+    [cold, c1, c2],
+    middleViewportSnap,
+    botChoiceItemKey(2, 'D2'),
   );
-  assert.equal(
-    resolveBotChoiceStripStepTarget(middleStrip, [cold, c1, c2], botChoiceItemKey(2, 'D2'), 1)
-      ?.sequence,
-    12,
-  );
+  assert.equal(middleStaleFocusStrip.prevTarget?.sequence, 10);
+  assert.equal(middleStaleFocusStrip.nextTarget?.sequence, 12);
 
   // 6. All open choices above viewport (scrolled to bottom): ↑ jumps to nearest above (12), ↓ is disabled.
   const allOffSnap = {
@@ -1478,11 +1477,8 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(allOffStrip.visible, true);
   assert.equal(allOffStrip.offViewportCount, 3);
   assert.equal(allOffStrip.activeChoice?.sequence, 12);
-  assert.equal(
-    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, -1)?.sequence,
-    12,
-  );
-  assert.equal(resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, 1), null);
+  assert.equal(allOffStrip.prevTarget?.sequence, 12);
+  assert.equal(allOffStrip.nextTarget, null);
 
   // 7. Single open choice off-viewport: directional arrow toward card is enabled, opposite is disabled.
   const singleAboveStrip = deriveBotChoiceViewportStrip([c1], {
@@ -1609,7 +1605,6 @@ test('dismissAllBotChoices settles open choices concurrently and isolates partia
   assert.equal(result.dismissed, 1);
   assert.equal(result.alreadyResolved, 1);
   assert.equal(result.failed, 1);
-  assert.equal(result.settled.length, 2);
   assert.match(String(result.firstError), /network_timeout/);
   assert.deepEqual(settledCallbacks.sort(), ['10:bot', '2:user']);
 
@@ -1620,6 +1615,104 @@ test('dismissAllBotChoices settles open choices concurrently and isolates partia
   });
   assert.equal(empty.total, 0);
   assert.equal(empty.failed, 0);
+});
+
+test('bidirectional history windows classify unloaded newer choices as below and older choices as above', () => {
+  const older = {
+    sequence: 10,
+    turnId: 'turn-10',
+    at: 1000,
+    choices: { ...singlePrompt, id: 'D10', prompt: 'Older choice' },
+  };
+  const mid = {
+    sequence: 50,
+    turnId: 'turn-50',
+    at: 5000,
+    choices: { ...singlePrompt, id: 'D50', prompt: 'Middle loaded choice' },
+  };
+  const newer1 = {
+    sequence: 90,
+    turnId: 'turn-90',
+    at: 9000,
+    choices: { ...singlePrompt, id: 'D90', prompt: 'Newer choice 1' },
+  };
+  const newer2 = {
+    sequence: 95,
+    turnId: 'turn-95',
+    at: 9500,
+    choices: { ...singlePrompt, id: 'D95', prompt: 'Newer choice 2' },
+  };
+
+  // Case A: Home jump to oldest page (before === null, after !== null) with no Bot turns loaded.
+  const homeSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set(['row/r-1']),
+    visibleRowKeys: new Set(['row/r-1']),
+    orderedEntryKeys: ['row/r-1'],
+    hasNewerHistory: true,
+    hasOlderHistory: false,
+    orderedTurnKeys: ['turn-1', 'turn-50', 'turn-90', 'turn-95'],
+    loadedTurnKeys: new Set(['turn-1']),
+    loadedSequenceRange: null,
+    loadedTimeRange: [100, 200],
+  };
+  const homeStrip = deriveBotChoiceViewportStrip([newer1, newer2], homeSnap);
+  assert.equal(homeStrip.visible, true);
+  assert.deepEqual(homeStrip.aboveChoices, []);
+  assert.deepEqual(
+    homeStrip.belowChoices.map((c) => c.sequence),
+    [90, 95],
+  );
+  assert.equal(homeStrip.prevTarget, null);
+  assert.equal(homeStrip.nextTarget?.sequence, 90);
+
+  // Case B: Recall/turn jump to middle page (before !== null, after !== null) containing only non-choice user turns.
+  const middlePageSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set(['row/r-40', 'row/r-45']),
+    visibleRowKeys: new Set(['row/r-40']),
+    orderedEntryKeys: ['row/r-40', 'row/r-45'],
+    hasNewerHistory: true,
+    hasOlderHistory: true,
+    orderedTurnKeys: ['turn-10', 'turn-40', 'turn-45', 'turn-90', 'turn-95'],
+    loadedTurnKeys: new Set(['turn-40', 'turn-45']),
+    loadedSequenceRange: null,
+    loadedTimeRange: [4000, 4500],
+  };
+  const middlePageStrip = deriveBotChoiceViewportStrip([older, newer1, newer2], middlePageSnap);
+  assert.deepEqual(
+    middlePageStrip.aboveChoices.map((c) => c.sequence),
+    [10],
+  );
+  assert.deepEqual(
+    middlePageStrip.belowChoices.map((c) => c.sequence),
+    [90, 95],
+  );
+  assert.equal(middlePageStrip.prevTarget?.sequence, 10);
+  assert.equal(middlePageStrip.nextTarget?.sequence, 90);
+
+  // Case C: Middle page containing loaded Bot sequence range [40, 60] (including visible D50) with unloaded D10 above and D95 below.
+  const middleBotSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-50')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-50')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-50')],
+    hasNewerHistory: true,
+    hasOlderHistory: true,
+    loadedSequenceRange: [40, 60],
+    loadedTimeRange: [4000, 6000],
+  };
+  const middleBotStrip = deriveBotChoiceViewportStrip([older, mid, newer2], middleBotSnap);
+  assert.deepEqual(
+    middleBotStrip.aboveChoices.map((c) => c.sequence),
+    [10],
+  );
+  assert.deepEqual(
+    middleBotStrip.belowChoices.map((c) => c.sequence),
+    [95],
+  );
+  assert.equal(middleBotStrip.prevTarget?.sequence, 10);
+  assert.equal(middleBotStrip.nextTarget?.sequence, 95);
 });
 
 test('choice pill dismiss-all locale keys exist across all 11 core locales', () => {

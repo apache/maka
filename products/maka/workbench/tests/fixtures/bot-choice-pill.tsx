@@ -33,6 +33,7 @@ import { Button } from '../../app/ui';
 installWorkbenchLocaleCatalog();
 
 type Scenario =
+  | 'regular-session'
   | 'all'
   | 'no-prompt'
   | 'prompt-choice'
@@ -132,6 +133,7 @@ mount(() => {
     viewportRow.set(initialViewportRow(next));
   };
 
+  const isBotSession = () => scenario() !== 'regular-session';
   const pinnedTemplates = () =>
     scenario() === 'all' ||
     scenario() === 'prompt-choice' ||
@@ -145,12 +147,13 @@ mount(() => {
       ? WORKERS
       : [];
   const openChoices = () => {
-    if (dismissedAll()) return [];
+    if (!isBotSession() || dismissedAll()) return [];
     return scenario() === 'single-choice' || scenario() === 'single-choice-below'
       ? [CHOICE_1]
       : [CHOICE_1, CHOICE_2];
   };
-  const visibility = (): BotChoiceVisibilitySnapshot => {
+  const visibility = (): BotChoiceVisibilitySnapshot | null => {
+    if (!isBotSession()) return null;
     if (scenario() === 'all-visible' || scenario() === 'prompt-worker-hidden-choice') {
       return ALL_VISIBLE_SNAPSHOT;
     }
@@ -165,6 +168,12 @@ mount(() => {
   return (
     <View style={{ flex: 1, padding: 12, gap: 8 }}>
       <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+        <Button
+          accessibilityLabel="Scenario regular-session"
+          onPress={() => switchScenario('regular-session')}
+        >
+          <Text>regular-session</Text>
+        </Button>
         <Button accessibilityLabel="Scenario all" onPress={() => switchScenario('all')}>
           <Text>all</Text>
         </Button>
@@ -223,6 +232,7 @@ mount(() => {
             if (choice.turnId) viewportRow.set(botChoiceEntryKey(choice.turnId));
           },
           onDismissAll: () => {
+            if (!isBotSession()) return;
             dismissAllCount.set(dismissAllCount() + 1);
             dismissedAll.set(true);
           },

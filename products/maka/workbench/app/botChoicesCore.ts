@@ -672,19 +672,11 @@ export type BotChoiceDispatcher = ReturnType<typeof createBotChoiceDispatcher>;
 export const BOT_CHOICE_DISMISS_ALL_CONFIRM_MS = 4000;
 const BOT_CHOICE_DISMISS_ALL_CONCURRENCY = 4;
 
-export interface BotChoiceDismissAllSettledItem {
-  readonly sequence: number;
-  readonly choiceId: string;
-  readonly turnId?: string | null;
-  readonly resolution: BotChoiceResolutionLike;
-}
-
 export interface BotChoiceDismissAllResult {
   readonly total: number;
   readonly dismissed: number;
   readonly alreadyResolved: number;
   readonly failed: number;
-  readonly settled: readonly BotChoiceDismissAllSettledItem[];
   readonly firstError: unknown;
 }
 
@@ -702,7 +694,6 @@ export async function dismissAllBotChoices(params: {
       dismissed: 0,
       alreadyResolved: 0,
       failed: 0,
-      settled: [],
       firstError: null,
     };
   }
@@ -716,7 +707,6 @@ export async function dismissAllBotChoices(params: {
   let failed = 0;
   let hasFailed = false;
   let firstError: unknown = null;
-  const settled: BotChoiceDismissAllSettledItem[] = [];
 
   const worker = async () => {
     while (cursor < targets.length) {
@@ -729,21 +719,9 @@ export async function dismissAllBotChoices(params: {
         });
         if (result.kind === 'dismissed') {
           dismissed += 1;
-          settled.push({
-            sequence: result.sequence,
-            choiceId: result.choiceId,
-            turnId: item.turnId,
-            resolution: result.resolution,
-          });
           params.onSettled?.(item, result.resolution);
         } else if (result.kind === 'already_resolved') {
           alreadyResolved += 1;
-          settled.push({
-            sequence: result.sequence,
-            choiceId: result.choiceId,
-            turnId: item.turnId,
-            resolution: result.resolution,
-          });
           params.onSettled?.(item, result.resolution);
         }
       } catch (error) {
@@ -762,7 +740,6 @@ export async function dismissAllBotChoices(params: {
     dismissed,
     alreadyResolved,
     failed,
-    settled,
     firstError,
   };
 }
@@ -924,19 +901,33 @@ export interface BotChoiceVisibilitySnapshot {
   readonly visibleRowKeys: ReadonlySet<string>;
   /** Timeline-ordered loaded entry keys (oldest -> newest) for above/below row placement. */
   readonly orderedEntryKeys?: readonly string[];
+  /** True when the loaded history window has newer unloaded pages below it (`historyWindow.after !== null`). */
+  readonly hasNewerHistory?: boolean;
+  /** False when the loaded history window reaches the oldest message (`historyWindow.before === null`). */
+  readonly hasOlderHistory?: boolean;
+  /** Full-conversation chronological turn keys (oldest -> newest) for classifying unloaded turns in bidirectional windows. */
+  readonly orderedTurnKeys?: readonly string[];
+  /** Turn keys present in the currently loaded window (matches `orderedTurnKeys`). */
+  readonly loadedTurnKeys?: ReadonlySet<string>;
+  /** Inclusive `[min, max]` Bot outbox sequence range in the currently loaded window. */
+  readonly loadedSequenceRange?: readonly [number, number] | null;
+  /** Inclusive `[min, max]` timestamp (ms) range of entries in the currently loaded window. */
+  readonly loadedTimeRange?: readonly [number, number] | null;
   /** Per-card measured viewport placement (`sequence:choiceId` -> above/visible/below). */
   readonly measuredCardPlacement?: ReadonlyMap<string, BotChoiceViewportPlacement>;
-  /**
-   * Optional per-card measured viewport visibility (`sequence:choiceId` -> visible).
-   * Used when `measuredCardPlacement` is absent.
-   */
-  readonly measuredCardVisibility?: ReadonlyMap<string, boolean>;
 }
 
 interface ViewportRowRange {
   readonly firstVisibleIdx: number;
   readonly lastVisibleIdx: number;
   readonly entryIndex: ReadonlyMap<string, number>;
+}
+
+interface UnloadedWindowBounds {
+  readonly firstLoadedTurnIdx: number;
+  readonly lastLoadedTurnIdx: number;
+  readonly turnIndex: ReadonlyMap<string, number>;
+  readonly loadedOpenSequenceRange: readonly [number, number] | null;
 }
 
 function buildViewportRowRange(
@@ -967,28 +958,104 @@ function buildViewportRowRange(
   return { firstVisibleIdx, lastVisibleIdx, entryIndex };
 }
 
+function buildUnloadedWindowBounds(
+  open: readonly BotOpenChoiceLike[],
+  snapshot: BotChoiceVisibilitySnapshot,
+): UnloadedWindowBounds | null {
+  if (!snapshot.hasNewerHistory) return null;
+  let minLoadedOpenSeq = Infinity;
+  let maxLoadedOpenSeq = -Infinity;
+  const neededTurns = new Set<string>();
+  for (const item of open) {
+    const turnId = item.turnId?.trim();
+    if (!turnId) continue;
+    if (snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnId))) {
+      if (item.sequence < minLoadedOpenSeq) minLoadedOpenSeq = item.sequence;
+      if (item.sequence > maxLoadedOpenSeq) maxLoadedOpenSeq = item.sequence;
+    } else {
+      neededTurns.add(turnId);
+    }
+  }
+  let firstLoadedTurnIdx = -1;
+  let lastLoadedTurnIdx = -1;
+  const turnIndex = new Map<string, number>();
+  const orderedTurns = snapshot.orderedTurnKeys;
+  if (orderedTurns && orderedTurns.length > 0 && neededTurns.size > 0) {
+    for (let i = 0; i < orderedTurns.length; i += 1) {
+      const turnKey = orderedTurns[i]!;
+      if (
+        snapshot.loadedTurnKeys?.has(turnKey) ||
+        snapshot.loadedEntryKeys.has(botChoiceEntryKey(turnKey))
+      ) {
+        if (firstLoadedTurnIdx === -1) firstLoadedTurnIdx = i;
+        lastLoadedTurnIdx = i;
+      }
+      if (neededTurns.has(turnKey) && !turnIndex.has(turnKey)) {
+        turnIndex.set(turnKey, i);
+      }
+    }
+  }
+  return {
+    firstLoadedTurnIdx,
+    lastLoadedTurnIdx,
+    turnIndex,
+    loadedOpenSequenceRange: Number.isFinite(minLoadedOpenSeq)
+      ? [minLoadedOpenSeq, maxLoadedOpenSeq]
+      : null,
+  };
+}
+
+function classifyUnloadedPlacement(
+  item: BotOpenChoiceLike,
+  turnId: string,
+  snapshot: BotChoiceVisibilitySnapshot,
+  unloadedBounds: UnloadedWindowBounds | null,
+): 'above' | 'below' {
+  if (!snapshot.hasNewerHistory) return 'above';
+  const seqRange = snapshot.loadedSequenceRange;
+  if (seqRange) {
+    if (item.sequence > seqRange[1]) return 'below';
+    if (item.sequence < seqRange[0]) return 'above';
+  }
+  if (unloadedBounds && unloadedBounds.firstLoadedTurnIdx !== -1) {
+    const idx = unloadedBounds.turnIndex.get(turnId);
+    if (idx !== undefined) {
+      if (idx > unloadedBounds.lastLoadedTurnIdx) return 'below';
+      if (idx < unloadedBounds.firstLoadedTurnIdx) return 'above';
+    }
+  }
+  const timeRange = snapshot.loadedTimeRange;
+  if (timeRange && Number.isFinite(item.at)) {
+    if (item.at > timeRange[1]) return 'below';
+    if (item.at < timeRange[0]) return 'above';
+  }
+  const openSeqRange = unloadedBounds?.loadedOpenSequenceRange;
+  if (openSeqRange) {
+    if (item.sequence > openSeqRange[1]) return 'below';
+    if (item.sequence < openSeqRange[0]) return 'above';
+  }
+  if (snapshot.hasOlderHistory === false) return 'below';
+  return 'above';
+}
+
 function resolvePlacementWithRange(
   item: BotOpenChoiceLike,
   snapshot: BotChoiceVisibilitySnapshot,
   rowRange: ViewportRowRange | null,
+  unloadedBounds: UnloadedWindowBounds | null,
 ): BotChoiceViewportPlacement {
   if (item.choices.resolution) return 'visible';
   if (!snapshot.inChatView) return 'above';
   const turnId = item.turnId?.trim();
   if (!turnId) return 'above';
   const entryKey = botChoiceEntryKey(turnId);
-  if (!snapshot.loadedEntryKeys.has(entryKey)) return 'above';
+  if (!snapshot.loadedEntryKeys.has(entryKey)) {
+    return classifyUnloadedPlacement(item, turnId, snapshot, unloadedBounds);
+  }
   const cardKey = botChoiceItemKey(item.sequence, item.choices.id);
   const measuredPlacement = snapshot.measuredCardPlacement?.get(cardKey);
   if (snapshot.visibleRowKeys.has(entryKey)) {
-    if (measuredPlacement) return measuredPlacement;
-    if (snapshot.measuredCardVisibility?.has(cardKey)) {
-      return snapshot.measuredCardVisibility.get(cardKey)! ? 'visible' : 'above';
-    }
-    return 'visible';
-  }
-  if (measuredPlacement === 'above' || measuredPlacement === 'below') {
-    return measuredPlacement;
+    return measuredPlacement ?? 'visible';
   }
   if (rowRange) {
     const idx = rowRange.entryIndex.get(entryKey);
@@ -998,6 +1065,9 @@ function resolvePlacementWithRange(
       return idx <= (rowRange.firstVisibleIdx + rowRange.lastVisibleIdx) / 2 ? 'above' : 'below';
     }
   }
+  if (measuredPlacement === 'above' || measuredPlacement === 'below') {
+    return measuredPlacement;
+  }
   return 'above';
 }
 
@@ -1006,7 +1076,8 @@ export function resolveOpenChoiceViewportPlacement(
   snapshot: BotChoiceVisibilitySnapshot,
 ): BotChoiceViewportPlacement {
   const rowRange = buildViewportRowRange([item], snapshot);
-  return resolvePlacementWithRange(item, snapshot, rowRange);
+  const unloadedBounds = buildUnloadedWindowBounds([item], snapshot);
+  return resolvePlacementWithRange(item, snapshot, rowRange, unloadedBounds);
 }
 
 /**
@@ -1043,7 +1114,7 @@ export interface BotChoiceViewportStripState {
   readonly activeChoice: BotOpenChoiceLike | null;
   /** Collapsed single-line prompt summary for `activeChoice`. */
   readonly summary: string;
-  /** True when `activeChoice` lives in an unloaded older history page. */
+  /** True when `activeChoice` lives in an unloaded history page. */
   readonly activeIsColdHistory: boolean;
 }
 
@@ -1099,12 +1170,13 @@ export function deriveBotChoiceViewportStrip(
     };
   }
   const rowRange = buildViewportRowRange(open, snapshot);
+  const unloadedBounds = buildUnloadedWindowBounds(open, snapshot);
   const aboveChoices: BotOpenChoiceLike[] = [];
   const visibleChoices: BotOpenChoiceLike[] = [];
   const belowChoices: BotOpenChoiceLike[] = [];
   const offViewportChoices: BotOpenChoiceLike[] = [];
   for (const item of open) {
-    const placement = resolvePlacementWithRange(item, snapshot, rowRange);
+    const placement = resolvePlacementWithRange(item, snapshot, rowRange, unloadedBounds);
     if (placement === 'visible') {
       visibleChoices.push(item);
     } else {
@@ -1169,28 +1241,4 @@ export function deriveBotChoiceViewportStrip(
     summary: collapseSingleLine(activeChoice.choices.prompt),
     activeIsColdHistory,
   };
-}
-
-/**
- * Resolves the viewport-relative jump target when pressing ↑ (-1) or ↓ (+1) on the strip.
- * Never wraps across top/bottom boundaries; returns null when no open choice exists in that direction.
- */
-export function resolveBotChoiceStripStepTarget(
-  strip: BotChoiceViewportStripState,
-  openChoices: readonly BotOpenChoiceLike[],
-  lastFocusedKey: string | null,
-  direction: -1 | 1,
-): BotOpenChoiceLike | null {
-  if (!strip.visible || strip.offViewportChoices.length === 0) return null;
-  const open = openChoices
-    .filter((item) => !item.choices.resolution)
-    .sort((a, b) => a.sequence - b.sequence);
-  return resolveStripDirectionalTarget(
-    open,
-    strip.aboveChoices,
-    strip.visibleChoices,
-    strip.belowChoices,
-    lastFocusedKey,
-    direction,
-  );
 }

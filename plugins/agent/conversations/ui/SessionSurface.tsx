@@ -5034,9 +5034,8 @@ export function createConversationUi(
                         onJumpChoice: (choice) => {
                           void handle()?.jumpToBotChoice?.(choice);
                         },
-                        onDismissAll: isBotSession()
-                          ? () => handle()?.dismissAllBotChoices?.()
-                          : undefined,
+                        onDismissAll: () =>
+                          isBotSession() ? handle()?.dismissAllBotChoices?.() : undefined,
                       }}
                     />
                   }
