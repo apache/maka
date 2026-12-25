@@ -2277,6 +2277,11 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y, true).is_some_and(|hit| hit.item.is_some() || hit.view.id() != root.id())
 }
 
+/// The innermost view at `(x, y)` (root coordinates).
+pub(crate) fn pick_view(root: &NshView, x: f32, y: f32) -> Option<NshView> {
+    pick(root, x, y, true).map(|hit| hit.view)
+}
+
 /// The innermost view at `(x, y)` (root coordinates); hosted items are
 /// looked at only with `items`.
 fn pick(root: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
