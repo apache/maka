@@ -52,6 +52,7 @@ members = [
     "products/maka/workbench",
     "products/maka/wsl-bridge",
     "platform/computer-use",
+    "platform/desktop-script",
     "platform/event-log",
     "plugins/agent/acp-executor/engine",
     "plugins/workspace/docx-preview",
