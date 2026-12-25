@@ -493,13 +493,17 @@ import {
 } from '../../../../products/maka/workbench/app/attachmentDraft';
 import {
   clearSessionReadingPosition,
+  isConversationReadingPositionKnown,
   isMissingHistoryAnchorError,
   isTransientHistoryReadError,
   loadConversationReadingPosition,
+  needsPrefixFillForRestore,
+  peekConversationReadingPosition,
   resolveConversationRestoreTarget,
   saveSessionReadingPosition,
   type ConversationReadingPosition,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
+import type { SessionHistoryCache } from './sessionPoolCore';
 
 type HistoryNavigation =
   | { kind: 'start' | 'tail' }
@@ -513,6 +517,7 @@ type HistoryWindow = Pick<ConversationHistoryPage, 'before' | 'after'> & {
 type HistoryListView = 'chat' | 'conversation';
 
 export type Control = (method: string, input: any) => Promise<any>;
+export type CachedHistoryPage = Omit<ConversationHistoryPage, 'through'> & { through: number };
 export type ExternalPromptSendResult = 'sent' | 'blocked' | 'reported';
 export type ConversationHandle = Omit<
   ComposerSession,
@@ -663,6 +668,12 @@ type ConversationProps = {
   compact?: boolean;
   /** Reports whether this transcript currently owns notEditing Alt+Up/Down turn navigation. */
   onTurnNavActive?(active: boolean): void;
+  /** Shared tail-page SWR cache and hover prefetch coordinator. */
+  historyCache?: SessionHistoryCache<CachedHistoryPage>;
+  /** True while this session is staging off-paint ahead of an atomic reveal. */
+  staging?(): boolean;
+  /** Fires once after initial rows and opening scroll settle so the host can reveal atomically. */
+  onVisualReady?(sessionId: string): void;
 };
 function indexRows(items: readonly Row[]) {
   const byId = new Map<string, Row>();
@@ -2644,6 +2655,9 @@ export function Conversation(props: ConversationProps) {
     } else jumpTrajectoryEntry(key);
   };
 
+  const readingPositionKnown = props.compact ? true : isConversationReadingPositionKnown(sessionId);
+  const peekedRestore = props.compact ? null : peekConversationReadingPosition(sessionId);
+  const opensAwayFromTail = !readingPositionKnown || Boolean(peekedRestore);
   let pendingRestore: ConversationReadingPosition | null = null;
   let degradedToTail = false;
   let initialScrollDone = props.side === true;
@@ -2653,6 +2667,121 @@ export function Conversation(props: ConversationProps) {
     initialScrollDone = true;
     initialScrolled.set(true);
   };
+  const visualReadySettled = signal(false);
+  let visualReadyFrame: ReturnType<typeof requestAnimationFrame> | undefined;
+  const notifyVisualReady = () => {
+    if (untracked(visualReadySettled) || !alive) return;
+    visualReadySettled.set(true);
+    props.onVisualReady?.(sessionId);
+  };
+  const scheduleVisualReady = () => {
+    if (untracked(visualReadySettled) || visualReadyFrame !== undefined || !alive) return;
+    if (typeof requestAnimationFrame === 'function') {
+      visualReadyFrame = requestAnimationFrame(() => {
+        visualReadyFrame = undefined;
+        notifyVisualReady();
+      });
+    } else {
+      notifyVisualReady();
+    }
+  };
+  cleanup(() => {
+    if (visualReadyFrame !== undefined) {
+      cancelAnimationFrame(visualReadyFrame);
+      visualReadyFrame = undefined;
+    }
+  });
+  const hasMissingAssistantPrefix = () =>
+    historyRows().ordered.some(
+      (row) =>
+        row.role === 'assistant' &&
+        row.field === 'body' &&
+        !row.tool &&
+        !row.sourceCitation &&
+        !hasTextPrefix(row),
+    );
+  const prefixFillExhausted = signal(false);
+  const fillingAssistantPrefix = signal(false);
+  let prefixFillOwner: object | null = null;
+  let prefixFillTask: Promise<void> | null = null;
+  let prefixFillForce = false;
+  const PREFIX_FILL_MAX_PAGES = 8;
+  const isActiveOrStaging = () => props.visible() || Boolean(props.staging?.());
+  const pendingPrefixFill = () =>
+    fillingAssistantPrefix() ||
+    (!visualReadySettled() &&
+      isActiveOrStaging() &&
+      historyWindow()?.before != null &&
+      !prefixFillExhausted() &&
+      hasMissingAssistantPrefix());
+  const fillMissingAssistantPrefixes = (options?: { force?: boolean }): Promise<void> => {
+    const force = options?.force === true;
+    const owner = historyWindow();
+    if (
+      !alive ||
+      !owner ||
+      !owner.before ||
+      !ownsWindow(owner.identity) ||
+      (!force && !isActiveOrStaging()) ||
+      !hasMissingAssistantPrefix()
+    ) {
+      return Promise.resolve();
+    }
+    if (prefixFillOwner === owner.identity && prefixFillTask !== null) {
+      if (force) prefixFillForce = true;
+      return prefixFillTask;
+    }
+    prefixFillOwner = owner.identity;
+    prefixFillForce = force;
+    prefixFillExhausted.set(false);
+    fillingAssistantPrefix.set(true);
+    const task = (async () => {
+      try {
+        for (let pages = 0; pages < PREFIX_FILL_MAX_PAGES; pages++) {
+          const current = historyWindow();
+          if (
+            !alive ||
+            (!prefixFillForce && !untracked(isActiveOrStaging)) ||
+            !current ||
+            current.identity !== owner.identity ||
+            !ownsWindow(owner.identity) ||
+            !current.before ||
+            !hasMissingAssistantPrefix()
+          ) {
+            return;
+          }
+          const loaded = await loadOlder();
+          if (!loaded) break;
+        }
+        if (alive && ownsWindow(owner.identity) && hasMissingAssistantPrefix()) {
+          prefixFillExhausted.set(true);
+        }
+      } finally {
+        if (prefixFillOwner === owner.identity) {
+          prefixFillOwner = null;
+          prefixFillTask = null;
+          prefixFillForce = false;
+          fillingAssistantPrefix.set(false);
+        }
+      }
+    })();
+    prefixFillTask = task;
+    return task;
+  };
+  effect(() => {
+    if (visualReadySettled()) return;
+    if (!isActiveOrStaging()) return;
+    if (transcriptStatus() === 'failed') {
+      untracked(notifyVisualReady);
+      return;
+    }
+    if (!ready() || !initialScrolled()) return;
+    if (historyWindow()?.before != null && !prefixFillExhausted() && hasMissingAssistantPrefix()) {
+      untracked(fillMissingAssistantPrefixes);
+      return;
+    }
+    untracked(scheduleVisualReady);
+  });
   let scrollSaveTimer: ReturnType<typeof setTimeout> | undefined;
   const cancelPendingRestore = () => {
     pendingRestore = null;
@@ -2932,6 +3061,11 @@ export function Conversation(props: ConversationProps) {
       untracked(() => syncBotOutboxCoverage());
     }
   });
+  const historyPageChars = (page: CachedHistoryPage): number => {
+    let chars = 0;
+    for (const chunk of page.chunks) chars += chunk.text.length;
+    return chars;
+  };
   const history = async (
     through: number | null,
     position: HistoryPosition,
@@ -2939,6 +3073,19 @@ export function Conversation(props: ConversationProps) {
     thought?: HistoryCursor,
     workThrough?: number,
   ) => {
+    if (
+      through === null &&
+      position.kind === 'tail' &&
+      thought === undefined &&
+      workThrough === undefined &&
+      (view === 'chat' || view === 'conversation')
+    ) {
+      const inflight = props.historyCache?.getInFlight(sessionId, view);
+      if (inflight) {
+        const prefetched = await inflight;
+        if (prefetched !== null) return prefetched;
+      }
+    }
     const page = await host.query('agent', 'history', {
       sessionId,
       through,
@@ -2990,6 +3137,7 @@ export function Conversation(props: ConversationProps) {
     followTask = null;
     followAgain = false;
     refreshFrom = null;
+    const cacheGeneration = props.historyCache?.generation(sessionId);
     const task = (async () => {
       let location = position;
       let page: Awaited<ReturnType<typeof history>>;
@@ -3068,6 +3216,19 @@ export function Conversation(props: ConversationProps) {
           loadTurnWork(key);
       }
       syncBotOutboxCoverage();
+      if (position.kind === 'tail' && page.after === null && cacheGeneration !== undefined) {
+        props.historyCache?.setIfGeneration(
+          sessionId,
+          view,
+          page,
+          historyPageChars(page),
+          cacheGeneration,
+        );
+      }
+      if (page.before !== null && hasMissingAssistantPrefix()) {
+        deferOlderUntilScroll = false;
+        fillMissingAssistantPrefixes();
+      }
       if (subscription && page.after === null && latestKnown > page.through)
         void follow().catch(report);
       return true;
@@ -3879,10 +4040,14 @@ export function Conversation(props: ConversationProps) {
     }
     return 0;
   };
+  effect(() => {
+    if (!props.visible()) cancelScrollSave();
+  });
   const scheduleScrollSave = () => {
     if (
       props.compact ||
       !alive ||
+      !props.visible() ||
       !ready() ||
       !initialScrollDone ||
       pendingRestore !== null ||
@@ -3897,7 +4062,7 @@ export function Conversation(props: ConversationProps) {
     clearTimeout(scrollSaveTimer);
     scrollSaveTimer = setTimeout(() => {
       scrollSaveTimer = undefined;
-      void captureScrollPosition();
+      if (untracked(props.visible)) void captureScrollPosition();
     }, 150);
   };
   const applyRestoredTarget = (resolved: { index: number; offset: number }) => {
@@ -3947,6 +4112,28 @@ export function Conversation(props: ConversationProps) {
     await bot.whenIdentified;
     if (!alive || pendingRestore !== target || navigation() !== null || historyDestination.explicit)
       return;
+    if (hasMissingAssistantPrefix() && historyWindow()?.before != null) {
+      const keys = displayKeys();
+      if (
+        needsPrefixFillForRestore(
+          target,
+          {
+            indexOfEntryKey: (entryKey) => keys.indexOf(entryKey),
+            fragmentOffsetAt: (index) => entryFragmentOffset(displayEntry(keys[index]!)),
+          },
+          true,
+        )
+      ) {
+        await fillMissingAssistantPrefixes({ force: true });
+        if (
+          !alive ||
+          pendingRestore !== target ||
+          navigation() !== null ||
+          historyDestination.explicit
+        )
+          return;
+      }
+    }
     const onTailPage = historyDestination.position.kind === 'tail';
     const direct = resolveRestoredIndex(target, { allowTurnFallback: !onTailPage });
     if (direct) {
@@ -4030,7 +4217,63 @@ export function Conversation(props: ConversationProps) {
       requestMetadata(
         rows().find((row) => row.position?.kind === 'live' && row.turnId === previousTurn),
       );
+    const hydrateTailFromCache = (
+      view: HistoryListView,
+      finalizeTailScroll: boolean,
+    ): number | null => {
+      const cachedTail = props.historyCache?.get(sessionId, view) ?? null;
+      if (cachedTail === null) return null;
+      const identity = {};
+      historyIdentity = identity;
+      latestKnown = Math.max(latestKnown, cachedTail.through);
+      batch(() => {
+        deferOlderUntilScroll = false;
+        historyRows.set(new HistoryRows());
+        toolSettlements.clear();
+        reconcilePendingOnTail = false;
+        turnPages.clear();
+        stepWindows.clear();
+        historyWindow.set({
+          identity,
+          view,
+          through: cachedTail.through,
+          before: cachedTail.before,
+          after: cachedTail.after,
+        });
+        publishHistory(
+          cachedTail.chunks,
+          cachedTail.through,
+          false,
+          cachedTail.after === null && cachedTail.before === null ? 0 : undefined,
+        );
+        if (!liveMotion.isHydrated()) {
+          liveMotion.seed(historyRows().byId.keys());
+          liveMotion.seed(liveRows().byId.keys());
+          liveMotion.seed(shownPending().map(stableRowId));
+          liveMotion.markHydrated();
+        }
+        ready.set(true);
+        historyFollowPaused.set(false);
+        innerReader.set(null);
+      });
+      syncBotOutboxCoverage();
+      if (finalizeTailScroll) markInitialScrollDone();
+      if (cachedTail.before !== null && hasMissingAssistantPrefix()) {
+        fillMissingAssistantPrefixes();
+      }
+      return cachedTail.through;
+    };
+    let swrThrough: number | null = null;
     let opening: Promise<void> | undefined;
+    if (
+      !ready() &&
+      !historyDestination.explicit &&
+      windowTask === null &&
+      readingPositionKnown &&
+      peekedRestore === null
+    ) {
+      swrThrough = hydrateTailFromCache(chatHistoryView(), true);
+    }
     if (!ready() && !historyDestination.explicit && windowTask === null) {
       if (!props.compact && !initialScrollDone && pendingRestore === null) {
         const saved = await loadConversationReadingPosition(sessionId);
@@ -4067,13 +4310,36 @@ export function Conversation(props: ConversationProps) {
         windowTask === null &&
         historyDestination.position.kind === 'tail'
       ) {
-        opening = resetHistory(historyDestination.position, null).then((opened) =>
-          finishInitialScroll(opened),
-        );
+        const hasPendingRestore = pendingRestore !== null;
+        swrThrough = hydrateTailFromCache(chatHistoryView(), !hasPendingRestore);
+        if (swrThrough !== null) {
+          if (hasPendingRestore) {
+            opening = finishInitialScroll(true);
+          } else {
+            list?.scrollToEnd({ animated: false });
+          }
+        } else {
+          opening = resetHistory(historyDestination.position, null).then((opened) =>
+            finishInitialScroll(opened),
+          );
+        }
       }
     }
     const [observed] = await Promise.all([observe(), opening]);
     if (!alive) return;
+    if (
+      swrThrough !== null &&
+      observed.through < swrThrough &&
+      !historyDestination.explicit &&
+      navigation() === null
+    ) {
+      props.historyCache?.invalidate(sessionId);
+      const reset = await resetHistory({ kind: 'tail' }, observed.through);
+      if (reset && alive) {
+        if (pendingRestore !== null) await finishInitialScroll(true, observed.through);
+        else list?.scrollToEnd({ animated: false });
+      }
+    }
     const tailThrough = atHistoryTail() ? historyWindow()?.through : undefined;
     const after = replayStartCursor(
       Math.min(tailThrough ?? observed.through, observed.through),
@@ -6417,7 +6683,7 @@ export function Conversation(props: ConversationProps) {
     clearStreamingFlushTimer();
     streamingFlushTimer = setTimeout(() => {
       streamingFlushTimer = undefined;
-      if (alive && inspectorOpen()) flushDeferredStreamingRows();
+      if (alive && inspectorOpen() && props.visible()) flushDeferredStreamingRows();
     }, STREAMING_EXTRACT_DEBOUNCE_MS);
   };
 
@@ -6573,7 +6839,9 @@ export function Conversation(props: ConversationProps) {
     }, fullReset);
   };
 
+  let completedOlderScanKey: string | null = null;
   const clearInspectorAssetIndex = () => {
+    completedOlderScanKey = null;
     clearStreamingFlushTimer();
     deferredStreamingRows.clear();
     indexedRowCoverage.clear();
@@ -6597,23 +6865,29 @@ export function Conversation(props: ConversationProps) {
       if (!untracked(inspectorMounted)) clearInspectorAssetIndex();
       return;
     }
+    if (!props.visible()) {
+      clearStreamingFlushTimer();
+      return;
+    }
     const known = historyRows();
     const view = stableBotView();
     const ws = workspace() || undefined;
     const modeChanged = indexedBotView !== view || indexedWorkspace !== ws;
     if (modeChanged || indexedHistoryRef !== known) {
       untracked(() => syncWindowIntoAssetIndex(modeChanged));
+    } else if (deferredStreamingRows.size > 0 && streamingFlushTimer === undefined) {
+      scheduleStreamingFlush();
     }
   });
 
   effect(() => {
-    if (!inspectorOpen()) return;
+    if (!inspectorOpen() || !props.visible()) return;
     const activeTurn = runTurn();
     untracked(() => flushDeferredStreamingRows(activeTurn));
   });
 
   effect(() => {
-    if (!inspectorOpen() || stableBotView() !== 'bot') return;
+    if (!inspectorOpen() || !props.visible() || stableBotView() !== 'bot') return;
     void stableBotTurns();
     void olderScanComplete();
     untracked(() => {
@@ -6624,16 +6898,23 @@ export function Conversation(props: ConversationProps) {
   });
 
   effect(() => {
-    if (!inspectorOpen()) return;
+    if (!inspectorOpen()) {
+      completedOlderScanKey = null;
+      olderScanComplete.set(false);
+      return;
+    }
+    if (!props.visible()) return;
     const view = stableBotView();
     const ws = workspace() || undefined;
     if (view === 'unknown') return;
+    const scanKey = `${view}\0${ws ?? ''}`;
+    if (completedOlderScanKey === scanKey) return;
     let current = true;
     olderScanComplete.set(false);
     assetsScanError.set('');
     cleanup(() => {
       current = false;
-      olderScanComplete.set(false);
+      if (completedOlderScanKey !== scanKey) olderScanComplete.set(false);
     });
     void (async () => {
       const botChat = view !== 'ordinary';
@@ -6724,6 +7005,7 @@ export function Conversation(props: ConversationProps) {
             { deferPublish: true },
           );
         }
+        completedOlderScanKey = scanKey;
         olderScanComplete.set(true);
         if (view === 'bot') {
           assetIndex.batch(
@@ -8827,6 +9109,7 @@ export function Conversation(props: ConversationProps) {
             <MessageRow
               item={row}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
+              fillingPrefix={pendingPrefixFill}
               conversationTitle={() => displayTitle() ?? undefined}
               multiSelect={batchExport.selection}
               multiSelectId={() => historySelectionId(initial.rowId)}
@@ -9480,6 +9763,7 @@ export function Conversation(props: ConversationProps) {
                 turnToc.onViewportChange();
               }}
               each={historyList()}
+              initialScrollAtEnd={!opensAwayFromTail}
               loadMoreAtStartThreshold={HISTORY_LOOKAHEAD_VIEWPORTS}
               onLoadMoreAtStart={prefetchOlder}
               onScrollDragStart={({ offset }) => {
@@ -9848,6 +10132,7 @@ export function Conversation(props: ConversationProps) {
               <SessionInspector
                 sessionId={sessionId}
                 workspacePath={isBotHeader() ? undefined : workspace() || undefined}
+                visible={props.visible}
                 floating={!inspectorSideBySide()}
                 assetsFocusTick={assetsFocusTick}
                 activeWorktree={isBotHeader() ? undefined : props.activeWorktree}
