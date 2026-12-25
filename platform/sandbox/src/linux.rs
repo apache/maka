@@ -300,8 +300,6 @@ fn sealed(bytes: &[u8]) -> io::Result<File> {
 mod tests {
     use super::*;
     use crate::filesystem::{Policy, Rule};
-    use std::hint::black_box;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn no_globs_reuses_the_compiled_policy() {
@@ -361,66 +359,5 @@ mod tests {
             launch_snapshot(&compiled),
             Err(Error::Unsupported(_))
         ));
-    }
-
-    fn median_ns(mut run: impl FnMut()) -> f64 {
-        run();
-        let mut samples = [0.0; 7];
-        for sample in &mut samples {
-            let start = Instant::now();
-            let mut iterations = 0_u64;
-            loop {
-                for _ in 0..16 {
-                    run();
-                }
-                iterations += 16;
-                let elapsed = start.elapsed();
-                if elapsed >= Duration::from_millis(30) {
-                    *sample = elapsed.as_secs_f64() * 1e9 / iterations as f64;
-                    break;
-                }
-            }
-        }
-        samples.sort_by(f64::total_cmp);
-        samples[samples.len() / 2]
-    }
-
-    #[test]
-    #[ignore = "manual Linux launch policy microbenchmark, run in release mode"]
-    fn benchmark_no_glob_launch_policy() {
-        for count in [0, 32, 256] {
-            let mut policy = Policy::uniform(Access::Read);
-            for i in 0..count {
-                policy
-                    .rules
-                    .push(Rule::subtree(format!("/work/{i}"), Access::Write));
-            }
-            let compiled = policy.compile().unwrap();
-            let before = median_ns(|| {
-                let snapshot = black_box(&compiled)
-                    .process_snapshot()
-                    .unwrap()
-                    .compile()
-                    .unwrap();
-                black_box(&snapshot);
-            });
-            let after = median_ns(|| {
-                let policy = black_box(&compiled);
-                let snapshot = launch_snapshot(policy).unwrap();
-                black_box(snapshot.as_ref().unwrap_or(policy));
-            });
-            println!("snapshot rules={count} before={before:.2} ns/op after={after:.2} ns/op");
-            let before = median_ns(|| {
-                let compiled = black_box(&policy).compile().unwrap();
-                let snapshot = compiled.process_snapshot().unwrap().compile().unwrap();
-                black_box(&snapshot);
-            });
-            let after = median_ns(|| {
-                let compiled = black_box(&policy).compile().unwrap();
-                let snapshot = launch_snapshot(&compiled).unwrap();
-                black_box(snapshot.as_ref().unwrap_or(&compiled));
-            });
-            println!("with_compile rules={count} before={before:.2} ns/op after={after:.2} ns/op");
-        }
     }
 }
