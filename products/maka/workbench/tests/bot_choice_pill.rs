@@ -144,7 +144,7 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         "Choice pill should be compact, not full-width banner: {choice_bounds:?}"
     );
 
-    // Multi-card stepping: both arrows enabled, center jumps to active (D10), ↑/↓ cycle D12/D10.
+    // Empty viewport between D10 (above) and D12 (below): both arrows enabled from anywhere.
     assert!(
         app.screen()
             .enabled("role:button[Previous pending choice]")
@@ -156,14 +156,36 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
             .unwrap()
     );
 
+    // Center jumps to nearest above (D10) -> reaches top boundary so ↑ disables while ↓ stays enabled.
     app.press("role:button[2 pending choices]").unwrap();
-    app.wait_for("text:Jumped: D10 (#1)").unwrap();
+    app.wait_for("text:/Jumped: D10 \\(#1\\)/").unwrap();
+    assert!(
+        !app.screen()
+            .enabled("role:button[Previous pending choice]")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .enabled("role:button[Next pending choice]")
+            .unwrap()
+    );
 
+    // Stepping ↓ jumps to D12 -> reaches bottom boundary so ↓ disables while ↑ re-enables.
     app.press("role:button[Next pending choice]").unwrap();
-    app.wait_for("text:Jumped: D12 (#2)").unwrap();
+    app.wait_for("text:/Jumped: D12 \\(#2\\)/").unwrap();
+    assert!(
+        app.screen()
+            .enabled("role:button[Previous pending choice]")
+            .unwrap()
+    );
+    assert!(
+        !app.screen()
+            .enabled("role:button[Next pending choice]")
+            .unwrap()
+    );
 
     app.press("role:button[Previous pending choice]").unwrap();
-    app.wait_for("text:Jumped: D10 (#3)").unwrap();
+    app.wait_for("text:/Jumped: D10 \\(#3\\)/").unwrap();
 
     // (b) Without Prompt pills: Choice Pill is first on the left, followed by Worker Pill.
     app.press("role:button[Scenario no-prompt]").unwrap();
@@ -288,11 +310,11 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
         "Expected divider gap (12..=22px) without ghost choice pill node, got {pw_gap}"
     );
 
-    // Single open choice: arrows disabled symmetrically, center click still jumps.
+    // Single open choice above viewport: ↑ is enabled and jumps to D10, ↓ is disabled.
     app.press("role:button[Scenario single-choice]").unwrap();
     app.wait_for("text:Choices·1").unwrap();
     assert!(
-        !app.screen()
+        app.screen()
             .enabled("role:button[Previous pending choice]")
             .unwrap()
     );
@@ -301,9 +323,60 @@ fn compact_choice_pill_shares_worker_row_with_exact_order_and_stepping() {
             .enabled("role:button[Next pending choice]")
             .unwrap()
     );
+    app.press("role:button[Previous pending choice]").unwrap();
+    app.wait_for("text:/Jumped: D10 \\(#1\\)/").unwrap();
+    app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
+        .unwrap();
 
-    app.press("role:button[1 pending choice]").unwrap();
-    app.wait_for("text:Jumped: D10 (#1)").unwrap();
+    // Single open choice below viewport: ↑ is disabled, ↓ is enabled and jumps to D10.
+    app.press("role:button[Scenario single-choice-below]")
+        .unwrap();
+    app.wait_for("text:Choices·1").unwrap();
+    assert!(
+        !app.screen()
+            .enabled("role:button[Previous pending choice]")
+            .unwrap()
+    );
+    assert!(
+        app.screen()
+            .enabled("role:button[Next pending choice]")
+            .unwrap()
+    );
+    app.press("role:button[Next pending choice]").unwrap();
+    app.wait_for("text:/Jumped: D10 \\(#1\\)/").unwrap();
+    app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
+        .unwrap();
+
+    // Switching from a regular (non-Bot) session into the Bot session keeps Dismiss All available.
+    app.press("role:button[Scenario regular-session]").unwrap();
+    app.wait_for_gone("text:Choices·1", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for_gone("text:Choices·2", Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        !app.screen()
+            .matches("role:button[Dismiss all pending choices]")
+            .unwrap()
+    );
+
+    // Dismiss All two-step confirmation: first click arms confirm, nav click cancels, second confirms.
+    app.press("role:button[Scenario choice-only]").unwrap();
+    app.wait_for("text:Choices·2").unwrap();
+    app.press("role:button[Dismiss all pending choices]")
+        .unwrap();
+    app.wait_for("text:Dismiss all?").unwrap();
+    app.press("role:button[Previous pending choice]").unwrap();
+    app.wait_for_gone("text:Dismiss all?", Duration::from_secs(2))
+        .unwrap();
+    app.wait_for("text:/DismissedAll: #0/").unwrap();
+    app.press("role:button[Dismiss all pending choices]")
+        .unwrap();
+    app.wait_for("text:Dismiss all?").unwrap();
+    app.press("role:button[Confirm dismiss all pending choices]")
+        .unwrap();
+    app.wait_for("text:/DismissedAll: #1/").unwrap();
+    app.wait_for_gone("text:Choices·2", Duration::from_secs(2))
+        .unwrap();
 
     // (f) All empty (no Prompt, no Worker, all choices visible): outer BotWorkerPills container unmounts completely.
     app.press("role:button[Scenario all-visible]").unwrap();
@@ -335,6 +408,8 @@ fn compact_choice_pill_renders_zh_cn_label_without_summary() {
     app.wait_for("text:待选择·2").unwrap();
     assert!(!app.screen().shows("Pick rollout strategy"));
     assert!(!app.screen().shows("Approve budget"));
+    app.press("role:button[关闭全部待选择]").unwrap();
+    app.wait_for("text:确认关闭").unwrap();
 }
 
 #[test]
@@ -405,6 +480,12 @@ fn touch_idiom_aligns_pill_row_heights_and_36pt_choice_hit_targets() {
         .unwrap()
         .unwrap()
         .bounds;
+    let dismiss_btn = app
+        .screen()
+        .layout("role:button[Dismiss all pending choices]")
+        .unwrap()
+        .unwrap()
+        .bounds;
 
     // Inner buttons stretch to the full inner height (36 - 2 * borderWidth = 34pt) without overflowing the border.
     assert!(
@@ -418,6 +499,10 @@ fn touch_idiom_aligns_pill_row_heights_and_36pt_choice_hit_targets() {
     assert!(
         (34.0..=36.0).contains(&next_btn.size.height.0) && next_btn.size.width.0 >= 36.0,
         "Touch next arrow hit target should fill inner height and be 36pt wide: {next_btn:?}"
+    );
+    assert!(
+        (34.0..=36.0).contains(&dismiss_btn.size.height.0) && dismiss_btn.size.width.0 >= 36.0,
+        "Touch dismiss-all button hit target should fill inner height and be 36pt wide: {dismiss_btn:?}"
     );
 }
 

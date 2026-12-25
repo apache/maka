@@ -497,6 +497,7 @@ export function BotWorkerPills(props: {
             visibility={() => choiceStripConfig.visibility()}
             lastFocusedKey={() => choiceStripConfig.lastFocusedKey?.() ?? null}
             onJumpChoice={(choice) => choiceStripConfig.onJumpChoice(choice)}
+            onDismissAll={choiceStripConfig.onDismissAll}
           />
         ) : null}
         <Each of={visibleWorkers()} key={(worker) => worker.id}>
