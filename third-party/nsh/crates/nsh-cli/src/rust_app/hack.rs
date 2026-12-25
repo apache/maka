@@ -24,7 +24,7 @@ pub(super) fn describe_packages(
     describe: &str,
     triple: &str,
 ) -> Option<HashSet<(String, String)>> {
-    let output = Command::new(cargo())
+    let output = cargo_command()
         .args([
             "tree",
             "-p",
@@ -57,6 +57,18 @@ pub(super) fn parse_tree_packages(text: &str) -> HashSet<(String, String)> {
             Some((name.to_owned(), version.to_owned()))
         })
         .collect()
+}
+
+/// Whether `cargo tree -f "{p}|{f}"` printed `package` with `feature` on.
+pub(super) fn tree_has_feature(text: &str, package: &str, feature: &str) -> bool {
+    text.lines().any(|line| {
+        // A package shown before ends in ` (*)`.
+        let line = line.trim_end_matches(" (*)");
+        line.rsplit_once('|').is_some_and(|(p, features)| {
+            p.split_whitespace().next() == Some(package)
+                && features.split(',').any(|f| f == feature)
+        })
+    })
 }
 
 /// The `[target.'<triple>'.dependencies]` and `build-dependencies` of the
@@ -432,7 +444,7 @@ impl RustApp {
         let Some(own) = describe_packages(ws, &self.bin("describe"), &triple) else {
             return;
         };
-        let metadata = Command::new(cargo())
+        let metadata = cargo_command()
             .args(["metadata", "--format-version", "1", "--filter-platform"])
             .arg(&triple)
             .arg("--manifest-path")

@@ -94,6 +94,8 @@ export type RuntimeProtocol =
   | AgentExecutors
   | AgentExternalAgentsRead
   | AgentExternalAgents
+  | AgentExternalAcpCandidatesRead
+  | AgentExternalAcpCandidates
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -917,6 +919,7 @@ export type AgentModelsRead =
   | {
       kind: 'start';
       query?: string;
+      limit?: number | null;
     }
   | {
       kind: 'continue';
@@ -6895,6 +6898,7 @@ export interface WebProbe {
 export interface AgentModelsCursor {
   query: string;
   offset: number;
+  limit?: number | null;
 }
 export interface AgentModelChoice {
   hostRootId?: string | null;
@@ -6983,6 +6987,15 @@ export interface AgentExternalRuntime {
   installation: AgentExternalInstallation;
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
+}
+export interface AgentExternalAcpCandidatesRead {}
+export interface AgentExternalAcpCandidates {
+  candidates: AgentExternalAcpCandidate[];
+}
+export interface AgentExternalAcpCandidate {
+  name: string;
+  executable: string;
+  args: string[];
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
@@ -7608,6 +7621,7 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  gitBashCandidates: string[];
   decisions: DecisionPolicy;
   promptTemplates: PromptTemplate[];
   imageGeneration: ImageGenerationPolicy;
@@ -9854,6 +9868,9 @@ export interface ModelPartIdentity {
  * Display preview only; the original input retains complete text and provenance.
  */
 export interface HistoryQuote {
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  sourceSessionId?: string | null;
   text: string;
   label?: string | null;
   truncated: boolean;

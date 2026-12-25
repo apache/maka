@@ -2388,11 +2388,12 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
             .unwrap();
         assert_eq!(before, 2);
         maka_event_log::migration::run(&c, &catalog).unwrap();
+        let latest_version = catalog.iter().map(|m| m.version).max().unwrap();
         assert_eq!(
             c.query_row("SELECT MAX(version) FROM _sqlx_migrations", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            112
+            latest_version
         );
         assert_eq!(
             c.query_row(

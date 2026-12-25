@@ -281,7 +281,11 @@ impl Field {
                     changed = self.model.delete(Unit::Char, false);
                 }
             }
-            Yank => changed = self.model.insert(kill, config.max_length).is_some(),
+            Yank => {
+                if !kill.is_empty() {
+                    changed = self.model.insert(kill, config.max_length).is_some();
+                }
+            }
             Transpose => {
                 let caret = self.model.caret();
                 if !self.model.has_selection() && caret > 0 {

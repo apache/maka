@@ -28,8 +28,8 @@ use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points, ViewKind,
     geometry::{bounds, point, size},
     selection::{
-        Direction, KeptRows, Movement, SelectionModel, SelectionTexts, TextPosition, TextTree,
-        autoscroll_step, list_texts,
+        Direction, KeptRows, Movement, SelectionDocument, SelectionModel, SelectionTexts,
+        TextPosition, TextTree, autoscroll_step, list_texts,
     },
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -58,6 +58,8 @@ struct Texts {
     frames: Vec<Bounds<Points>>,
     /// The list marker beside each text (`selection::marker_of`).
     markers: Vec<Option<String>>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl SelectionTexts for Texts {
@@ -98,6 +100,14 @@ impl SelectionTexts for Texts {
         self.markers[i].as_deref()
     }
 
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.views[i].state().props().document_line
+    }
+
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {
         let ((x, y), z) = self.origins[i];
         crate::text::range_rects(&self.views[i].state(), range.start, range.end)
@@ -126,7 +136,10 @@ static COLLECT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 fn collect(area: &NshView) -> Texts {
     #[cfg(test)]
     COLLECT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut texts = Texts::default();
+    let mut texts = Texts {
+        document: area.state().props().selection_document.clone(),
+        ..Texts::default()
+    };
     for listed in list_texts(&Views, area) {
         texts.views.push(listed.view);
         texts.contents.push(listed.text);
@@ -146,7 +159,9 @@ impl TextTree for Views {
     type View = NshView;
 
     fn hidden(&self, view: &NshView) -> bool {
-        view.is_hidden()
+        // A view animating out is no longer in the area: its text would go
+        // with no batch to list the texts again.
+        view.is_hidden() || view.state().live.as_ref().is_some_and(|l| l.dying())
     }
 
     fn text(&self, view: &NshView) -> Option<(Arc<AttributedText>, Bounds<Points>)> {
@@ -251,7 +266,7 @@ struct Active {
 impl Active {
     fn new(area: &NshView) -> Self {
         Self {
-            area: objc2::rc::Weak::from(&**area),
+            area: area.weak(),
             model: SelectionModel::new(),
             shown: Vec::new(),
             dragging: Cell::new(false),
@@ -290,7 +305,7 @@ impl Active {
         for (view, part) in texts.views.iter().zip(parts) {
             crate::text::set_area_range(view, part);
             if part.is_some() {
-                self.shown.push(objc2::rc::Weak::from(&**view));
+                self.shown.push(view.weak());
             }
         }
     }
@@ -443,6 +458,11 @@ impl AreaSelection {
                 send(surface, (id, Selected::default()));
             }
         }
+    }
+
+    /// The selectable view last pressed.
+    pub(crate) fn view(&self) -> Option<NshView> {
+        self.active.borrow().as_ref().and_then(Active::area)
     }
 
     /// Whether something is selected.
@@ -784,13 +804,10 @@ fn autoscroll_frame(surface: &Rc<Surface>, scale: f32) -> bool {
     true
 }
 
-/// The batch is applied: the texts of the area that has a selection are
-/// listed again when `dirty` (new content, texts added or gone, or geometry
-/// changed).
-pub(crate) fn end_batch(surface: &Surface, dirty: bool) {
-    if !dirty {
-        return;
-    }
+/// The batch is applied, with new content, texts added or gone, or geometry
+/// changed: the texts of the area that has a selection are listed again. The
+/// selection of an area the batch took out (`gone`) ends with it.
+pub(crate) fn end_batch(surface: &Surface, gone: impl Fn(&NshView) -> bool) {
     let mut slot = surface.selection.area.active.borrow_mut();
     let Some(active) = slot.as_mut() else {
         return;
@@ -802,7 +819,7 @@ pub(crate) fn end_batch(surface: &Surface, dirty: bool) {
         *slot = None;
         return;
     };
-    if !area.state().props().selectable_view {
+    if gone(&area) || !area.state().props().selectable_view {
         drop(slot);
         surface.selection.area.clear(surface);
         return;
@@ -873,13 +890,16 @@ pub(crate) fn cursor_above(view: &NshView) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
-    use std::sync::{Arc, Mutex, MutexGuard};
-    use std::time::Instant;
+    use std::{
+        rc::Rc,
+        sync::{Arc, Mutex, MutexGuard},
+        time::Instant,
+    };
 
     use nsh_core::{
-        AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
-        ResolvedTextStyle, Size, TextEngine, ViewKind, ViewProps, ViewStyle,
+        AttributedText, Bounds, Color, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch,
+        MountItem, Point, Points, ROOT_ID, ResolvedTextStyle, Size, TextEngine, ViewKind,
+        ViewProps, ViewStyle,
     };
     use nsh_engine::Environment;
     use objc2::MainThreadMarker;
@@ -1081,6 +1101,130 @@ mod tests {
                 selected.contains("row 4"),
                 "after scrolling +120pt, viewport y=50 must select through row 4, got `{selected}`"
             );
+        }
+    }
+
+    /// What is selected in a view a batch takes out goes as the batch ends,
+    /// though the view is freed frames later, deleted once JS lets go of it
+    /// or still animates out: a text alone, one that goes with the area
+    /// around it, and one whose row leaves an area. Another row that goes, or
+    /// a move, keeps it.
+    #[test]
+    fn a_view_taken_out_leaves_nothing_selected() {
+        let _lock = lock_detached();
+        let engine = crate::text::CoreTextEngine::default();
+        const AREA: u32 = 100;
+        const ROW: u32 = 101;
+        const TEXT: u32 = 102;
+        const OTHER_ROW: u32 = 103;
+        const OTHER_TEXT: u32 = 104;
+        let delete = |ids: &[u32]| -> Vec<MountItem> {
+            ids.iter().map(|&id| MountItem::Delete { id }).collect()
+        };
+        let remove = |id| vec![MountItem::Remove { id }];
+        let fade = |mut items: Vec<MountItem>| {
+            items.insert(
+                0,
+                MountItem::LayoutAnimation(LayoutAnimation {
+                    delete: Some(LayoutTransition::new(LayoutCurve::Linear, 1000.0)),
+                    ..Default::default()
+                }),
+            );
+            items
+        };
+        for (in_area, out) in [
+            (false, delete(&[TEXT, ROW])),
+            (false, remove(ROW)),
+            (false, fade(delete(&[TEXT, ROW]))),
+            (true, delete(&[TEXT, ROW])),
+            (true, fade(delete(&[TEXT, ROW]))),
+            (true, delete(&[TEXT, ROW, AREA])),
+            (true, remove(AREA)),
+        ] {
+            let surface = mounted_surface(300.0, 120.0);
+            let mut area_props = Box::<ViewProps>::default();
+            area_props.selectable_view = in_area;
+            let mut items = vec![
+                MountItem::Create {
+                    id: AREA,
+                    kind: ViewKind::View,
+                },
+                frame_item(AREA, 0.0, 0.0, 300.0, 120.0),
+                MountItem::ViewProps {
+                    id: AREA,
+                    props: area_props,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: AREA,
+                    before: None,
+                },
+            ];
+            for (row, id, y) in [(ROW, TEXT, 0.0), (OTHER_ROW, OTHER_TEXT, 40.0)] {
+                items.extend([
+                    MountItem::Create {
+                        id: row,
+                        kind: ViewKind::View,
+                    },
+                    frame_item(row, 0.0, y, 300.0, 40.0),
+                    MountItem::Insert {
+                        parent: AREA,
+                        child: row,
+                        before: None,
+                    },
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Text,
+                    },
+                    frame_item(id, 0.0, 0.0, 300.0, 32.0),
+                    MountItem::Insert {
+                        parent: row,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+                let mut item = make_row_text(&engine, id, "selected words", 300.0);
+                if let MountItem::Text { text, .. } = &mut item {
+                    Arc::make_mut(text).selectable = (!in_area).then_some(true);
+                }
+                items.push(item);
+            }
+            apply_batch(&surface, &MountBatch { items });
+
+            let view = |id: u32| surface.mounter.borrow().views[&id].clone();
+            if in_area {
+                down(&surface, &view(AREA), 1.0, 10.0, 3, false, false);
+            } else {
+                crate::text::selection_down(
+                    &surface,
+                    Some(&view(TEXT)),
+                    1.0,
+                    10.0,
+                    3,
+                    false,
+                    false,
+                );
+            }
+            let selected = || crate::text::selection_text(&surface);
+            assert_eq!(selected().as_deref(), Some("selected words"));
+
+            let mut kept = delete(&[OTHER_TEXT, OTHER_ROW]);
+            kept.extend(remove(ROW));
+            kept.push(MountItem::Insert {
+                parent: AREA,
+                child: ROW,
+                before: None,
+            });
+            apply_batch(&surface, &MountBatch { items: kept });
+            assert_eq!(selected().as_deref(), Some("selected words"));
+
+            // Held, as the views waiting to be freed are.
+            let held = [AREA, ROW, TEXT].map(view);
+            let case = format!("area {in_area}, {out:?}");
+            apply_batch(&surface, &MountBatch { items: out });
+            assert_eq!(selected(), None, "{case}");
+            assert!(!crate::text::can_copy(&surface), "{case}");
+            drop(held);
         }
     }
 

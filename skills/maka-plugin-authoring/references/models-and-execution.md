@@ -1,20 +1,23 @@
-# Models and Agent execution
+# Models and Agent Execution
 
-The ordinary Agent service owns sessions, message admission, active runs, queued
-messages and their original execution basis. The settings service owns connection
-configuration and credentials; model selection uses an observed connection revision,
-model identity and supported thinking level. Use their generated contracts and
-configuration schemas instead of reproducing their state in a UI plugin.
+## Ownership Boundaries
 
-The application SDK does not currently export a JavaScript `models.register`,
-executor-session factory or global model interception API. Extending model execution
-requires an explicit native/provider integration with its actual owning runtime.
-In a checkout inspect `plugins/agent/native/src/model.rs`, `owner.rs`, `tools.rs`,
-`plugins/settings/native` and the underlying provider/model crates.
+- **Agent service**: Owns sessions, message admission, active runs, queued messages, and each run's original execution basis.
+- **Settings service**: Owns provider connections, credentials, and model configuration. Model selection references an observed connection revision, model identity, and supported thinking level.
 
-Changes must preserve admission and recovery: accepted queue contents retain their
-original source, requested model and configuration facts; opaque tool/provider
-activations are not assumed equivalent after restart. A changed or unavailable
-execution basis is observable and cannot silently fall back to another model,
-workspace or authority. Tests should inspect the actual provider request and the
-original durable records, not only selector state.
+UI and Host plugins should read and mutate these through their generated contracts (`references/sdk/contracts/`) and configuration schemas (`references/sdk/configurations.ts`) rather than duplicating session or connection state.
+
+## What Is (and Isn't) in the JS SDK
+
+The JavaScript plugin SDK does **not** currently expose a `models.register` API, a custom executor-session factory, or a global model-interception hook.
+
+To add or modify model providers or Agent execution paths, build a native Rust integration in the owning runtime:
+
+- Agent runtime: `plugins/agent/native/src/model.rs`, `plugins/agent/native/src/owner.rs`, `plugins/agent/native/src/tools.rs`
+- Provider connections & credentials: `plugins/settings/native` and the underlying provider crates
+
+## Invariants for Execution Changes
+
+- **Preserve admission facts**: Queued messages must retain their original source, requested model, and configuration revision. Do not assume opaque tool or provider activations remain equivalent after a restart.
+- **No silent fallback**: If the original model, workspace, or authority changes or becomes unavailable, surface that clearly instead of silently substituting another model or permission scope.
+- **Test the real boundary**: Verify actual outgoing provider requests and durable records, not just UI selector state.

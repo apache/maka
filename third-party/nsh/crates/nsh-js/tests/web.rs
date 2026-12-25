@@ -40,7 +40,7 @@ const REPORT: &str =
 /// The text the last `report` call made.
 fn output(host: &Host) -> String {
     let mut ops = Vec::new();
-    host.take_ops(&mut ops);
+    ops.extend(host.take_ops().ops);
     ops.into_iter()
         .rev()
         .find_map(|op| match op {
@@ -2229,4 +2229,244 @@ fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
         out,
         r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
     );
+}
+
+#[test]
+fn date_to_locale_methods_follow_ecma402_required_defaults_and_styles() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const d = new Date(Date.UTC(2026, 0, 15, 17, 5, 9));
+        const fmt = (options) =>
+            new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...options }).format(d);
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = [
+            // toLocaleDateString requires date fields: time-only options get default date fields.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+            d.toLocaleDateString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false })
+                === fmt({ year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", hour12: false }),
+            // Explicit date field satisfies required="date" without adding defaults.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric" }),
+
+            // toLocaleTimeString requires time fields: date-only options get default time fields.
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", year: "numeric", hour12: false }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", year: "numeric", hour12: false })
+                === fmt({ year: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", weekday: "short", hour12: false })
+                === fmt({ weekday: "short", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+            // Explicit time field satisfies required="time" without adding defaults.
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+
+            // toLocaleString uses required="any", defaults="all": one side alone does not add the other.
+            d.toLocaleString("en-US", { timeZone: "UTC", year: "numeric" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", hour: "2-digit", hour12: false }),
+            d.toLocaleString("en-US", { timeZone: "UTC", hour12: false })
+                === fmt({ year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric", hour12: false }),
+
+            // Disallowed style combinations throw TypeError per ECMA-402.
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", timeStyle: "short" })),
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", timeStyle: "bogus" })),
+            err(() => d.toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "short", timeStyle: "short" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "short" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "bogus" })),
+            err(() => d.toLocaleTimeString("en-US", { timeZone: "UTC", dateStyle: "short", timeStyle: "short" })),
+            err(() => new Intl.DateTimeFormat("en-US", { dateStyle: "short", era: "short" })),
+            err(() => new Intl.DateTimeFormat("en-US", { timeStyle: "short", dayPeriod: "short" })),
+
+            // Allowed style usages keep working.
+            d.toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "short" }),
+            d.toLocaleTimeString("en-US", { timeZone: "UTC", timeStyle: "short" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", dateStyle: "short" }),
+            d.toLocaleString("en-US", { timeZone: "UTC", timeStyle: "short" }),
+
+            // Invalid Date returns "Invalid Date" before option validation.
+            new Date(NaN).toLocaleDateString("en-US", { timeStyle: "short" }),
+            new Date(NaN).toLocaleTimeString("en-US", { dateStyle: "short" }),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["1/15/2026, 17",true,"2026","2026, 17:05:09",true,true,"17","2026","17",true,"TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","TypeError","1/15/26","5:05 PM","1/15/26","5:05 PM","Invalid Date","Invalid Date"]"#
+    );
+}
+
+#[test]
+fn remove_event_listener_ignores_nullish_protects_handlers_and_rejects_primitives() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const log = [];
+
+        // 1. removeEventListener with undefined must not remove `onabort`.
+        const ac1 = new AbortController();
+        ac1.signal.onabort = () => log.push("onabort-1");
+        ac1.signal.removeEventListener("abort", undefined);
+        ac1.abort();
+
+        // 2. Omitting callback must not permanently break reassigned `onabort`.
+        const ac2 = new AbortController();
+        ac2.signal.onabort = () => log.push("stale");
+        ac2.signal.removeEventListener("abort");
+        ac2.signal.onabort = () => log.push("onabort-2");
+        ac2.abort();
+
+        // 3. Passing null is also a no-op and preserves `onabort`.
+        const ac3 = new AbortController();
+        ac3.signal.onabort = () => log.push("onabort-3");
+        ac3.signal.removeEventListener("abort", null);
+        ac3.abort();
+
+        // 4. Setting `onabort = null` still removes the handler attribute.
+        const ac4 = new AbortController();
+        ac4.signal.onabort = () => log.push("removed");
+        ac4.signal.onabort = null;
+        ac4.abort();
+
+        // 5. Non-nullish primitive callbacks and non-EventTarget receivers throw TypeError.
+        const err = (f) => {
+            try {
+                f();
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+        const t = new EventTarget();
+        const errors = [
+            err(() => t.removeEventListener("x", 123)),
+            err(() => t.removeEventListener("x", "fn")),
+            err(() => t.removeEventListener("x", true)),
+            err(() => t.removeEventListener("x", Symbol("s"))),
+            err(() => EventTarget.prototype.removeEventListener.call({}, "x", null)),
+        ];
+
+        // 6. Normal function and EventListenerObject removal keeps working.
+        const fn = () => log.push("fn");
+        const obj = { handleEvent() { log.push("obj"); } };
+        t.addEventListener("ping", fn);
+        t.addEventListener("ping", obj, { capture: true });
+        t.removeEventListener("ping", fn);
+        t.removeEventListener("ping", obj, false);
+        t.dispatchEvent(new Event("ping"));
+        t.removeEventListener("ping", obj, true);
+        t.dispatchEvent(new Event("ping"));
+
+        globalThis.out = { log, errors };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"log":["onabort-1","onabort-2","onabort-3","obj"],"errors":["TypeError","TypeError","TypeError","TypeError","TypeError"]}"#
+    );
+}
+
+#[test]
+fn number_format_use_grouping_follows_ecma402_coercion() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const resolved = (opts) => new Intl.NumberFormat("en-US", opts).resolvedOptions().useGrouping;
+        const err = (opts) => {
+            try {
+                new Intl.NumberFormat("en-US", opts);
+                return "ok";
+            } catch (e) {
+                return e.name;
+            }
+        };
+
+        globalThis.out = {
+            // Falsy values disable grouping (ECMA-402 GetBooleanOrStringNumberFormatOption step 4).
+            falsy: [false, null, 0, -0, NaN, 0n, ""].map((useGrouping) => {
+                const nf = new Intl.NumberFormat("en-US", { useGrouping });
+                return [nf.resolvedOptions().useGrouping, nf.format(10000)];
+            }),
+            // `true` selects "always"; `undefined` selects the notation fallback.
+            special: [
+                resolved({ useGrouping: true }),
+                resolved({ useGrouping: undefined }),
+                resolved({ notation: "compact", useGrouping: undefined }),
+            ],
+            // String "true"/"false" and boxed Boolean resolve to the notation fallback.
+            fallback: [
+                resolved({ useGrouping: "true" }),
+                resolved({ useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: "true" }),
+                resolved({ notation: "compact", useGrouping: "false" }),
+                resolved({ notation: "compact", useGrouping: new Boolean(false) }),
+            ],
+            // Truthy objects stringify via ToString; explicit strings keep their mode.
+            strings: [
+                resolved({ useGrouping: "always" }),
+                resolved({ useGrouping: "auto" }),
+                resolved({ useGrouping: "min2" }),
+                resolved({ useGrouping: { toString() { return "always"; } } }),
+            ],
+            // Invalid truthy values (including an object whose toString() is "") throw RangeError;
+            // Symbols throw TypeError during ToString.
+            errors: [
+                err({ useGrouping: 1 }),
+                err({ useGrouping: "bogus" }),
+                err({ useGrouping: { toString() { return ""; } } }),
+                err({ useGrouping: Symbol("g") }),
+            ],
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"falsy":[[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"]],"special":["always","auto","min2"],"fallback":["auto","auto","min2","min2","min2"],"strings":["always","auto","min2","always"],"errors":["RangeError","RangeError","RangeError","TypeError"]}"#
+    );
+}
+
+#[test]
+fn number_format_parses_empty_and_whitespace_strings_as_zero() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US");
+        const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        globalThis.out = {
+            zeros: ["", "   ", "\t\n\r", "\u00a0", "\ufeff"].map((s) => plain.format(s)),
+            currency: ["", "  "].map((s) => usd.format(s)),
+            parts: plain.formatToParts(""),
+            bomNumber: plain.format("\ufeff 42.5 "),
+            nans: ["+", "-", " - ", ".", "+.", "-.", "abc"].map((s) => plain.format(s)),
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"zeros":["0","0","0","0","0"],"currency":["$0.00","$0.00"],"parts":[{"type":"integer","value":"0"}],"bomNumber":"42.5","nans":["NaN","NaN","NaN","NaN","NaN","NaN","NaN"]}"#
+    );
+}
+
+/// A long string put together with `+` or a template (a rope to the engine)
+/// is read digit by digit, as any other decimal string.
+#[test]
+fn number_format_reads_a_long_string_put_together() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US", { useGrouping: false });
+        const zeros = "0".repeat(600);
+        const flat = ["1", zeros].join("");
+        globalThis.out = [`1${zeros}`, "1" + zeros, flat].map((s) => plain.format(s) === flat);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
 }

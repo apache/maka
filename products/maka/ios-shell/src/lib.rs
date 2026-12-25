@@ -17,16 +17,28 @@
  * under the License.
  */
 
+#[cfg(target_os = "ios")]
+mod accessibility;
 mod attachments;
 pub mod bridge;
+#[cfg(target_os = "ios")]
+mod catalog_search;
 #[cfg(not(target_os = "ios"))]
 mod dictation_unavailable;
 mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
 mod media;
+#[cfg(target_os = "ios")]
+mod notification_actions;
+#[cfg(target_os = "ios")]
+mod paste;
+#[cfg(target_os = "ios")]
+mod rotors;
 #[cfg(any(target_os = "ios", test))]
 mod scanner;
+#[cfg(target_os = "ios")]
+mod symbols;
 
 use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy};
 
@@ -130,13 +142,23 @@ pub fn run() {
                 .expect("iOS Application Support")
                 .join("Maka")
         });
+    notification_actions::install();
     let host = HostChannel::new();
+    accessibility::install(host.clone());
     bridge::refresh::install(host.clone(), support_dir.clone(), runtime.handle().clone());
     nsh_platform_ios::set_components(|components| {
         launch::register(components);
         bridge::preview::register(components);
+        paste::register(components);
+        symbols::register(components);
         scanner::register(components);
-        components.register_file_drop_contents("maka-chat-drop", 4, attachments::MAX_SIZE);
+        rotors::register(components);
+        catalog_search::register(components);
+        components.register_file_drop_contents(
+            "maka-chat-drop",
+            nsh_core::picker::MAX_PICKED,
+            attachments::MAX_SIZE,
+        );
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(
@@ -151,18 +173,11 @@ pub fn run() {
 }
 
 #[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
-    use nsh_testing::DialogAnswer;
-    use serde_json::json;
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
-
+fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
+    use std::path::Path;
     let out = tempfile::tempdir().unwrap();
     let fixture = maka_ui_build::compile_cached_with_modules(
-        Path::new("tests/shareReply.tsx"),
+        Path::new(path),
         out.path(),
         Some(Path::new("../../..")),
         "fixture",
@@ -177,11 +192,25 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
     assert!(caps.fs.read.is_empty());
     assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
     bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    let mut app = nsh_testing::Headless::start(EngineConfig {
+    nsh_testing::Headless::start(EngineConfig {
+        host,
         ui_sets: ui_sets(None),
         ..EngineConfig::new(bundle)
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
+    use nsh_testing::DialogAnswer;
+    use serde_json::json;
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
+    };
+
+    let mut app = preview_fixture("tests/shareReply.tsx", HostChannel::new());
     app.wait_for("text:ready").unwrap();
     app.set_clipboard(Some("sentinel".into()));
     let fake = "nsh-extra/share";
@@ -315,4 +344,30 @@ fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
         app.screen().clipboard(),
         Some(format!("a*b\n- user\n  2) next\n\n{plain}").as_str())
     );
+}
+
+#[cfg(all(test, not(target_os = "ios")))]
+#[test]
+fn menu_only_exposes_verified_bytes_from_the_current_connection() {
+    use serde_json::json;
+    let host = HostChannel::new();
+    let (send, reads) = std::sync::mpsc::channel();
+    host.handle("ios.hostQuery", move |call| {
+        let query = call.data().clone();
+        send.send(query.clone()).unwrap();
+        call.resolve(json!({"value":{
+            "source":query["input"]["source"], "kind":"ready", "offset":0,
+            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "totalBytes":68, "mimeType":"image/png",
+            "digest":"sha256:6b1048f8a6d40bac0b2954c18fefa40c4ea7a96120fc2e54b7317c0e43c2bbec"
+        }}));
+    });
+    let mut app = preview_fixture("tests/menuPreview.tsx", host);
+    app.wait_for("text:cold").unwrap();
+    assert!(reads.try_recv().is_err());
+    app.press("role:button[Open]").unwrap();
+    app.wait_for("text:verified").unwrap();
+    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [
+        json!({"kind":"uploaded","id":"doc"}), json!({"kind":"artifact","id":"art"})
+    ].map(|source| json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
+        "input":{"sessionId":"chat","source":source,"offset":0}})));
 }

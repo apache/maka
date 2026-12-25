@@ -373,6 +373,7 @@ export interface ConversationPreviewHandle {
   leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;
   workspaceState?(): 'loading' | 'ready' | 'unavailable';
   modalSuppressed(): boolean;
+  hide?(): void;
   close(): void;
   focused(): boolean;
 }
@@ -508,6 +509,8 @@ export interface SettingsViewInput {
   isLocalTarget?(): boolean;
   /** Register Settings leave/busy guards so the host can confirm unsaved edits before switching computers. */
   attach?(handle: SettingsViewHandle): () => void;
+  /** Current docked sidebar width from the workbench so Settings aligns its content panel edge. */
+  sidebarWidth?(): number;
   readonly model?: ModelSelection;
 }
 

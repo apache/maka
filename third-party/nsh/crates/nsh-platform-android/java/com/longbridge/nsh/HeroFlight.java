@@ -37,25 +37,35 @@ final class HeroFlight {
     /** The links as they were when the pop began: ones the core sends during it are for the next. */
     private final int[] links;
     private final List<Hero> heroes = new ArrayList<>();
+    /** How far the page's pop already was as the flight started (a pop that turns its push back), else 0. */
+    private final float from;
+    /**
+     * The page's opacity as the flight started: a pop that turns back the push of a fading page starts with it part
+     * faded in, and the heroes, drawn over it, start as faded and come in as they go.
+     */
+    private final float fromAlpha;
     private float t;
     private boolean resolved, ended;
 
-    private HeroFlight(StackBox stack, StackBox.ScreenBox page, StackBox.ScreenBox lower) {
+    private HeroFlight(StackBox stack, StackBox.ScreenBox page, StackBox.ScreenBox lower, float from) {
         this.stack = stack;
         this.mounter = stack.mounter;
         this.page = page;
         this.lower = lower;
         this.links = page.heroLinks;
+        this.from = from;
+        this.fromAlpha = from > 0 ? page.getAlpha() : 1;
     }
 
     /**
      * The flight of {@code page}'s heroes into {@code lower}, or null when none runs: the page has no hero with a
      * source (the core lists none, also under reduced motion), the stack is not drawn by the GPU, or render nodes are
      * not public (before Android 10), where the core moves the sources itself once the app takes the page out.
+     * {@code from}: how far the page's pop already is; the heroes go from where they are over the rest of it.
      */
-    static HeroFlight start(StackBox stack, StackBox.ScreenBox page, StackBox.ScreenBox lower) {
+    static HeroFlight start(StackBox stack, StackBox.ScreenBox page, StackBox.ScreenBox lower, float from) {
         if (Build.VERSION.SDK_INT < 29 || page.heroLinks.length == 0 || !stack.isHardwareAccelerated()) return null;
-        return new HeroFlight(stack, page, lower);
+        return new HeroFlight(stack, page, lower, from);
     }
 
     /** How many heroes fly (tests): 0 until the stack first draws the flight. */
@@ -77,6 +87,11 @@ final class HeroFlight {
 
     RectF to(int i) {
         return new RectF(heroes.get(i).to);
+    }
+
+    /** How opaque hero {@code i} is drawn now (tests). */
+    float alpha(int i) {
+        return heroes.get(i).frame.getAlpha();
     }
 
     /**
@@ -103,18 +118,35 @@ final class HeroFlight {
             h.source.setTransitionAlpha(0);
         }
         // Drawn now, in this frame: no other frame needs asking for.
-        for (Hero h : heroes) h.place(t);
+        for (Hero h : heroes) h.place(t, lerp(fromAlpha, 1, t));
     }
 
-    /** Moves the heroes {@code t} of the way (0: on the page, 1: in their sources). */
+    /**
+     * Moves the heroes with the page's pop {@code t} of the way (0: on the page, 1: in their sources): from where
+     * they were as it started, at {@code from}.
+     */
     void progress(float t) {
-        this.t = t;
+        this.t = from <= 0 ? t : from >= 1 ? 1 : Math.max(0, (t - from) / (1 - from));
         // Resolved with nothing that shows on both pages: nothing flies, nothing to draw again.
         if (ended || (resolved && heroes.isEmpty())) return;
         // The stack draws the flight (and records it, the first time): it re-records only its own short list.
         stack.invalidate();
         if (!resolved) return;
-        for (Hero h : heroes) h.place(t);
+        for (Hero h : heroes) h.place(this.t, lerp(fromAlpha, 1, this.t));
+    }
+
+    /**
+     * Heroes among {@code views} hold another view now (deleted, a still took their view's place): the flight draws
+     * them as they are. What a hero holds is recorded as nodes of their own, updated with the window; a hero's own
+     * drawing, recorded once, still holds the view that went.
+     */
+    void redraw(View[] views) {
+        if (!resolved || ended) return;
+        for (Hero h : heroes) {
+            for (View v : views) {
+                if (h.hero == v) h.redrawHero();
+            }
+        }
     }
 
     /** Draws the heroes over the pages, the first link lowest. */
@@ -164,7 +196,7 @@ final class HeroFlight {
                     || (parent instanceof ViewGroup && ((ViewGroup) parent).getClipChildren())) {
                 if (!shown.intersect(0, 0, v.getWidth(), v.getHeight())) return false;
             }
-            Matrix m = v.getMatrix();
+            Matrix m = Skew.matrix(v);
             if (!m.isIdentity()) {
                 m.mapRect(bounds);
                 m.mapRect(shown);
@@ -279,6 +311,11 @@ final class HeroFlight {
             return node;
         }
 
+        /** Records the hero's drawing again, as it is now. */
+        void redrawHero() {
+            record(heroContent, hero);
+        }
+
         void discard() {
             frame.discardDisplayList();
             heroContent.discardDisplayList();
@@ -289,6 +326,12 @@ final class HeroFlight {
 
         private static RenderNode content(View view, String name) {
             RenderNode node = new RenderNode(name);
+            record(node, view);
+            return node;
+        }
+
+        /** Records what {@code view} draws into {@code node}. */
+        private static void record(RenderNode node, View view) {
             int w = view.getWidth(), h = view.getHeight();
             node.setPosition(0, 0, w, h);
             node.setPivotX(0);
@@ -302,15 +345,16 @@ final class HeroFlight {
             } finally {
                 node.endRecording();
             }
-            return node;
         }
 
         /**
          * The bounds {@code t} of the way from the hero's to the source's, with the content in them as
          * `sharedResize` says: clip keeps it at its size from the top left; scale fits its width, centred
          * vertically. Layout (the content laid out again at each size) cannot be had from a recording: it scales.
+         * {@code alpha}: how opaque the whole hero is drawn.
          */
-        void place(float t) {
+        void place(float t, float alpha) {
+            frame.setAlpha(alpha);
             float x = lerp(from.left, to.left, t), y = lerp(from.top, to.top, t);
             float w = lerp(from.width(), to.width(), t), h = lerp(from.height(), to.height(), t);
             int width = Math.max(1, Math.round(w)), height = Math.max(1, Math.round(h));

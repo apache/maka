@@ -350,7 +350,7 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
                 style={{ flex: 1 }}
                 contentStyle={{ padding: spacing.pageX, gap: 12 }}
                 keyboardShouldPersistTaps="handled"
-                keyboardDismissMode="interactive"
+                keyboardDismissMode="on-drag"
                 maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 64 }}
                 onContentSizeChange={() => {
                   if (opened || !messages().length) return;

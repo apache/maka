@@ -33,6 +33,7 @@ mod agy;
 mod agy_acp;
 pub mod agy_front;
 mod attachments;
+mod candidates;
 pub(super) mod catalog;
 mod claude;
 mod codex;
@@ -50,10 +51,12 @@ const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
+const LIVE_TURN_USAGE_VERSION: u32 = 8;
 pub(crate) use attachments::{
     MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
     remove_materialized_dir,
 };
+pub(crate) use candidates::acp_candidates;
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
@@ -114,7 +117,11 @@ impl NativeBinding {
     pub(super) fn supported(&self) -> bool {
         matches!(
             self.adapter_version,
-            2 | PRESENTATION_VERSION | AGY_ACP_VERSION | CONTEXT_VERSION | SESSION_TITLE_VERSION
+            2 | PRESENTATION_VERSION
+                | AGY_ACP_VERSION
+                | CONTEXT_VERSION
+                | SESSION_TITLE_VERSION
+                | LIVE_TURN_USAGE_VERSION
         )
     }
 }
@@ -182,13 +189,6 @@ async fn await_closed_task(
         .ok_or(Error::Unknown)
 }
 
-#[cfg(windows)]
-#[derive(Default)]
-struct AgyUpdateState {
-    in_flight: bool,
-    last_attempt: Option<Instant>,
-}
-
 #[cfg(test)]
 type TestProbe = Arc<
     dyn Fn(String, DiscoverWork, CancellationToken) -> BoxFuture<'static, Result<Value, Error>>
@@ -208,8 +208,7 @@ pub(crate) struct External {
     probe_tasks: tokio_util::task::TaskTracker,
     #[cfg(test)]
     test_probe: Option<TestProbe>,
-    #[cfg(windows)]
-    agy_update: std::sync::Mutex<AgyUpdateState>,
+    agy_update: std::sync::Mutex<agy::UpdateState>,
     stop: CancellationToken,
     endpoints: tokio::sync::Mutex<BTreeMap<(String, ExternalRuntime), Arc<mcp::Endpoint>>>,
     codex_maka_section: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -301,8 +300,7 @@ impl External {
             probe_tasks: tokio_util::task::TaskTracker::new(),
             #[cfg(test)]
             test_probe: None,
-            #[cfg(windows)]
-            agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
+            agy_update: Default::default(),
             stop: CancellationToken::new(),
             endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
             codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1205,7 +1203,6 @@ impl External {
         }
         failure.map_or(Ok(()), Err)
     }
-    #[cfg(windows)]
     fn maybe_update_antigravity(self: &Arc<Self>, cwd: &str) {
         if self.stop.is_cancelled() {
             return;
@@ -1216,57 +1213,36 @@ impl External {
         else {
             return;
         };
-        {
-            let state = self
-                .agy_update
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.in_flight
-                || state
-                    .last_attempt
-                    .is_some_and(|at| at.elapsed() < agy::UPDATE_INTERVAL)
-            {
-                return;
-            }
-        }
         if agy::auto_update_disabled(config) {
             return;
         }
         let Ok(mut ticket) = self.queries.reserve() else {
             return;
         };
+        if !self
+            .agy_update
+            .lock()
+            .expect("agy update lock poisoned")
+            .try_start(Instant::now())
         {
-            let mut state = self
-                .agy_update
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.in_flight
-                || state
-                    .last_attempt
-                    .is_some_and(|at| at.elapsed() < agy::UPDATE_INTERVAL)
-            {
-                return;
-            }
-            state.in_flight = true;
+            return;
         }
         let config = config.clone();
         let owner = self.clone();
         let cwd = cwd.to_owned();
         tokio::spawn(async move {
             ticket.start();
-            struct ClearInFlight(Arc<External>);
-            impl Drop for ClearInFlight {
+            struct ClearInFlight<'a>(&'a External);
+            impl Drop for ClearInFlight<'_> {
                 fn drop(&mut self) {
-                    let mut state = self
-                        .0
+                    self.0
                         .agy_update
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state.in_flight = false;
-                    state.last_attempt = Some(Instant::now());
+                        .expect("agy update lock poisoned")
+                        .finish(Instant::now());
                 }
             }
-            let _clear = ClearInFlight(owner.clone());
+            let _clear = ClearInFlight(&owner);
             let result = agy::background_update(&config, &cwd, owner.stop.child_token()).await;
             ticket.complete(if matches!(result, Err(Error::CleanupUnconfirmed)) {
                 Err("agy background update cleanup is unconfirmed".into())
@@ -1695,9 +1671,7 @@ impl Call {
         if let Some(dir) = materials.handoff() {
             root_resources.record_materialized_dir(dir);
         }
-        #[cfg(windows)]
-        let is_antigravity = runtime == ExternalRuntime::Native(NativeRuntime::Antigravity);
-        let result = runtime::execute(
+        runtime::execute(
             runtime,
             &owner,
             cwd,
@@ -1709,16 +1683,7 @@ impl Call {
             deferred_history,
             isolated,
         )
-        .await;
-        #[cfg(windows)]
-        if is_antigravity
-            && matches!(result, Ok(Outcome::Completed { .. }))
-            && !cancellation.is_cancelled()
-            && !binding.observation_retired().is_cancelled()
-        {
-            owner.maybe_update_antigravity(cwd);
-        }
-        result
+        .await
     }
 }
 
@@ -2109,8 +2074,7 @@ mod probe_swr_tests {
                 )),
                 probe_tasks: tokio_util::task::TaskTracker::new(),
                 test_probe: Some(probe),
-                #[cfg(windows)]
-                agy_update: std::sync::Mutex::new(AgyUpdateState::default()),
+                agy_update: Default::default(),
                 stop: CancellationToken::new(),
                 endpoints: tokio::sync::Mutex::new(BTreeMap::new()),
                 codex_maka_section: Arc::new(tokio::sync::Mutex::new(None)),

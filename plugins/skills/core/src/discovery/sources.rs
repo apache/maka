@@ -70,3 +70,57 @@ pub fn safe_source_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::BUNDLED;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn bundled_plugin_authoring_sdk_and_sources_match_allowlist() {
+        let authoring = BUNDLED
+            .iter()
+            .find(|skill| skill.id == "maka-plugin-authoring")
+            .expect("bundled maka-plugin-authoring skill");
+        let files: std::collections::BTreeMap<&str, _> = authoring
+            .files
+            .iter()
+            .map(|(name, embedded)| (*name, *embedded))
+            .collect();
+
+        for required_sdk in [
+            "references/sdk/stage.ts",
+            "references/sdk/contract-subset.ts",
+            "references/sdk/decisions.ts",
+            "references/sdk/gpu.ts",
+            "references/sdk/rtc.ts",
+            "references/sdk/space.ts",
+            "references/sdk/space-webview-bridge.ts",
+        ] {
+            let content = files
+                .get(required_sdk)
+                .unwrap_or_else(|| panic!("missing bundled SDK file: {required_sdk}"))
+                .expect("bundled SDK file must be UTF-8 text")
+                .content();
+            assert!(
+                !content.is_empty(),
+                "empty bundled SDK file: {required_sdk}"
+            );
+        }
+
+        let bundled_sources: BTreeSet<&str> = files
+            .keys()
+            .copied()
+            .filter(|name| name.starts_with("references/source/"))
+            .collect();
+        let expected_sources = BTreeSet::from([
+            "references/source/plugins/application/gateway/package.ts",
+            "references/source/plugins/application/notes/package.ts",
+            "references/source/plugins/application/stage-browser/contract.ts",
+            "references/source/plugins/application/stage-browser/package.ts",
+            "references/source/plugins/shared/package.ts",
+            "references/source/products/maka/bundle/src/composition.ts",
+        ]);
+        assert_eq!(bundled_sources, expected_sources);
+    }
+}

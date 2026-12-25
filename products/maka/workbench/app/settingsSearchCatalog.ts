@@ -108,7 +108,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   ],
   storage: [
     ['storage', 'Storage', '存储 磁盘 空间 清理 cleanup disk space'],
-    ['conversations-media', 'Conversations & media', '会话 媒体 附件 归档'],
+    ['conversations-media', 'Conversations & media', '对话 会话 媒体 附件 归档'],
     ['isolated-workspaces', 'Isolated workspaces', '工作区 worktree subagent'],
     ['history-checkpoints', 'History checkpoints', '检查点 checkpoint 快照'],
     ['search-memory', 'Search & memory', '搜索索引 记忆 recall memory'],
@@ -116,7 +116,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['system-cache', 'System & cache', '系统 缓存 数据库 compact vacuum 更新'],
   ],
   imports: [
-    ['imports', 'Import', '导入 会话 历史 迁移 claude codex opencode antigravity import'],
+    ['imports', 'Import', '导入 对话 会话 历史 迁移 claude codex opencode antigravity import'],
     [
       'sources',
       'Conversation sources',

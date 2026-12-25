@@ -42,6 +42,7 @@ import {
   keymap,
   windowSize,
   platform,
+  reduceMotion,
   Storage,
   type InputRef,
   type ViewRef,
@@ -131,6 +132,8 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
+import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
 import {
   createText,
   createTransientText,
@@ -157,6 +160,7 @@ import {
   controlStyle,
   fontWeights,
   Header,
+  inspectorLayoutTransition,
   radius,
   textTooltip,
   type BrowserHeader,
@@ -245,7 +249,10 @@ import { workspaceSessions } from '../../../../products/maka/workbench/app/sessi
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
-import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
+import {
+  canDockPreview,
+  isCompactViewport,
+} from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -270,6 +277,7 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
+  stageShortcut,
   floatingSidebarDialogTop,
   ownTitleBar,
   PANEL_INSET,
@@ -488,7 +496,7 @@ export function createConversationUi(
     },
   });
   const browserFocus = signal(false);
-  const error = createText();
+  const error = createFileAccessError();
   const status = createTransientText();
   const switching = signal(false);
   const activeControls = signal<ReadonlySet<string>>(new Set());
@@ -743,7 +751,10 @@ export function createConversationUi(
         });
         return;
       }
-      pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      const details = pendingModelDetails();
+      if (details.kind !== 'ready' || !selectionForChoice(backend, details.choice)) {
+        pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      }
       try {
         const result = await host.query('agent', 'model', { backend });
         if (!alive || generation !== pendingModelGeneration) return;
@@ -825,7 +836,7 @@ export function createConversationUi(
     pendingReveal = null;
   });
   const report = (reason: unknown) => {
-    if (alive) error.set(errorText(reason, 'Could not update the conversation.'));
+    if (alive) error.fail(reason, 'Could not update the conversation.');
   };
   const checkWorkspace = async () => {
     const workspace = pendingWorkspace();
@@ -863,6 +874,10 @@ export function createConversationUi(
       untracked(() => {
         void checkWorkspace();
       });
+  });
+  effect(() => {
+    pendingWorkspace();
+    untracked(error.clearDenied);
   });
   let observedSession: string | null = null;
   let wasVisible = false;
@@ -1595,9 +1610,30 @@ export function createConversationUi(
     prefills.delete(sessionId);
     submission.set({ kind: 'preparing', attempt });
   };
+  const appendPendingFiles = (files: readonly StagedFile[]) => {
+    updatePending({
+      files: [
+        ...pendingFiles(),
+        ...files.map((file) => {
+          const metadata = file.metadata() as {
+            name: string;
+            bytes: number;
+          };
+          return {
+            id: file.id,
+            name: metadata.name,
+            bytes: metadata.bytes,
+            imageUri: file.imageUri(),
+            file,
+          };
+        }),
+      ],
+    });
+  };
   const stagePending = (input: ComposerIntake, onText?: (text: string) => void) => {
     const workspace = pendingWorkspace();
     if (!workspace || pendingFileBusy() || pendingSending()) return;
+    error.clearDenied();
     const intake = host
       .stageIntake(input)
       .then((staged) => {
@@ -1610,24 +1646,7 @@ export function createConversationUi(
         if (staged.kind === 'text') {
           if (staged.text) onText?.(staged.text);
         } else {
-          updatePending({
-            files: [
-              ...pendingFiles(),
-              ...staged.files.map((file) => {
-                const metadata = file.metadata() as {
-                  name: string;
-                  bytes: number;
-                };
-                return {
-                  id: file.id,
-                  name: metadata.name,
-                  bytes: metadata.bytes,
-                  imageUri: file.imageUri(),
-                  file,
-                };
-              }),
-            ],
-          });
+          appendPendingFiles(staged.files);
         }
         pendingPicker.set(false);
         if (selected() === null && overlay() === null && (shell()?.visible() ?? false))
@@ -1635,7 +1654,44 @@ export function createConversationUi(
       })
       .catch((reason) => {
         if (alive && pendingWorkspace() === workspace)
-          error.set(errorText(reason, 'Could not attach the file.'));
+          error.fail(reason, 'Could not attach the file.');
+      })
+      .finally(() => {
+        if (alive) pendingIntake.set(null);
+      });
+    pendingIntake.set(intake);
+  };
+  const pickPendingFiles = () => {
+    const workspace = pendingWorkspace();
+    const generation = pendingDraftGeneration();
+    if (!workspace || pendingFileBusy() || pendingSending()) return;
+    const stillOwns = () =>
+      alive &&
+      selected() === null &&
+      pendingWorkspace() === workspace &&
+      pendingDraftGeneration() === generation;
+    error.clearDenied();
+    const intake = host
+      .pickStagedAttachments()
+      .then((picked) => {
+        if (!stillOwns()) {
+          if (picked.kind === 'files') {
+            for (const file of picked.files) file.dispose();
+          }
+          return;
+        }
+        if (picked.kind === 'files') {
+          appendPendingFiles(picked.files);
+          pendingPicker.set(false);
+          if (overlay() === null && (shell()?.visible() ?? false)) focusComposer();
+        } else if (picked.kind === 'unsupported') {
+          pendingPicker.set(true);
+        } else if (overlay() === null && (shell()?.visible() ?? false)) {
+          focusComposer();
+        }
+      })
+      .catch((reason) => {
+        if (stillOwns()) error.fail(reason, 'Could not attach the file.');
       })
       .finally(() => {
         if (alive) pendingIntake.set(null);
@@ -1719,7 +1775,20 @@ export function createConversationUi(
       files: pendingFiles,
       picking: pendingPicker,
       openPicker: (open: boolean) => {
-        if (owns()) pendingPicker.set(open);
+        if (!owns()) return;
+        if (!open) {
+          pendingPicker.set(false);
+          return;
+        }
+        if (
+          platform.os === 'web' ||
+          platform.idiom === 'terminal' ||
+          typeof host.pickStagedAttachments !== 'function'
+        ) {
+          pendingPicker.set(true);
+          return;
+        }
+        pickPendingFiles();
       },
       removeFile: (id: string) => {
         if (!owns() || pendingSending()) return;
@@ -3029,7 +3098,7 @@ export function createConversationUi(
     if (!alive || !(shell()?.visible() ?? false) || overlay()) return;
     sidebarExpanded.set(false);
     browserFocus.set(false);
-    handle()?.focus();
+    if (!isCompactViewport()) handle()?.focus();
   };
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' ||
@@ -3045,6 +3114,16 @@ export function createConversationUi(
       return;
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
+    if (!current && platform.idiom !== 'terminal') {
+      if (shell()?.sidebarDocked() || isCompactViewport()) sidebarExpanded.set(!request.expanded);
+      else
+        overlay.set({
+          kind: 'sessions',
+          sessionId: request.sessionId,
+          instance: ++overlayInstance,
+        });
+      return;
+    }
     if (!request.expanded) {
       open({ kind: 'sessions', sessionId: request.sessionId });
       return;
@@ -3279,7 +3358,8 @@ export function createConversationUi(
     closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
-    if (side === null || side === 'opened-standalone') handle()?.focus();
+    if (isCompactViewport()) sidebarExpanded.set(false);
+    else if (side === null || side === 'opened-standalone') handle()?.focus();
     return true;
   };
   const selectBrowsed = async (
@@ -3520,6 +3600,7 @@ export function createConversationUi(
       await create(workspace, expectedSessionId, label);
     },
     newConversation: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'new', sessionId });
     },
     importConversation: (options) => {
@@ -3546,6 +3627,7 @@ export function createConversationUi(
     removeProject: startRemoveProject,
     projectActionBusy,
     openBot: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'bot', sessionId });
     },
     automationsActive: automationsOpen,
@@ -3566,7 +3648,13 @@ export function createConversationUi(
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
-    openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
+    openBeside: (sessionId) => {
+      const open = shell()?.openBeside;
+      if (!open) return;
+      const current = overlay();
+      if (current?.kind === 'sessions') closeOverlay(current.instance);
+      open(sessionId);
+    },
     unread: unreadSummary,
     rootUnread: rootUnreadSessions,
     unreadReady,
@@ -3585,9 +3673,9 @@ export function createConversationUi(
     const visible = shell()?.visible() ?? false;
     if (visible && docked && current?.kind === 'sessions') {
       closeOverlay(current.instance);
-      sidebarExpanded.set(true);
       browserFocus.set(true);
     } else if (
+      platform.idiom === 'terminal' &&
       visible &&
       width < previousWidth &&
       !docked &&
@@ -3647,18 +3735,53 @@ export function createConversationUi(
     refreshConnections();
   });
   const composerTarget = context.configuration.composer as UiTarget;
-  const ComposerView = (input: ComposerViewInput<JSX.Element>) => (
-    <View
-      style={{
-        flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
-        flexShrink: 1,
-        minHeight: 0,
-        paddingRight: handle()?.inspectorInset() ?? 0,
-      }}
-    >
-      {runtime.renderView(composerTarget, composerViewContract, input)}
-    </View>
-  );
+  const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
+    let container: ViewRef | undefined;
+    let lastInset = untracked(() => {
+      const current = handle();
+      return {
+        handle: current,
+        inset: current?.inspectorInset() ?? 0,
+        sideBySide: current?.inspectorSideBySide() ?? false,
+      };
+    });
+    effect(() => {
+      const current = handle();
+      const next = {
+        handle: current,
+        inset: current?.inspectorInset() ?? 0,
+        sideBySide: current?.inspectorSideBySide() ?? false,
+      };
+      const prev = lastInset;
+      lastInset = next;
+      if (
+        prev.handle !== next.handle ||
+        prev.sideBySide !== next.sideBySide ||
+        prev.inset === next.inset ||
+        platform.idiom === 'terminal' ||
+        reduceMotion() ||
+        !(shell()?.visible() ?? false)
+      ) {
+        return;
+      }
+      container?.animateLayout(inspectorLayoutTransition(next.inset > prev.inset));
+    });
+    return (
+      <View
+        ref={(node) => {
+          container = node;
+        }}
+        style={{
+          flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
+          flexShrink: 1,
+          minHeight: 0,
+          paddingRight: handle()?.inspectorInset() ?? 0,
+        }}
+      >
+        {runtime.renderView(composerTarget, composerViewContract, input)}
+      </View>
+    );
+  };
   const commandCandidates = computed(() =>
     runtime
       .contributions()
@@ -3737,16 +3860,7 @@ export function createConversationUi(
   effect(() => {
     if (composerSession()?.run() !== null) sideAttached.set(false);
   });
-  const sideSettled = () => {
-    const session = composerSession();
-    return (
-      session !== null &&
-      !session.empty() &&
-      session.run() === null &&
-      !session.recovering() &&
-      session.draft().trim() === ''
-    );
-  };
+  const sideSettled = () => handle()?.sideSettled?.() ?? false;
   const discardSide = async (card: ConversationCompact) => {
     const id = selected();
     if (id === null) return;
@@ -4042,6 +4156,33 @@ export function createConversationUi(
       owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text) === 'sent'
     );
   };
+  if (!side && platform.idiom !== 'terminal') {
+    let restored = false;
+    effect(() => {
+      const sessionId = selected();
+      if (
+        !sessionId ||
+        !workspace() ||
+        !shell()?.visible() ||
+        reloading() ||
+        automationsOpen() ||
+        (isCompactViewport() && sidebarExpanded())
+      )
+        return;
+      if (!restored) {
+        restored = true;
+        untracked(() => {
+          if (canDockPreview() && sidebarPreferences.stage.value().open && !resources.shown())
+            resources.openLaunchpad({ sessionId });
+        });
+      }
+      if (overlay() || hasOpenModalSurface() || workspace()?.modalSuppressed()) return;
+      return keymap.bind(stageShortcut, () => resources.toggleStage({ sessionId }), {
+        when: 'always',
+        overFocused: true,
+      });
+    });
+  }
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
     confirmLeaveSession: (id: string, current?: () => boolean) =>
@@ -4068,6 +4209,7 @@ export function createConversationUi(
       }
       return 'loading';
     },
+    hide: () => workspace()?.hide(),
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,
@@ -4116,6 +4258,9 @@ export function createConversationUi(
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
+          get sidebarDocked() {
+            return navigationDocked();
+          },
           get docked() {
             return input.docked;
           },
@@ -4249,6 +4394,22 @@ export function createConversationUi(
               onPress: () => current.retryAttachmentMetadata(),
             }
           : undefined;
+        if (
+          !current &&
+          error.permissionDenied() &&
+          hasSystemPermissionsPage(platform) &&
+          shell()?.openSettings
+        ) {
+          return {
+            tone: 'danger',
+            message: tr('permissionSettings.fileDenied'),
+            action: {
+              label: tr('desktopLeases.openSystemPermissions'),
+              onPress: () => shell()?.openSettings(undefined, 'system-permissions'),
+            },
+            onDismiss: () => error.set(''),
+          };
+        }
         if ((current?.connected() ?? true) && error()) {
           return {
             tone: 'danger',
@@ -4807,8 +4968,11 @@ export function createConversationUi(
                 <If when={sideSettled()}>
                   <SideReactions
                     followUp={(item) => {
-                      const session = composerSession();
-                      if (session && !session.sendBlock()) session.submit({ text: item.message });
+                      const owner = handle();
+                      if (!owner || owner.sendBlock()) return false;
+                      if (owner.submitFollowUp) return owner.submitFollowUp(item.message);
+                      owner.submit({ text: item.message });
+                      return true;
                     }}
                     attached={sideAttached}
                     attach={() => {
@@ -5248,7 +5412,10 @@ export function createConversationUi(
                             id: 'commands',
                             sessionId: current.sessionId,
                           })}
-                          browser={browserHeader(current.sessionId, true)}
+                          browser={{
+                            ...browserHeader(current.sessionId, true),
+                            close: () => closeOverlay(current.instance),
+                          }}
                         />
                       </View>
                       <View

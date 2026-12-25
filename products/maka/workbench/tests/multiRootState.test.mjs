@@ -202,6 +202,7 @@ function makePreferences(overrides = {}) {
     },
     promptTemplates: [],
     shell: { preference: 'auto', executable: null },
+    gitBashCandidates: [],
     ...overrides,
   };
 }

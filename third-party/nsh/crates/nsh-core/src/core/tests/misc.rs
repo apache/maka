@@ -1986,6 +1986,10 @@ fn refusals_name_the_host_to_grant_or_how_to_write_the_url() {
         assert!(!message.contains("add `"), "{message}");
         assert!(message.contains("%5C"), "{message}");
     }
+    // The hosts are of http(s) pages: adding `app` would grant nothing.
+    let message = refusal("app-assets://app/index.html");
+    assert!(!message.contains("add `"), "{message}");
+    assert!(message.contains("not `app-assets:` ones"), "{message}");
 }
 
 #[test]
@@ -2184,6 +2188,136 @@ fn frames_stay_on_device_pixels_at_fractional_ratios() {
         pixels(outer.size.height).round(),
         pixels(inner.size.height).round()
     );
+}
+
+#[test]
+fn bordered_children_sit_flush_against_snapped_borders_at_fractional_ratios() {
+    use StyleValue::{Number, Str};
+    for offset in [0.0, 10.2, 10.4, 10.6, 10.8] {
+        let mut c = core();
+        let mut ops = styled_view(
+            2,
+            ROOT_ID,
+            &[
+                ("paddingLeft", Number(offset)),
+                ("paddingTop", Number(10.0)),
+                ("flexDirection", Str("column")),
+                ("gap", Number(12.0)),
+            ],
+        );
+        // At 1.25x, a 38 pt pitch alternates between 32 and 33 px outer heights.
+        for parent in [3, 6] {
+            ops.extend(styled_view(
+                parent,
+                2,
+                &[
+                    ("width", Number(26.0)),
+                    ("height", Number(26.0)),
+                    ("borderWidth", Number(1.0)),
+                    ("overflow", Str("hidden")),
+                ],
+            ));
+            ops.extend(styled_view(
+                parent + 1,
+                parent,
+                &[
+                    ("position", Str("absolute")),
+                    ("left", Number(0.0)),
+                    ("right", Number(0.0)),
+                    ("top", Number(0.0)),
+                    ("bottom", Number(0.0)),
+                ],
+            ));
+            ops.extend(styled_view(
+                parent + 2,
+                parent,
+                &[("width", Str("100%")), ("height", Str("100%"))],
+            ));
+        }
+        apply(&mut c, ops);
+        // Reuse the same tree to catch compounding an earlier ratio's rounding.
+        let mut mounted = [0.0; 2];
+        for (ratio, pixels) in [
+            (1.0, 1.0),
+            (1.25, 1.0),
+            (1.5, 1.0),
+            (1.75, 1.0),
+            (2.0, 2.0),
+            (2.625, 2.0),
+            (2.8125, 2.0),
+            (1.0, 1.0),
+        ] {
+            at_ratio(&mut c, ratio);
+            let batch = c.commit().unwrap();
+            for (i, parent) in [3, 6].into_iter().enumerate() {
+                if let Some(view) = view_style_of(&batch, parent) {
+                    mounted[i] = view.borders.widths.top.0;
+                }
+                assert!((mounted[i] * ratio - pixels).abs() < 0.001);
+                let p = c.measure(parent).unwrap().frame;
+                for id in [parent + 1, parent + 2] {
+                    let child = c.measure(id).unwrap().frame;
+                    for edge in [
+                        child.origin.x,
+                        child.origin.y,
+                        p.size.width - child.origin.x - child.size.width,
+                        p.size.height - child.origin.y - child.size.height,
+                    ] {
+                        assert!(
+                            (edge.0 * ratio - pixels).abs() < 0.001,
+                            "ratio {ratio}, offset {offset}, child {id}: {edge:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn switching_to_a_terminal_restores_the_declared_border() {
+    let mut c = core();
+    at_ratio(&mut c, 1.5);
+    apply(
+        &mut c,
+        styled_view(2, ROOT_ID, &[("borderWidth", StyleValue::Number(0.3))]),
+    );
+    c.commit().unwrap();
+    let layout = c.nodes[c.key(2).unwrap() as usize].layout.unwrap();
+    for (cell, width) in [(Some(size_pt(8.0, 16.0)), 0.3), (None, 1.0 / 1.5)] {
+        c.set_environment(crate::element::Environment {
+            pixel_ratio: 1.5,
+            cell,
+            ..Default::default()
+        });
+        drop(c.commit());
+        assert_eq!(
+            c.layout.style(layout).border.top,
+            taffy::LengthPercentage::length(width)
+        );
+    }
+}
+
+#[test]
+fn cached_border_classes_match_new_nodes_after_a_ratio_change() {
+    let mut c = core();
+    at_ratio(&mut c, 1.25);
+    view_with_classes(&mut c, 2, "border w-8 h-8");
+    c.commit().unwrap();
+    at_ratio(&mut c, 1.5);
+    view_with_classes(&mut c, 4, "border w-8 h-8");
+    let batch = c.commit().unwrap();
+    for id in [2, 4] {
+        let layout = c.nodes[c.key(id).unwrap() as usize].layout.unwrap();
+        assert_eq!(
+            c.layout.style(layout).border.left,
+            taffy::LengthPercentage::length(1.0 / 1.5)
+        );
+        assert_eq!(
+            view_style_of(&batch, id).unwrap().borders.widths.left,
+            px(1.0 / 1.5)
+        );
+    }
 }
 
 #[test]

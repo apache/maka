@@ -1,7 +1,7 @@
 import { type CanvasRenderingContext2D, effect, type JSX, type PanActivation, Text, type TouchProps, untracked, View } from "nsh";
 import { Animated, createAnimatedValue, Easing, type AnimatedNode } from "nsh";
 import { PanResponder } from "nsh";
-import { alpha, colors, isDark, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
+import { alpha, colors, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
 import type { Quote } from "./market";
 
 /**
@@ -133,7 +133,7 @@ export function dashed(cx: CanvasRenderingContext2D, x0: number, x1: number, y: 
 export { alpha };
 
 /** Grid lines of charts: the hairline color, a step darker on the light page. */
-export const grid = () => (isDark() ? colors.line : colors.border);
+export const grid = () => colors.line;
 
 /**
  * A bar that grows from one edge of its track to `share()` (0..1) with a
@@ -225,7 +225,7 @@ export function Block(props: { title?: string; note?: JSX.Element; right?: JSX.E
   );
 }
 
-/** A quiet header for columns ("SYMBOL", "LAST"). */
+/** A quiet header for columns ("Price", "Size"). */
 export function Head(props: { label: string; width?: number; flex?: number; align?: "left" | "right" | "center" }) {
   return (
     <Text
@@ -236,7 +236,6 @@ export function Head(props: { label: string; width?: number; flex?: number; alig
         fontSize: 11,
         color: colors.faint,
         fontVariant: ["tabular-nums"],
-        letterSpacing: 0.6,
       }}
     >
       {props.label}

@@ -957,3 +957,178 @@ mod hit_slop {
         assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
     }
 }
+
+fn local_direction_tabs(
+    orientation: Option<Axis>,
+    direct: bool,
+    initial_rtl: bool,
+) -> (Signal<bool>, impl IntoElement) {
+    let rtl = signal(initial_rtl);
+    let selected = signal(1usize);
+    let presses = signal(0u32);
+    on_key("f", move |_| rtl.update(|r| *r = !*r));
+    let section = move |i: usize| {
+        tab()
+            .selected(move || selected.get() == i)
+            .disabled(i == 3)
+            .accessibility_label(NAMES[i])
+            .on_press(move |_: &()| {
+                presses.update(|n| *n += 1);
+                selected.set(i);
+            })
+            .child(text(NAMES[i]))
+    };
+    let list = tabs()
+        .when_some(orientation, |list, orientation| {
+            list.orientation(orientation)
+        })
+        .when(orientation != Some(Axis::Vertical), |list| list.flex_row())
+        .when(direct, |list| {
+            list.direction(move || {
+                if rtl.get() {
+                    LayoutDirection::Rtl
+                } else {
+                    LayoutDirection::Ltr
+                }
+            })
+        })
+        .child(section(0))
+        .child(section(1))
+        .child(section(2))
+        .child(section(3))
+        .child(section(4));
+    let el = view()
+        .w(px(390.0))
+        .child(
+            view()
+                .when(!direct, |v| {
+                    v.direction(move || {
+                        if rtl.get() {
+                            LayoutDirection::Rtl
+                        } else {
+                            LayoutDirection::Ltr
+                        }
+                    })
+                })
+                .child(list),
+        )
+        .child(text(move || format!("selected:{}", NAMES[selected.get()])))
+        .child(text(move || format!("presses:{}", presses.get())));
+    (rtl, el)
+}
+
+#[test]
+fn local_rtl_horizontal_tabs_move_left_to_visual_left_and_follow_flips() {
+    for direct in [false, true] {
+        #[derive(Clone, PartialEq, Props)]
+        struct LocalRtlProps {
+            direct: bool,
+        }
+        #[component]
+        fn LocalRtlTabs(props: LocalRtlProps) -> impl IntoElement {
+            let (_, el) = local_direction_tabs(Some(Axis::Horizontal), props.direct, true);
+            el
+        }
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<LocalRtlTabs>(move || {
+                LocalRtlProps { direct }
+            }))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.rtl = false;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let bounds =
+            |app: &Headless, selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        assert!(
+            bounds(&app, "role:tab[Three]").left() < bounds(&app, "role:tab[Two]").left(),
+            "Three should sit visually left of Two in local RTL (direct={direct})"
+        );
+        // Tab directly into the selected tab (Two).
+        app.press_key("tab").unwrap();
+        // Left moves to Three (visual left), then skips disabled Four to Five.
+        app.press_key("left").unwrap();
+        app.wait_for("text:selected:Three").unwrap();
+        app.press_key("left").unwrap();
+        app.wait_for("text:selected:Five").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("text:selected:Three").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("text:selected:Two").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("text:selected:One").unwrap();
+        // Up and Down stay unused on a horizontal list.
+        app.press_key("down").unwrap();
+        app.press_key("up").unwrap();
+        app.wait_for("text:selected:One").unwrap();
+        // Return to Two, then flip local direction while focused.
+        app.press_key("left").unwrap();
+        app.wait_for("text:selected:Two").unwrap();
+        app.press_key("f").unwrap();
+        assert!(
+            bounds(&app, "role:tab[Three]").left() > bounds(&app, "role:tab[Two]").left(),
+            "Three should sit visually right of Two after flipping to LTR (direct={direct})"
+        );
+        app.press_key("right").unwrap();
+        app.wait_for("text:selected:Three").unwrap();
+        app.press_key("left").unwrap();
+        app.wait_for("text:selected:Two").unwrap();
+    }
+}
+
+#[test]
+fn root_rtl_with_local_ltr_horizontal_tabs_keeps_right_as_next() {
+    #[component]
+    fn LocalLtrInRtlTabs() -> impl IntoElement {
+        let (_, el) = local_direction_tabs(Some(Axis::Horizontal), false, false);
+        el
+    }
+    let mut app = start_in::<LocalLtrInRtlTabs>(true);
+    let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+    assert!(bounds("role:tab[Three]").left() > bounds("role:tab[Two]").left());
+    app.press_key("tab").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:One").unwrap();
+}
+
+#[test]
+fn local_rtl_vertical_tabs_keep_up_and_down_and_ignore_left_and_right() {
+    #[component]
+    fn LocalRtlVerticalTabs() -> impl IntoElement {
+        let (_, el) = local_direction_tabs(Some(Axis::Vertical), false, true);
+        el
+    }
+    let mut app = start_in::<LocalRtlVerticalTabs>(false);
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+}
+
+#[test]
+fn local_rtl_unspecified_tabs_trade_left_and_right_and_keep_up_and_down() {
+    #[component]
+    fn LocalRtlAutoTabs() -> impl IntoElement {
+        let (_, el) = local_direction_tabs(None, false, true);
+        el
+    }
+    let mut app = start_in::<LocalRtlAutoTabs>(false);
+    app.press_key("tab").unwrap();
+    app.press_key("left").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("text:selected:Three").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_for("text:selected:Two").unwrap();
+}

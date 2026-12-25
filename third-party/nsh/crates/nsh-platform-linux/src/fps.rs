@@ -4,7 +4,8 @@
 //!
 //! `fps 120/120 frame 1.21/1.10/2.40/3.90 gap 8.33/8.33/8.40/16.70 over 0% update 0.10/… layout
 //! 0.05/… paint 1.00/… snapshot 0.40/… canvas 0.10/… drain 0.20/0.15/0.60/0.90 commits 20
-//! js 0.30/… core 0.50/… items 42 engine 3% cpu 24% rss 92.4 MB gc 2/94.1 auto 0/0.0`: frames GTK
+//! js 0.30/… core 0.50/… items 42 engine 3% cpu 24% rss 92.4 MB
+//! heap 85.0 MB objects 640000 nodes 6100 ids 8192 gc 2/94.1 auto 0/0.0`: frames GTK
 //! drew in the second over the display's rate, the main thread's time per
 //! drawn frame (GTK's frame clock from `before-paint` to `after-paint`), the
 //! gaps between drawn frames (one refresh while something moves) and
@@ -14,8 +15,8 @@
 //! it), the share of frames over one refresh, the
 //! time applying the engine's batches per drain, the engine's commits with
 //! their JS and core time, mount items per commit, the engine thread's busy
-//! share, the process' CPU (percent of one core) and resident memory, and
-//! the engine's idle collections over the last 10 s: how many, and the
+//! share, the process' CPU (percent of one core) and resident memory, what
+//! the app holds, and the engine's idle collections over the last 10 s: how many, and the
 //! longest in milliseconds (milliseconds as mean/p50/p95/max).
 
 use std::{
@@ -711,7 +712,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drains: &Stat) -> String {
     let process = &s.process;
     format!(
         "fps {:.0}/{:.0} frame {} gap {} over {:.0}% update {} layout {} paint {} snapshot {} canvas {} drain {} \
-         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} rss {} gc {}/{:.1} auto {}/{:.1}",
+         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} rss {} {} gc {}/{:.1} auto {}/{:.1}",
         s.fps,
         s.refresh_rate.unwrap_or(0.0),
         ms(&s.frame),
@@ -732,6 +733,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drains: &Stat) -> String {
         process
             .memory
             .map_or("-".into(), |m| format!("{:.1} MB", m as f64 / 1e6)),
+        nsh_engine::perf::memory_fields(s.memory.as_ref()),
         s.gc.count,
         s.gc.longest.as_secs_f64() * 1e3,
         s.gc.auto,
@@ -944,10 +946,16 @@ mod tests {
         snapshot.process.memory = Some(1_234_000_000);
         snapshot.memory = Some(nsh_engine::perf::MemorySample {
             js_heap: 85_000_000,
+            js_objects: 640_000,
             nodes: 6_100,
             ..Default::default()
         });
         let values = cells(&snapshot)[1].clone().map(|(_, value)| value);
         assert_eq!(values, ["57%", "1.2 GB", "85 MB", "6.1k"]);
+        let logged = line(&snapshot, &Default::default(), &Stat::default());
+        assert!(
+            logged.contains("rss 1234.0 MB heap 85.0 MB objects 640000 nodes 6100 ids 0 gc 0/0.0"),
+            "{logged}"
+        );
     }
 }

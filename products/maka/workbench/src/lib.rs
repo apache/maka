@@ -859,10 +859,9 @@ mod tests {
             "successful batch Copy image must exit multi-select mode"
         );
 
-        // Enter via Export button again and run batch Save image with truncated warning toast.
-        app.press("role:button[Export] >> nth=0").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        // Enter via assistant More -> Export submenu and run batch Save image with truncated warning toast.
+        app.press("role:button[More] >> nth=0").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Select message] >> nth=3").unwrap();
         app.wait_for("text:2 messages selected").unwrap();

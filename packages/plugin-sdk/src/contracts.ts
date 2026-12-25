@@ -15312,6 +15312,52 @@ export const contracts: {
           },
           resources: {},
         },
+        externalAcpCandidates: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpCandidatesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpCandidates',
+            type: 'object',
+            properties: {
+              candidates: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentExternalAcpCandidate',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['candidates'],
+            $defs: {
+              AgentExternalAcpCandidate: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  executable: {
+                    type: 'string',
+                  },
+                  args: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'executable', 'args'],
+              },
+            },
+          },
+          resources: {},
+        },
         externalAgents: {
           mode: 'query',
           input: {
@@ -19578,6 +19624,12 @@ export const contracts: {
                   merged: {
                     type: 'boolean',
                   },
+                  mergedAt: {
+                    type: ['string', 'null'],
+                  },
+                  mergedBy: {
+                    type: ['string', 'null'],
+                  },
                   author: {
                     type: 'string',
                   },
@@ -19656,6 +19708,8 @@ export const contracts: {
                   'state',
                   'draft',
                   'merged',
+                  'mergedAt',
+                  'mergedBy',
                   'author',
                   'headRef',
                   'headSha',
@@ -22327,6 +22381,15 @@ export const contracts: {
                   'Display preview only; the original input retains complete text and provenance.',
                 type: 'object',
                 properties: {
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceSessionId: {
+                    type: ['string', 'null'],
+                  },
                   text: {
                     type: 'string',
                   },
@@ -33702,6 +33765,15 @@ export const contracts: {
                   'Display preview only; the original input retains complete text and provenance.',
                 type: 'object',
                 properties: {
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  sourceSessionId: {
+                    type: ['string', 'null'],
+                  },
                   text: {
                     type: 'string',
                   },
@@ -40482,6 +40554,12 @@ export const contracts: {
                     type: 'string',
                     default: '',
                   },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
+                  },
                 },
                 additionalProperties: false,
                 required: ['kind'],
@@ -40516,6 +40594,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
                   },
                 },
                 additionalProperties: false,
@@ -40753,6 +40837,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
                   },
                 },
                 additionalProperties: false,
@@ -76766,6 +76856,12 @@ export const contracts: {
                 type: 'string',
                 default: '',
               },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 1,
+                maximum: 2048,
+              },
             },
             additionalProperties: false,
           },
@@ -76999,6 +77095,12 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  limit: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 1,
+                    maximum: 2048,
                   },
                 },
                 additionalProperties: false,
@@ -90509,6 +90611,12 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
@@ -90562,6 +90670,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -102694,6 +102803,12 @@ export const contracts: {
               shell: {
                 $ref: '#/$defs/ShellPolicy',
               },
+              gitBashCandidates: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
               decisions: {
                 $ref: '#/$defs/DecisionPolicy',
               },
@@ -102747,6 +102862,7 @@ export const contracts: {
               'memory',
               'defaultSandboxMode',
               'shell',
+              'gitBashCandidates',
               'decisions',
               'promptTemplates',
               'imageGeneration',
@@ -110477,6 +110593,10 @@ export const contracts: {
               path: {
                 type: 'string',
               },
+              recursive: {
+                type: 'boolean',
+                default: false,
+              },
             },
             required: ['path'],
             title: 'NotesDeleteFolderInput',
@@ -110925,6 +111045,9 @@ export const contracts: {
               },
               targetId: {
                 type: 'string',
+              },
+              title: {
+                type: ['string', 'null'],
               },
             },
             required: ['id', 'targetId'],
@@ -111636,6 +111759,26 @@ export const contracts: {
                   },
                 },
                 required: ['kind', 'fromId', 'toId', 'revision'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'folder_deleted',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  deletedIds: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                },
+                required: ['kind', 'path', 'deletedIds'],
               },
               {
                 type: 'object',

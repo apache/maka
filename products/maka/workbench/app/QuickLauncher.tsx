@@ -455,6 +455,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
   return (
     <View>
       <View
+        desktop={{ windowDrag: true }}
         style={{
           flexDirection: 'row',
           alignItems: 'center',
@@ -1220,7 +1221,7 @@ export function Launcher(props: {
           when={props.page() === null}
           else={<QuickSettings quick={quick} tool={props.page()!} back={closeSettings} />}
         >
-          <View style={quickBarStyle}>
+          <View desktop={{ windowDrag: true }} style={quickBarStyle}>
             <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
               <MakaMark />
             </View>
@@ -2436,6 +2437,7 @@ export function QuickLauncher(
         activate={false}
         level="aboveDock"
         transparent
+        restoreBounds
         defaultPosition="center"
         defaultSize={{ width: 680, height: 400 }}
         maxSize={{ width: 680, height: MAX_HEIGHT }}

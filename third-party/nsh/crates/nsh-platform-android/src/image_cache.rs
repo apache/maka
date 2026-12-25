@@ -27,6 +27,24 @@ static IMAGES: LazyLock<MemoryCache<String, GlobalRef>> =
 static PIXEL_KEYS: LazyLock<Mutex<rustc_hash::FxHashMap<String, Vec<String>>>> =
     LazyLock::new(Mutex::default);
 
+/// The keys of [`IMAGES`] that images of extensions (`asset:/ext/…`) were
+/// kept under. An upgraded extension's have the URIs of the old one's.
+static EXTENSION_KEYS: LazyLock<Mutex<rustc_hash::FxHashSet<String>>> =
+    LazyLock::new(Mutex::default);
+
+/// Drops the bitmaps of extensions' images, also those a view shows (it
+/// keeps its own reference), so the next view reads the file again.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_forgetExtensionImages(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+) {
+    let keys = std::mem::take(&mut *EXTENSION_KEYS.lock().unwrap_or_else(|e| e.into_inner()));
+    for key in keys {
+        IMAGES.remove(&key);
+    }
+}
+
 /// Drops the bitmaps of pixel buffer `uri`, whose last source went. On the
 /// UI thread, once the batch that let go of its views was applied.
 pub(crate) fn forget_pixels(uri: &str) {
@@ -79,6 +97,13 @@ extern "system" fn Java_com_longbridge_nsh_Native_holdImage(
         if !keys.contains(&key) {
             keys.push(key.clone());
         }
+    }
+    // `Images.key`: the size asked for, then the URI.
+    if key.contains("@asset:/ext/") {
+        EXTENSION_KEYS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
     }
     // Loads finish and views take their references on Android's UI thread.
     // A second surface finishing the same decode uses the first one's image.

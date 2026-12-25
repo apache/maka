@@ -21,7 +21,7 @@ iPad 跟随 UIKit 的水平尺寸类别，与系统自己的菜单和弹出框�
 - 浏览器和 Linux 上用键盘，在触发元素下方打开；
 - macOS 和 Windows 上由读屏软件打开。
 
-在获得焦点的触发元素上按 Return、Space 或 Down 键打开菜单时，键盘焦点落在第一个可用的条目上；按 Up 键打开时落在最后一个上，之后用方向键在条目间移动。按压打开时不聚焦任何条目；之后按 Down 或 Home 键聚焦第一个可用的条目，按 Up 或 End 键聚焦最后一个，菜单外的输入框仍在编辑时也一样（比如触发元素旁的搜索框）；在 sheet 中用硬件键盘时，它们作用于 sheet 正显示的条目；菜单里的输入框保留自己的方向键。Page Down 移到视图里最后一个可用的条目，Page Up 移到第一个，每次翻一屏，到头停住（`MenuList` 也一样，见[长列表](#长列表)）。在弹出层中，指针移到某个条目上时它获得键盘焦点，按键从指针下的条目接着走；给条目的 `focus:` 状态设和 `hover:` 一样的样式。在弹出层中按一个字母或数字，焦点跳到下一个文字（或 `accessibilityLabel`）以它开头的可用条目，与 `Select` 的列表一样：连按同一个字母在这些条目之间轮转，短时间内连续打几个字母按前缀匹配，其间的 Space 也算在内。它们只作用于焦点所在的那一级菜单或子菜单；菜单里的输入框照常接收字母；跳到视图外的条目会把它滚进来。
+在获得焦点的触发元素上按 Return、Space 或 Down 键打开菜单时，键盘焦点落在第一个可用的条目上；按 Up 键打开时落在最后一个上，之后用方向键在条目间移动。按压打开时不聚焦任何条目；之后按 Down 或 Home 键聚焦第一个可用的条目，按 Up 或 End 键聚焦最后一个，菜单外的输入框仍在编辑时也一样（比如触发元素旁的搜索框）；在 sheet 中用硬件键盘时，它们作用于 sheet 正显示的条目；菜单里的输入框保留自己的方向键。Page Down 移到视图里最后一个可用的条目，Page Up 移到第一个，每次翻一屏，到头停住（`MenuList` 也一样，见[长列表](#长列表)）。在弹出层中，指针移到某个条目上时它获得键盘焦点，按键从指针下的条目接着走；给条目的 `focus:` 状态设和 `hover:` 一样的样式。在弹出层中按一个字母或数字，焦点跳到下一个文字（或 `accessibilityLabel`）以它开头的可用条目，与 `Select` 的列表一样：连按同一个字母在这些条目之间轮转，短时间内连续打几个字母按前缀匹配，其间的 Space 也算在内。它们只作用于焦点所在的那一级菜单或子菜单，菜单外的输入框仍在编辑时也一样（与方向键相同）；菜单里的输入框照常接收字母；跳到视图外的条目会把它滚进来。
 在弹出层和终端中，在 `Submenu` 的条目上按 Right、Return 或 Space 键打开它，键盘焦点落在它第一个可用的条目上；在它的条目上按 Left 键或按 Escape 键关闭它，焦点回到它的条目上。指针打开的子菜单，在方向键把焦点移到所在菜单的另一个条目时关闭。`trigger` 可以是一个与其他条目样式一致的 `MenuItem`：按下它或按 Right、Return、Space 键都只打开子菜单，它本身不算被选中（不触发 `onSelect`，菜单保持打开）。
 
 ```tsx tabs
@@ -145,6 +145,17 @@ const popup = () =>
 ```
 
 弹出层不会高过它打开那一侧的可用空间，子菜单的弹出层也不会高过它自己的可用空间：短窗口里的长菜单会在能完整放下的一侧打开（都放不下时在空间更大的一侧），条目在弹出层里滚动，不会越界回弹或显示滚动条。按键会把移到的条目滚进视野；子菜单的条目被滚出视野后，子菜单随之关闭。sheet 同样停在状态栏下方。用 `popupClass` 在条目外面画出面板（背景、边框、阴影），这样条目滚动时面板保持不动。
+
+`header` 是应用自己的元素，放在条目上方：一个标题，说明这些条目是关于什么的；sheet 会盖住触发元素，所以在 sheet 上尤其有用。条目滚动时它保持不动，sheet 里子菜单的条目换上来时也一样；子菜单的弹出层没有它。弹出层的宽度由条目决定，有标题时至少 128 点：更长的标题在这个宽度里换行（`popupClass` 上的 `min-w-*` 可以给它更宽）。只放用来读的内容：按键始终在条目上。
+
+```tsx
+<Menu
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">排序方式</Text>}
+  trigger={trigger}
+>
+  {items}
+</Menu>
+```
 
 <a id="context-menus"></a>
 
@@ -478,9 +489,23 @@ import { MenuButton } from "nsh/base";
 
 条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。操作的 `subtitle` 是标签下方的第二行，用系统的次要文字显示（某项设置的当前值、命令作用的对象），只在苹果平台显示：iOS，以及 macOS 14.4 及以上。Android、Windows、Linux 和更早的 macOS 只显示标签；子菜单和分组的 `subtitle` 不显示。
 
-- **iOS 和 Mac Catalyst**：触发器上覆盖一个透明的 `UIButton`，它的 `UIMenu` 是主操作：点按、VoiceOver 激活或硬件键盘都会立即打开菜单，不等待 JS。`icon` 是 SF Symbol；`title` 显示在菜单顶部。菜单从触发器处长出，展开期间触发器隐藏、收起时恢复，与系统按钮一致。VoiceOver 访问的是这个按钮（名称来自 `accessibilityLabel`），而不是它下面的触发器内容。新的 `items` 在下次打开时生效。无论菜单在触发器下方还是上方展开，条目都按给出的顺序从上到下排列；iOS 15 上 UIKit 没有固定顺序，向上展开的菜单从下往上排列，第一个条目紧挨触发器。
+选中一个操作会关闭菜单。加上 `closeOnSelect: false` 后，菜单在 iOS 和 Android 上保持打开，用户可以连续勾选几项：
+
+```tsx
+<MenuButton
+  accessibilityLabel="筛选"
+  items={filters.map((f) => ({ id: f.id, label: f.label, checked: active().has(f.id), closeOnSelect: false }))}
+  onSelect={({ id }) => toggle(id)}
+>
+  <Text>筛选</Text>
+</MenuButton>
+```
+
+每次选择都会调用 `onSelect`，你随后设置的 `items` 会立刻显示在打开的菜单里。已打开的子菜单按 `id` 识别，`id` 为空时按 `label` 识别，它外层的分组和子菜单也一样；标签会变时（如「联系人 (2)」），给它一个 `id`。iOS 15、Mac Catalyst 和桌面没有这样的系统菜单，每次选择都会关闭菜单。如果所有平台都需要连续勾选，用 `Menu`，给它的条目设 `closeOnSelect={false}`。
+
+- **iOS 和 Mac Catalyst**：触发器上覆盖一个透明的 `UIButton`，它的 `UIMenu` 是主操作：点按、VoiceOver 激活或硬件键盘都会立即打开菜单，不等待 JS。`icon` 是 SF Symbol；`title` 显示在菜单顶部。菜单从触发器处长出，展开期间触发器隐藏、收起时恢复，与系统按钮一致。VoiceOver 访问的是这个按钮（名称来自 `accessibilityLabel`），而不是它下面的触发器内容。新的 `items` 立即生效，已打开的菜单也会更新。无论菜单在触发器下方还是上方展开，条目都按给出的顺序从上到下排列；iOS 15 上 UIKit 没有固定顺序，向上展开的菜单从下往上排列，第一个条目紧挨触发器。
 - **桌面（macOS、Windows、Linux）**：按下时在指针处以平台的上下文菜单显示这些条目（同 `nsh/desktop` 的 `Menu.popup`），分组之间用分隔线；不显示 `icon`、`title` 和 `destructive`。
-- **Android**：触发器上覆盖一个透明按钮，点按立即在触发器下方打开系统的弹出菜单；触发器在窗口靠末端的一半时，菜单与触发器末端对齐。`title` 是菜单的第一行，不能选择（TalkBack 读作已停用的条目）；`svg` 是一份 SVG 文档，作为条目的图标，在 Android 10 及以上按条目文字的颜色绘制（`icon` 是 iOS 用的）。勾选、单选按钮、子菜单和分组由系统绘制。点按菜单外面时，手指抬起才关闭菜单；返回键和返回手势都只关闭菜单，下面的对话框仍然打开。
+- **Android**：触发器上覆盖一个透明按钮，点按立即在触发器下方打开系统的弹出菜单；触发器在窗口靠末端的一半时，菜单与触发器末端对齐。`title` 是菜单的第一行，不能选择（TalkBack 读作已停用的条目）；`svg` 是一份 SVG 文档，作为条目的图标，在 Android 10 及以上按条目文字的颜色绘制（`icon` 是 iOS 用的）。勾选、单选按钮、子菜单和分组由系统绘制。新的 `items` 立即生效，已打开的菜单也会更新。点按菜单外面时，手指抬起才关闭菜单；返回键和返回手势都只关闭菜单，下面的对话框仍然打开。
 - **Web**：视图没有系统菜单；触发器照常显示，按下不打开任何内容。在 Web 上按 `platform.os` 改用 `Menu`。
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
@@ -494,7 +519,7 @@ import { MenuButton } from "nsh/base";
 
 `accessibilityHint` 跟随响应式值变化；设为 `undefined` 会移除提示。在 iOS 和 Android 上，提示传给屏幕阅读器激活的原生按钮。
 
-`MenuButtonItem` 为 `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`（Rust：`MenuButtonItem::new(id, label)`、`::submenu(label, items)`、`::section(label, items)`，再加 `.subtitle(..)`、`.icon(..)`、`.svg(..)`、`.checked(..)`、`.disabled(..)`、`.destructive(..)`、`.single_selection(..)`）。唯一的事件是 `onSelect({ id })`（Rust：`.on_select(|id: &SharedString| ..)`），在菜单关闭后触发。
+`MenuButtonItem` 为 `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, closeOnSelect?, items?, inline?, singleSelection? }`（Rust：`MenuButtonItem::new(id, label)`、`::submenu(label, items)`、`::section(label, items)`，再加 `.subtitle(..)`、`.icon(..)`、`.svg(..)`、`.checked(..)`、`.disabled(..)`、`.destructive(..)`、`.close_on_select(..)`、`.single_selection(..)`）。`closeOnSelect` 默认为 `true`。唯一的事件是 `onSelect({ id })`（Rust：`.on_select(|id: &SharedString| ..)`），在菜单关闭后触发；让菜单保持打开的条目则在选中时立即触发。
 
 ## iOS 和 Android 上的系统上下文菜单
 
@@ -519,8 +544,8 @@ import { ContextMenu, MenuItem } from "nsh/base";
 </ContextMenu>
 ```
 
-- **iOS 和 Mac Catalyst**：由 `UIContextMenuInteraction` 原生响应按住的手指，以及 iPad 指针或 Mac 上的辅助点按。系统抬起的预览就是触发器本身，按它自己的圆角裁剪；菜单由 `items` 生成（`MenuButtonItem`，图标是 SF Symbol，`title` 在条目上方）。`onOpenChange`、`onOpen`、`onSelect({ id })`、`onCancel` 和 `onClose` 报告发生了什么，与绘制的菜单一致。这个菜单只由用户打开：把 `open` 设为 `true` 不显示任何内容，设为 `false` 会关闭它。与 `MenuButton` 一样，无论菜单显示在哪里，条目都保持给出的顺序（iOS 16 及以上）。
-- **Android**：按住的手指打开系统的弹出菜单，带系统的长按触感，位于触发器下方、与其末端对齐（触发器底边不在屏幕上时，位于按住的位置下方）。`title` 是第一行，`svg` 是条目的图标，与 `MenuButton` 相同；不使用 `preview`。它报告同样的事件；与 iOS 不同，应用可以打开它：把 `open` 设为 `true` 会在触发器下方显示它。
+- **iOS 和 Mac Catalyst**：由 `UIContextMenuInteraction` 原生响应按住的手指，以及 iPad 指针或 Mac 上的辅助点按。系统抬起的预览就是触发器本身，按它自己的圆角裁剪；菜单由 `items` 生成（`MenuButtonItem`，图标是 SF Symbol，`title` 在条目上方）。`onOpenChange`、`onOpen`、`onSelect({ id })`、`onCancel` 和 `onClose` 报告发生了什么，与绘制的菜单一致。这个菜单只由用户打开：把 `open` 设为 `true` 不显示任何内容，设为 `false` 会关闭它。与 `MenuButton` 一样，无论菜单显示在哪里，条目都保持给出的顺序（iOS 16 及以上）。带 `closeOnSelect: false` 的条目让菜单保持打开，只报告 `onSelect`；新的 `items` 会立刻更新已打开的菜单，两者都与 `MenuButton` 相同。
+- **Android**：按住的手指打开系统的弹出菜单，带系统的长按触感，位于触发器下方、与其末端对齐（触发器底边不在屏幕上时，位于按住的位置下方）。`title` 是第一行，`svg` 是条目的图标，`closeOnSelect: false` 让菜单保持打开，都与 `MenuButton` 相同；不使用 `preview`。它报告同样的事件；与 iOS 不同，应用可以打开它：把 `open` 设为 `true` 会在触发器下方显示它。
 - **桌面和 Web**：不使用 `items`、`title` 和 `onSelect`。children 就是菜单，与不传 `items` 时一样绘制，由各个 `MenuItem` 的 `onSelect` 报告选择。
 
 触发器自己的按压在按住手指的同时照常工作。不传 `items` 时，iOS 和 Android 与其他平台一样显示绘制的菜单。
@@ -564,12 +589,13 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 以 sheet 呈现时：抓手的样式类与内联样式。 |
 | `grabberContent` | `.grabber_content(..)` | `JSX.Element` | 无 | 以 sheet 呈现时：抓手内部的装饰元素，与触控和无障碍区域分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 以 sheet 呈现时：读屏软件播报的抓手名称。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在条目上方显示的内容，在条目的滚动区之外：一个标题。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开它的元素。菜单打开时，它的 `aria-expanded:` 类和 `expandedStyle` 生效。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 条目，每次打开时创建。 |
 
 ### ContextMenu
 
-`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
+`open`、`presentation`（传入 `items` 显示系统菜单时忽略）、`popupClass` / `popupStyle`、起始与结束外观、`popupMacos` / `popupWindows`、`backdropClass` / `backdropStyle`、`grabber` / `grabberClass` / `grabberStyle` / `grabberContent` / `grabberAccessibilityLabel`、`header`（传入 `items` 显示系统菜单时不用，系统菜单有 `title`）、`trigger` 和 `children` 与 `Menu` 相同，另外还有：
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|

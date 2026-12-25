@@ -20,7 +20,7 @@
 # Native Shell (NSH)
 
 This directory contains NSH from [`longbridge/nsh`](https://github.com/longbridge/nsh),
-synchronized through revision `f8a22fdf3201f2e95e7190604a991b509adf8dcb` (0.10.0).
+synchronized through revision `d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63` (0.11.0).
 The original import came from `M4n5ter/nsh`, branch
 `tui/terminal-backend`, at `de176695240d550f2b303643b8019146c7989e7f`.
 
@@ -37,10 +37,18 @@ the KaTeX fonts into `OUT_DIR/katex.pack.zst` at build time from the external
 Original licenses, source, resources, tests and independent workspaces retain
 their attribution.
 
-Earlier backports (`#6306`, `#6358`, `#6812`) and the 31 upstreamed patches
-(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`) are now part
-of the synced upstream baseline `f8a22fdf3`. Other modules remain at their
-individual recorded revisions.
+Earlier backports (`#6306`, `#6358`, `#6812`), the 31 upstreamed patches
+(`#6875`, `#6877`–`#6895`, `#6897`–`#6902`, `#6904`–`#6908`), and fixes
+superseded by upstream 0.11.0 (inline Markdown image clamping `#7214`,
+multi-digit ordered list indent `#7260`, cross-platform `blob:`/`data:` video
+playback `#7801`, iOS navigation `TopChange`, Windows WebView2 `plan_place`
+and AltGr dead-key `Translation`) are now part of the synced upstream baseline
+`d5c9c3c45`. `quickjs-jit` and `quickjs-jit-stdlib` remain temporarily pinned
+at `=0.15.1` (upstream 0.11.0 uses `=0.15.3`) to unify with `cua-driver-core`
+until CUA updates. Android local command opcodes sit at `77`–`79` after
+upstream `73`–`76`, and `EventKind` aligns upstream `TextInput = 111` ahead of
+local `Binary = 112`, `PointerLockChange = 113`, and `PointerDelta = 114`.
+Other modules remain at their individual recorded revisions.
 
 ## Upstream integration
 
@@ -95,7 +103,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   (#7297) unless the list starts with a system font. Upstream keeps only the
   first family. Preserve this distinction in theme import tests, including
   the numeric `font-weight-*` test added in the 0.9 sync.
-- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
+- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Line reveals use the viewport between the top and bottom insets. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
   The iOS shell also reuses the Rust audio session and interruption observers for explicit Host dictation without invoking Speech recognition.
   Its iOS backend rejects recognizers without on-device support, requires
@@ -105,17 +113,25 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   changes or engine reconfiguration; teardown runs off the notification queue.
   The iOS multiline Input accepts an `appendParagraph` native command to insert
   at UIKit’s live document end without relying on a selection from a JS snapshot.
+- **iOS context menus:** Custom previews report when UIKit requests and releases them. Changing `previewRevision` refreshes the presented snapshot without moving the source view.
 - **iOS glass:** A positive `glassContainerSpacing` groups descendant glass effects in a UIKit glass container on iOS 26 and later. The spacing is the merge threshold in points, not a layout gap.
+- **iOS bounded row pans:** `panActivation.swipeX` opts a native pan into single-touch recognition, view-local edge exclusion and clamped horizontal values with immediate reversal. The gate and pan check event-wide touches on start and move; the root tracker interrupts an existing swipe even when its stationary finger is on a different row. The gate leaves rejected touches to scrolling. Other platforms and ordinary pans retain their existing behavior.
 - **iOS pan activation:** Non-edge horizontal pans and their responder gates
   yield touches on selection handles and horizontally scrollable descendants.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
+  Titled keymap bindings expose discoverable UIKit Command shortcuts. The
+  active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just
   like insertion. Multiline replacements use UIKit’s own undo manager.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
+- **iOS file intake:** Picker, paste and drop reads share a resident byte budget
+  with scans, encoded photos and movies. PastedFile shares ImageData with JS
+  rather than copying bytes. The picker rejects incomplete selections and
+  reports excess file counts with `PICK_LIMIT` instead of truncating them.
 - **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
   `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
   NSH's picker limits and existing `FileContents` event instead of making
@@ -245,6 +261,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   above the bar or safe bottom. `tabBarHidden` hides both without unmounting
   the accessory. Moving its content out of the hidden layout wrapper keeps
   dialog zoom sources visible. `hasLiquidGlass` reports native material support.
+- **TextView code zoom:** With `codeBlockZoom`, each built-in code block registers
+  an opaque shared element key returned as `zoomSource` on its actions.
+  Mounted blocks track changes to the opt-in. UIKit page zoom providers
+  only return visible views inside the transition's source controller.
 - **iOS dialog zoom:** Dialogs accept the page `ios.zoomTransition`
   shared key. Sheets request zoom with UIKit's own detent and dismissal
   gestures. A matching full-screen dialog element aligns the fitted picture with the

@@ -116,7 +116,7 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
         .view_style("label:Share link")
         .unwrap()
         .expect("connect URI input style");
-    assert_eq!(uri_style.background_color, Some(0x1114_18ff));
+    assert_eq!(uri_style.background_color, Some(0x1115_1dff));
     app.press("role:button[Cancel]").unwrap();
     app.wait_for_gone("text:Update share link", Duration::from_secs(3))
         .unwrap();
@@ -131,7 +131,7 @@ fn model_share_ui_renders_live_sources_external_warning_hide_models_and_link_sta
         .view_style("label:Note (optional)")
         .unwrap()
         .expect("note input style");
-    assert_eq!(note_style.background_color, Some(0x1114_18ff));
+    assert_eq!(note_style.background_color, Some(0x1115_1dff));
 
     // Choose models expands GPT-5; Hide models collapses it cleanly.
     app.press("role:button[Choose models]").unwrap();

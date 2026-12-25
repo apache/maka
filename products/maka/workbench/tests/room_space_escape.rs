@@ -32,6 +32,7 @@ struct RoomSpaceEscapeFixtureHost;
 
 #[nsh_core::element::class]
 impl RoomSpaceEscapeFixtureHost {
+    #[getter]
     pub fn system_locale(&self) -> String {
         "en".into()
     }

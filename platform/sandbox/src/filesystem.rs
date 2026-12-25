@@ -204,17 +204,15 @@ impl Compiled {
     /// Authority inherited before this rule applies. An exact rule can override
     /// a subtree grant at the same path; a subtree rule inherits only its parents.
     pub fn inherited_access(&self, rule: &Rule) -> Access {
-        self.policy
-            .rules
-            .iter()
-            .filter(|ancestor| {
-                ancestor.scope == Scope::Subtree
-                    && crate::path::within(&rule.path, &ancestor.path)
-                    && (rule.scope == Scope::Exact
-                        || !crate::path::compare(&rule.path, &ancestor.path).is_eq())
-            })
-            .max_by_key(|ancestor| ancestor.path.components().count())
-            .map_or(self.policy.default, |ancestor| ancestor.access)
+        if self.policy.rules.is_empty() {
+            return self.policy.default;
+        }
+        match rule.scope {
+            Scope::Exact => self.path_access(&rule.path, false),
+            Scope::Subtree => rule.path.parent().map_or(self.policy.default, |parent| {
+                self.path_access(parent, false)
+            }),
+        }
     }
     /// Directory mutations affect descendants too. Unknown future glob matches
     /// cannot authorize moving a subtree; callers must keep those names in place.
@@ -223,22 +221,51 @@ impl Compiled {
             && self.access(path).intersect(access) == access
             && self.path_access(path, false).intersect(access) == access
             && self
-                .policy
-                .rules
-                .iter()
-                .filter(|rule| crate::path::within(&rule.path, path))
+                .descendants(path)
                 .all(|rule| rule.access.intersect(access) == access)
     }
-    fn path_access(&self, path: &Path, exact: bool) -> Access {
-        self.policy
-            .rules
+
+    fn descendants(&self, path: &Path) -> impl Iterator<Item = &Rule> {
+        let rules = &self.policy.rules;
+        let start = rules.partition_point(|rule| crate::path::compare(&rule.path, path).is_lt());
+        rules[start..]
             .iter()
-            .filter(|rule| match rule.scope {
-                Scope::Subtree => crate::path::within(path, &rule.path),
-                Scope::Exact => exact && crate::path::compare(path, &rule.path).is_eq(),
-            })
-            .max_by_key(|rule| (rule.path.components().count(), rule.scope, rule.access))
-            .map_or(self.policy.default, |rule| rule.access)
+            .take_while(move |rule| crate::path::within(&rule.path, path))
+    }
+
+    fn path_access(&self, path: &Path, exact: bool) -> Access {
+        let mut rules = self.policy.rules.as_slice();
+        const LINEAR_LIMIT: usize = 8;
+        if rules.len() <= LINEAR_LIMIT {
+            return rules
+                .iter()
+                .rfind(|rule| match rule.scope {
+                    Scope::Subtree => crate::path::within(path, &rule.path),
+                    Scope::Exact => exact && crate::path::compare(path, &rule.path).is_eq(),
+                })
+                .map_or(self.policy.default, |rule| rule.access);
+        }
+        for ancestor in path.ancestors() {
+            let end =
+                rules.partition_point(|rule| !crate::path::compare(&rule.path, ancestor).is_gt());
+            rules = &rules[..end];
+            let Some((rule, rest)) = rules.split_last() else {
+                break;
+            };
+            if rule.scope == Scope::Exact {
+                if exact && crate::path::compare(&rule.path, path).is_eq() {
+                    return rule.access;
+                }
+                rules = rest;
+            }
+            if let Some(rule) = rules.last()
+                && rule.scope == Scope::Subtree
+                && crate::path::within(path, &rule.path)
+            {
+                return rule.access;
+            }
+        }
+        self.policy.default
     }
 }
 
@@ -252,4 +279,138 @@ pub(crate) fn compile_glob(pattern: &str) -> Result<globset::Glob, Error> {
         .backslash_escape(false)
         .build()
         .map_err(|error| Error::Invalid(error.to_string()))
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn root() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { "C:/" } else { "/" })
+    }
+
+    #[test]
+    fn exact_rules_do_not_extend_to_children_or_other_prefixes() {
+        use Access::*;
+        let work = root().join("work");
+        let mut policy = Policy::uniform(Deny);
+        policy.rules = vec![
+            Rule::subtree(&work, Read),
+            Rule::exact(&work, Write),
+            Rule::subtree(work.join("a"), Deny),
+            Rule::exact(work.join("b"), Write),
+            Rule::subtree(root().join("work2"), Write),
+        ];
+        let compiled = policy.compile().unwrap();
+        assert_eq!(compiled.access(&work), Write);
+        assert_eq!(compiled.access(&work.join("b/child")), Read);
+        assert_eq!(compiled.access(&work.join("z")), Read);
+        assert_eq!(compiled.access(&root().join("work3")), Deny);
+        assert!(!compiled.permits_subtree(&work, Read));
+        assert!(compiled.permits_subtree(&work.join("z"), Read));
+        assert!(!compiled.permits_subtree(&work.join("b"), Write));
+    }
+
+    proptest! {
+        #[test]
+        fn lookup_matches_longest_matching_rule(
+            default in 0..3usize,
+            wide in any::<bool>(),
+            rules in prop::collection::vec((0..10usize, any::<bool>(), 0..3usize), 0..40),
+        ) {
+            let paths = ["", "a", "a/b", "a//b/", "a/b/c", "a/d", "ab", "A", "é", "e\u{301}"];
+            let modes = [Access::Read, Access::Write, Access::Deny];
+            let mut policy = Policy::uniform(modes[default]);
+            if wide {
+                for i in 0..16 {
+                    let branch = root().join(format!("a/c{i}"));
+                    policy.rules.push(Rule::subtree(&branch, Access::Read));
+                    policy.rules.push(Rule::exact(branch, Access::Write));
+                }
+            }
+            for (i, exact, mode) in rules {
+                let path = root().join(paths[i]);
+                policy.rules.push(if exact {
+                    Rule::exact(path, modes[mode])
+                } else {
+                    Rule::subtree(path, modes[mode])
+                });
+            }
+            let compiled = policy.compile().unwrap();
+            for name in paths {
+                let path = root().join(name);
+                for probe in [&path, &path.join("child")] {
+                    let expected = |scope: Option<Scope>| {
+                        policy.rules.iter().filter(|rule| {
+                            let same = crate::path::compare(probe, &rule.path).is_eq();
+                            match rule.scope {
+                                Scope::Exact => scope.is_none() && same,
+                                Scope::Subtree => crate::path::within(probe, &rule.path)
+                                    && (scope != Some(Scope::Subtree) || !same),
+                            }
+                        }).max_by_key(|r| (r.path.components().count(), r.scope, r.access))
+                            .map_or(policy.default, |r| r.access)
+                    };
+                    prop_assert_eq!(compiled.access(probe), expected(None));
+                    for mode in [Access::Read, Access::Write] {
+                        let allowed = [expected(None), expected(Some(Scope::Exact))]
+                            .into_iter()
+                            .chain(compiled.policy().rules.iter()
+                                .filter(|r| crate::path::within(&r.path, probe))
+                                .map(|r| r.access))
+                            .all(|access| access.intersect(mode) == mode);
+                        prop_assert_eq!(compiled.permits_subtree(probe, mode), allowed);
+                    }
+                    for scope in [Scope::Exact, Scope::Subtree] {
+                        let rule = Rule { path: probe.clone(), scope, access: Access::Read };
+                        prop_assert_eq!(compiled.inherited_access(&rule), expected(Some(scope)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_lookup() {
+        use std::{hint::black_box, time::Instant};
+
+        for size in [0usize, 2, 8, 32, 256, 1024] {
+            let mut policy = Policy::uniform(Access::Deny);
+            for i in 0..size / 2 {
+                let path = root().join(format!("work/{i:04}"));
+                policy.rules.push(Rule::subtree(&path, Access::Read));
+                policy.rules.push(Rule::exact(path, Access::Write));
+            }
+            let compiled = policy.compile().unwrap();
+            assert_eq!(compiled.policy().rules.len(), size);
+            let path = root().join(format!("work/{:04}", size / 4));
+            let child = path.join("src/file");
+            let miss = root().join("work/other/file");
+            let rule = Rule::subtree(&child, Access::Write);
+            let iterations = (32768 / size.max(1)).max(128);
+            for case in ["exact", "child", "miss", "inherited", "subtree"] {
+                let mut samples = [0; 7];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..iterations {
+                        let result = match case {
+                            "exact" => compiled.access(black_box(&path)) == Access::Write,
+                            "child" => compiled.access(black_box(&child)) == Access::Read,
+                            "miss" => compiled.access(black_box(&miss)) == Access::Deny,
+                            "inherited" => {
+                                compiled.inherited_access(black_box(&rule)) == Access::Read
+                            }
+                            _ => compiled.permits_subtree(black_box(&path), Access::Read),
+                        };
+                        black_box(result);
+                    }
+                    *sample = start.elapsed().as_nanos() / iterations as u128;
+                }
+                samples.sort_unstable();
+                println!("rules={size} case={case} median_ns={}", samples[3]);
+            }
+        }
+    }
 }

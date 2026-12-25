@@ -79,7 +79,13 @@ impl AutomationTools {
                 "External sandbox delegation is unavailable for automation scripts",
             ));
         }
-        let admitted = owner.admitted_tools(session_id, &config.tools);
+        let admitted = intersect_tools(
+            config.tools.clone(),
+            owner
+                .store
+                .checkpoint_execution()
+                .and_then(|e| e.grant().permissions.tools.clone()),
+        );
         let writable = config.permissions.access != WorkspaceAccess::ReadOnly;
         let plugins = writable && crate::mcp::floor_allows_mcp(&sandbox);
         let may_use_mcp = admitted.as_ref().is_none_or(|names| {
@@ -109,6 +115,8 @@ impl AutomationTools {
         let nested = selected.as_catalog().nested();
         let mut excluded = vec![
             "ScheduledTask",
+            bot::SEND_USER,
+            bot::DISMISS_CHOICE,
             "Desktop",
             "Browser",
             "CreateGoal",

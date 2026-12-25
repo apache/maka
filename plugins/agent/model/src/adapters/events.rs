@@ -41,6 +41,7 @@ pub(super) struct Events {
     sequence: u64,
     parts: HashMap<String, TextPart>,
     tools: HashMap<String, Option<Value>>,
+    called: bool,
 }
 impl Events {
     pub fn new() -> Self {
@@ -50,6 +51,7 @@ impl Events {
             sequence: 0,
             parts: HashMap::new(),
             tools: HashMap::new(),
+            called: false,
         }
     }
     pub fn push(&mut self, event: Event) -> Result<Option<ModelEvent>, ModelError> {
@@ -226,6 +228,7 @@ impl Events {
                 ModelEvent::ToolInputFinished { id }
             }
             Event::ToolCall(call) => {
+                self.called |= !call.provider_executed;
                 let mut provider_options = self.tools.remove(&call.id).flatten();
                 model::merge_provider_options(&mut provider_options, options(call.extensions));
                 ModelEvent::ToolCall(ModelToolCall {
@@ -309,6 +312,8 @@ impl Events {
                     ));
                 }
                 let reason = match finish.reason {
+                    // Google's OpenAI-compatible stream ends a tool call with "stop".
+                    Stop::Stop if self.called => ModelFinishReason::ToolCalls,
                     Stop::Stop => ModelFinishReason::Stop,
                     Stop::ToolCalls => ModelFinishReason::ToolCalls,
                     Stop::Length => ModelFinishReason::Length,

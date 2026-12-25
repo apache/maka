@@ -137,7 +137,7 @@ function ComposerUsagePopover(props: {
           <If when={balanceSummary() !== null}>
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary },
+                { ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -167,7 +167,7 @@ function ComposerUsagePopover(props: {
             />
             <Text
               style={[
-                { ...menuDetailTextStyle, color: toneColor() },
+                { ...menuDetailTextStyle, color: toneColor(), fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -196,7 +196,7 @@ function ComposerUsagePopover(props: {
             </View>
             <Text
               style={[
-                { ...menuDetailTextStyle, color: toneColor() },
+                { ...menuDetailTextStyle, color: toneColor(), fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >

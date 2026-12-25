@@ -202,7 +202,9 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 
 `selected` shows a button as the current one of its kind or as the trigger of what is open: the folder a sidebar
 shows, the active filter, a menu button while its menu is open (Design Guides, "Interaction states"). The app holds
-the value and styles the selected state; screen readers announce the button as selected.
+the value and styles the selected state; screen readers announce the button as selected. On the web they announce it as
+pressed, and a button that opens something (`hasPopup`, `expanded`) by its `expanded` state (see
+[Accessibility](../docs/accessibility.md)).
 
 ```tsx tabs
 <Button

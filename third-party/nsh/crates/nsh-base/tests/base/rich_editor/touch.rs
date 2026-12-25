@@ -664,3 +664,104 @@ fn the_insertion_handle_stays_after_a_drag_until_its_timeout() {
     );
     assert_eq!(selection(&app), moved);
 }
+
+/// Taps the insertion handle with a finger, `at` (a point in the line's
+/// text): the handle covers the caret's line, so on a device a second tap
+/// where the first one placed the caret lands on it.
+fn tap_caret_handle(app: &mut Headless, at: Point<Points>) {
+    use nsh_testing::{TouchAction, TouchPointer};
+
+    let (_, handle) = caret_handle(app).expect("the insertion handle");
+    let text = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == LINE))
+        .expect("the line's text");
+    let page = text.bounds.origin + at;
+    assert!(
+        handle.bounds.contains(&page),
+        "the handle covers the tap: {:?} {page:?}",
+        handle.bounds
+    );
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(page - handle.bounds.origin),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+}
+
+/// The second tap of a double tap lands on the insertion handle the first
+/// one showed (Android): it still selects the word and opens its menu.
+#[test]
+fn a_double_tap_whose_second_tap_is_on_the_insertion_handle_selects_the_word() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Android, false, Idiom::Phone);
+    let at = char_point(&app, LINE, 8);
+    app.press_at(&format!("text:{LINE}"), at).unwrap();
+    app.wait(Duration::from_millis(150)).unwrap();
+    tap_caret_handle(&mut app, at);
+    assert_eq!(selection(&app), (7, 11));
+    assert_eq!(labels(&app), ["Cut", "Copy", "Select all"]);
+    assert_eq!(knobs(&app).len(), 2, "the word's handles, not the caret's");
+}
+
+/// The insertion handle an earlier tap showed still covers the line: both
+/// taps of a double tap land on it, and select the word too. Apart, they
+/// open and close the menu at the caret.
+#[test]
+fn a_double_tap_on_the_insertion_handles_line_selects_the_word() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Android, false, Idiom::Phone);
+    let at = char_point(&app, LINE, 8);
+    app.press_at(&format!("text:{LINE}"), at).unwrap();
+    let caret = selection(&app);
+    for menu in [vec!["Select all"], vec![]] {
+        app.wait(Duration::from_millis(400)).unwrap();
+        tap_caret_handle(&mut app, at);
+        assert_eq!(selection(&app), caret);
+        assert_eq!(labels(&app), menu);
+    }
+    app.wait(Duration::from_millis(400)).unwrap();
+    tap_caret_handle(&mut app, at);
+    tap_caret_handle(&mut app, at);
+    assert_eq!(selection(&app), (7, 11));
+    assert_eq!(labels(&app), ["Cut", "Copy", "Select all"]);
+}
+
+/// The insertion handle's knob hangs over the next line. A double tap's
+/// second tap on it selects the word on the caret's line; taps on the knob
+/// alone open and close the menu, however soon they come.
+#[test]
+fn a_tap_on_the_insertion_handles_knob_is_never_the_next_lines() {
+    let start = || {
+        let mut app = start_with(
+            paragraphs(&[LINE, "delta epsilon"]),
+            Os::Android,
+            false,
+            Idiom::Phone,
+        );
+        let at = char_point(&app, LINE, 8);
+        app.press_at(&format!("text:{LINE}"), at).unwrap();
+        // The knob's middle, in the line's text.
+        let (knob, handle) = caret_handle(&app).expect("the insertion handle");
+        let y = knob.center().y - handle.bounds.origin.y;
+        (app, Point::new(at.x, y))
+    };
+    let (mut app, on_knob) = start();
+    tap_caret_handle(&mut app, on_knob);
+    assert_eq!(selection(&app), (7, 11));
+
+    let (mut app, on_knob) = start();
+    let caret = selection(&app);
+    app.wait(Duration::from_millis(400)).unwrap();
+    tap_caret_handle(&mut app, on_knob);
+    assert_eq!(labels(&app), ["Select all"]);
+    tap_caret_handle(&mut app, on_knob);
+    assert!(app.menu().is_none());
+    assert_eq!(selection(&app), caret);
+}

@@ -31,6 +31,7 @@ path = "src/main.rs"
 base64 = "0.23.1"
 bytes = "1.11.1"
 hex.workspace = true
+libc.workspace = true
 log = "0.4.34"
 maka-operation-id.workspace = true
 maka-plugin-core.workspace = true
@@ -71,8 +72,8 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSItemProvider", "NSNotification", "NSOperation", "NSProgress", "NSError", "NSObject", "NSString", "NSURL", "NSValue", "block2"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation"] }
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
-    "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
-    "UIPopoverPresentationController", "UIResponder", "UIScene", "UIScrollView", "UITextView", "UIView", "UIViewController",
+    "UIAccessibility", "UIActivity", "UIActivityViewController", "UIApplication", "UIImage", "UIImageView", "UIImagePickerController",
+    "UIPasteboard", "UIPopoverPresentationController", "UIResponder", "UIScene", "UIScrollView", "UITextView", "UIView", "UIViewController",
     "UIViewControllerTransitionCoordinator", "UIWindowScene", "block2", "objc2-quartz-core",
 ] }
 core-foundation = "0.10.1"

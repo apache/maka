@@ -193,7 +193,7 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source:
-          'export const Button = () => null; export const C = {}; export const captionTextStyle = {}; export const controlDisabledStyle = {}; export const floatingStyle = {}; export const menuDetailTextStyle = {}; export const menuLabelStyle = {}; export const menuRowHoverStyle = {}; export const menuRowStyle = {}; export const menuSeparatorStyle = {}; export const stateLayer = () => ({});',
+          'export const Button = () => null; export const C = {}; export const captionTextStyle = {}; export const controlDisabledStyle = {}; export const floatingStyle = {}; export const fontSizes = {}; export const lineWidth = () => 1; export const menuDetailTextStyle = {}; export const menuLabelStyle = {}; export const menuRowHoverStyle = {}; export const menuRowStyle = {}; export const menuSeparatorStyle = {}; export const radius = (value) => value; export const singleLineText = {}; export const stateLayer = () => ({});',
       };
     }
     if (url === 'maka-cc-test:///icon') {

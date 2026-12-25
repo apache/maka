@@ -120,17 +120,22 @@ mod ffi {
     pub(crate) fn text_cluster_boxes(
         font: &str,
         _: (&str, &str),
-        _: f32,
+        (_, word_spacing): (f32, f32),
         text: &str,
         rtl: bool,
         ranges: &[[u32; 2]],
         out: &mut [[f32; 2]],
     ) {
         let width = 8.0 + (font.len() % 3) as f32;
-        let full = text.chars().count() as f32 * width;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        // CSS `word-spacing` widens spaces and no-break spaces.
+        let spread = |units: &[u16]| {
+            units.iter().filter(|u| matches!(u, 0x20 | 0xa0)).count() as f32 * word_spacing
+        };
+        let full = text.chars().count() as f32 * width + spread(&units);
         for (r, o) in ranges.iter().zip(out) {
-            let left = r[0] as f32 * width;
-            let right = r[1] as f32 * width;
+            let left = r[0] as f32 * width + spread(&units[..r[0] as usize]);
+            let right = r[1] as f32 * width + spread(&units[..r[1] as usize]);
             *o = if rtl {
                 [full - right, full - left]
             } else {
@@ -146,6 +151,7 @@ mod canvas_font;
 mod clamp;
 mod edits;
 mod fit_content;
+mod justify;
 mod line_box;
 mod padding_glue;
 mod register_font;

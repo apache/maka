@@ -256,6 +256,7 @@ pub(crate) struct Boundary {
     services: NativeServices,
     host: Arc<Host>,
     pub(crate) root: Arc<RootOwner>,
+    pub(crate) owner: Arc<super::Owner>,
     revision: u64,
     access: String,
     bot: bool,
@@ -276,6 +277,12 @@ impl Boundary {
     pub(super) async fn shutdown(self) {
         self.host.shutdown().await.expect("shutdown test host");
         self.mock.shutdown().await;
+    }
+
+    pub(super) async fn shutdown_result(self) -> Result<(), String> {
+        let result = self.host.shutdown().await;
+        self.mock.shutdown().await;
+        result
     }
 
     pub(crate) async fn open_with_recall(mock: MockAiServer) -> Self {
@@ -456,7 +463,7 @@ impl Boundary {
 
         let deployment = Uuid::new_v4();
         let (store, state) = Self::open_state(root.clone()).await;
-        let (host, services) = Self::activate(
+        let (host, services, owner) = Self::activate(
             store,
             state,
             deployment,
@@ -472,6 +479,7 @@ impl Boundary {
             services,
             host,
             root,
+            owner,
             revision: 1,
             access: access.into(),
             bot,
@@ -513,19 +521,59 @@ impl Boundary {
         external: Option<Value>,
         scheduled_tasks: bool,
         recall: bool,
-    ) -> (Arc<Host>, NativeServices) {
+    ) -> (Arc<Host>, NativeServices, Arc<super::Owner>) {
         let (tx, rx) = oneshot::channel::<NativeServices>();
         let tx = Arc::new(AsyncMutex::new(Some(tx)));
+        let (owner_tx, owner_rx) = oneshot::channel::<Arc<super::Owner>>();
+        let owner_tx = Arc::new(AsyncMutex::new(Some(owner_tx)));
         let mut native = NativeRegistry::default();
-        crate::provide(
-            &mut native,
-            Arc::new(maka_providers::catalog::Catalog::new(
-                maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
-            )),
-            state,
-            std::env::current_exe().expect("current exe"),
-        )
-        .expect("provide agent");
+        let catalog = Arc::new(maka_providers::catalog::Catalog::new(
+            maka_providers::catalog::Snapshot::bundled().expect("bundled catalog"),
+        ));
+        let helper = std::env::current_exe().expect("current exe");
+        let agent_state = state;
+        native
+            .insert(
+                crate::IMPLEMENTATION.into(),
+                Arc::new(move |context, configuration| {
+                    let catalog = catalog.clone();
+                    let state = agent_state.clone();
+                    let helper = helper.clone();
+                    let owner_tx = owner_tx.clone();
+                    Box::pin(async move {
+                        match super::Owner::open(
+                            context,
+                            configuration,
+                            catalog,
+                            state,
+                            helper,
+                            crate::Resources::default(),
+                        )
+                        .await
+                        {
+                            Ok(owner) => {
+                                if let Some(tx) = owner_tx.lock().await.take() {
+                                    let _ = tx.send(owner.clone());
+                                }
+                                let service = Arc::new(crate::service::Agent(owner));
+                                NativeActivation {
+                                    exports: Ok(BTreeMap::from([(
+                                        crate::EXPORT.into(),
+                                        maka_plugin_core::runtime::Published {
+                                            contract: crate::AGENT_CONTRACT.clone(),
+                                            value: service.clone()
+                                                as Arc<dyn maka_host_runtime::application::Handler>,
+                                        },
+                                    )])),
+                                    owner: service,
+                                }
+                            }
+                            Err(error) => error.activation(),
+                        }
+                    })
+                }),
+            )
+            .expect("insert agent");
         native
             .insert(
                 "test.gateway".into(),
@@ -822,12 +870,21 @@ impl Boundary {
         )
         .await
         .expect("open host");
-        (host, rx.await.expect("gateway services"))
+        (
+            host,
+            rx.await.expect("gateway services"),
+            owner_rx.await.expect("agent owner"),
+        )
     }
 
     pub(crate) async fn reactivate_external(&mut self, external: Option<Value>) {
         self.reactivate_external_with_seed(external, async |_, _, _| {})
             .await;
+    }
+
+    pub(crate) async fn reactivate_bot(&mut self, bot: bool) {
+        self.bot = bot;
+        self.reactivate_external(None).await;
     }
 
     pub(crate) async fn reactivate_external_with_root_seed<T>(
@@ -838,7 +895,7 @@ impl Boundary {
         self.host.shutdown().await.expect("shutdown prior host");
         let (store, state) = Self::open_state(self.root.clone()).await;
         let seeded = seed(&store).await;
-        let (host, services) = Self::activate(
+        let (host, services, owner) = Self::activate(
             store,
             state,
             self.deployment,
@@ -853,6 +910,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
+        self.owner = owner;
         seeded
     }
 
@@ -865,7 +923,7 @@ impl Boundary {
         let (store, state) = Self::open_state(self.root.clone()).await;
         // A live queue can advance a newly admitted Run before the fixture claims it.
         let seeded = seed(&state, self.deployment, &self.ws_path).await;
-        let (host, services) = Self::activate(
+        let (host, services, owner) = Self::activate(
             store,
             state,
             self.deployment,
@@ -880,6 +938,7 @@ impl Boundary {
         self.revision += 1;
         self.host = host;
         self.services = services;
+        self.owner = owner;
         seeded
     }
 

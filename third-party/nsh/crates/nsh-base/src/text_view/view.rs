@@ -130,6 +130,9 @@ pub struct TextViewProps {
     /// by its language either way.
     #[prop(default = true)]
     pub code_block_language_label: Prop<bool>,
+    /// Give each built-in code block a shared element key for its action's zoom transition.
+    #[prop(default)]
+    pub code_block_zoom: Prop<bool>,
     /// Whether tables show the scroll indicator of their horizontal scroll
     /// view (default true).
     #[prop(default = true)]
@@ -790,6 +793,8 @@ pub struct TextViewCodeActionEvent {
     pub id: SharedString,
     /// The code block.
     pub code: CodeBlock,
+    /// The presenting block's shared element key when codeBlockZoom is enabled.
+    pub zoom_source: Option<SharedString>,
 }
 
 /// A document of Markdown, HTML or the app's own blocks (`markdown`,
@@ -1745,11 +1750,11 @@ impl Cx {
     }
 
     /// `tex` typeset, when it can be now.
-    fn formula(&self, tex: &str, display: bool, size: f32) -> Option<AnyElement> {
+    fn formula(&self, tex: &str, display: bool) -> Option<AnyElement> {
         if !super::formula::ready(self.math_loaded) {
             return None;
         }
-        super::formula::formula(tex, display, size)
+        super::formula::formula(tex, display)
     }
 
     /// What a press on a link to `url` does: reported, and opened outside
@@ -3237,10 +3242,13 @@ impl Cx {
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
                 // (#2121).
-                None if let Some(formula) = self.formula(tex, true, BODY_SIZE * 1.1) => self
-                    .attachment(
-                        self.part(
-                            scroll().horizontal().scrollbar(false).child(
+                None if let Some(formula) = self.formula(tex, true) => self.attachment(
+                    self.part(
+                        scroll()
+                            .horizontal()
+                            .scrollbar(false)
+                            .text_size(relative(1.1))
+                            .child(
                                 view()
                                     .flex_row()
                                     .justify_center()
@@ -3249,11 +3257,11 @@ impl Cx {
                                     .label(tex.clone())
                                     .child(formula),
                             ),
-                            Part::MathBlock,
-                        )
-                        .into_element(),
-                        source,
-                    ),
+                        Part::MathBlock,
+                    )
+                    .into_element(),
+                    source,
+                ),
                 // TeX it cannot read: in a box as a code block's, as gpui-kit
                 // shows a formula it has no renderer for.
                 None => self
@@ -3381,6 +3389,17 @@ impl Cx {
                 .any(|a| a.id.as_ref() == "wrap"),
         );
         let props = self.props;
+        let zoom_id = {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        let zoom_source = computed(move || {
+            props
+                .code_block_zoom
+                .get()
+                .then(|| Arc::<str>::from(format!("nsh-code-{zoom_id}")))
+        });
         let actions = computed(move || props.code_block_actions.get());
         let action_cx = self.clone();
         let action_key = key.to_owned();
@@ -3407,7 +3426,14 @@ impl Cx {
                 move |action, _| {
                     let action = computed(move || action.get());
                     let key = format!("{action_key}.{}", action.get_untracked().id);
-                    action_cx.code_action_live(action, code, wrapped, &key, &action_key)
+                    action_cx.code_action_live(
+                        action,
+                        code,
+                        wrapped,
+                        &key,
+                        &action_key,
+                        zoom_source,
+                    )
                 },
             ));
         let app_highlighter = self.highlighter.is_some();
@@ -3441,6 +3467,7 @@ impl Cx {
         let cx = self.clone();
         self.part(
             view()
+                .shared_element(move || zoom_source.get())
                 .flex_col()
                 .direction(LayoutDirection::Ltr)
                 .rounded(px(8.0))
@@ -3713,6 +3740,7 @@ impl Cx {
         wrapped: Signal<bool>,
         key: &str,
         choice_key: &str,
+        zoom_source: Memo<Option<Arc<str>>>,
     ) -> AnyElement {
         let scope = self.scope;
         let owner = Owner::current();
@@ -3794,6 +3822,7 @@ impl Cx {
                 scope.emit(TextViewEvent::CodeBlockAction(TextViewCodeActionEvent {
                     id: id.clone(),
                     code,
+                    zoom_source: zoom_source.get_untracked().map(SharedString::from),
                 }));
             })
             .child(icon)
@@ -4050,9 +4079,11 @@ impl Cx {
             }
             None => {
                 let t = self.paragraph(content, key, end);
+                // A stretched paragraph typesets at the final width before its animated
+                // frame gets there, clipping the last glyphs. Move the text box instead.
                 match align {
-                    ColumnAlign::Center => t.text_center(),
-                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Center => t.text_center().mx(auto()),
+                    ColumnAlign::Right => t.text_right().ml(auto()),
                     ColumnAlign::Left => t.text_left(),
                     ColumnAlign::None => t,
                 }
@@ -4393,7 +4424,7 @@ impl Cx {
                         .into_element(),
                     // Typeset in the line, its middle on the text's; a copy
                     // of the text keeps its source in place.
-                    None => match self.formula(tex, false, BODY_SIZE) {
+                    None => match self.formula(tex, false) {
                         Some(formula) => self
                             .part(
                                 view()

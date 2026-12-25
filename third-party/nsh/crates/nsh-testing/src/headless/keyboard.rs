@@ -6,8 +6,7 @@
 //! focus is reports `onKeyCommand`; Return and Space on a focused control
 //! (in the newest modal over its window, if one shows) fire only the
 //! focus' own bindings (`KeyOptions::for_focus`), else they press the
-//! control. Then, on Linux (the simulated backend whose raw path
-//! delivers input), a view that has the keyboard focus hears the press
+//! control. Then a view that has the keyboard focus hears the press
 //! (its `on_key_down` and its ancestors'), the capture rule of it or of an
 //! enabled view around it deciding whether the platform keeps it
 //! (`capture_keys`): a captured press types nothing and runs no default,
@@ -75,9 +74,9 @@ impl Headless {
     /// window, and one that passes the key through lets it go on. Return and
     /// Space on a focused control (in the newest modal over its window, if
     /// one shows) fire only the focus' own bindings
-    /// (`KeyOptions::for_focus`), else they press the control. Then, on
-    /// Linux, a view that has the keyboard focus (`focusable(true)`) hears
-    /// the press, and so do its ancestors (`on_key_down`); a capture rule of
+    /// (`KeyOptions::for_focus`), else they press the control. Then a
+    /// view that has the keyboard focus (`focusable(true)`) hears the
+    /// press, and so do its ancestors (`on_key_down`); a capture rule of
     /// it or of an enabled view around it (`capture_keys`), read off the
     /// mounted props, says whether the platform keeps the press: a captured
     /// press types nothing and runs no default. The view focused when the
@@ -115,9 +114,10 @@ impl Headless {
     /// The step `keyboard.type(<text>)`: presses a key that types `text`
     /// on the layout in use with no modifiers (a French layout's `é`, a
     /// Russian layout's `ж`, Shift+A's `A`), which no keystroke names. A
-    /// binding of typed characters takes it (`on_key_char`) while no text
-    /// input edits, as the platforms deliver the text a key types; with
-    /// none, the key does nothing here.
+    /// binding of typed characters takes it (`on_key_char`), as the
+    /// platforms deliver the text a key types: while a text input edits,
+    /// only one that fires in text does. With none, the text input with
+    /// the focus types it; else the key does nothing here.
     pub fn press_char(&mut self, text: &str) -> Result<(), String> {
         self.step(format!("keyboard.type({text})"));
         self.input_with(nsh_core::platform::InputModality::Keyboard);
@@ -136,7 +136,13 @@ impl Headless {
         if !composing {
             let mut focus = KeyFocus::default();
             focus.editing = input.is_some();
-            self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            let taken =
+                self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+            if !taken && let Some(id) = input {
+                for c in text.chars() {
+                    self.key(id, c);
+                }
+            }
         }
         self.done()
     }
@@ -176,8 +182,7 @@ impl Headless {
     /// The step `keyboard.hold(<keys>, <repeats>)`: presses `keys` as
     /// [`Headless::press_key`] does, holds it for `repeats` auto-repeats
     /// (a binding that repeats fires on each, one that does not stays
-    /// quiet), then lets it go: the release goes to the view focused then,
-    /// on Linux.
+    /// quiet), then lets it go: the release goes to the view focused then.
     pub fn hold_key(&mut self, keys: &str, repeats: usize) -> Result<(), String> {
         self.step(format!("keyboard.hold({keys}, {repeats})"));
         if self.send_key_as(keys, false, repeats == 0)? {
@@ -248,8 +253,9 @@ impl Headless {
         // platform does: on the screen as it is when the key comes.
         if found.consumed() {
             // The platforms still tell the focused view the key came up
-            // (its press went to the binding).
-            if release && self.delivers_raw_input() {
+            // (its press went to the binding), but iOS, which keeps the
+            // release with the press.
+            if release && self.delivers_raw_input() && self.environment.os != Os::Ios {
                 self.send_release(&stroke);
             }
             return Ok(false);
@@ -264,42 +270,63 @@ impl Headless {
         // function key, Tab on a single-line input): those reach the rules
         // around it, as on the desktops and the web.
         let mut raw = false;
-        let field = input.filter(|&field| {
-            self.delivers_raw_input() && self.screen.input_passes_key(field, &stroke)
-        });
-        let captured = if let Some(view) = field.or_else(|| {
-            self.screen
-                .key_focus()
-                .filter(|_| self.screen.focused().is_none() && self.delivers_raw_input())
-                .filter(|&view| self.screen.accepts_key_focus(view))
-        }) {
-            if field.is_none() && self.screen.hosts_native(view) {
-                return Ok(false);
-            }
+        let field = input.filter(|&field| self.input_passes_key(field, &stroke));
+        let focused = self
+            .screen
+            .key_focus()
+            .filter(|_| self.screen.focused().is_none() && self.delivers_raw_input())
+            .filter(|&view| self.screen.accepts_key_focus(view));
+        let native = focused.is_some_and(|view| self.screen.hosts_native(view));
+        // GTK hands native content every key; elsewhere the menu's
+        // shortcuts and the other defaults still take theirs.
+        if native && self.environment.os == Os::Linux {
+            return Ok(false);
+        }
+        let focused = focused.filter(|_| !native);
+        // Text typed into a view that listens with `onTextInput` goes to it
+        // through the input method (Option's characters too on Apple):
+        // no raw press, no rule and no default, and the release alone
+        // comes, but on Android.
+        let m = stroke.modifiers;
+        let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
+        let types = matches!(stroke.key, keymap::Key::Char(_))
+            && !m.ctrl
+            && !m.cmd
+            && (!m.alt || m.alt_graph || apple);
+        let typed = types && focused.is_some_and(|v| self.screen.hears(v, EventKind::TextInput));
+        let taken = if typed {
+            raw = self.environment.os != Os::Android;
+            true
+        } else if let Some(view) = field.or(focused) {
             let mut event = view_key_event(&stroke);
             event.repeat = repeat;
             event.timestamp = self.event_time(self.clock.now());
-            let captured = self.screen.captures_key(view, &stroke);
+            let captured = self.captures_key(view, &stroke);
             event.default_prevented = captured;
-            // The platform sends the key whatever the view reports itself:
-            // the core bubbles it to its ancestors, so a listener above a
-            // view that has none still hears it (the driver's `send` would
-            // drop it before that).
-            self.engine.control().dispatch_event(
-                view,
-                EventKind::KeyDown,
-                EventPayload::Key(event),
-            );
+            // The core bubbles it to the view's ancestors, so a listener
+            // above a view that has none still hears it. UIKit reports a
+            // held key once.
+            if self.screen.hears_keys(view) && !(repeat && self.environment.os == Os::Ios) {
+                self.engine.control().dispatch_event(
+                    view,
+                    EventKind::KeyDown,
+                    EventPayload::Key(event),
+                );
+            }
             raw = true;
+            // A captured Tab comes to iOS as a key command, which has no
+            // release.
+            if self.environment.os == Os::Ios && captured && stroke.key == keymap::Key::Tab {
+                raw = false;
+            }
             captured
         } else {
             false
         };
-        let m = stroke.modifiers;
         let mut go_back = false;
-        // What the platform does with an uncaptured key, in the order the
+        // What the platform does with a key left to it, in the order the
         // platforms run it; the release follows below.
-        if !captured {
+        if !taken {
             'defaults: {
                 // Then they press that control, before the menus' shortcuts:
                 // a binding of Return elsewhere does not act instead of it.
@@ -365,14 +392,16 @@ impl Headless {
                 }
                 // Shift+F10 asks the focused view for its context menu
                 // where the platform reads the key on a view: the web,
-                // Linux and Windows (macOS has no such key; Windows also
-                // opens it on the Menu key, which a keystroke cannot name
-                // here). The nearest view around it listening
+                // Linux, Windows and Android (macOS has no such key; they
+                // also open it on the Menu key, which a keystroke cannot
+                // name here). The nearest view around it listening
                 // hears `onContextMenu`, with no pointer, at its
                 // bottom-start corner; a focused input keeps the key for
                 // its own edit menu.
-                if matches!(self.environment.os, Os::Web | Os::Linux | Os::Windows)
-                    && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
+                if matches!(
+                    self.environment.os,
+                    Os::Web | Os::Linux | Os::Windows | Os::Android
+                ) && nsh_core::input::opens_context_menu(false, Some(stroke.key), m)
                 {
                     if self.screen.focused().is_none()
                         && let Some(from) = self.screen.key_focus()
@@ -411,6 +440,17 @@ impl Headless {
                         _ => {}
                     }
                     break 'defaults;
+                }
+                // Select All and Copy act on the selectable view last
+                // pressed, as on the desktops.
+                if self.environment.desktop() {
+                    let os = self.environment.os;
+                    let is = |keys: &str| Keystroke::parse(keys, os).is_ok_and(|k| k == stroke);
+                    if (is("mod+a") && self.select_all_active())
+                        || (is("mod+c") && self.copy_selection())
+                    {
+                        break 'defaults;
+                    }
                 }
                 if stroke.key == keymap::Key::Escape
                     && plain
@@ -552,15 +592,15 @@ impl Headless {
     /// A native input or native content owns the release it receives.
     fn send_release(&mut self, stroke: &Keystroke) {
         let release = match self.screen.focused() {
-            Some(field) => self.screen.input_passes_key(field, stroke).then_some(field),
+            Some(field) => self.input_passes_key(field, stroke).then_some(field),
             None => self.screen.key_focus().filter(|&view| {
                 self.screen.accepts_key_focus(view) && !self.screen.hosts_native(view)
             }),
         };
-        if let Some(view) = release {
+        if let Some(view) = release.filter(|&view| self.screen.hears_keys(view)) {
             let mut up = view_key_event(stroke);
             up.timestamp = self.event_time(self.clock.now());
-            up.default_prevented = self.screen.captures_key(view, stroke);
+            up.default_prevented = self.captures_key(view, stroke);
             self.engine
                 .control()
                 .dispatch_event(view, EventKind::KeyUp, EventPayload::Key(up));
@@ -584,12 +624,40 @@ impl Headless {
         self.send(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
     }
 
-    /// Whether the platform gives a view its own input — a focused view its
-    /// keys, a view under the wheel its scrolling: Linux, outside a terminal
-    /// (the terminal host reads and delivers its own).
-    pub(super) fn delivers_raw_input(&self) -> bool {
-        self.environment.os == Os::Linux
-            && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+    /// Whether a focused view hears its raw keys here: on every platform,
+    /// outside a terminal (the terminal host reads and delivers its own).
+    fn delivers_raw_input(&self) -> bool {
+        self.environment.idiom != nsh_core::platform::Idiom::Terminal
+    }
+
+    /// Whether the focused input `id` lets the key of `stroke` go on to the
+    /// rules and listeners around it, as the desktops' and the web's fields
+    /// do; a phone's or a tablet's keeps every key.
+    fn input_passes_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+        self.delivers_raw_input()
+            && matches!(
+                self.environment.os,
+                Os::MacOs | Os::Windows | Os::Linux | Os::Web
+            )
+            && self.screen.input_passes_key(id, stroke)
+    }
+
+    /// Whether a rule of view `id` or around it captures `stroke`: never
+    /// one the platform keeps from every rule, macOS' own shortcuts (Cmd+Q,
+    /// Cmd+H), which its menu takes, and Windows' Alt+F4.
+    fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
+        let kept = match self.environment.os {
+            Os::MacOs => stroke.reserved(Os::MacOs).is_some(),
+            Os::Windows => {
+                let alt = keymap::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                };
+                stroke.key == keymap::Key::F(4) && stroke.modifiers == alt
+            }
+            _ => false,
+        };
+        !kept && self.screen.captures_key(id, stroke)
     }
 
     /// Whether Tab stops at views (not only inputs), as on the desktops
@@ -722,6 +790,25 @@ impl Headless {
     pub(super) fn leave_disabled_views(&mut self) {
         let current = self.screen.focused().or(self.screen.key_focus());
         if current.is_some_and(|id| self.screen.in_disabled_view(id)) {
+            self.move_focus(None);
+        }
+    }
+
+    /// The keyboard focus in a view the batch hid (`visibility: hidden` or
+    /// `display: none` on it or around it) leaves it on the desktops and the
+    /// web, as their backends and browsers take it off what cannot be seen:
+    /// the view hears its blur. Nothing gets it instead. A phone's field
+    /// stays the first responder, and a terminal keeps its focus.
+    pub(super) fn leave_hidden_views(&mut self) {
+        if !matches!(
+            self.environment.os,
+            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+        ) || self.environment.idiom == nsh_core::platform::Idiom::Terminal
+        {
+            return;
+        }
+        let current = self.screen.focused().or(self.screen.key_focus());
+        if current.is_some_and(|id| self.screen.in_hidden_view(id)) {
             self.move_focus(None);
         }
     }
@@ -975,6 +1062,9 @@ impl Headless {
 
     /// Backspace in input `id`: its last character goes.
     fn backspace(&mut self, id: nsh_core::NodeId) {
+        if self.screen.input(id).is_none_or(|i| !i.config.editable) {
+            return;
+        }
         self.key_press(id, "Backspace");
         let Some(input) = self.screen.input_mut(id) else {
             return;
@@ -1003,8 +1093,7 @@ impl Headless {
 /// applied and the DOM's name for the named keys.
 ///
 /// The simulation is generic: it reports what its generated keystroke
-/// says, only on the platforms whose simulated raw path delivers keys
-/// (`delivers_raw_input`). It has no hardware identity and invents none, so
+/// says. It has no hardware identity and invents none, so
 /// `code` is `""` (the DOM's unknown code); nor does it fabricate repeats,
 /// which its strokes do not model.
 fn view_key_event(stroke: &Keystroke) -> KeyEvent {

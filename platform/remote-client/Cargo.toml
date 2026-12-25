@@ -36,7 +36,7 @@ maka-remote-pairing.workspace = true
 maka-remote-transport = { workspace = true, features = ["server-api-client"] }
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -47,8 +47,8 @@ maka-host-runtime.workspace = true
 maka-packages.workspace = true
 maka-plugin-core.workspace = true
 maka-remote-transport = { workspace = true, features = ["host", "relay-server"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26.4", default-features = false }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util.workspace = true

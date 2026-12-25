@@ -288,9 +288,8 @@ pub struct PickedFile {
     /// When it was last changed (`File.lastModified`); `None`: when the
     /// app gets it.
     pub last_modified: Option<SystemTime>,
-    /// Its size in bytes: its bytes' length, or for a file not read, the
-    /// size its system gave (a pick of files fills it in,
-    /// [`finish_files`]).
+    /// Its size in bytes: its bytes' length ([`Self::fill_in`]), or for a
+    /// file not read, the size its system gave.
     pub len: u64,
     /// Whether its bytes were read.
     pub status: PickedStatus,
@@ -307,6 +306,10 @@ pub enum PickedStatus {
     /// ([`FilePickRequest::size_limit`]): its bytes were not read, and only
     /// its name, type and size ([`PickedFile::len`]) answer.
     TooLarge,
+    /// The selection exceeded the requested file count.
+    OverLimit,
+    /// The provider could not return the complete selection.
+    Failed(&'static str),
 }
 
 impl std::fmt::Debug for PickedFile {
@@ -323,8 +326,8 @@ impl std::fmt::Debug for PickedFile {
 }
 
 impl PickedFile {
-    /// The file `name` of type `mime` holding `data` (its size read from
-    /// the bytes).
+    /// The file `name` of type `mime` holding `data`, completed from the
+    /// bytes ([`Self::fill_in`]).
     pub fn new(name: impl Into<String>, mime: impl Into<String>, data: ImageData) -> Self {
         let mut file = Self {
             name: name.into(),
@@ -349,9 +352,14 @@ impl PickedFile {
         }
     }
 
-    /// Completes what the platform left out: the size from the bytes, the
-    /// type from them or the name, and an extension matching the type.
+    /// Completes what the platform left out: the sizes (in bytes, and an
+    /// image's in pixels) from the bytes, the type from them or the name,
+    /// and an extension matching the type. A file not read keeps the size
+    /// its system gave.
     pub fn fill_in(&mut self) {
+        if self.status == PickedStatus::Read {
+            self.len = self.data.len() as u64;
+        }
         if self.mime.is_empty() {
             self.mime = sniff(&self.data)
                 .or_else(|| mime_for_name(&self.name))
@@ -507,8 +515,8 @@ pub trait PickerBackend: Send + Sync {
 
 /// One picked image as a platform's codec reads it, for [`prepare_image`]:
 /// the platform decodes and encodes, the core decides what to do with it.
-/// Made by the backends that encode (Android, iOS, macOS), no API of apps':
-/// hidden from the docs, so it stays out of what NSH keeps compatible.
+/// Made by the backends that encode (Android, iOS, macOS, Windows), no API of
+/// apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]
 pub trait PickedSource: Sized {
     /// Its media type (`image/heic`).
@@ -537,7 +545,7 @@ pub trait PickedSource: Sized {
 /// scaled to [`PickRequest::scaled_size`] and encoded again as a PNG or a
 /// JPEG of [`PickRequest::jpeg_quality`]. One whose size the platform
 /// cannot tell stays as it is. `None` when it cannot be encoded. The flow
-/// every backend that encodes shares (Android, iOS, macOS), no API of
+/// every backend that encodes shares (Android, iOS, macOS, Windows), no API of
 /// apps': hidden from the docs, so it stays out of what NSH keeps
 /// compatible.
 #[doc(hidden)]
@@ -674,7 +682,7 @@ pub fn dialog_extensions(request: &PickRequest) -> &'static [&'static str] {
 }
 
 /// The files at `paths`, read as they are (the backends without an image
-/// encoder: Windows, Linux, GPUI), at most the request's limit; those that
+/// encoder: Linux, GPUI), at most the request's limit; those that
 /// cannot be read are left out.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_files(paths: &[std::path::PathBuf], request: &PickRequest) -> Vec<PickedFile> {
@@ -894,6 +902,24 @@ mod tests {
         assert_eq!(file.mime, "image/png");
         assert_eq!(file.name, "pic.png");
         assert_eq!(file.size, px(3, 2));
+    }
+
+    #[test]
+    fn a_file_with_bytes_says_their_length() {
+        // Built from its bytes, as a drop on the web delivers it.
+        let file = PickedFile::new("a.txt", "text/plain", ImageData::new(b"hello".to_vec()));
+        assert_eq!(file.len, 5);
+        // Built by a picker backend field by field, and completed by a pick.
+        let backend = PickedFile {
+            data: ImageData::new(b"hello".to_vec()),
+            ..PickedFile::default()
+        };
+        let picked = finish(&PickRequest::default(), vec![backend]);
+        assert_eq!(picked[0].len, 5);
+        // One not read has no bytes: it keeps the size its system gave.
+        let mut unread = PickedFile::too_large("film.mov", "", 1 << 40);
+        unread.fill_in();
+        assert_eq!(unread.len, 1 << 40);
     }
 
     #[test]

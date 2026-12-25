@@ -192,6 +192,12 @@ struct Geometry {
     unsettled: Cell<bool>,
 }
 
+/// Bumps `changed` once the body of the part registering now has run: a
+/// write from the body would run the graph again from inside the run.
+fn note_registered(changed: Signal<u64>) {
+    effect(move || untracked(|| changed.update(|n| *n += 1)));
+}
+
 /// What the parts of a [`Carousel`] share.
 #[derive(Clone)]
 struct Ctl(Rc<Inner>);
@@ -495,7 +501,7 @@ impl Ctl {
             shift,
             sent: Cell::new(STILL_SHIFT),
         });
-        self.0.changed.update(|n| *n += 1);
+        note_registered(self.0.changed);
         self.0.order.invalidate();
         let ctl = self.clone();
         cleanup(move || {
@@ -1375,7 +1381,7 @@ pub fn CarouselPaginationItem(
             index: props.index,
             node,
         });
-        pagination.changed.update(|n| *n += 1);
+        note_registered(pagination.changed);
         let PaginationContext { items, changed, .. } = pagination;
         cleanup(move || {
             items.borrow_mut().retain(|item| item.key != key);

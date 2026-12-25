@@ -4,9 +4,10 @@
 //! one below it while a transition runs): the others are not child
 //! visible, so GTK neither draws nor picks them. Changes of the app's
 //! screens are reconciled at the end of each batch, once every item is
-//! applied: a new top screen slides in from the right over the previous
-//! one (which moves left a bit, as GNOME's navigation view does); a top
-//! screen the app removes slides out as the image it last showed (a
+//! applied: a new top screen shows at once, or with its `animation`: a
+//! `"slide"` comes in from the right over the previous one (which moves
+//! left a bit, as GNOME's navigation view does), and a top screen the app
+//! removes slides out as the image it last showed (a
 //! `gtk::WidgetPaintable` of the top screen keeps it when the view is
 //! unmapped, as the same batch tears its content down).
 //!
@@ -1289,8 +1290,12 @@ impl Nav {
         }
         if view.kind() == ViewKind::Input {
             crate::text_input::focus(&view);
-        } else {
+        } else if crate::key_focus::is_stop(&view) {
             crate::key_focus::focus(&view);
+        } else if view.is_focusable() {
+            // Text selected in it, which stayed selected under the modal,
+            // gets its keys back (Ctrl+C, Escape).
+            view.grab_focus();
         }
     }
 
@@ -2447,6 +2452,75 @@ mod tests {
                 },
             );
             assert_eq!(surface.nav.borrow().screens[&6].backdrop_size, (0.0, 0.0));
+        });
+    }
+
+    /// A page comes in and goes at once by default; one with
+    /// `animation="slide"` moves.
+    #[test]
+    fn a_page_moves_only_with_the_animation_it_asks_for() {
+        gtk_test::run(|| {
+            for (animation, moves) in [
+                (ScreenAnimation::Default, false),
+                (ScreenAnimation::Slide, true),
+            ] {
+                let surface = gtk_test::surface();
+                let screen = |id| {
+                    [
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Screen,
+                        },
+                        MountItem::ScreenConfig {
+                            id,
+                            config: Box::new(ScreenConfig {
+                                animation,
+                                ..Default::default()
+                            }),
+                        },
+                        MountItem::Insert {
+                            parent: 5,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 200.0, 150.0),
+                        },
+                    ]
+                };
+                let stack = [
+                    MountItem::Create {
+                        id: 5,
+                        kind: ViewKind::Stack,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 5,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 5,
+                        frame: frame(0.0, 0.0, 200.0, 150.0),
+                    },
+                ];
+                apply(&surface, &stack);
+                apply(&surface, &screen(6));
+                end_batch(&surface);
+                let moving = || !surface.nav.borrow().transitions.is_empty();
+                assert!(!moving(), "the first page of a stack");
+
+                apply(&surface, &screen(7));
+                end_batch(&surface);
+                assert_eq!(moving(), moves, "{animation:?}: pushed");
+                assert_eq!(view(&surface, 6).is_child_visible(), moves);
+
+                // The user goes back.
+                surface.nav.borrow_mut().back(&surface, 5);
+                assert_eq!(moving(), moves, "{animation:?}: popped");
+                assert!(view(&surface, 6).is_child_visible());
+                assert_eq!(view(&surface, 7).is_child_visible(), moves);
+            }
         });
     }
 

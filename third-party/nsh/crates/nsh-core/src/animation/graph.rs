@@ -158,7 +158,7 @@ const MAX_DEPTH: u32 = 64;
 /// Sentinel for an absent slot index in intrusive lists / animating positions.
 const NONE_SLOT: u32 = u32::MAX;
 
-/// Reusable traversal buffers for [`Graph::any_animating_reachable`] so
+/// Reusable traversal buffers for [`Graph::any_reachable`] so
 /// recomputation allocates zero heap memory after warm-up.
 #[derive(Debug, Default, Clone)]
 pub struct ReachScratch {
@@ -2005,19 +2005,31 @@ impl Graph {
     pub fn any_animating_reachable(
         &self,
         scratch: &mut ReachScratch,
+        visit: impl FnMut(NodeId) -> bool,
+    ) -> bool {
+        if !self.is_animating() {
+            return false;
+        }
+        let programs = self.programs.iter().flat_map(|p| p.nodes.iter());
+        let sources = self.animating.iter().chain(programs).chain(&self.snaps);
+        self.any_reachable(sources.copied(), scratch, visit)
+    }
+
+    /// Visits `sources` and every node whose value reads one of them,
+    /// directly or through other nodes: along the edges a change
+    /// invalidates, so every input counts, the bounds of a `diffClamp`
+    /// included ([`Graph::depends`] leaves those out). Stops early as soon
+    /// as `visit(node_id)` returns `true`.
+    pub fn any_reachable(
+        &self,
+        sources: impl IntoIterator<Item = NodeId>,
+        scratch: &mut ReachScratch,
         mut visit: impl FnMut(NodeId) -> bool,
     ) -> bool {
         scratch.seen_slots.clear();
         scratch.seen_pending.clear();
         scratch.stack.clear();
-        if !self.is_animating() {
-            return false;
-        }
-        scratch.stack.extend(self.animating.iter().copied());
-        for program in self.programs.iter() {
-            scratch.stack.extend(program.nodes.iter().copied());
-        }
-        scratch.stack.extend(self.snaps.iter().copied());
+        scratch.stack.extend(sources);
         let mut found = false;
         while let Some(id) = scratch.stack.pop() {
             if let Some(&slot_idx) = self.index.get(&id) {
@@ -2235,7 +2247,9 @@ impl Graph {
 
     /// Whether `node` reads `source`, directly or through other nodes
     /// (following `Interpolate.input`, `DiffClamp.input`, and `Math.{a, b}`
-    /// within `MAX_DEPTH + 1` edges).
+    /// within `MAX_DEPTH + 1` edges): whether it follows `source`'s
+    /// movement. The bounds of a `diffClamp` only limit it and do not
+    /// count; [`Graph::any_reachable`] finds all that a change may touch.
     pub fn depends(&self, node: NodeId, source: NodeId) -> bool {
         if node == source {
             return true;
@@ -3624,6 +3638,50 @@ mod tests {
             })
         );
         assert!(count <= 20);
+    }
+
+    #[test]
+    fn reachability_follows_every_input_of_every_node_kind() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 2]);
+        let diff_clamp = |node, input, min, max| AnimationOp::CreateDiffClamp {
+            node,
+            input,
+            min,
+            max,
+            snap: false,
+        };
+        let (read, one) = (Operand::Node(1), Operand::Const(1.0));
+        for op in [
+            AnimationOp::CreateInterpolate {
+                node: 10,
+                input: 1,
+                input_range: vec![0.0, 1.0],
+                output: Output::Numbers(vec![0.0, 1.0]),
+                extrapolate_left: Extrapolate::Clamp,
+                extrapolate_right: Extrapolate::Clamp,
+                easing: Easing::Linear,
+            },
+            diff_clamp(11, 1, one, one),
+            diff_clamp(12, 2, read, one),
+            diff_clamp(13, 2, one, read),
+            add(14, 1, one),
+            add(15, 2, read),
+            // Through another node.
+            add(16, 13, one),
+            // Not a reader.
+            diff_clamp(17, 2, one, one),
+        ] {
+            g.apply(op, &mut f);
+        }
+        let mut reached = Vec::new();
+        g.any_reachable([1], &mut ReachScratch::default(), |node| {
+            reached.push(node);
+            false
+        });
+        reached.sort_unstable();
+        assert_eq!(reached, [1, 10, 11, 12, 13, 14, 15, 16]);
     }
 
     #[test]

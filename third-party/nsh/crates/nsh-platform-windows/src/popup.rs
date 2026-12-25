@@ -404,6 +404,14 @@ pub(crate) fn exposed(surface: &Surface, id: NodeId) -> Option<Exposed> {
     })
 }
 
+/// The overlay node ids of open popups exposed as UI Automation roots.
+pub(crate) fn exposed_ids(surface: &Surface) -> Vec<NodeId> {
+    surface.popups.list.try_borrow().map_or_else(
+        |_| Vec::new(),
+        |list| list.iter().map(|p| p.view.id()).collect(),
+    )
+}
+
 /// The overlay whose open popup draws `view` (it, or a view around it),
 /// if one does.
 pub(crate) fn overlay_of(surface: &Surface, view: &NshView) -> Option<NshView> {
@@ -432,10 +440,8 @@ fn overlay_in(surface: &Surface, hwnd: HWND) -> Option<NodeId> {
         .map(|p| p.view.id())
 }
 
-/// Opens a popup for each overlay a shown window's root view shows beyond
-/// it, places the open ones where their overlays draw now, and closes the
-/// ones whose overlay left its root view, is no longer beyond it, or whose
-/// window hid. After each batch and each move of a window.
+/// Keeps a popup for each overlay shown beyond its visible host window.
+/// After each batch and each move of a window.
 pub(crate) fn sync(surface: &Rc<Surface>) {
     if surface.popups.list.borrow().is_empty() && !any_beyond(surface) {
         return;
@@ -465,42 +471,28 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
         close(&popup);
     }
     for (view, host) in wanted {
-        let open_one = surface
-            .popups
-            .list
-            .borrow()
-            .iter()
-            .find(|p| p.view == view)
-            .cloned();
-        match open_one {
-            Some(popup) => follow(surface, &popup),
-            None => {
-                let scale = host.scale(surface);
-                let needed = needed_rect(&view, client_origin(host.hwnd), scale);
-                if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale)
-                {
-                    surface.popups.list.borrow_mut().push(popup);
-                }
-            }
+        if surface.popups.list.borrow().iter().any(|p| p.view == view) {
+            continue;
+        }
+        let scale = host.scale(surface);
+        let needed = needed_rect(&view, client_origin(host.hwnd), scale);
+        if let Some(popup) = open(surface, host.clone(), &view, roomy(needed, scale), scale) {
+            surface.popups.list.borrow_mut().push(popup);
         }
     }
 }
 
-/// Moves and sizes `popup` to cover what its overlay draws now, when its
-/// rectangle no longer does (or is much larger than it); it is drawn whole
-/// again then.
-fn follow(surface: &Surface, popup: &Popup) {
-    let scale = popup.host.scale(surface);
-    let needed = needed_rect(&popup.view, client_origin(popup.host.hwnd), scale);
+fn frame_rect(popup: &Popup, origin: POINT, scale: f32) -> RECT {
+    let needed = needed_rect(&popup.view, origin, scale);
     let current = popup.rect.get();
-    let rescaled = (popup.scale.replace(scale) - scale).abs() > f32::EPSILON;
-    if !rescaled && contains(&current, &needed) && !much_larger(&current, &needed) {
-        return;
+    if (popup.scale.get() - scale).abs() <= f32::EPSILON
+        && contains(&current, &needed)
+        && (popup.view.state().props.overlay_closing || !much_larger(&current, &needed))
+    {
+        current
+    } else {
+        roomy(needed, scale)
     }
-    let rect = roomy(needed, scale);
-    popup.rect.set(rect);
-    place(popup.hwnd, rect);
-    popup.drawn.set(None);
 }
 
 /// A window showed, hid, moved, or changed display, scale or work area:
@@ -512,6 +504,21 @@ pub(crate) fn window_moved(surface: &Rc<Surface>) {
         tell_areas(surface, &hosts(surface));
     }
     sync(surface);
+    for popup in surface.popups.list.borrow().iter() {
+        popup.drawn.set(None);
+        // SAFETY: the popup owns this HWND on the UI thread. The main HWND
+        // can be hidden when an AppWindow hosts the popup.
+        if let Err(err) = unsafe {
+            PostMessageW(
+                Some(popup.hwnd),
+                crate::window::WM_NSH_PAINT,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        } {
+            log::error!("cannot request popup paint: {err}");
+        }
+    }
 }
 
 /// A window of `surface` started (`true`) or ended being dragged or sized
@@ -552,8 +559,9 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         }
         // A layout animation or a transition moves and sizes the overlay
         // frame by frame, with no batch: the popup follows.
-        follow(surface, &popup);
-        let r = popup.rect.get();
+        let origin = client_origin(popup.host.hwnd);
+        let scale = popup.host.scale(surface);
+        let r = frame_rect(&popup, origin, scale);
         let size = (
             (r.right - r.left).max(1) as u32,
             (r.bottom - r.top).max(1) as u32,
@@ -567,13 +575,8 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
                 swap: &mut popup.swap.borrow_mut(),
                 target_scale: &popup.target_scale,
                 size,
-                scale: popup.scale.get(),
-                inset: inset(
-                    &popup.view,
-                    client_origin(popup.host.hwnd),
-                    r,
-                    popup.scale.get(),
-                ),
+                scale,
+                inset: inset(&popup.view, origin, r, scale),
                 origin_hwnd,
             },
         );
@@ -584,6 +587,12 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
             PopupDrawn::Shown => {}
             PopupDrawn::DeviceLost => return true,
             PopupDrawn::Deferred | PopupDrawn::Failed => continue,
+        }
+        // SetWindowPos also moves and clips the previous swap-chain image
+        // while DXGI defers a frame.
+        popup.scale.set(scale);
+        if popup.rect.replace(r) != r {
+            place(popup.hwnd, r);
         }
         popup.drawn.set(Some((stamp, whole)));
         if !popup.shown.replace(true) {
@@ -935,6 +944,7 @@ fn open(
             return None;
         }
     };
+    follow_capture(host.hwnd, hwnd);
     OPEN.with(|o| o.set(o.get() + 1));
     Some(Rc::new(Popup {
         view: view.clone(),
@@ -948,6 +958,37 @@ fn open(
         drawn: Cell::new(None),
         shown: Cell::new(false),
     }))
+}
+
+/// Leaves the popup window `popup` out of screen captures, or puts it back,
+/// as the top-level window of `window` is (`capture`, or what a host gave
+/// its own window): the system does not do it for an owned window.
+fn follow_capture(window: HWND, popup: HWND) {
+    let (mut wanted, mut has) = (0, 0);
+    // SAFETY: plain calls on live windows of this process, with local out
+    // values.
+    let followed = unsafe {
+        GetWindowDisplayAffinity(GetAncestor(window, GA_ROOT), &mut wanted)
+            .and_then(|()| GetWindowDisplayAffinity(popup, &mut has))
+            .and_then(|()| {
+                if wanted == has {
+                    return Ok(());
+                }
+                SetWindowDisplayAffinity(popup, WINDOW_DISPLAY_AFFINITY(wanted))
+            })
+    };
+    if let Err(e) = followed {
+        log::debug!("popup: cannot follow its window's `capture`: {e}");
+    }
+}
+
+/// The app took window `hwnd` out of screen captures or put it back
+/// (`capture`): the popups of its overlays follow.
+pub(crate) fn capture_changed(surface: &Surface, hwnd: HWND) {
+    let popups = surface.popups.list.borrow().clone();
+    for popup in popups.iter().filter(|p| p.host.hwnd == hwnd) {
+        follow_capture(hwnd, popup.hwnd);
+    }
 }
 
 fn close(popup: &Popup) {
@@ -1159,6 +1200,52 @@ mod tests {
         overlay.state_mut().style.transform = transform;
         let grown = needed_rect(&overlay, origin, 1.0);
         assert!(grown.top < settled.top && grown.bottom > settled.bottom);
+    }
+
+    // A popup is a window of its own, which the system does not leave out of
+    // screen captures with its owner: it follows `capture` as it opens and
+    // while it shows.
+    #[test]
+    fn a_popup_follows_its_windows_capture() {
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let set = |capture: bool| {
+            let mut diff = nsh_core::desktop::WindowAttributes::default();
+            diff.capture = Some(capture);
+            crate::shell::apply(&surface, view.hwnd(), &diff);
+        };
+        set(false);
+        let overlay = NshView::new(45, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.state_mut().props.beyond_root = true;
+        overlay.insert_before(&surface.root, None);
+        sync(&surface);
+        let popup = surface
+            .popups
+            .list
+            .borrow()
+            .first()
+            .cloned()
+            .expect("popup opened");
+        let affinity = || {
+            let mut value = 0u32;
+            // SAFETY: a plain query on the test's own popup.
+            unsafe { GetWindowDisplayAffinity(popup.hwnd, &mut value) }.unwrap();
+            value
+        };
+        assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+        set(true);
+        assert_eq!(affinity(), WDA_NONE.0);
+        set(false);
+        assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE.0);
+
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
     }
 
     #[test]

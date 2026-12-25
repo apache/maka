@@ -337,23 +337,12 @@ impl ResolvedCommand<'_> {
     }
 
     pub fn command(&self, cwd: &str) -> maka_process::Command {
-        self.command_with_defaults(cwd, &[])
-    }
-
-    pub fn command_with_defaults(
-        &self,
-        cwd: &str,
-        defaults: &[(&str, &str)],
-    ) -> maka_process::Command {
         let mut command = maka_process::Command::new(&self.executable, cwd);
         for arg in &self.prefix_args {
             command.arg(arg);
         }
         for arg in &self.configuration.args {
             command.arg(arg);
-        }
-        for &(key, value) in defaults {
-            command.env(key, value);
         }
         for (key, value) in &self.configuration.env {
             command.env(key, value);
@@ -367,7 +356,7 @@ enum Candidate {
     Batch(PathBuf),
 }
 
-fn configured_env(
+pub(super) fn configured_env(
     config: &NativeCommand,
     names: &[&str],
     inherited: impl Fn(&str) -> Option<OsString>,
@@ -711,7 +700,7 @@ impl DeferredHistory {
 )]
 pub(super) async fn execute(
     runtime: ExternalRuntime,
-    external: &External,
+    external: &Arc<External>,
     cwd: &str,
     request: Value,
     journal: &mut journal::ProtocolSession,
@@ -721,6 +710,7 @@ pub(super) async fn execute(
     deferred_history: Option<DeferredHistory>,
     owner: TaskOwner,
 ) -> Result<Outcome, Error> {
+    let is_antigravity = runtime == ExternalRuntime::Native(NativeRuntime::Antigravity);
     let observation = journal.observation();
     let stopped = CancellationToken::new();
     let done = CancellationToken::new();
@@ -744,6 +734,13 @@ pub(super) async fn execute(
         result
     };
     let ((), result) = tokio::join!(biased; monitor, work);
+    if is_antigravity
+        && matches!(result, Ok(Outcome::Completed { .. }))
+        && !observation.raw.is_cancelled()
+        && !observation.retired.is_cancelled()
+    {
+        external.maybe_update_antigravity(cwd);
+    }
     result
 }
 #[expect(

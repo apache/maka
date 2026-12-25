@@ -75,6 +75,7 @@ async function run() {
     setTimeout(() => log.push("later"), 15);
     setTimeout(() => log.push("negative"), -5);
     setTimeout(() => log.push("nan"), NaN);
+    setTimeout(() => log.push("undefined"), undefined);
     await sleep(50);
     return log;
   });

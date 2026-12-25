@@ -6,7 +6,7 @@ use nsh_core::{Command, EventKind, EventPayload, MountBatch, MountItem, ROOT_ID}
 use nsh_engine::{Engine, Environment};
 use serde_json::json;
 
-use crate::components::{shows, start_with, until};
+use crate::components::{settle, shows, start_with, until};
 
 /// What the tests' apps declare: every host function granted.
 const ALL: Option<&str> = Some(r#"{ "host": true }"#);
@@ -333,7 +333,7 @@ fn a_host_call_times_out_and_its_late_reply_is_ignored() {
     assert_eq!(ids.len(), 1, "{ids:?}");
     // The host answers late: nothing changes, nothing fails.
     reply(&engine, ids[0], json!(1));
-    let after = until(&rx, |_| false);
+    let after = settle(&rx);
     assert!(
         !after.iter().flat_map(texts).any(|t| t.starts_with("ok")),
         "{:?}",
@@ -355,7 +355,7 @@ fn a_reply_before_the_timeout_wins() {
     assert!(batches.iter().any(|b| shows(b, "ok 7")));
     // Past the timeout, the settled call stays settled.
     std::thread::sleep(std::time::Duration::from_millis(400));
-    let after = until(&rx, |_| false);
+    let after = settle(&rx);
     assert!(
         !after
             .iter()
@@ -373,7 +373,7 @@ fn a_timeout_of_zero_waits_for_the_host() {
     // No answer for a while: the call keeps waiting.
     let start = std::time::Instant::now();
     while start.elapsed() < std::time::Duration::from_millis(600) {
-        let batches = until(&rx, |_| false);
+        let batches = settle(&rx);
         ids.extend(call_ids(&batches));
         assert!(
             !batches

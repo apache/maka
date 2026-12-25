@@ -24,6 +24,8 @@ use crate::{
 struct Due {
     elements: OrderElements,
     handler: OrderHandler,
+    away: Rc<Cell<bool>>,
+    placement: bool,
     container: Rc<Cell<Option<NodeId>>>,
 }
 
@@ -271,6 +273,31 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Notes that node `key` leaves its parent, for the order watches that
+    /// follow their elements out of the tree.
+    pub(super) fn note_departure(&mut self, key: Key) {
+        let parent = self.nodes[key as usize].parent;
+        if parent != NO_KEY && self.components.executor.watches.borrow().placements > 0 {
+            self.note_relinked(parent);
+        }
+    }
+
+    /// Notes that a node of no parent came into `parent`: what an order
+    /// watch knows to be out of the tree may be back.
+    pub(super) fn note_arrival(&mut self, parent: Key) {
+        if self.components.executor.watches.borrow().away {
+            self.note_relinked(parent);
+        }
+    }
+
+    fn note_relinked(&mut self, parent: Key) {
+        let id = self.nodes[parent as usize].id;
+        let relinked = &mut self.components.relinked;
+        if relinked.last() != Some(&id) {
+            relinked.push(id);
+        }
+    }
+
     /// Puts the elements of the order watches invalidated since in tree
     /// order and tells their handlers; whether one ran.
     fn sync_orders(&mut self) -> bool {
@@ -284,6 +311,12 @@ impl<M: TextEngine> Core<M> {
             moved.clear();
             self.components.moved = moved;
         }
+        if !self.components.relinked.is_empty() {
+            let mut relinked = std::mem::take(&mut self.components.relinked);
+            self.dirty_relinked_orders(&watches.borrow().orders, &relinked);
+            relinked.clear();
+            self.components.relinked = relinked;
+        }
         if !watches.borrow().orders_dirty() {
             return false;
         }
@@ -296,6 +329,8 @@ impl<M: TextEngine> Core<M> {
                 elements: o.elements.clone(),
                 handler: o.handler.clone(),
                 container: o.container.clone(),
+                away: o.away.clone(),
+                placement: o.placement,
             })
             .collect();
         let _entered = self.components.runtime.enter();
@@ -304,6 +339,8 @@ impl<M: TextEngine> Core<M> {
             elements,
             handler,
             container,
+            away,
+            placement,
         } in due
         {
             let nodes: Vec<Option<NodeId>> = untracked(|| (elements)())
@@ -314,7 +351,19 @@ impl<M: TextEngine> Core<M> {
                 .iter()
                 .map(|node| node.and_then(|id| self.tree_path(id)))
                 .collect();
-            container.set(self.common_ancestor(&paths));
+            let out: Vec<bool> = nodes
+                .iter()
+                .zip(&paths)
+                .map(|(node, path)| node.is_some() && path.is_none())
+                .collect();
+            // One away may come back anywhere, beside a lone element left too.
+            let followed_away = placement && out.contains(&true);
+            away.set(followed_away);
+            container.set(if followed_away {
+                None
+            } else {
+                self.common_ancestor(&paths)
+            });
             let mut order: Vec<usize> = (0..nodes.len()).collect();
             // Stable: what is not in the tree keeps its place among itself.
             order.sort_by(|&a, &b| match (&paths[a], &paths[b]) {
@@ -323,17 +372,18 @@ impl<M: TextEngine> Core<M> {
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             });
-            // In order already (what the watch keeps sorted stays so):
-            // nothing to tell, no round to run.
-            if order.iter().enumerate().all(|(at, &i)| at == i) {
-                continue;
-            }
-            if let Err(message) = caught(|| handler(&order)) {
-                log::error!(target: "js", "an order watch failed: {message}");
+            match caught(|| handler(&order, &out)) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(message) => {
+                    log::error!(target: "js", "an order watch failed: {message}");
+                }
             }
             self.apply_actions();
             ran = true;
         }
+        let mut watches = watches.borrow_mut();
+        watches.away = watches.orders.iter().any(|o| o.away.get());
         ran
     }
 
@@ -343,14 +393,33 @@ impl<M: TextEngine> Core<M> {
     /// among the children of a parent a node moved in or out of, so
     /// elements below none of those parents keep theirs.
     fn dirty_moved_orders(&self, orders: &[Order], moved: &[NodeId]) {
-        let mut above: FxHashSet<Key> = FxHashSet::default();
         // A parent gone since (released in the same round) leaves its
         // ancestors unknown: every watch looks again.
-        let mut all = false;
-        for &id in moved {
+        let all = moved.iter().any(|&id| self.key(id).is_err());
+        self.dirty_orders_above(orders.iter(), moved, all);
+    }
+
+    /// [`Self::dirty_moved_orders`] for the watches that follow their
+    /// elements' placement, of the parents nodes left or came to. One
+    /// released since is skipped: as it went, the parent it left was noted.
+    /// Elements that leave with what holds them all (a page with its groups,
+    /// a group's only element) are not noticed.
+    fn dirty_relinked_orders(&self, orders: &[Order], relinked: &[NodeId]) {
+        self.dirty_orders_above(orders.iter().filter(|o| o.placement), relinked, false);
+    }
+
+    /// Marks those of `orders` whose container is one of `parents` or above
+    /// one, or all of them.
+    fn dirty_orders_above<'a>(
+        &self,
+        orders: impl Iterator<Item = &'a Order>,
+        parents: &[NodeId],
+        all: bool,
+    ) {
+        let mut above: FxHashSet<Key> = FxHashSet::default();
+        for &id in parents {
             let Ok(mut key) = self.key(id) else {
-                all = true;
-                break;
+                continue;
             };
             // What is in the set already has its ancestors in it too.
             while key != NO_KEY && above.insert(key) {

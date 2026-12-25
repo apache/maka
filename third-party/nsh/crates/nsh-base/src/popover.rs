@@ -169,19 +169,21 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
     // The keyboard focus in the popup as it closes (Escape, a choice in
     // it, the app closing it) goes back to the trigger as it starts to go,
     // as a select's and a date picker's do; not after a press outside,
-    // which put the focus where it pressed. Opened by a pointer, it goes
+    // which put the focus where it pressed, nor on a touch screen after a
+    // finger's press (`gives_focus_back`). Opened by a pointer, it goes
     // back where it was instead (`note_focus_origin`).
-    if desktop {
-        crate::popup::note_focus_origin(move || open.get(), anchor);
-        presence.focus_back_on_close(
-            move || open.get(),
-            move |inside| {
-                if inside && open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
-                    anchor.focus_back(presence.popup());
-                }
-            },
-        );
-    }
+    crate::popup::note_focus_origin(move || open.get(), anchor);
+    presence.focus_back_on_close(
+        move || open.get(),
+        move |inside| {
+            if inside
+                && crate::popup::gives_focus_back()
+                && open.take_closed_by() != Some(OpenChangeReason::PressOutside)
+            {
+                anchor.focus_back(presence.popup());
+            }
+        },
+    );
     lifecycle(
         move || presence.mounted(),
         // A reason the focus's return did not read (the focus was not in
