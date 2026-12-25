@@ -363,6 +363,46 @@ fn pdf_quotes_the_selected_page_and_only_releases_the_pinned_passage_after_accep
 }
 
 #[test]
+fn pdf_remount_restores_exact_passage_and_releases_it_after_acceptance() {
+    let mut app = open_pdf();
+    let range = serde_json::json!({
+        "start": {"run": 12, "offset": 0, "left": "22.41%", "top": "63.33%"},
+        "end": {"run": 12, "offset": 22, "left": "22.41%", "top": "63.33%"}
+    });
+    let mut passage = selection(1, 1, 2);
+    passage["range"] = range.clone();
+    post(&mut app, passage);
+    app.press(ASK_PAGE_2).unwrap();
+    app.type_text(INPUT, "Keep this").unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"pin","docId":1,"seq":1}),
+    );
+    let viewer = pdf_bridge::viewer_id(&app);
+    app.press("role:button[Toggle Viewer Mount]").unwrap();
+    app.wait_for("text:Stage Closed").unwrap();
+    app.clear_commands();
+    app.press("role:button[Toggle Viewer Mount]").unwrap();
+    pdf_bridge::ready(&mut app);
+    assert_ne!(pdf_bridge::viewer_id(&app), viewer);
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"restore","docId":1,"seq":0,"page":2,
+            "text":"Notice within 30 days.","range":range}),
+    );
+    app.wait_for("text:Quoted · report.pdf · Page 2").unwrap();
+    app.wait_for("text:Keep this").unwrap();
+    app.clear_commands();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("text:send / Keep this / report.pdf · Page 2 / Notice within 30 days.")
+        .unwrap();
+    wait_command(
+        &mut app,
+        serde_json::json!({"type":"release","docId":1,"seq":0}),
+    );
+}
+
+#[test]
 fn pdf_cancel_restores_only_a_still_selected_passage() {
     let mut app = open_pdf();
     post(&mut app, selection(1, 1, 2));

@@ -37,6 +37,7 @@ import {
   radius,
 } from '../ui';
 import type { PdfFileView } from './PdfViewer';
+import type { PdfTextRange } from './pdfTransport';
 import type { DocxFileView } from './DocxDocumentView';
 import type { CsvPage } from './CsvTableView';
 import type { SpreadsheetPreviewReady } from './SpreadsheetView';
@@ -172,6 +173,7 @@ export type Snapshot =
   | {
       kind: 'pdf';
       page: PdfFileView;
+      passage?: { page: number; range: PdfTextRange };
       quote: QuoteRef;
     }
   | {
