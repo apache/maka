@@ -2579,6 +2579,7 @@ function App(
   };
   let modeSlideSeq = 0;
   let lastWorkspaceMode = untracked(workspaceMode);
+  const modeSwitchVisible = () => !settingsOpened() && sidebarExpanded();
   const modeSlide = signal<{
     seq: number;
     from: 'conversations' | 'rooms';
@@ -2589,7 +2590,16 @@ function App(
     if (next !== lastWorkspaceMode) {
       const from = lastWorkspaceMode;
       lastWorkspaceMode = next;
-      modeSlide.set({ seq: ++modeSlideSeq, from, to: next });
+      if (untracked(modeSwitchVisible) && !untracked(reduceMotion)) {
+        modeSlide.set({ seq: ++modeSlideSeq, from, to: next });
+      } else {
+        modeSlide.set(null);
+      }
+    }
+  });
+  effect(() => {
+    if (!modeSwitchVisible() && untracked(modeSlide) !== null) {
+      modeSlide.set(null);
     }
   });
   const handledModeSlideSeq: Record<'conversations' | 'rooms', number> = {
@@ -2640,7 +2650,7 @@ function App(
     const slide = createAnimatedValue(startIndex);
     cleanup(() => slide.stop());
     effect(() => {
-      const active = workspaceMode() === surfaceMode;
+      const active = workspaceMode() === surfaceMode && modeSwitchVisible();
       const event = modeSlide();
       const width = trackWidth();
       if (!active) {
@@ -2715,6 +2725,7 @@ function App(
                 height: isTouchIdiom() ? 32 : 26,
                 paddingHorizontal: 0,
                 alignItems: 'center',
+                ...(trackWidth() <= 6 && workspaceMode() === mode() ? segmentedThumbStyle() : {}),
               }}
               textStyle={{
                 fontSize: 13,

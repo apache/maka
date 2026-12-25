@@ -203,10 +203,11 @@ function SegmentedBar<T extends string>(props: {
   label?: string;
   options: readonly { value: T; label: string }[];
   value: T;
+  wrap?: boolean;
   disabled?: boolean;
   onChange(value: T): void;
 }) {
-  if (props.options.length > 4) {
+  if (props.wrap) {
     return (
       <View
         accessibilityLabel={props.label}
@@ -920,6 +921,7 @@ export function ModelShareDialogs(props: {
                   </Text>
                   <SegmentedBar
                     label={tr('Expiration')}
+                    wrap
                     options={expiryOptions()}
                     value={draft().expiryPreset}
                     disabled={submitting()}
@@ -944,6 +946,7 @@ export function ModelShareDialogs(props: {
                   </Text>
                   <SegmentedBar
                     label={tr('Token limit')}
+                    wrap
                     options={tokenOptions()}
                     value={draft().tokenPreset}
                     disabled={submitting()}

@@ -45,12 +45,13 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
   };
   cleanup(cancelFocusFrame);
 
-  const current = () => {
+  const selectedKey = () => {
     const key = active();
-    return key && keys().includes(key) ? key : keys()[0];
+    return key && keys().includes(key) ? key : null;
   };
+  const current = () => selectedKey() ?? keys()[0];
   const focusTarget = (node: ViewRef) => {
-    const key = current();
+    const key = terminal ? current() : selectedKey();
     ((key ? nodes.get(key) : undefined) ?? node).focus();
   };
   const claimInitialFocus = (node: ViewRef) => {
@@ -77,7 +78,14 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
   };
   const move = (delta: number) => {
     const items = keys();
-    const index = Math.max(0, Math.min(items.length - 1, items.indexOf(current() ?? '') + delta));
+    if (items.length === 0) return;
+    const existing = terminal ? current() : selectedKey();
+    const index =
+      existing === null || existing === undefined
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : Math.max(0, Math.min(items.length - 1, items.indexOf(existing) + delta));
     const key = items[index];
     if (!key) return;
     keyboardActive.set(true);
@@ -127,9 +135,17 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     cleanup(keymap.bind('up', () => focused() && move(-1), opts));
     cleanup(keymap.bind('down', () => focused() && move(1), opts));
     cleanup(
-      keymap.bind('enter', () => focused() && enter.get(current() ?? '')?.(), {
-        when: 'notEditing',
-      }),
+      keymap.bind(
+        'enter',
+        () => {
+          if (!focused()) return;
+          const key = terminal ? current() : selectedKey();
+          if (key) enter.get(key)?.();
+        },
+        {
+          when: 'notEditing',
+        },
+      ),
     );
   });
   const onFocus = () => {
@@ -138,7 +154,7 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     cancelFocusFrame();
   };
   return {
-    active: () => (keyboardActive() ? current() : null),
+    active: () => (terminal ? current() : keyboardActive() ? selectedKey() : null),
     select(key: string | null) {
       active.set(key);
       if (key === null && !terminal) keyboardActive.set(false);

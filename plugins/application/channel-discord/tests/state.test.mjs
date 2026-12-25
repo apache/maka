@@ -522,3 +522,56 @@ test('canTestForm guards blank token, disabled/unconfigured accounts, and endpoi
     store.dispose();
   }
 });
+
+test('second mount refreshes silently without loading flicker and silent recovery clears loadFailed', async () => {
+  let failQuery = false;
+  let queryCount = 0;
+  let resolveSecond = null;
+  const settings = {
+    query: async () => {
+      queryCount += 1;
+      if (failQuery) throw new Error('offline');
+      if (queryCount === 3) {
+        await new Promise((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return {
+        channels: [DISCORD_ACC],
+        installations: [{ id: ['inst-1'], name: 'Main Assistant' }],
+      };
+    },
+    mutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+  };
+  const discord = {
+    query: async () => ({ profiles: [] }),
+    mutation: async () => okReply({ activeAccounts: 1 }),
+  };
+  const host = {
+    settingsMutation: async () => okReply({ kind: 'applied', revision: 3, generation: 3 }),
+  };
+
+  const store = stateMod.createDiscordSettingsStore(settings, discord, host);
+  try {
+    // First failed non-silent load sets error.loadFailed; subsequent silent recovery clears it.
+    failQuery = true;
+    await store.load(false);
+    assert.equal(store.errorKey(), 'error.loadFailed');
+
+    failQuery = false;
+    await store.load(true);
+    assert.equal(store.errorKey(), null);
+    assert.equal(store.loading(), false);
+
+    // Remount after first successful load keeps loading() false while refreshing in background.
+    store.mount();
+    assert.equal(store.loading(), false);
+    assert.equal(queryCount, 3);
+    resolveSecond?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(store.loading(), false);
+    assert.equal(store.accounts().length, 1);
+  } finally {
+    store.dispose();
+  }
+});

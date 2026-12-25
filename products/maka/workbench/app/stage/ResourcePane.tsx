@@ -549,6 +549,9 @@ export function ResourcePane(props: {
                           borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
@@ -591,9 +594,6 @@ export function ResourcePane(props: {
                                     : 'grab'
                                   : 'pointer',
                             }}
-                            hoverStyle={
-                              selected() ? undefined : { backgroundColor: stateLayer('hover') }
-                            }
                             activeStyle={quietActiveStyle()}
                             focusVisibleStyle={quietFocusStyle()}
                           >
@@ -721,6 +721,9 @@ export function ResourcePane(props: {
                           borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
@@ -761,9 +764,6 @@ export function ResourcePane(props: {
                               maxWidth: 192,
                               cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
-                            hoverStyle={
-                              selected() ? undefined : { backgroundColor: stateLayer('hover') }
-                            }
                             activeStyle={quietActiveStyle()}
                             focusVisibleStyle={quietFocusStyle()}
                           >
