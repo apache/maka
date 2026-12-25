@@ -19,16 +19,14 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
 import {
+  hasSettledSideAnswer,
   isRunningQuote,
   positionOfQuote,
   positionOfTurn,
   quoteFromSession,
   turnHasPosition,
 } from '../app/sideQuestionAnchors.ts';
-
-const { hasSettledSideAnswer } = await import('../app/sideQuestions.ts');
 
 const live = (sequence, fact = `f${sequence}`, itemIndex = 0) => ({
   kind: 'live',

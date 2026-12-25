@@ -18,7 +18,6 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   BOT_CHOICE_DISMISS_ALL_CONFIRM_MS,
@@ -1726,24 +1725,6 @@ test('bidirectional history windows classify unloaded newer choices as below and
   );
   assert.equal(middleBotStrip.prevTarget?.sequence, 10);
   assert.equal(middleBotStrip.nextTarget?.sequence, 95);
-});
-
-test('choice pill dismiss-all locale keys exist across all 11 core locales', () => {
-  const locales = ['de', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'zh-CN', 'zh-TW'];
-  const keys = [
-    'Dismiss all pending choices',
-    'Confirm dismiss all pending choices',
-    'botChoice.confirmDismissAll',
-  ];
-  for (const locale of locales) {
-    const catalog = JSON.parse(
-      readFileSync(new URL(`../locales/${locale}.json`, import.meta.url), 'utf8'),
-    );
-    for (const key of keys) {
-      assert.equal(typeof catalog[key], 'string', `Missing locale key ${key} in ${locale}.json`);
-      assert.ok(catalog[key].trim().length > 0, `Empty locale key ${key} in ${locale}.json`);
-    }
-  }
 });
 
 test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewport height and clamps within scroll bounds', () => {

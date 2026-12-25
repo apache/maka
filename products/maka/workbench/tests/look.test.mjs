@@ -18,22 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL) {
-      const tsPath = `${fileURLToPath(new URL(specifier, context.parentURL))}.ts`;
-      if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-const {
+import {
   PILL,
   contrast,
   controlWellRadius,
@@ -48,7 +34,7 @@ const {
   readThemeBlock,
   sameLook,
   writeThemeBlock,
-} = await import('../app/look.ts');
+} from '../app/look.ts';
 
 const withTheme = (look, theme) => ({
   ...look,

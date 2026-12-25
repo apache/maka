@@ -19,27 +19,41 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import './settingsTestHost.mjs';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
+import { supportsDictationOnPlatform } from '../app/dictationSettingsCore.ts';
+import { filterLaunchpadStages, WORKSPACE_FILES_PACKAGE_ID } from '../app/stage/launchpadCore.ts';
 
-const { buildWebUiCatalog, WEB_UI_PACKAGES } = await import(
-  '../../web-nsh/src/webCatalogManifest.ts'
-);
-const { filterLaunchpadStages, WORKSPACE_FILES_PACKAGE_ID } = await import(
-  '../app/stage/launchpadCore.ts'
-);
-const { supportsDictation } = await import('../app/dictationPreferences.ts');
-
-const { default: workbenchPackage } = await import('../package.ts');
-const { default: conversationsPackage } = await import(
-  '../../../../plugins/agent/conversations/package.ts'
-);
-const { default: composerPackage } = await import('../../../../plugins/agent/composer/package.ts');
-const { default: workspaceFilesPackage } = await import(
-  '../../../../plugins/workspace/workspace-files/package.ts'
-);
-const { default: notesPackage } = await import('../../../../plugins/application/notes/package.ts');
-const { default: settingsPackage } = await import(
-  '../../../../plugins/settings/settings/package.ts'
+const bundled = await esbuild.build({
+  stdin: {
+    contents: [
+      "export { buildWebUiCatalog, WEB_UI_PACKAGES } from './products/maka/web-nsh/src/webCatalogManifest.ts';",
+      "export { default as workbenchPackage } from './products/maka/workbench/package.ts';",
+      "export { default as conversationsPackage } from './plugins/agent/conversations/package.ts';",
+      "export { default as composerPackage } from './plugins/agent/composer/package.ts';",
+      "export { default as workspaceFilesPackage } from './plugins/workspace/workspace-files/package.ts';",
+      "export { default as notesPackage } from './plugins/application/notes/package.ts';",
+      "export { default as settingsPackage } from './plugins/settings/settings/package.ts';",
+    ].join('\n'),
+    resolveDir: fileURLToPath(new URL('../../../..', import.meta.url)),
+    loader: 'ts',
+  },
+  bundle: true,
+  write: false,
+  format: 'esm',
+  platform: 'node',
+});
+const {
+  buildWebUiCatalog,
+  WEB_UI_PACKAGES,
+  workbenchPackage,
+  conversationsPackage,
+  composerPackage,
+  workspaceFilesPackage,
+  notesPackage,
+  settingsPackage,
+} = await import(
+  'data:text/javascript;base64,' + Buffer.from(bundled.outputFiles[0].contents).toString('base64')
 );
 
 const PACKAGES_BY_ID = new Map([
@@ -63,7 +77,7 @@ test('buildWebUiCatalog derives every plugin contribution directly from its pack
 
   for (const entry of catalog.instances) {
     const manifest = PACKAGES_BY_ID.get(entry.package.id);
-    assert.ok(manifest, `unexpected package in web catalog: ${entry.package.id}`);
+    assert.ok(manifest, 'unexpected package in web catalog: ' + entry.package.id);
     assert.equal(entry.module, manifest.application.ui.module);
     assert.deepEqual(entry.presentation, {
       displayName: manifest.displayName,
@@ -110,14 +124,8 @@ test('web stage launchpad hides interactive terminals while preserving other wor
   assert.deepEqual(noWorkspaceIds, []);
 });
 
-test('supportsDictation is false on web so Settings hides the declared dictation page', () => {
-  const previous = globalThis.__makaTestNsh.platform.os;
-  try {
-    globalThis.__makaTestNsh.platform.os = 'web';
-    assert.equal(supportsDictation(), false);
-    globalThis.__makaTestNsh.platform.os = 'macos';
-    assert.equal(supportsDictation(), true);
-  } finally {
-    globalThis.__makaTestNsh.platform.os = previous;
-  }
+test('supportsDictationOnPlatform is false on web so Settings hides the declared dictation page', () => {
+  assert.equal(supportsDictationOnPlatform('web', 'desktop'), false);
+  assert.equal(supportsDictationOnPlatform('macos', 'desktop'), true);
+  assert.equal(supportsDictationOnPlatform('macos', 'terminal'), false);
 });
