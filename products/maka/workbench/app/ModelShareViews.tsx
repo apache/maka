@@ -69,6 +69,8 @@ import {
   quietHoverStyle,
   radius,
   segmentedThumbStyle,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -198,40 +200,57 @@ function StatusBadge(props: { tone: StatusTone; label: string; usage: ShareUsage
 }
 
 function SegmentedBar<T extends string>(props: {
+  label?: string;
   options: readonly { value: T; label: string }[];
   value: T;
   disabled?: boolean;
   onChange(value: T): void;
 }) {
+  if (props.options.length > 4) {
+    return (
+      <View
+        accessibilityLabel={props.label}
+        style={{
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          gap: terminal ? 4 : 2,
+          ...(terminal
+            ? {}
+            : {
+                padding: 2,
+                borderRadius: controlWellRadius(radius(PILL), 2),
+                backgroundColor: ink(0.055),
+                alignSelf: 'flex-start' as const,
+              }),
+        }}
+      >
+        <Each of={props.options} key={(opt) => opt.value}>
+          {(opt) => (
+            <SettingsButton
+              label={opt().label}
+              tone={opt().value === props.value ? undefined : 'quiet'}
+              style={opt().value === props.value ? segmentedThumbStyle() : undefined}
+              disabled={props.disabled}
+              onPress={() => props.onChange(opt().value)}
+            />
+          )}
+        </Each>
+      </View>
+    );
+  }
   return (
-    <View
-      style={{
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        gap: terminal ? 4 : 2,
-        ...(terminal
-          ? {}
-          : {
-              padding: 2,
-              borderRadius: controlWellRadius(radius(PILL), 2),
-              backgroundColor: ink(0.055),
-              alignSelf: 'flex-start' as const,
-            }),
-      }}
-    >
+    <ViewSegmentGroup accessibilityLabel={props.label} style={{ alignSelf: 'flex-start' }}>
       <Each of={props.options} key={(opt) => opt.value}>
         {(opt) => (
-          <SettingsButton
+          <ViewSegment
             label={opt().label}
             selected={opt().value === props.value}
-            tone={opt().value === props.value ? undefined : 'quiet'}
-            style={opt().value === props.value ? segmentedThumbStyle() : undefined}
             disabled={props.disabled}
             onPress={() => props.onChange(opt().value)}
           />
         )}
       </Each>
-    </View>
+    </ViewSegmentGroup>
   );
 }
 
@@ -721,6 +740,7 @@ export function ModelShareDialogs(props: {
                     {tr('Models')}
                   </Text>
                   <SegmentedBar
+                    label={tr('Models')}
                     options={modelModes}
                     value={draft().modelsMode}
                     disabled={submitting()}
@@ -836,6 +856,7 @@ export function ModelShareDialogs(props: {
                     {tr('External agents')}
                   </Text>
                   <SegmentedBar
+                    label={tr('External agents')}
                     options={externalModes}
                     value={draft().externalMode}
                     disabled={submitting()}
@@ -898,6 +919,7 @@ export function ModelShareDialogs(props: {
                     {tr('Expiration')}
                   </Text>
                   <SegmentedBar
+                    label={tr('Expiration')}
                     options={expiryOptions()}
                     value={draft().expiryPreset}
                     disabled={submitting()}
@@ -921,6 +943,7 @@ export function ModelShareDialogs(props: {
                       : ''}
                   </Text>
                   <SegmentedBar
+                    label={tr('Token limit')}
                     options={tokenOptions()}
                     value={draft().tokenPreset}
                     disabled={submitting()}

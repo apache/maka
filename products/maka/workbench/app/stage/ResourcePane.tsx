@@ -72,12 +72,14 @@ import {
   controlHoverStyle,
   controlStyle,
   layered,
+  lineWidth,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   shortcut,
+  stateLayer,
   textTooltip,
   fontWeights,
 } from '../ui';
@@ -509,17 +511,6 @@ export function ResourcePane(props: {
               paddingVertical: 3,
               paddingHorizontal: 2,
             }}
-            indicatorStyle={
-              platform.idiom === 'terminal'
-                ? undefined
-                : {
-                    bottom: 0,
-                    height: 2,
-                    marginHorizontal: 6,
-                    borderRadius: 1,
-                    backgroundColor: C.accent,
-                  }
-            }
           >
             {/* Section Stage Tabs */}
             <If when={resources.openSections().length > 0}>
@@ -553,7 +544,9 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
                       >
@@ -581,11 +574,11 @@ export function ResourcePane(props: {
                               kind: sec(),
                             })}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -598,9 +591,11 @@ export function ResourcePane(props: {
                                     : 'grab'
                                   : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            hoverStyle={
+                              selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                            }
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={meta().icon}
@@ -721,7 +716,9 @@ export function ResourcePane(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
                       >
@@ -752,11 +749,11 @@ export function ResourcePane(props: {
                             })}
                             tooltip={textTooltip(() => tab().title, 'bottom')}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -764,9 +761,11 @@ export function ResourcePane(props: {
                               maxWidth: 192,
                               cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            hoverStyle={
+                              selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                            }
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={tabIcon(tab())}

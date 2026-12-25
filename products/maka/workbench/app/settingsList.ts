@@ -17,11 +17,13 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, keymap, signal, untracked, type ViewRef } from 'nsh';
+import { cleanup, computed, effect, keymap, platform, signal, untracked, type ViewRef } from 'nsh';
 import { hasOpenModalSurface } from './ModalDialog';
 
 export function createSettingsList(keys: () => readonly string[], enabled: () => boolean) {
+  const terminal = platform.idiom === 'terminal';
   const active = signal<string | null>(null);
+  const keyboardActive = signal(terminal);
   const focused = signal(false);
   const rootNode = signal<ViewRef | null>(null);
   const laidOut = signal(false);
@@ -78,6 +80,7 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     const index = Math.max(0, Math.min(items.length - 1, items.indexOf(current() ?? '') + delta));
     const key = items[index];
     if (!key) return;
+    keyboardActive.set(true);
     active.set(key);
     nodes.get(key)?.focus();
     nodes.get(key)?.reveal({ vertical: 'nearest' });
@@ -135,13 +138,17 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     cancelFocusFrame();
   };
   return {
-    active: current,
-    select: active.set,
+    active: () => (keyboardActive() ? current() : null),
+    select(key: string | null) {
+      active.set(key);
+      if (key === null && !terminal) keyboardActive.set(false);
+    },
     onRowFocus(key: string) {
       active.set(key);
       onFocus();
     },
-    focus(key: string) {
+    focus(key: string, highlight = false) {
+      if (highlight || terminal) keyboardActive.set(true);
       active.set(key);
       userLeftFocus = false;
       cancelFocusFrame();
@@ -155,6 +162,7 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
         if (rootNode() === node) rootNode.set(null);
         laidOut.set(false);
         focused.set(false);
+        if (!terminal) keyboardActive.set(false);
       });
     },
     focusProps: {
@@ -162,6 +170,7 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
       onFocusIn: onFocus,
       onFocusOut: () => {
         focused.set(false);
+        if (!terminal) keyboardActive.set(false);
         if (keys().length > 0 && enabled()) userLeftFocus = true;
         cancelFocusFrame();
       },
