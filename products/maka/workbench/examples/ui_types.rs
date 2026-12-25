@@ -62,6 +62,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/tests/fixtures/stage-quotes.tsx",
     "products/maka/workbench/tests/fixtures/model-select.tsx",
     "products/maka/workbench/tests/fixtures/permission-settings.tsx",
+    "products/maka/workbench/tests/fixtures/permission-settings-copy-path.tsx",
     "products/maka/workbench/tests/fixtures/models-settings.tsx",
     "products/maka/workbench/tests/fixtures/connection-models.tsx",
     "products/maka/workbench/tests/fixtures/channels-settings-hub.tsx",
