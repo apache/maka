@@ -59,7 +59,6 @@ import {
   isChatPrimary,
   isLocalSpaceMessage,
   mountSpaceInLayout,
-  normalizeRoomLayout,
   primarySpaceBinding,
   switchPrimarySpace,
   unmountSpaceFromLayout,
@@ -83,6 +82,7 @@ import {
   InsetGroup,
 } from '../../ui';
 import { ConversationSheet } from './ChatSheet';
+import { createRoomSpaceLayoutController } from './roomSpaceLayout';
 
 type RoomSpaceConnectFrame = ServiceMethods['agent']['roomSpaceConnect']['output'];
 type RoomManageResult = ServiceMethods['agent']['roomManage']['output'];
@@ -544,6 +544,7 @@ export function IosRoomSpaceStage(props: {
               flex: 1,
               minWidth: 0,
               minHeight: spacing.rowMinHeight,
+              paddingVertical: 4,
               justifyContent: 'center',
             }}
           >
@@ -568,6 +569,7 @@ export function IosRoomSpaceStage(props: {
               style={{
                 ...type.caption,
                 color: token('muted-foreground'),
+                flexShrink: 1,
                 numberOfLines: 1,
                 textOverflow: 'ellipsis',
               }}
@@ -765,64 +767,45 @@ export function useRoomSpaceLayout(options: {
 
   const isEnabled = () => (options.enabled ? options.enabled() : true);
 
-  const loadLayout = async () => {
-    if (!isEnabled() || options.generation() === undefined) return;
-    try {
+  const controller = createRoomSpaceLayoutController({
+    guest: options.guest,
+    generation: options.generation,
+    isEnabled,
+    readCore: async () => {
       const res: RoomManageResult = await rpc.mutate('agent', 'roomManage', {
         sessionId: options.sessionId,
         action: { kind: 'read_core' },
       });
       if (res.kind !== 'core') throw new Error(tr('Source unavailable'));
-      layoutError.set(null);
-      const next = normalizeRoomLayout(res.core.layout);
-      const prevPrimary = untracked(layout).primary;
-      layout.set(next);
-      const chosen = untracked(localSpaceId);
-      if (chosen && !next.spaces.some((s) => s.id === chosen)) {
-        localSpaceId.set(null);
-      }
-      if (next.primary !== prevPrimary) {
-        localSpaceId.set(null);
-        localEscapedToChat.set(false);
-      }
-    } catch (cause) {
-      layoutError.set(cause instanceof Error ? cause.message : String(cause));
-    }
-  };
-
-  const refreshInstalled = async () => {
-    if (options.guest || !isEnabled() || options.generation() === undefined) return;
-    try {
+      return res.core.layout;
+    },
+    readInstalled: async () => {
       const res = await rpc.query('deploymentManager', 'roomSpaces', {});
-      installedSpaces.set(flattenInstalledRoomSpaces(res));
-      catalogError.set(null);
-    } catch (cause) {
-      catalogError.set(cause instanceof Error ? cause.message : String(cause));
-    }
-  };
-
-  const updateLayout = async (next: RoomLayout): Promise<boolean> => {
-    if (options.guest || busy()) return false;
-    busy.set(true);
-    try {
+      return flattenInstalledRoomSpaces(res);
+    },
+    writeLayout: async (next) => {
       const res: RoomManageResult = await rpc.mutate('agent', 'roomManage', {
         sessionId: options.sessionId,
         action: { kind: 'set_layout', layout: next },
       });
-      if (res.kind === 'layout_updated') {
-        layout.set(normalizeRoomLayout(res.layout));
-        localSpaceId.set(null);
-        localEscapedToChat.set(false);
-        return true;
-      }
-      return false;
-    } catch (cause) {
-      showToast(cause instanceof Error ? cause.message : String(cause));
-      return false;
-    } finally {
-      busy.set(false);
-    }
-  };
+      return res.kind === 'layout_updated'
+        ? { updated: true, layout: res.layout }
+        : { updated: false };
+    },
+    getLayout: () => untracked(layout),
+    setLayout: (next) => layout.set(next),
+    getLocalSpaceId: () => untracked(localSpaceId),
+    setLocalSpaceId: (spaceId) => localSpaceId.set(spaceId),
+    setLocalEscapedToChat: (escaped) => localEscapedToChat.set(escaped),
+    setInstalledSpaces: (spaces) => installedSpaces.set(spaces),
+    setLayoutError: (error) => layoutError.set(error),
+    setCatalogError: (error) => catalogError.set(error),
+    getBusy: () => busy(),
+    setBusy: (nextBusy) => busy.set(nextBusy),
+    onUpdateError: (message) => showToast(message),
+  });
+  cleanup(controller.dispose);
+  const { loadLayout, refreshInstalled, updateLayout } = controller;
 
   effect(() => {
     const gen = options.generation();
@@ -872,8 +855,16 @@ export function useRoomSpaceLayout(options: {
     const current = layout();
     const chat = current.spaces.find((s) => s.package === CHAT_PACKAGE);
     if (!options.guest && chat) {
+      const gen = options.generation();
       void updateLayout(switchPrimarySpace(current, chat.id)).then((updated) => {
-        if (!updated && layout().primary === current.primary) localEscapedToChat.set(true);
+        if (
+          controller.isAlive() &&
+          options.generation() === gen &&
+          !updated &&
+          layout().primary === current.primary
+        ) {
+          localEscapedToChat.set(true);
+        }
       });
     } else {
       localEscapedToChat.set(true);
