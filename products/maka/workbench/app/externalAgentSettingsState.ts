@@ -83,7 +83,22 @@ export type AcpDiscoveryState = {
   loading: boolean;
   candidates: AgentExternalAcpCandidate[];
   error: string | null;
+  query: string;
 };
+
+export function filterAcpCandidates(
+  candidates: readonly AgentExternalAcpCandidate[],
+  query: string,
+): AgentExternalAcpCandidate[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [...candidates];
+  return candidates.filter(
+    (candidate) =>
+      candidate.name.toLowerCase().includes(needle) ||
+      candidate.executable.toLowerCase().includes(needle) ||
+      candidate.args.some((arg) => arg.toLowerCase().includes(needle)),
+  );
+}
 
 const RESERVED_RUNTIME_IDS = new Set(['antigravity', 'codex', 'claude']);
 
@@ -242,7 +257,12 @@ export function createExternalAgentSettings(
   } | null>(null);
   const editor = signal<CustomAcpEditorState | null>(null);
   const removeTarget = signal<CustomAcpRemoveState | null>(null);
-  const discovery = signal<AcpDiscoveryState>({ loading: false, candidates: [], error: null });
+  const discovery = signal<AcpDiscoveryState>({
+    loading: false,
+    candidates: [],
+    error: null,
+    query: '',
+  });
   let discoveryRead = 0;
   const binding = signal<Binding>({ kind: 'current' });
   const readFailure = signal<string | null>(null);
@@ -294,7 +314,7 @@ export function createExternalAgentSettings(
   };
   const resetDiscovery = () => {
     discoveryRead += 1;
-    discovery.set({ loading: false, candidates: [], error: null });
+    discovery.set({ loading: false, candidates: [], error: null, query: '' });
   };
   const clearView = () => {
     view.set(view() + 1);
@@ -609,15 +629,26 @@ export function createExternalAgentSettings(
         loading: true,
         candidates: reset ? [] : discovery().candidates,
         error: null,
+        query: reset ? '' : discovery().query,
       });
     });
     try {
       const result = await host.query('agent', 'externalAcpCandidates', {});
       if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
-      discovery.set({ loading: false, candidates: result.candidates, error: null });
+      discovery.set({
+        loading: false,
+        candidates: result.candidates,
+        error: null,
+        query: discovery().query,
+      });
     } catch (error) {
       if (!alive || !active() || token !== discoveryRead || editor()?.mode !== 'add') return;
-      discovery.set({ loading: false, candidates: [], error: errorMessage(error) });
+      discovery.set({
+        loading: false,
+        candidates: [],
+        error: errorMessage(error),
+        query: discovery().query,
+      });
     }
   };
   const openAddAcp = (request: ExternalAgentAction) => {
@@ -690,6 +721,10 @@ export function createExternalAgentSettings(
   const refreshAcpDiscovery = (request: ExternalAgentAction) => {
     if (!current(request) || disabled() || editor()?.mode !== 'add') return;
     void loadCandidates(false);
+  };
+  const setAcpDiscoveryQuery = (request: ExternalAgentAction & { value: string }) => {
+    if (!current(request) || editor()?.mode !== 'add') return;
+    discovery.set({ ...discovery(), query: request.value });
   };
   const useAcpCandidate = (
     request: ExternalAgentAction & { candidate: AgentExternalAcpCandidate },
@@ -1001,6 +1036,7 @@ export function createExternalAgentSettings(
     updateEditor,
     closeEditor,
     refreshAcpDiscovery,
+    setAcpDiscoveryQuery,
     useAcpCandidate,
     saveAcp,
     requestRemoveAcp,
