@@ -22,6 +22,7 @@ import {
   cleanup,
   computed,
   effect,
+  platform,
   reduceMotion,
   Scroll,
   signal,
@@ -40,7 +41,7 @@ import {
   encodeHostToWebViewMessage,
   type SpaceUiRuntime,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { Checkbox } from 'nsh/base';
+import { Checkbox, Tabs } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type { SpaceMediaCommand } from '../../../../packages/plugin-sdk/src/rtc.js';
 import type { Host } from './host';
@@ -91,6 +92,7 @@ import {
   radius,
   selectedRowStyle,
   stateLayer,
+  ViewSegment,
 } from './ui';
 
 export function CreateRoomSpaceSelector(props: {
@@ -792,58 +794,50 @@ export function RoomSpacesModal(props: {
       <DialogHeader
         title={tr('Room spaces')}
         trailing={
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-            <Button
-              testID="room-spaces-tab-room"
-              accessibilityLabel={tr('This room')}
-              onPress={() => tab.set('room')}
-              style={{
-                height: 26,
-                paddingHorizontal: 10,
-                borderRadius: radius(PILL),
-                backgroundColor: tab() === 'room' ? stateLayer('selected') : 'transparent',
-                borderWidth: lineWidth(),
-                borderColor: tab() === 'room' ? C.accent : C.lineSoft,
-              }}
-              focusStyle={quietFocusStyle()}
+          <Tabs
+            orientation="horizontal"
+            style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+            indicatorStyle={{
+              top: 0,
+              bottom: 0,
+              borderRadius: radius(PILL),
+              backgroundColor: stateLayer('selected'),
+              borderWidth: lineWidth(),
+              borderColor: C.accent,
+            }}
+          >
+            <Each
+              of={props.guest ? (['room'] as const) : (['room', 'discover'] as const)}
+              key={(id) => id}
             >
-              <Text
-                style={{
-                  ...captionTextStyle,
-                  color: tab() === 'room' ? C.accentText : C.secondary,
-                  fontWeight: tab() === 'room' ? fontWeights.semibold : fontWeights.regular,
-                }}
-              >
-                {tr('This room')}
-              </Text>
-            </Button>
-            <If when={!props.guest}>
-              <Button
-                testID="room-spaces-tab-discover"
-                accessibilityLabel={tr('Discover')}
-                onPress={() => tab.set('discover')}
-                style={{
-                  height: 26,
-                  paddingHorizontal: 10,
-                  borderRadius: radius(PILL),
-                  backgroundColor: tab() === 'discover' ? stateLayer('selected') : 'transparent',
-                  borderWidth: lineWidth(),
-                  borderColor: tab() === 'discover' ? C.accent : C.lineSoft,
-                }}
-                focusStyle={quietFocusStyle()}
-              >
-                <Text
-                  style={{
-                    ...captionTextStyle,
-                    color: tab() === 'discover' ? C.accentText : C.secondary,
-                    fontWeight: tab() === 'discover' ? fontWeights.semibold : fontWeights.regular,
-                  }}
-                >
-                  {tr('Discover')}
-                </Text>
-              </Button>
-            </If>
-          </View>
+              {(id) => {
+                const selected = () => tab() === id();
+                return (
+                  <ViewSegment
+                    testID={`room-spaces-tab-${id()}`}
+                    label={id() === 'room' ? tr('This room') : tr('Discover')}
+                    selected={selected()}
+                    onPress={() => tab.set(id())}
+                    style={{
+                      height: 26,
+                      paddingHorizontal: 10,
+                      borderWidth: lineWidth(),
+                      borderColor: selected()
+                        ? platform.idiom === 'terminal'
+                          ? C.accent
+                          : 'transparent'
+                        : C.lineSoft,
+                    }}
+                    textStyle={{
+                      ...captionTextStyle,
+                      color: selected() ? C.accentText : C.secondary,
+                      fontWeight: selected() ? fontWeights.semibold : fontWeights.regular,
+                    }}
+                  />
+                );
+              }}
+            </Each>
+          </Tabs>
         }
       />
 

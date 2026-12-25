@@ -20,11 +20,22 @@
 import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
 import {
+  assertHistoryAdvance,
+  earlierPages,
+  compareHistoryRows,
+  historyAddressKey,
+  sameHistoryField,
+  chunkEnd,
+  joinHistory,
+} from './earlierPages';
+import { escapePathText, formatFilePath } from './filePath';
+import {
   canSubmitInteraction,
   type InteractionQueue,
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { fileQuote, prepareQuote } from '../draftQuotes';
 import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
@@ -135,7 +146,7 @@ import {
 import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { conversationKey };
+export { compareHistoryRows, conversationKey, historyAddressKey };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
@@ -166,17 +177,6 @@ export const displayModelKey = (backend: AgentBackendPreference) =>
         backend.selection.settings.model ?? null,
       ]);
 
-export function compareHistoryRows(
-  a: Pick<AgentHistoryChunk, 'order'>,
-  b: Pick<AgentHistoryChunk, 'order'>,
-): number {
-  for (let i = 0; i < Math.min(a.order.path.length, b.order.path.length); i++) {
-    const order = a.order.path[i] - b.order.path[i];
-    if (order) return order;
-  }
-  return a.order.path.length - b.order.path.length || a.order.itemIndex - b.order.itemIndex;
-}
-
 export interface HistoryRow {
   key: string;
   first: AgentHistoryChunk;
@@ -184,17 +184,8 @@ export interface HistoryRow {
   text: string;
 }
 
-const chunkEnd = (chunk: AgentHistoryChunk) => chunk.offset + Buffer.byteLength(chunk.text, 'utf8');
 const historyOrderKey = (chunk: AgentHistoryChunk) =>
   chunk.order.path.join('/') + ':' + String(chunk.order.itemIndex);
-
-function sameHistoryField(a: AgentHistoryChunk, b: AgentHistoryChunk) {
-  return (
-    a.field === b.field &&
-    compareHistoryRows(a, b) === 0 &&
-    historyAddressKey(a.position) === historyAddressKey(b.position)
-  );
-}
 
 export function assembleHistoryRows(chunks: readonly AgentHistoryChunk[]): HistoryRow[] {
   return coalesceHistoryRows(
@@ -233,30 +224,6 @@ export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
     }
   }
   return merged;
-}
-
-export function historyAddressKey(position: HistoryRowAddress): string {
-  switch (position.kind) {
-    case 'live':
-      return JSON.stringify([position.kind, position.sequence, position.fact, position.itemIndex]);
-    case 'snapshot':
-      return JSON.stringify([
-        position.kind,
-        position.path,
-        position.snapshot,
-        position.sequence,
-        position.fact,
-        position.itemIndex,
-      ]);
-    case 'imported':
-      return JSON.stringify([
-        position.kind,
-        position.path,
-        position.snapshot,
-        position.messageOrdinal,
-        position.partOrdinal,
-      ]);
-  }
 }
 
 export function historyQuote(row: HistoryRow, text: string): QuoteRef {
@@ -304,18 +271,6 @@ function overlappingTail(existing: AgentHistoryChunk[], tail: AgentHistoryChunk[
   return false;
 }
 
-function checkFragmentSeam(older: AgentHistoryChunk | undefined, next: AgentHistoryChunk) {
-  if (
-    next.offset > 0 &&
-    (!older ||
-      !sameHistoryField(older, next) ||
-      older.offset >= next.offset ||
-      chunkEnd(older) !== next.offset)
-  ) {
-    throw new Error('Conversation history has a gap at the page boundary');
-  }
-}
-
 const projectionKey = (row: AgentHistoryChunk) =>
   row.position.kind === 'live' && row.runId ? row.runId : historyTurnKey(row);
 
@@ -333,40 +288,6 @@ function boundaryProjectionChanged(existing: AgentHistoryChunk[], tail: AgentHis
     if (row.finalOutput) final = false;
   }
   return folded || final;
-}
-
-function joinHistory(older: AgentHistoryChunk[], tail: AgentHistoryChunk[]) {
-  const first = tail[0];
-  if (!first) return older;
-  const prefix: AgentHistoryChunk[] = [];
-  for (const row of older) {
-    const order = compareHistoryRows(row, first);
-    if (order > 0 || (order === 0 && row.offset >= first.offset)) break;
-    if (order < 0) {
-      prefix.push(row);
-      continue;
-    }
-    if (!sameHistoryField(row, first)) break;
-    // The newer window owns row metadata, including on a prefix fetched
-    // before it. Only source data specific to the first fragment stays there.
-    const text =
-      chunkEnd(row) <= first.offset
-        ? row.text
-        : Buffer.from(row.text)
-            .subarray(0, first.offset - row.offset)
-            .toString('utf8');
-    prefix.push({
-      ...first,
-      offset: row.offset,
-      text,
-      attachments: row.attachments,
-      quotes: row.quotes,
-      citation: row.citation,
-      citationAnchor: row.citationAnchor,
-      hasReferences: row.hasReferences,
-    });
-  }
-  return [...prefix, ...tail];
 }
 
 type EarlierHistory =
@@ -406,8 +327,6 @@ function earlierTurnBoundary(head: AgentHistoryChunk | undefined) {
     return false;
   };
 }
-
-const maxEarlierPages = 24;
 
 export const quoteLimit = 16;
 
@@ -523,16 +442,17 @@ export function appendDraftQuotes(
   const { quotes } = getDraft(rootId, sessionId);
   const next = [...quotes];
   for (const { sourceKey, reference, anchor } of additions) {
-    const text = trimHostWhitespace(reference.text);
-    if (!text) return false;
-    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+    const prepared = prepareQuote(reference);
+    if (!prepared) return false;
+    if (
+      next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === reference.text)
+    )
       continue;
     if (next.length >= quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
       return false;
     }
-    const label = trimHostWhitespace(reference.label ?? '') || undefined;
-    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
+    next.push(draftQuote(sourceKey, prepared, anchor));
   }
   if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
@@ -557,14 +477,10 @@ export function appendFileQuote(
   rootId: string,
   sessionId: string,
   path: string,
-  line: number,
+  line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {
@@ -585,43 +501,6 @@ const gitEscapes: Record<string, string> = {
   t: '\t',
   v: '\v',
 };
-
-const pathUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-function decodePathUtf8(bytes: Uint8Array): string | undefined {
-  try {
-    return pathUtf8.decode(bytes);
-  } catch (cause) {
-    if (!(cause instanceof TypeError)) throw cause;
-    return undefined; // Git paths may contain arbitrary non-UTF-8 bytes.
-  }
-}
-
-function escapePathText(text: string): string {
-  return text.replaceAll('\\', '\\\\');
-}
-
-// A shared path spelling for list keys and quote labels: literal backslashes
-// are doubled, so an octal escape always denotes an undecodable byte.
-export function formatFilePath(bytes: Uint8Array): string {
-  const text = decodePathUtf8(bytes);
-  if (text !== undefined) return escapePathText(text);
-
-  let path = '';
-  for (let i = 0; i < bytes.length; ) {
-    const first = bytes[i];
-    const width = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    const scalar = decodePathUtf8(bytes.subarray(i, i + width));
-    if (scalar === undefined) {
-      path += '\\' + first.toString(8).padStart(3, '0');
-      i += 1;
-    } else {
-      path += escapePathText(scalar);
-      i += width;
-    }
-  }
-  return path;
-}
 
 function quotedGitPath(text: string) {
   const match = /^"((?:[^"\\]|\\.)*)"/.exec(text);
@@ -719,41 +598,6 @@ export function parseUnifiedDiffFiles(fullPatch: string): ParsedDiffFile[] {
     files.push({ path: path ?? 'changes.diff', oldPath, status, added, deleted, patch });
   }
   return files;
-}
-
-export function extractPatchLineText(
-  patch: string,
-  side: 'old' | 'new',
-  targetLine: number,
-): string {
-  const lines = patch.split('\n');
-  let oldCur = 0;
-  let newCur = 0;
-  let inHunk = false;
-  for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      oldCur = Number(hunk[1]);
-      newCur = Number(hunk[2]);
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) {
-      if (side === 'new' && newCur === targetLine) return line.slice(1);
-      newCur += 1;
-    } else if (line.startsWith('-')) {
-      if (side === 'old' && oldCur === targetLine) return line.slice(1);
-      oldCur += 1;
-    } else if (!line.startsWith('\\')) {
-      if ((side === 'new' && newCur === targetLine) || (side === 'old' && oldCur === targetLine)) {
-        return line.startsWith(' ') ? line.slice(1) : line;
-      }
-      oldCur += 1;
-      newCur += 1;
-    }
-  }
-  return '';
 }
 
 export async function fetchGitWorkspaceDiff(
@@ -1329,10 +1173,6 @@ export function createConversationController(
     if (page.kind !== 'ready') throw new Error('Expected agent history', { cause: page.kind });
     return page;
   };
-  const assertHistoryAdvance = (current: unknown, next: unknown, count: number) => {
-    if (next != null && (!count || JSON.stringify(current) === JSON.stringify(next)))
-      throw new Error('Conversation history did not advance');
-  };
   const readBefore = async (
     head: AgentHistoryChunk | undefined,
     before: NonNullable<AgentPage['before']>,
@@ -1340,20 +1180,14 @@ export function createConversationController(
     current: () => boolean,
     enough: (chunks: AgentHistoryChunk[]) => boolean,
   ) => {
-    const pages: AgentHistoryChunk[][] = [];
-    let boundary = head;
-    let cursor: AgentPage['before'] = before;
-    for (let n = 0; n < maxEarlierPages && cursor != null; n++) {
-      const page = agentPage(await queryHistory({ kind: 'before', cursor }, through));
+    const pages = earlierPages(head, before, enough);
+    let step = pages.next();
+    while (!step.done) {
+      const page = agentPage(await queryHistory({ kind: 'before', cursor: step.value }, through));
       if (!current()) return;
-      assertHistoryAdvance(cursor, page.before, page.chunks.length);
-      if (boundary) checkFragmentSeam(page.chunks.at(-1), boundary);
-      pages.push(page.chunks);
-      boundary = page.chunks[0] ?? boundary;
-      cursor = page.before;
-      if (enough(page.chunks)) break;
+      step = pages.next(page);
     }
-    return { chunks: pages.reverse().flat(), before: cursor };
+    return step.value;
   };
 
   const readHistoryDetail = async (
@@ -2455,7 +2289,7 @@ export function createConversationController(
         ? current.input.text
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
-      if (!mergeAttachments(key, send.draft.attachments)) return false;
+      mergeAttachments(key, send.draft.attachments);
       updateDraft(rootId, sessionId, (draft) => ({
         ...draft,
         input: { text },

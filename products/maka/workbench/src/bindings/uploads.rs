@@ -31,8 +31,9 @@ use nsh_core::{
     JsonValue,
     element::{self, Arg, JsHost, JsIn, JsOwned, JsValue, PropError, Ret, TsTypes},
     image::loader::MAX_BYTES,
+    platform::Idiom,
 };
-use std::{io::Write, rc::Rc, sync::Arc};
+use std::{io::Write, path::PathBuf, rc::Rc, sync::Arc};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -138,6 +139,151 @@ impl Ret for StagedIntake {
 
     fn classes(out: &mut Vec<&'static element::ClassDef>) {
         <Vec<Instance<StagedFile>> as Ret>::classes(out);
+    }
+}
+
+/// Result of opening the native OS file picker for an active session upload.
+pub enum DialogUpload {
+    Unsupported,
+    Cancelled,
+    Intake(Instance<UploadIntake>),
+}
+
+impl Ret for DialogUpload {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.declare("AttachmentDialogUpload", |types| {
+            let intake = <Instance<UploadIntake> as Ret>::ts_type(types);
+            format!(
+                "export type AttachmentDialogUpload = {{ kind: 'unsupported' }} | \
+                 {{ kind: 'cancelled' }} | \
+                 {{ kind: 'intake'; intake: {intake} }};"
+            )
+        })
+    }
+
+    fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        match self {
+            Self::Unsupported => {
+                host.set_field(object, "kind", host.new_string("unsupported")?)?;
+            }
+            Self::Cancelled => {
+                host.set_field(object, "kind", host.new_string("cancelled")?)?;
+            }
+            Self::Intake(intake) => {
+                host.set_field(object, "kind", host.new_string("intake")?)?;
+                host.set_field(object, "intake", intake.into_js(host)?.into_raw())?;
+            }
+        }
+        Ok(owned)
+    }
+
+    fn classes(out: &mut Vec<&'static element::ClassDef>) {
+        <Instance<UploadIntake> as Ret>::classes(out);
+    }
+}
+
+/// Result of opening the native OS file picker for pre-session staged attachments.
+pub enum DialogStaged {
+    Unsupported,
+    Cancelled,
+    Files(Vec<Instance<StagedFile>>),
+}
+
+impl Ret for DialogStaged {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.declare("AttachmentDialogStaged", |types| {
+            let files = <Vec<Instance<StagedFile>> as Ret>::ts_type(types);
+            format!(
+                "export type AttachmentDialogStaged = {{ kind: 'unsupported' }} | \
+                 {{ kind: 'cancelled' }} | \
+                 {{ kind: 'files'; files: {files} }};"
+            )
+        })
+    }
+
+    fn into_js<'a>(self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let object = owned.get().raw();
+        match self {
+            Self::Unsupported => {
+                host.set_field(object, "kind", host.new_string("unsupported")?)?;
+            }
+            Self::Cancelled => {
+                host.set_field(object, "kind", host.new_string("cancelled")?)?;
+            }
+            Self::Files(files) => {
+                host.set_field(object, "kind", host.new_string("files")?)?;
+                host.set_field(object, "files", files.into_js(host)?.into_raw())?;
+            }
+        }
+        Ok(owned)
+    }
+
+    fn classes(out: &mut Vec<&'static element::ClassDef>) {
+        <Vec<Instance<StagedFile>> as Ret>::classes(out);
+    }
+}
+
+// Matches the `!file_requests` error returned by `nsh-core/src/core/components.rs`;
+// if NSH changes this wording, unsupported-platform fallback detection will break.
+const NO_FILE_DIALOGS_ERROR: &str = "this platform has no file dialogs, file manager or trash";
+
+#[derive(Debug, PartialEq, Eq)]
+enum DialogSelection {
+    Unsupported,
+    Cancelled,
+    Files(Vec<PathBuf>),
+}
+
+fn classify_dialog_result(result: Result<Vec<PathBuf>, String>) -> Result<DialogSelection, String> {
+    match result {
+        Ok(paths) if paths.is_empty() => Ok(DialogSelection::Cancelled),
+        Ok(paths) => Ok(DialogSelection::Files(paths)),
+        Err(error) if error == NO_FILE_DIALOGS_ERROR => Ok(DialogSelection::Unsupported),
+        Err(error) => Err(error),
+    }
+}
+
+async fn open_attachment_dialog() -> Result<DialogSelection, String> {
+    use nsh_core::file_dialog::FileDialog;
+    classify_dialog_result(FileDialog::new().open_files().await)
+}
+
+pub(super) async fn pick_upload(scope: Arc<Scope>) -> Result<DialogUpload, String> {
+    match open_attachment_dialog().await? {
+        DialogSelection::Unsupported => Ok(DialogUpload::Unsupported),
+        DialogSelection::Cancelled => Ok(DialogUpload::Cancelled),
+        DialogSelection::Files(paths) => Ok(DialogUpload::Intake(Instance::new(
+            UploadIntake::begin_paths(scope, paths),
+        ))),
+    }
+}
+
+pub(super) async fn pick_staged(owner: Arc<Owner>) -> Result<DialogStaged, String> {
+    match open_attachment_dialog().await? {
+        DialogSelection::Unsupported => Ok(DialogStaged::Unsupported),
+        DialogSelection::Cancelled => Ok(DialogStaged::Cancelled),
+        DialogSelection::Files(paths) => {
+            let snapshots = execute(owner.clone(), async move {
+                tokio::task::spawn_blocking(move || {
+                    paths
+                        .into_iter()
+                        .map(|path| SelectedFile::Resolved(path).capture())
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+                .map_err(|error| format!("Selected file worker failed: {error}"))?
+            })
+            .await?;
+            Ok(DialogStaged::Files(
+                snapshots
+                    .into_iter()
+                    .map(|snapshot| staged_file(owner.clone(), snapshot))
+                    .collect(),
+            ))
+        }
     }
 }
 
@@ -353,6 +499,8 @@ pub(super) struct AttachmentPickerProps {
     pub text_style: Prop<element::TextPartStyle>,
     pub border_color: Prop<Hsla>,
     #[prop(default)]
+    pub button_radius: Prop<Option<f32>>,
+    #[prop(default)]
     pub visible: Prop<bool>,
     #[prop(default)]
     pub disabled: Prop<bool>,
@@ -402,36 +550,49 @@ pub(super) fn AttachmentPicker(
             });
         });
     });
+    let idiom = element::idiom();
+    let is_terminal = matches!(idiom, Idiom::Terminal);
+    let is_touch = matches!(idiom, Idiom::Phone | Idiom::Pad);
+    let control_height = if is_terminal {
+        16.0
+    } else if is_touch {
+        32.0
+    } else {
+        26.0
+    };
     view()
         .inline_style(move || element::Style::from(props.text_style.get()))
         .child(when(props.visible, move || {
             let submit = begin.clone();
             let click = begin.clone();
             view()
-                .gap(px(8.0))
-                .child(text(move || props.path_label.get()))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
                 .child(
                     input()
                         .value(path)
                         .placeholder(move || props.path_placeholder.get())
                         .label(move || props.path_label.get())
-                        .auto_focus(true)
+                        .auto_focus(!is_touch)
                         .readonly(move || busy.get() || props.disabled.get())
                         .on_change(move |value: &str| path.set(value.to_owned()))
                         .on_submit(move |value: &str| {
                             path.set(value.to_owned());
                             submit();
                         })
-                        .h(px(32.0))
-                        .px_2()
-                        .border_1()
-                        .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                        .rounded_md(),
+                        .flex_1()
+                        .min_w(px(if is_terminal { 96.0 } else { 110.0 }))
+                        .h(px(control_height))
+                        .px_1(),
                 )
                 .child(
                     Button::element(ButtonProps {
                         disabled: Prop::bind(move || {
-                            busy.get() || props.disabled.get() || path.get().is_empty()
+                            busy.get() || props.disabled.get() || path.get().trim().is_empty()
                         }),
                         accessibility_label: Prop::bind(move || {
                             Some(props.upload_label.get().into())
@@ -443,18 +604,30 @@ pub(super) fn AttachmentPicker(
                             click();
                         }
                     })
-                    .child(text(move || {
-                        if busy.get() {
-                            props.uploading_label.get()
-                        } else {
-                            props.upload_label.get()
-                        }
-                    }))
-                    .px_3()
-                    .py_2()
+                    .child(
+                        text(move || {
+                            if busy.get() {
+                                props.uploading_label.get()
+                            } else {
+                                props.upload_label.get()
+                            }
+                        })
+                        .truncate(),
+                    )
+                    .flex_shrink(1.0)
+                    .max_w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h(px(control_height))
+                    .px(px(if is_terminal { 8.0 } else { 10.0 }))
+                    .items_center()
+                    .justify_center()
                     .border_1()
                     .border_color(move || AdaptiveColor::from(props.border_color.get()))
-                    .rounded_md(),
+                    .rounded(px(props
+                        .button_radius
+                        .get()
+                        .unwrap_or(if is_terminal { 4.0 } else { 8.0 }))),
                 )
         }))
 }
@@ -493,6 +666,7 @@ pub enum Selection<T> {
 
 enum SelectedFile {
     Path(String),
+    Resolved(PathBuf),
     Bytes(RichEditorFile),
     Snapshot(Arc<FileSnapshot>),
 }
@@ -501,6 +675,10 @@ impl SelectedFile {
     fn name(&self) -> String {
         match self {
             Self::Path(path) => display_name(path),
+            Self::Resolved(path) => path
+                .file_name()
+                .map(|name| clean_name(&name.to_string_lossy()))
+                .unwrap_or_else(|| "Selected file".into()),
             Self::Bytes(file) => clean_name(&file.name),
             Self::Snapshot(snapshot) => snapshot.metadata()["name"]
                 .as_str()
@@ -519,6 +697,7 @@ impl SelectedFile {
                     .expect("one selected path");
                 read_selected(&path).map_err(|error| error.to_string())
             }
+            Self::Resolved(path) => read_selected(&path).map_err(|error| error.to_string()),
             Self::Bytes(file) => {
                 let mut name = clean_name(&file.name);
                 let bitmap = file.mime == "image/bmp";
@@ -726,6 +905,37 @@ impl UploadIntake {
                 Some(name) => status(id, "failed", name, Some(&error)),
                 None => serde_json::json!({"kind": "notice", "error": error}),
             });
+        }
+        Self {
+            updates: Arc::new(Mutex::new(receiver)),
+            closed,
+        }
+    }
+    pub(super) fn begin_paths(scope: Arc<Scope>, paths: Vec<PathBuf>) -> Self {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let closed = CancellationToken::new();
+        let updates = Updates {
+            sender,
+            closed: closed.clone(),
+        };
+        let failed = updates.clone();
+        let id = Uuid::new_v4();
+        let failed_name = paths
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| clean_name(&name.to_string_lossy()))
+            .unwrap_or_else(|| "Selected file".into());
+        let worker_failed_name = failed_name.clone();
+        let files: Vec<SelectedFile> = paths.into_iter().map(SelectedFile::Resolved).collect();
+        let owner = scope.owner.clone();
+        let admitted = owner.spawn(async move {
+            match scope.client.local(&scope.owner).await {
+                Ok(client) => upload_files(scope, client, files, &updates).await,
+                Err(error) => updates.emit(status(id, "failed", &worker_failed_name, Some(&error))),
+            }
+        });
+        if let Err(error) = admitted {
+            failed.emit(status(id, "failed", &failed_name, Some(&error)));
         }
         Self {
             updates: Arc::new(Mutex::new(receiver)),
@@ -949,5 +1159,37 @@ mod tests {
             selected_dir,
             Selection::Text(ref text) if text == &dir.path().display().to_string()
         ));
+    }
+
+    #[test]
+    fn native_file_dialog_classification_distinguishes_cancel_unsupported_and_errors() {
+        assert_eq!(
+            classify_dialog_result(Ok(Vec::new())).unwrap(),
+            DialogSelection::Cancelled
+        );
+        assert_eq!(
+            classify_dialog_result(Err(NO_FILE_DIALOGS_ERROR.to_owned())).unwrap(),
+            DialogSelection::Unsupported
+        );
+        let paths = vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.txt")];
+        assert_eq!(
+            classify_dialog_result(Ok(paths.clone())).unwrap(),
+            DialogSelection::Files(paths)
+        );
+        let err = classify_dialog_result(Err("dialog boom".to_owned())).unwrap_err();
+        assert_eq!(err, "dialog boom");
+    }
+
+    #[test]
+    fn resolved_dialog_file_captures_snapshot_and_cleans_display_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("report.txt");
+        std::fs::write(&file, b"hello attachment").unwrap();
+
+        let selected = SelectedFile::Resolved(file);
+        assert_eq!(selected.name(), "report.txt");
+        let snapshot = selected.capture().unwrap();
+        assert_eq!(snapshot.contents(), b"hello attachment");
+        assert_eq!(snapshot.metadata()["name"], "report.txt");
     }
 }

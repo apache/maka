@@ -19,7 +19,13 @@
 
 import { startLiveActivityStore } from './state/liveActivity';
 import { closeCodeBlock, codeBlockOpen, CodeBlockModal } from './CodeBlockModal';
-import { hasAgentEndpoint, hostQuery, type AgentObservation, type AgentSession } from './bridge';
+import {
+  registerNotificationActions,
+  hasAgentEndpoint,
+  hostQuery,
+  type AgentObservation,
+  type AgentSession,
+} from './bridge';
 import {
   cleanup,
   computed,
@@ -49,8 +55,9 @@ import {
 } from 'nsh/base';
 import { isAvailable, TabView, type TabBarItem, type TabAccessoryPlacement } from 'nsh/mobile';
 import { formatCount, tr } from './locale';
-import { ChatListScreen } from './screens/chats/ChatListScreen';
-import type { Selection } from './screens/chats/chatListSelection';
+import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
+import { NewChatSheet } from './screens/chats/NewChatSheet';
+import { canCompose, ChatListScreen } from './screens/chats/ChatListScreen';
 import { RunningChatsAccessory, RunningChatsSheet } from './screens/chats/RunningChats';
 import { RoomInviteScreen } from './screens/chats/RoomInviteScreen';
 import { JoinedRoomScreen } from './screens/chats/JoinedRoomScreen';
@@ -123,6 +130,7 @@ import {
   hostBootstrapError,
   isBootstrapped,
   isPairingBusy,
+  openAddComputerFlow,
   isPairingModalOpen,
   startHostPool,
   hostById,
@@ -131,7 +139,7 @@ import {
   type SessionLink,
 } from './state/hostPool';
 import { notificationBinding } from './state/notificationPolicy';
-import { startNotifications, viewingSession } from './state/notifications';
+import { requestedReview, startNotifications, viewingSession } from './state/notifications';
 import { startInboxStore, totalPendingCount, type InboxItem } from './state/inbox';
 import { hapticSelection } from './state/preferences';
 import {
@@ -160,9 +168,9 @@ type ChatsRoute =
   | MirrorDetail
   | { name: 'chat'; item: ScopedSession; main?: ScopedSession; zoomSource?: string }
   | { name: 'sideDraft'; request: SideDraftRequest }
-  | { name: 'files'; item: ScopedSession }
-  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile };
-type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
+  | { name: 'files'; item: ScopedSession; fileDragScope: () => string | undefined }
+  | { name: 'diff'; item: ScopedSession; file: ParsedDiffFile; zoomSource?: string };
+type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem; binding?: string };
 type SettingsRoute =
   | { name: 'notifications' }
   | { name: 'serverSettings' }
@@ -312,6 +320,26 @@ function MainTabShell() {
   const chatsNav = createNavStack<ChatsRoute>([{ name: 'list' }]);
   const inboxNav = createNavStack<InboxRoute>([{ name: 'list' }]);
   effect(() => {
+    const review = requestedReview();
+    if (!review) return;
+    requestedReview.set(undefined);
+    untracked(() => {
+      closeCodeBlock();
+      if (isPairingModalOpen()) closeAddComputerFlow();
+      inboxNav.setRoutes([{ name: 'list' }, { name: 'review', ...review }]);
+      selectTab(1);
+    });
+  });
+  effect(() => {
+    const top = inboxNav.routes().at(-1);
+    if (
+      top?.name === 'review' &&
+      top.binding &&
+      notificationBinding(hostById(top.item.rootId)) !== top.binding
+    )
+      inboxNav.remove(top);
+  });
+  effect(() => {
     const route =
       activeTab() === 0
         ? chatsNav.routes().at(-1)
@@ -409,14 +437,14 @@ function MainTabShell() {
     known: ScopedSession | undefined,
     {
       pending,
-      fromAccessory,
+      fromCatalogRoot,
       afterClose,
       stillSelected,
       replaceMirror,
       link,
     }: {
       pending?: InboxRoute;
-      fromAccessory?: boolean;
+      fromCatalogRoot?: boolean;
       afterClose?: Promise<void>;
       stillSelected?: () => boolean;
       replaceMirror?: MirrorDetail;
@@ -450,7 +478,7 @@ function MainTabShell() {
           : await observeSession(rootId, sessionId, hostName);
       if (!current()) return;
       const parentRoutes =
-        pending || fromAccessory || (link && !link.inChat)
+        pending || fromCatalogRoot || (link && !link.inChat)
           ? routes.slice(0, 1)
           : replaceMirror
             ? routes.slice(0, -1)
@@ -655,6 +683,28 @@ function MainTabShell() {
     main,
   });
 
+  const newChatOpen = signal(false);
+  const compose = () => {
+    if (canCompose()) newChatOpen.set(true);
+    else openAddComputerFlow();
+  };
+  const chatsCovered = () =>
+    newChatOpen() ||
+    Boolean(choosingLinkHost()) ||
+    runningOpen() ||
+    isPairingModalOpen() ||
+    codeBlockOpen() ||
+    currentDeepLink()?.target === 'session';
+  let visibleRows: (() => Iterable<ScopedSession>) | undefined;
+  const openFromCatalog = (item: ScopedSession) =>
+    openConversation(item.rootId, item.session.id, item.hostName, item, { fromCatalogRoot: true });
+  const newChatSheet = () => (
+    <NewChatSheet
+      open={newChatOpen()}
+      onClose={() => newChatOpen.set(false)}
+      onCreated={openFromCatalog}
+    />
+  );
   const chatsPage = (route: ChatsRoute) => {
     if (route.name === 'roomInvite') {
       return (
@@ -741,7 +791,14 @@ function MainTabShell() {
     if (route.name === 'chat') {
       return (
         <ChatScreen
-          covered={runningOpen()}
+          covered={chatsCovered()}
+          onNewChat={compose}
+          onShowChats={() => chatsNav.popToRoot()}
+          onStepChat={(step) => {
+            if (!visibleRows) return;
+            const next = adjacentChat(visibleRows(), route.item.key, step);
+            if (next) openFromCatalog(next);
+          }}
           item={route.item}
           backToChat={chatsNav.routes().indexOf(route) > 1}
           mainChat={route.main}
@@ -749,6 +806,7 @@ function MainTabShell() {
           onBack={() => chatsNav.pop()}
           active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           onAskSideQuestion={(request) => chatsNav.push({ name: 'sideDraft', request })}
+          onBotRestarted={(item) => chatsNav.replace({ name: 'chat', item })}
           onFamily={(target, zoomSource) => {
             const { rootId, hostName } = route.item;
             if (target.kind === 'parent')
@@ -763,16 +821,32 @@ function MainTabShell() {
           onOpenSideQuestion={(main, session, zoomSource) =>
             chatsNav.push(wireSide(main, session, zoomSource))
           }
-          onOpenProjectFiles={(item) => chatsNav.push({ name: 'files', item })}
+          onOpenProjectFiles={(item, fileDragScope) =>
+            chatsNav.push({ name: 'files', item, fileDragScope })
+          }
         />
       );
     }
     if (route.name === 'files') {
       return (
         <ProjectFilesScreen
+          fileDragScope={route.fileDragScope}
+          active={() => {
+            const routes = chatsNav.routes();
+            const chat = routes.at(-2);
+            return (
+              activeTab() === 0 &&
+              routes.at(-1) === route &&
+              chat?.name === 'chat' &&
+              chat.item.rootId === route.item.rootId &&
+              chat.item.session.id === route.item.session.id
+            );
+          }}
           item={route.item}
           onBack={() => chatsNav.pop()}
-          onOpenDiff={(file) => chatsNav.push({ name: 'diff', item: route.item, file })}
+          onOpenDiff={(file, zoomSource) =>
+            chatsNav.push({ name: 'diff', item: route.item, file, zoomSource })
+          }
           onQuotedBackToChat={() => chatsNav.pop()}
         />
       );
@@ -780,10 +854,12 @@ function MainTabShell() {
     if (route.name === 'diff') {
       return (
         <DiffScreen
+          active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
           rootId={route.item.rootId}
           sessionId={route.item.session.id}
           canQuote={route.item.session.kind !== 'room'}
           file={route.file}
+          zoomSource={route.zoomSource}
           onBack={() => chatsNav.pop()}
           onQuotedBackToChat={() => chatsNav.pop(2)}
         />
@@ -792,11 +868,16 @@ function MainTabShell() {
     return (
       <ChatListScreen
         active={() => activeTab() === 0 && chatsNav.routes().at(-1) === route}
-        shortcutsActive={() =>
-          !isPairingModalOpen() && !runningOpen() && !choosingLinkHost() && !codeBlockOpen()
-        }
         bottomPadding={rootBottomPadding()}
         selectedChats={chatSelection}
+        covered={chatsCovered()}
+        onNewChat={compose}
+        registerRows={(rows) => {
+          visibleRows = rows;
+          return () => {
+            if (visibleRows === rows) visibleRows = undefined;
+          };
+        }}
         onOpenJoinedRoom={(room) => chatsNav.push({ name: 'joinedRoom', room })}
         onOpenMirror={(rootId) => chatsNav.push({ name: 'mirror', rootId })}
         onOpenSession={(item, stillSelected) =>
@@ -1132,7 +1213,7 @@ function MainTabShell() {
       const routes = origin.routes();
       if (currentDeepLink()?.target === 'session') clearDeepLink();
       openConversation(item.rootId, item.session.id, item.hostName, item, {
-        fromAccessory: true,
+        fromCatalogRoot: true,
         afterClose,
         stillSelected: () => origin.routes() === routes && !selectingChats(),
       });
@@ -1170,6 +1251,7 @@ function MainTabShell() {
             {settingsPage}
           </NavStack>
         </TabView>
+        {newChatSheet()}
         <RunningChatsSheet
           open={runningOpen()}
           close={() => runningOpen.set(false)}
@@ -1196,6 +1278,7 @@ function MainTabShell() {
   });
   return (
     <View style={{ flex: 1, backgroundColor: token('grouped-bg') }}>
+      {newChatSheet()}
       <NavStack state={chatsNav} style={tabStyle(0)}>
         {chatsPage}
       </NavStack>
@@ -1352,6 +1435,11 @@ export function App() {
   startHostPool();
   startSessionsStore();
   startInboxStore();
+  effect(() => {
+    void registerNotificationActions(tr('View request'), tr('Remind me in 10 minutes')).catch(
+      (cause) => console.warn('iOS notifications', cause),
+    );
+  });
   startLiveActivityStore();
   startNotifications();
 

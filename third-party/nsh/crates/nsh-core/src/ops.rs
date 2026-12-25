@@ -1264,7 +1264,7 @@ impl PasteEvent {
 
 /// A file pasted with its bytes ([`PasteEvent::files`]): JS gets a `File`.
 /// One too large to read ([`PasteEvent::too_large`]) has no bytes.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct PastedFile {
     /// Its name (`image.png` for an image without one).
@@ -1272,15 +1272,29 @@ pub struct PastedFile {
     /// Its MIME type (`image/png`).
     pub mime: String,
     /// Its bytes.
-    pub data: Vec<u8>,
+    pub data: crate::ImageData,
     /// Its size in bytes: its bytes' length, or for one not read, the size
     /// its platform gave.
     pub len: u64,
 }
 
+impl PartialEq for PastedFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.mime == other.mime
+            && self.len == other.len
+            && self.data.bytes() == other.data.bytes()
+    }
+}
+
 impl PastedFile {
     /// A file named `name` of type `mime` holding `data`.
-    pub fn new(name: impl Into<String>, mime: impl Into<String>, data: Vec<u8>) -> PastedFile {
+    pub fn new(
+        name: impl Into<String>,
+        mime: impl Into<String>,
+        data: impl Into<crate::ImageData>,
+    ) -> PastedFile {
+        let data = data.into();
         PastedFile {
             name: name.into(),
             mime: mime.into(),
@@ -1295,14 +1309,15 @@ impl PastedFile {
         PastedFile {
             name: name.into(),
             mime: mime.into(),
-            data: Vec::new(),
+            data: Default::default(),
             len,
         }
     }
 
     /// An image of encoded `data` (PNG, JPEG, GIF, WebP, HEIC, TIFF, BMP;
     /// PNG when unknown), named `image.<extension>`.
-    pub fn image(data: Vec<u8>) -> PastedFile {
+    pub fn image(data: impl Into<crate::ImageData>) -> PastedFile {
+        let data = data.into();
         let (mime, extension) = image_type(&data);
         PastedFile::new(format!("image.{extension}"), mime, data)
     }

@@ -62,7 +62,6 @@ import {
   hostListStatus,
   hostStatusKind,
   hostStatusText,
-  isPairingModalOpen,
   joinedServer,
   openAddComputerFlow,
   savedHosts,
@@ -125,20 +124,24 @@ import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 import { createChatProjects, type ProjectDisclosure } from '../../state/chatProjects';
+import { catalogPager } from './catalogPager';
 import { ProjectFilter, projectMenu } from './ProjectFilter';
 import { actionWidth, revealOffset, rowReveal } from './chatRowGestures';
-import { nearbyRows, selectionStroke, type StrokeViewport } from './selectionStroke';
+import { nearbyRows, scrollingSelectionStroke, type StrokeViewport } from './selectionStroke';
 import { recentMessages, updateMenuPreview, type PreviewMessage } from './chatPreview';
-import { adjacentChatKey, botReadTarget, selectableChats, type Selection } from './chatListSelection';
+import {
+  adjacentChatKey,
+  botReadTarget,
+  selectableChats,
+  type Selection,
+} from './chatListSelection';
 import {
   animateEditing,
   ChatListSelectionBar,
   type ChatSelection,
   createChatSelection,
 } from './ChatListSelectionBar';
-import { NewChatSheet } from './NewChatSheet';
 
-const catalogEdge = 160;
 const projectPreviewLimit = 6;
 
 const categories = [
@@ -156,6 +159,7 @@ function ChatTabs(props: {
   selected: Category;
   counts: Partial<Record<Category, number>>;
   onSelect: (category: Category) => void;
+  onNextPage: () => void;
 }) {
   const insets = safeAreaInsets();
   const origin = signal<number | null>(null);
@@ -237,6 +241,14 @@ function ChatTabs(props: {
                   testID={'chat-tab-' + tab().id}
                   selected={active()}
                   class={`transition-colors duration-${motion.release} motion-reduce:transition-none`}
+                  accessibilityActions={
+                    active() && canLoadMoreSessions()
+                      ? [{ name: 'nextPage', label: tr('Load more') }]
+                      : []
+                  }
+                  onAccessibilityAction={({ actionName }) => {
+                    if (actionName === 'nextPage' && active()) props.onNextPage();
+                  }}
                   accessibilityLabel={count() ? label() + ', ' + formatCount(count()) : label()}
                   onLayout={({ bounds }) => {
                     frames.set(tab().id, bounds);
@@ -444,7 +456,7 @@ function rowGestures(
   // A pointer press can trail the last touch; assistive activation has clickCount zero.
   let suppressPress = false;
   let firstDown: { timestamp: number; x: number } | undefined;
-  let stroke: ReturnType<typeof selectionStroke>;
+  let stroke: ReturnType<typeof scrollingSelectionStroke>;
   const cancelStroke = () => {
     if (mode() === 'starting' && selection.editing()) animateEditing();
     stroke?.cancel();
@@ -520,7 +532,7 @@ function rowGestures(
         const view = key === undefined ? undefined : refs.get(key);
         if (view) return { key, view };
       });
-      const next = selectionStroke(
+      const next = scrollingSelectionStroke(
         touches,
         size.width,
         target,
@@ -621,7 +633,7 @@ function SessionRow(props: {
 
   const statusKind = () => {
     if (s().activity === 'waiting') return 'waiting' as const;
-    if (unread(props.item)) return 'working' as const;
+    if (unread(props.item)) return 'unread' as const;
     return null;
   };
 
@@ -1129,7 +1141,7 @@ function SessionSection(props: {
               {props.title}
             </Text>
             <If when={hiddenUnread()}>
-              <StatusDot kind="working" size={7} />
+              <StatusDot kind="unread" size={7} />
             </If>
             <Icon
               name={closed() ? 'chevronRight' : 'chevronDown'}
@@ -1187,6 +1199,13 @@ function SessionSection(props: {
   );
 }
 
+export const canCompose = () =>
+  connectedHosts().some(
+    (c) =>
+      hasAgentEndpoint(c.connection) &&
+      (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
+  );
+
 const CatalogSearch = nativeComponent<
   { initialQuery: string; placeholder: string },
   { query: { value: string } }
@@ -1211,15 +1230,16 @@ function CatalogSearchControl(props: { onRef: (ref: NativeComponentRef | undefin
 
 export function ChatListScreen(props: {
   active: () => boolean;
-  shortcutsActive: () => boolean;
   bottomPadding: number;
   selectedChats: Signal<Selection | null>;
+  onNewChat: () => void;
+  covered: boolean;
+  registerRows(rows: () => Iterable<ScopedSession>): () => void;
   onOpenMirror(rootId?: string): void;
   onOpenJoinedRoom(room: JoinedRoom): void;
   onOpenSession: (item: ScopedSession, stillSelected?: () => boolean) => void;
 }) {
   const insets = safeAreaInsets();
-  const newChatOpen = signal(false);
   const confirmingDelete = signal(false);
   const renameLayout = sheetInsets();
   const renamingItem = signal<ScopedSession | null>(null);
@@ -1257,15 +1277,11 @@ export function ChatListScreen(props: {
       connectedHosts().map(({ host, connection }) => [host.rootId, connection.generation]),
     ]),
   );
-  let pagingDrag: string | undefined;
+  const pager = catalogPager(pagingScope, canLoadMoreSessions, loadMoreSessions);
   let selectionEpoch = 0;
   effect(() => {
     listScope();
     positions.clear();
-  });
-  effect(() => {
-    pagingScope();
-    pagingDrag = undefined;
   });
   // Restore only after the new content extent has been applied. Otherwise the
   // native shrink clamp and scrollTo can both subtract the old offset.
@@ -1290,17 +1306,15 @@ export function ChatListScreen(props: {
     const epoch = selectionEpoch;
     props.onOpenSession(item, () => selectionEpoch === epoch);
   };
-  let lastCatalogScroll: { scope: string; height: number; viewport: number; y: number } | undefined;
   const viewportHeight = signal(0);
   const catalogEnd = signal(0);
   const barHeight = signal(spacing.rowMinHeight + 8);
   const selectionBarBottom = () => Math.max(insets().bottom, keyboardFrame().height) + 8;
   const searchAvailable = () =>
     platform.os === 'ios' &&
-    !selection.editing() &&
-    !newChatOpen() &&
+    !selection.editingLayout() &&
+    !props.covered &&
     !renamingItem() &&
-    !isPairingModalOpen() &&
     !confirmingDelete();
   const bottomPadding = (): number =>
     selection.editingLayout()
@@ -1363,6 +1377,7 @@ export function ChatListScreen(props: {
     }
     yield* recent;
   }
+  cleanup(props.registerRows(visibleRows));
   const choices = (limit?: number) => {
     const generations = new Map(
       connectedHosts()
@@ -1378,8 +1393,6 @@ export function ChatListScreen(props: {
     () => selectionEpoch,
   );
   const begin = (keys?: string[]) => {
-    if (!props.active() || !batch.canBegin()) return;
-    catalogSearch?.command('detach');
     if (batch.begin(keys)) selectionEpoch++;
   };
   const selection = {
@@ -1407,15 +1420,23 @@ export function ChatListScreen(props: {
   const highlighted = signal<string | undefined>(undefined);
   const pointerRow = signal<string | undefined>(undefined);
   const clearHighlight = () => highlighted.set(undefined);
+  const shortcutsEnabled = () =>
+    props.active() &&
+    lifecycle() === 'active' &&
+    !confirmingDelete() &&
+    !props.covered &&
+    !renamingItem() &&
+    !selection.editing() &&
+    !selection.busy();
+  const nextPage = () => {
+    selection.dismiss();
+    void loadMoreSessions();
+  };
+  effect(() => {
+    if (!shortcutsEnabled() || !canLoadMoreSessions()) return;
+    return keymap.bind('mod+pagedown', nextPage, { when: 'notEditing' });
+  });
   if (iPad) {
-    const enabled = () =>
-      props.active() &&
-      props.shortcutsActive() &&
-      !confirmingDelete() &&
-      !newChatOpen() &&
-      !renamingItem() &&
-      !selection.editing() &&
-      !selection.busy();
     effect(() => {
       if (inputModality() === 'pointer') clearHighlight();
     });
@@ -1431,7 +1452,7 @@ export function ChatListScreen(props: {
     effect(() => {
       catalogScope();
       clearHighlight();
-      if (!enabled()) return;
+      if (!shortcutsEnabled()) return;
       const arrows = { when: 'notEditing', repeat: true } as const;
       cleanup(keymap.bind('up', () => move(-1), arrows));
       cleanup(keymap.bind('down', () => move(1), arrows));
@@ -1445,7 +1466,7 @@ export function ChatListScreen(props: {
     });
     effect(() => {
       const key = highlighted();
-      if (!key || !enabled()) return;
+      if (!key || !shortcutsEnabled()) return;
       cleanup(
         keymap.bind(
           'enter',
@@ -1482,12 +1503,6 @@ export function ChatListScreen(props: {
       : showingArchivedSessions()
         ? tr('Archived')
         : tr('Chats');
-  const canCompose = () =>
-    connectedHosts().some(
-      (c) =>
-        hasAgentEndpoint(c.connection) &&
-        (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
-    );
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
   const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
@@ -1592,7 +1607,7 @@ export function ChatListScreen(props: {
   const openNewChat = () => {
     selection.dismiss();
     catalogSearch?.command('detach');
-    newChatOpen.set(true);
+    props.onNewChat();
   };
   const openRename = (item: ScopedSession) => {
     catalogSearch?.command('detach');
@@ -1639,6 +1654,10 @@ export function ChatListScreen(props: {
           },
         ],
   );
+  effect(() => {
+    if (!shortcutsEnabled()) return;
+    return keymap.bind('mod+n', openNewChat, { when: 'notEditing', title: tr('New Chat') });
+  });
   const headerRightItems = computed(() => {
     if (selection.editingLayout())
       return [
@@ -1764,46 +1783,20 @@ export function ChatListScreen(props: {
           onRefresh={handleRefresh}
           style={{ flex: 1 }}
           onLayout={({ bounds }) => viewportHeight.set(bounds.size.height)}
-          onScrollDragStart={() => {
+          onScrollDragStart={(event) => {
             selection.cancelStroke();
             selection.dismiss();
-            pagingDrag = canLoadMoreSessions() ? pagingScope() : undefined;
+            pager.start(event);
           }}
-          onScroll={({ offset, delta, size, contentSize }) => {
-            positions.set(category(), offset.y);
+          onScroll={(event) => {
+            positions.set(category(), event.offset.y);
             selection.scroll();
-            setCatalogBrowsing(offset.y > 1);
-            const scope = pagingScope();
-            const height = contentSize.height;
-            const distance = height - size.height - offset.y;
-            const previous = lastCatalogScroll;
-            lastCatalogScroll = { scope, height, viewport: size.height, y: offset.y };
-            const sameLayout =
-              previous?.scope === scope &&
-              previous.height === height &&
-              previous.viewport === size.height;
-            const crossedEdge = sameLayout && height - size.height - previous.y > catalogEdge;
-            // A resize invalidates the old distance, not the user's offset movement.
-            const reachedBottom =
-              previous?.scope === scope &&
-              offset.y > previous.y &&
-              height - size.height > 1 &&
-              distance <= 1 &&
-              distance + delta.y > 1;
-            if (
-              delta.y > 0 &&
-              distance <= catalogEdge &&
-              (pagingDrag === scope || (pagingDrag === undefined && (crossedEdge || reachedBottom)))
-            ) {
-              pagingDrag = undefined;
-              void loadMoreSessions();
-            }
+            setCatalogBrowsing(event.offset.y > 1);
+            pager.scroll(event);
           }}
-          onScrollEnd={() => {
-            pagingDrag = undefined;
-          }}
+          onScrollEnd={pager.end}
           contentStyle={{
-            flexGrow: 1,
+            flexGrow: hasAnySessions() ? 0 : 1,
             paddingTop: 8,
             paddingBottom: bottomPadding(),
           }}
@@ -1820,13 +1813,14 @@ export function ChatListScreen(props: {
             scroll={catalogOffset}
             selected={category()}
             counts={sections().counts}
+            onNextPage={nextPage}
             onSelect={(next) => {
               selection.dismiss();
               hapticSelection(category(), next);
               category.set(next);
             }}
           />
-          <ProjectFilter projects={projects} />
+          <ProjectFilter projects={projects} pagingScope={pagingScope} />
 
           <If when={savedHosts().length > 1}>
             <ScopePills
@@ -1893,7 +1887,7 @@ export function ChatListScreen(props: {
                               />
                             ) : (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                               bot().session?.session.hasUnread ? (
-                              <StatusDot kind="working" size={7} />
+                              <StatusDot kind="unread" size={7} />
                             ) : undefined
                           }
                           onPress={() => void openBot(bot().host.rootId, bot().host.hostName)}
@@ -1939,7 +1933,7 @@ export function ChatListScreen(props: {
                             else={
                               (bot().outbox?.through ?? 0) > (bot().outbox?.readThrough ?? 0) ||
                               bot().session?.session.hasUnread ? (
-                                <StatusDot kind="working" size={7} />
+                                <StatusDot kind="unread" size={7} />
                               ) : (
                                 <Icon name="baka" color={token('muted-foreground')} size={14} />
                               )
@@ -2222,25 +2216,6 @@ export function ChatListScreen(props: {
               {tr('Loading…')}
             </Text>
           </If>
-          <If
-            when={
-              canLoadMoreSessions() &&
-              (projects.selectionKey() !== undefined ||
-                !hasAnySessions() ||
-                (viewportHeight() > 0 && catalogEnd() + bottomPadding() <= viewportHeight() + 1))
-            }
-          >
-            <View style={{ alignItems: 'center', paddingHorizontal: spacing.pageX }}>
-              <ActionButton
-                variant="quiet"
-                title={tr('Load more chats')}
-                onPress={() => {
-                  selection.dismiss();
-                  void loadMoreSessions();
-                }}
-              />
-            </View>
-          </If>
         </Scroll>
 
         <If when={selection.editingLayout()}>
@@ -2251,12 +2226,6 @@ export function ChatListScreen(props: {
             onHeight={barHeight.set}
           />
         </If>
-        <NewChatSheet
-          open={newChatOpen()}
-          onClose={() => newChatOpen.set(false)}
-          onCreated={(created) => props.onOpenSession(created)}
-        />
-
         {/* Rename Conversation Sheet */}
         <Sheet
           open={renamingItem() !== null}

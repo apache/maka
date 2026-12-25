@@ -70,6 +70,10 @@
         "version": 99,
         "sha384": "d0804cb7b9185adeac44f006bee5d806fa79b5679171806131a44640b7e17891c3af8c878430b360cd016bdf7657c839"
       },
+      "platform/event-log/migrations/0113_archive_child_only_projects.sql": {
+        "version": 113,
+        "sha384": "6c9eb14245f9af0298a1a784d9f86c29d9d5bfc655a811cc74d535aebe59fd23108287954a15378fd8c1f987c1f871f1"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -533,6 +537,10 @@
       "plugins/settings/store/migrations/0017_model_share_token_limits.sql": {
         "version": 17,
         "sha384": "a9df7f5adb1c096395ecf2a174c4ff8ce122c5d5515dccb6e3abcf047329e1742f00efae785804aabbb815d3cc9de946"
+      },
+      "plugins/settings/store/migrations/0018_host_admin.sql": {
+        "version": 18,
+        "sha384": "d55b4341323beae1c126720348c08594cd1fedc4f3c50ffe700bf8606a88cb67b7bd052c47d5fa473a6af1d4d0e54bd3"
       }
     },
     "deployment": {

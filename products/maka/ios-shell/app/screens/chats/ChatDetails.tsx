@@ -18,7 +18,6 @@
  */
 
 import { Canvas, computed, Text, token, View } from 'nsh';
-import { hasLiquidGlass } from 'nsh/mobile';
 import { Progress } from 'nsh/base';
 import { remainingPercent, shortUsagePeriod } from '../../../../workbench/app/composerUsageSummary';
 import {
@@ -31,7 +30,7 @@ import type { ChatUsage } from './chatUsage';
 import type { AgentSessionMetrics } from '../../bridge';
 import { currentLocale, tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
-import { glassSurfaceStyle, GroupRow, InsetGroup } from '../../ui';
+import { glassSurfaceStyle, useLiquidGlass, GroupRow, InsetGroup } from '../../ui';
 
 export function contextRatio(metrics: AgentSessionMetrics) {
   const { contextTokens, contextWindow } = metrics;
@@ -144,7 +143,7 @@ export function UsageButton(props: {
     <View
       role="button"
       hitSlop={{ top: 4, bottom: 4 }}
-      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('glass-pressed-bg') }}
+      activeStyle={useLiquidGlass() ? undefined : { backgroundColor: token('glass-pressed-bg') }}
       testID="chat-keyboard-usage"
       accessibilityLabel={label()}
       onPress={props.onPress}

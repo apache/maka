@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, effect, signal } from 'nsh';
+import { cleanup, Clipboard, computed, effect, signal } from 'nsh';
 import { userMessagePreview } from '../../../../../../plugins/shared/userMessagePreview';
 import { selectOrderedExportables } from '../../../../workbench/app/messageExportSelectionCore';
 import { tr } from '../../locale';
@@ -108,6 +108,7 @@ export function createMessageSelection(source: {
   // The screen owns one conversation. Each new selection object fences older async receipts.
   const state = signal<Selection | null>(null);
   const reset = () => state.set(null);
+  const positions = computed(() => new Map(source.turns().map((turn, i) => [turn.key, i])));
   cleanup(reset);
   effect(() => {
     const current = state();
@@ -117,13 +118,12 @@ export function createMessageSelection(source: {
       return;
     }
     if (current.pending || !current.picked.size) return;
-    const available = source
-      .turns()
-      .map(candidate)
-      .filter((message) => message !== undefined);
     const picked = retainAvailable(
       current.picked,
-      available,
+      (key) => {
+        const index = positions().get(key);
+        if (index !== undefined) return candidate(source.turns()[index]);
+      },
       (previous, next) =>
         unchanged(previous, next) &&
         (!previous.quotable || next.quotable) &&
@@ -269,6 +269,7 @@ export function createMessageSelection(source: {
   }
 
   return {
+    index: (key: string) => positions().get(key),
     candidate,
     enter,
     toggle,

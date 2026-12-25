@@ -1204,14 +1204,15 @@ function createTerminal(
   let reading: Watch<unknown> | null = null;
   let observing: Watch<unknown> | null = null;
   let retained: Watch<unknown> | null = null;
-  let lease:
-    | (Watch<unknown> & {
-        id: string | null;
-        next: number;
-        held: boolean;
-        queue: ReturnType<typeof controlQueue>;
-      })
-    | null = null;
+  type Lease = {
+    opening: ReturnType<typeof host.subscribe<'terminal', 'acquire'>> | null;
+    id: string | null;
+    next: number;
+    held: boolean;
+    queue: ReturnType<typeof controlQueue>;
+  };
+  let lease: Lease | null = null;
+  let releasing: Promise<void> | null = null;
   let size: TerminalSize = startSize;
   let sending = false;
   const local = () => entry().ownership.kind === 'local';
@@ -1232,9 +1233,9 @@ function createTerminal(
   const release = () => {
     const previous = lease;
     lease = null;
-    if (!previous) return;
-    previous.closed = true;
-    void (async () => {
+    if (!previous?.opening) return;
+    const opening = previous.opening;
+    releasing = (async () => {
       try {
         if (previous.held && previous.id)
           completed(await hooks.mutate(scope, 'release', { target, controllerId: previous.id }));
@@ -1242,9 +1243,14 @@ function createTerminal(
         if (acquirable() && !lease) refusal.set({ reason });
         else console.warn('Could not release terminal control:', reason);
       } finally {
-        stop(previous);
+        const stream = await opening;
+        await stream.close();
       }
-    })();
+    })()
+      .catch(closeError)
+      .finally(() => {
+        releasing = null;
+      });
   };
   const resetControl = () => {
     release();
@@ -1473,7 +1479,7 @@ function createTerminal(
     if (sending || !owner || !owner.held || !owner.id) return;
     sending = true;
     try {
-      while (lease === owner && !owner.closed && controllable()) {
+      while (lease === owner && controllable()) {
         const batch = owner.queue.take();
         if (!batch) break;
         const receipt: TerminalControlReceipt = completed(
@@ -1483,13 +1489,13 @@ function createTerminal(
             ...batch,
           }),
         );
-        if (lease !== owner || owner.closed) return;
+        if (lease !== owner) return;
         if (receipt.controllerId !== owner.id || receipt.sequence !== owner.next)
           throw new UiError('Invalid terminal receipt.');
         owner.next++;
       }
     } catch (reason) {
-      if (lease === owner && !owner.closed) refuse(reason);
+      if (lease === owner) refuse(reason);
     } finally {
       sending = false;
       if (lease && lease !== owner && lease.held) void pump();
@@ -1498,10 +1504,9 @@ function createTerminal(
 
   const acquire = async () => {
     if (!acquirable() || lease) return;
-    const owner = {
-      closed: false,
-      stream: null as Stream<unknown> | null,
-      id: null as string | null,
+    const owner: Lease = {
+      opening: null,
+      id: null,
       next: 1,
       held: false,
       queue: controlQueue(),
@@ -1509,16 +1514,16 @@ function createTerminal(
     owner.queue.resize(size);
     lease = owner;
     error.set('');
+    let opened;
     try {
-      const opened = await host.subscribe('terminal', 'acquire', target);
-      if (lease !== owner || owner.closed || !acquirable()) {
-        await opened.close();
-        return;
-      }
-      owner.stream = opened;
+      while (releasing) await releasing;
+      if (lease !== owner || !acquirable()) return;
+      owner.opening = host.subscribe('terminal', 'acquire', target);
+      opened = await owner.opening;
+      if (lease !== owner || !acquirable()) return;
       for (;;) {
         const outcome = await opened.next();
-        if (lease !== owner || owner.closed) return;
+        if (lease !== owner) return;
         if (!outcome) throw new UiError('Terminal input control was released by the Host.');
         const held = completed(outcome);
         if (!held.held || held.nextSequence == null)
@@ -1532,10 +1537,10 @@ function createTerminal(
         void pump();
       }
     } catch (reason) {
-      if (lease === owner && !owner.closed) refuse(reason);
+      if (!opened) owner.opening = null;
+      if (lease === owner) refuse(reason);
     } finally {
-      stop(owner);
-      if (lease === owner) lease = null;
+      if (lease === owner) release();
     }
   };
 

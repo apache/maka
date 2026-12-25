@@ -95,7 +95,7 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   (#7297) unless the list starts with a system font. Upstream keeps only the
   first family. Preserve this distinction in theme import tests, including
   the numeric `font-weight-*` test added in the 0.9 sync.
-- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
+- **Diff controls:** DiffView reserves scroll padding for floating iOS chrome and reports hunk bounds and scroll offsets in content coordinates. Line reveals use the viewport between the top and bottom insets. Changing padding moves hunk bounds but does not itself scroll the view. The iOS quote view opts in to tap selection in the code as well as the gutter; both report the displayed file number separately from the diff's internal text index.
 - **iOS dictation:** The iOS shell registers only `nsh-extra`’s Speech feature.
   The iOS shell also reuses the Rust audio session and interruption observers for explicit Host dictation without invoking Speech recognition.
   Its iOS backend rejects recognizers without on-device support, requires
@@ -112,12 +112,18 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   yield touches on selection handles and horizontally scrollable descendants.
 - **iOS keyboard:** The iOS test agent also finds native controls in the
   active input accessory.
+  Titled keymap bindings expose discoverable UIKit Command shortcuts. The
+  active keymap resolves both menu items and dispatch against editor focus.
   Programmatic Input selection leaves marked text and its caret alone, just
   like insertion. Multiline replacements use UIKit’s own undo manager.
 - **iOS accessibility:** Input labels and identifiers belong to the UIKit editor, not its decoration container, and survive an editor swap. A Sheet grabber can style its visible decoration independently of its touch and accessibility frame.
 
 - **Picker uploads:** `JsHost::blob_bytes` shares bytes from a live object URL
   in the calling VM without deriving an image cache key on the VM thread.
+- **iOS file intake:** Picker, paste and drop reads share a resident byte budget
+  with scans, encoded photos and movies. PastedFile shares ImageData with JS
+  rather than copying bytes. The picker rejects incomplete selections and
+  reports excess file counts with `PICK_LIMIT` instead of truncating them.
 - **iOS file drops:** Hosts can opt a view's `nativeID` into bounded
   `onFileDrop.files` via `Components::register_file_drop_contents`. This uses
   NSH's picker limits and existing `FileContents` event instead of making
@@ -247,6 +253,10 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   above the bar or safe bottom. `tabBarHidden` hides both without unmounting
   the accessory. Moving its content out of the hidden layout wrapper keeps
   dialog zoom sources visible. `hasLiquidGlass` reports native material support.
+- **TextView code zoom:** With `codeBlockZoom`, each built-in code block registers
+  an opaque shared element key returned as `zoomSource` on its actions.
+  Mounted blocks track changes to the opt-in. UIKit page zoom providers
+  only return visible views inside the transition's source controller.
 - **iOS dialog zoom:** Dialogs accept the page `ios.zoomTransition`
   shared key. Sheets request zoom with UIKit's own detent and dismissal
   gestures. A matching full-screen dialog element aligns the fitted picture with the
