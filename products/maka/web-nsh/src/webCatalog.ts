@@ -263,6 +263,14 @@ export function buildWebUiCatalog() {
         },
         contributions: {
           workspace: { kind: 'view', contract: 'maka.workspace.preview' },
+          terminals: {
+            kind: 'stage',
+            title: text('Terminal'),
+            icon: 'terminal',
+            order: 20,
+            singleton: true,
+            launchpad: true,
+          },
           'agent-terminals': {
             kind: 'stage',
             title: text('Agent commands'),
@@ -341,6 +349,12 @@ export function buildWebUiCatalog() {
             title: localizedTitle('List notes'),
             icon: 'note',
           },
+          'note-search': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/search',
+            title: localizedTitle('List notes'),
+            icon: 'search',
+          },
           'note-read': {
             kind: 'tool_renderer',
             presentation: 'maka.notes.Notes@1/read',
@@ -350,6 +364,12 @@ export function buildWebUiCatalog() {
           'note-write': {
             kind: 'tool_renderer',
             presentation: 'maka.notes.Notes@1/write',
+            title: localizedTitle('Write note'),
+            icon: 'note',
+          },
+          'note-patch': {
+            kind: 'tool_renderer',
+            presentation: 'maka.notes.Notes@1/applyPatch',
             title: localizedTitle('Write note'),
             icon: 'note',
           },
@@ -381,6 +401,7 @@ export function buildWebUiCatalog() {
         contributions: {
           Settings: { kind: 'view', contract: 'maka.settings' },
           general: { kind: 'settings', title: text('General') },
+          dictation: { kind: 'settings', title: localizedTitle('Dictation') },
           connections: { kind: 'settings', title: text('Models') },
           memory: { kind: 'settings', title: text('Memory') },
           roles: { kind: 'settings', title: text('Roles') },
