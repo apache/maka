@@ -17,14 +17,14 @@
  * under the License.
  */
 
-import { host as nativeShell } from 'nsh';
+import { host as nativeShell, platform } from 'nsh';
 import { FileDialog, isAvailable as desktopAvailable, type FileFilter } from 'nsh/desktop';
 import type { Host } from './host';
 
 type HostPickerScope = Pick<Host, 'localFolderPicker' | 'wslDistro'>;
 
 export function canPickHostFolder(host: HostPickerScope): boolean {
-  return desktopAvailable && host.localFolderPicker;
+  return platform.idiom === 'desktop' && desktopAvailable && host.localFolderPicker;
 }
 
 export function canPickHostFile(host: HostPickerScope): boolean {

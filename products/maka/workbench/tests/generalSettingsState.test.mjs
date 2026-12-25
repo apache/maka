@@ -545,3 +545,74 @@ test('shell editor auto-fills and switches detected Git Bash candidates', async 
     drainCleanups();
   }
 });
+
+test('shell editor drops the autofilled path when returning to Automatic', async () => {
+  resetGlobals();
+  try {
+    const candidates = [String.raw`C:\Program Files\Git\bin\bash.exe`];
+    const prefs = makePreferences({
+      revision: 2,
+      shell: { preference: 'auto', executable: '', titles: true },
+      gitBashCandidates: candidates,
+    });
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'shell' });
+    general.editShell({ request: general.action(), change: { preference: 'git_bash' } });
+    assert.equal(general.editor()?.executable, candidates[0]);
+    assert.equal(general.dirty(), true);
+
+    general.editShell({ request: general.action(), change: { preference: 'auto' } });
+    assert.equal(general.editor()?.executable, '');
+    assert.equal(general.dirty(), false);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('shell editor tolerates preferences without Git Bash candidates', async () => {
+  resetGlobals();
+  try {
+    const prefs = makePreferences({
+      revision: 2,
+      shell: { preference: 'auto', executable: '', titles: true },
+      gitBashCandidates: undefined,
+    });
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'shell' });
+    general.editShell({ request: general.action(), change: { preference: 'git_bash' } });
+    assert.equal(general.editor()?.executable, '');
+    general.useGitBashCandidate({
+      request: general.action(),
+      executable: String.raw`C:\Program Files\Git\bin\bash.exe`,
+    });
+    assert.equal(general.editor()?.executable, '');
+  } finally {
+    drainCleanups();
+  }
+});

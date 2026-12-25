@@ -19,7 +19,7 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { PairingCode } from './PairingCode';
-import { Text, View, effect, platform, signal, type JSX, type InputRef } from 'nsh';
+import { Text, View, cleanup, effect, platform, signal, type JSX, type InputRef } from 'nsh';
 import { useHost } from './host';
 import { canPickHostFile, canPickHostFolder, pickHostFile, pickHostFolder } from './hostPathPicker';
 import { settingsValue } from './settingsOperations';
@@ -352,16 +352,35 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
   const advanced = signal(false);
   const draft = () => owner.draft()!;
   const disabled = () => owner.relayBusy() || live().cliOverrides.relays || !!owner.loadError();
+  const picking = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
   const pickCaCertificate = (relayId: number) => {
-    if (disabled()) return;
-    void pickHostFile(host, [{ name: 'PEM / DER', extensions: ['pem', 'der', 'crt', 'cer'] }]).then(
-      (path) => {
-        if (path) owner.editRelay(relayId, { caDerPath: path });
-      },
-      (reason) => {
-        owner.relayError.set(renderText(errorText(reason, 'Could not read or update settings.')));
-      },
-    );
+    const start = owner.draft();
+    if (!alive || !start || disabled() || picking()) return;
+    if (!start.relays.some((relay) => relay.id === relayId)) return;
+    picking.set(true);
+    void pickHostFile(host, [{ name: 'DER', extensions: ['der', 'cer', 'crt'] }])
+      .then(
+        (path) => {
+          if (!alive || !path || disabled()) return;
+          const current = owner.draft();
+          if (!current || !current.relays.some((relay) => relay.id === relayId)) return;
+          owner.editRelay(relayId, { caDerPath: path });
+        },
+        (reason) => {
+          if (alive && !disabled() && owner.draft()) {
+            owner.relayError.set(
+              renderText(errorText(reason, 'Could not read or update settings.')),
+            );
+          }
+        },
+      )
+      .finally(() => {
+        if (alive) picking.set(false);
+      });
   };
   return (
     <SettingsSection title={tr('Public relay')}>
@@ -502,7 +521,7 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
                     canPickHostFile(host)
                       ? {
                           label: tr('Choose file…'),
-                          disabled: disabled(),
+                          disabled: disabled() || picking(),
                           onPress: () => pickCaCertificate(relay().id),
                         }
                       : undefined
@@ -1091,20 +1110,35 @@ function BuiltinDetails({ owner }: Props) {
   const live = owner.builtinStatus;
   const form = () => owner.builtinDraft()!;
   const disabled = () => owner.builtinBusy() || owner.joinBusy() || !!owner.loadError();
+  const picking = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
   const usesHttps = () => builtinDraftUsesHttps(form());
   const pickBuiltin = (filters: string[] | null, apply: (path: string) => void) => {
-    if (disabled()) return;
+    if (!alive || disabled() || picking() || !owner.builtinDraft()) return;
+    picking.set(true);
     const picked = filters
       ? pickHostFile(host, [{ name: 'PEM', extensions: filters }])
       : pickHostFolder(host);
-    void picked.then(
-      (path) => {
-        if (path) apply(path);
-      },
-      (reason) => {
-        owner.builtinError.set(renderText(errorText(reason, 'Could not read or update settings.')));
-      },
-    );
+    void picked
+      .then(
+        (path) => {
+          if (!alive || !path || disabled() || !owner.builtinDraft()) return;
+          apply(path);
+        },
+        (reason) => {
+          if (alive && !disabled() && owner.builtinDraft()) {
+            owner.builtinError.set(
+              renderText(errorText(reason, 'Could not read or update settings.')),
+            );
+          }
+        },
+      )
+      .finally(() => {
+        if (alive) picking.set(false);
+      });
   };
   const field = (
     key:
@@ -1225,7 +1259,7 @@ function BuiltinDetails({ owner }: Props) {
             canPickHostFile(host)
               ? {
                   label: tr('Choose file…'),
-                  disabled: disabled(),
+                  disabled: disabled() || picking(),
                   onPress: () =>
                     pickBuiltin(['pem', 'crt', 'cer'], (path) =>
                       owner.editBuiltin({ tlsCertPath: path }),
@@ -1240,7 +1274,7 @@ function BuiltinDetails({ owner }: Props) {
             canPickHostFile(host)
               ? {
                   label: tr('Choose file…'),
-                  disabled: disabled(),
+                  disabled: disabled() || picking(),
                   onPress: () =>
                     pickBuiltin(['pem', 'key'], (path) => owner.editBuiltin({ tlsKeyPath: path })),
                 }
@@ -1315,7 +1349,7 @@ function BuiltinDetails({ owner }: Props) {
         canPickHostFolder(host)
           ? {
               label: tr('Choose folder…'),
-              disabled: disabled(),
+              disabled: disabled() || picking(),
               onPress: () => pickBuiltin(null, (path) => owner.editBuiltin({ stateDir: path })),
             }
           : undefined,

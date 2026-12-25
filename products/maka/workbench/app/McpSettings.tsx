@@ -23,6 +23,7 @@ import type { McpSettingsOwner, McpEditor } from './mcpSettingsState';
 import { mcpLaunch, mcpDisabled } from './mcpSettingsState';
 import { ConfigurationScope, LocationChoices } from './ConfigurationScope';
 import { canPickHostFolder, pickHostFolder } from './hostPathPicker';
+import { cleanup, signal } from 'nsh';
 import { useHost } from './host';
 import { tr } from './locale';
 import { errorText, renderText } from './text';
@@ -165,17 +166,35 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
   const host = useHost();
   const editor = () => owner.editor()!;
   const disabled = () => owner.busy() || owner.loading();
+  const picking = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
   const pickWorkingDirectory = () => {
-    if (disabled()) return;
-    void pickHostFolder(host).then(
-      (path) => {
-        if (path && owner.editor()) owner.change('cwd', path);
-      },
-      (reason) => {
-        if (owner.editor())
-          owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
-      },
-    );
+    const start = owner.editor();
+    if (!alive || !start || disabled() || picking()) return;
+    const sameEditor = (current: McpEditor | null) =>
+      !!current &&
+      current.original === start.original &&
+      current.location === start.location &&
+      current.workspace === start.workspace;
+    picking.set(true);
+    void pickHostFolder(host)
+      .then(
+        (path) => {
+          if (!alive || !path || disabled() || !sameEditor(owner.editor())) return;
+          owner.change('cwd', path);
+        },
+        (reason) => {
+          if (alive && !disabled() && sameEditor(owner.editor())) {
+            owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
+          }
+        },
+      )
+      .finally(() => {
+        if (alive) picking.set(false);
+      });
   };
   const path = () =>
     owner.inventory()?.locations.find((location) => location.location === editor().location)?.path;
@@ -318,7 +337,7 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
                 canPickHostFolder(host)
                   ? {
                       label: tr('Choose folder…'),
-                      disabled: disabled(),
+                      disabled: disabled() || picking(),
                       onPress: pickWorkingDirectory,
                     }
                   : undefined

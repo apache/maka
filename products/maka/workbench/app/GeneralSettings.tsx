@@ -453,7 +453,7 @@ function PreferenceEditor(props: {
             <SettingsInput
               label={tr('Git Bash executable')}
               description={
-                (shellEditor()?.basis.gitBashCandidates.length ?? 0) === 0
+                (shellEditor()?.basis.gitBashCandidates ?? []).length === 0
                   ? tr('Not detected automatically. Enter the path to bash.exe.')
                   : undefined
               }

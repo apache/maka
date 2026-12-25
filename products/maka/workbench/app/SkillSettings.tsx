@@ -19,7 +19,7 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
-import { platform, Text, View } from 'nsh';
+import { cleanup, platform, signal, Text, View } from 'nsh';
 import type { SkillSettingsOwner } from './skillSettingsState';
 import { ConfigurationScope, LocationChoices } from './ConfigurationScope';
 import { ChoiceIndicator } from './ChoiceIndicator';
@@ -275,22 +275,30 @@ function AddSkills(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
   const host = useHost();
   const disabled = () => owner.busy() || owner.loading();
+  const picking = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
   const skills = () => owner.discovered()?.skills ?? [];
   const pickFolder = () => {
-    if (disabled()) return;
-    void pickHostFolder(host).then(
-      (path) => {
-        if (path && owner.screen() === 'add') {
-          owner.sourceText.set(path);
-          owner.error.set('');
-        }
-      },
-      (reason) => {
-        if (owner.screen() === 'add') {
-          owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
-        }
-      },
-    );
+    if (!alive || disabled() || picking()) return;
+    picking.set(true);
+    void pickHostFolder(host)
+      .then(
+        (path) => {
+          if (!alive || !path || disabled() || owner.screen() !== 'add') return;
+          owner.changeSource(path);
+        },
+        (reason) => {
+          if (alive && !disabled() && owner.screen() === 'add') {
+            owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
+          }
+        },
+      )
+      .finally(() => {
+        if (alive) picking.set(false);
+      });
   };
   return (
     <SettingsBody
@@ -316,7 +324,7 @@ function AddSkills(props: { owner: SkillSettingsOwner }) {
         <SettingsInput
           label={tr('Skill source')}
           value={owner.sourceText()}
-          change={(value) => owner.sourceText.set(value)}
+          change={(value) => owner.changeSource(value)}
           placeholder="owner/repository · https://… · /path/to/skills"
           disabled={disabled()}
           autoFocus
@@ -324,7 +332,7 @@ function AddSkills(props: { owner: SkillSettingsOwner }) {
             canPickHostFolder(host)
               ? {
                   label: tr('Choose folder…'),
-                  disabled: disabled(),
+                  disabled: disabled() || picking(),
                   onPress: pickFolder,
                 }
               : undefined

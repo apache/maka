@@ -207,7 +207,7 @@ async fn read_preferences(
         memory: shared.memory,
         default_sandbox_mode: snapshot.policy.chat_defaults.sandbox_mode,
         shell: snapshot.policy.shell,
-        git_bash_candidates: crate::shell_candidates::git_bash_candidates(),
+        git_bash_candidates: crate::shell_candidates::git_bash_candidates().await,
         decisions: shared.decisions,
         prompt_templates: snapshot.policy.prompt_templates,
         image_generation: snapshot.policy.image_generation,

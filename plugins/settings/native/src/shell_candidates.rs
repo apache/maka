@@ -23,11 +23,33 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Existing Git for Windows bash launchers, in preference order.
-pub(crate) fn git_bash_candidates() -> Vec<String> {
-    if !cfg!(windows) {
-        return Vec::new();
+pub(crate) async fn git_bash_candidates() -> Vec<String> {
+    #[cfg(not(windows))]
+    {
+        Vec::new()
     }
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(blocking_git_bash_candidates)
+            .await
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(windows)]
+fn blocking_git_bash_candidates() -> Vec<String> {
     collect_git_bash(|name| std::env::var_os(name), |path| path.is_file())
+}
+
+fn dedupe_key(text: &str) -> String {
+    #[cfg(windows)]
+    {
+        text.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.to_owned()
+    }
 }
 
 fn collect_git_bash(
@@ -40,9 +62,10 @@ fn collect_git_bash(
             return;
         }
         let text = path.to_string_lossy().into_owned();
+        let key = dedupe_key(&text);
         if !candidates
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&text))
+            .any(|existing| dedupe_key(existing) == key)
         {
             candidates.push(text);
         }
