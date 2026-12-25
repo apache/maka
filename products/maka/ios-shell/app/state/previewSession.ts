@@ -35,12 +35,15 @@ export class PreviewSession<T extends { dispose(): void }> {
     source: string,
     current: () => string | null,
     pending: Promise<File | null>,
-    addCopy?: (file: File) => boolean,
+    addCopy?: (file: File) => boolean | { issue: string },
   ) {
     try {
       const copy = await pending;
       if (this.disposed || current() !== source) return;
-      if (copy && !addCopy?.(copy)) return 'previewFailed';
+      if (copy) {
+        const result = addCopy?.(copy);
+        if (result !== true) return result || 'previewFailed';
+      }
       if (!this.disposed) return null;
     } catch (cause) {
       if (this.disposed) return;

@@ -18,6 +18,7 @@
  */
 
 import { signal, Text } from 'nsh';
+import type { TextStyle } from 'nsh';
 import { tr } from './locale';
 import { formatCompactCount, formatCount } from './numberFormat';
 import { Button, bodyTextStyle, C, quietHoverStyle, radius, textTooltip } from './ui';
@@ -27,7 +28,7 @@ export function TokenCount(props: {
   label?: string;
   prefix?: string;
   format?: (count: string) => string;
-  style?: { fontSize?: number; lineHeight?: number; color?: string };
+  style?: Pick<TextStyle, 'fontSize' | 'lineHeight' | 'fontWeight' | 'color'>;
 }) {
   const exact = signal(false);
   const interactive = () => formatCompactCount(props.value) !== formatCount(props.value);

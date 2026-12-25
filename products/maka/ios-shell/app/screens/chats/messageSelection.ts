@@ -118,16 +118,12 @@ export function createMessageSelection(source: {
       return;
     }
     if (current.pending || !current.picked.size) return;
-    const available: Pick[] = [];
-    for (const key of current.picked.keys()) {
-      const index = positions().get(key);
-      if (index === undefined) continue;
-      const next = candidate(source.turns()[index]);
-      if (next) available.push(next);
-    }
     const picked = retainAvailable(
       current.picked,
-      available,
+      (key) => {
+        const index = positions().get(key);
+        if (index !== undefined) return candidate(source.turns()[index]);
+      },
       (previous, next) =>
         unchanged(previous, next) &&
         (!previous.quotable || next.quotable) &&

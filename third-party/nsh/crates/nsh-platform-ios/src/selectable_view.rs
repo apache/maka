@@ -1167,6 +1167,9 @@ impl AreaResponder {
             return !empty;
         }
         let at = recognizer.locationInView(Some(&area));
+        if !self.is_pointer(recognizer) && crate::system_context_menu::handles_link(&area, at) {
+            return false;
+        }
         if over_input(&area, at) {
             // A press on an input is the input's, to place its caret and
             // take the focus: a pointer press there only clears the area's

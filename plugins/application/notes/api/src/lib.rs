@@ -309,6 +309,8 @@ pub struct PatchInput {
 pub struct MoveInput {
     pub id: String,
     pub target_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -383,6 +385,8 @@ pub struct CreateFolderOutput {
 #[schemars(rename = "NotesDeleteFolderInput")]
 pub struct DeleteFolderInput {
     pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -653,6 +657,11 @@ pub enum WatchEvent {
         from_id: String,
         to_id: String,
         revision: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    FolderDeleted {
+        path: String,
+        deleted_ids: Vec<String>,
     },
     #[serde(rename_all = "camelCase")]
     FolderMoved {
