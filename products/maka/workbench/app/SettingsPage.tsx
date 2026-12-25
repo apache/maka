@@ -33,7 +33,8 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
-import { Checkbox, Input, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';

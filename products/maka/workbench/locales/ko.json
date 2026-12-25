@@ -5029,5 +5029,8 @@
   "Not detected automatically. Enter the path to bash.exe.": "자동으로 감지되지 않았습니다. bash.exe 경로를 입력하세요.",
   "Choose file…": "파일 선택…",
   "This conversation format is not supported or the file is damaged.": "이 대화 형식은 지원되지 않거나 파일이 손상되었습니다.",
-  "This conversation source is currently unavailable.": "현재 이 대화 소스를 사용할 수 없습니다."
+  "This conversation source is currently unavailable.": "현재 이 대화 소스를 사용할 수 없습니다.",
+  "Hold input to dictate": "입력란을 길게 눌러 음성 입력",
+  "Press and hold in any text field to record, then release to insert.": "아무 입력란이나 길게 눌러 녹음한 뒤 손을 떼면 텍스트가 삽입됩니다.",
+  "Release to insert · Esc to cancel": "손을 떼면 삽입 · Esc로 취소"
 }

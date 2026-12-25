@@ -43,7 +43,8 @@ import {
   type ScrollRef,
   type Signal,
 } from 'nsh';
-import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
+import { Menu, MenuItem, MenuSeparator } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { registerQuickToolsShortcutReconciler } from './quickToolsSettingsBus';
 import { createShortcutCoordinator, type ShortcutBindingTarget } from './quickToolsSettingsCore';

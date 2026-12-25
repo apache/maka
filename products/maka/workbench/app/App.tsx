@@ -113,6 +113,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
+import { HoldDictationOverlay } from './holdDictation';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
 import {
@@ -3882,6 +3883,7 @@ function App(
         </Each>
       </HostProvider>
       <Toaster />
+      <HoldDictationOverlay />
       <UpdateCountdownBanner />
       <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>

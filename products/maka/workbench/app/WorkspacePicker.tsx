@@ -41,7 +41,7 @@ import {
   View,
   List,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ListRef, Signal } from 'nsh';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';

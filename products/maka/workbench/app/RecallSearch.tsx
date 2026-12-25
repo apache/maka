@@ -30,7 +30,8 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { Input, Select, Tabs } from 'nsh/base';
+import { Select, Tabs } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
 import type {

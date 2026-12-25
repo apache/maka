@@ -44,7 +44,7 @@ export type DictationTextDraft = {
   prompt: string;
 };
 
-export type LocalPreference = 'enabled' | 'listenOnOpen' | 'microphone';
+export type LocalPreference = 'enabled' | 'listenOnOpen' | 'holdToDictate' | 'microphone';
 export type DictationErrorKind = 'load' | 'save' | null;
 export type TextSaveOutcome = { kind: 'committed' } | { kind: 'conflict' } | { kind: 'rejected' };
 
@@ -424,6 +424,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   const { host, storage, signal, tr, extractMutationValue } = deps;
   const enabled = signal(false);
   const listenOnOpen = signal(true);
+  const holdToDictate = signal(false);
   const microphone = signal('');
   const legacyConnection = signal('');
   const rawStatus = signal<DictationStatus | null>(null);
@@ -471,6 +472,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
     (initialization ??= Promise.all([
       storage.getItem(prefix() + 'listenOnOpen').then((v) => listenOnOpen.set(v !== 'false')),
       storage.getItem(prefix() + 'enabled').then((v) => enabled.set(v === 'true')),
+      storage.getItem(prefix() + 'holdToDictate').then((v) => holdToDictate.set(v === 'true')),
       storage.getItem(prefix() + 'microphone').then((v) => microphone.set(v ?? '')),
       storage
         .getItem(prefix() + 'connection')
@@ -558,6 +560,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
       await storage.setItem(prefix() + field, value);
       if (field === 'enabled') enabled.set(value === 'true');
       else if (field === 'listenOnOpen') listenOnOpen.set(value === 'true');
+      else if (field === 'holdToDictate') holdToDictate.set(value === 'true');
       else microphone.set(value);
       clearError();
       if (field === 'enabled' && value === 'true') {
@@ -730,6 +733,7 @@ export function createDictationPreferences(deps: DictationPreferencesDeps) {
   return {
     enabled,
     listenOnOpen,
+    holdToDictate,
     microphone,
     legacyConnection,
     status,

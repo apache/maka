@@ -18,7 +18,8 @@
  */
 
 import { cleanup, effect, keymap, Scroll, signal, Text, View, type InputRef } from 'nsh';
-import { Input, type TextViewRange } from 'nsh/base';
+import { type TextViewRange } from 'nsh/base';
+import { WorkbenchInput as Input } from '../WorkbenchInput';
 import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
 import type { SelectionAskMode } from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import { tr } from '../locale';

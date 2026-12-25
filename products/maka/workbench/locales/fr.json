@@ -5029,5 +5029,8 @@
   "Not detected automatically. Enter the path to bash.exe.": "Non détecté automatiquement. Saisissez le chemin vers bash.exe.",
   "Choose file…": "Choisir un fichier…",
   "This conversation format is not supported or the file is damaged.": "Ce format de conversation n'est pas pris en charge ou le fichier est endommagé.",
-  "This conversation source is currently unavailable.": "Cette source de conversations est actuellement indisponible."
+  "This conversation source is currently unavailable.": "Cette source de conversations est actuellement indisponible.",
+  "Hold input to dictate": "Maintenir dans un champ pour dicter",
+  "Press and hold in any text field to record, then release to insert.": "Maintenez appuyé dans n'importe quel champ de texte pour enregistrer, puis relâchez pour insérer.",
+  "Release to insert · Esc to cancel": "Relâcher pour insérer · Échap pour annuler"
 }

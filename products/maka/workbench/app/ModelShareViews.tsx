@@ -18,7 +18,7 @@
  */
 
 import { computed, effect, platform, Scroll, signal, Text, untracked, View, type JSX } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';

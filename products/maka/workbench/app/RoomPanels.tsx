@@ -29,7 +29,8 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { Input, Menu, Popover, Tabs } from 'nsh/base';
+import { Menu, Popover, Tabs } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentCreated,
   AgentRoomDeliveryState,

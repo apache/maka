@@ -29,7 +29,8 @@ import {
   untracked,
   View,
 } from 'nsh';
-import { Input, Presence } from 'nsh/base';
+import { Presence } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { draftFieldFocus } from './SettingsPage';
 import {
   C,

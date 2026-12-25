@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, platform, Scroll, signal, Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type {
   AgentFileEntry,
   StageRoute,

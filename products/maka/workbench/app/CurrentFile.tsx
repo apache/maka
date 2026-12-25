@@ -45,11 +45,11 @@ import {
   type EditorRef,
   type EditorSearchResult,
   type EditorSelection,
-  Input,
   MenuItem,
   Popover,
   TextView,
 } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { MarkdownFileEditor } from 'maka/host';
 import { handleTextViewLinkContextMenuSelect, textViewLinkContextMenu } from './LinkContextMenu';

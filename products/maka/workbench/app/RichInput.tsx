@@ -22,6 +22,7 @@ import { cleanup, computed, effect, keymap, signal, Text, untracked, View } from
 import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import { bindHoldDictationTarget } from './holdDictation';
 import { Icon } from './Icon';
 import { C, inputTextStyle, isTouchIdiom } from './ui';
 
@@ -209,6 +210,25 @@ export function RichInput(props: Props) {
     const cap = styleMaxHeight(props.style);
     return cap !== undefined ? Math.min(height(), cap) : height();
   };
+  const hold = bindHoldDictationTarget({
+    readonly: () => props.readonly,
+    composing: () => Boolean(composition() || status()?.composing),
+    scrollable: () => true,
+    selection: () => status()?.selection ?? null,
+    async insertText(text) {
+      const node = native();
+      const state = status();
+      if (!node || !state || props.readonly || state.composing) return false;
+      const sel = state.selection;
+      return node.replaceRange({
+        expectedText: props.value,
+        expectedSelection: sel,
+        start: sel.start,
+        end: sel.end,
+        text,
+      });
+    },
+  });
   return (
     <View
       style={[
@@ -220,7 +240,15 @@ export function RichInput(props: Props) {
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
       onFileDragLeave={props.onFileDragLeave}
-      onLayout={caretMoved}
+      onLayout={(event) => {
+        hold.onLayout(event);
+        caretMoved();
+      }}
+      onTouchStartCapture={hold.onTouchStartCapture}
+      onTouchMoveCapture={hold.onTouchMoveCapture}
+      onTouchEndCapture={hold.onTouchEndCapture}
+      onTouchCancelCapture={hold.onTouchCancelCapture}
+      onKeyDown={(event) => hold.onKeyPress(event.key)}
     >
       <ComposerInput
         ref={(node) => native.set(node)}
@@ -281,6 +309,7 @@ export function RichInput(props: Props) {
           caretMoved();
         }}
         onChange={(event) => {
+          hold.onKeyPress('change');
           valueCount.set(event.count);
           props.onChange?.({ value: event.value });
           caretMoved();
@@ -291,7 +320,10 @@ export function RichInput(props: Props) {
         }}
         onCompositionChange={({ composing }) => composition.set(composing)}
         onSubmit={props.onSubmit}
-        onKey={key}
+        onKey={(event) => {
+          hold.onKeyPress(event.key);
+          key(event);
+        }}
         onPasteFiles={props.onPaste}
         onFocus={() => {
           focused.set(true);
@@ -299,6 +331,7 @@ export function RichInput(props: Props) {
         }}
         onBlur={() => {
           focused.set(false);
+          hold.onBlur();
           props.onBlur?.();
         }}
       />
