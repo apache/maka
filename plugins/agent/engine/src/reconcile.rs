@@ -416,13 +416,7 @@ fn unknown_outcome(
         return None;
     }
     let ended = match &tool.original {
-        Some(_) => matches!(
-            &tool.receipt,
-            Some(Receipt::Recorded {
-                outcome: OperationOutcome::Unknown { .. },
-                cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-            })
-        ),
+        Some(_) => tool.ended_unknown(),
         None => live.ended_unknown.contains(&tool.key),
     };
     ended.then(|| Action::Accept(tool.key.clone(), AcceptedResult::OutcomeUnknown))

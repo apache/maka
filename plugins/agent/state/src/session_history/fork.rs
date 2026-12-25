@@ -163,8 +163,7 @@ fn validate_ranges(
         // completed model item or materialize the source transcript to fork it.
         let view = crate::sql::load(c, range.run, &[], false)?;
         let retired_bridge = view.settled_interrupted_host_calls();
-        // Unknown policy is shared with the catalog, except retired terminal runs whose
-        // physical obligations are settled may fork without losing their catalog flag.
+        // Unknown policy is shared with the catalog.
         let unknown = crate::session_catalog::has_unknown_effects(&view, true);
         if view.terminal.is_none()
             || unknown
@@ -172,9 +171,10 @@ fn validate_ranges(
                 (attempt.closed.is_none() && attempt.interrupted.is_none())
                     || attempt.cleanup != OperationCleanup::Confirmed
             })
-            || view.tools.values().any(|tool| {
-                crate::fold::tool_pending(tool) && !tool.retired_on_terminal(view.terminal.as_ref())
-            })
+            || view
+                .tools
+                .values()
+                .any(|tool| crate::fold::tool_pending(tool) && !view.tool_retired(tool))
             || (!retired_bridge
                 && view
                     .cells

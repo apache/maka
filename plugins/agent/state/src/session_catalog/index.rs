@@ -313,7 +313,7 @@ fn run_flags(view: &RunView) -> (bool, bool, bool) {
 pub(crate) fn has_unknown_effects(view: &RunView, allow_retired_terminal: bool) -> bool {
     view.tools.values().any(|t| {
         !t.outcome_unknown_accepted()
-            && !(allow_retired_terminal && t.retired_on_terminal(view.terminal.as_ref()))
+            && !(allow_retired_terminal && view.tool_retired(t))
             && matches!(
                 &t.receipt,
                 Some(
@@ -333,8 +333,7 @@ pub(crate) fn has_unknown_effects(view: &RunView, allow_retired_terminal: bool) 
                             .tools
                             .get(&crate::fold::tool_key(tool))
                             .is_some_and(|t| {
-                                t.original.as_ref() == Some(reference)
-                                    && t.retired_on_terminal(view.terminal.as_ref())
+                                t.original.as_ref() == Some(reference) && view.tool_retired(t)
                             }))
                 }
                 BlockerKind::ProviderEffectUnknown { attempt, call } => {
@@ -347,7 +346,7 @@ pub(crate) fn has_unknown_effects(view: &RunView, allow_retired_terminal: bool) 
                                     call: call.clone(),
                                 },
                             ))
-                            .is_some_and(|t| t.retired_on_terminal(view.terminal.as_ref())))
+                            .is_some_and(|t| view.tool_retired(t)))
                 }
                 BlockerKind::OriginalAdmissionUnknown { .. } => true,
                 BlockerKind::ExternalTaskUnobservable { .. } => {

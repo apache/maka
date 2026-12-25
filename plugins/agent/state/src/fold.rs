@@ -259,11 +259,6 @@ impl Tool {
                 })
             )
     }
-
-    pub(crate) fn retired_on_terminal(&self, terminal: Option<&Terminal>) -> bool {
-        matches!(terminal, Some(Terminal::Failed | Terminal::Cancelled))
-            && (self.ended_unknown() || self.call.provider_executed)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -488,6 +483,13 @@ impl RunView {
 
     pub(crate) fn tool_unsettled(&self, tool: &Tool) -> bool {
         self.tool_unsettled_except(tool, false)
+    }
+
+    pub(crate) fn tool_retired(&self, tool: &Tool) -> bool {
+        matches!(self.terminal, Some(Terminal::Failed | Terminal::Cancelled))
+            && (tool.ended_unknown()
+                || tool.call.provider_executed
+                || !self.tool_unsettled_except(tool, true))
     }
 
     fn tool_unsettled_except(&self, tool: &Tool, ignore_failed_cell_cleanup: bool) -> bool {
