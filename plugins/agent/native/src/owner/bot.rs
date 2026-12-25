@@ -4636,4 +4636,160 @@ mod prompt_tests {
         );
         assert!(bot.open_choices(session).await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn sweep_expired_choices_batches_in_single_tx_and_handles_multiple_batches() {
+        use crate::contract::{
+            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+        };
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let (_dir, root, bot) = temp_bot_store("s_batch_exp_").await;
+        let session = "s_batch_exp_bot";
+        let writer = root.data_writer().unwrap();
+        let storage = &bot.storage;
+
+        let base_ms = 1_700_000_000_000i64;
+        let hour_ms = 60 * 60 * 1_000i64;
+        let expired_count = choices::BOT_CHOICE_EXPIRY_BATCH_SIZE + 7;
+        let fresh_count = 2usize;
+        let total = expired_count + fresh_count;
+
+        let mut open_items = Vec::with_capacity(total);
+        let mut mutations = Vec::with_capacity(total + 2);
+        for i in 1..=total {
+            let seq = i as u64;
+            let at = if i <= expired_count {
+                base_ms - 30 * hour_ms
+            } else {
+                base_ms - hour_ms
+            };
+            let prompt = BotChoicePrompt {
+                id: format!("c_{seq}"),
+                prompt: format!("Prompt {seq}"),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "ok".into(),
+                    label: "OK".into(),
+                    description: None,
+                }],
+                allow_other: false,
+                resolution: None,
+            };
+            open_items.push(BotOpenChoice {
+                sequence: seq,
+                turn_id: Some(format!("turn-{seq}")),
+                at,
+                choices: prompt.clone(),
+            });
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: total as u64,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        mutations.push(Mutation {
+            key: open_choices_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(OpenChoicesIndex { items: open_items }).unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let (open_rev_before, _) = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap();
+        let (head_rev_before, _) = bot.read::<Head>(&head_key(session)).await.unwrap();
+
+        let swept = bot
+            .sweep_expired_choices_for_session(
+                writer,
+                session,
+                BotChoiceAutoExpire::After24h,
+                base_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(swept, expired_count);
+
+        let (open_rev_after, open_after) = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap();
+        let (head_rev_after, head_after) = bot.read::<Head>(&head_key(session)).await.unwrap();
+        let expected_batches = expired_count.div_ceil(choices::BOT_CHOICE_EXPIRY_BATCH_SIZE) as u64;
+        assert_eq!(
+            open_rev_after,
+            Some(open_rev_before.unwrap() + expected_batches)
+        );
+        assert_eq!(
+            head_rev_after,
+            Some(head_rev_before.unwrap() + expected_batches)
+        );
+        assert_eq!(
+            head_after
+                .unwrap()
+                .choice_resolution
+                .as_ref()
+                .map(|u| u.revision),
+            Some(expired_count as u64)
+        );
+        let remaining_seqs: Vec<u64> = open_after
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.sequence)
+            .collect();
+        assert_eq!(
+            remaining_seqs,
+            vec![(expired_count + 1) as u64, (expired_count + 2) as u64]
+        );
+        let first_expired = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let first_res = first_expired.choices.unwrap().resolution.unwrap();
+        assert_eq!(first_res.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(first_res.note.as_deref(), Some("Expired after 24h"));
+        let last_expired = bot
+            .outbox_message(session, expired_count as u64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            last_expired
+                .choices
+                .unwrap()
+                .resolution
+                .unwrap()
+                .dismissed_by,
+            Some(BotChoiceDismissActor::System)
+        );
+    }
 }
