@@ -403,6 +403,7 @@ export function AttachmentPicker(props: {
   disabled?: boolean;
   textStyle?: StyleProp<TextStyle>;
   borderColor?: string;
+  buttonRadius?: number | null;
   onStatus?(status: unknown): void;
   onPick?(files: PickedBrowserFile[]): void;
 }) {
@@ -443,7 +444,7 @@ export function AttachmentPicker(props: {
           alignSelf: 'flex-start',
           height: 28,
           paddingHorizontal: 10,
-          borderRadius: 8,
+          borderRadius: props.buttonRadius ?? 8,
           borderWidth: props.borderColor ? 1 : 0,
           borderColor: props.borderColor,
           alignItems: 'center',

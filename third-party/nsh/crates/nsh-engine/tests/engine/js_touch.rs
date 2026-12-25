@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use nsh_core::{
     ApproxTextEngine, Command, EventKind, EventMask, EventPayload, GestureValues, MountBatch,
-    MountItem, NodeId, PanActivation, ROOT_ID, Size, TouchEvent, TouchPhase, TouchPoint,
+    MountItem, NodeId, PanActivation, ROOT_ID, Size, SwipeX, TouchEvent, TouchPhase, TouchPoint,
     geometry::px, input::Candidate,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig};
@@ -25,7 +25,7 @@ function App() {
       <View
         testID="scrub"
         style={{ height: 100 }}
-        panActivation={{ activeOffsetX: 10, failOffsetY: 10 }}
+        panActivation={{ activeOffsetX: 10, failOffsetY: 10, swipeX: { min: -144, max: 72, inset: 24 } }}
         onStartShouldSetResponder={() => true}
         onResponderGrant={(e) => {
           note(`grant ${e.locationX}`);
@@ -213,6 +213,11 @@ fn a_js_view_waits_for_its_pan_and_negotiations_get_the_gesture() {
         Some(PanActivation {
             active_offset_x: Some(px(10.0)),
             fail_offset_y: Some(px(10.0)),
+            swipe_x: Some(SwipeX {
+                min: px(-144.0),
+                max: px(72.0),
+                inset: px(24.0)
+            }),
             ..PanActivation::default()
         }),
         "the platform gets the offsets"

@@ -219,6 +219,22 @@ export function createPersonalNotesStore(host: Host) {
     }
   };
 
+  const removeNotes = (ids: readonly string[], folder?: string) => {
+    const removed = new Set(ids);
+    activeVault.forgetPersonal(removed);
+    let tasksChanged = false;
+    for (const id of removed) {
+      bumpContentEpoch(id);
+      contentCache.delete(id);
+      if (taskIndex.remove(id)) tasksChanged = true;
+    }
+    if (tasksChanged) taskIndexVersion.set(taskIndexVersion() + 1);
+    notes.set(notes().filter((note) => !removed.has(note.id)));
+    if (folder) {
+      folders.set(folders().filter((f) => f !== folder && !f.startsWith(folder + '/')));
+    }
+  };
+
   const ensureWatching = () => {
     if (watchStarted) return;
     watchStarted = true;
@@ -231,9 +247,9 @@ export function createPersonalNotesStore(host: Host) {
           if (!event) break;
           let tasksChanged = false;
           if (event.kind === 'deleted') {
-            bumpContentEpoch(event.id);
-            contentCache.delete(event.id);
-            tasksChanged = taskIndex.remove(event.id);
+            removeNotes([event.id]);
+          } else if (event.kind === 'folder_deleted') {
+            removeNotes(event.deletedIds, event.path);
           } else if (event.kind === 'moved') {
             bumpContentEpoch(event.fromId);
             bumpContentEpoch(event.toId);
@@ -425,14 +441,11 @@ export function createPersonalNotesStore(host: Host) {
     return out.path;
   };
 
-  const deleteFolder = async (path: string): Promise<boolean> => {
-    const attempt = await host.mutation('notes', 'deleteFolder', { path });
+  const deleteFolder = async (path: string, recursive: boolean) => {
+    const attempt = await host.mutation('notes', 'deleteFolder', { path, recursive });
     const out = unwrapMutationReply<ServiceMethods['notes']['deleteFolder']['output']>(attempt);
-    if (out?.deleted) {
-      folders.set(folders().filter((f) => f !== path));
-      return true;
-    }
-    return false;
+    if (!out) throw new Error(tr('Unable to delete folder.'));
+    if (folders().includes(path)) await refresh();
   };
 
   const moveFolder = async (
@@ -456,8 +469,8 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
-  const moveNote = async (id: string, targetId: string): Promise<PersonalNote> => {
-    const attempt = await host.mutation('notes', 'moveNote', { id, targetId });
+  const moveNote = async (id: string, targetId: string, title?: string): Promise<PersonalNote> => {
+    const attempt = await host.mutation('notes', 'moveNote', { id, targetId, title });
     const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
     if (!out?.note) throw new Error('Unable to move note on Host.');
     bumpContentEpoch(id);
@@ -493,12 +506,7 @@ export function createPersonalNotesStore(host: Host) {
     const attempt = await host.mutation('notes', 'delete', { id });
     const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
     if (!out) throw new Error('Unable to delete note on Host.');
-    bumpContentEpoch(id);
-    contentCache.delete(id);
-    if (taskIndex.remove(id)) {
-      taskIndexVersion.set(taskIndexVersion() + 1);
-    }
-    notes.set(notes().filter((n) => n.id !== id));
+    removeNotes([id]);
   };
 
   const syncTasks = async (options?: {

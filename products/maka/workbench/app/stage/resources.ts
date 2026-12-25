@@ -168,6 +168,7 @@ export function createResources(
   options: {
     runtime?: UiRuntime<JSX.Element> | null;
     sessions(): readonly string[];
+    onToggle?(open: boolean): void;
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
     hideWorkspaceTools?(sessionId: string): boolean;
@@ -213,7 +214,7 @@ export function createResources(
   });
   let pendingPreview: { sessionId: string } | null = null;
   let alive = true;
-  let root: ViewRef | undefined;
+  const root = signal<ViewRef | undefined>(undefined);
   const focused = signal(false);
   const headers = new Map<string, WorkspaceFocusTarget>();
   let opener: (() => boolean) | undefined;
@@ -1169,6 +1170,7 @@ export function createResources(
       return;
     if (deferSelectionLeave(() => close(target))) return;
     hide();
+    options.onToggle?.(false);
     opener?.();
   };
 
@@ -1215,6 +1217,7 @@ export function createResources(
     if (deferSelectionLeave(() => toggleStage(target))) return;
     if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
+      options.onToggle?.(false);
       opener?.();
       return;
     }
@@ -1225,6 +1228,7 @@ export function createResources(
     }
     opener = headerOpener(target.sessionId);
     reveal();
+    options.onToggle?.(true);
   };
 
   const openFiles = (target: { sessionId: string }) => {
@@ -1637,7 +1641,7 @@ export function createResources(
     openFile,
   });
   effect(() => {
-    const visible = shown();
+    const visible = shown() || root() !== undefined;
     const selected = active();
     const current = tabs();
     untracked(() =>
@@ -1789,9 +1793,12 @@ export function createResources(
           ? externalBasename(path.absolute)
           : tr('Attachment'),
     attach(node: ViewRef) {
-      root = node;
+      root.set(node);
+      cleanup(() => {
+        if (untracked(root) === node) root.set(undefined);
+      });
     },
-    root: () => root,
+    root,
     focused: () => {
       const question = activeSelectionQuestion();
       return focused() || !!question?.editing() || !!question?.hasText();

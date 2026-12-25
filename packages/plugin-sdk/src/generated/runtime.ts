@@ -917,6 +917,7 @@ export type AgentModelsRead =
   | {
       kind: 'start';
       query?: string;
+      limit?: number | null;
     }
   | {
       kind: 'continue';
@@ -6895,6 +6896,7 @@ export interface WebProbe {
 export interface AgentModelsCursor {
   query: string;
   offset: number;
+  limit?: number | null;
 }
 export interface AgentModelChoice {
   hostRootId?: string | null;
@@ -9854,6 +9856,9 @@ export interface ModelPartIdentity {
  * Display preview only; the original input retains complete text and provenance.
  */
 export interface HistoryQuote {
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  sourceSessionId?: string | null;
   text: string;
   label?: string | null;
   truncated: boolean;

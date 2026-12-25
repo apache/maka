@@ -114,6 +114,7 @@ export interface ComposerUploadRow {
   name: string;
   kind: 'reading' | 'uploading' | 'failed' | 'unknown';
   error?: string;
+  permissionDenied?: boolean;
 }
 
 export interface ComposerAttachmentTarget {

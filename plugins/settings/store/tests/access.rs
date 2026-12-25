@@ -194,12 +194,78 @@ async fn racing_finalizers_bind_once_and_owner_snapshot_survives_revocation_and_
 }
 
 #[tokio::test]
+async fn direct_pairing_survives_directory_removal_but_admin_does_not() {
+    let (_temp, _namespaces, store) = setup().await;
+    let grant = "publication";
+    let peer = PeerId::new("paired-control".into()).unwrap();
+    store
+        .grant_host_peer_access(peer.clone(), grant.into())
+        .await
+        .unwrap();
+    let snapshot = || {
+        store.sync_host_peer_access(
+            grant.into(),
+            PeerAccessSync::Snapshot,
+            vec![peer.clone()],
+            Default::default(),
+            vec![],
+        )
+    };
+    for (mode, revoked) in [
+        (PeerAccessSync::Snapshot, vec![]),
+        (PeerAccessSync::Delta, vec![peer.clone()]),
+    ] {
+        snapshot().await.unwrap();
+        store
+            .set_host_admin(peer.clone(), grant.into(), true)
+            .await
+            .unwrap();
+        snapshot().await.unwrap();
+        assert!(
+            store
+                .is_host_admin(peer.clone(), grant.into())
+                .await
+                .unwrap()
+        );
+        let removed = store
+            .sync_host_peer_access(grant.into(), mode, vec![], Default::default(), revoked)
+            .await
+            .unwrap();
+        assert!(removed.is_empty());
+        assert!(
+            store
+                .has_host_peer_access(peer.clone(), grant.into())
+                .await
+                .unwrap()
+        );
+        snapshot().await.unwrap();
+        assert!(
+            !store
+                .is_host_admin(peer.clone(), grant.into())
+                .await
+                .unwrap()
+        );
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() {
     let (temp, namespaces, store) = setup().await;
     let grant = "host-publication";
     let peer = PeerId::new("transport-key".into()).unwrap();
     store
         .grant_host_peer_access(peer.clone(), grant.into())
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .is_host_admin(peer.clone(), grant.into())
+            .await
+            .unwrap()
+    );
+    store
+        .set_host_admin(peer.clone(), grant.into(), true)
         .await
         .unwrap();
     store.close().await.unwrap();
@@ -221,6 +287,18 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
             .await
             .unwrap()
     );
+    assert!(
+        store
+            .is_host_admin(peer.clone(), grant.into())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .is_host_admin(peer.clone(), "different-publication".into())
+            .await
+            .unwrap()
+    );
     let updated = store
         .sync_host_peer_access(
             grant.into(),
@@ -232,6 +310,12 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
         .await
         .unwrap();
     assert_eq!(updated.as_slice(), std::slice::from_ref(&peer));
+    assert!(
+        !store
+            .is_host_admin(peer.clone(), grant.into())
+            .await
+            .unwrap()
+    );
     store.close().await.unwrap();
 
     let store = reopen().await;
@@ -271,7 +355,8 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
             .unwrap()[peer.as_str()],
         maka_config::access::HostDevicePolicy {
             allowed_on_host: false,
-            grant_applied: false
+            grant_applied: false,
+            host_admin: false,
         }
     );
     let other = PeerId::new("other-device-key".into()).unwrap();
@@ -293,7 +378,8 @@ async fn transport_peer_grants_are_durable_and_scoped_to_one_host_publication() 
             .unwrap()[other.as_str()],
         maka_config::access::HostDevicePolicy {
             allowed_on_host: false,
-            grant_applied: false
+            grant_applied: false,
+            host_admin: false,
         }
     );
     assert!(

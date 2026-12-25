@@ -1251,6 +1251,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_subjects_are_rejected_without_echoing_secrets() {
+        let mount = |target| json!({"source": ".", "target": target});
+        let harbor = json!({"kind": "harbor", "agent": "pi",
+            "provider": "deepseek", "modelId": "deepseek-flash"});
+        let maka = json!({"bundleDir": ".", "provider": "deepseek",
+            "modelId": "deepseek-chat", "apiKeyEnv": "EVAL_API_KEY"});
+        let secret = "secret-token";
+        let mount_cases = [
+            (json!([mount("relative")]), "absolute POSIX path"),
+            (json!([mount("/opt/../pi")]), "must be normalized"),
+            (json!([mount("/logs/foo")]), "is reserved"),
+            (
+                json!([mount("/opt/pi"), mount("/opt/pi")]),
+                "duplicate mount target",
+            ),
+        ];
+        let bad_urls = [
+            "https://user:secret-token@example.com/v1",
+            "https://example.com/v1?key=secret-token",
+            "https://example.com/v1#secret-token",
+        ];
+        let mut cases = vec![
+            (
+                &harbor,
+                "env",
+                json!([format!("HTTP_PROXY=http://{secret}@proxy:7890")]),
+                "only host env references",
+            ),
+            (
+                &harbor,
+                "env",
+                json!(["HTTP_PROXY=${ALL_PROXY}"]),
+                "stripped by maka-eval",
+            ),
+            (&harbor, "kind", json!("unsupported"), "unknown variant"),
+            (
+                &harbor,
+                "kwargs",
+                json!({"api_key": secret}),
+                "unknown field",
+            ),
+            (&harbor, "maxTurns", json!(0), "nonzero"),
+            (&maka, "apiKeyEnv", json!(secret), "invalid api-key-env"),
+            (
+                &maka,
+                "apiKeyEnv",
+                json!("ALL_PROXY"),
+                "stripped by maka-eval",
+            ),
+        ];
+        cases.extend(mount_cases.map(|(value, error)| (&harbor, "mounts", value, error)));
+        cases
+            .extend(bad_urls.map(|url| (&harbor, "baseUrl", json!(url), "baseUrl cannot contain")));
+        for (base, key, value, expected) in cases {
+            let mut subject = base.clone();
+            subject[key] = value;
+            let error = SubjectConfig::deserialize_with_default_kind(subject)
+                .map_err(|err| err.to_string())
+                .and_then(|mut subject| validate_subject(&mut subject))
+                .expect_err(key);
+            assert!(!error.contains(secret), "{key} leaked a secret");
+            assert!(error.contains(expected), "{key}: {error}");
+        }
+    }
+
+    #[test]
     fn rfc3339_extracts_harbor_phase_timings() {
         let start = "2026-12-20T19:17:03.418699+08:00";
         for (finish, expected) in [
@@ -1282,26 +1348,33 @@ mod tests {
         let complete = |cost_usd| Complete {
             cost_usd: Some(cost_usd),
         };
-        let free = Some((false, complete(0.0)));
-        let metered = Some((false, complete(0.25)));
-        let unmetered = Some((false, LowerBound));
-        let stopped = Some((true, LowerBound));
+        let free = Ok((false, complete(0.0)));
+        let metered = Ok((false, complete(0.25)));
+        let unmetered = Ok((false, LowerBound));
+        let stopped = Ok((true, LowerBound));
+        let no_evidence = Err("trajectory contains no execution evidence");
+        let not_started = Err("failed before execution started");
+        let non_finite = Err("did not produce a finite numeric reward");
+        let bad_reward = Err("reward_valid=false");
+        let failed_setup = Err("nvm install failed");
+        let rate_limited = Err("trial recorded exception (ApiRateLimitError)");
+        let no_usage = Err("exited non-zero without recording");
         for (agent, exception, started, input, has_trajectory, (reward, valid), expected) in [
             ("nop", None, false, 0, false, &fail, free),
             ("oracle", None, false, 0, false, &fail, free),
-            ("nop", None, false, 0, false, &invalid, None),
+            ("nop", None, false, 0, false, &invalid, bad_reward),
             ("aider", None, true, 0, false, &pass, unmetered),
-            ("pi", None, true, 0, true, &pass, None),
-            ("pi", setup, false, 0, false, &pass, None),
-            ("pi", rate_limit, true, 0, false, &fail, None),
-            ("pi", nonzero, true, 0, false, &fail, None),
-            ("pi", nonzero, false, 100, false, &fail, None),
+            ("pi", None, true, 0, true, &pass, no_evidence),
+            ("pi", setup, false, 0, false, &pass, failed_setup),
+            ("pi", rate_limit, true, 0, false, &fail, rate_limited),
+            ("pi", nonzero, true, 0, false, &fail, no_usage),
+            ("pi", nonzero, false, 100, false, &fail, not_started),
             ("pi", context, true, 0, false, &fail, stopped),
             ("pi", refusal, true, 0, false, &fail, stopped),
             ("pi", None, true, 100, false, &fail, metered),
             ("pi", timeout, true, 100, false, &fail, stopped),
-            ("pi", timeout, false, 0, false, &pass, None),
-            ("pi", timeout, true, 0, false, &nan, None),
+            ("pi", timeout, false, 0, false, &pass, not_started),
+            ("pi", timeout, true, 0, false, &nan, non_finite),
         ] {
             let trial = json!({
                 "exception_info": exception.map(|kind| json!({"exception_type": kind,
@@ -1321,10 +1394,12 @@ mod tests {
                 .and_then(|grade| classify_harbor_native(agent, grade, has_trajectory, evidence));
             let actual = match outcome {
                 Err(error) => {
-                    if exception == setup {
-                        assert!(error.contains("nvm install failed"), "{error}");
-                    }
-                    None
+                    let fragment = expected.expect_err(&error);
+                    assert!(
+                        error.contains(fragment),
+                        "expected {fragment:?}, got {error}"
+                    );
+                    continue;
                 }
                 Ok(TrialOutcome::Scored {
                     guest,
@@ -1337,7 +1412,7 @@ mod tests {
                     assert_eq!(Some(score), reward.as_f64());
                     assert_eq!(models.input.known, input);
                     assert_eq!((models.calls, tool_scope), (0, None));
-                    Some((matches!(guest, SubjectStopped { .. }), metering))
+                    Ok((matches!(guest, SubjectStopped { .. }), metering))
                 }
                 Ok(other) => panic!("{trial}: {other:?}"),
             };
@@ -1352,14 +1427,51 @@ mod tests {
             let grade = grade_harbor_native(ExitStatus::default(), &trial).unwrap();
             classify_harbor_native("pi", grade, true, evidence)
         };
-        let mut failed = ParsedAtif {
-            steps_observed: 1,
-            has_tool_evidence: true,
-            ..ParsedAtif::default()
+        let trajectory = tempfile::NamedTempFile::new().unwrap();
+        let parse = |steps: Value| {
+            let wire = json!({"steps": steps});
+            std::fs::write(trajectory.path(), wire.to_string()).unwrap();
+            crate::atif::parse_artifacts(Some(trajectory.path()), None, None, None).unwrap()
         };
-        failed.models.calls = 1;
-        failed.models.error = 1;
-        assert!(settle(failed).is_err());
+        let failed_step = json!({"source": "agent", "extra": {"stop_reason": "error"}});
+        let failed = parse(json!([failed_step]));
+        assert_eq!(
+            (
+                failed.models.calls,
+                failed.models.error,
+                failed.models.success
+            ),
+            (1, 1, 0)
+        );
+        assert!(!failed.has_execution_evidence);
+        assert_eq!(
+            settle(failed).unwrap_err(),
+            "harbor trajectory contains no execution evidence"
+        );
+
+        let mut with_tool = failed_step;
+        with_tool["tool_calls"] = json!([{"tool_call_id": "run", "function_name": "bash"}]);
+        let observed = parse(json!([
+            {
+                "source": "agent",
+                "model_name": "deepseek/deepseek-flash",
+                "metrics": {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 0}
+            },
+            with_tool
+        ]));
+        assert!(observed.has_execution_evidence);
+        assert!(matches!(
+            settle(observed).unwrap(),
+            TrialOutcome::Scored { metering: Metering::LowerBound, models, tools, .. }
+                if models.calls == 2
+                    && models.success == 1
+                    && models.error == 1
+                    && models.input.known == 100
+                    && models.output.known == 20
+                    && models.input.missing == 1
+                    && models.output.missing == 1
+                    && tools.unknown == 1
+        ));
 
         let evidence = |models| ParsedAtif {
             steps_observed: 1,

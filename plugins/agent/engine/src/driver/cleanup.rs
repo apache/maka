@@ -22,6 +22,27 @@ use maka_agent_state::DriverPurpose;
 use maka_plugin_core::operation::OperationCleanup;
 
 impl Engine {
+    pub async fn settle_publication(
+        &self,
+        publication: &PendingPublication,
+        result: Result<PublicationResolution, StoreError>,
+    ) -> Result<PublicationResolution, RunError> {
+        super::witness::settle_result(&self.store, publication, result).await
+    }
+
+    pub async fn settle_pending(
+        &self,
+        publication: &PendingPublication,
+    ) -> Result<PublicationResolution, RunError> {
+        super::witness::settle_uncertain(&self.store, publication).await
+    }
+
+    pub async fn settle_reconciliation(
+        &self,
+        publication: &PendingPublication,
+    ) -> Result<PublicationResolution, RunError> {
+        super::witness::settle_reconcile(&self.store, publication).await
+    }
     pub async fn drive_model_cleanup(
         &self,
         claim: DriverClaim,
@@ -94,9 +115,11 @@ impl Engine {
         if !facts.is_empty() {
             match self.publish(Some(claim), &view, facts, vec![], at).await {
                 Ok(_) => {}
-                Err(RunError::PublicationUncertain { publication, .. }) => {
-                    let result = publication.reconcile(&self.store).await;
-                    super::witness::settle_result(&self.store, &publication, result).await?;
+                Err(RunError::PublicationUncertain {
+                    publication,
+                    source,
+                }) => {
+                    super::witness::settle_result(&self.store, &publication, Err(source)).await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -177,10 +200,13 @@ impl Engine {
             };
             match self.publish(Some(&claim), &view, facts, contents, at).await {
                 Ok(_) => {}
-                Err(RunError::PublicationUncertain { publication, .. }) => {
-                    let result = publication.reconcile(&self.store).await;
+                Err(RunError::PublicationUncertain {
+                    publication,
+                    source,
+                }) => {
                     if matches!(
-                        super::witness::settle_result(&self.store, &publication, result).await?,
+                        super::witness::settle_result(&self.store, &publication, Err(source))
+                            .await?,
                         PublicationResolution::NotCommitted
                     ) {
                         return Ok(DriverExit::Retired { run: view.run });
@@ -266,11 +292,17 @@ impl Engine {
                                 Ok(_) => return Ok(DriverExit::Waiting { run, due_at: None }),
                                 Err(error) => {
                                     tracing::error!(%run, %error, "Original cleanup proof publication remains unresolved");
-                                    tokio::select! {
+                                    if matches!(error, RunError::PublicationUncertain { .. }) {
+                                        return Err(error);
+                                    }
+                                    let stopped = tokio::select! {
                                         biased;
-                                        () = cancellation.cancelled() => return Ok(DriverExit::Retired { run }),
-                                        () = retirement.cancelled() => return Ok(DriverExit::Retired { run }),
-                                        changed = notices.changed() => { changed.map_err(|_| StoreError::ConnectionClosed)?; }
+                                        () = cancellation.cancelled() => true,
+                                        () = retirement.cancelled() => true,
+                                        changed = notices.changed() => { changed.map_err(|_| StoreError::ConnectionClosed)?; false }
+                                    };
+                                    if stopped {
+                                        return Ok(DriverExit::Retired { run });
                                     }
                                 }
                             }
@@ -335,7 +367,7 @@ impl Engine {
             };
             loop {
                 notices.borrow_and_update();
-                match publication.reconcile(&self.store).await {
+                match self.settle_reconciliation(&publication).await {
                     Ok(PublicationResolution::Committed(_)) => {
                         return Ok(DriverExit::Waiting {
                             run,
@@ -345,10 +377,16 @@ impl Engine {
                     Ok(PublicationResolution::NotCommitted) => break,
                     Err(error) => {
                         tracing::error!(%run, %error, "Original cleanup defer publication remains unresolved");
-                        tokio::select! {
+                        if matches!(error, RunError::PublicationUncertain { .. }) {
+                            return Err(error);
+                        }
+                        let stopped = tokio::select! {
                             biased;
-                            () = retirement.cancelled() => return Ok(DriverExit::Retired { run }),
-                            changed = notices.changed() => { changed.map_err(|_| StoreError::ConnectionClosed)?; }
+                            () = retirement.cancelled() => true,
+                            changed = notices.changed() => { changed.map_err(|_| StoreError::ConnectionClosed)?; false }
+                        };
+                        if stopped {
+                            return Ok(DriverExit::Retired { run });
                         }
                     }
                 }

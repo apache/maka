@@ -69,6 +69,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { revealFromLauncher } from './systemPermissionsCore';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
@@ -88,13 +89,17 @@ import {
   createTopChromeSidebar,
   inlineTitleBar,
   ownTitleBar,
+  panelTopInset,
   routeRootCreation,
+  sidebarIconSize,
+  sidebarRowHeight,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   sidebarShortcut,
   windowDrag,
   windowTitle,
 } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -125,17 +130,18 @@ import {
   C,
   controlHoverStyle,
   controlStyle,
-  ink,
   lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   radius,
-  raisedControlStyle,
+  sidebarLabelStyle,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
-  controlDisabledStyle,
   fontWeights,
+  isTouchIdiom,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
@@ -1635,7 +1641,7 @@ function App(
       if (leavingPanes && panes().some((pane) => pane?.hasUnsavedDraft?.())) return false;
       if (!current()) return false;
       if (changesRoot) {
-        closePreview();
+        preview()?.hide?.();
         batch(() => {
           sides.set([]);
           sideCard.set(null);
@@ -2424,7 +2430,10 @@ function App(
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
-      shell.openSettings(undefined, 'system-permissions');
+      void revealFromLauncher({ opened: launcherOpened, close: closeLauncher }, () => {
+        shell.openSettings(undefined, 'system-permissions');
+        mainWindow?.focus();
+      });
     }),
   );
   cleanup(
@@ -2560,52 +2569,30 @@ function App(
     );
   };
   const modeSwitch = () => (
-    <View
-      role="tablist"
-      accessibilityLabel={tr('Workspace mode')}
-      style={{
-        flexDirection: 'row',
-        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-        padding: 2,
-        gap: 2,
-        borderRadius: radius(8),
-      }}
-    >
+    <ViewSegmentGroup accessibilityLabel={tr('Workspace mode')}>
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
         {(mode) => (
-          <Button
-            role="tab"
-            accessibilityLabel={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
+          <ViewSegment
+            label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
             selected={workspaceMode() === mode()}
             disabled={blocked()}
             onPress={() => void switchWorkspace(mode())}
             style={{
               flex: 1,
-              height: 28,
+              height: isTouchIdiom() ? 32 : 26,
+              paddingHorizontal: 0,
               alignItems: 'center',
-              justifyContent: 'center',
-              ...(workspaceMode() === mode()
-                ? raisedControlStyle()
-                : { backgroundColor: 'transparent' }),
-              borderRadius: radius(6),
             }}
-            surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Text
-              style={{
-                ...menuDetailTextStyle,
-                fontWeight: fontWeights.medium,
-                color: workspaceMode() === mode() ? C.text : C.secondary,
-              }}
-            >
-              {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            </Text>
-          </Button>
+            textStyle={{
+              fontSize: 13,
+              lineHeight: 16,
+              fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
+              ...(platform.idiom === 'terminal' ? {} : { transform: [{ translateY: -0.5 }] }),
+            }}
+          />
         )}
       </Each>
-    </View>
+    </ViewSegmentGroup>
   );
 
   function openBeside(id: string) {
@@ -3516,9 +3503,17 @@ function App(
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      paddingHorizontal: 12,
+                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 16,
                       paddingTop:
-                        topChromeBar || (!topChromeBar && showSettingsComputerSwitcher()) ? 8 : 12,
+                        platform.idiom === 'terminal'
+                          ? 0
+                          : topChromeBar
+                            ? 0
+                            : showSettingsComputerSwitcher()
+                              ? 8
+                              : inlineTitleBar
+                                ? TITLE_BAR_HEIGHT
+                                : panelTopInset(),
                     }}
                   >
                     <Button
@@ -3527,17 +3522,27 @@ function App(
                       onPress={closeSettings}
                       style={{
                         ...controlStyle(),
+                        ...(platform.idiom === 'terminal'
+                          ? {
+                              minHeight: 16,
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: 0,
+                            }
+                          : {
+                              minHeight: sidebarRowHeight(),
+                              height: sidebarRowHeight(),
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: radius(CONTROL_RADIUS),
+                            }),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 8,
-                        paddingHorizontal: 8,
-                        paddingVertical: 6,
-                        borderRadius: radius(8),
                       }}
-                      focusStyle={quietFocusStyle()}
                     >
-                      <Icon name="back" color={C.secondary} />
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+                      <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
                         {tr('Back to app')}
                       </Text>
                     </Button>
@@ -3624,6 +3629,7 @@ function App(
                       opened: settingsOpened,
                       navigation: settingsNavigation,
                       close: closeSettings,
+                      sidebarWidth,
                       topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
                       isLocalTarget: () => ownerScope === 'local',
                       attach: (handle) => {

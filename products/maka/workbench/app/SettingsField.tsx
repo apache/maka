@@ -63,9 +63,12 @@ export const settingsFieldInputStyle = (disabled?: boolean) => ({
   backgroundColor: C.background,
   color: disabled ? C.muted : C.text,
   placeholderColor: C.muted,
-  paddingHorizontal: 12,
-  paddingVertical: 4,
+  paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
+  paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
   ...inputTextStyle,
+  ...(platform.idiom === 'terminal' || platform.idiom === 'phone' || platform.idiom === 'pad'
+    ? {}
+    : { fontSize: fontSizes.secondary, lineHeight: 18 }),
   ...controlShadow(),
 });
 
@@ -153,7 +156,11 @@ export function SettingsField(
           style={{
             ...settingsFieldInputStyle(props.disabled),
             ...(props.error ? { borderColor: C.danger } : {}),
-            height: 32,
+            height: terminal
+              ? 16
+              : platform.idiom === 'phone' || platform.idiom === 'pad'
+                ? 36
+                : 28,
             ...(terminal
               ? {}
               : { transition: `border-color ${motion.indicatorIn}ms ${motion.easeOut}` }),

@@ -30,7 +30,7 @@ import {
   windowSize,
 } from 'nsh';
 import { TextView } from 'nsh/base';
-import { PANEL_INSET, TOASTER_TOP } from './chrome';
+import { PANEL_INSET, toasterTop } from './chrome';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
@@ -98,7 +98,7 @@ function WhatsNewReminderCard(props: {
     const layout = computeWhatsNewTopRightLayout({
       windowWidth: size.width,
       windowHeight: size.height,
-      topOffset: TOASTER_TOP,
+      topOffset: toasterTop(),
       rightInset: PANEL_INSET + 16,
       safeTop: insets.top,
       safeRight: insets.right,

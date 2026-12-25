@@ -366,14 +366,10 @@ pub async fn serve_front() -> io::Result<()> {
         for arg in launch.args {
             cmd.arg(arg);
         }
-        #[cfg(windows)]
-        cmd.env(
-            agy::DISABLE_AUTO_UPDATE_ENV.0,
-            agy::DISABLE_AUTO_UPDATE_ENV.1,
-        );
         for (key, value) in launch.env {
             cmd.env(key, value);
         }
+        cmd.env(agy::DISABLE_AUTO_UPDATE_ENV, "true");
         for key in ["TMPDIR", "TMP", "TEMP"] {
             cmd.env(key, temp.path());
         }

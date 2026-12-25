@@ -77,9 +77,10 @@ function WorkbenchSurface() {
   const plugins = createPlugins();
   const account = webHostRuntime.whoami()!;
   const ready = signal(false);
-  void sidebarPreferences.layout
-    .load(JSON.stringify([account.serverUrl, account.peerId ?? account.role]))
-    .then(() => ready.set(true));
+  const key = JSON.stringify([account.serverUrl, account.peerId ?? account.role]);
+  void Promise.all([sidebarPreferences.layout.load(key), sidebarPreferences.stage.load(key)]).then(
+    () => ready.set(true),
+  );
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
       <PluginInstances plugins={plugins} />

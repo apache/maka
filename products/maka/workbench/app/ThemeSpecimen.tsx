@@ -20,7 +20,7 @@
 import { Text, View } from 'nsh';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-import { darkBackground, lookChoice, type Look } from './look';
+import { controlWellRadius, darkBackground, lookChoice, type Look } from './look';
 import {
   codeTextStyle,
   fontSizes,
@@ -39,7 +39,10 @@ import {
  * every color but the warning and every part of the shape. */
 export function Specimen(props: { look(): Look | null; dark?: boolean }) {
   const C = lookColors(props.look, props.dark);
-  const { radius, lineWidth, letterSpacing, controlShadow } = lookShape(props.look, props.dark);
+  const { radius, lineWidth, letterSpacing, controlShadow, raisedShadow } = lookShape(
+    props.look,
+    props.dark,
+  );
   const { sheetElevation } = lookDepth(props.look, props.dark);
   const sampleTextStyle = () => ({
     ...secondaryTextStyle,
@@ -58,10 +61,10 @@ export function Specimen(props: { look(): Look | null; dark?: boolean }) {
           paddingHorizontal: 12,
           paddingVertical: 8,
           borderRadius: radius(12),
-          backgroundColor: C.sheet,
+          backgroundColor: C.surface,
           borderWidth: lineWidth(),
           borderColor: C.lineSoft,
-          ...sheetElevation(),
+          ...raisedShadow(),
         }}
       >
         {line(tr('Can you check this function?'), C.text)}
@@ -124,18 +127,23 @@ const alphaHex = (alpha: number) =>
  * the composer with a menu open over it, then a switch and a focused button. */
 export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
   const C = lookColors(props.look, props.dark);
-  const { radius, lineWidth, letterSpacing, controlShadow } = lookShape(props.look, props.dark);
-  const { sheetElevation, floatingElevation, raisedControlStyle, fieldHighlight } = lookDepth(
+  const { radius, lineWidth, letterSpacing, controlShadow, raisedShadow } = lookShape(
     props.look,
     props.dark,
   );
+  const {
+    sheetElevation,
+    floatingElevation,
+    raisedControlStyle,
+    segmentedThumbStyle,
+    sidebarSelectedRowStyle,
+  } = lookDepth(props.look, props.dark);
   const high = () => {
     const value = props.look();
     return !!value && lookChoice(value, 'contrast') === 'high';
   };
   const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
   const layer = (state: State) => ink(stateAlphaOf(state, darkBackground(C.panel), high()));
-  const heavyLines = () => lineWidth() > 1 || high();
   const font = () => ({
     fontFamily: props.look()?.cssVars.theme['font-sans'] ?? 'system-ui',
     letterSpacing: letterSpacing(),
@@ -206,7 +214,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
             style={{
               flexDirection: 'row',
               padding: 2,
-              borderRadius: radius(PILL),
+              borderRadius: controlWellRadius(radius(PILL), 2),
               backgroundColor: layer('hover'),
             }}
           >
@@ -216,7 +224,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
                 alignItems: 'center',
                 paddingVertical: 2,
                 borderRadius: radius(PILL),
-                ...raisedControlStyle(),
+                ...segmentedThumbStyle(),
               }}
             >
               {label(tr('Chat'), C.text)}
@@ -242,10 +250,7 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
           <View style={{ paddingHorizontal: 8, paddingTop: 6 }}>
             {label(tr('Today'), C.muted, { fontSize: fontSizes.caption })}
           </View>
-          {row(tr('Can you check this function?'), {
-            backgroundColor: layer('selected'),
-            boxShadow: `inset 0 0 0 1px ${high() ? C.line : ink(darkBackground(C.panel) ? 0.06 : 0.055)}`,
-          })}
+          {row(tr('Can you check this function?'), sidebarSelectedRowStyle())}
           {row(tr('Weekly report'), { backgroundColor: layer('quiet') })}
           {row(tr('Trip plan'), {})}
         </View>
@@ -270,10 +275,10 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
               paddingHorizontal: 10,
               paddingVertical: 5,
               borderRadius: radius(12),
-              backgroundColor: C.sheet,
+              backgroundColor: C.surface,
               borderWidth: lineWidth(),
               borderColor: C.lineSoft,
-              ...sheetElevation(),
+              ...raisedShadow(),
             }}
           >
             {label(tr('Can you check this function?'), C.text)}
@@ -309,56 +314,44 @@ export function MiniWindow(props: { look(): Look | null; dark?: boolean }) {
           <View style={{ flexGrow: 1 }} />
           <View
             style={{
-              borderRadius: radius(14) + 4,
-              padding: 4 - lineWidth(),
+              gap: 8,
+              padding: 8,
+              borderRadius: radius(14),
+              backgroundColor: C.sheet,
               borderWidth: lineWidth(),
-              borderColor: C.lineSoft,
-              backgroundColor: C.chrome,
+              borderColor: C.line,
               ...sheetElevation(),
             }}
           >
-            <View
-              style={{
-                gap: 8,
-                padding: 8,
-                borderRadius: radius(14),
-                backgroundColor: C.sheet,
-                ...(heavyLines()
-                  ? { borderWidth: 1, borderColor: 'transparent' }
-                  : { borderWidth: lineWidth(), borderColor: C.lineSoft }),
-                ...(fieldHighlight() ? { boxShadow: `inset 0 1px 0 ${fieldHighlight()}` } : {}),
-              }}
-            >
-              {label(tr('Write a reply…'), C.muted)}
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Icon name="plus" size={12} color={C.secondary} />
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    gap: 3,
-                    paddingHorizontal: 6,
-                    paddingVertical: 2,
-                    borderRadius: radius(PILL),
-                    backgroundColor: layer('press'),
-                  }}
-                >
-                  {label(tr('Model'), C.text)}
-                  <Icon name="down" size={10} color={C.secondary} />
-                </View>
-                <View style={{ flexGrow: 1 }} />
-                <View
-                  style={{
-                    width: 22,
-                    height: 22,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    borderRadius: radius(PILL),
-                    backgroundColor: C.action,
-                  }}
-                >
-                  <Icon name="send" size={12} color={C.onAction} />
-                </View>
+            {label(tr('Write a reply…'), C.muted)}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Icon name="plus" size={12} color={C.secondary} />
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 3,
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: radius(PILL),
+                  backgroundColor: layer('press'),
+                }}
+              >
+                {label(tr('Model'), C.text)}
+                <Icon name="down" size={10} color={C.secondary} />
+              </View>
+              <View style={{ flexGrow: 1 }} />
+              <View
+                style={{
+                  width: 22,
+                  height: 22,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: radius(PILL),
+                  backgroundColor: C.action,
+                }}
+              >
+                <Icon name="send" size={12} color={C.onAction} />
               </View>
             </View>
           </View>
