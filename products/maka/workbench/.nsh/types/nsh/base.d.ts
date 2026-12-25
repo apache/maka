@@ -3776,8 +3776,12 @@ export interface CommandProps extends Omit<ComponentHostProps, "ref" | "accessib
 export declare const Command: ((props: CommandProps) => JSX.Element);
 
 export interface ContextMenuProps extends ComponentHostProps {
-  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. Supply one Open item; both it and the preview press the original link. */
+  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. The preview and the `open` item press the link; other items emit `onLinkSelect`. */
   openTextLink?: boolean;
+  /** iOS: replace `items` for HTTP(S) text links. */
+  webLinkItems?: (MenuButtonItem)[];
+  /** iOS: replace `items` for relative text links. */
+  relativeLinkItems?: (MenuButtonItem)[];
   /** Open (controlled): the app owns the value and changes it in `onOpenChange`. Without it the menu keeps its own state. Set true by the app itself (a key of its own, a list with the focus asking for its row's menu), it opens as from the keyboard: below the trigger with the keyboard focus on its first enabled item. */
   open?: boolean | null;
   /** No menu: the secondary button and held fingers do nothing. */
@@ -3844,6 +3848,8 @@ export interface ContextMenuProps extends ComponentHostProps {
   onPosition?: (event: { placement: Placement; bounds: Bounds; available: Size }) => void;
   /** iOS only: the user chose the item of this `id` in the system's menu (`items`); the menu has closed. Not sent on the other platforms, whose drawn menu reports through its items' `onSelect`. */
   onSelect?: (event: { id: string }) => void;
+  /** iOS: a text link action other than `open`, after dismissal. */
+  onLinkSelect?: (event: { id: string; url: string }) => void;
   /** iOS only: the user pressed the system's preview (`preview`); the menu has closed. Not sent on the other platforms. */
   onPreviewPress?: () => void;
   /** iOS: the system requested the custom preview for this opening. */
