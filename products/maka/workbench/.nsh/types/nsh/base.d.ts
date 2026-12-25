@@ -2581,6 +2581,8 @@ export interface TextViewCodeActionEvent {
   id: string;
   /** The code block. */
   code: TextViewCodeBlock;
+  /** The presenting block's shared element key when codeBlockZoom is enabled. */
+  zoomSource?: string | null;
 }
 
 /** A block of code. */
@@ -3774,6 +3776,8 @@ export interface CommandProps extends Omit<ComponentHostProps, "ref" | "accessib
 export declare const Command: ((props: CommandProps) => JSX.Element);
 
 export interface ContextMenuProps extends ComponentHostProps {
+  /** iOS: target only inline text links under the finger. Shows the web origin (otherwise the menu title), never loading the destination. Supply one Open item; both it and the preview press the original link. */
+  openTextLink?: boolean;
   /** Open (controlled): the app owns the value and changes it in `onOpenChange`. Without it the menu keeps its own state. Set true by the app itself (a key of its own, a list with the focus asking for its row's menu), it opens as from the keyboard: below the trigger with the keyboard focus on its first enabled item. */
   open?: boolean | null;
   /** No menu: the secondary button and held fingers do nothing. */
@@ -3822,8 +3826,10 @@ export interface ContextMenuProps extends ComponentHostProps {
   items?: (MenuButtonItem)[];
   /** iOS and Android: the system's menu's title, above its items (`items`); none when unset. Not used on the other platforms. */
   title?: string | null;
-  /** iOS only, with `items`: what the system lifts beside the menu in place of the trigger (a message's or a document's content, a conversation's last lines). Made when a finger goes down on the trigger and laid out at its own size out of sight, then shown as a picture of how it looked when the menu opened; gone once the menu closed. A press on it closes the menu and reports `onPreviewPress`. Without it, or when it is not laid out yet, the trigger lifts. Not used on the other platforms, nor for the secondary click's compact menu, which has no preview. */
+  /** iOS only, with `items`: what the system lifts beside the menu in place of the trigger (a message's or a document's content, a conversation's last lines). Made when a finger goes down on the trigger and laid out at its own size out of sight, then shown as a picture of how it looked when the menu opened; gone once the menu closed. Change `previewRevision` after changing its content to refresh the picture while it is shown. A press reports `onPreviewPress`. Without it, or when it is not laid out yet, the trigger lifts. Not used on the other platforms, nor for the secondary click's compact menu, which has no preview. */
   preview?: JSX.Element;
+  /** iOS: change after the preview's content changes to refresh its picture. `onPreviewShow` is sent when the system requests the preview; `onPreviewHide` is sent when that opening ends. */
+  previewRevision?: number | null;
   /** The items, made on each opening. */
   children?: JSX.Element;
   /** It opened or closed (a secondary click or a held finger, a press outside or on the backdrop, Escape or back, an item chosen), with why: set `open` to follow it. */
@@ -3840,6 +3846,10 @@ export interface ContextMenuProps extends ComponentHostProps {
   onSelect?: (event: { id: string }) => void;
   /** iOS only: the user pressed the system's preview (`preview`); the menu has closed. Not sent on the other platforms. */
   onPreviewPress?: () => void;
+  /** iOS: the system requested the custom preview for this opening. */
+  onPreviewShow?: () => void;
+  /** iOS: the custom preview is no longer shown. */
+  onPreviewHide?: () => void;
 }
 
 /** A menu about its trigger: the secondary button (a right click, a two-finger click) opens it where the pointer is on the desktops; a finger held on the trigger opens it on touch screens, as a popup where the finger is on a tablet in a regular width or a foldable iPhone's inner screen, as a sheet at the bottom of the screen on phones and on a tablet in a compact width (`Menu`'s presentations). While it is open, a secondary click outside it, on the trigger or elsewhere, only closes it: it opens no other menu, the app's or the platform's (with `closeOnPressOutside` false it opens that menu, and another `ContextMenu`'s or this one's again at the pointer in place of this one). Shift+F10 or the Menu key on the focused trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open it below the trigger with the keyboard focus on its first enabled item, as WAI-ARIA has it, and closing it gives the focus back to the trigger. So does an opening by the app (`open` set true with no request from the trigger). Opened by the pointer with no item focused, Down or Home focus the first enabled item and Up or End the last, as `Menu`'s keys do. Its items are those of `Menu`, and so is how it closes and how it is styled. Given `items`, iOS shows the system's context menu instead (`UIContextMenuInteraction`, on the native component `CONTEXT_MENU_COMPONENT`): a held finger lifts the trigger over the blurred screen and shows the items below it, a secondary click (an iPad's pointer, Mac Catalyst) shows them at the pointer, all answered natively without waiting for JS. It reports `onOpenChange`, `onOpen`, `onSelect({ id })`, `onCancel` and `onClose` as the drawn menu does; the app cannot open it (`open` set true shows nothing), and `open` set false closes it. Android shows the system's popup menu instead, on the same component: a held finger (as for the drawn menu) opens it below the trigger, lined up with its end, or below the held point when the trigger's bottom is out of sight, with the system's long-press haptic. It reports the same events, and the app can open it there (`open` set true: below the trigger). */
@@ -5941,6 +5951,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   codeBlockScrollbar?: boolean;
   /** Whether code blocks name their language where the view shows it: in a terminal, a label above the code (default true). Off where the app names the language itself, around the view (a header of its own over a view that shows only the code); the code is highlighted by its language either way. */
   codeBlockLanguageLabel?: boolean;
+  /** Give each built-in code block a shared element key for its action's zoom transition. */
+  codeBlockZoom?: boolean;
   /** Whether tables show the scroll indicator of their horizontal scroll view (default true). */
   tableScrollbar?: boolean;
   /** Shown inline at the end of the last block (a streaming reply's caret). */

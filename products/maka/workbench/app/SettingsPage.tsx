@@ -32,11 +32,13 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import type { InputRef, ScrollRef, ViewRef } from 'nsh';
+import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
 import { Checkbox, Input, Select, Switch, Tab, Tabs } from 'nsh/base';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
+import { sidebarIconSize, sidebarRowHeight } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import { tr } from './locale';
 
 import {
@@ -47,11 +49,13 @@ import {
   controlDisabledStyle,
   controlFocusStyle,
   controlStyle,
+  controlWellRadius,
   dropdownMotionProps,
   filledActiveStyle,
   filledHoverStyle,
   floatingStyle,
   focusRingColor,
+  highContrast,
   inputBorderRadius,
   inputTextStyle,
   ink,
@@ -69,26 +73,30 @@ import {
   quietHoverStyle,
   radius,
   raisedShadow,
+  segmentedThumbStyle,
   controlShadow,
   SearchClearButton,
-  sheetStyle,
   stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
   sectionHeaderTextStyle,
+  ViewSegmentGroup,
+  ViewSegment,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
 const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
 /** The page's side margin; groups start here. */
 export const settingsGutter = terminal ? 0 : 24;
-/** Where text starts inside a group; the title, section names and notes align to it. */
-export const settingsInset = terminal ? 0 : 12;
-/** Maximum width of a settings card on desktop; 680 + 24px gutters = 728px column. */
-export const settingsContentWidth = 680;
+/** Where text starts inside a group; rows and dividers align to it. */
+export const settingsInset = terminal ? 0 : 16;
+/** Alignment offset shared by page titles, section headers, lede, and notes above/below cards. */
+export const settingsHeaderInset = terminal ? 0 : 4;
+/** Maximum width of a settings card on desktop; 740 + 24px gutters = 788px column. */
+export const settingsContentWidth = 740;
 export const settingsColumnWidth = settingsContentWidth + 2 * 24;
-/** Wide two-column layout (e.g. ThemeEditor beside preview): 24 + 680 + 32 + 440 + 24. */
+/** Wide two-column layout (e.g. ThemeEditor beside preview): 24 + 740 + 32 + 380 + 24. */
 export const settingsWideColumnWidth = 1200;
 /** Centered reading column used by settings content, headers, callouts, and footers. */
 export const settingsColumnStyle = (wide = false) =>
@@ -114,15 +122,15 @@ export function useSettingsWide() {
 }
 const inset = settingsInset;
 const rowBoxStyle = {
-  minHeight: terminal ? 16 : 44,
+  minHeight: terminal ? 16 : 46,
   paddingHorizontal: inset,
-  paddingVertical: terminal ? 0 : 8,
+  paddingVertical: terminal ? 0 : 10,
 } as const;
 const rowStyle = {
   ...rowBoxStyle,
   flexDirection: 'row',
   alignItems: 'center',
-  gap: 12,
+  gap: 16,
 } as const;
 const belowRowStyle = {
   ...rowBoxStyle,
@@ -130,11 +138,44 @@ const belowRowStyle = {
   alignItems: 'stretch',
   justifyContent: 'center',
 } as const;
-const labelStyle = { fontSize: fontSizes.body, lineHeight: terminal ? 16 : 20 };
+const labelStyle = { fontSize: fontSizes.secondary, lineHeight: terminal ? 16 : 19 };
+const descriptionStyle = terminal
+  ? { fontSize: fontSizes.secondary, lineHeight: 16 }
+  : menuDetailTextStyle;
+const controlLabelStyle: TextStyle = terminal
+  ? { fontSize: fontSizes.secondary }
+  : {
+      fontSize: fontSizes.secondary,
+      lineHeight: 18,
+      transform: [{ translateY: -0.5 }],
+    };
 const textGap = terminal ? 0 : 2;
-export const cardRaisedHoverStyle = () =>
-  terminal ? { backgroundColor: C.pressed } : filledHoverStyle(C.cardRaised);
-export const cardRaisedActiveStyle = () => filledActiveStyle(C.cardRaised);
+/** Tinted container card resting on `C.panel` so controls inside can lift cleanly on top. */
+export const settingsSectionCardStyle = () =>
+  terminal
+    ? { borderRadius: 0, ...raisedShadow() }
+    : {
+        backgroundColor: C.surface,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        borderRadius: radius(12),
+      };
+/** Elevated interactive control fill resting inside a `C.surface` settings card. */
+export const settingsControlFill = () => (isDark() ? C.raised : C.sheet);
+/** Shared surface framing for selects, steppers, and secondary buttons inside settings cards. */
+export const settingsControlSurfaceStyle = () => {
+  if (terminal) return {};
+  const own = controlShadow();
+  return {
+    backgroundColor: settingsControlFill(),
+    borderWidth: lineWidth(),
+    borderColor: highContrast() ? C.line : isDark() ? C.lineSoft : C.line,
+    ...own,
+  };
+};
+export const settingsControlHoverStyle = () =>
+  terminal ? { backgroundColor: C.pressed } : filledHoverStyle(settingsControlFill());
+export const settingsControlActiveStyle = () => filledActiveStyle(settingsControlFill());
 
 function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
   const content = props.render();
@@ -191,9 +232,9 @@ export function SettingsBody(props: {
         <View
           style={{
             ...(constrain() ? settingsColumnStyle() : { paddingHorizontal: settingsGutter }),
-            paddingTop: terminal ? 0 : 12,
+            paddingTop: terminal ? 0 : 8,
             paddingBottom: terminal ? 0 : 40,
-            gap: terminal ? 16 : 24,
+            gap: terminal ? 16 : 20,
           }}
         >
           {props.children}
@@ -224,7 +265,7 @@ export type SettingsTabsProps<K extends string = string> = {
   accessibilityLabel?: string | undefined;
 };
 
-/** Single-row scrollable page-level tab bar with underline indicator and keyboard navigation. */
+/** Single-row scrollable page-level tab bar with sliding indicator and keyboard navigation. */
 export function SettingsTabs<K extends string = string>(props: SettingsTabsProps<K>) {
   const constrain = () => props.constrained !== false;
   const tabNodes = new Map<string, ViewRef>();
@@ -330,8 +371,13 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
     }
   });
 
-  const indicatorHeight = () => (terminal ? 0 : Math.max(2, lineWidth()));
-  const baselineHeight = () => (terminal ? 1 : lineWidth());
+  const tabRadius = () => (terminal ? 0 : radius(PILL));
+  const tabThumbStyle = () => ({
+    top: 3,
+    bottom: 3,
+    borderRadius: tabRadius(),
+    ...segmentedThumbStyle(),
+  });
 
   return (
     <View
@@ -339,7 +385,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
         ...(constrain()
           ? settingsColumnStyle(Boolean(props.wide))
           : { paddingHorizontal: settingsGutter }),
-        ...(terminal ? { paddingBottom: 8 } : {}),
+        paddingBottom: terminal ? 8 : 6,
       }}
     >
       <View
@@ -351,40 +397,24 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
         }}
         style={{ position: 'relative' }}
       >
-        <View
-          style={[
-            {
-              position: 'absolute',
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: baselineHeight(),
-              backgroundColor: C.lineSoft,
-            },
-            { pointerEvents: 'none' },
-          ]}
-        />
         <Scroll horizontal scrollbar={false} focusable={false} style={{ flexShrink: 0 }}>
           <Tabs
             orientation="horizontal"
             accessibilityLabel={props.accessibilityLabel}
             style={{
               flexDirection: 'row',
-              alignItems: 'stretch',
-              gap: terminal ? 8 : 4,
-              paddingHorizontal: terminal ? 0 : Math.max(0, inset - 10),
-            }}
-            indicatorStyle={
-              terminal
-                ? undefined
+              alignItems: 'center',
+              alignSelf: 'flex-start',
+              gap: terminal ? 8 : 2,
+              ...(terminal
+                ? {}
                 : {
-                    bottom: 0,
-                    height: indicatorHeight(),
-                    marginHorizontal: 10,
-                    borderRadius: radius(1),
-                    backgroundColor: C.text,
-                  }
-            }
+                    padding: 3,
+                    borderRadius: controlWellRadius(tabRadius(), 3),
+                    backgroundColor: ink(0.055),
+                  }),
+            }}
+            indicatorStyle={terminal ? undefined : tabThumbStyle()}
           >
             <Each of={props.items} key={(item) => item.key}>
               {(item) => {
@@ -410,16 +440,18 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                         flexDirection: 'row',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        minHeight: terminal ? 16 : touch ? 40 : 36,
-                        paddingHorizontal: terminal ? 4 : 10,
-                        paddingTop: terminal ? 0 : 6,
-                        paddingBottom: terminal ? 0 : 8,
-                        borderRadius: terminal ? 0 : radius(6),
+                        minHeight: terminal ? 16 : touch ? 34 : 26,
+                        height: terminal ? undefined : touch ? 34 : 26,
+                        paddingHorizontal: terminal ? 4 : 11,
+                        paddingVertical: 0,
+                        borderRadius: tabRadius(),
                         backgroundColor: terminal && active() ? C.cardRaised : 'transparent',
                         ...interactiveTransition(),
                       }}
-                      hoverStyle={quietHoverStyle()}
-                      activeStyle={quietActiveStyle()}
+                      hoverStyle={
+                        terminal || active() ? undefined : { backgroundColor: stateLayer('hover') }
+                      }
+                      activeStyle={terminal || active() ? undefined : quietActiveStyle()}
                       focusVisibleStyle={
                         terminal && active() ? { backgroundColor: C.pressed } : quietFocusStyle()
                       }
@@ -429,10 +461,9 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
                         <Text
                           style={[
                             {
-                              fontSize: fontSizes.secondary,
-                              lineHeight: terminal ? 16 : 20,
-                              fontWeight: fontWeights.medium,
-                              color: active() ? C.text : C.muted,
+                              ...controlLabelStyle,
+                              fontWeight: active() ? fontWeights.medium : fontWeights.regular,
+                              color: active() ? C.text : C.secondary,
                             },
                             { numberOfLines: 1 },
                           ]}
@@ -472,9 +503,9 @@ export function SettingsLede(props: { children: string }) {
   return (
     <Text
       style={{
-        ...captionTextStyle,
+        ...descriptionStyle,
         color: C.muted,
-        paddingHorizontal: inset,
+        paddingHorizontal: settingsHeaderInset,
       }}
     >
       {props.children}
@@ -482,7 +513,7 @@ export function SettingsLede(props: { children: string }) {
   );
 }
 
-/** A group of rows on `card`, optionally named, with an optional note below. */
+/** A group of rows on `surface`, optionally named, with an optional note below. */
 export function SettingsSection(props: {
   title?: string;
   titleTag?: string;
@@ -495,7 +526,7 @@ export function SettingsSection(props: {
   children: JSX.Element;
 }) {
   return (
-    <View style={{ gap: terminal ? 0 : 8 }}>
+    <View style={{ gap: terminal ? 0 : 6 }}>
       <If when={props.title || props.titleTag || props.subtitle || props.trailing}>
         <View
           style={{
@@ -503,8 +534,8 @@ export function SettingsSection(props: {
             alignItems: 'center',
             flexWrap: 'wrap',
             gap: 8,
-            minHeight: terminal ? 16 : 28,
-            paddingLeft: inset,
+            minHeight: terminal ? 16 : 22,
+            paddingLeft: settingsHeaderInset,
           }}
         >
           <View
@@ -548,7 +579,7 @@ export function SettingsSection(props: {
             <If when={props.subtitle}>
               <Text
                 style={{
-                  ...captionTextStyle,
+                  ...descriptionStyle,
                   color: C.muted,
                 }}
               >
@@ -566,7 +597,7 @@ export function SettingsSection(props: {
       {props.description}
       <View
         style={{
-          ...(terminal ? { borderRadius: 0, ...raisedShadow() } : sheetStyle(12)),
+          ...settingsSectionCardStyle(),
           overflow: 'hidden',
         }}
       >
@@ -577,9 +608,9 @@ export function SettingsSection(props: {
       <If when={props.note}>
         <Text
           style={{
-            ...captionTextStyle,
+            ...descriptionStyle,
             color: props.noteWarns ? C.warning : C.muted,
-            paddingHorizontal: inset,
+            paddingHorizontal: settingsHeaderInset,
           }}
         >
           {props.note}
@@ -598,7 +629,7 @@ export function RowLine() {
             position: 'absolute',
             top: -1,
             left: inset,
-            right: 0,
+            right: inset,
             height: 1,
             backgroundColor: C.lineSoft,
           },
@@ -657,7 +688,7 @@ function renderSettingsRow(
         {props.label}
       </Text>
       <If when={props.description}>
-        <Text style={{ ...captionTextStyle, color: C.muted }}>{props.description}</Text>
+        <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
       </If>
       {props.detail}
     </View>
@@ -665,11 +696,11 @@ function renderSettingsRow(
   const trailingBlock = () => (
     <>
       <If when={props.status}>
-        <Text style={[{ ...captionTextStyle, color: C.warning }, passThrough]}>{props.status}</Text>
+        <Text style={[{ ...descriptionStyle, color: C.warning }, passThrough]}>{props.status}</Text>
       </If>
       {trailing()}
       <If when={props.opens}>
-        <Icon name="right" color={C.muted} />
+        <Icon name="right" size={14} color={C.muted} />
       </If>
     </>
   );
@@ -883,7 +914,7 @@ export function SettingsSelect(props: {
       <View style={[{ flex: 1, minWidth: 0, gap: textGap }, { pointerEvents: 'none' }]}>
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{props.description}</Text>
+          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
         </If>
       </View>
       <Select
@@ -920,25 +951,26 @@ export function SettingsSelect(props: {
           <View
             style={{
               ...interactiveTransition(),
-              minHeight: terminal ? 16 : 28,
+              ...settingsControlSurfaceStyle(),
+              minHeight: terminal ? 16 : touch ? 36 : 28,
+              ...(terminal ? {} : { height: touch ? 36 : 28 }),
               paddingLeft: terminal ? 0 : 10,
-              paddingRight: terminal ? 0 : 6,
+              paddingRight: terminal ? 0 : 8,
               borderRadius: terminal ? radius(8) : radius(PILL),
-              backgroundColor: terminal ? undefined : C.cardRaised,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
               minWidth: 0,
             }}
-            hoverStyle={cardRaisedHoverStyle()}
-            activeStyle={cardRaisedActiveStyle()}
+            hoverStyle={settingsControlHoverStyle()}
+            activeStyle={settingsControlActiveStyle()}
             focusVisibleStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             {props.preview}
             <Text
               style={[
-                { ...captionTextStyle, color: C.text, minWidth: 0 },
+                { ...controlLabelStyle, color: C.text, minWidth: 0 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -948,7 +980,7 @@ export function SettingsSelect(props: {
               <Text
                 style={[
                   {
-                    ...captionTextStyle,
+                    ...controlLabelStyle,
                     color: C.muted,
                     flexShrink: 1,
                     minWidth: 0,
@@ -989,12 +1021,111 @@ export function SettingsSelect(props: {
   );
 }
 
+function SettingsStepperButton(props: {
+  label: string;
+  icon: 'minus' | 'plus';
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  return (
+    <Button
+      pressScale="icon"
+      surface="quiet"
+      accessibilityLabel={props.label}
+      tooltip={textTooltip(() => props.label)}
+      disabled={props.disabled}
+      onPress={() => {
+        clearDraftFocus();
+        props.onPress();
+      }}
+      style={{
+        width: terminal ? 24 : touch ? 34 : 26,
+        ...(terminal ? { height: 16 } : { alignSelf: 'stretch' }),
+        borderRadius: terminal ? 0 : radius(PILL),
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+      }}
+      focusVisibleStyle={quietFocusStyle()}
+      disabledStyle={controlDisabledStyle}
+    >
+      <Icon name={props.icon} size={13} color={props.disabled ? C.muted : C.secondary} />
+    </Button>
+  );
+}
+
+/** A compact numeric stepper sharing height, fill, and corner radius with `SettingsSelect`. */
+export function SettingsStepper(props: {
+  label: string;
+  description?: string;
+  value: string;
+  valueWidth?: number;
+  decrementLabel: string;
+  incrementLabel: string;
+  decrementDisabled?: boolean;
+  incrementDisabled?: boolean;
+  onDecrement(): void;
+  onIncrement(): void;
+}) {
+  return (
+    <SettingsRow
+      label={props.label}
+      description={props.description}
+      trailing={
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            flexShrink: 0,
+            ...(terminal
+              ? { gap: 4 }
+              : {
+                  ...settingsControlSurfaceStyle(),
+                  height: touch ? 36 : 28,
+                  borderRadius: radius(PILL),
+                  overflow: 'hidden',
+                }),
+          }}
+        >
+          <SettingsStepperButton
+            label={props.decrementLabel}
+            icon="minus"
+            disabled={props.decrementDisabled}
+            onPress={props.onDecrement}
+          />
+          <Text
+            style={{
+              ...controlLabelStyle,
+              minWidth: props.valueWidth ?? 28,
+              textAlign: 'center',
+              color: C.text,
+              fontVariant: ['tabular-nums'],
+            }}
+          >
+            {props.value}
+          </Text>
+          <SettingsStepperButton
+            label={props.incrementLabel}
+            icon="plus"
+            disabled={props.incrementDisabled}
+            onPress={props.onIncrement}
+          />
+        </View>
+      }
+    />
+  );
+}
+
 const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   ...inputTextStyle,
-  ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+  ...(touch
+    ? { fontSize: 16, lineHeight: 22 }
+    : terminal
+      ? {}
+      : { fontSize: fontSizes.secondary, lineHeight: 18 }),
   color: disabled ? C.muted : C.text,
   placeholderColor: C.muted,
-  backgroundColor: C.panel,
+  backgroundColor: terminal ? C.panel : settingsControlFill(),
   borderWidth: lineWidth(),
   borderColor: error ? C.danger : C.line,
   borderRadius: inputBorderRadius(),
@@ -1003,7 +1134,19 @@ const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   ...controlShadow(),
 });
 
-/** Two or three short choices shown side by side; each is a button named by its title. */
+export const settingsSegmentStyle = () =>
+  ({
+    ...controlStyle(),
+    ...(terminal
+      ? {}
+      : touch
+        ? { minHeight: 32, height: 32, paddingVertical: 0 }
+        : { minHeight: 24, height: 24, paddingVertical: 0 }),
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    flexShrink: 0,
+  }) as const;
+
 export function SettingsSegmented(props: {
   label: string;
   description?: string;
@@ -1017,29 +1160,26 @@ export function SettingsSegmented(props: {
       label={props.label}
       description={props.description}
       trailing={
-        <View
+        <ViewSegmentGroup
+          accessibilityLabel={props.label}
           style={{
-            flexDirection: 'row',
-            gap: terminal ? 4 : 2,
             flexShrink: 1,
-            // A well the selected choice sits in, a white key lifted from it.
-            ...(terminal
-              ? {}
-              : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
+            ...(terminal ? { gap: 4, padding: 0, backgroundColor: 'transparent' } : {}),
           }}
         >
           <Each of={props.choices} key={(choice) => choice.value}>
             {(choice) => (
-              <SettingsButton
+              <ViewSegment
                 label={choice().title}
+                style={settingsSegmentStyle()}
+                textStyle={controlLabelStyle}
                 selected={choice().value === props.value}
-                tone={choice().value === props.value ? undefined : 'quiet'}
                 disabled={props.disabled || choice().disabled}
                 onPress={() => props.change(choice().value)}
               />
             )}
           </Each>
-        </View>
+        </ViewSegmentGroup>
       }
     />
   );
@@ -1151,6 +1291,7 @@ export function SettingsSearch(props: {
   onFocus?: () => void;
   onBlur?: () => void;
   contained?: boolean;
+  sidebar?: boolean;
 }) {
   if (terminal) {
     return (
@@ -1189,18 +1330,26 @@ export function SettingsSearch(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        height: touch ? 36 : props.contained ? 28 : 32,
-        paddingHorizontal: 10,
-        backgroundColor: focused() ? C.background : props.contained ? C.panel : C.surface,
+        height: props.sidebar ? sidebarRowHeight() : touch ? 36 : props.contained ? 28 : 30,
+        paddingHorizontal: props.sidebar ? 8 : 10,
+        backgroundColor: focused()
+          ? C.background
+          : props.contained
+            ? settingsControlFill()
+            : C.surface,
         borderWidth: lineWidth(),
         borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
-        borderRadius: inputBorderRadius(),
+        borderRadius: props.sidebar ? radius(CONTROL_RADIUS) : inputBorderRadius(),
         ...controlShadow(),
         ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
     >
-      <Icon name="search" size={14} color={focused() ? C.text : C.muted} />
+      <Icon
+        name="search"
+        size={props.sidebar ? sidebarIconSize() : 14}
+        color={focused() ? C.text : C.muted}
+      />
       <Input
         ref={(node) => {
           input = node;
@@ -1226,7 +1375,9 @@ export function SettingsSearch(props: {
         autoCorrect={false}
         style={{
           ...inputTextStyle,
-          ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+          ...(touch
+            ? { fontSize: 16, lineHeight: 22 }
+            : { fontSize: fontSizes.secondary, lineHeight: 18 }),
           flex: 1,
           minWidth: 0,
           height: '100%',
@@ -1301,12 +1452,13 @@ export function SettingsInput(props: {
     props.commit?.();
     props.onSubmit?.();
   };
+  const stacked = () => Boolean(props.stacked) || (!terminal && windowSize().width < 520);
   return (
     <View
       style={{
         ...rowStyle,
-        flexDirection: props.stacked ? 'column' : 'row',
-        alignItems: props.stacked
+        flexDirection: stacked() ? 'column' : 'row',
+        alignItems: stacked()
           ? 'stretch'
           : props.error || props.note || props.action
             ? 'flex-start'
@@ -1316,20 +1468,28 @@ export function SettingsInput(props: {
       <RowLine />
       <View
         style={[
-          { width: props.stacked ? '100%' : '36%', minWidth: 0, gap: textGap },
+          stacked()
+            ? { width: '100%', minWidth: 0, gap: textGap }
+            : { flex: 1, minWidth: 0, gap: textGap },
           { pointerEvents: 'none' },
         ]}
       >
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{props.description}</Text>
+          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
         </If>
       </View>
       <View
         style={{
-          flex: props.stacked ? undefined : 1,
-          minWidth: 0,
-          maxWidth: props.inputMaxWidth,
+          ...(stacked()
+            ? { minWidth: 0, maxWidth: props.inputMaxWidth }
+            : {
+                width: props.inputMaxWidth ?? 300,
+                maxWidth: '52%',
+                minWidth:
+                  props.inputMaxWidth !== undefined ? Math.min(props.inputMaxWidth, 120) : 0,
+                flexShrink: 1,
+              }),
           gap: 4,
         }}
       >
@@ -1371,7 +1531,7 @@ export function SettingsInput(props: {
                     alignItems: 'center',
                     height: touch ? 36 : 28,
                     paddingRight: 2,
-                    backgroundColor: C.panel,
+                    backgroundColor: settingsControlFill(),
                     borderWidth: lineWidth(),
                     borderColor: props.error ? C.danger : focused() ? C.accent : C.line,
                     borderRadius: inputBorderRadius(),
@@ -1410,7 +1570,9 @@ export function SettingsInput(props: {
                     }
                   : {
                       ...inputTextStyle,
-                      ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+                      ...(touch
+                        ? { fontSize: 16, lineHeight: 22 }
+                        : { fontSize: fontSizes.secondary, lineHeight: 18 }),
                       color: props.disabled ? C.muted : C.text,
                       placeholderColor: C.muted,
                       flex: 1,
@@ -1461,10 +1623,10 @@ export function SettingsInput(props: {
           </View>
         </If>
         <If when={props.error}>
-          <Text style={{ ...captionTextStyle, color: C.danger }}>{props.error}</Text>
+          <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
         </If>
         <If when={!props.error && props.note}>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{props.note}</Text>
+          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.note}</Text>
         </If>
         <If when={!props.error && props.action}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>
@@ -1500,7 +1662,7 @@ export function SettingsTextArea(props: {
   monospace?: boolean;
   error?: string;
 }) {
-  const lineHeight = terminal ? 16 : touch ? 22 : 20;
+  const lineHeight = terminal ? 16 : touch ? 22 : 19;
   const padding = terminal ? 0 : 8;
   const visible = () => (props.lines ?? 8) * lineHeight;
   const focused = signal(false);
@@ -1511,7 +1673,7 @@ export function SettingsTextArea(props: {
   const measured = signal(0);
   const text = () => ({
     ...inputTextStyle,
-    ...(touch ? { fontSize: 16 } : {}),
+    ...(touch ? { fontSize: 16 } : terminal ? {} : { fontSize: fontSizes.secondary }),
     lineHeight,
     ...(props.monospace
       ? { fontFamily: 'monospace', fontSize: touch ? 16 : fontSizes.secondary }
@@ -1571,9 +1733,10 @@ export function SettingsTextArea(props: {
                 { pointerEvents: 'none' },
               ]}
               draw={(cx, size) => {
+                const fill = settingsControlFill();
                 const fade = cx.createLinearGradient(0, 0, 0, size.height);
-                fade.addColorStop(0, `${C.panel}00`);
-                fade.addColorStop(1, C.panel);
+                fade.addColorStop(0, `${fill}00`);
+                fade.addColorStop(1, fill);
                 cx.fillStyle = fade;
                 cx.beginPath();
                 cx.roundRect(0, 0, size.width, size.height, [0, 0, 11, 11]);
@@ -1584,14 +1747,34 @@ export function SettingsTextArea(props: {
         </If>
       </View>
       <If when={props.error}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>{props.error}</Text>
+        <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
       </If>
     </View>
   );
 }
 
 /** A command in a section header, a row or the footer. */
-export const SettingsButton = ActionButton;
+export function SettingsButton(props: Parameters<typeof ActionButton>[0]) {
+  const raisedSurface = () =>
+    !terminal && !props.selected && props.tone !== 'primary' && props.tone !== 'quiet';
+  return (
+    <ActionButton
+      {...props}
+      fill={props.fill ?? (raisedSurface() ? settingsControlFill() : undefined)}
+      style={
+        terminal
+          ? props.style
+          : {
+              ...(raisedSurface() ? settingsControlSurfaceStyle() : {}),
+              minHeight: touch ? 36 : 28,
+              height: touch ? 36 : 28,
+              paddingVertical: 0,
+              ...props.style,
+            }
+      }
+    />
+  );
+}
 
 /** Editors close on Cancel. An in-place discard keeps the settings section open. */
 export function SettingsFormFooter(

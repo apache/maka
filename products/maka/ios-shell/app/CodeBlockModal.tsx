@@ -22,6 +22,7 @@ import {
   cleanup,
   Clipboard,
   Keyboard,
+  platform,
   reduceMotion,
   signal,
   Text,
@@ -29,21 +30,23 @@ import {
   View,
 } from 'nsh';
 import {
+  ContextMenu,
   Dialog,
   Editor,
   TextView,
   type TextViewCodeActionEvent,
   type TextViewProps,
 } from 'nsh/base';
-import { codeBlockReader } from './codeBlockReader';
+import { codeBlockReader, copyFeedback } from './codeBlockReader';
 import { tr } from './locale';
 import { showToast } from './state/hostPool';
 import { hapticImpact, hapticSelection } from './state/preferences';
-import { motion, spacing, type } from './theme/tokens';
+import { spacing, type } from './theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from './ui';
+import { CopySymbol } from './ui/FeedbackSymbol';
 
 type Reader = ReturnType<typeof codeBlockReader>;
-const reading = signal<Reader | null>(null);
+const reading = signal<(Reader & { zoomSource?: string }) | null>(null);
 export const codeBlockOpen = () => reading() !== null;
 const copying = signal(false);
 
@@ -53,23 +56,27 @@ async function copyCode(code: string): Promise<CopyResult | undefined> {
   if (!code || copying()) return;
   copying.set(true);
   try {
-    await Clipboard.writeText(code);
-  } catch (cause) {
-    console.warn('Could not copy code block', cause);
-    return 'Copy failed';
+    let result;
+    try {
+      result = await Clipboard.writeText(code);
+    } catch (cause) {
+      console.warn('Could not copy code block', cause);
+      result = 'failed' as const;
+    }
+    const feedback = copyFeedback(result);
+    if (feedback.impact) hapticImpact(feedback.impact);
+    return feedback.message;
   } finally {
     copying.set(false);
   }
-  hapticImpact('light');
-  return 'Copied';
 }
 
-function codeAction({ id, code }: TextViewCodeActionEvent) {
+function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
   if (codeBlockOpen()) return;
   if (id === 'expand') {
     Keyboard.dismiss();
     hapticSelection();
-    reading.set(codeBlockReader(code));
+    reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
   } else if (id === 'copyCode') {
     void copyCode(code.code).then((result) => {
       if (result) showToast(tr(result));
@@ -77,11 +84,23 @@ function codeAction({ id, code }: TextViewCodeActionEvent) {
   }
 }
 
+export function ChatMarkdown(props: TextViewProps) {
+  const menu = {
+    openTextLink: true,
+    title: tr('Open link'),
+    items: [{ id: 'open', label: tr('Open link'), icon: 'arrow.up.forward.square' }],
+  };
+  return <ContextMenu {...menu} trigger={<Markdown {...props} />} />;
+}
+
 export function Markdown(props: TextViewProps) {
   // NSH fixes the action button at 24pt and skips the renderer for its built-in "copy".
   return (
     <TextView
       {...props}
+      codeBlockZoom={
+        platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 18 && !reduceMotion()
+      }
       classes={{ codeBlockHeader: 'px-3 py-3 text-foreground' }}
       codeBlockActions={
         props.codeBlockActions ?? [
@@ -92,6 +111,7 @@ export function Markdown(props: TextViewProps) {
       onCodeBlockAction={codeAction}
       renderCodeBlockAction={({ id }) => (
         <View
+          testID={id === 'expand' ? 'chat-code' : undefined}
           hitSlop={{ top: 10, bottom: 10 }}
           style={{ width: 44, height: 24, alignItems: 'center', justifyContent: 'center' }}
         >
@@ -111,7 +131,9 @@ export function CodeBlockModal() {
       {(block) => (
         <Dialog
           presentation="fullScreen"
+          ios={{ zoomTransition: reduceMotion() ? undefined : block().zoomSource }}
           closeOnEscape
+          closeOnSwipe={false}
           animation={reduceMotion() ? 'none' : 'fade'}
           accessibilityLabel={tr('Code block')}
           onOpenChange={({ open }) => {
@@ -276,49 +298,7 @@ function ReaderBody(props: { block: Reader }) {
             gap: 8,
           }}
         >
-          <View
-            accessibilityElementsHidden
-            style={{
-              width: 20,
-              height: 20,
-              position: 'relative',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <View
-              class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
-              style={{
-                position: 'absolute',
-                top: 0,
-                right: 0,
-                bottom: 0,
-                left: 0,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: feedback() === 'Copied' ? 0 : 1,
-                scale: feedback() === 'Copied' && !reduceMotion() ? 0.25 : 1,
-              }}
-            >
-              <Icon name="copy" color={token('glass-foreground')} />
-            </View>
-            <View
-              class={`transition-[opacity,transform] duration-${motion.swapIcon} ease-in-out motion-reduce:transition-none`}
-              style={{
-                position: 'absolute',
-                top: 0,
-                right: 0,
-                bottom: 0,
-                left: 0,
-                alignItems: 'center',
-                justifyContent: 'center',
-                opacity: feedback() === 'Copied' ? 1 : 0,
-                scale: feedback() === 'Copied' || reduceMotion() ? 1 : 0.25,
-              }}
-            >
-              <Icon name="check" color={token('glass-foreground')} />
-            </View>
-          </View>
+          <CopySymbol copied={feedback() === 'Copied'} />
           <Text
             style={{
               ...type.bodyMedium,

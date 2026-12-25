@@ -493,6 +493,8 @@ pub struct ViewProps {
     /// tree for focus, keys, hit testing and accessibility.
     #[doc(hidden)]
     pub beyond_root: bool,
+    #[doc(hidden)]
+    pub overlay_closing: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its
@@ -688,6 +690,32 @@ impl PanEdge {
     }
 }
 
+/// iOS-only bounds and view-local edge exclusion for a single-finger horizontal pan.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwipeX {
+    /// Minimum bound of the pan value, in points.
+    pub min: Points,
+    /// Maximum bound of the pan value, in points.
+    pub max: Points,
+    /// Excluded width at each edge of the view, in points.
+    pub inset: Points,
+}
+
+impl SwipeX {
+    /// Whether a single touch at the view-local coordinate can start the pan.
+    #[doc(hidden)]
+    pub fn admits(self, x: f32, width: f32, touches: usize) -> bool {
+        touches == 1 && x >= self.inset.0 && x <= width - self.inset.0
+    }
+
+    /// Clamp a value and rebase the gesture so reversing immediately moves it.
+    #[doc(hidden)]
+    pub fn apply(self, start: f32, translation: f32) -> (f32, f32) {
+        let value = (start + translation).clamp(self.min.0, self.max.0);
+        (value, value - translation)
+    }
+}
+
 /// When the pans on a view activate (`panActivation`; react-native-gesture-
 /// handler's `activeOffsetX` / `failOffsetY`), decided by the platform on
 /// the main thread as the fingers move: once the finger has moved further
@@ -730,6 +758,8 @@ pub struct PanActivation {
     /// its swipe back. On Android, the system's back gesture keeps the left
     /// and right edges under gesture navigation.
     pub edge: Option<PanEdge>,
+    /// iOS-only single-finger horizontal pan bounds and view-local edge exclusion.
+    pub swipe_x: Option<SwipeX>,
 }
 
 impl PanActivation {
@@ -816,6 +846,7 @@ impl PanActivation {
             fail_offset_y: Some(fail),
             direction: None,
             edge: None,
+            swipe_x: None,
         }
     }
 
@@ -829,6 +860,7 @@ impl PanActivation {
             fail_offset_y: None,
             direction: None,
             edge: None,
+            swipe_x: None,
         }
     }
 
@@ -1064,4 +1096,31 @@ impl LayoutAnimation {
         )),
         delete: Some(LayoutTransition::new(LayoutCurve::Linear, 700.0)),
     };
+}
+
+#[cfg(test)]
+mod swipe_x_tests {
+    use super::*;
+
+    #[test]
+    fn edge_and_single_touch_and_reversal_at_both_bounds() {
+        for max in [0.0, 72.0] {
+            let swipe = SwipeX {
+                min: px(-144.0),
+                max: px(max),
+                inset: px(24.0),
+            };
+            assert!(!swipe.admits(23.9, 300.0, 1));
+            assert!(swipe.admits(24.0, 300.0, 1));
+            assert!(swipe.admits(276.0, 300.0, 1));
+            assert!(!swipe.admits(276.1, 300.0, 1));
+            assert!(!swipe.admits(150.0, 300.0, 2));
+            let (value, start) = swipe.apply(0.0, -200.0);
+            assert_eq!(value, -144.0);
+            assert_eq!(swipe.apply(start, -199.0).0, -143.0);
+            let (value, start) = swipe.apply(0.0, 200.0);
+            assert_eq!(value, max);
+            assert_eq!(swipe.apply(start, 199.0).0, max - 1.0);
+        }
+    }
 }

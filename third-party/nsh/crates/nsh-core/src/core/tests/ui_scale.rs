@@ -626,6 +626,7 @@ fn view_props_pan_activation_and_ripple_scale_with_ui_scale() {
                     fail_offset_y: Some(px(20.0)),
                     direction: Some(PanDirection::Right),
                     edge: None,
+                    swipe_x: None,
                 })),
             },
             Op::SetProp {
@@ -646,6 +647,7 @@ fn view_props_pan_activation_and_ripple_scale_with_ui_scale() {
                     fail_offset_y: Some(px(6.0)),
                     direction: None,
                     edge: None,
+                    swipe_x: None,
                 })),
             },
             Op::SetProp {
@@ -682,6 +684,7 @@ fn view_props_pan_activation_and_ripple_scale_with_ui_scale() {
                 fail_offset_y: Some(px(20.0 * scale)),
                 direction: Some(PanDirection::Right),
                 edge: None,
+                swipe_x: None,
             }),
             "scale {scale}"
         );
@@ -701,6 +704,7 @@ fn view_props_pan_activation_and_ripple_scale_with_ui_scale() {
                 fail_offset_y: Some(px(6.0 * scale)),
                 direction: None,
                 edge: None,
+                swipe_x: None,
             }),
             "scale {scale}"
         );

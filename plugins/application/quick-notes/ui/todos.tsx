@@ -463,10 +463,14 @@ export function QuickTodosTool(props: { input: QuickToolInput; host: Host }) {
           if (cached && cached.revision !== event.revision) {
             changed = taskIndex.invalidate([event.id]);
           }
-        } else if (event.kind === 'deleted') {
+        } else if (event.kind === 'deleted' || event.kind === 'folder_deleted') {
           listSeq += 1;
-          changed = taskIndex.remove(event.id);
-          summaries.set(untracked(summaries).filter((note) => note.id !== event.id));
+          const ids = event.kind === 'deleted' ? [event.id] : event.deletedIds;
+          const removed = new Set(ids);
+          for (const id of ids) {
+            if (taskIndex.remove(id)) changed = true;
+          }
+          summaries.set(untracked(summaries).filter((note) => !removed.has(note.id)));
         } else if (event.kind === 'moved') {
           listSeq += 1;
           changed = taskIndex.move(event.fromId, event.toId, event.revision);

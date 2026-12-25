@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, inputAction, keymap, signal, type JSX } from 'nsh';
+import { cleanup, effect, inputAction, keymap, platform, signal, type JSX } from 'nsh';
 import type {
   UiActivation,
   UiCommandContext,
@@ -40,6 +40,7 @@ import {
   StageOverlays,
 } from '../../../../products/maka/workbench/app/stage/ResourcePane';
 import { canShowWorkspaceChangesCommand } from '../../../../products/maka/workbench/app/stage/launchpadCore';
+import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
@@ -48,6 +49,9 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   const resources = createResources(host, {
     runtime: context.runtime,
     sessions: () => input()?.sessions() ?? [],
+    onToggle: (open) => {
+      if (platform.idiom !== 'terminal') void sidebarPreferences.stage.set({ open });
+    },
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
     hideWorkspaceTools: (id) => input()?.hideWorkspaceTools?.(id) ?? false,
@@ -95,6 +99,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       <ResourcePane
         resources={resources}
         docked={input()?.docked ?? true}
+        sidebarDocked={input()?.sidebarDocked}
         fileDropTarget={(sessionId) => input()?.fileDropTarget?.(sessionId) ?? null}
       />
     </HostProvider>
@@ -111,14 +116,12 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
           if (next.surface === 'pane')
             return (
               <HostProvider value={host}>
-                <Each
-                  of={resources.shown() && resources.scope() !== null ? [resources.instance()] : []}
-                  key={(instance) => instance}
-                >
+                <Each of={resources.scope() ? [resources.scope()!] : []} key={(scope) => scope}>
                   {() => (
                     <ResourcePane
                       resources={resources}
                       docked={next.docked}
+                      sidebarDocked={next.sidebarDocked}
                       fileDropTarget={next.fileDropTarget}
                     />
                   )}

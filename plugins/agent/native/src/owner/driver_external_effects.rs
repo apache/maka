@@ -168,6 +168,22 @@ impl NativeExternalEffects {
             .expect("original external sources")
             .is_empty()
     }
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let calls = self
+            .calls
+            .lock()
+            .expect("original external sources")
+            .clone();
+        calls.iter().any(|call| match call.try_lock() {
+            Ok(source) => source
+                .retained
+                .lock()
+                .expect("external T2 material")
+                .iter()
+                .any(|batch| !batch.acknowledged.load(std::sync::atomic::Ordering::SeqCst)),
+            Err(_) => true,
+        })
+    }
 
     pub(super) fn belongs_to(&self, access: &Arc<RunAccess>) -> bool {
         Arc::ptr_eq(&self.access, access)
@@ -673,8 +689,10 @@ impl NativeExternalEffects {
         if batch.acknowledged.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let mut resubmitted = false;
+        let mut cause: Option<Arc<StoreError>> = None;
         loop {
-            let publication = self
+            let publication = match self
                 .state
                 .publication(
                     self.claim.run(),
@@ -682,7 +700,15 @@ impl NativeExternalEffects {
                     None,
                 )
                 .await
-                .map_err(persistence)?;
+            {
+                Ok(publication) => publication,
+                Err(error) => {
+                    return Err(persistence(match &cause {
+                        Some(cause) => StoreError::Shared(cause.clone()),
+                        None => error,
+                    }));
+                }
+            };
             if !publication.facts.is_empty() {
                 if publication.facts.len() != batch.changes.len()
                     || !publication
@@ -705,8 +731,16 @@ impl NativeExternalEffects {
             // The original invocation has ended. Absent preparation/admission
             // cannot be revived as a fresh grant by its cleanup observer.
             if batch.admission {
+                batch.acknowledged.store(true, Ordering::SeqCst);
                 return Ok(());
             }
+            if resubmitted {
+                return Err(persistence(match &cause {
+                    Some(cause) => StoreError::Shared(cause.clone()),
+                    None => StoreError::OperationUnknown,
+                }));
+            }
+            resubmitted = true;
             match self
                 .state
                 .observe_artifacts(
@@ -725,7 +759,10 @@ impl NativeExternalEffects {
                     if matches!(
                         error.underlying(),
                         StoreError::CommitUnknown(_) | StoreError::OperationUnknown
-                    ) => {}
+                    ) =>
+                {
+                    cause = Some(Arc::new(error));
+                }
                 Err(error) => return Err(persistence(error)),
             }
         }
@@ -2086,6 +2123,7 @@ mod tests {
             host.owner.models(
                 ModelsRead::Start {
                     query: "Zephyr".into(),
+                    limit: None,
                 },
                 &stop,
             )
@@ -2176,6 +2214,7 @@ mod tests {
             host.owner.models(
                 ModelsRead::Start {
                     query: "Zephyr".into(),
+                    limit: None,
                 },
                 &stop,
             )

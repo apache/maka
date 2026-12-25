@@ -23,7 +23,6 @@ import {
   effect,
   fontScale,
   LayoutAnimation,
-  platform,
   reduceMotion,
   safeAreaInsets,
   Scroll,
@@ -65,7 +64,7 @@ import {
 
 const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
 
-function animateEditing() {
+export function animateEditing() {
   if (!reduceMotion())
     LayoutAnimation.configureNext(LayoutAnimation.create(150, 'easeInEaseOut', 'opacity'));
 }
@@ -113,10 +112,19 @@ export function createChatSelection(
     });
   });
 
-  const begin = () => {
+  const begin = (keys?: readonly string[]) => {
     if (!active() || !canBegin()) return false;
-    animateEditing();
-    selected.set(new Map());
+    const initial = new Map<string, Target>();
+    if (keys) {
+      const available = readChoices();
+      for (const key of keys) {
+        const target = available.get(key);
+        if (target) initial.set(key, target);
+      }
+      if (!initial.size) return false;
+    }
+    if (!keys) animateEditing();
+    selected.set(initial);
     return true;
   };
   const done = () => {
@@ -380,16 +388,13 @@ export function ChatListSelectionBar(props: {
   const selection = props.selection;
   const insets = safeAreaInsets();
   const disabled = () => !selection.count() || selection.busy();
-  const hasLiquidGlass = platform.os === 'ios' && Number.parseInt(platform.version, 10) >= 26;
   return (
     <View
       role="toolbar"
       accessibilityLabel={tr('{count} selected', { count: formatCount(selection.count()) })}
       onLayout={({ bounds }) => props.onHeight(bounds.size.height)}
       style={{
-        ...(hasLiquidGlass
-          ? { borderRadius: spacing.panelRadius, borderCurve: 'continuous', glassEffect: 'regular' }
-          : glassSurfaceStyle(spacing.panelRadius)),
+        ...glassSurfaceStyle(spacing.panelRadius),
         position: 'absolute',
         left: Math.max(spacing.pageX, insets().left),
         right: Math.max(spacing.pageX, insets().right),
