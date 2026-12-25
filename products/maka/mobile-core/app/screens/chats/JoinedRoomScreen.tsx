@@ -316,25 +316,28 @@ export function JoinedRoomScreen(props: { room: JoinedRoom; active(): boolean; b
         style={{
           flex: 1,
           backgroundColor: token('canvas'),
-          paddingBottom:
-            keyboardFrame().height || (roomSpace.pluginSpaceActive() ? 0 : insets().bottom),
         }}
       >
-        <If when={generation() === undefined}>
-          <BannerNotice tone="warning" title={tr('Computer is offline')} />
-        </If>
-        <If when={issue()}>
-          <BannerNotice
-            tone="destructive"
-            title={issue()}
-            actionLabel={tr('Retry')}
-            onAction={() => retry.update((n) => n + 1)}
-          />
-        </If>
         <If
           when={roomSpace.pluginSpaceActive()}
           else={
-            <View style={{ flex: 1 }}>
+            <View
+              style={{
+                flex: 1,
+                paddingBottom: keyboardFrame().height || insets().bottom,
+              }}
+            >
+              <If when={generation() === undefined}>
+                <BannerNotice tone="warning" title={tr('Computer is offline')} />
+              </If>
+              <If when={issue()}>
+                <BannerNotice
+                  tone="destructive"
+                  title={issue()}
+                  actionLabel={tr('Retry')}
+                  onAction={() => retry.update((n) => n + 1)}
+                />
+              </If>
               <If when={roomSpace.escapedFromPlugin()}>
                 <RoomSpaceReturnBanner
                   spaceTitle={roomSpace.primaryTitle()}

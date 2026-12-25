@@ -22,6 +22,7 @@ import {
   cleanup,
   computed,
   effect,
+  keyboardFrame,
   safeAreaInsets,
   lifecycle,
   PluginSurface,
@@ -82,7 +83,7 @@ import {
   InsetGroup,
 } from '../../ui';
 import { ConversationSheet } from './ChatSheet';
-import { createRoomSpaceLayoutController } from './roomSpaceLayout';
+import { createRoomSpaceLayoutController, roomSpaceBottomPadding } from './roomSpaceLayout';
 
 type RoomSpaceConnectFrame = ServiceMethods['agent']['roomSpaceConnect']['output'];
 type RoomManageResult = ServiceMethods['agent']['roomManage']['output'];
@@ -508,7 +509,13 @@ export function IosRoomSpaceStage(props: {
       .filter(Boolean)
       .join(' · ');
   const status = () =>
-    connectError() !== null ? tr('Unavailable') : surfaceReady() ? tr('Connected') : tr('Loading…');
+    generation() === undefined
+      ? tr('Offline')
+      : connectError() !== null
+        ? tr('Unavailable')
+        : surfaceReady()
+          ? tr('Connected')
+          : tr('Loading…');
   const controls = {
     minWidth: spacing.rowMinHeight,
     minHeight: spacing.rowMinHeight,
@@ -587,36 +594,52 @@ export function IosRoomSpaceStage(props: {
           overflow: 'hidden',
           paddingLeft: fullscreen() ? 0 : insets().left,
           paddingRight: fullscreen() ? 0 : insets().right,
-          paddingBottom: fullscreen() ? 0 : insets().bottom,
+          paddingBottom: roomSpaceBottomPadding({
+            fullscreen: fullscreen(),
+            keyboardHeight: keyboardFrame().height,
+            bottomInset: insets().bottom,
+          }),
         }}
       >
         <If
-          when={connectError() === null ? spaceToken() : null}
+          when={generation() !== undefined && connectError() === null ? spaceToken() : null}
           else={
             <View
               style={{
                 flex: 1,
                 alignItems: 'center',
                 justifyContent: 'center',
-                padding: spacing.pageX,
+                paddingTop: (fullscreen() ? insets().top : 0) + spacing.pageX,
+                paddingRight: (fullscreen() ? insets().right : 0) + spacing.pageX,
+                paddingBottom:
+                  (fullscreen() && keyboardFrame().height === 0 ? insets().bottom : 0) +
+                  spacing.pageX,
+                paddingLeft: (fullscreen() ? insets().left : 0) + spacing.pageX,
                 gap: 12,
                 backgroundColor: token('canvas'),
               }}
             >
               <If
-                when={connectError() !== null}
+                when={generation() === undefined}
                 else={
-                  <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-                    {tr('Loading room space…')}
-                  </Text>
+                  <If
+                    when={connectError() !== null}
+                    else={
+                      <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                        {tr('Loading room space…')}
+                      </Text>
+                    }
+                  >
+                    <BannerNotice
+                      tone="warning"
+                      title={connectError() ?? tr('Room space is disconnected.')}
+                      actionLabel={tr('Retry')}
+                      onAction={() => retrySeq.update((n) => n + 1)}
+                    />
+                  </If>
                 }
               >
-                <BannerNotice
-                  tone="warning"
-                  title={connectError() ?? tr('Room space is disconnected.')}
-                  actionLabel={tr('Retry')}
-                  onAction={() => retrySeq.update((n) => n + 1)}
-                />
+                <BannerNotice tone="warning" title={tr('Computer is offline')} />
               </If>
             </View>
           }
