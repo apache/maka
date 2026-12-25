@@ -141,6 +141,9 @@ pub const MAX_DICTATION_PROMPT_CHARS: usize = 1024;
 pub enum DictationProtocol {
     DeepseekToolsAsr,
     OpenaiAudioTranscriptions,
+    DeepgramListenV1,
+    DashscopeAsr,
+    VolcengineAsrFlash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -4729,7 +4729,10 @@ export type SettingsAssistantPreferencesOutput_DictationTarget = {
 };
 export type SettingsAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
-  | 'openai_audio_transcriptions';
+  | 'openai_audio_transcriptions'
+  | 'deepgram_listen_v1'
+  | 'dashscope_asr'
+  | 'volcengine_asr_flash';
 export type SettingsCatalogModelsInput_CatalogModelReference = Runtime.CatalogModelReference;
 export type SettingsChannelPairInput_SettingsChannelPairingDecision =
   | 'pending'
@@ -4865,7 +4868,10 @@ export type SettingsDictationStatusOutput_DictationTarget = {
 };
 export type SettingsDictationStatusOutput_DictationProtocol =
   | 'deepseek_tools_asr'
-  | 'openai_audio_transcriptions';
+  | 'openai_audio_transcriptions'
+  | 'deepgram_listen_v1'
+  | 'dashscope_asr'
+  | 'volcengine_asr_flash';
 export type SettingsDictationStatusOutput_DictationAudioDestination =
   | 'host_loopback'
   | 'remote_endpoint';
@@ -5300,7 +5306,10 @@ export type SettingsWatchAssistantPreferencesOutput_DictationTarget = {
 };
 export type SettingsWatchAssistantPreferencesOutput_DictationProtocol =
   | 'deepseek_tools_asr'
-  | 'openai_audio_transcriptions';
+  | 'openai_audio_transcriptions'
+  | 'deepgram_listen_v1'
+  | 'dashscope_asr'
+  | 'volcengine_asr_flash';
 export type SettingsWatchModelSharesOutput_ModelShareStatus =
   | 'pending'
   | 'active'

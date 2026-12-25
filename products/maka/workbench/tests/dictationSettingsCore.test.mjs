@@ -24,6 +24,9 @@ import {
   applyLegacyConnectionFallback,
   blockedReasonMessageKey,
   buildConnectionTarget,
+  defaultModelPlaceholder,
+  proprietaryProtocolLabelKey,
+  protocolSupportsModelAndHints,
   createDictationPreferences,
   hasRelevantLoopback,
   isLoopbackBaseUrl,
@@ -931,4 +934,162 @@ test('refresh deduplicates concurrent in-flight queries and distinguishes load v
   failNextQuery = true;
   await assert.rejects(() => prefs.refresh({ force: true }), /network down/);
   assert.equal(prefs.errorKind(), 'load');
+});
+
+test('proprietary STT protocols support model/hints, placeholders, and labels', () => {
+  assert.equal(protocolSupportsModelAndHints('deepseek_tools_asr'), false);
+  assert.equal(protocolSupportsModelAndHints('openai_audio_transcriptions'), true);
+  assert.equal(protocolSupportsModelAndHints('deepgram_listen_v1'), true);
+  assert.equal(protocolSupportsModelAndHints('dashscope_asr'), true);
+  assert.equal(protocolSupportsModelAndHints('volcengine_asr_flash'), true);
+
+  assert.equal(defaultModelPlaceholder('deepgram_listen_v1'), 'nova-3');
+  assert.equal(defaultModelPlaceholder('dashscope_asr'), 'qwen3-asr-flash');
+  assert.equal(defaultModelPlaceholder('volcengine_asr_flash'), 'volc.bigasr.auc_turbo');
+  assert.equal(defaultModelPlaceholder('openai_audio_transcriptions'), 'whisper-1');
+
+  assert.equal(proprietaryProtocolLabelKey('deepgram_listen_v1'), 'Deepgram');
+  assert.equal(proprietaryProtocolLabelKey('dashscope_asr'), 'DashScope');
+  assert.equal(proprietaryProtocolLabelKey('volcengine_asr_flash'), 'Volcengine Doubao');
+  assert.equal(proprietaryProtocolLabelKey('openai_audio_transcriptions'), null);
+
+  const dgChoice = {
+    name: 'Deepgram Prod',
+    providerName: 'deepgram',
+    basis: { connectionId: 'conn-dg', revision: 1 },
+    supportedProtocols: ['deepgram_listen_v1'],
+    defaultProtocol: 'deepgram_listen_v1',
+    defaultModel: 'nova-3',
+    audioDestination: 'remote_endpoint',
+    endpointHost: 'api.deepgram.com',
+    hasCredential: true,
+    apiKeyRequired: true,
+    ready: true,
+    blockedReason: null,
+  };
+  assert.deepEqual(buildConnectionTarget(dgChoice), {
+    kind: 'connection',
+    connectionId: 'conn-dg',
+    protocol: 'deepgram_listen_v1',
+    model: 'nova-3',
+  });
+});
+
+test('proprietary STT protocols echo saved model and save custom model without downgrading protocol', async () => {
+  for (const [connId, providerName, protocol, initialModel, updatedModel, hostName] of [
+    ['conn-dg', 'deepgram', 'deepgram_listen_v1', 'nova-3', 'nova-3-medical', 'api.deepgram.com'],
+    [
+      'conn-ds-cn',
+      'alibaba-cn',
+      'dashscope_asr',
+      'qwen3-asr-flash',
+      'paraformer-realtime-v2',
+      'dashscope.aliyuncs.com',
+    ],
+    [
+      'conn-volc',
+      'volcengine-speech',
+      'volcengine_asr_flash',
+      'volc.bigasr.auc_turbo',
+      'volc.bigasr.auc_custom',
+      'openspeech.bytedance.com',
+    ],
+  ]) {
+    const choice = {
+      name: providerName,
+      providerName,
+      basis: { connectionId: connId, revision: 1 },
+      supportedProtocols: [protocol],
+      defaultProtocol: protocol,
+      defaultModel: initialModel,
+      audioDestination: 'remote_endpoint',
+      endpointHost: hostName,
+      hasCredential: true,
+      apiKeyRequired: true,
+      ready: true,
+      blockedReason: null,
+    };
+
+    // (a) Unpinned single-choice resolved status echoes default model and promotes target with original protocol on save.
+    let currentStatus = {
+      revision: 1,
+      policy: {
+        target: null,
+        allowLoopback: false,
+        language: null,
+        prompt: null,
+      },
+      choices: [choice],
+      resolved: {
+        connectionId: connId,
+        name: providerName,
+        providerName,
+        basis: { connectionId: connId, revision: 1 },
+        protocol,
+        model: initialModel,
+        audioDestination: 'remote_endpoint',
+        endpointHost: hostName,
+        ready: true,
+        blockedReason: null,
+      },
+    };
+    assert.equal(savedTextDraft(currentStatus).model, initialModel);
+
+    const savedPolicies = [];
+    const host = {
+      dictationStoragePrefix: () => `prop-save-${connId}:`,
+      legacyDictationKey: () => false,
+      query: async () => structuredClone(currentStatus),
+      settingsMutation: async (_ep, _method, input) => {
+        savedPolicies.push(structuredClone(input.mutation.value));
+        const nextPolicy = input.mutation.value;
+        currentStatus = {
+          ...currentStatus,
+          revision: currentStatus.revision + 1,
+          policy: nextPolicy,
+          resolved: {
+            ...currentStatus.resolved,
+            protocol: nextPolicy.target.protocol,
+            model: nextPolicy.target.model,
+          },
+        };
+        return { reply: { kind: 'committed', revision: currentStatus.revision } };
+      },
+    };
+    const prefs = createDictationPreferences({
+      host,
+      storage: makeMemoryStorage({ [`prop-save-${connId}:enabled`]: 'true' }),
+      signal: makeSignal,
+      tr: (k) => k,
+      extractMutationValue: (reply) => reply,
+    });
+    await prefs.refresh({ force: true });
+    const outcome1 = await prefs.saveTextFields(
+      { model: updatedModel, language: 'zh', prompt: 'Maka' },
+      1,
+    );
+    assert.equal(outcome1.kind, 'committed');
+    assert.deepEqual(savedPolicies[0].target, {
+      kind: 'connection',
+      connectionId: connId,
+      protocol,
+      model: updatedModel,
+    });
+    assert.equal(savedTextDraft(prefs.status()).model, updatedModel);
+
+    // (b) Editing an already pinned proprietary target preserves its protocol and updates model.
+    const nextModel = `${updatedModel}-v2`;
+    const outcome2 = await prefs.saveTextFields(
+      { model: nextModel, language: 'zh', prompt: 'Maka' },
+      2,
+    );
+    assert.equal(outcome2.kind, 'committed');
+    assert.deepEqual(savedPolicies[1].target, {
+      kind: 'connection',
+      connectionId: connId,
+      protocol,
+      model: nextModel,
+    });
+    assert.equal(savedTextDraft(prefs.status()).model, nextModel);
+  }
 });

@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "자동으로 감지되지 않았습니다. bash.exe 경로를 입력하세요.",
   "Choose file…": "파일 선택…",
   "This conversation format is not supported or the file is damaged.": "이 대화 형식은 지원되지 않거나 파일이 손상되었습니다.",
-  "This conversation source is currently unavailable.": "현재 이 대화 소스를 사용할 수 없습니다."
+  "This conversation source is currently unavailable.": "현재 이 대화 소스를 사용할 수 없습니다.",
+  "Deepgram": "Deepgram",
+  "DashScope": "DashScope",
+  "Volcengine Doubao": "Volcengine Doubao",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Volcengine 음성 리소스 ID(예: volc.bigasr.auc_turbo)."
 }

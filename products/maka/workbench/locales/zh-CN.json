@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "未自动检测到 Git Bash，请输入 bash.exe 的路径。",
   "Choose file…": "选择文件…",
   "This conversation format is not supported or the file is damaged.": "暂不支持该对话格式，或源文件已损坏。",
-  "This conversation source is currently unavailable.": "当前无法访问该对话来源。"
+  "This conversation source is currently unavailable.": "当前无法访问该对话来源。",
+  "Deepgram": "Deepgram",
+  "DashScope": "阿里百炼",
+  "Volcengine Doubao": "火山豆包",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "火山语音资源 ID，例如 volc.bigasr.auc_turbo。"
 }

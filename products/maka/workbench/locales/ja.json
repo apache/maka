@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "自動検出されませんでした。bash.exe のパスを入力してください。",
   "Choose file…": "ファイルを選択…",
   "This conversation format is not supported or the file is damaged.": "この会話形式はサポートされていないか、ファイルが破損しています。",
-  "This conversation source is currently unavailable.": "この会話ソースは現在利用できません。"
+  "This conversation source is currently unavailable.": "この会話ソースは現在利用できません。",
+  "Deepgram": "Deepgram",
+  "DashScope": "DashScope",
+  "Volcengine Doubao": "Volcengine Doubao",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Volcengine 音声リソース ID（例: volc.bigasr.auc_turbo）。"
 }

@@ -5029,5 +5029,9 @@
   "Not detected automatically. Enter the path to bash.exe.": "Não detectado automaticamente. Informe o caminho para bash.exe.",
   "Choose file…": "Escolher arquivo…",
   "This conversation format is not supported or the file is damaged.": "Este formato de conversa não é compatível ou o arquivo está danificado.",
-  "This conversation source is currently unavailable.": "Esta fonte de conversas está indisponível no momento."
+  "This conversation source is currently unavailable.": "Esta fonte de conversas está indisponível no momento.",
+  "Deepgram": "Deepgram",
+  "DashScope": "DashScope",
+  "Volcengine Doubao": "Volcengine Doubao",
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "ID de recurso de voz da Volcengine, como volc.bigasr.auc_turbo."
 }
