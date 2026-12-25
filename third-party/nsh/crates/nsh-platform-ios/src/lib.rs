@@ -266,7 +266,7 @@ pub use nsh_core::FocusDirection;
 pub use nsh_core::element::Registry;
 
 pub use crate::{
-    app::{AppOptions, AppSource, in_app_bundle, run_app},
+    app::{AppOptions, AppSource, deliver_url, in_app_bundle, run_app},
     application::{
         ApplicationEvent, FetchCompletion, FetchResult, NativeDictionary, on_application_event,
     },
