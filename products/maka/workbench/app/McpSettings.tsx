@@ -22,7 +22,10 @@ import { SettingsSkeleton } from './Loading';
 import type { McpSettingsOwner, McpEditor } from './mcpSettingsState';
 import { mcpLaunch, mcpDisabled } from './mcpSettingsState';
 import { ConfigurationScope, LocationChoices } from './ConfigurationScope';
+import { canPickHostFolder, pickHostFolder } from './hostPathPicker';
+import { useHost } from './host';
 import { tr } from './locale';
+import { errorText, renderText } from './text';
 import {
   SettingsBody,
   SettingsButton,
@@ -159,8 +162,21 @@ function ServerList(props: { owner: McpSettingsOwner }) {
 
 function ServerEditor(props: { owner: McpSettingsOwner }) {
   const owner = props.owner;
+  const host = useHost();
   const editor = () => owner.editor()!;
   const disabled = () => owner.busy() || owner.loading();
+  const pickWorkingDirectory = () => {
+    if (disabled()) return;
+    void pickHostFolder(host).then(
+      (path) => {
+        if (path && owner.editor()) owner.change('cwd', path);
+      },
+      (reason) => {
+        if (owner.editor())
+          owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
+      },
+    );
+  };
   const path = () =>
     owner.inventory()?.locations.find((location) => location.location === editor().location)?.path;
   const original = () =>
@@ -298,6 +314,15 @@ function ServerEditor(props: { owner: McpSettingsOwner }) {
               value={editor().cwd}
               change={(value) => owner.change('cwd', value)}
               disabled={disabled()}
+              action={
+                canPickHostFolder(host)
+                  ? {
+                      label: tr('Choose folder…'),
+                      disabled: disabled(),
+                      onPress: pickWorkingDirectory,
+                    }
+                  : undefined
+              }
             />
           </SettingsSection>
           <Pairs owner={owner} group="env" label={tr('Environment variables')} />

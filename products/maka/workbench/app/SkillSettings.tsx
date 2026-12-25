@@ -23,7 +23,10 @@ import { platform, Text, View } from 'nsh';
 import type { SkillSettingsOwner } from './skillSettingsState';
 import { ConfigurationScope, LocationChoices } from './ConfigurationScope';
 import { ChoiceIndicator } from './ChoiceIndicator';
+import { canPickHostFolder, pickHostFolder } from './hostPathPicker';
+import { useHost } from './host';
 import { tr } from './locale';
+import { errorText, renderText } from './text';
 import {
   SettingsBody,
   SettingsButton,
@@ -270,8 +273,25 @@ function Detail(props: { owner: SkillSettingsOwner }) {
 
 function AddSkills(props: { owner: SkillSettingsOwner }) {
   const owner = props.owner;
+  const host = useHost();
   const disabled = () => owner.busy() || owner.loading();
   const skills = () => owner.discovered()?.skills ?? [];
+  const pickFolder = () => {
+    if (disabled()) return;
+    void pickHostFolder(host).then(
+      (path) => {
+        if (path && owner.screen() === 'add') {
+          owner.sourceText.set(path);
+          owner.error.set('');
+        }
+      },
+      (reason) => {
+        if (owner.screen() === 'add') {
+          owner.error.set(renderText(errorText(reason, 'Could not read or update settings.')));
+        }
+      },
+    );
+  };
   return (
     <SettingsBody
       footer={
@@ -300,6 +320,15 @@ function AddSkills(props: { owner: SkillSettingsOwner }) {
           placeholder="owner/repository · https://… · /path/to/skills"
           disabled={disabled()}
           autoFocus
+          action={
+            canPickHostFolder(host)
+              ? {
+                  label: tr('Choose folder…'),
+                  disabled: disabled(),
+                  onPress: pickFolder,
+                }
+              : undefined
+          }
         />
       </SettingsSection>
       <If when={owner.loading()}>

@@ -5014,5 +5014,9 @@
   "Enter a positive token count, e.g. 50M.": "請輸入正數，例如 50M。",
   "Share your microphone with this room?": "允許向房間分享麥克風嗎？",
   "Share your camera with this room?": "允許向房間分享相機嗎？",
-  "Community plugin": "社群外掛"
+  "Community plugin": "社群外掛",
+  "Use {path}": "使用 {path}",
+  "Detected Git Bash": "偵測到的 Git Bash",
+  "Not detected automatically. Enter the path to bash.exe.": "未自動偵測到 Git Bash，請輸入 bash.exe 的路徑。",
+  "Choose file…": "選擇檔案…"
 }

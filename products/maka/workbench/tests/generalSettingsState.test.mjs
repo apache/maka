@@ -57,6 +57,7 @@ function makePreferences(overrides = {}) {
     defaultCompactionPrompt: 'Default compaction',
     defaultSandboxMode: 'workspace_write',
     shell: { preference: 'auto', executable: '', titles: true },
+    gitBashCandidates: [],
     decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
     promptTemplates: [],
     imageGeneration: { mode: 'auto' },
@@ -491,6 +492,55 @@ test('refresh and re-activation keep cached facts populated while reloading', as
     await flush();
     assert.equal(general.loading(), false);
     assert.equal(general.facts()?.revision, 3);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('shell editor auto-fills and switches detected Git Bash candidates', async () => {
+  resetGlobals();
+  try {
+    const candidates = [
+      String.raw`C:\Program Files\Git\bin\bash.exe`,
+      String.raw`C:\Users\Ada\scoop\apps\git\current\bin\bash.exe`,
+    ];
+    const prefs = makePreferences({
+      revision: 2,
+      shell: { preference: 'auto', executable: '', titles: true },
+      gitBashCandidates: candidates,
+    });
+    const mutations = [];
+    const operations = makeOperations();
+    operations.mutate = async (plugin, method, params) => {
+      mutations.push({ plugin, method, params });
+      return { kind: 'committed', revision: 3 };
+    };
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, operations, () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'shell' });
+    general.editShell({ request: general.action(), change: { preference: 'git_bash' } });
+    assert.equal(general.editor()?.executable, candidates[0]);
+
+    general.useGitBashCandidate({ request: general.action(), executable: candidates[1] });
+    assert.equal(general.editor()?.executable, candidates[1]);
+    await general.save(general.action());
+    assert.equal(mutations.length, 1);
+    assert.deepEqual(mutations[0].params.mutation, {
+      kind: 'shell',
+      value: { preference: 'git_bash', executable: candidates[1], titles: true },
+    });
   } finally {
     drainCleanups();
   }

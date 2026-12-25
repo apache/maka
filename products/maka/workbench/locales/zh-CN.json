@@ -5014,5 +5014,9 @@
   "Enter a positive token count, e.g. 50M.": "请输入正数，例如 50M。",
   "Share your microphone with this room?": "允许向房间共享麦克风吗？",
   "Share your camera with this room?": "允许向房间共享摄像头吗？",
-  "Community plugin": "社区插件"
+  "Community plugin": "社区插件",
+  "Use {path}": "使用 {path}",
+  "Detected Git Bash": "检测到的 Git Bash",
+  "Not detected automatically. Enter the path to bash.exe.": "未自动检测到 Git Bash，请输入 bash.exe 的路径。",
+  "Choose file…": "选择文件…"
 }
