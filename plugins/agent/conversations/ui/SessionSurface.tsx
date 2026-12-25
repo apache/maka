@@ -1038,6 +1038,7 @@ export function createConversationUi(
   };
   const controlLabels: Readonly<Partial<Record<string, MessageKey>>> = {
     changeGoal: 'Update goal',
+    changeMessageAnnotation: 'Edit note',
     changeSession: 'Update conversation',
     changeSessionWorkspace: 'Choose workspace',
     compact: 'Compact conversation',

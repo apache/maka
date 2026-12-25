@@ -31,6 +31,7 @@ import {
   createMessageSelection,
   type MessageSelection,
   type SelectionLocation,
+  type AnnotationAction,
 } from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
@@ -303,7 +304,11 @@ export function MessageRow({
   openSide?(sessionId: string): void;
   /** Quotes a user message or its selected passage into the current draft. */
   quoteMessage?(quote: QuoteRef): boolean;
-  commentMessage?(quote: QuoteRef, location?: SelectionLocation): boolean;
+  commentMessage?(
+    quote: QuoteRef,
+    location?: SelectionLocation,
+    action?: AnnotationAction,
+  ): boolean;
   annotations?: RowAnnotations;
   /** Starts a side question from a selected passage of an assistant reply. */
   askSelection?(row: Row, passage: string, anchorTop?: number): boolean | void;
@@ -1385,9 +1390,10 @@ export function MessageRow({
                       }
                     : undefined
                 }
-                onComment={
+                allowHighlight={!!annotations && !!row().position}
+                onAnnotate={
                   commentMessage
-                    ? (passage, location) => {
+                    ? (passage, location, action) => {
                         const current = row();
                         return commentMessage(
                           {
@@ -1396,6 +1402,7 @@ export function MessageRow({
                             ...(current.turnId ? { sourceTurnId: current.turnId } : {}),
                           },
                           location,
+                          action,
                         );
                       }
                     : undefined

@@ -5544,6 +5544,312 @@ export const contracts: {
           },
           resources: {},
         },
+        changeMessageAnnotation: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentAnnotationChange',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              id: {
+                type: 'string',
+                format: 'uuid',
+              },
+              edit: {
+                $ref: '#/$defs/AgentAnnotationEdit',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'id', 'edit'],
+            $defs: {
+              AgentAnnotationEdit: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'save',
+                      },
+                      expectedRevision: {
+                        type: ['integer', 'null'],
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      annotation: {
+                        $ref: '#/$defs/AgentPassageAnnotation',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'annotation'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'delete',
+                      },
+                      expectedRevision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expectedRevision'],
+                  },
+                ],
+              },
+              AgentPassageAnnotation: {
+                type: 'object',
+                properties: {
+                  target: {
+                    $ref: '#/$defs/AgentAnnotationTarget',
+                  },
+                  source: {
+                    type: 'string',
+                  },
+                  start: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  quote: {
+                    $ref: '#/$defs/QuoteRef',
+                  },
+                },
+                additionalProperties: false,
+                required: ['target', 'source', 'quote'],
+              },
+              AgentAnnotationTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'history',
+                      },
+                      position: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'position'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'bot',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence'],
+                  },
+                ],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              QuoteRef: {
+                type: 'object',
+                properties: {
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  source: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/SessionQuoteSource',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  note: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/QuoteNote',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['text'],
+              },
+              SessionQuoteSource: {
+                description:
+                  'Display provenance of an immutable excerpt, never authority to read its source.',
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  sessionName: {
+                    type: 'string',
+                  },
+                  capturedAt: {
+                    $ref: '#/$defs/CaptureTime',
+                  },
+                  truncated: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'sessionName', 'capturedAt', 'truncated'],
+              },
+              CaptureTime: {
+                description:
+                  "JavaScript epoch milliseconds, preserving fractional timestamps within Date's range.",
+                type: 'number',
+                format: 'double',
+              },
+              QuoteNote: {
+                description: 'Non-empty user comment attached to a quoted excerpt.',
+                type: 'string',
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentAnnotationResult',
+            type: 'object',
+            properties: {
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['revision'],
+          },
+          resources: {},
+        },
         changeSession: {
           mode: 'mutation',
           input: {
@@ -39279,6 +39585,294 @@ export const contracts: {
               'end',
               'quote',
             ],
+          },
+          resources: {},
+        },
+        messageAnnotations: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentAnnotationsRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              after: {
+                type: ['string', 'null'],
+                format: 'uuid',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentAnnotationsPage',
+            type: 'object',
+            properties: {
+              entries: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSavedAnnotation',
+                },
+              },
+              nextAfter: {
+                type: ['string', 'null'],
+                format: 'uuid',
+              },
+            },
+            additionalProperties: false,
+            required: ['entries'],
+            $defs: {
+              AgentSavedAnnotation: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    format: 'uuid',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  annotation: {
+                    $ref: '#/$defs/AgentPassageAnnotation',
+                  },
+                },
+                additionalProperties: false,
+                required: ['id', 'revision', 'annotation'],
+              },
+              AgentPassageAnnotation: {
+                type: 'object',
+                properties: {
+                  target: {
+                    $ref: '#/$defs/AgentAnnotationTarget',
+                  },
+                  source: {
+                    type: 'string',
+                  },
+                  start: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  quote: {
+                    $ref: '#/$defs/QuoteRef',
+                  },
+                },
+                additionalProperties: false,
+                required: ['target', 'source', 'quote'],
+              },
+              AgentAnnotationTarget: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'history',
+                      },
+                      position: {
+                        $ref: '#/$defs/HistoryRowAddress',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'position'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'bot',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence'],
+                  },
+                ],
+              },
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              QuoteRef: {
+                type: 'object',
+                properties: {
+                  sourceMessageId: {
+                    type: ['string', 'null'],
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  label: {
+                    type: ['string', 'null'],
+                  },
+                  sourceTurnId: {
+                    type: ['string', 'null'],
+                  },
+                  source: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/SessionQuoteSource',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  note: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/QuoteNote',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['text'],
+              },
+              SessionQuoteSource: {
+                description:
+                  'Display provenance of an immutable excerpt, never authority to read its source.',
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  sessionName: {
+                    type: 'string',
+                  },
+                  capturedAt: {
+                    $ref: '#/$defs/CaptureTime',
+                  },
+                  truncated: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'sessionName', 'capturedAt', 'truncated'],
+              },
+              CaptureTime: {
+                description:
+                  "JavaScript epoch milliseconds, preserving fractional timestamps within Date's range.",
+                type: 'number',
+                format: 'double',
+              },
+              QuoteNote: {
+                description: 'Non-empty user comment attached to a quoted excerpt.',
+                type: 'string',
+              },
+            },
           },
           resources: {},
         },

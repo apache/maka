@@ -43,7 +43,10 @@ import {
   AnnotationToggle,
   createMessageAnnotations,
 } from '../../../../products/maka/workbench/app/MessageAnnotations';
-import type { SelectionLocation } from '../../../../products/maka/workbench/app/messageSelection';
+import type {
+  AnnotationAction,
+  SelectionLocation,
+} from '../../../../products/maka/workbench/app/messageSelection';
 import { resolveConversationHeaderWorkspace } from './botWorkspaceUi';
 import { createHistoryPrefetch, HISTORY_LOOKAHEAD_VIEWPORTS } from './historyPrefetch';
 import { quietWaits, retrying, waitActivity } from './runWaits';
@@ -329,7 +332,11 @@ import {
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentAnnotationTarget,
+  QuoteRef,
+  StageActiveContext,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
@@ -4650,8 +4657,14 @@ export function Conversation(props: ConversationProps) {
     props.focusComposer();
     return true;
   };
-  const commentSelection = (row: string, quote: QuoteRef, location?: SelectionLocation) => {
-    if (annotations) return annotations.add(row, quote, location);
+  const commentSelection = (
+    target: AgentAnnotationTarget | undefined,
+    quote: QuoteRef,
+    location?: SelectionLocation,
+    action?: AnnotationAction,
+  ) => {
+    if (annotations && target) return annotations.add(target, quote, location, action);
+    if (action === 'highlight') return false;
     if (!draftReady() || savingFailed() || !quote.text.trim()) return false;
     const result = upsertDraftQuote(quotes(), quote, restoringQuotes);
     if (!result) {
@@ -4678,6 +4691,12 @@ export function Conversation(props: ConversationProps) {
   const annotations =
     !props.compact && platform.idiom !== 'terminal'
       ? createMessageAnnotations(
+          {
+            sessionId,
+            visible: () => ready() && props.visible(),
+            read: (after) => host.query('agent', 'messageAnnotations', { sessionId, after }),
+            change: (input) => props.control('changeMessageAnnotation', input),
+          },
           addDraftQuotes,
           () => inspectorOpen.set(false),
           () => historyOffset,
@@ -8706,11 +8725,12 @@ export function Conversation(props: ConversationProps) {
                 }
                 quote={(message, text) => quoteDraft(buildBotQuote(initial.turnId, message, text))}
                 annotations={annotations}
-                comment={(message, text, location) =>
+                comment={(message, text, location, action) =>
                   commentSelection(
-                    botSelectionId(message.sequence),
+                    { kind: 'bot', sequence: message.sequence },
                     buildBotQuote(initial.turnId, message, text),
                     location,
+                    action,
                   )
                 }
                 askBeside={
@@ -8851,9 +8871,26 @@ export function Conversation(props: ConversationProps) {
           if (!first) return <View />;
           const row = () => currentRow(initial.rowId) ?? first;
           const selectionId = () => historySelectionId(initial.rowId);
-          const rowAnnotations = annotations?.forRow(selectionId);
-          const comment = (quote: QuoteRef, location?: SelectionLocation) =>
-            commentSelection(selectionId(), quote, location);
+          const rowAnnotations = annotations?.forRow(
+            () => {
+              const { position, field } = row();
+              return position ? historyRowKey(position, field) : selectionId();
+            },
+            () => row().text.length,
+          );
+          const comment = (
+            quote: QuoteRef,
+            location?: SelectionLocation,
+            action?: AnnotationAction,
+          ) => {
+            const { position } = row();
+            return commentSelection(
+              position ? { kind: 'history', position } : undefined,
+              quote,
+              location,
+              action,
+            );
+          };
           const bindToc =
             tocRow &&
             first.role === 'assistant' &&

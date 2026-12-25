@@ -98,6 +98,7 @@ const CONTROL_METHODS: &[&str] = &[
     "fork",
     "openBot",
     "changeGoal",
+    "changeMessageAnnotation",
     "schedule",
     "testScheduleScript",
     "project",

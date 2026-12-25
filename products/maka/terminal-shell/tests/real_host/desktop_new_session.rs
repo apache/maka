@@ -706,10 +706,15 @@ impl Desktop {
         .await;
     }
 
-    async fn restart(
+    async fn restart(self, fixture: &Fixture, appearance: nsh_core::platform::Appearance) -> Self {
+        self.restart_in(fixture, appearance, None).await
+    }
+
+    async fn restart_in(
         mut self,
         fixture: &Fixture,
         appearance: nsh_core::platform::Appearance,
+        session: Option<String>,
     ) -> Self {
         // NSH has one process-wide platform queue. Keep that executor, but
         // destroy the JS runtime, native bindings and journal connection.
@@ -724,7 +729,7 @@ impl Desktop {
         self.client = fixture.client().await;
         self.bindings = Bindings::new(self.client.clone(), tokio::runtime::Handle::current());
         let mut config = maka_workbench::configuration(
-            self.bindings.registry(None),
+            self.bindings.registry(session),
             tokio::runtime::Handle::current(),
         );
         config.assets = Some(self.bindings.assets());
@@ -1918,6 +1923,8 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
 }
 
 async fn desktop_annotates_passages_without_sending_them() {
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+
     let mut fixture = Fixture::open().await;
     let desktop = Desktop::open_at(
         &fixture,
@@ -1936,30 +1943,72 @@ async fn desktop_annotates_passages_without_sending_them() {
     reply.delta("**Alpha** and Beta").await;
     desktop.finish_turn(reply).await;
     desktop.control("Quote message").await;
-    for (x, text, note) in [
-        (16., "Alpha", "Keep the original"),
-        (91., "Beta", "Check cancellation"),
-    ] {
-        let copy = desktop.control("Copy message").await;
-        desktop.select_word(point(copy.left() + px(x), copy.top() - px(20.)));
-        desktop.control("Quote selection").await;
-        desktop.press("Comment").await;
-        desktop.control("Save and quote").await;
-        desktop.type_text(note).await;
-        desktop.artifact("annotation-editor");
-        desktop.press("Save").await;
-        desktop.control(text).await;
-    }
+    let copy = desktop.control("Copy message").await;
+    desktop.select_word(point(copy.left() + px(16.), copy.top() - px(20.)));
+    desktop.control("Quote selection").await;
+    let previous = desktop.platform.text_input_target();
+    desktop.press("Comment").await;
+    desktop.target_after(previous).await;
+    desktop.type_text("Keep the original").await;
+    desktop.control("Save and quote").await;
+    desktop.artifact("annotation-editor");
+    desktop.press("Save").await;
+    desktop.control("Alpha").await;
+    let copy = desktop.control("Copy message").await;
+    desktop.select_word(point(copy.left() + px(91.), copy.top() - px(20.)));
+    desktop.control("Quote selection").await;
+    desktop.press("Highlight").await;
+    desktop.control("Beta").await;
+    assert!(desktop.controls("Save and quote").is_empty());
     desktop.control("Quote all annotations").await;
     desktop.control("Annotations · 2").await;
     assert!(desktop.controls("Remove quote").is_empty());
     assert_eq!(fixture.request_count(), 1);
     desktop.artifact("annotation-panel");
+    let session = desktop
+        .sessions()
+        .await
+        .into_iter()
+        .find(|item| item["id"] != fixture.session)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = desktop
+        .client
+        .query(
+            "agent",
+            "messageAnnotations",
+            json!({"sessionId":fixture.session}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other["entries"], json!([]));
+    let desktop = desktop
+        .restart_in(
+            &fixture,
+            nsh_core::platform::Appearance::Dark,
+            Some(session.clone()),
+        )
+        .await;
+    desktop.press("Annotations · 2").await;
+    desktop.control("Quote all annotations").await;
+    desktop.artifact("annotation-restored");
+    let previous = desktop.platform.text_input_target();
+    desktop.press("Beta").await;
+    desktop.target_after(previous).await;
+    desktop.type_text("Check cancellation").await;
+    desktop.control("Save and quote").await;
+    desktop.press("Save").await;
+    desktop.control("Beta").await;
+    assert!(desktop.controls("Remove quote").is_empty());
+    assert_eq!(fixture.request_count(), 1);
     desktop.press("Alpha").await;
     desktop.control("Save and quote").await;
     desktop.expect_text("Keep the original").await;
     desktop.type_text("Keep both files").await;
     desktop.press("Save").await;
+    desktop.control("Alpha").await;
     desktop.control("Quote all annotations").await;
     desktop.press_at(desktop.controls("Remove note")[1].center());
     desktop.press("Delete").await;
@@ -1986,6 +2035,52 @@ async fn desktop_annotates_passages_without_sending_them() {
     );
     request.delta("Acknowledged").await;
     desktop.finish_turn(request).await;
+    let saved = desktop
+        .client
+        .query("agent", "messageAnnotations", json!({"sessionId":session}))
+        .await
+        .unwrap();
+    let notes = saved["entries"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["annotation"]["quote"]["text"], "Alpha");
+    assert_eq!(notes[0]["annotation"]["quote"]["note"], "Keep both files");
+    assert!(notes[0]["revision"].as_u64().unwrap() > 1);
+    let stale = desktop
+        .client
+        .control(
+            uuid::Uuid::new_v4(),
+            "changeMessageAnnotation",
+            json!({
+                "sessionId":session, "id":notes[0]["id"],
+                "edit":{"kind":"delete","expectedRevision":1}
+            }),
+        )
+        .await
+        .unwrap();
+    stale.prepare().await.unwrap();
+    let reply = stale.confirm().await.unwrap();
+    assert!(matches!(
+        reply.receipt,
+        Receipt::Recorded {
+            outcome: OperationOutcome::Returned {
+                result: OperationResult::Failure { .. }
+            },
+            ..
+        }
+    ));
+    drop(stale);
+    let desktop = desktop
+        .restart_in(
+            &fixture,
+            nsh_core::platform::Appearance::Dark,
+            Some(session),
+        )
+        .await;
+    desktop.press("Annotations · 1").await;
+    desktop.press("Alpha").await;
+    desktop.control("Save and quote").await;
+    desktop.expect_text("Keep both files").await;
+    assert!(desktop.controls("Beta").is_empty());
     desktop.close().await;
     fixture.finish().await;
 }

@@ -5025,5 +5025,8 @@
   "Choose file…": "選擇檔案…",
   "Annotations · {count}": "批註 · {count}",
   "Quote all annotations": "引用此訊息的所有批註",
-  "Save and quote": "儲存並引用"
+  "Save and quote": "儲存並引用",
+  "Could not load annotations.": "無法載入批註。",
+  "Could not update annotations.": "無法更新批註。",
+  "Highlight": "螢光標記"
 }

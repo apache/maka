@@ -5025,5 +5025,8 @@
   "Choose file…": "파일 선택…",
   "Annotations · {count}": "주석 · {count}",
   "Quote all annotations": "모든 주석 인용",
-  "Save and quote": "저장 후 인용"
+  "Save and quote": "저장 후 인용",
+  "Could not load annotations.": "주석을 불러오지 못했습니다.",
+  "Could not update annotations.": "주석을 업데이트하지 못했습니다.",
+  "Highlight": "강조 표시"
 }

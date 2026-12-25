@@ -20,7 +20,7 @@
 import { Overlay, platform, Text, View, type Bounds } from 'nsh';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
-import type { MessageSelection, SelectionLocation } from './messageSelection';
+import type { AnnotationAction, MessageSelection, SelectionLocation } from './messageSelection';
 import {
   Button,
   C,
@@ -71,11 +71,16 @@ function ToolbarAction(props: {
 export function SelectionToolbar(props: {
   selection: MessageSelection;
   onQuote?(passage: string): boolean;
-  onComment?(passage: string, location?: SelectionLocation): boolean;
+  allowHighlight?: boolean;
+  onAnnotate?(
+    passage: string,
+    location: SelectionLocation | undefined,
+    action: AnnotationAction,
+  ): boolean;
   onAsk?(passage: string, anchorTop?: number): boolean | void;
 }) {
   if (platform.idiom === 'terminal') return null;
-  const hasActions = () => !!(props.onQuote || props.onComment || props.onAsk);
+  const hasActions = () => !!(props.onQuote || props.onAnnotate || props.onAsk);
   const target = () => (hasActions() ? props.selection.floating() : null);
   return (
     <If when={target() !== null}>
@@ -107,12 +112,24 @@ export function SelectionToolbar(props: {
               onRun={(passage) => props.onQuote?.(passage) ?? false}
             />
           </If>
-          <If when={props.onComment !== undefined}>
+          <If when={props.allowHighlight && props.onAnnotate !== undefined}>
+            <ToolbarAction
+              icon="marker"
+              label={tr('Highlight')}
+              selection={props.selection}
+              onRun={(passage, _, location) =>
+                props.onAnnotate?.(passage, location, 'highlight') ?? false
+              }
+            />
+          </If>
+          <If when={props.onAnnotate !== undefined}>
             <ToolbarAction
               icon="squarePen"
               label={tr('Comment')}
               selection={props.selection}
-              onRun={(passage, _, location) => props.onComment?.(passage, location) ?? false}
+              onRun={(passage, _, location) =>
+                props.onAnnotate?.(passage, location, 'comment') ?? false
+              }
             />
           </If>
           <If when={props.onAsk !== undefined}>

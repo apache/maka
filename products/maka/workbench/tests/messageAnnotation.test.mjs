@@ -23,6 +23,8 @@ import {
   annotationLayout,
   annotationRanges,
   annotationSpans,
+  annotationRow,
+  restoreAnnotation,
 } from '../app/messageAnnotationCore.ts';
 
 test('annotation cards stay in reading order and the editor follows its line without overlapping neighbours', () => {
@@ -108,6 +110,63 @@ test('switching to Markdown source highlights only an unambiguous literal excerp
   assert.equal(annotationRanges('🌱 **cancel**', notes, 'source')[0].start, 5);
   assert.deepEqual(annotationRanges('**cancel** cancel', notes, 'source'), []);
   assert.deepEqual(annotationRanges('other', notes, 'source'), []);
+});
+
+test('restored notes keep a typed source address and never move to a duplicate in a partial body', () => {
+  const target = {
+    kind: 'history',
+    position: { kind: 'live', sequence: 7, itemIndex: 1, fact: 'reply' },
+  };
+  const saved = JSON.parse(
+    JSON.stringify({
+      id: 'second',
+      revision: 3,
+      annotation: {
+        target,
+        source: 'markdown',
+        start: 8,
+        quote: { text: '取消', note: '保留原文件' },
+      },
+    }),
+  );
+  const restored = restoreAnnotation(saved);
+  assert.equal(restored.revision, 3);
+  assert.equal(restored.row, annotationRow(target));
+  assert.notEqual(restored.row, annotationRow({ kind: 'bot', sequence: 7 }));
+  assert.notEqual(
+    restored.row,
+    annotationRow({ kind: 'history', position: { ...target.position, itemIndex: 0 } }),
+  );
+  assert.deepEqual(annotationRanges('🌱 取消 / ', [restored], 'markdown', false), []);
+  const [match] = annotationRanges('🌱 取消 / 取消', [restored], 'markdown');
+  assert.deepEqual([match.start, match.end, match.annotation.quote.note], [8, 10, '保留原文件']);
+});
+
+test('a highlight restores without a comment and keeps its identity when annotated', () => {
+  const entry = {
+    id: 'selection',
+    revision: 1,
+    annotation: {
+      target: { kind: 'bot', sequence: 17 },
+      source: 'markdown',
+      start: 3,
+      quote: { text: '保存' },
+    },
+  };
+  const highlight = restoreAnnotation(entry);
+  assert.deepEqual(highlight.quote, { text: '保存' });
+  const edited = restoreAnnotation({
+    ...entry,
+    revision: 2,
+    annotation: { ...entry.annotation, quote: { ...entry.annotation.quote, note: '再次确认' } },
+  });
+  for (const card of [highlight, edited]) {
+    const [match] = annotationRanges('保存，保存', [card], 'markdown');
+    assert.deepEqual(
+      [card.row, match.start, match.end, match.annotation.id],
+      [highlight.row, 3, 5, entry.id],
+    );
+  }
 });
 
 test('annotation spans preserve text and UTF-8 offsets through overlapping selections, fragments and gaps', () => {

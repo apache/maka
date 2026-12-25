@@ -17,7 +17,15 @@
  * under the License.
  */
 
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import { randomUUID } from 'crypto';
+import type {
+  AgentAnnotationChange,
+  AgentAnnotationEdit,
+  AgentAnnotationResult,
+  AgentAnnotationsPage,
+  AgentAnnotationTarget,
+  QuoteRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import {
   cleanup,
   computed,
@@ -39,9 +47,15 @@ import {
   type TextViewRange,
   type TextViewMark,
 } from 'nsh/base';
-import { tr } from './locale';
-import { annotationLayout, annotationRanges, type Annotation } from './messageAnnotationCore';
-import type { MessageSelection, SelectionLocation } from './messageSelection';
+import { tr, type MessageKey } from './locale';
+import {
+  annotationLayout,
+  annotationRanges,
+  annotationRow,
+  restoreAnnotation,
+  type Annotation,
+} from './messageAnnotationCore';
+import type { AnnotationAction, MessageSelection, SelectionLocation } from './messageSelection';
 import {
   ActionButton,
   bodyTextStyle,
@@ -62,8 +76,16 @@ type Editor =
   | { kind: 'remove'; target: Card };
 
 const empty: readonly Card[] = [];
+const inPassageOrder = (a: Card, b: Card) =>
+  (a.location.start ?? Infinity) - (b.location.start ?? Infinity);
 
 export function createMessageAnnotations(
+  persistence: {
+    sessionId: string;
+    visible(): boolean;
+    read(after?: string): Promise<AgentAnnotationsPage>;
+    change(input: AgentAnnotationChange): Promise<AgentAnnotationResult>;
+  },
   quote: (quotes: readonly QuoteRef[]) => boolean,
   showPanel: () => void,
   historyOffset: () => number,
@@ -71,11 +93,59 @@ export function createMessageAnnotations(
   const groups = signal<ReadonlyMap<string, readonly Card[]>>(new Map());
   const open = signal(false);
   const editor = signal<Editor | null>(null);
-  const areas = new Map<string, Set<MessageSelection>>();
+  const areas = new Map<string, Map<MessageSelection, () => number>>();
   const selectionSizes = new WeakMap<Bounds, Bounds['size']>();
   const revision = signal(0);
   const invalidate = () => revision.set(untracked(revision) + 1);
-  let sequence = 0;
+  const busy = signal<'reading' | 'saving' | null>(null);
+  const error = signal<MessageKey | null>(null);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const reload = async () => {
+    if (busy() || editor()) return;
+    busy.set('reading');
+    error.set(null);
+    try {
+      const next = new Map<string, Card[]>();
+      let after: string | undefined;
+      do {
+        const page = await persistence.read(after);
+        if (!alive) return;
+        for (const entry of page.entries) {
+          const card = restoreAnnotation(entry);
+          const entries = next.get(card.row);
+          if (entries) entries.push(card);
+          else next.set(card.row, [card]);
+        }
+        after = page.nextAfter ?? undefined;
+      } while (after);
+      for (const [key, current] of groups()) {
+        for (const card of current) {
+          if (card.draft === undefined) continue;
+          const notes = next.get(key) ?? [];
+          const index = notes.findIndex((item) => item.id === card.id);
+          if (index < 0) notes.push(card);
+          else notes[index] = card;
+          next.set(key, notes);
+        }
+      }
+      for (const entries of next.values()) entries.sort(inPassageOrder);
+      groups.set(next);
+      if (!next.size) open.set(false);
+    } catch (reason) {
+      if (alive) {
+        console.error('Loading message annotations', reason);
+        error.set('Could not load annotations.');
+      }
+    } finally {
+      if (alive) busy.set(null);
+    }
+  };
+  effect(() => {
+    if (persistence.visible()) untracked(() => void reload());
+  });
   const count = computed(() => {
     let total = 0;
     for (const group of groups().values()) total += group.length;
@@ -86,7 +156,7 @@ export function createMessageAnnotations(
     const notes = group(target.row).filter((note) => note.id !== target.id);
     if (replacement) {
       notes.push(replacement);
-      notes.sort((a, b) => (a.location.start ?? Infinity) - (b.location.start ?? Infinity));
+      notes.sort(inPassageOrder);
     }
     const next = new Map(groups());
     if (notes.length) next.set(target.row, notes);
@@ -98,26 +168,33 @@ export function createMessageAnnotations(
     const current = editor();
     if (current?.kind === 'write') {
       const { target, text } = current;
-      if (!target.quote.note && !text().trim()) update(target);
-      else if (text() !== (target.draft ?? target.quote.note))
+      if (target.revision === undefined && !text().trim()) update(target);
+      else if (text() !== (target.draft ?? target.quote.note ?? ''))
         update(target, { ...target, draft: text() });
     }
     editor.set(null);
   };
   const edit = (target: Card) => {
+    if (busy()) return;
     showPanel();
     const current = editor();
     if (current?.kind !== 'write' || current.target.id !== target.id) {
       suspend();
-      editor.set({ kind: 'write', target, text: signal(target.draft ?? target.quote.note) });
+      editor.set({ kind: 'write', target, text: signal(target.draft ?? target.quote.note ?? '') });
     } else if (current.target !== target) {
       editor.set({ ...current, target });
     }
     open.set(true);
     invalidate();
   };
-  const add = (row: string, quote: QuoteRef, location?: SelectionLocation) => {
-    if (!location || !quote.text.trim()) return false;
+  const add = (
+    anchor: AgentAnnotationTarget,
+    quote: QuoteRef,
+    location?: SelectionLocation,
+    action: AnnotationAction = 'comment',
+  ) => {
+    if (busy() || !location || !quote.text.trim()) return false;
+    const row = annotationRow(anchor);
     const { source, start, localTop, pageBounds } = location;
     const found = group(row).find(
       (note) =>
@@ -126,28 +203,76 @@ export function createMessageAnnotations(
         note.quote.text === quote.text,
     );
     const target: Card = {
-      id: found?.id ?? `annotation:${++sequence}`,
+      id: found?.id ?? randomUUID(),
+      revision: found?.revision,
+      target: anchor,
       row,
-      quote: found?.quote ?? { ...quote, note: '' },
+      quote: found?.quote ?? quote,
       draft: found?.draft,
       location: { source, start, localTop },
       initialTop: pageBounds && pageBounds.origin.y + historyOffset(),
       sourceSize: pageBounds && selectionSizes.get(pageBounds),
     };
+    if (action === 'highlight') {
+      if (!found) void saveCard(target);
+      else if (found.revision === undefined) edit(found);
+      return true;
+    }
     update(target, target);
     edit(target);
     return true;
   };
   const cancel = () => {
+    if (busy()) return;
     const current = editor();
     if (current?.kind === 'write') {
       const { target } = current;
-      if (!target.quote.note) update(target);
+      if (target.revision === undefined) update(target);
       else if (target.draft !== undefined) update(target, { ...target, draft: undefined });
     }
     editor.set(null);
   };
+  const persist = async (card: Card, edit: AgentAnnotationEdit, withQuote = false) => {
+    if (busy()) return;
+    busy.set('saving');
+    error.set(null);
+    try {
+      const { revision } = await persistence.change({
+        sessionId: persistence.sessionId,
+        id: card.id,
+        edit,
+      });
+      if (!alive) return;
+      update(card, edit.kind === 'save' ? { ...card, revision } : undefined);
+      if (editor()?.target.id === card.id) editor.set(null);
+      if (withQuote && !quote([card.quote])) error.set('Could not save the draft.');
+    } catch (reason) {
+      if (alive) {
+        console.error('Saving message annotation', reason);
+        error.set('Could not update annotations.');
+        showPanel();
+        open.set(true);
+      }
+    } finally {
+      if (alive) busy.set(null);
+    }
+  };
+  const saveCard = (card: Card, withQuote = false) => {
+    const { source, start } = card.location;
+    return persist(
+      card,
+      {
+        kind: 'save',
+        expectedRevision: card.revision,
+        annotation: { target: card.target, quote: card.quote, source, start },
+      },
+      withQuote,
+    );
+  };
   return {
+    busy,
+    error,
+    reload,
     add,
     edit,
     open,
@@ -162,7 +287,7 @@ export function createMessageAnnotations(
       revision();
       return areas;
     },
-    forRow: (row: () => string) => {
+    forRow: (row: () => string, textLength: () => number) => {
       const notes = computed(() => group(row()));
       const activeId = computed(() => {
         const target = open() && editor()?.target;
@@ -187,8 +312,8 @@ export function createMessageAnnotations(
           effect(() => {
             if (!notes().length) return;
             const key = row();
-            const mounted = areas.get(key) ?? new Set<MessageSelection>();
-            mounted.add(selection);
+            const mounted = areas.get(key) ?? new Map<MessageSelection, () => number>();
+            mounted.set(selection, textLength);
             areas.set(key, mounted);
             invalidate();
             return () => {
@@ -201,19 +326,22 @@ export function createMessageAnnotations(
       };
     },
     confirmRemove(target: Card) {
+      if (busy()) return;
       suspend();
       editor.set({ kind: 'remove', target });
     },
     remove(target: Card) {
-      update(target);
-      editor.set(null);
+      if (target.revision === undefined) {
+        update(target);
+        editor.set(null);
+      } else {
+        void persist(target, { kind: 'delete', expectedRevision: target.revision });
+      }
     },
     save(target: Card, text: string, withQuote: boolean) {
       const saved = { ...target, draft: undefined, quote: { ...target.quote, note: text.trim() } };
-      if (!saved.quote.note || (withQuote && !quote([saved.quote]))) return false;
-      update(target, saved);
-      editor.set(null);
-      return true;
+      if (!saved.quote.note) return;
+      void saveCard(saved, withQuote);
     },
   };
 }
@@ -228,6 +356,7 @@ export function annotationHighlights(
   segments: () => readonly Segment[],
   extensions: () => MarkdownExtension[],
   perSegment = false,
+  complete = () => true,
 ) {
   type Highlights = { marks: TextViewMark[]; ranges: TextViewRange[] };
   const highlights = computed(() => {
@@ -253,7 +382,12 @@ export function annotationHighlights(
                   (other) => other !== part && other.text.includes(note.quote.text.trim()),
                 ),
             );
-      const matches = annotationRanges(part.text, relevant, perSegment ? part.key : 'markdown');
+      const matches = annotationRanges(
+        part.text,
+        relevant,
+        perSegment ? part.key : 'markdown',
+        complete(),
+      );
       const ranges: TextViewRange[] = [];
       // NSH prose marks find the first matching line. Ranges alone identify repeated text.
       const marks: TextViewMark[] = [];
@@ -263,12 +397,12 @@ export function annotationHighlights(
         if (markable) {
           marks.push({
             id: annotation.id,
-            title: annotation.quote.note,
+            title: annotation.quote.note ?? tr('Highlight'),
             quotes: [annotation.quote.text],
             active,
           });
         }
-        if (active || !markable) ranges.push({ start, end });
+        ranges.push({ start, end });
       }
       result.set(part.key, { marks, ranges });
     }
@@ -290,7 +424,7 @@ export function AnnotationToggle(props: {
   toggle(): void;
 }) {
   return (
-    <If when={props.annotations.count() > 0}>
+    <If when={props.annotations.count() > 0 || props.annotations.error() !== null}>
       <ActionButton
         tone="quiet"
         icon="squarePen"
@@ -311,15 +445,15 @@ function annotationPositions(model: MessageAnnotations, viewport: () => ScrollRe
     if (!scroll) return;
     const groups = model.groups();
     const offset = model.historyOffset();
-    const sources = new Map<ViewRef, Card[]>();
+    const sources = new Map<ViewRef, { cards: Card[]; length: number }>();
     for (const [row, selections] of mounted) {
-      for (const selection of selections) {
+      for (const [selection, textLength] of selections) {
         for (const note of groups.get(row) ?? empty) {
           const node = selection.area(note.location.source);
-          if (!node || note.location.localTop === undefined) continue;
-          const cards = sources.get(node) ?? [];
-          cards.push(note);
-          sources.set(node, cards);
+          if (!node) continue;
+          const source = sources.get(node) ?? { cards: [], length: textLength() };
+          source.cards.push(note);
+          sources.set(node, source);
         }
       }
     }
@@ -332,7 +466,7 @@ function annotationPositions(model: MessageAnnotations, viewport: () => ScrollRe
       if (!current || !rail) return;
       const next = new Map<string, number>();
       let index = 0;
-      for (const cards of sources.values()) {
+      for (const { cards, length } of sources.values()) {
         const box = boxes[index++];
         if (!box || box.bounds.size.height <= 0) continue;
         for (const note of cards) {
@@ -343,7 +477,11 @@ function annotationPositions(model: MessageAnnotations, viewport: () => ScrollRe
             before && before.height > 0 && before.width !== size.width
               ? size.height / before.height
               : 1;
-          const line = Math.min(note.location.localTop! * scale, size.height);
+          const fraction = (note.location.start ?? 0) / Math.max(1, length);
+          const line =
+            note.location.localTop === undefined
+              ? Math.min(fraction, 1) * Math.max(0, size.height - 20)
+              : Math.min(note.location.localTop * scale, size.height);
           next.set(note.id, box.pagePosition.y + line + offset);
         }
       }
@@ -382,7 +520,7 @@ export function AnnotationPanel(props: {
   const cards = computed(() => {
     const result = [];
     for (const group of model.groups().values()) {
-      const saved = group.filter((note) => note.quote.note && note.draft === undefined);
+      const saved = group.filter((note) => note.revision !== undefined && note.draft === undefined);
       for (const note of group) {
         const all = saved.length > 1 && note === saved.at(-1) ? saved : undefined;
         result.push({ note, all });
@@ -438,6 +576,17 @@ export function AnnotationPanel(props: {
           </Text>
           <IconButton icon="close" label={tr('Close')} onPress={close} />
         </View>
+        <If when={model.error()}>
+          <View style={{ paddingHorizontal: 12, gap: 4 }}>
+            <Text style={{ ...captionTextStyle, color: C.danger }}>{tr(model.error()!)}</Text>
+            <ActionButton
+              tone="quiet"
+              label={tr('Reload')}
+              disabled={!!model.editor()}
+              onPress={() => void model.reload()}
+            />
+          </View>
+        </If>
         <Scroll
           ref={(node) => {
             scroll = node;
@@ -526,9 +675,11 @@ function AnnotationCard(props: { model: MessageAnnotations; note: Card }) {
               <If when={props.note.draft !== undefined}>
                 <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Draft')}</Text>
               </If>
-              <Text style={{ ...bodyTextStyle, color: C.text, numberOfLines: 4 }}>
-                {props.note.draft ?? props.note.quote.note}
-              </Text>
+              <If when={props.note.draft ?? props.note.quote.note}>
+                <Text style={{ ...bodyTextStyle, color: C.text, numberOfLines: 4 }}>
+                  {props.note.draft ?? props.note.quote.note}
+                </Text>
+              </If>
             </Button>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
               <ActionButton
@@ -571,23 +722,35 @@ function AnnotationEditor(props: { model: MessageAnnotations; editor: Editor }) 
     const target = editor.target;
     return (
       <>
-        <Text style={{ numberOfLines: 5, ...bodyTextStyle, color: C.text }}>
-          {target.draft ?? target.quote.note}
-        </Text>
+        <If when={target.draft ?? target.quote.note}>
+          <Text style={{ numberOfLines: 5, ...bodyTextStyle, color: C.text }}>
+            {target.draft ?? target.quote.note}
+          </Text>
+        </If>
         <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 4 }}>
-          <ActionButton tone="quiet" label={tr('Cancel')} onPress={model.cancel} />
-          <ActionButton label={tr('Delete')} tone="danger" onPress={() => model.remove(target)} />
+          <ActionButton
+            tone="quiet"
+            label={tr('Cancel')}
+            disabled={!!model.busy()}
+            onPress={model.cancel}
+          />
+          <ActionButton
+            label={tr('Delete')}
+            tone="danger"
+            loading={model.busy() === 'saving'}
+            onPress={() => model.remove(target)}
+          />
         </View>
       </>
     );
   }
   const text = editor.text;
-  const failed = signal(false);
   return (
     <>
       <Input
         autoFocus
         multiline
+        readonly={!!model.busy()}
         submitBehavior="newline"
         accessibilityLabel={tr('Comment on quote')}
         placeholder={tr('Add a comment…')}
@@ -604,28 +767,27 @@ function AnnotationEditor(props: { model: MessageAnnotations; editor: Editor }) 
         }}
         focusStyle={{ borderColor: C.accent }}
       />
-      <If when={failed()}>
-        <Text style={{ ...captionTextStyle, color: C.danger }}>
-          {tr('Could not save the draft.')}
-        </Text>
-      </If>
       <View style={{ flexDirection: 'row', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 4 }}>
-        <ActionButton tone="quiet" label={tr('Cancel')} onPress={model.cancel} />
+        <ActionButton
+          tone="quiet"
+          label={tr('Cancel')}
+          disabled={!!model.busy()}
+          onPress={model.cancel}
+        />
         <View style={{ flex: 1 }} />
         <ActionButton
           label={tr('Save and quote')}
           icon="snippet"
           iconOnly
-          disabled={!text().trim()}
-          onPress={() => {
-            if (!model.save(props.editor.target, text(), true)) failed.set(true);
-          }}
+          disabled={!!model.busy() || !text().trim()}
+          onPress={() => model.save(editor.target, text(), true)}
         />
         <ActionButton
           label={tr('Save')}
-          disabled={!text().trim()}
+          disabled={!!model.busy() || !text().trim()}
+          loading={model.busy() === 'saving'}
           tone="primary"
-          onPress={() => model.save(props.editor.target, text(), false)}
+          onPress={() => model.save(editor.target, text(), false)}
         />
       </View>
     </>

@@ -17,16 +17,41 @@
  * under the License.
  */
 
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { messageBytes, type Row } from './history.ts';
+import type {
+  AgentAnnotationTarget,
+  AgentSavedAnnotation,
+  QuoteRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import { historyRowKey, messageBytes, type Row } from './history.ts';
+import { botSelectionId } from './messageExportSelectionCore.ts';
 import type { SelectionLocation } from './messageSelection';
 
 export type Annotation = {
   id: string;
   row: string;
+  target: AgentAnnotationTarget;
+  revision?: number;
   location: SelectionLocation;
-  quote: QuoteRef & { note: string };
+  quote: QuoteRef;
 };
+
+export function annotationRow(target: AgentAnnotationTarget) {
+  return target.kind === 'bot'
+    ? botSelectionId(target.sequence)
+    : historyRowKey(target.position, 'body');
+}
+
+export function restoreAnnotation({ id, revision, annotation }: AgentSavedAnnotation): Annotation {
+  const { target, source, start, quote } = annotation;
+  return {
+    id,
+    revision,
+    target,
+    row: annotationRow(target),
+    location: { source, start: start ?? undefined },
+    quote,
+  };
+}
 
 export function annotationLayout<T extends { id: string; top: number; height: number }>(
   cards: readonly T[],
@@ -60,7 +85,12 @@ export function annotationLayout<T extends { id: string; top: number; height: nu
   return { items, scrollTop, minHeight: viewport + scrollTop };
 }
 
-export function annotationRanges(text: string, notes: readonly Annotation[], source: string) {
+export function annotationRanges(
+  text: string,
+  notes: readonly Annotation[],
+  source: string,
+  complete = true,
+) {
   const ranges = [];
   for (const annotation of notes) {
     const { quote, location } = annotation;
@@ -71,7 +101,7 @@ export function annotationRanges(text: string, notes: readonly Annotation[], sou
     const unique = text.indexOf(excerpt, first + 1) < 0;
     let start = first;
     // NSH copy offsets count rendered UTF-16, not Markdown bytes, and can omit recycled blocks.
-    if (!unique) {
+    if (!unique || !complete) {
       if (location.source !== source || location.start === undefined) continue;
       start = location.start + quote.text.length - quote.text.trimStart().length;
       if (!text.startsWith(excerpt, start)) continue;
@@ -85,10 +115,11 @@ export function annotationSpans(
   row: Pick<Row, 'text' | 'fragments'>,
   notes: readonly Annotation[] | undefined,
   source: string,
+  complete = true,
 ): readonly { offset: number; text: string; annotation?: Annotation }[] {
   const fragments = row.fragments ?? [{ offset: 0, text: row.text }];
   if (!notes?.length) return fragments;
-  const runs = annotationRuns(row.text, notes, source);
+  const runs = annotationRuns(row.text, notes, source, complete);
   const out = [];
   let cursor = 0;
   let index = 0;
@@ -108,10 +139,15 @@ export function annotationSpans(
   return out;
 }
 
-function annotationRuns(text: string, notes: readonly Annotation[], source: string) {
+function annotationRuns(
+  text: string,
+  notes: readonly Annotation[],
+  source: string,
+  complete: boolean,
+) {
   const runs: { start: number; text: string; annotation?: Annotation }[] = [];
   let cursor = 0;
-  for (const { start, end, annotation } of annotationRanges(text, notes, source)) {
+  for (const { start, end, annotation } of annotationRanges(text, notes, source, complete)) {
     if (end <= cursor) continue;
     if (start > cursor) runs.push({ start: cursor, text: text.slice(cursor, start) });
     const from = Math.max(cursor, start);

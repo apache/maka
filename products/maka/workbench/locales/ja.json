@@ -5025,5 +5025,8 @@
   "Choose file…": "ファイルを選択…",
   "Annotations · {count}": "注釈 · {count}",
   "Quote all annotations": "すべての注釈を引用",
-  "Save and quote": "保存して引用"
+  "Save and quote": "保存して引用",
+  "Could not load annotations.": "注釈を読み込めませんでした。",
+  "Could not update annotations.": "注釈を更新できませんでした。",
+  "Highlight": "ハイライト"
 }

@@ -5699,6 +5699,11 @@ export interface ServiceMethods {
             kind: 'invalid_state';
           };
     };
+    changeMessageAnnotation: {
+      mode: 'mutation';
+      input: Runtime.AgentAnnotationChange;
+      output: Runtime.AgentAnnotationResult;
+    };
     changeSession: {
       mode: 'mutation';
       input: Runtime.AgentChangeSession;
@@ -6847,6 +6852,11 @@ export interface ServiceMethods {
         end: number;
         quote: string;
       };
+    };
+    messageAnnotations: {
+      mode: 'query';
+      input: Runtime.AgentAnnotationsRead;
+      output: Runtime.AgentAnnotationsPage;
     };
     metadata: {
       mode: 'mutation';

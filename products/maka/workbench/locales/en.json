@@ -5025,5 +5025,8 @@
   "Choose file…": "Choose file…",
   "Annotations · {count}": "Annotations · {count}",
   "Quote all annotations": "Quote all annotations",
-  "Save and quote": "Save and quote"
+  "Save and quote": "Save and quote",
+  "Could not load annotations.": "Could not load annotations.",
+  "Could not update annotations.": "Could not update annotations.",
+  "Highlight": "Highlight"
 }

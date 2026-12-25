@@ -5025,5 +5025,8 @@
   "Choose file…": "Datei auswählen…",
   "Annotations · {count}": "Anmerkungen · {count}",
   "Quote all annotations": "Alle Anmerkungen zitieren",
-  "Save and quote": "Speichern und zitieren"
+  "Save and quote": "Speichern und zitieren",
+  "Could not load annotations.": "Anmerkungen konnten nicht geladen werden.",
+  "Could not update annotations.": "Anmerkungen konnten nicht aktualisiert werden.",
+  "Highlight": "Markieren"
 }

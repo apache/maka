@@ -1230,6 +1230,8 @@ struct CapsuleManifest {
     /// Pre-upgrade annotated quote note persisted on `side_session_id` via `agent.send`.
     #[serde(default)]
     annotated_quote_note: Option<String>,
+    #[serde(default)]
+    passage_annotation: Option<Value>,
     room_id: String,
     room_pre_message: String,
     #[serde(default)]
@@ -3867,6 +3869,26 @@ async fn produce_capsule(
         assert_eq!(side["kind"], "forked", "{side}");
         assert_eq!(side["session"]["branch"]["side"], true, "{side}");
         let side_session_id = side["session"]["id"].as_str().unwrap().to_owned();
+        let source = call(&client, "agent", "history", json!({
+            "sessionId": primary_session_id, "position": {"kind":"tail"}, "view":"conversation"
+        }), Attachments::new()).await;
+        let passage = source["chunks"].as_array().unwrap().iter()
+            .find(|chunk| chunk["role"] == "user" && chunk["text"].as_str()
+                .is_some_and(|text| text.starts_with("Run pre-upgrade verification")))
+            .expect("pre-upgrade user message");
+        let passage_annotation = json!({
+            "id": Uuid::new_v4(), "revision": 1,
+            "annotation": {
+                "target": {"kind":"history", "position":passage["position"]},
+                "source":"plain", "start":4,
+                "quote":{"text":"pre-upgrade", "note":format!("Independent note {nonce}")}
+            }
+        });
+        let saved = call(&client, "agent", "changeMessageAnnotation", json!({
+            "sessionId":primary_session_id, "id":passage_annotation["id"],
+            "edit":{"kind":"save", "annotation":passage_annotation["annotation"]}
+        }), Attachments::new()).await;
+        assert_eq!(saved["revision"], 1);
         let annotated_quote_note = format!("compat annotation note {nonce}");
         let annotated_send = call(
             &client,
@@ -4216,6 +4238,7 @@ async fn produce_capsule(
             forked_session_id,
             side_session_id: Some(side_session_id),
             annotated_quote_note: Some(annotated_quote_note),
+            passage_annotation: Some(passage_annotation),
             room_id,
             room_pre_message,
             room_pre_remote_op: Some(room_pre_remote_op),
@@ -5827,6 +5850,22 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(first["role"], "user");
         assert_eq!(first["offset"], 0);
         assert!(first["position"]["sequence"].as_u64().unwrap() > pre_continuation_through);
+
+        if let Some(expected) = &manifest.passage_annotation {
+            let restored = call(&client, "agent", "messageAnnotations", json!({
+                "sessionId": manifest.primary_session_id
+            }), Attachments::new()).await;
+            assert_eq!(restored["entries"], json!([expected]));
+            let deleted = call(&client, "agent", "changeMessageAnnotation", json!({
+                "sessionId": manifest.primary_session_id, "id": expected["id"],
+                "edit":{"kind":"delete","expectedRevision":expected["revision"]}
+            }), Attachments::new()).await;
+            assert_eq!(deleted["revision"], 2);
+            let remaining = call(&client, "agent", "messageAnnotations", json!({
+                "sessionId": manifest.primary_session_id
+            }), Attachments::new()).await;
+            assert_eq!(remaining["entries"], json!([]));
+        }
 
         // Verify pre-upgrade annotated quote survived cold migration on side_session_id.
         if let (Some(side_id), Some(expected_note)) = (

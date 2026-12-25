@@ -5025,5 +5025,8 @@
   "Choose file…": "选择文件…",
   "Annotations · {count}": "批注 · {count}",
   "Quote all annotations": "引用本条全部批注",
-  "Save and quote": "保存并引用"
+  "Save and quote": "保存并引用",
+  "Could not load annotations.": "无法加载批注。",
+  "Could not update annotations.": "无法更新批注。",
+  "Highlight": "高亮"
 }

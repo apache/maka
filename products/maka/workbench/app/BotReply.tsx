@@ -72,7 +72,11 @@ import {
 import { botSelectionId, isBotMessageExportable } from './messageExportSelectionCore';
 import { MessageSelectCheckbox, type MessageMultiSelectHandle } from './MessageSelectionBar';
 import { annotationHighlights, type MessageAnnotations } from './MessageAnnotations';
-import { createMessageSelection, type SelectionLocation } from './messageSelection';
+import {
+  createMessageSelection,
+  type AnnotationAction,
+  type SelectionLocation,
+} from './messageSelection';
 import { isQuickQaSelectionAvailable } from './quickQaAvailability';
 import { quickQaSelection } from './quickQaSelection';
 import { SelectionToolbar } from './SelectionToolbar';
@@ -117,6 +121,7 @@ export function BotReply(props: {
     message: BotTranscriptMessage,
     text: string,
     location?: SelectionLocation,
+    action?: AnnotationAction,
   ): boolean | void;
   annotations?: MessageAnnotations;
   askBeside?(
@@ -213,7 +218,10 @@ export function BotReply(props: {
               : undefined,
           );
           const selection = createMessageSelection();
-          const rowAnnotations = props.annotations?.forRow(selectionId);
+          const rowAnnotations = props.annotations?.forRow(
+            selectionId,
+            () => message().text.length,
+          );
           rowAnnotations?.bind(selection);
           if (props.scrollTick) {
             let lastTick = props.scrollTick();
@@ -728,10 +736,11 @@ export function BotReply(props: {
                       ? (passage) => props.quote?.(message(), passage) !== false
                       : undefined
                   }
-                  onComment={
+                  allowHighlight={!!props.annotations}
+                  onAnnotate={
                     props.comment
-                      ? (passage, location) =>
-                          props.comment?.(message(), passage, location) !== false
+                      ? (passage, location, action) =>
+                          props.comment?.(message(), passage, location, action) !== false
                       : undefined
                   }
                   onAsk={

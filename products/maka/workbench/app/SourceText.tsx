@@ -18,7 +18,7 @@
  */
 
 import { Text } from 'nsh';
-import type { Row } from './history';
+import { hasCompleteBody, hasTextPrefix, type Row } from './history';
 import type { RowAnnotations } from './MessageAnnotations';
 import { annotationSpans } from './messageAnnotationCore';
 import { C } from './ui';
@@ -30,11 +30,21 @@ export function SourceText(props: {
   annotations?: RowAnnotations;
   source?: string;
 }) {
+  const spans = () => {
+    const row = props.row();
+    const notes = props.annotations?.notes();
+    const source = props.source ?? 'plain';
+    if (!notes?.length) return annotationSpans(row, undefined, source);
+    const complete = hasCompleteBody(row);
+    return annotationSpans(
+      row,
+      complete || hasTextPrefix(row) ? notes : undefined,
+      source,
+      complete,
+    );
+  };
   return (
-    <Each
-      of={annotationSpans(props.row(), props.annotations?.notes(), props.source ?? 'plain')}
-      key={(fragment) => fragment.offset}
-    >
+    <Each of={spans()} key={(fragment) => fragment.offset}>
       {(fragment) => (
         <Text
           textSource={{ id: props.sourceId, offset: fragment().offset }}
@@ -42,8 +52,8 @@ export function SourceText(props: {
             fragment().annotation
               ? {
                   backgroundColor: props.annotations?.active(fragment().annotation!.id)
-                    ? C.accent + '28'
-                    : undefined,
+                    ? C.accent + '40'
+                    : C.accent + '20',
                   textDecorationLine: 'underline',
                   textDecorationColor: C.accentText,
                 }

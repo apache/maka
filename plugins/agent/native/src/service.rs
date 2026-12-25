@@ -28,6 +28,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::sync::Arc;
 
+mod annotations;
 mod catalog;
 mod worker_progress;
 use catalog::{
@@ -458,6 +459,14 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "messageAnnotations" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(annotations::list(&owner, &context, decode(input)?).await?)
+            }),
+            "changeMessageAnnotation" => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    annotations::change(&owner, &context, decode(input)?).await
+                })
+            }
             "changeGoal" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner

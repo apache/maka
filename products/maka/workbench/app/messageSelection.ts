@@ -25,6 +25,8 @@ export type SelectionPressHandlers = {
   onPress(): void;
 };
 
+export type AnnotationAction = 'comment' | 'highlight';
+
 export type SelectionLocation = {
   source: string;
   start?: number;

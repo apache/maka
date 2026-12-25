@@ -21,7 +21,7 @@ import type { JSX } from 'nsh';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
-import { hasTextPrefix, messageBytes, type Row } from './history';
+import { hasCompleteBody, hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
@@ -133,8 +133,12 @@ export function MarkdownBody(props: {
         : splitSpecMarkdown(text);
     return text.includes('maka://room-invite/v1?') ? withRoomInvitations(parts) : parts;
   });
-  const annotations = annotationHighlights(props.annotations, segments, () =>
-    props.interactiveBlocks === false ? [] : markdownExtensions,
+  const annotations = annotationHighlights(
+    props.annotations,
+    segments,
+    () => (props.interactiveBlocks === false ? [] : markdownExtensions),
+    false,
+    () => props.text !== undefined || hasCompleteBody(props.row()),
   );
   const markers = computed(() => {
     const citations = props.citations?.();

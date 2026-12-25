@@ -47,6 +47,8 @@ mod github;
 pub use github::*;
 mod symbols;
 pub use symbols::*;
+mod annotations;
+pub use annotations::*;
 mod goal;
 mod imports;
 pub use goal::*;
@@ -2676,6 +2678,14 @@ pub fn contract() -> Contract {
                         output: schemars::schema_for!(ToolNames).into(),
                         resources: BTreeMap::new(),
                     },
+                ),
+                (
+                    "messageAnnotations".into(),
+                    method::<AnnotationsRead, AnnotationsPage>(MethodMode::Query),
+                ),
+                (
+                    "changeMessageAnnotation".into(),
+                    method::<AnnotationChange, AnnotationResult>(MethodMode::Mutation),
                 ),
                 (
                     "goal".into(),

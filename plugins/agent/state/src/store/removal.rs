@@ -126,6 +126,9 @@ const SESSION_RELEASES: &[Step] = &[
     Step::Session("DELETE FROM agent_queue_heads WHERE session=?1"),
     Step::Session("DELETE FROM agent_cell_notifications WHERE session=?1"),
     Step::Session("DELETE FROM agent_session_values WHERE session=?1"),
+    Step::Session(
+        "DELETE FROM plugin_data WHERE package_id='maka.agent.annotations' AND scope_id='session:' || ?1",
+    ),
     Step::Session("DELETE FROM agent_session_loaded_tools WHERE session=?1"),
     Step::Session("DELETE FROM agent_interaction_capabilities WHERE session=?1"),
     Step::Session(

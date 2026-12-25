@@ -5025,5 +5025,8 @@
   "Choose file…": "Scegli file…",
   "Annotations · {count}": "Annotazioni · {count}",
   "Quote all annotations": "Cita tutte le annotazioni",
-  "Save and quote": "Salva e cita"
+  "Save and quote": "Salva e cita",
+  "Could not load annotations.": "Impossibile caricare le annotazioni.",
+  "Could not update annotations.": "Impossibile aggiornare le annotazioni.",
+  "Highlight": "Evidenzia"
 }

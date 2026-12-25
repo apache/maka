@@ -5025,5 +5025,8 @@
   "Choose file…": "Выбрать файл…",
   "Annotations · {count}": "Примечания · {count}",
   "Quote all annotations": "Цитировать все примечания",
-  "Save and quote": "Сохранить и цитировать"
+  "Save and quote": "Сохранить и цитировать",
+  "Could not load annotations.": "Не удалось загрузить аннотации.",
+  "Could not update annotations.": "Не удалось обновить аннотации.",
+  "Highlight": "Выделить"
 }

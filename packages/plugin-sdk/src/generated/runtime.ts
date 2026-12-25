@@ -238,6 +238,10 @@ export type RuntimeProtocol =
   | AgentAttachmentUploadResult
   | AgentMarkRead
   | AgentMarkReadResult
+  | AgentAnnotationsRead
+  | AgentAnnotationsPage
+  | AgentAnnotationChange
+  | AgentAnnotationResult
   | AgentWatch
   | AgentPendingInteractions
   | AgentInteractionRead
@@ -4049,6 +4053,25 @@ export type AgentMarkReadResult =
   | {
       kind: 'rejected';
       reason: AgentRejection;
+    };
+export type AgentAnnotationTarget =
+  | {
+      kind: 'history';
+      position: HistoryRowAddress;
+    }
+  | {
+      kind: 'bot';
+      sequence: number;
+    };
+export type AgentAnnotationEdit =
+  | {
+      kind: 'save';
+      expectedRevision?: number | null;
+      annotation: AgentPassageAnnotation;
+    }
+  | {
+      kind: 'delete';
+      expectedRevision: number;
     };
 export type AgentInteractionKind =
   | 'session_approval'
@@ -9185,6 +9208,33 @@ export interface AgentAttachment {
 export interface AgentMarkRead {
   sessionId: string;
   messageId?: string | null;
+}
+export interface AgentAnnotationsRead {
+  sessionId: string;
+  after?: string | null;
+}
+export interface AgentAnnotationsPage {
+  entries: AgentSavedAnnotation[];
+  nextAfter?: string | null;
+}
+export interface AgentSavedAnnotation {
+  id: string;
+  revision: number;
+  annotation: AgentPassageAnnotation;
+}
+export interface AgentPassageAnnotation {
+  target: AgentAnnotationTarget;
+  source: string;
+  start?: number | null;
+  quote: QuoteRef;
+}
+export interface AgentAnnotationChange {
+  sessionId: string;
+  id: string;
+  edit: AgentAnnotationEdit;
+}
+export interface AgentAnnotationResult {
+  revision: number;
 }
 export interface AgentWatch {
   sessionId: string;
