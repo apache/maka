@@ -547,6 +547,15 @@ export const captionTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
+/** Optical text style for single-line sidebar row labels. */
+export const sidebarLabelStyle: TextStyle =
+  platform.idiom === 'terminal'
+    ? { fontSize: fontSizes.secondary, lineHeight: 16 }
+    : {
+        fontSize: fontSizes.secondary,
+        lineHeight: 18,
+        transform: [{ translateY: -0.5 }],
+      };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
 export const codeTextStyle = {

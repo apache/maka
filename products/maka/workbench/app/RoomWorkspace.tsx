@@ -102,6 +102,7 @@ import {
   radius,
   SearchClearButton,
   sectionHeaderTextStyle,
+  sidebarLabelStyle,
   sidebarSelectedRowStyle,
   sidebarSelectedUsesSheet,
   stateLayer,
@@ -112,7 +113,13 @@ import {
   fontSizes,
 } from './ui';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import { sidebarIconSize, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import {
+  PANEL_INSET,
+  sidebarIconSize,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  windowDrag,
+} from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ContextMenu, Input, inlineSidebarTitle, sidebarTopInset } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
@@ -832,6 +839,7 @@ export function createRoomWorkspace(options: {
             backgroundColor: C.chrome,
             padding: platform.idiom === 'terminal' ? 12 : 16,
             paddingTop: sidebarTopInset(),
+            paddingBottom: platform.idiom === 'terminal' ? 12 : PANEL_INSET,
             gap: 8,
           }}
         >
@@ -1062,7 +1070,7 @@ export function createRoomWorkspace(options: {
                             <Text
                               style={[
                                 {
-                                  fontSize: fontSizes.secondary,
+                                  ...sidebarLabelStyle,
                                   fontWeight: isActive() ? fontWeights.medium : fontWeights.regular,
                                   color: isActive() ? C.text : C.secondary,
                                 },
@@ -1213,9 +1221,7 @@ export function createRoomWorkspace(options: {
               focusStyle={quietFocusStyle()}
             >
               <Icon name="settings" size={sidebarIconSize()} color={C.muted} />
-              <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>
-                {tr('Settings')}
-              </Text>
+              <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>{tr('Settings')}</Text>
             </Button>
             <If when={roomFilter() === 'all'}>
               <Button
