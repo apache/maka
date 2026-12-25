@@ -213,11 +213,10 @@ impl Owner {
                             ExecutorError::Provider("agent_external_catalog_invalid".into())
                         })?
                         .unwrap_or_default(),
-                    source_name: if runtime_id
-                        .parse::<maka_agent_api::executor::NativeRuntime>()
-                        .is_ok()
+                    source_name: if let Ok(native) =
+                        runtime_id.parse::<maka_agent_api::executor::NativeRuntime>()
                     {
-                        format!("Native CLI · {runtime_id}")
+                        format!("Native CLI · {}", native.name())
                     } else {
                         let name = runtime
                             .get("name")
@@ -255,31 +254,38 @@ impl Owner {
         input: ModelsRead,
         cancellation: &CancellationToken,
     ) -> Result<ModelsPage, String> {
-        let (query, continuation, read) = match input {
-            ModelsRead::Start { query } => (query, None, CatalogRead::Refresh),
+        let (query, limit, continuation, read) = match input {
+            ModelsRead::Start { query, limit } => (query, limit, None, CatalogRead::Refresh),
             ModelsRead::Continue { revision, cursor } => (
                 cursor.query,
+                cursor.limit,
                 Some((revision, cursor.offset)),
                 CatalogRead::Snapshot,
             ),
         };
-        self.models_page(query, continuation, read, cancellation)
+        self.models_page(query, limit, continuation, read, cancellation)
             .await
     }
 
     pub(crate) async fn models_page(
         &self,
         query: String,
+        limit: Option<u32>,
         continuation: Option<(String, u64)>,
         read: CatalogRead,
         cancellation: &CancellationToken,
     ) -> Result<ModelsPage, String> {
+        const DEFAULT_MODEL_PAGE_LIMIT: usize = 16;
+        const MAX_MODEL_PAGE_LIMIT: usize = 2048;
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Cancelled.to_string());
         }
         if query.chars().any(char::is_control) {
             return Err("agent_model_query_invalid".into());
         }
+        let page_size = limit
+            .map(|value| (value as usize).clamp(1, MAX_MODEL_PAGE_LIMIT))
+            .unwrap_or(DEFAULT_MODEL_PAGE_LIMIT);
         let mut choices = self.native_choices().await?;
         let mut refreshing = false;
         match self.external_choices(None, read, cancellation).await {
@@ -321,8 +327,8 @@ impl Owner {
         if offset > choices.len() {
             return Err("agent_model_cursor_invalid".into());
         }
-        let complete = choices.len().saturating_sub(offset) <= 16;
-        let choices = choices.into_iter().skip(offset).take(16).collect();
+        let complete = choices.len().saturating_sub(offset) <= page_size;
+        let choices = choices.into_iter().skip(offset).take(page_size).collect();
         Ok(ModelsPage::Ready {
             revision,
             choices,
@@ -330,7 +336,8 @@ impl Owner {
             complete,
             next: (!complete).then_some(ModelsCursor {
                 query,
-                offset: (offset + 16) as u64,
+                offset: (offset + page_size) as u64,
+                limit,
             }),
         })
     }

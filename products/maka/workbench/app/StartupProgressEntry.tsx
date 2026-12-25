@@ -19,7 +19,7 @@
 
 import { Canvas, Text, View, host as shell, mount, reduceMotion, signal } from 'nsh';
 import { Window } from 'nsh/desktop';
-import { WINDOW_CONTROLS_OFFSET, WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
+import { mainWindowTitleBar, WINDOW_MIN_SIZE } from './chrome';
 import { tr } from './locale';
 import { installWorkbenchLocaleCatalog } from './localeCatalog';
 import {
@@ -140,12 +140,9 @@ function StartupProgressEntry() {
     <Window
       id="main"
       title="Maka"
-      titleBar={{
-        style: 'hidden',
-        height: windowTitleBarHeight,
-        controlsOffset: WINDOW_CONTROLS_OFFSET,
-      }}
+      titleBar={mainWindowTitleBar()}
       minSize={WINDOW_MIN_SIZE}
+      defaultPosition="center"
       onClosePress={() => shell.post('desktop.quit')}
       restoreBounds
     >

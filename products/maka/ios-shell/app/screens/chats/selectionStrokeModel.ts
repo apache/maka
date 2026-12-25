@@ -68,7 +68,7 @@ export function strokeModel(start: Finger[], width: number) {
     measured(y: number) {
       offset = y;
     },
-    move(points: Finger[]): 'cancel' | 'stop' | 'move' {
+    move(points: Finger[]): 'cancel' | 'stop' | 'claim' | 'move' {
       if (cancelled) return 'cancel';
       const [a, b] = start.map((p) => points.find((q) => q.identifier === p.identifier));
       if (points.length !== 2 || !a || !b) {
@@ -91,7 +91,8 @@ export function strokeModel(start: Finger[], width: number) {
         return 'cancel';
       }
       finger = undefined;
-      if (da * db <= 0 || Math.abs(dy) < 20 || Math.abs(dy) < 1.5 * Math.abs(dx)) return 'stop';
+      if (da * db <= 0 || Math.abs(dy) < 1.5 * Math.abs(dx)) return 'stop';
+      if (Math.abs(dy) < 20) return 'claim';
       finger = origin + dy;
       extend();
       return 'move';
@@ -123,6 +124,9 @@ export function strokeModel(start: Finger[], width: number) {
         keys: keys.length && visited.size >= 2 ? (entering ? [...visited] : keys) : [],
         entering,
       };
+    },
+    selected() {
+      return !cancelled && visited.size >= 2 ? [...visited] : [];
     },
     next(step: number, enabled: boolean): 'stop' | 'scroll' {
       return step && enabled && !cancelled ? 'scroll' : 'stop';

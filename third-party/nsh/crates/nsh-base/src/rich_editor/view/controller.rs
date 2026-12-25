@@ -2811,7 +2811,7 @@ impl Rv {
                 .map(|f| RichEditorFile {
                     name: f.name.clone(),
                     mime: f.mime.clone(),
-                    data: f.data.clone(),
+                    data: f.data.to_vec(),
                 })
                 .collect();
             return Some(RichEditorEvent::PasteFiles(RichEditorPastedFiles {

@@ -57,15 +57,18 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  controlWellRadius,
   fontSizes,
   fontWeights,
   ink,
   inputTextStyle,
   lineWidth,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  segmentedThumbStyle,
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
@@ -210,7 +213,7 @@ function SegmentedBar<T extends string>(props: {
           ? {}
           : {
               padding: 2,
-              borderRadius: radius(12),
+              borderRadius: controlWellRadius(radius(PILL), 2),
               backgroundColor: ink(0.055),
               alignSelf: 'flex-start' as const,
             }),
@@ -222,6 +225,7 @@ function SegmentedBar<T extends string>(props: {
             label={opt().label}
             selected={opt().value === props.value}
             tone={opt().value === props.value ? undefined : 'quiet'}
+            style={opt().value === props.value ? segmentedThumbStyle() : undefined}
             disabled={props.disabled}
             onPress={() => props.onChange(opt().value)}
           />

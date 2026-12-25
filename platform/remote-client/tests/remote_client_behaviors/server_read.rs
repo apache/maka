@@ -292,7 +292,7 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
                 host.apply_server_directory(
                     roster_id,
                     host.server_directory_generation(),
-                    [(peer.clone(), "Traveler".into())].into(),
+                    [(peer.clone(), ("Traveler".into(), ServerDeviceRole::Device))].into(),
                     None,
                     BTreeMap::new(),
                     Vec::new(),
@@ -400,7 +400,7 @@ async fn server_dial_reports_local_block_only_for_a_current_member() {
                 .apply_server_directory(
                     *roster_id,
                     old_generation,
-                    [(peer.clone(), "Traveler".into())].into(),
+                    [(peer.clone(), ("Traveler".into(), ServerDeviceRole::Device))].into(),
                     None,
                     BTreeMap::new(),
                     Vec::new(),

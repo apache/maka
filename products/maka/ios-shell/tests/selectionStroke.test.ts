@@ -19,6 +19,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { scrollingStroke } from '../app/screens/chats/selectionStroke.ts';
 import { strokeModel, type Frame } from '../app/screens/chats/selectionStrokeModel.ts';
 
 const pair = (y: number, x = 100) =>
@@ -141,4 +142,70 @@ test('one finger, edge gestures, horizontal movement, pinch and third touches do
     assert.equal(model.move(pair(220)), 'cancel');
     assert.deepEqual(model.select(catalog, 40, 340, inset).keys, []);
   }
+});
+
+const view = (y: number, height: number) => ({
+  measure: async () => ({
+    pagePosition: { x: 0, y },
+    bounds: { origin: { x: 0, y: 0 }, size: { width: 360, height } },
+  }),
+});
+
+test('a new sweep commits on lift, an existing selection extends live, and cancellation discards the sweep', async () => {
+  for (const mode of ['start', 'extend', 'cancel']) {
+    const selected: string[] = [];
+    const stroke = scrollingStroke(
+      pair(100),
+      360,
+      {
+        ref: { ...view(0, 500), scrollTo: () => assert.fail('away from the edge') },
+        offset: () => 0,
+        insets: () => inset,
+      },
+      () => ['a', 'b', 'c'].map((key, i) => ({ key, view: view(60 + i * 60, 60) })),
+      () => true,
+      () => mode === 'extend',
+      (keys) => selected.push(...keys),
+    )!;
+    assert.equal(stroke.move(pair(105)), false);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(stroke.move(pair(110)), true);
+    stroke.grant();
+    stroke.move(pair(210));
+    assert.deepEqual(selected, mode === 'extend' ? ['a', 'b', 'c'] : []);
+    if (mode === 'cancel') stroke.cancel();
+    stroke.finish();
+    assert.deepEqual(selected, mode === 'cancel' ? [] : ['a', 'b', 'c']);
+  }
+});
+
+test('lift includes the newly mounted edge row before the next periodic measurement', async () => {
+  let offset = 0;
+  const selected: string[] = [];
+  const stroke = scrollingStroke(
+    pair(60),
+    360,
+    {
+      ref: { ...view(0, 300), scrollTo: () => assert.fail('manual scroll') },
+      offset: () => offset,
+      insets: () => ({ top: 0, bottom: 0 }),
+    },
+    () =>
+      Array.from({ length: 7 }, (_, i) => {
+        const key = Math.floor(offset / 40) + i;
+        return { key: String(key), view: view(key * 40 - offset, 40) };
+      }),
+    () => true,
+    () => false,
+    (keys) => selected.push(...keys),
+  )!;
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await flush();
+  assert.ok(stroke.move(pair(243)));
+  stroke.grant();
+  offset = 40;
+  stroke.scroll();
+  await flush();
+  stroke.finish();
+  assert.deepEqual(selected, ['1', '2', '3', '4', '5', '6', '7']);
 });

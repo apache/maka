@@ -373,6 +373,7 @@ export interface ConversationPreviewHandle {
   leaveAutomations?(beforeConfirm?: () => void): Promise<boolean>;
   workspaceState?(): 'loading' | 'ready' | 'unavailable';
   modalSuppressed(): boolean;
+  hide?(): void;
   close(): void;
   focused(): boolean;
 }

@@ -309,8 +309,6 @@ function App() {
   const dialog = createPreviewDialog({
     shown: () => inWorkbench() && resources.shown(),
     suppressed: () => false,
-    focused: resources.focused,
-    close: closePreview,
   });
   const openWorkbook = () => {
     admitted.set(['session-a']);
@@ -664,10 +662,10 @@ function App() {
           closePreview={closePreview}
           navigation={() => null}
           preview={(docked) => (
-            <View style={{ flex: 1 }}>
-              <Text>{docked ? 'Docked workbook' : 'Workbook dialog'}</Text>
+            <View ref={resources.attach} style={{ flex: 1 }}>
+              <Text>{docked() ? 'Docked workbook' : 'Workbook dialog'}</Text>
               <Text>{delivered()}</Text>
-              <If when={docked} else={<Button onPress={closePreview}>Close preview</Button>}>
+              <If when={docked()} else={<Button onPress={closePreview}>Close preview</Button>}>
                 <Button onPress={() => resources.setFullscreen(!resources.fullscreen())}>
                   {resources.fullscreen() ? 'Restore workbook' : 'Fullscreen workbook'}
                 </Button>
@@ -676,7 +674,7 @@ function App() {
                 model={activeFileModel()!}
                 openImageViewer={() => {}}
                 selectionAsk={{
-                  insideDialog: !docked,
+                  insideDialog: false,
                   mode: () => 'send',
                   deliver: (quote, text, mode) =>
                     resources.deliverPrompt('session-a', { quotes: [quote], text }, mode),
@@ -691,6 +689,9 @@ function App() {
           )}
         >
           <Button onPress={() => {}}>Conversation</Button>
+          <Button onPress={() => resources.toggleStage({ sessionId: 'session-a' })}>
+            {resources.shown() ? 'Hide workspace' : 'Show workspace'}
+          </Button>
         </Workbench>
       </HostProvider>
     </If>

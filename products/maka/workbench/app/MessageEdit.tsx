@@ -115,7 +115,12 @@ export function MessageEdit(
   });
   return (
     <If when={!props.menuOnly && target() !== null}>
-      <IconButton label={tr('Edit message')} icon="edit" onPress={inputAction(edit, target())} />
+      <IconButton
+        compact
+        label={tr('Edit message')}
+        icon="edit"
+        onPress={inputAction(edit, target())}
+      />
     </If>
   );
 }
@@ -185,6 +190,7 @@ export function RegenerateInFork(
   return (
     <If when={!props.menuOnly && target() !== null}>
       <IconButton
+        compact
         label={tr('Regenerate in a fork')}
         tooltip={pending() ? tr('Creating fork…') : undefined}
         icon="refresh"
