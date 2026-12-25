@@ -131,7 +131,7 @@ function chat(t, bytes, intercept, attachmentRange) {
     },
     '../bridge': {
       attachmentRange,
-      async hostQuery(endpoint, method, { source, offset }, rootId, generation) {
+      async hostQuery(endpoint, method, { sessionId, source, offset }, rootId, generation) {
         assert.equal(generation, epoch);
         assert.equal(endpoint, 'agent');
         assert.equal(method, 'attachmentImage');
@@ -145,7 +145,7 @@ function chat(t, bytes, intercept, attachmentRange) {
           totalBytes: bytes,
           data: data.subarray(offset, offset + 32768).toString('base64'),
         };
-        await intercept?.(page);
+        await intercept?.(page, sessionId);
         return page;
       },
     },
@@ -168,7 +168,7 @@ function chat(t, bytes, intercept, attachmentRange) {
     if (!rowFirst) row.refresh();
   }
   function mount(id) {
-    const image = preview.inlineImage(() => id);
+    const image = preview.inlineImage(() => ({ kind: 'artifact', id }));
     const render = effects.pop();
     let release = cleanups.pop();
     return {
@@ -333,6 +333,27 @@ test('retry publishes the current workspace file metadata after replacement', as
     assert.equal(state.kind, 'ready');
     assert.deepEqual(state.request.info, { name: 'latest', mimeType, bytes });
   }
+});
+
+test('worker images wait for a tap and page and cache separately from local images', async (t) => {
+  const owners = [];
+  const { preview } = chat(t, 32769, (page, sessionId) => {
+    assert.deepEqual(page.source, { kind: 'artifact', id: 'shot' });
+    owners.push(sessionId);
+  });
+  const source = { kind: 'artifact', id: 'shot', sessionId: 'worker' };
+  preview.inlineImage(() => source);
+  assert.deepEqual(owners, []);
+  await preview.open({ location: { kind: 'remote', source } });
+  assert.equal(preview.state().kind, 'ready');
+  assert.equal(preview.replyImage(), undefined);
+  const worker = preview.state().url;
+  await preview.open(request('shot'));
+  assert.equal(preview.state().kind, 'ready');
+  assert.notEqual(preview.state().url, worker);
+  await preview.open({ location: { kind: 'remote', source } });
+  assert.equal(preview.state().url, worker);
+  assert.deepEqual(owners, ['worker', 'worker', 'chat', 'chat']);
 });
 
 test('rows and a tap share one verified paged read across recycling', async (t) => {
