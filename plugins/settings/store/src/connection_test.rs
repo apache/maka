@@ -48,7 +48,13 @@ impl ConfigurationStore {
         self.transaction(TransactionMode::Deferred, move |tx| {
             use ConnectionEffectRejectionReason as Rejected;
             use ConnectionTestPreparation as Preparation;
-            let Some(connection) = catalog::find(tx, &input.connection_id)? else {
+            let catalog = catalog::read(tx)?;
+            let default_target = catalog.default_target;
+            let Some(connection) = catalog
+                .connections
+                .into_iter()
+                .find(|row| row.connection_id == input.connection_id)
+            else {
                 return Ok(Preparation::Rejected(Rejected::ConnectionNotFound));
             };
             if !connection.enabled {
@@ -72,10 +78,27 @@ impl ConfigurationStore {
                     "connection test model is not in the canonical model set".into(),
                 ));
             }
+            let model_id = input.model_id.or_else(|| {
+                default_target
+                    .filter(|target| target.connection_id == material.connection.connection_id)
+                    .map(|target| target.model_id)
+                    .filter(|id| chat_capable(&material.connection, id))
+                    .or_else(|| {
+                        material
+                            .connection
+                            .enabled_model_ids
+                            .iter()
+                            .find(|id| chat_capable(&material.connection, id))
+                            .cloned()
+                    })
+            });
+            let Some(model_id) = model_id else {
+                return Ok(Preparation::Rejected(Rejected::NoEnabledModel));
+            };
             Ok(Preparation::Ready(Box::new(PreparedConnectionTest {
                 store,
                 material,
-                model_id: input.model_id,
+                model_id: Some(model_id),
             })))
         })
         .await
@@ -144,6 +167,13 @@ impl PreparedConnectionTest {
     }
 }
 
+fn chat_capable(row: &ConnectionCatalogEntry, model_id: &str) -> bool {
+    row.models
+        .iter()
+        .find(|model| model.id == model_id)
+        .is_none_or(|model| crate::model_catalog::is_chat_capable(row, model))
+}
+
 fn summary(test: &ConnectionTestProjection) -> ConnectionTestSummary {
     match test {
         ConnectionTestProjection::Verified { checked_at, .. } => ConnectionTestSummary {
@@ -169,8 +199,10 @@ fn summary(test: &ConnectionTestProjection) -> ConnectionTestSummary {
                     ConnectionTestErrorClass::ProviderUnavailable
                 }
                 ConnectionEffectFailureClass::Network => ConnectionTestErrorClass::Network,
-                ConnectionEffectFailureClass::InvalidResponse
-                | ConnectionEffectFailureClass::Unknown => ConnectionTestErrorClass::Unknown,
+                ConnectionEffectFailureClass::InvalidResponse => {
+                    ConnectionTestErrorClass::InvalidResponse
+                }
+                ConnectionEffectFailureClass::Unknown => ConnectionTestErrorClass::Unknown,
             }),
         },
     }

@@ -161,6 +161,7 @@ function Fixture() {
             enabledModelIds: [...enabledModelIds],
             modelOverrides: { ...modelOverrides },
             requestBodyOverlay: null,
+            lastTest: null,
           },
         };
       }

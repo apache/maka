@@ -431,6 +431,9 @@ impl Handler for Settings {
                 "discoverModels" => {
                     super::setup::discover(&store, &public_catalog, input, context).await
                 }
+                "testConnection" => {
+                    super::setup::test(&store, &public_catalog, input, context).await
+                }
                 "loginCredential" => {
                     let snapshot = public_catalog
                         .snapshot

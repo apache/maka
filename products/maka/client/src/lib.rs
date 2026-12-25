@@ -175,7 +175,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "deleteGitHubToken"
             ))
         || (endpoint == "skills" && matches!(method, "install" | "update" | "delete"))
-        || (endpoint == "setup" && method == "discoverModels")
+        || (endpoint == "setup" && matches!(method, "discoverModels" | "testConnection"))
         || (endpoint == "management"
             && matches!(
                 method,

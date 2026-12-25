@@ -365,6 +365,10 @@ pub struct ConnectionEditingFacts {
         with = "maka_plugin_core::wire_schema::RequiredNullable<BTreeMap<String, serde_json::Value>>"
     )]
     pub request_body_overlay: Option<serde_json::Value>,
+    #[schemars(
+        with = "maka_plugin_core::wire_schema::RequiredNullable<maka_agent_facts::configuration::ConnectionTestSummary>"
+    )]
+    pub last_test: Option<maka_agent_facts::configuration::ConnectionTestSummary>,
 }
 #[derive(Serialize, JsonSchema)]
 #[serde(
@@ -997,12 +1001,22 @@ pub fn setup_contract() -> Contract {
         version: 1,
         transport: Transport::Remote,
         interface: Interface::Service {
-            methods: BTreeMap::from([(
-                "discoverModels".into(),
-                method::<maka_agent_facts::configuration::ConnectionCredentialTarget, SetupResult>(
-                    MethodMode::Mutation,
+            methods: BTreeMap::from([
+                (
+                    "discoverModels".into(),
+                    method::<
+                        maka_agent_facts::configuration::ConnectionCredentialTarget,
+                        SetupResult,
+                    >(MethodMode::Mutation),
                 ),
-            )]),
+                (
+                    "testConnection".into(),
+                    method::<
+                        maka_agent_facts::configuration::ConnectionTestRunInput,
+                        maka_agent_facts::configuration::ConnectionTestRunResult,
+                    >(MethodMode::Mutation),
+                ),
+            ]),
         },
     }
 }

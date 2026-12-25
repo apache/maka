@@ -36,7 +36,7 @@ import {
 import { Tab, Tabs } from 'nsh/base';
 import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
-import type { ConnectionEditor, ModelSettingsOwner } from './settings';
+import type { ConnectionEditor, ConnectionModelTest, ModelSettingsOwner } from './settings';
 import { ConnectionLogin } from './ConnectionLogin';
 import { baseUrlPlaceholder } from './connectionEndpoint';
 import { ExternalAgentSection } from './ExternalAgentSettings';
@@ -351,16 +351,66 @@ function ConnectionStandardForm(props: {
         })
       : tr('{enabled} of {total} enabled', { enabled, total });
   };
+  const failureLabel = (errorClass: string) =>
+    errorClass === 'auth'
+      ? tr('Authentication')
+      : errorClass === 'timeout'
+        ? tr('Timeout')
+        : errorClass === 'provider_unavailable'
+          ? tr('Provider unavailable')
+          : errorClass === 'network'
+            ? tr('Network')
+            : errorClass === 'invalid_response'
+              ? tr('Invalid response')
+              : tr('Unknown');
+  const testLabel = (state: ConnectionModelTest | undefined) => {
+    if (!state) return undefined;
+    if (state.kind === 'testing') return tr('Testing…');
+    if (state.kind === 'superseded') return tr('Superseded by newer settings');
+    if (state.kind === 'not_applicable') return tr('Not tested · no enabled model');
+    if (state.kind === 'verified')
+      return tr('Verified · {latency} ms', { latency: state.latencyMs });
+    const failure = tr('Failed · {category}', { category: failureLabel(state.errorClass) });
+    return state.statusCode === null ? failure : `${failure} · HTTP ${state.statusCode}`;
+  };
+  const checkedAtLabel = (checkedAt: string) => {
+    const date = new Date(checkedAt);
+    return Number.isNaN(date.getTime()) ? checkedAt : date.toLocaleString();
+  };
+  const lastTestLabel = () => {
+    const last = form().baseline?.editing?.lastTest;
+    if (!last) return undefined;
+    const time = checkedAtLabel(last.checkedAt);
+    if (last.status === 'verified') return tr('Verified · {time}', { time });
+    if (last.status === 'needs_reauth') return tr('Authentication required · {time}', { time });
+    return tr('{category} · {time}', {
+      category: failureLabel(last.errorClass ?? 'unknown'),
+      time,
+    });
+  };
+  const modelDescription = (id: string) => {
+    const status = testLabel(owner.modelTest(form().baseline!.target.connectionId, id));
+    return [name(id) === id ? undefined : id, status].filter(Boolean).join(' · ') || undefined;
+  };
   const renderModelRow = (id: () => string, index: () => number) => (
     <SettingsRow
       label={name(id())}
-      description={name(id()) === id() ? undefined : id()}
+      description={modelDescription(id())}
       line={index() > 0}
       trailing={
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <If when={isDefault(id())}>
             <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Default')}</Text>
           </If>
+          <SettingsButton
+            label={tr(
+              owner.modelTest(form().baseline!.target.connectionId, id()) ? 'Retest' : 'Test',
+            )}
+            accessibilityLabel={tr('Test connection for {id}', { id: id() })}
+            tone="quiet"
+            disabled={disabled() || owner.busy() || owner.dirty()}
+            onPress={inputAction(owner.testModel, { ...owner.action(), modelId: id() })}
+          />
           <SettingsButton
             label={tr('Edit model {id}', { id: id() })}
             icon="edit"
@@ -498,6 +548,23 @@ function ConnectionStandardForm(props: {
             </>
           }
         >
+          <If when={form().baseline?.editing?.lastTest}>
+            <SettingsRow
+              label={tr('Latest model check')}
+              description={lastTestLabel()}
+              tone="muted"
+              line={false}
+            />
+          </If>
+          <If when={owner.representativeTest(form().baseline!.target.connectionId)}>
+            <SettingsRow
+              label={tr('Connection check')}
+              description={testLabel(
+                owner.representativeTest(form().baseline!.target.connectionId),
+              )}
+              tone="muted"
+            />
+          </If>
           <If when={owner.modelCount() > 0 || !!modelQueryTrimmed()}>
             <View
               style={{
