@@ -36,9 +36,11 @@ import type { SideMark } from './sideQuestions';
 import { splitSpecMarkdown } from './spec/session.ts';
 import { CHAT_STREAM_PRESET, THINKING_STREAM_PRESET } from './streamPacing';
 import type { BindTextViewToc } from './turnToc';
+import { appearance } from './appearance';
 import {
   C,
   isDark,
+  letterSpacing,
   lineWidth,
   radius,
   readingTextStyle,
@@ -175,6 +177,38 @@ export function MarkdownBody(props: {
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = props.compact ? 6 : 16;
+  const terminal = platform.idiom === 'terminal';
+  const headingStyle = (
+    fontSize: number,
+    standardLineHeight: number,
+    compactLineHeight: number,
+    tracking: number,
+  ) => {
+    if (terminal) {
+      return { fontSize: props.compact ? secondaryTextStyle.fontSize : fontSize, lineHeight: 16 };
+    }
+    if (props.compact) {
+      return {
+        fontSize: secondaryTextStyle.fontSize,
+        lineHeight: 19,
+        letterSpacing: -0.08,
+      };
+    }
+    const compactLeading = appearance.chatLineSpacing() === 'compact';
+    return {
+      fontSize,
+      lineHeight: compactLeading ? compactLineHeight : standardLineHeight,
+      letterSpacing: Math.max(-0.5, letterSpacing() + tracking),
+    };
+  };
+  const inlineCodeStyle = () => ({
+    color: color(),
+    backgroundColor: C.card,
+    borderRadius: radius(4),
+    ...(terminal
+      ? {}
+      : { fontSize: (props.compact ? secondaryTextStyle.fontSize : fontSizes.body) * 0.875 }),
+  });
 
   const ownsSelection = props.selectable !== false;
   const body = (
@@ -334,37 +368,22 @@ export function MarkdownBody(props: {
                         root: { ...readingStyle(), color: color() },
                         paragraph: readingStyle(),
                         heading: {
-                          ...readingStyle(),
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
+                          ...headingStyle(fontSizes.title, 24, 22, -0.2),
                           fontWeight: fontWeights.semibold,
                           color: color(),
                         },
                         // A reply's sections step down from the heading size to the body's.
-                        heading1: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.heading,
-                        },
-                        heading2: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
-                        },
-                        heading3: {
-                          fontSize: props.compact
-                            ? secondaryTextStyle.fontSize
-                            : fontSizes.subtitle,
-                        },
-                        heading4: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
-                        },
-                        heading5: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
-                        },
-                        heading6: {
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
-                        },
+                        heading1: headingStyle(fontSizes.heading, 28, 26, -0.35),
+                        heading2: headingStyle(fontSizes.title, 24, 22, -0.2),
+                        heading3: headingStyle(fontSizes.subtitle, 22, 21, -0.15),
+                        heading4: headingStyle(fontSizes.body, 21, 20, -0.1),
+                        heading5: headingStyle(fontSizes.body, 21, 20, -0.1),
+                        heading6: headingStyle(fontSizes.body, 21, 20, -0.1),
                         blockquote: { borderLeftColor: C.line, color: C.secondary },
                         link: { color: C.accentText },
                         mark: { textDecorationColor: C.accentText },
                         activeMark: { color: C.accentText, textDecorationColor: C.accentText },
-                        code: { color: color(), backgroundColor: C.card, borderRadius: radius(4) },
+                        code: inlineCodeStyle(),
                         ...codeBlockStyles(color(), props.compact ? 8 : 12),
                         // On the desktop a table is framed as a code block is and ruled only
                         // between rows: each body cell draws the line above it and the header

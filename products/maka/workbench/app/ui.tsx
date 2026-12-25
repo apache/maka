@@ -588,6 +588,8 @@ export const sidebarLabelStyle: TextStyle =
       };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+/** Prevents lone trailing words on static multi-line descriptions; omitted on terminal cells. */
+export const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
