@@ -23,6 +23,7 @@ use std::{
     collections::{HashMap, HashSet},
 };
 
+const MAX_SPEC_INPUT_BYTES: usize = 256 * 1024;
 const MAX_SPEC_LINES: usize = 4_096;
 const MAX_SPEC_ELEMENTS: usize = 1_024;
 const MAX_POINTER_DEPTH: usize = 32;
@@ -30,20 +31,17 @@ const MAX_EXPR_DEPTH: usize = 16;
 const MAX_RENDER_DEPTH: usize = 32;
 const MAX_VISITED_NODES: usize = 2_048;
 const MAX_REPEAT_ITEMS: usize = 200;
-const MAX_CHART_ROWS: usize = 20;
 const MAX_ARRAY_INDEX: usize = 4_096;
-const MAX_PATCH_BUDGET_NODES: usize = 4_096;
-const MAX_PATCH_BUDGET_BYTES: usize = 64 * 1024;
+const MAX_RENDERED_OUTPUT_BYTES: usize = 8 * 1024;
 
 const FALLBACK_NOTICE: &str = "[Interactive view — open in Maka to view]";
+const TRUNCATED_NOTICE: &str = "[Truncated — open in Maka to view full content]";
+const DYNAMIC_PLACEHOLDER: &str = "[dynamic — open in Maka]";
 
 pub(super) fn format_channel_text(markdown: &str) -> Cow<'_, str> {
     if !might_contain_spec_fence(markdown) {
         return Cow::Borrowed(markdown);
     }
-
-    let mut out: Option<String> = None;
-    let mut copy_from = 0usize;
 
     enum ScanState {
         Normal,
@@ -60,38 +58,38 @@ pub(super) fn format_channel_text(markdown: &str) -> Cow<'_, str> {
         },
     }
 
+    let mut out: Option<String> = None;
+    let mut copy_from = 0usize;
     let mut state = ScanState::Normal;
     let mut pos = 0usize;
-    let bytes = markdown.as_bytes();
 
-    while pos < bytes.len() {
-        let rel_nl = markdown[pos..].find('\n');
-        let has_nl = rel_nl.is_some();
-        let line_end = match rel_nl {
-            Some(i) => pos + i,
-            None => bytes.len(),
-        };
+    while pos < markdown.len() {
+        let nl = markdown[pos..].find('\n');
+        let line_end = nl.map_or(markdown.len(), |i| pos + i);
         let raw_line = &markdown[pos..line_end];
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let next_pos = if has_nl { line_end + 1 } else { bytes.len() };
+        let next_pos = if nl.is_some() {
+            line_end + 1
+        } else {
+            markdown.len()
+        };
 
         match state {
             ScanState::Normal => {
-                if has_nl && let Some(open) = parse_fence_open(line) {
-                    if open.lang.eq_ignore_ascii_case("spec") {
-                        state = ScanState::SpecFence {
-                            ch: open.ch,
-                            len: open.len,
-                            indent: open.indent,
+                if nl.is_some()
+                    && let Some((indent, ch, len, lang)) = parse_fence_open(line)
+                {
+                    state = if lang.eq_ignore_ascii_case("spec") {
+                        ScanState::SpecFence {
+                            ch,
+                            len,
+                            indent,
                             block_start: pos,
                             body_start: next_pos,
-                        };
+                        }
                     } else {
-                        state = ScanState::OtherFence {
-                            ch: open.ch,
-                            len: open.len,
-                        };
-                    }
+                        ScanState::OtherFence { ch, len }
+                    };
                 }
             }
             ScanState::OtherFence { ch, len } => {
@@ -107,30 +105,26 @@ pub(super) fn format_channel_text(markdown: &str) -> Cow<'_, str> {
                 body_start,
             } => {
                 if is_fence_close(line, ch, len) {
-                    let raw_body = &markdown[body_start..pos];
-                    let raw_body = raw_body
+                    let raw_body = markdown[body_start..pos]
                         .strip_suffix("\r\n")
-                        .or_else(|| raw_body.strip_suffix('\n'))
-                        .unwrap_or(raw_body);
-                    let body = strip_fence_indent(raw_body, indent);
-                    let rendered = render_spec_block(&body);
+                        .or_else(|| markdown[body_start..pos].strip_suffix('\n'))
+                        .unwrap_or(&markdown[body_start..pos]);
+                    let rendered = render_spec_block(&strip_fence_indent(raw_body, indent));
                     let buf = out.get_or_insert_with(|| String::with_capacity(markdown.len()));
                     buf.push_str(&markdown[copy_from..block_start]);
                     buf.push_str(&rendered);
-                    if has_nl {
-                        let line_ending = if raw_line.ends_with('\r') {
+                    if nl.is_some() {
+                        buf.push_str(if raw_line.ends_with('\r') {
                             "\r\n"
                         } else {
                             "\n"
-                        };
-                        buf.push_str(line_ending);
+                        });
                     }
                     copy_from = next_pos;
                     state = ScanState::Normal;
                 }
             }
         }
-
         pos = next_pos;
     }
 
@@ -141,21 +135,20 @@ pub(super) fn format_channel_text(markdown: &str) -> Cow<'_, str> {
         ..
     } = state
     {
-        let raw_body = &markdown[body_start..];
-        let body = strip_fence_indent(raw_body, indent);
-        let rendered = render_spec_block(&body);
+        let rendered = render_spec_block(&strip_fence_indent(&markdown[body_start..], indent));
         let buf = out.get_or_insert_with(|| String::with_capacity(markdown.len()));
         buf.push_str(&markdown[copy_from..block_start]);
         buf.push_str(&rendered);
-        copy_from = bytes.len();
+        copy_from = markdown.len();
     }
 
-    let Some(mut out) = out else {
-        return Cow::Borrowed(markdown);
-    };
-
-    out.push_str(&markdown[copy_from..]);
-    Cow::Owned(out)
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&markdown[copy_from..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(markdown),
+    }
 }
 
 fn might_contain_spec_fence(text: &str) -> bool {
@@ -168,7 +161,7 @@ fn might_contain_spec_fence(text: &str) -> bool {
             while j < bytes.len() && bytes[j] == ch {
                 j += 1;
             }
-            while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
                 j += 1;
             }
             if j + 4 <= bytes.len()
@@ -185,35 +178,18 @@ fn might_contain_spec_fence(text: &str) -> bool {
     false
 }
 
-struct FenceOpen<'a> {
-    indent: usize,
-    ch: u8,
-    len: usize,
-    lang: &'a str,
-}
-
-fn parse_fence_open(line: &str) -> Option<FenceOpen<'_>> {
+fn parse_fence_open(line: &str) -> Option<(usize, u8, usize, &str)> {
     let bytes = line.as_bytes();
-    let mut indent = 0usize;
-    while indent < bytes.len() && indent < 3 && bytes[indent] == b' ' {
-        indent += 1;
-    }
-    if indent >= bytes.len() {
-        return None;
-    }
-    let ch = bytes[indent];
+    let indent = bytes.iter().take(3).take_while(|&&b| b == b' ').count();
+    let &ch = bytes.get(indent)?;
     if ch != b'`' && ch != b'~' {
         return None;
     }
-    let mut fence_end = indent;
-    while fence_end < bytes.len() && bytes[fence_end] == ch {
-        fence_end += 1;
-    }
-    let len = fence_end - indent;
+    let len = bytes[indent..].iter().take_while(|&&b| b == ch).count();
     if len < 3 {
         return None;
     }
-    let info = &line[fence_end..];
+    let info = &line[indent + len..];
     if ch == b'`' && info.contains('`') {
         return None;
     }
@@ -222,28 +198,17 @@ fn parse_fence_open(line: &str) -> Option<FenceOpen<'_>> {
         .split([' ', '\t'])
         .next()
         .unwrap_or("");
-    Some(FenceOpen {
-        indent,
-        ch,
-        len,
-        lang,
-    })
+    Some((indent, ch, len, lang))
 }
 
 fn is_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
     let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && i < 3 && bytes[i] == b' ' {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i] == ch {
-        i += 1;
-    }
-    if i - start < min_len {
-        return false;
-    }
-    bytes[i..].iter().all(|&b| b == b' ' || b == b'\t')
+    let indent = bytes.iter().take(3).take_while(|&&b| b == b' ').count();
+    let len = bytes[indent..].iter().take_while(|&&b| b == ch).count();
+    len >= min_len
+        && bytes[indent + len..]
+            .iter()
+            .all(|&b| matches!(b, b' ' | b'\t'))
 }
 
 fn strip_fence_indent(body: &str, indent: usize) -> Cow<'_, str> {
@@ -275,52 +240,79 @@ fn render_spec_block(source: &str) -> String {
     let rendered = renderer.render_root();
     let trimmed = rendered.trim();
     if trimmed.is_empty() {
+        return FALLBACK_NOTICE.to_owned();
+    }
+    if trimmed.len() <= MAX_RENDERED_OUTPUT_BYTES && !renderer.truncated {
+        return trimmed.to_owned();
+    }
+    truncate_with_notice(trimmed)
+}
+
+fn truncate_with_notice(text: &str) -> String {
+    let max_body = MAX_RENDERED_OUTPUT_BYTES.saturating_sub(TRUNCATED_NOTICE.len() + 2);
+    if text.len() <= max_body {
+        return format!("{text}\n\n{TRUNCATED_NOTICE}");
+    }
+    let mut cut = max_body;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let clean_cut = text[..cut]
+        .rfind('\n')
+        .filter(|&nl| nl > cut / 2)
+        .unwrap_or(cut);
+    let prefix = text[..clean_cut].trim_end();
+    if prefix.is_empty() {
         FALLBACK_NOTICE.to_owned()
     } else {
-        trimmed.to_owned()
+        format!("{prefix}\n\n{TRUNCATED_NOTICE}")
     }
 }
 
+enum PatchResult {
+    Applied,
+    Ignored,
+    LimitExceeded,
+}
+
 fn parse_spec_document(source: &str) -> Option<SpecDocument> {
+    if source.len() > MAX_SPEC_INPUT_BYTES {
+        return None;
+    }
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     let mut doc = Value::Object(Map::new());
-    let mut applied_patches = 0usize;
-    let mut budget = PatchBudget::new();
-
-    for line in trimmed.lines().take(MAX_SPEC_LINES) {
-        let line = line.trim();
+    let mut applied = 0usize;
+    for (idx, raw_line) in trimmed.lines().enumerate() {
+        if idx >= MAX_SPEC_LINES {
+            return None;
+        }
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with("//") {
             continue;
         }
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        let Some(op) = obj.get("op").and_then(Value::as_str) else {
+        let (Some(op), Some(path)) = (
+            obj.get("op").and_then(Value::as_str),
+            obj.get("path").and_then(Value::as_str),
+        ) else {
             continue;
         };
-        let Some(path) = obj.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        if apply_patch(
-            &mut doc,
-            op,
-            path,
-            obj.get("value"),
-            obj.get("from").and_then(Value::as_str),
-            &mut budget,
-        ) {
-            applied_patches += 1;
+        match apply_patch(&mut doc, op, path, obj.get("value")) {
+            PatchResult::Applied => applied += 1,
+            PatchResult::Ignored => {}
+            PatchResult::LimitExceeded => return None,
         }
     }
 
-    if applied_patches == 0
+    if applied == 0
         && let Ok(whole) = serde_json::from_str::<Value>(trimmed)
         && whole.is_object()
-        && budget.charge(&whole)
     {
         doc = whole;
     }
@@ -329,23 +321,16 @@ fn parse_spec_document(source: &str) -> Option<SpecDocument> {
         return None;
     };
     let root = map.remove("root")?.as_str()?.trim().to_owned();
-    if root.is_empty() {
-        return None;
-    }
     let Value::Object(elements) = map.remove("elements")? else {
         return None;
     };
-    if elements.len() > MAX_SPEC_ELEMENTS {
-        return None;
-    }
-    if !elements.contains_key(&root) {
+    if root.is_empty() || elements.len() > MAX_SPEC_ELEMENTS || !elements.contains_key(&root) {
         return None;
     }
     let state = match map.remove("state") {
         Some(v @ Value::Object(_)) => v,
         _ => Value::Object(Map::new()),
     };
-
     Some(SpecDocument {
         root,
         elements,
@@ -353,330 +338,156 @@ fn parse_spec_document(source: &str) -> Option<SpecDocument> {
     })
 }
 
-fn decode_pointer_tokens(pointer: &str) -> Option<Vec<String>> {
+fn decode_pointer(pointer: &str) -> Option<Vec<String>> {
     if pointer.is_empty() {
         return Some(Vec::new());
     }
-    if !pointer.starts_with('/') {
-        return None;
-    }
+    let rest = pointer.strip_prefix('/')?;
     let mut tokens = Vec::new();
-    for raw in pointer[1..].split('/') {
+    for raw in rest.split('/') {
         if tokens.len() >= MAX_POINTER_DEPTH {
             return None;
         }
-        tokens.push(unescape_pointer_token(raw));
+        tokens.push(unescape_token(raw));
     }
     Some(tokens)
 }
 
-fn unescape_pointer_token(token: &str) -> String {
-    if !token.contains('~') {
-        return token.to_owned();
-    }
-    let mut out = String::with_capacity(token.len());
-    let bytes = token.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'~' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'1' => {
-                    out.push('/');
-                    i += 2;
-                    continue;
-                }
-                b'0' => {
-                    out.push('~');
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let ch = token[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-struct PatchBudget {
-    remaining_nodes: usize,
-    remaining_bytes: usize,
-}
-
-impl PatchBudget {
-    fn new() -> Self {
-        Self {
-            remaining_nodes: MAX_PATCH_BUDGET_NODES,
-            remaining_bytes: MAX_PATCH_BUDGET_BYTES,
-        }
-    }
-
-    fn charge(&mut self, value: &Value) -> bool {
-        let mut nodes = 0usize;
-        let mut bytes = 0usize;
-        let mut stack = vec![value];
-        while let Some(cur) = stack.pop() {
-            nodes += 1;
-            if nodes > self.remaining_nodes {
-                return false;
-            }
-            bytes = bytes.saturating_add(match cur {
-                Value::Null | Value::Bool(_) => 4,
-                Value::Number(_) => 8,
-                Value::String(s) => s.len().saturating_add(2),
-                Value::Array(arr) => {
-                    stack.extend(arr.iter());
-                    2
-                }
-                Value::Object(map) => {
-                    let mut key_bytes = 2usize;
-                    for (k, v) in map {
-                        key_bytes = key_bytes.saturating_add(k.len()).saturating_add(4);
-                        stack.push(v);
-                    }
-                    key_bytes
-                }
-            });
-            if bytes > self.remaining_bytes {
-                return false;
-            }
-        }
-        self.remaining_nodes -= nodes;
-        self.remaining_bytes -= bytes;
-        true
+fn unescape_token(token: &str) -> String {
+    if token.contains('~') {
+        token.replace("~1", "/").replace("~0", "~")
+    } else {
+        token.to_owned()
     }
 }
 
-fn exceeds_elements_limit(doc: &Value, tokens: &[String], incoming: Option<&Value>) -> bool {
-    if tokens.first().map(String::as_str) == Some("elements") {
-        if tokens.len() == 2 {
-            if let Some(elements) = doc.get("elements").and_then(Value::as_object)
-                && !elements.contains_key(&tokens[1])
-                && elements.len() >= MAX_SPEC_ELEMENTS
-            {
-                return true;
-            }
-        } else if tokens.len() == 1
-            && let Some(Value::Object(map)) = incoming
-            && map.len() > MAX_SPEC_ELEMENTS
-        {
-            return true;
-        }
-    } else if tokens.is_empty()
-        && let Some(Value::Object(root_map)) = incoming
-        && let Some(Value::Object(map)) = root_map.get("elements")
-        && map.len() > MAX_SPEC_ELEMENTS
-    {
-        return true;
-    }
-    false
-}
-
-fn apply_patch(
-    doc: &mut Value,
-    op: &str,
-    path: &str,
-    value: Option<&Value>,
-    from: Option<&str>,
-    budget: &mut PatchBudget,
-) -> bool {
-    let Some(tokens) = decode_pointer_tokens(path) else {
-        return false;
-    };
-
-    match op {
-        "add" => {
-            let Some(val) = value else {
-                return false;
-            };
-            if exceeds_elements_limit(doc, &tokens, Some(val)) || !budget.charge(val) {
-                return false;
-            }
-            patch_add(doc, &tokens, val.clone())
-        }
-        "replace" => {
-            let Some(val) = value else {
-                return false;
-            };
-            if exceeds_elements_limit(doc, &tokens, Some(val)) || !budget.charge(val) {
-                return false;
-            }
-            patch_replace(doc, &tokens, val.clone())
-        }
-        "remove" => patch_remove(doc, &tokens).is_some(),
-        "copy" => {
-            let Some(from_tokens) = from.and_then(decode_pointer_tokens) else {
-                return false;
-            };
-            if tokens.starts_with(&from_tokens) {
-                return false;
-            }
-            let Some(source_val) = get_by_tokens(doc, &from_tokens) else {
-                return false;
-            };
-            if exceeds_elements_limit(doc, &tokens, Some(source_val)) || !budget.charge(source_val)
-            {
-                return false;
-            }
-            let copied = source_val.clone();
-            patch_add(doc, &tokens, copied)
-        }
-        "move" => {
-            let Some(from_tokens) = from.and_then(decode_pointer_tokens) else {
-                return false;
-            };
-            if tokens.starts_with(&from_tokens) && tokens.len() > from_tokens.len() {
-                return false;
-            }
-            let Some(source_val) = get_by_tokens(doc, &from_tokens) else {
-                return false;
-            };
-            let moving_within_elements = from_tokens.first().map(String::as_str)
-                == Some("elements")
-                && from_tokens.len() == 2
-                && tokens.first().map(String::as_str) == Some("elements")
-                && tokens.len() == 2;
-            if !moving_within_elements && exceeds_elements_limit(doc, &tokens, Some(source_val)) {
-                return false;
-            }
-            let Some(moved) = patch_remove(doc, &from_tokens) else {
-                return false;
-            };
-            patch_add(doc, &tokens, moved)
-        }
-        "test" => {
-            let Some(val) = value else {
-                return false;
-            };
-            get_by_tokens(doc, &tokens) == Some(val)
-        }
+fn exceeds_elements_limit(doc: &Value, tokens: &[String], incoming: &Value) -> bool {
+    match tokens {
+        [first, key] if first == "elements" => doc
+            .get("elements")
+            .and_then(Value::as_object)
+            .is_some_and(|els| !els.contains_key(key) && els.len() >= MAX_SPEC_ELEMENTS),
+        [first] if first == "elements" => incoming
+            .as_object()
+            .is_some_and(|m| m.len() > MAX_SPEC_ELEMENTS),
+        [] => incoming
+            .get("elements")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.len() > MAX_SPEC_ELEMENTS),
         _ => false,
+    }
+}
+
+fn apply_patch(doc: &mut Value, op: &str, path: &str, value: Option<&Value>) -> PatchResult {
+    let Some(tokens) = decode_pointer(path) else {
+        return PatchResult::Ignored;
+    };
+    match op {
+        "add" | "replace" => {
+            let Some(val) = value else {
+                return PatchResult::Ignored;
+            };
+            if exceeds_elements_limit(doc, &tokens, val) {
+                return PatchResult::LimitExceeded;
+            }
+            if patch_set(doc, &tokens, val.clone(), op == "add") {
+                PatchResult::Applied
+            } else {
+                PatchResult::Ignored
+            }
+        }
+        "remove" => {
+            if patch_remove(doc, &tokens) {
+                PatchResult::Applied
+            } else {
+                PatchResult::Ignored
+            }
+        }
+        _ => PatchResult::Ignored,
     }
 }
 
 fn get_by_tokens<'a>(root: &'a Value, tokens: &[String]) -> Option<&'a Value> {
     let mut cur = root;
     for token in tokens {
-        match cur {
-            Value::Object(map) => cur = map.get(token)?,
-            Value::Array(arr) => {
-                let idx: usize = token.parse().ok()?;
-                cur = arr.get(idx)?;
-            }
+        cur = match cur {
+            Value::Object(map) => map.get(token)?,
+            Value::Array(arr) => arr.get(token.parse::<usize>().ok()?)?,
             _ => return None,
-        }
+        };
     }
     Some(cur)
 }
 
-fn navigate_parent_mut<'a>(
-    root: &'a mut Value,
-    parent_tokens: &[String],
-    create_objects: bool,
-) -> Option<&'a mut Value> {
+fn parent_mut<'a>(root: &'a mut Value, parents: &[String], create: bool) -> Option<&'a mut Value> {
     let mut cur = root;
-    for token in parent_tokens {
-        match cur {
+    for token in parents {
+        cur = match cur {
             Value::Object(map) => {
                 if !map.contains_key(token) {
-                    if !create_objects {
+                    if !create {
                         return None;
                     }
                     map.insert(token.clone(), Value::Object(Map::new()));
                 }
-                cur = map.get_mut(token)?;
+                map.get_mut(token)?
             }
-            Value::Array(arr) => {
-                let idx: usize = token.parse().ok()?;
-                cur = arr.get_mut(idx)?;
-            }
+            Value::Array(arr) => arr.get_mut(token.parse::<usize>().ok()?)?,
             _ => return None,
-        }
+        };
     }
     Some(cur)
 }
 
-fn patch_add(doc: &mut Value, tokens: &[String], value: Value) -> bool {
+fn patch_set(doc: &mut Value, tokens: &[String], value: Value, is_add: bool) -> bool {
     let Some((last, parents)) = tokens.split_last() else {
         *doc = value;
         return true;
     };
-    let Some(parent) = navigate_parent_mut(doc, parents, true) else {
+    let Some(parent) = parent_mut(doc, parents, is_add) else {
         return false;
     };
     match parent {
-        Value::Object(map) => {
+        Value::Object(map) if is_add || map.contains_key(last) => {
             map.insert(last.clone(), value);
             true
         }
-        Value::Array(arr) => {
-            if last == "-" {
-                if arr.len() >= MAX_ARRAY_INDEX {
-                    return false;
-                }
-                arr.push(value);
-                true
-            } else if let Ok(idx) = last.parse::<usize>()
-                && idx <= arr.len()
-                && arr.len() < MAX_ARRAY_INDEX
-            {
+        Value::Array(arr) if is_add && last == "-" && arr.len() < MAX_ARRAY_INDEX => {
+            arr.push(value);
+            true
+        }
+        Value::Array(arr) => match last.parse::<usize>() {
+            Ok(idx) if is_add && idx <= arr.len() && arr.len() < MAX_ARRAY_INDEX => {
                 arr.insert(idx, value);
                 true
-            } else {
-                false
             }
-        }
+            Ok(idx) if !is_add && idx < arr.len() => {
+                arr[idx] = value;
+                true
+            }
+            _ => false,
+        },
         _ => false,
     }
 }
 
-fn patch_replace(doc: &mut Value, tokens: &[String], value: Value) -> bool {
+fn patch_remove(doc: &mut Value, tokens: &[String]) -> bool {
     let Some((last, parents)) = tokens.split_last() else {
-        *doc = value;
-        return true;
+        return false;
     };
-    let Some(parent) = navigate_parent_mut(doc, parents, false) else {
+    let Some(parent) = parent_mut(doc, parents, false) else {
         return false;
     };
     match parent {
-        Value::Object(map) => {
-            if map.contains_key(last) {
-                map.insert(last.clone(), value);
+        Value::Object(map) => map.remove(last).is_some(),
+        Value::Array(arr) => match last.parse::<usize>() {
+            Ok(idx) if idx < arr.len() => {
+                arr.remove(idx);
                 true
-            } else {
-                false
             }
-        }
-        Value::Array(arr) => {
-            if let Ok(idx) = last.parse::<usize>()
-                && let Some(slot) = arr.get_mut(idx)
-            {
-                *slot = value;
-                true
-            } else {
-                false
-            }
-        }
+            _ => false,
+        },
         _ => false,
-    }
-}
-
-fn patch_remove(doc: &mut Value, tokens: &[String]) -> Option<Value> {
-    let (last, parents) = tokens.split_last()?;
-    let parent = navigate_parent_mut(doc, parents, false)?;
-    match parent {
-        Value::Object(map) => map.remove(last),
-        Value::Array(arr) => {
-            let idx: usize = last.parse().ok()?;
-            if idx < arr.len() {
-                Some(arr.remove(idx))
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
 }
 
@@ -697,8 +508,7 @@ impl<'s, 'r> EvalContext<'s, 'r> {
         } else {
             Cow::Owned(format!("/{path}"))
         };
-        let tokens = decode_pointer_tokens(&normalized)?;
-        get_by_tokens(self.state, &tokens)
+        get_by_tokens(self.state, &decode_pointer(&normalized)?)
     }
 
     fn resolve_item(&self, path: &str) -> Option<&'r Value> {
@@ -708,28 +518,19 @@ impl<'s, 'r> EvalContext<'s, 'r> {
             return Some(item);
         }
         if let Some(stripped) = trimmed.strip_prefix('/') {
-            let tokens = decode_pointer_tokens(&format!("/{stripped}"))?;
-            return get_by_tokens(item, &tokens);
+            return get_by_tokens(item, &decode_pointer(&format!("/{stripped}"))?);
         }
-        if let Value::Object(map) = item
-            && let Some(direct) = map.get(trimmed)
-        {
+        if let Some(direct) = item.as_object().and_then(|m| m.get(trimmed)) {
             return Some(direct);
         }
         let mut cur = item;
-        for segment in trimmed.split(['/', '.']) {
-            if segment.is_empty() {
-                continue;
-            }
-            let seg = unescape_pointer_token(segment);
-            match cur {
-                Value::Object(map) => cur = map.get(&seg)?,
-                Value::Array(arr) => {
-                    let idx: usize = seg.parse().ok()?;
-                    cur = arr.get(idx)?;
-                }
+        for seg in trimmed.split(['/', '.']).filter(|s| !s.is_empty()) {
+            let key = unescape_token(seg);
+            cur = match cur {
+                Value::Object(map) => map.get(&key)?,
+                Value::Array(arr) => arr.get(key.parse::<usize>().ok()?)?,
                 _ => return None,
-            }
+            };
         }
         Some(cur)
     }
@@ -739,16 +540,13 @@ impl<'s, 'r> EvalContext<'s, 'r> {
             return Value::Null;
         }
         match value {
-            Value::Object(map) => {
-                if let Some(expr) = self.try_eval_expression(map, depth) {
-                    return expr;
-                }
-                let mut out = Map::with_capacity(map.len());
-                for (k, v) in map {
-                    out.insert(k.clone(), self.resolve_value(v, depth + 1));
-                }
-                Value::Object(out)
-            }
+            Value::Object(map) => self.eval_expr(map, depth).unwrap_or_else(|| {
+                Value::Object(
+                    map.iter()
+                        .map(|(k, v)| (k.clone(), self.resolve_value(v, depth + 1)))
+                        .collect(),
+                )
+            }),
             Value::Array(arr) => Value::Array(
                 arr.iter()
                     .map(|v| self.resolve_value(v, depth + 1))
@@ -758,52 +556,45 @@ impl<'s, 'r> EvalContext<'s, 'r> {
         }
     }
 
-    fn try_eval_expression(&self, map: &Map<String, Value>, depth: usize) -> Option<Value> {
+    fn eval_expr(&self, map: &Map<String, Value>, depth: usize) -> Option<Value> {
         if map.len() == 1 {
-            if let Some(path) = map.get("$state").and_then(Value::as_str) {
-                return Some(self.resolve_state(path).cloned().unwrap_or(Value::Null));
+            if let Some(p) = map
+                .get("$state")
+                .or_else(|| map.get("$bindState"))
+                .and_then(Value::as_str)
+            {
+                return Some(self.resolve_state(p).cloned().unwrap_or(Value::Null));
             }
-            if let Some(path) = map.get("$bindState").and_then(Value::as_str) {
-                return Some(self.resolve_state(path).cloned().unwrap_or(Value::Null));
-            }
-            if let Some(path) = map.get("$item").and_then(Value::as_str) {
-                return Some(self.resolve_item(path).cloned().unwrap_or(Value::Null));
-            }
-            if let Some(path) = map.get("$bindItem").and_then(Value::as_str) {
-                return Some(self.resolve_item(path).cloned().unwrap_or(Value::Null));
+            if let Some(p) = map
+                .get("$item")
+                .or_else(|| map.get("$bindItem"))
+                .and_then(Value::as_str)
+            {
+                return Some(self.resolve_item(p).cloned().unwrap_or(Value::Null));
             }
             if map.get("$index").and_then(Value::as_bool) == Some(true) {
-                return Some(match self.repeat_index {
-                    Some(idx) => Value::from(idx as u64),
-                    None => Value::Null,
-                });
+                return Some(
+                    self.repeat_index
+                        .map_or(Value::Null, |i| Value::from(i as u64)),
+                );
             }
-            if let Some(template) = map.get("$template").and_then(Value::as_str) {
-                return Some(Value::String(self.eval_template(template)));
+            if let Some(tpl) = map.get("$template").and_then(Value::as_str) {
+                return Some(Value::String(self.eval_template(tpl)));
             }
         }
-
         if let Some(cond) = map.get("$cond") {
-            let passed = self.eval_condition(cond, depth + 1);
-            let branch = if passed {
-                map.get("$then")
-            } else {
-                map.get("$else")
-            };
-            return Some(match branch {
-                Some(v) => self.resolve_value(v, depth + 1),
-                None => Value::Null,
+            return Some(match self.eval_condition(cond, depth + 1) {
+                Some(passed) => map
+                    .get(if passed { "$then" } else { "$else" })
+                    .map_or(Value::Null, |v| self.resolve_value(v, depth + 1)),
+                None => Value::String(DYNAMIC_PLACEHOLDER.to_owned()),
             });
         }
-
-        if let Some(func) = map.get("$computed").and_then(Value::as_str) {
-            let args = map
-                .get("args")
-                .map(|a| self.resolve_value(a, depth + 1))
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            return Some(eval_computed(func, &args));
+        // Unrecognized directives ($format, $math, $computed, etc.)
+        // degrade explicitly instead of dropping text or emitting unformatted numbers.
+        if map.keys().any(|k| k.starts_with('$')) {
+            return Some(Value::String(DYNAMIC_PLACEHOLDER.to_owned()));
         }
-
         None
     }
 
@@ -812,12 +603,12 @@ impl<'s, 'r> EvalContext<'s, 'r> {
         let mut rest = template;
         while let Some(start) = rest.find("${") {
             out.push_str(&rest[..start]);
-            let after_open = &rest[start + 2..];
-            let Some(end) = after_open.find('}') else {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
                 out.push_str(&rest[start..]);
                 return out;
             };
-            let expr = after_open[..end].trim();
+            let expr = after[..end].trim();
             let resolved = if expr == "$index" || expr == "index" {
                 self.repeat_index.map(|i| i.to_string())
             } else if expr == "$item" || expr == "item" {
@@ -839,189 +630,100 @@ impl<'s, 'r> EvalContext<'s, 'r> {
             if let Some(text) = resolved {
                 out.push_str(&text);
             }
-            rest = &after_open[end + 1..];
+            rest = &after[end + 1..];
         }
         out.push_str(rest);
         out
     }
 
-    fn eval_condition(&self, cond: &Value, depth: usize) -> bool {
+    fn eval_condition(&self, cond: &Value, depth: usize) -> Option<bool> {
         if depth >= MAX_EXPR_DEPTH {
-            return true;
+            return None;
         }
         match cond {
-            Value::Bool(b) => *b,
-            Value::Null => false,
-            Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-            Value::String(s) => !s.is_empty(),
-            Value::Array(arr) => arr.iter().all(|c| self.eval_condition(c, depth + 1)),
+            Value::Bool(b) => Some(*b),
+            Value::Null => Some(false),
+            Value::Number(n) => Some(n.as_f64().is_some_and(|f| f != 0.0)),
+            Value::String(s) => Some(!s.is_empty()),
+            Value::Array(arr) => self.eval_all(arr, depth + 1),
             Value::Object(map) => {
                 if let Some(Value::Array(items)) = map.get("$and") {
-                    return items.iter().all(|c| self.eval_condition(c, depth + 1));
+                    return self.eval_all(items, depth + 1);
                 }
                 if let Some(Value::Array(items)) = map.get("$or") {
-                    return items.iter().any(|c| self.eval_condition(c, depth + 1));
+                    let mut saw_unknown = false;
+                    for c in items {
+                        match self.eval_condition(c, depth + 1) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => saw_unknown = true,
+                        }
+                    }
+                    return (!saw_unknown).then_some(false);
                 }
                 if let Some(inner) = map.get("$not") {
-                    return !self.eval_condition(inner, depth + 1);
+                    return self.eval_condition(inner, depth + 1).map(|b| !b);
                 }
 
-                let lhs = if let Some(path) = map.get("$state").and_then(Value::as_str) {
-                    self.resolve_state(path).cloned().unwrap_or(Value::Null)
-                } else if let Some(path) = map.get("$item").and_then(Value::as_str) {
-                    self.resolve_item(path).cloned().unwrap_or(Value::Null)
+                let lhs = if let Some(p) = map.get("$state").and_then(Value::as_str) {
+                    self.resolve_state(p).cloned().unwrap_or(Value::Null)
+                } else if let Some(p) = map.get("$item").and_then(Value::as_str) {
+                    self.resolve_item(p).cloned().unwrap_or(Value::Null)
                 } else if map.get("$index").and_then(Value::as_bool) == Some(true) {
                     self.repeat_index
-                        .map(|i| Value::from(i as u64))
-                        .unwrap_or(Value::Null)
+                        .map_or(Value::Null, |i| Value::from(i as u64))
                 } else {
-                    return true;
+                    return None;
                 };
 
-                let mut matched = if let Some(expected) = map.get("eq") {
-                    let rhs = self.resolve_value(expected, depth + 1);
-                    json_eq(&lhs, &rhs)
-                } else if let Some(expected) = map.get("neq") {
-                    let rhs = self.resolve_value(expected, depth + 1);
-                    !json_eq(&lhs, &rhs)
-                } else if let Some(expected) = map.get("gt") {
-                    compare_numbers(&lhs, &self.resolve_value(expected, depth + 1))
-                        .is_some_and(|ord| ord.is_gt())
-                } else if let Some(expected) = map.get("gte") {
-                    compare_numbers(&lhs, &self.resolve_value(expected, depth + 1))
-                        .is_some_and(|ord| ord.is_ge())
-                } else if let Some(expected) = map.get("lt") {
-                    compare_numbers(&lhs, &self.resolve_value(expected, depth + 1))
-                        .is_some_and(|ord| ord.is_lt())
-                } else if let Some(expected) = map.get("lte") {
-                    compare_numbers(&lhs, &self.resolve_value(expected, depth + 1))
-                        .is_some_and(|ord| ord.is_le())
+                let mut matched = if let Some(v) = map.get("eq") {
+                    strict_json_eq(&lhs, &self.resolve_value(v, depth + 1))
+                } else if let Some(v) = map.get("neq") {
+                    !strict_json_eq(&lhs, &self.resolve_value(v, depth + 1))
+                } else if let Some(v) = map.get("gt") {
+                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
+                        .is_some_and(|o| o.is_gt())
+                } else if let Some(v) = map.get("gte") {
+                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
+                        .is_some_and(|o| o.is_ge())
+                } else if let Some(v) = map.get("lt") {
+                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
+                        .is_some_and(|o| o.is_lt())
+                } else if let Some(v) = map.get("lte") {
+                    cmp_strict_nums(&lhs, &self.resolve_value(v, depth + 1))
+                        .is_some_and(|o| o.is_le())
                 } else {
                     is_truthy(&lhs)
                 };
-
                 if map.get("not").and_then(Value::as_bool) == Some(true) {
                     matched = !matched;
                 }
-                matched
+                Some(matched)
             }
         }
     }
-}
 
-fn eval_computed(func: &str, args: &Value) -> Value {
-    let Some(map) = args.as_object() else {
-        return Value::Null;
-    };
-    let values = map.get("values");
-    match func {
-        "count" => values
-            .and_then(Value::as_array)
-            .map(|a| Value::from(a.len() as u64))
-            .unwrap_or_else(|| Value::from(0u64)),
-        "sum" => {
-            let nums = extract_numbers(values, map.get("field").and_then(Value::as_str));
-            let total: f64 = nums.into_iter().sum();
-            number_value(total)
-        }
-        "avg" => {
-            let nums = extract_numbers(values, map.get("field").and_then(Value::as_str));
-            if nums.is_empty() {
-                Value::from(0u64)
-            } else {
-                let len = nums.len() as f64;
-                number_value(nums.into_iter().sum::<f64>() / len)
+    fn eval_all(&self, items: &[Value], depth: usize) -> Option<bool> {
+        for c in items {
+            if !self.eval_condition(c, depth)? {
+                return Some(false);
             }
         }
-        "min" => {
-            let nums = extract_numbers(values, map.get("field").and_then(Value::as_str));
-            nums.into_iter()
-                .reduce(f64::min)
-                .map(number_value)
-                .unwrap_or_else(|| Value::from(0u64))
+        Some(true)
+    }
+}
+
+fn strict_json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => {
+            na == nb || matches!((na.as_f64(), nb.as_f64()), (Some(fa), Some(fb)) if fa == fb)
         }
-        "max" => {
-            let nums = extract_numbers(values, map.get("field").and_then(Value::as_str));
-            nums.into_iter()
-                .reduce(f64::max)
-                .map(number_value)
-                .unwrap_or_else(|| Value::from(0u64))
-        }
-        "join" => {
-            let sep = map.get("separator").and_then(Value::as_str).unwrap_or(", ");
-            let joined = values
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(value_to_inline_string)
-                        .collect::<Vec<_>>()
-                        .join(sep)
-                })
-                .unwrap_or_default();
-            Value::String(joined)
-        }
-        "round" => {
-            let n = map.get("value").and_then(value_as_f64).unwrap_or(0.0);
-            let digits = map
-                .get("digits")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(6) as i32;
-            let factor = 10_f64.powi(digits);
-            number_value((n * factor).round() / factor)
-        }
-        _ => Value::Null,
+        _ => a == b,
     }
 }
 
-fn extract_numbers(values: Option<&Value>, field: Option<&str>) -> Vec<f64> {
-    let Some(Value::Array(arr)) = values else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| match field {
-            Some(f) => item.as_object()?.get(f).and_then(value_as_f64),
-            None => value_as_f64(item),
-        })
-        .filter(|n| n.is_finite())
-        .collect()
-}
-
-fn number_value(n: f64) -> Value {
-    if !n.is_finite() {
-        return Value::from(0u64);
-    }
-    if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 {
-        Value::from(n as i64)
-    } else {
-        serde_json::Number::from_f64(n)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::from(0u64))
-    }
-}
-
-fn value_as_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
-}
-
-fn json_eq(a: &Value, b: &Value) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Some(fa), Some(fb)) = (value_as_f64(a), value_as_f64(b)) {
-        return (fa - fb).abs() <= f64::EPSILON;
-    }
-    false
-}
-
-fn compare_numbers(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
-    let fa = value_as_f64(a)?;
-    let fb = value_as_f64(b)?;
-    fa.partial_cmp(&fb)
+fn cmp_strict_nums(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    a.as_f64()?.partial_cmp(&b.as_f64()?)
 }
 
 fn is_truthy(v: &Value) -> bool {
@@ -1047,19 +749,15 @@ fn value_to_inline_string(v: &Value) -> String {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(", "),
-        Value::Object(map) => {
-            for key in ["label", "title", "name", "text", "value"] {
-                if let Some(v) = map.get(key) {
-                    match v {
-                        Value::String(s) if !s.is_empty() => return s.clone(),
-                        Value::Number(n) => return n.to_string(),
-                        Value::Bool(b) => return b.to_string(),
-                        _ => {}
-                    }
-                }
-            }
-            String::new()
-        }
+        Value::Object(map) => ["label", "title", "name", "text", "value"]
+            .into_iter()
+            .find_map(|k| match map.get(k)? {
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -1078,6 +776,8 @@ struct Renderer<'a> {
     doc: &'a SpecDocument,
     ancestors: HashSet<&'a str>,
     visited: usize,
+    emitted_bytes: usize,
+    truncated: bool,
 }
 
 impl<'a> Renderer<'a> {
@@ -1086,6 +786,8 @@ impl<'a> Renderer<'a> {
             doc,
             ancestors: HashSet::new(),
             visited: 0,
+            emitted_bytes: 0,
+            truncated: false,
         }
     }
 
@@ -1095,17 +797,23 @@ impl<'a> Renderer<'a> {
             repeat_item: None,
             repeat_index: None,
         };
-        let Some(root_key) = self
-            .doc
-            .elements
-            .get_key_value(&self.doc.root)
-            .map(|(k, _)| k.as_str())
-        else {
+        let Some((root_key, _)) = self.doc.elements.get_key_value(&self.doc.root) else {
             return String::new();
         };
-        self.render_key(root_key, ctx, 0)
-            .map(|chunk| chunk.text)
-            .unwrap_or_default()
+        self.render_key(root_key.as_str(), ctx, 0)
+            .map_or_default(|c| c.text)
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.visited >= MAX_VISITED_NODES || self.emitted_bytes > MAX_RENDERED_OUTPUT_BYTES
+    }
+
+    fn account(&mut self, chunk: RenderedChunk) -> RenderedChunk {
+        self.emitted_bytes = self.emitted_bytes.saturating_add(chunk.text.len());
+        if self.emitted_bytes > MAX_RENDERED_OUTPUT_BYTES {
+            self.truncated = true;
+        }
+        chunk
     }
 
     fn render_key(
@@ -1114,21 +822,20 @@ impl<'a> Renderer<'a> {
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
-        if depth >= MAX_RENDER_DEPTH || self.visited >= MAX_VISITED_NODES {
+        if depth >= MAX_RENDER_DEPTH || self.budget_exhausted() {
+            self.truncated = true;
             return None;
         }
         if !self.ancestors.insert(key) {
             return None;
         }
         self.visited += 1;
-
         let result = self
             .doc
             .elements
             .get(key)
             .and_then(Value::as_object)
             .and_then(|el| self.render_element(el, ctx, depth));
-
         self.ancestors.remove(key);
         result
     }
@@ -1141,73 +848,74 @@ impl<'a> Renderer<'a> {
     ) -> Option<RenderedChunk> {
         let repeat_cfg = el.get("repeat").filter(|v| !v.is_null());
         if repeat_cfg.is_none()
-            && let Some(visible) = el.get("visible")
-            && !ctx.eval_condition(visible, 0)
+            && let Some(vis) = el.get("visible")
+            && ctx.eval_condition(vis, 0) != Some(true)
         {
             return None;
         }
-
         let elem_type = el.get("type").and_then(Value::as_str).unwrap_or("");
         let children_keys = extract_string_list(el.get("children"));
 
-        if let Some(repeat_val) = repeat_cfg {
-            let items = resolve_repeat_items(repeat_val, ctx);
-            if items.is_empty() {
-                return None;
+        let Some(repeat_val) = repeat_cfg else {
+            return self.render_component(elem_type, el, &children_keys, ctx, depth);
+        };
+
+        let (items, cut) = resolve_repeat_items(repeat_val, ctx);
+        self.truncated |= cut;
+        if items.is_empty() {
+            return None;
+        }
+        let ordered = elem_type == "List"
+            && el
+                .get("props")
+                .and_then(|p| p.get("ordered"))
+                .and_then(|v| ctx.resolve_value(v, 0).as_bool())
+                .unwrap_or(false);
+
+        let mut parts = Vec::new();
+        let mut list_idx = 0usize;
+        for (idx, item) in items.iter().enumerate() {
+            if self.budget_exhausted() {
+                self.truncated = true;
+                break;
             }
-            let ordered = if elem_type == "List" {
-                el.get("props")
-                    .and_then(|p| p.get("ordered"))
-                    .map(|v| ctx.resolve_value(v, 0))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            } else {
-                false
+            let item_ctx = EvalContext {
+                state: ctx.state,
+                repeat_item: Some(item),
+                repeat_index: Some(idx),
             };
-            let mut parts = Vec::new();
-            let mut list_idx = 0usize;
-            for (idx, item) in items.iter().enumerate() {
-                let item_ctx = EvalContext {
-                    state: ctx.state,
-                    repeat_item: Some(item),
-                    repeat_index: Some(idx),
-                };
-                if let Some(visible) = el.get("visible")
-                    && !item_ctx.eval_condition(visible, 0)
-                {
-                    continue;
+            if let Some(vis) = el.get("visible")
+                && item_ctx.eval_condition(vis, 0) != Some(true)
+            {
+                continue;
+            }
+            if children_keys.is_empty() {
+                if let Some(c) = self.render_component(elem_type, el, &[], item_ctx, depth) {
+                    parts.push(c);
                 }
-                if children_keys.is_empty() {
-                    if let Some(chunk) = self.render_component(elem_type, el, &[], item_ctx, depth)
-                    {
-                        parts.push(chunk);
-                    }
-                } else if elem_type == "List" {
-                    for child_key in &children_keys {
-                        if let Some(chunk) = self.render_key(child_key, item_ctx, depth + 1) {
+            } else {
+                for &child_key in &children_keys {
+                    if let Some(chunk) = self.render_key(child_key, item_ctx, depth + 1) {
+                        if elem_type == "List" {
                             parts.push(format_list_entry(&chunk.text, ordered, list_idx));
                             list_idx += 1;
-                        }
-                    }
-                } else {
-                    for child_key in &children_keys {
-                        if let Some(chunk) = self.render_key(child_key, item_ctx, depth + 1) {
+                        } else {
                             parts.push(chunk);
                         }
                     }
                 }
             }
-            if elem_type == "Card" && !children_keys.is_empty() {
-                let props_val = el
-                    .get("props")
-                    .map(|p| ctx.resolve_value(p, 0))
-                    .unwrap_or_else(|| Value::Object(Map::new()));
-                return self.wrap_card_sections(el, props_val.as_object(), parts, ctx, depth);
-            }
-            return join_chunks(parts, false);
         }
-
-        self.render_component(elem_type, el, &children_keys, ctx, depth)
+        if parts.is_empty() {
+            return None;
+        }
+        if elem_type == "Card" && !children_keys.is_empty() {
+            let props_val = el
+                .get("props")
+                .map_or_else(|| Value::Object(Map::new()), |p| ctx.resolve_value(p, 0));
+            return self.wrap_card_sections(el, props_val.as_object(), parts, ctx, depth);
+        }
+        join_chunks(parts, false)
     }
 
     fn render_component(
@@ -1220,142 +928,105 @@ impl<'a> Renderer<'a> {
     ) -> Option<RenderedChunk> {
         let props_val = el
             .get("props")
-            .map(|p| ctx.resolve_value(p, 0))
-            .unwrap_or_else(|| Value::Object(Map::new()));
+            .map_or_else(|| Value::Object(Map::new()), |p| ctx.resolve_value(p, 0));
         let props = props_val.as_object();
 
         match elem_type {
-            "Card" => self.render_card(el, props, children_keys, ctx, depth),
-            "Stack" => {
-                let horizontal = prop_str(props, "direction") == Some("horizontal");
-                let chunks = self.render_children(children_keys, ctx, depth + 1);
-                join_chunks(chunks, horizontal)
+            "Card" => {
+                let body = self.render_children(children_keys, ctx, depth + 1);
+                self.wrap_card_sections(el, props, body, ctx, depth)
             }
-            "Grid" | "Box" => {
-                let horizontal = prop_str(props, "direction") == Some("row");
-                let chunks = self.render_children(children_keys, ctx, depth + 1);
-                join_chunks(chunks, horizontal)
+            "Stack" | "Grid" | "Box" => {
+                let horizontal = matches!(
+                    (elem_type, prop_str(props, "direction")),
+                    ("Stack", Some("horizontal")) | ("Grid" | "Box", Some("row"))
+                );
+                join_chunks(
+                    self.render_children(children_keys, ctx, depth + 1),
+                    horizontal,
+                )
             }
             "Spacer" | "Newline" | "Skeleton" => None,
-            "Separator" => {
-                if prop_str(props, "orientation") == Some("vertical") {
-                    None
-                } else {
-                    Some(RenderedChunk {
-                        text: "---".to_owned(),
-                        kind: RenderedKind::Inline,
-                    })
-                }
-            }
-            "Divider" => {
-                let text = match prop_non_empty(props, "title") {
-                    Some(title) => format!("--- {title} ---"),
-                    None => "---".to_owned(),
-                };
-                Some(RenderedChunk {
-                    text,
+            "Separator" => (prop_str(props, "orientation") != Some("vertical")).then(|| {
+                self.account(RenderedChunk {
+                    text: "---".to_owned(),
                     kind: RenderedKind::Inline,
                 })
-            }
+            }),
+            "Divider" => Some(
+                self.account(RenderedChunk {
+                    text: prop_non_empty(props, "title")
+                        .map_or_else(|| "---".to_owned(), |t| format!("--- {t} ---")),
+                    kind: RenderedKind::Inline,
+                }),
+            ),
             "Heading" => {
-                let text = prop_non_empty(props, "text")?;
+                let text = prop_scalar(props, "text")?;
                 let hashes = match prop_str(props, "level") {
                     Some("h1") => "#",
                     Some("h3") => "###",
                     Some("h4") => "####",
                     _ => "##",
                 };
-                Some(RenderedChunk {
+                Some(self.account(RenderedChunk {
                     text: format!("{hashes} {text}"),
                     kind: RenderedKind::Block,
-                })
+                }))
             }
             "Text" => {
-                let text = prop_non_empty(props, "text")?;
+                let text = prop_scalar(props, "text")?;
                 let formatted = if prop_str(props, "variant") == Some("code")
                     && !text.contains('\n')
                     && !text.contains('`')
                 {
                     format!("`{text}`")
                 } else {
-                    text.to_owned()
+                    text
                 };
-                Some(RenderedChunk {
+                Some(self.account(RenderedChunk {
                     text: formatted,
                     kind: RenderedKind::Inline,
-                })
+                }))
             }
-            "Markdown" => {
-                let content = prop_non_empty(props, "content")?;
-                Some(RenderedChunk {
-                    text: content.to_owned(),
-                    kind: RenderedKind::Block,
-                })
-            }
+            "Markdown" => Some(self.account(RenderedChunk {
+                text: prop_non_empty(props, "content")?.to_owned(),
+                kind: RenderedKind::Block,
+            })),
             "CodeBlock" => {
-                let code = prop_str(props, "code").unwrap_or("");
-                if code.trim().is_empty() {
-                    return None;
-                }
+                let code = prop_str(props, "code").filter(|c| !c.trim().is_empty())?;
                 let lang = prop_non_empty(props, "language").unwrap_or("");
                 let fence = if code.contains("```") { "~~~~" } else { "```" };
-                Some(RenderedChunk {
+                Some(self.account(RenderedChunk {
                     text: format!("{fence}{lang}\n{code}\n{fence}"),
                     kind: RenderedKind::Block,
-                })
+                }))
             }
-            "Badge" => {
-                let text = prop_non_empty(props, "text")?;
-                Some(RenderedChunk {
-                    text: format!("[{text}]"),
-                    kind: RenderedKind::Inline,
-                })
-            }
-            "StatusLine" => render_status_line(props),
-            "Alert" => render_alert(props),
-            "Callout" => render_callout(props),
-            "Metric" => render_metric(props),
-            "KeyValue" => render_key_value(props),
-            "Table" => render_table(props),
+            "Badge" => Some(self.account(RenderedChunk {
+                text: format!("[{}]", prop_scalar(props, "text")?),
+                kind: RenderedKind::Inline,
+            })),
+            "StatusLine" => render_status_line(props).map(|c| self.account(c)),
+            "Alert" => render_alert(props).map(|c| self.account(c)),
+            "Callout" => render_callout(props).map(|c| self.account(c)),
+            "Metric" => render_metric(props).map(|c| self.account(c)),
+            "KeyValue" => render_key_value(props).map(|c| self.account(c)),
+            "Table" => render_table(props).map(|c| self.account(c)),
             "List" => self.render_list(props, children_keys, ctx, depth),
-            "ListItem" => render_list_item(props),
-            "Timeline" => render_timeline(props),
-            "Progress" => render_progress(props),
-            "ProgressBar" => render_progress_bar(props),
+            "ListItem" => render_list_item(props).map(|c| self.account(c)),
+            "Progress" => render_progress(props).map(|c| self.account(c)),
+            "ProgressBar" => render_progress_bar(props).map(|c| self.account(c)),
             "Tabs" => self.render_tabs(el, props, children_keys, ctx, depth),
             "TabContent" => self.render_tab_content(props, children_keys, ctx, depth),
-            "Accordion" => render_accordion(props),
-            "Collapsible" => self.render_collapsible(props, children_keys, ctx, depth),
-            "Dialog" | "Drawer" => self.render_overlay(props, children_keys, ctx, depth),
-            "Carousel" => self.render_carousel(props, children_keys, ctx, depth),
-            "Popover" | "Tooltip" => {
-                self.render_popover_or_tooltip(props, children_keys, ctx, depth)
+            "Dialog" | "Drawer" => {
+                let open_path = prop_non_empty(props, "openPath")?;
+                ctx.resolve_state(open_path)
+                    .is_some_and(is_truthy)
+                    .then(|| self.render_generic(props, children_keys, ctx, depth))?
             }
-            "LineChart" | "AreaChart" => render_xy_chart(props),
-            "BarChart" => render_bar_chart(props),
-            "PieChart" => render_pie_chart(props),
-            "ScatterChart" => render_scatter_chart(props),
-            "Heatmap" => render_heatmap(props),
-            "Sparkline" => render_sparkline(props),
-            "Image" => prop_non_empty(props, "alt").map(|alt| RenderedChunk {
-                text: format!("[Image: {alt}]"),
-                kind: RenderedKind::Inline,
-            }),
-            "Avatar" => prop_non_empty(props, "name").map(|name| RenderedChunk {
-                text: name.to_owned(),
-                kind: RenderedKind::Inline,
-            }),
-            "Spinner" => prop_non_empty(props, "label").map(|label| RenderedChunk {
-                text: label.to_owned(),
-                kind: RenderedKind::Inline,
-            }),
-            "EmptyState" => self.render_empty_state(props, children_keys, ctx, depth),
-            "Link" => render_link(props),
-            "Input" | "TextInput" | "Textarea" | "NumberInput" | "Select" | "MultiSelect"
-            | "Checkbox" | "Radio" | "Switch" | "Slider" => render_form_field(props),
             "Button" | "ButtonGroup" | "Toggle" | "ToggleGroup" | "DropdownMenu" | "Pagination"
-            | "ConfirmInput" => None,
-            _ => self.render_unknown(props, children_keys, ctx, depth),
+            | "ConfirmInput" | "Input" | "TextInput" | "Textarea" | "NumberInput" | "Select"
+            | "MultiSelect" | "Checkbox" | "Radio" | "Switch" | "Slider" => None,
+            _ => self.render_generic(props, children_keys, ctx, depth),
         }
     }
 
@@ -1366,7 +1037,11 @@ impl<'a> Renderer<'a> {
         depth: usize,
     ) -> Vec<RenderedChunk> {
         let mut out = Vec::new();
-        for key in children_keys {
+        for &key in children_keys {
+            if self.budget_exhausted() {
+                self.truncated = true;
+                break;
+            }
             if let Some(chunk) = self.render_key(key, ctx, depth) {
                 out.push(chunk);
             }
@@ -1384,22 +1059,10 @@ impl<'a> Renderer<'a> {
         let keys = el
             .get("slots")
             .and_then(Value::as_object)
-            .and_then(|slots| slots.get(slot_name))
+            .and_then(|s| s.get(slot_name))
             .map(|v| extract_string_list(Some(v)))
             .unwrap_or_default();
         self.render_children(&keys, ctx, depth)
-    }
-
-    fn render_card(
-        &mut self,
-        el: &'a Map<String, Value>,
-        props: Option<&Map<String, Value>>,
-        children_keys: &[&'a str],
-        ctx: EvalContext<'a, '_>,
-        depth: usize,
-    ) -> Option<RenderedChunk> {
-        let body = self.render_children(children_keys, ctx, depth + 1);
-        self.wrap_card_sections(el, props, body, ctx, depth)
     }
 
     fn wrap_card_sections(
@@ -1421,19 +1084,17 @@ impl<'a> Renderer<'a> {
             header_lines.push(desc.to_owned());
         }
         if !header_lines.is_empty() {
-            sections.push(RenderedChunk {
+            sections.push(self.account(RenderedChunk {
                 text: header_lines.join("\n"),
                 kind: RenderedKind::Inline,
-            });
+            }));
         }
-
         sections.extend(self.render_slot(el, "header", ctx, depth + 1));
         sections.extend(body);
         sections.extend(self.render_slot(el, "footer", ctx, depth + 1));
-
-        join_chunks(sections, false).map(|mut chunk| {
-            chunk.kind = RenderedKind::Block;
-            chunk
+        join_chunks(sections, false).map(|mut c| {
+            c.kind = RenderedKind::Block;
+            c
         })
     }
 
@@ -1446,35 +1107,23 @@ impl<'a> Renderer<'a> {
     ) -> Option<RenderedChunk> {
         let ordered = prop_bool(props, "ordered").unwrap_or(false);
         let mut lines = Vec::new();
-        let mut idx = 0usize;
-
         if let Some(Value::Array(items)) = props.and_then(|p| p.get("items")) {
             for item in items {
-                let text = value_to_inline_string(item);
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
+                let s = value_to_inline_string(item);
+                if !s.trim().is_empty() {
+                    lines.push(format_list_entry(&s, ordered, lines.len()).text);
                 }
-                lines.push(format_list_entry(trimmed, ordered, idx).text);
-                idx += 1;
             }
         }
-
-        for child_key in children_keys {
-            if let Some(chunk) = self.render_key(child_key, ctx, depth + 1) {
-                lines.push(format_list_entry(&chunk.text, ordered, idx).text);
-                idx += 1;
-            }
+        for chunk in self.render_children(children_keys, ctx, depth + 1) {
+            lines.push(format_list_entry(&chunk.text, ordered, lines.len()).text);
         }
-
-        if lines.is_empty() {
-            None
-        } else {
-            Some(RenderedChunk {
+        (!lines.is_empty()).then(|| {
+            self.account(RenderedChunk {
                 text: lines.join("\n"),
                 kind: RenderedKind::Block,
             })
-        }
+        })
     }
 
     fn render_tabs(
@@ -1485,39 +1134,39 @@ impl<'a> Renderer<'a> {
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Option<RenderedChunk> {
-        let mut tab_contents: HashMap<String, Vec<&'a str>> = HashMap::new();
+        let mut panels: HashMap<String, Vec<&'a str>> = HashMap::new();
+        let mut panel_order: Vec<(String, &'a str)> = Vec::new();
         let mut other_children: Vec<&'a str> = Vec::new();
 
         for &child_key in children_keys {
             if let Some(child_el) = self.doc.elements.get(child_key).and_then(Value::as_object)
                 && child_el.get("type").and_then(Value::as_str) == Some("TabContent")
             {
-                let child_props = child_el.get("props").map(|p| ctx.resolve_value(p, 0));
-                let val = child_props
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("value"))
-                    .map(value_to_inline_string)
+                let val = child_el
+                    .get("props")
+                    .map(|p| ctx.resolve_value(p, 0))
+                    .and_then(|v| v.get("value").map(value_to_inline_string))
                     .unwrap_or_default();
-                tab_contents.entry(val).or_default().push(child_key);
+                panels.entry(val.clone()).or_default().push(child_key);
+                panel_order.push((val, child_key));
             } else {
                 other_children.push(child_key);
             }
         }
 
         let mut sections = Vec::new();
-        let mut seen_values = HashSet::new();
-
+        let mut seen = HashSet::new();
         if let Some(Value::Array(tabs)) = props.and_then(|p| p.get("tabs")) {
-            for tab in tabs {
-                let Some(tab_obj) = tab.as_object() else {
-                    continue;
-                };
-                let value = tab_obj
+            for tab in tabs.iter().filter_map(Value::as_object) {
+                if self.budget_exhausted() {
+                    self.truncated = true;
+                    break;
+                }
+                let value = tab
                     .get("value")
                     .map(value_to_inline_string)
                     .unwrap_or_default();
-                let label = tab_obj
+                let label = tab
                     .get("label")
                     .map(value_to_inline_string)
                     .filter(|s| !s.trim().is_empty())
@@ -1525,36 +1174,28 @@ impl<'a> Renderer<'a> {
                 if label.trim().is_empty() && value.is_empty() {
                     continue;
                 }
-                seen_values.insert(value.clone());
+                seen.insert(value.clone());
 
                 let mut tab_parts = Vec::new();
-                if let Some(inline_content) = tab_obj
+                if let Some(inline) = tab
                     .get("content")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    tab_parts.push(RenderedChunk {
-                        text: inline_content.to_owned(),
+                    tab_parts.push(self.account(RenderedChunk {
+                        text: inline.to_owned(),
                         kind: RenderedKind::Inline,
-                    });
+                    }));
                 }
-
-                if let Some(panel_keys) = tab_contents.get(&value) {
-                    for &panel_key in panel_keys {
-                        if let Some(panel_el) =
-                            self.doc.elements.get(panel_key).and_then(Value::as_object)
+                if let Some(keys) = panels.get(&value) {
+                    for &k in keys {
+                        if let Some(panel_el) = self.doc.elements.get(k).and_then(Value::as_object)
                         {
-                            tab_parts.extend(self.render_tab_panel_body(
-                                panel_key,
-                                panel_el,
-                                ctx,
-                                depth + 1,
-                            ));
+                            tab_parts.extend(self.render_tab_panel(k, panel_el, ctx, depth + 1));
                         }
                     }
                 }
-
                 if !value.is_empty() {
                     tab_parts.extend(self.render_slot(el, &value, ctx, depth + 1));
                 }
@@ -1571,47 +1212,35 @@ impl<'a> Renderer<'a> {
             }
         }
 
-        for &child_key in children_keys {
-            if let Some(child_el) = self.doc.elements.get(child_key).and_then(Value::as_object)
-                && child_el.get("type").and_then(Value::as_str) == Some("TabContent")
+        for (val, key) in panel_order {
+            if !seen.contains(&val)
+                && let Some(chunk) = self.render_key(key, ctx, depth + 1)
             {
-                let child_props = child_el.get("props").map(|p| ctx.resolve_value(p, 0));
-                let val = child_props
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .and_then(|p| p.get("value"))
-                    .map(value_to_inline_string)
-                    .unwrap_or_default();
-                if !seen_values.contains(&val)
-                    && let Some(chunk) = self.render_key(child_key, ctx, depth + 1)
-                {
-                    sections.push(chunk);
-                }
+                sections.push(chunk);
             }
         }
-
         sections.extend(self.render_children(&other_children, ctx, depth + 1));
-
-        join_chunks(sections, false).map(|mut chunk| {
-            chunk.kind = RenderedKind::Block;
-            chunk
+        join_chunks(sections, false).map(|mut c| {
+            c.kind = RenderedKind::Block;
+            c
         })
     }
 
-    fn render_tab_panel_body(
+    fn render_tab_panel(
         &mut self,
         panel_key: &'a str,
         panel_el: &'a Map<String, Value>,
         ctx: EvalContext<'a, '_>,
         depth: usize,
     ) -> Vec<RenderedChunk> {
-        if depth >= MAX_RENDER_DEPTH || self.visited >= MAX_VISITED_NODES {
+        if depth >= MAX_RENDER_DEPTH || self.budget_exhausted() {
+            self.truncated = true;
             return Vec::new();
         }
         let repeat_cfg = panel_el.get("repeat").filter(|v| !v.is_null());
         if repeat_cfg.is_none()
             && let Some(vis) = panel_el.get("visible")
-            && !ctx.eval_condition(vis, 0)
+            && ctx.eval_condition(vis, 0) != Some(true)
         {
             return Vec::new();
         }
@@ -1620,27 +1249,31 @@ impl<'a> Renderer<'a> {
         }
         self.visited += 1;
 
-        let panel_children = extract_string_list(panel_el.get("children"));
+        let children = extract_string_list(panel_el.get("children"));
         let mut parts = Vec::new();
         if let Some(repeat_val) = repeat_cfg {
-            let items = resolve_repeat_items(repeat_val, ctx);
+            let (items, cut) = resolve_repeat_items(repeat_val, ctx);
+            self.truncated |= cut;
             for (idx, item) in items.iter().enumerate() {
+                if self.budget_exhausted() {
+                    self.truncated = true;
+                    break;
+                }
                 let item_ctx = EvalContext {
                     state: ctx.state,
                     repeat_item: Some(item),
                     repeat_index: Some(idx),
                 };
                 if let Some(vis) = panel_el.get("visible")
-                    && !item_ctx.eval_condition(vis, 0)
+                    && item_ctx.eval_condition(vis, 0) != Some(true)
                 {
                     continue;
                 }
-                parts.extend(self.render_children(&panel_children, item_ctx, depth + 1));
+                parts.extend(self.render_children(&children, item_ctx, depth + 1));
             }
         } else {
-            parts.extend(self.render_children(&panel_children, ctx, depth + 1));
+            parts.extend(self.render_children(&children, ctx, depth + 1));
         }
-
         self.ancestors.remove(panel_key);
         parts
     }
@@ -1653,8 +1286,7 @@ impl<'a> Renderer<'a> {
         depth: usize,
     ) -> Option<RenderedChunk> {
         let body = join_chunks(self.render_children(children_keys, ctx, depth + 1), false);
-        let title = prop_non_empty(props, "value");
-        match (title, body) {
+        match (prop_non_empty(props, "value"), body) {
             (Some(t), Some(b)) => Some(RenderedChunk {
                 text: format!("### {t}\n{}", b.text),
                 kind: RenderedKind::Block,
@@ -1668,61 +1300,7 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn render_collapsible(
-        &mut self,
-        props: Option<&Map<String, Value>>,
-        children_keys: &[&'a str],
-        ctx: EvalContext<'a, '_>,
-        depth: usize,
-    ) -> Option<RenderedChunk> {
-        let title = prop_non_empty(props, "title");
-        let body = join_chunks(self.render_children(children_keys, ctx, depth + 1), false);
-        match (title, body) {
-            (Some(t), Some(b)) => Some(RenderedChunk {
-                text: format!("### {t}\n{}", b.text),
-                kind: RenderedKind::Block,
-            }),
-            (Some(t), None) => Some(RenderedChunk {
-                text: format!("### {t}"),
-                kind: RenderedKind::Block,
-            }),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
-    }
-
-    fn render_overlay(
-        &mut self,
-        props: Option<&Map<String, Value>>,
-        children_keys: &[&'a str],
-        ctx: EvalContext<'a, '_>,
-        depth: usize,
-    ) -> Option<RenderedChunk> {
-        let open_path = prop_non_empty(props, "openPath")?;
-        if !ctx.resolve_state(open_path).is_some_and(is_truthy) {
-            return None;
-        }
-        let mut parts = Vec::new();
-        if let Some(title) = prop_non_empty(props, "title") {
-            parts.push(RenderedChunk {
-                text: format!("[{title}]"),
-                kind: RenderedKind::Inline,
-            });
-        }
-        if let Some(desc) = prop_non_empty(props, "description") {
-            parts.push(RenderedChunk {
-                text: desc.to_owned(),
-                kind: RenderedKind::Inline,
-            });
-        }
-        parts.extend(self.render_children(children_keys, ctx, depth + 1));
-        join_chunks(parts, false).map(|mut chunk| {
-            chunk.kind = RenderedKind::Block;
-            chunk
-        })
-    }
-
-    fn render_carousel(
+    fn render_generic(
         &mut self,
         props: Option<&Map<String, Value>>,
         children_keys: &[&'a str],
@@ -1730,105 +1308,43 @@ impl<'a> Renderer<'a> {
         depth: usize,
     ) -> Option<RenderedChunk> {
         let mut parts = Vec::new();
+        let title = prop_non_empty(props, "title")
+            .or_else(|| prop_non_empty(props, "label"))
+            .or_else(|| prop_non_empty(props, "alt"));
+        let body_text = prop_non_empty(props, "content")
+            .or_else(|| prop_non_empty(props, "description"))
+            .or_else(|| prop_non_empty(props, "text"));
+        if let Some(t) = title {
+            let line = match prop_non_empty(props, "href") {
+                Some(h) if h != t => format!("{t} ({h})"),
+                _ => t.to_owned(),
+            };
+            parts.push(self.account(RenderedChunk {
+                text: line,
+                kind: RenderedKind::Inline,
+            }));
+        }
+        if let Some(b) = body_text
+            && Some(b) != title
+        {
+            parts.push(self.account(RenderedChunk {
+                text: b.to_owned(),
+                kind: RenderedKind::Inline,
+            }));
+        }
         if let Some(Value::Array(items)) = props.and_then(|p| p.get("items")) {
-            for item in items {
-                let Some(obj) = item.as_object() else {
-                    continue;
-                };
-                let title = obj
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let desc = obj
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let line = match (title, desc) {
-                    (Some(t), Some(d)) => format!("- {t}: {d}"),
-                    (Some(t), None) => format!("- {t}"),
-                    (None, Some(d)) => format!("- {d}"),
-                    (None, None) => continue,
-                };
-                parts.push(RenderedChunk {
-                    text: line,
-                    kind: RenderedKind::Inline,
-                });
-            }
-        }
-        parts.extend(self.render_children(children_keys, ctx, depth + 1));
-        join_chunks(parts, false)
-    }
-
-    fn render_popover_or_tooltip(
-        &mut self,
-        props: Option<&Map<String, Value>>,
-        children_keys: &[&'a str],
-        ctx: EvalContext<'a, '_>,
-        depth: usize,
-    ) -> Option<RenderedChunk> {
-        let mut parts = Vec::new();
-        let label = prop_non_empty(props, "trigger").or_else(|| prop_non_empty(props, "text"));
-        let content = prop_non_empty(props, "content");
-        match (label, content) {
-            (Some(l), Some(c)) => parts.push(RenderedChunk {
-                text: format!("{l} ({c})"),
-                kind: RenderedKind::Inline,
-            }),
-            (Some(l), None) => parts.push(RenderedChunk {
-                text: l.to_owned(),
-                kind: RenderedKind::Inline,
-            }),
-            (None, Some(c)) => parts.push(RenderedChunk {
-                text: c.to_owned(),
-                kind: RenderedKind::Inline,
-            }),
-            (None, None) => {}
-        }
-        parts.extend(self.render_children(children_keys, ctx, depth + 1));
-        join_chunks(parts, false)
-    }
-
-    fn render_empty_state(
-        &mut self,
-        props: Option<&Map<String, Value>>,
-        children_keys: &[&'a str],
-        ctx: EvalContext<'a, '_>,
-        depth: usize,
-    ) -> Option<RenderedChunk> {
-        let mut parts = Vec::new();
-        if let Some(title) = prop_non_empty(props, "title") {
-            parts.push(RenderedChunk {
-                text: title.to_owned(),
-                kind: RenderedKind::Inline,
-            });
-        }
-        if let Some(desc) = prop_non_empty(props, "description") {
-            parts.push(RenderedChunk {
-                text: desc.to_owned(),
-                kind: RenderedKind::Inline,
-            });
-        }
-        parts.extend(self.render_children(children_keys, ctx, depth + 1));
-        join_chunks(parts, false)
-    }
-
-    fn render_unknown(
-        &mut self,
-        props: Option<&Map<String, Value>>,
-        children_keys: &[&'a str],
-        ctx: EvalContext<'a, '_>,
-        depth: usize,
-    ) -> Option<RenderedChunk> {
-        let mut parts = Vec::new();
-        for key in ["title", "label", "text", "content", "description"] {
-            if let Some(s) = prop_non_empty(props, key) {
-                parts.push(RenderedChunk {
-                    text: s.to_owned(),
-                    kind: RenderedKind::Inline,
-                });
-                break;
+            let item_lines: Vec<String> = items
+                .iter()
+                .take(MAX_REPEAT_ITEMS)
+                .map(value_to_inline_string)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!("- {}", s.trim()))
+                .collect();
+            if !item_lines.is_empty() {
+                parts.push(self.account(RenderedChunk {
+                    text: item_lines.join("\n"),
+                    kind: RenderedKind::Block,
+                }));
             }
         }
         parts.extend(self.render_children(children_keys, ctx, depth + 1));
@@ -1858,13 +1374,9 @@ fn join_chunks(chunks: Vec<RenderedChunk>, prefer_horizontal: bool) -> Option<Re
         .into_iter()
         .filter(|c| !c.text.trim().is_empty())
         .collect();
-    if chunks.is_empty() {
-        return None;
-    }
-    if chunks.len() == 1 {
+    if chunks.len() <= 1 {
         return chunks.into_iter().next();
     }
-
     if prefer_horizontal
         && chunks.iter().all(|c| {
             matches!(c.kind, RenderedKind::Inline)
@@ -1872,32 +1384,25 @@ fn join_chunks(chunks: Vec<RenderedChunk>, prefer_horizontal: bool) -> Option<Re
                 && c.text.chars().count() <= 40
         })
     {
-        let joined = chunks
-            .iter()
-            .map(|c| c.text.trim())
-            .collect::<Vec<_>>()
-            .join(" · ");
         return Some(RenderedChunk {
-            text: joined,
+            text: chunks
+                .iter()
+                .map(|c| c.text.trim())
+                .collect::<Vec<_>>()
+                .join(" · "),
             kind: RenderedKind::Inline,
         });
     }
-
     let mut out = String::new();
     let mut prev_block = false;
     for (idx, chunk) in chunks.iter().enumerate() {
         let is_block = matches!(chunk.kind, RenderedKind::Block) || chunk.text.contains('\n');
         if idx > 0 {
-            if prev_block || is_block {
-                out.push_str("\n\n");
-            } else {
-                out.push('\n');
-            }
+            out.push_str(if prev_block || is_block { "\n\n" } else { "\n" });
         }
         out.push_str(chunk.text.trim());
         prev_block = is_block;
     }
-
     let kind = if chunks.iter().any(|c| matches!(c.kind, RenderedKind::Block)) {
         RenderedKind::Block
     } else {
@@ -1907,7 +1412,7 @@ fn join_chunks(chunks: Vec<RenderedChunk>, prefer_horizontal: bool) -> Option<Re
 }
 
 fn render_status_line(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let label = prop_non_empty(props, "label")?;
+    let label = prop_scalar(props, "label")?;
     let glyph = match prop_str(props, "status") {
         Some("success") => "✓",
         Some("warning") => "⚠",
@@ -1915,7 +1420,7 @@ fn render_status_line(props: Option<&Map<String, Value>>) -> Option<RenderedChun
         Some("pending") => "○",
         _ => "ℹ",
     };
-    let text = match prop_non_empty(props, "detail") {
+    let text = match prop_scalar(props, "detail") {
         Some(detail) => format!("{glyph} {label}: {detail}"),
         None => format!("{glyph} {label}"),
     };
@@ -1925,21 +1430,13 @@ fn render_status_line(props: Option<&Map<String, Value>>) -> Option<RenderedChun
     })
 }
 
-fn render_alert(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let title = prop_non_empty(props, "title");
-    let desc = prop_non_empty(props, "description");
-    let tag = match prop_str(props, "type") {
-        Some("error" | "destructive") => "Error",
-        Some("warning") => "Warning",
-        Some("success") => "Success",
-        _ => "Info",
-    };
+fn render_banner(tag: &str, title: Option<&str>, body: Option<&str>) -> Option<RenderedChunk> {
     let show_title = title.filter(|t| !t.eq_ignore_ascii_case(tag));
-    let text = match (show_title, desc) {
-        (Some(t), Some(d)) if !d.contains('\n') => format!("[{tag}] {t}: {d}"),
-        (Some(t), Some(d)) => format!("[{tag}] {t}\n{d}"),
+    let text = match (show_title, body) {
+        (Some(t), Some(b)) if !b.contains('\n') => format!("[{tag}] {t}: {b}"),
+        (Some(t), Some(b)) => format!("[{tag}] {t}\n{b}"),
         (Some(t), None) => format!("[{tag}] {t}"),
-        (None, Some(d)) => format!("[{tag}] {d}"),
+        (None, Some(b)) => format!("[{tag}] {b}"),
         (None, None) => return None,
     };
     Some(RenderedChunk {
@@ -1948,9 +1445,21 @@ fn render_alert(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
     })
 }
 
+fn render_alert(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
+    let tag = match prop_str(props, "type") {
+        Some("error" | "destructive") => "Error",
+        Some("warning") => "Warning",
+        Some("success") => "Success",
+        _ => "Info",
+    };
+    render_banner(
+        tag,
+        prop_non_empty(props, "title"),
+        prop_non_empty(props, "description"),
+    )
+}
+
 fn render_callout(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let title = prop_non_empty(props, "title");
-    let content = prop_non_empty(props, "content");
     let tag = match prop_str(props, "type") {
         Some("tip") => "Tip",
         Some("warning") => "Warning",
@@ -1958,37 +1467,27 @@ fn render_callout(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
         Some("caution") => "Caution",
         _ => "Info",
     };
-    let show_title = title.filter(|t| !t.eq_ignore_ascii_case(tag));
-    let text = match (show_title, content) {
-        (Some(t), Some(c)) if !c.contains('\n') => format!("[{tag}] {t}: {c}"),
-        (Some(t), Some(c)) => format!("[{tag}] {t}\n{c}"),
-        (None, Some(c)) => format!("[{tag}] {c}"),
-        (Some(t), None) => format!("[{tag}] {t}"),
-        (None, None) => return None,
-    };
-    Some(RenderedChunk {
-        text,
-        kind: RenderedKind::Block,
-    })
+    render_banner(
+        tag,
+        prop_non_empty(props, "title"),
+        prop_non_empty(props, "content"),
+    )
 }
 
 fn render_metric(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let label = prop_non_empty(props, "label");
-    let value = prop_scalar(props, "value");
-    let mut line = match (label, value) {
+    let mut line = match (prop_non_empty(props, "label"), prop_scalar(props, "value")) {
         (Some(l), Some(v)) => format!("- {l}: {v}"),
         (Some(l), None) => format!("- {l}"),
         (None, Some(v)) => format!("- {v}"),
         (None, None) => return None,
     };
-    let change = prop_non_empty(props, "change");
     let arrow = match prop_str(props, "trend") {
         Some("up") => Some("↑"),
         Some("down") => Some("↓"),
         Some("neutral") => Some("→"),
         _ => None,
     };
-    match (change, arrow) {
+    match (prop_non_empty(props, "change"), arrow) {
         (Some(c), Some(a)) => line.push_str(&format!(" ({c} {a})")),
         (Some(c), None) => line.push_str(&format!(" ({c})")),
         (None, Some(a)) => line.push_str(&format!(" ({a})")),
@@ -2006,168 +1505,130 @@ fn render_metric(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
 fn render_key_value(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
     let mut lines = Vec::new();
     if let Some(Value::Array(items)) = props.and_then(|p| p.get("items")) {
-        for item in items {
-            let Some(obj) = item.as_object() else {
-                continue;
-            };
-            let key = obj
+        for obj in items.iter().filter_map(Value::as_object) {
+            let k = obj
                 .get("key")
                 .or_else(|| obj.get("label"))
                 .map(value_to_inline_string)
                 .unwrap_or_default();
-            let val = obj
+            let v = obj
                 .get("value")
                 .map(value_to_inline_string)
                 .unwrap_or_default();
-            let key = key.trim();
-            let val = val.trim();
-            if key.is_empty() && val.is_empty() {
-                continue;
-            }
-            if val.is_empty() {
-                lines.push(format!("- {key}"));
-            } else if key.is_empty() {
-                lines.push(format!("- {val}"));
-            } else {
-                lines.push(format!("- {key}: {val}"));
+            match (k.trim(), v.trim()) {
+                ("", "") => {}
+                (k, "") => lines.push(format!("- {k}")),
+                ("", v) => lines.push(format!("- {v}")),
+                (k, v) => lines.push(format!("- {k}: {v}")),
             }
         }
     }
-
     if lines.is_empty() {
         let label = prop_non_empty(props, "label").or_else(|| prop_non_empty(props, "key"));
-        let value = prop_scalar(props, "value");
-        match (label, value) {
+        match (label, prop_scalar(props, "value")) {
             (Some(l), Some(v)) => lines.push(format!("- {l}: {v}")),
             (Some(l), None) => lines.push(format!("- {l}")),
             (None, Some(v)) => lines.push(format!("- {v}")),
             (None, None) => return None,
         }
     }
-
+    let kind = if lines.len() > 1 {
+        RenderedKind::Block
+    } else {
+        RenderedKind::Inline
+    };
     Some(RenderedChunk {
         text: lines.join("\n"),
-        kind: if lines.len() > 1 {
-            RenderedKind::Block
-        } else {
-            RenderedKind::Inline
-        },
+        kind,
     })
 }
 
 fn render_table(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    struct ColSpec {
-        key: Option<String>,
-        header: String,
-    }
-
-    let mut cols: Vec<ColSpec> = Vec::new();
-    if let Some(Value::Array(raw_cols)) = props.and_then(|p| p.get("columns")) {
-        for col in raw_cols {
-            match col {
-                Value::String(s) => cols.push(ColSpec {
-                    key: Some(s.clone()),
-                    header: s.clone(),
-                }),
-                Value::Object(obj) => {
-                    let key = obj.get("key").and_then(Value::as_str).map(str::to_owned);
-                    let header = obj
-                        .get("header")
-                        .or_else(|| obj.get("label"))
-                        .or_else(|| obj.get("key"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    cols.push(ColSpec { key, header });
-                }
-                _ => {}
-            }
-        }
-    }
+    let mut cols: Vec<(Option<String>, String)> = props
+        .and_then(|p| p.get("columns"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|col| match col {
+                    Value::String(s) => Some((Some(s.clone()), s.clone())),
+                    Value::Object(o) => {
+                        let key = o.get("key").and_then(Value::as_str).map(str::to_owned);
+                        let hdr = o
+                            .get("header")
+                            .or_else(|| o.get("label"))
+                            .or_else(|| o.get("key"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        Some((key, hdr))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let raw_rows = props
         .and_then(|p| p.get("rows"))
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
+        .map_or(&[][..], Vec::as_slice);
     if cols.is_empty()
         && let Some(Value::Object(first)) = raw_rows.first()
     {
-        for k in first.keys() {
-            cols.push(ColSpec {
-                key: Some(k.clone()),
-                header: k.clone(),
-            });
-        }
+        cols = first.keys().map(|k| (Some(k.clone()), k.clone())).collect();
     }
 
-    if cols.is_empty() && raw_rows.is_empty() {
-        return None;
-    }
-
-    let mut table_rows: Vec<Vec<String>> = Vec::with_capacity(raw_rows.len());
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
         match row {
             Value::Array(cells) => {
                 let width = cols.len().max(cells.len());
-                let mut formatted = Vec::with_capacity(width);
-                for idx in 0..width {
-                    let cell = cells
-                        .get(idx)
-                        .map(value_to_inline_string)
-                        .unwrap_or_default();
-                    formatted.push(escape_table_cell(&cell));
-                }
-                table_rows.push(formatted);
+                rows.push(
+                    (0..width)
+                        .map(|i| {
+                            escape_table_cell(
+                                &cells.get(i).map(value_to_inline_string).unwrap_or_default(),
+                            )
+                        })
+                        .collect(),
+                );
             }
-            Value::Object(map) => {
-                let mut formatted = Vec::with_capacity(cols.len());
-                for col in &cols {
-                    let cell = col
-                        .key
-                        .as_deref()
-                        .and_then(|k| map.get(k))
-                        .or_else(|| map.get(&col.header))
-                        .map(value_to_inline_string)
-                        .unwrap_or_default();
-                    formatted.push(escape_table_cell(&cell));
-                }
-                table_rows.push(formatted);
-            }
+            Value::Object(map) => rows.push(
+                cols.iter()
+                    .map(|(k, h)| {
+                        let v = k.as_deref().and_then(|k| map.get(k)).or_else(|| map.get(h));
+                        escape_table_cell(&v.map(value_to_inline_string).unwrap_or_default())
+                    })
+                    .collect(),
+            ),
             _ => {}
         }
     }
 
-    let col_count = cols
-        .len()
-        .max(table_rows.iter().map(Vec::len).max().unwrap_or(0));
+    let col_count = cols.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
     if col_count == 0 {
         return None;
     }
-
     let mut headers: Vec<String> = (0..col_count)
         .map(|i| {
             cols.get(i)
-                .map(|c| escape_table_cell(&c.header))
-                .unwrap_or_default()
+                .map_or_else(String::new, |(_, h)| escape_table_cell(h))
         })
         .collect();
-    if headers.iter().all(|h| h.is_empty()) {
+    if headers.iter().all(String::is_empty) {
         headers = (0..col_count).map(|i| format!("Col {}", i + 1)).collect();
     }
 
-    let mut lines = Vec::with_capacity(table_rows.len() + 3);
+    let mut lines = Vec::with_capacity(rows.len() + 3);
     if let Some(caption) = prop_non_empty(props, "caption") {
         lines.push(caption.to_owned());
     }
     lines.push(format!("| {} |", headers.join(" | ")));
     lines.push(format!("| {} |", vec!["---"; col_count].join(" | ")));
-    for mut row in table_rows {
+    for mut row in rows {
         row.resize(col_count, String::new());
         lines.push(format!("| {} |", row.join(" | ")));
     }
-
     Some(RenderedChunk {
         text: lines.join("\n"),
         kind: RenderedKind::Block,
@@ -2176,22 +1637,22 @@ fn render_table(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
 
 fn escape_table_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut prev_space = false;
+    let mut prev_ws = false;
     for ch in raw.trim().chars() {
         match ch {
             '|' => {
                 out.push_str("\\|");
-                prev_space = false;
+                prev_ws = false;
             }
             '\n' | '\r' | '\t' | ' ' => {
-                if !prev_space {
+                if !prev_ws {
                     out.push(' ');
-                    prev_space = true;
+                    prev_ws = true;
                 }
             }
             _ => {
                 out.push(ch);
-                prev_space = false;
+                prev_ws = false;
             }
         }
     }
@@ -2199,20 +1660,20 @@ fn escape_table_cell(raw: &str) -> String {
 }
 
 fn render_list_item(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let title = prop_non_empty(props, "title")?;
+    let title = prop_scalar(props, "title")?;
     let mut out = String::new();
     if let Some(leading) = prop_non_empty(props, "leading") {
         out.push_str(leading);
         out.push(' ');
     }
-    out.push_str(title);
-    if let Some(trailing) = prop_non_empty(props, "trailing") {
+    out.push_str(&title);
+    if let Some(trailing) = prop_scalar(props, "trailing") {
         out.push_str(" — ");
-        out.push_str(trailing);
+        out.push_str(&trailing);
     }
-    if let Some(subtitle) = prop_non_empty(props, "subtitle") {
+    if let Some(subtitle) = prop_scalar(props, "subtitle") {
         out.push_str(" (");
-        out.push_str(subtitle);
+        out.push_str(&subtitle);
         out.push(')');
     }
     Some(RenderedChunk {
@@ -2221,63 +1682,11 @@ fn render_list_item(props: Option<&Map<String, Value>>) -> Option<RenderedChunk>
     })
 }
 
-fn render_timeline(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let items = props?.get("items")?.as_array()?;
-    let mut lines = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(title) = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let glyph = match obj.get("status").and_then(Value::as_str) {
-            Some("completed") => "✓",
-            Some("active") => "●",
-            Some("error") => "✗",
-            _ => "○",
-        };
-        let mut line = format!("{glyph} ");
-        if let Some(time) = obj
-            .get("time")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            line.push_str(&format!("[{time}] "));
-        }
-        line.push_str(title);
-        if let Some(desc) = obj
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            line.push_str(" — ");
-            line.push_str(desc);
-        }
-        lines.push(line);
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(RenderedChunk {
-            text: lines.join("\n"),
-            kind: RenderedKind::Block,
-        })
-    }
-}
-
 fn render_progress(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let value = props?.get("value").and_then(value_as_f64)?;
+    let value = props?.get("value")?.as_f64()?;
     let max = props
         .and_then(|p| p.get("max"))
-        .and_then(value_as_f64)
+        .and_then(Value::as_f64)
         .filter(|&m| m.is_finite() && m > 0.0)
         .unwrap_or(100.0);
     format_progress_line(
@@ -2289,13 +1698,13 @@ fn render_progress(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> 
 }
 
 fn render_progress_bar(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let progress = props?.get("progress").and_then(value_as_f64)?;
-    let total_opt = props
+    let progress = props?.get("progress")?.as_f64()?;
+    let total = props
         .and_then(|p| p.get("total"))
-        .and_then(value_as_f64)
+        .and_then(Value::as_f64)
         .filter(|&t| t.is_finite() && t > 0.0);
-    let (max, show_ratio) = match total_opt {
-        Some(total) => (total, (total - 100.0).abs() > f64::EPSILON),
+    let (max, show_ratio) = match total {
+        Some(t) => (t, (t - 100.0).abs() > f64::EPSILON),
         None if (0.0..=1.0).contains(&progress) => (1.0, false),
         None => (100.0, false),
     };
@@ -2314,333 +1723,52 @@ fn format_progress_line(
     let ratio = (value / max).clamp(0.0, 1.0);
     let pct = (ratio * 100.0).round() as u32;
     let filled = (ratio * 10.0).round() as usize;
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-    let mut suffix = format!("[{bar}] {pct}%");
+    let mut suffix = format!("[{}{}] {pct}%", "█".repeat(filled), "░".repeat(10 - filled));
     if show_ratio {
-        suffix.push_str(&format!(
-            " ({}/{})",
-            format_compact_num(value),
-            format_compact_num(max)
-        ));
-    }
-    let text = match label {
-        Some(l) => format!("{l}: {suffix}"),
-        None => suffix,
-    };
-    Some(RenderedChunk {
-        text,
-        kind: RenderedKind::Inline,
-    })
-}
-
-fn format_compact_num(n: f64) -> String {
-    if n.fract() == 0.0 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n:.1}")
-    }
-}
-
-fn render_accordion(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let items = props?.get("items")?.as_array()?;
-    let mut blocks = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
+        let fmt_num = |n: f64| {
+            if n.fract() == 0.0 {
+                format!("{}", n as i64)
+            } else {
+                format!("{n:.1}")
+            }
         };
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let content = obj
-            .get("content")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match (title, content) {
-            (Some(t), Some(c)) => blocks.push(format!("### {t}\n{c}")),
-            (Some(t), None) => blocks.push(format!("### {t}")),
-            (None, Some(c)) => blocks.push(c.to_owned()),
-            (None, None) => {}
-        }
+        suffix.push_str(&format!(" ({}/{})", fmt_num(value), fmt_num(max)));
     }
-    if blocks.is_empty() {
-        None
-    } else {
-        Some(RenderedChunk {
-            text: blocks.join("\n\n"),
-            kind: RenderedKind::Block,
-        })
-    }
-}
-
-fn render_xy_chart(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let data = props?.get("data")?.as_array()?;
-    let x_key = prop_non_empty(props, "xKey")?;
-    let series = props?.get("series")?.as_array()?;
-    if data.is_empty() || series.is_empty() {
-        return prop_non_empty(props, "title").map(|t| RenderedChunk {
-            text: format!("[{t}]"),
-            kind: RenderedKind::Inline,
-        });
-    }
-    let mut columns = vec![Value::Object({
-        let mut m = Map::new();
-        m.insert("key".into(), Value::String(x_key.to_owned()));
-        m.insert("header".into(), Value::String(x_key.to_owned()));
-        m
-    })];
-    for s in series {
-        if let Some(obj) = s.as_object()
-            && let Some(key) = obj.get("key").and_then(Value::as_str)
-        {
-            let header = obj
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or(key)
-                .to_owned();
-            let mut m = Map::new();
-            m.insert("key".into(), Value::String(key.to_owned()));
-            m.insert("header".into(), Value::String(header));
-            columns.push(Value::Object(m));
-        }
-    }
-    let truncated = data.len().saturating_sub(MAX_CHART_ROWS);
-    let mut table_props = Map::new();
-    table_props.insert("columns".into(), Value::Array(columns));
-    table_props.insert(
-        "rows".into(),
-        Value::Array(data.iter().take(MAX_CHART_ROWS).cloned().collect()),
-    );
-    if let Some(title) = prop_non_empty(props, "title") {
-        table_props.insert("caption".into(), Value::String(format!("[{title}]")));
-    }
-    let mut chunk = render_table(Some(&table_props))?;
-    if truncated > 0 {
-        chunk.text.push_str(&format!("\n... (+{truncated} more)"));
-    }
-    Some(chunk)
-}
-
-fn render_bar_chart(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    if props.and_then(|p| p.get("xKey")).is_some() && props.and_then(|p| p.get("series")).is_some()
-    {
-        return render_xy_chart(props);
-    }
-    let data = props?.get("data")?.as_array()?;
-    let mut lines = Vec::new();
-    if let Some(title) = prop_non_empty(props, "title") {
-        lines.push(format!("[{title}]"));
-    }
-    for row in data.iter().take(MAX_CHART_ROWS) {
-        if let Some(obj) = row.as_object() {
-            let label = obj
-                .get("label")
-                .map(value_to_inline_string)
-                .unwrap_or_default();
-            let val = obj
-                .get("value")
-                .map(value_to_inline_string)
-                .unwrap_or_default();
-            if !label.is_empty() || !val.is_empty() {
-                lines.push(format!("- {label}: {val}"));
-            }
-        }
-    }
-    if data.len() > MAX_CHART_ROWS {
-        lines.push(format!("... (+{} more)", data.len() - MAX_CHART_ROWS));
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(RenderedChunk {
-            text: lines.join("\n"),
-            kind: RenderedKind::Block,
-        })
-    }
-}
-
-fn render_pie_chart(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let data = props?.get("data")?.as_array()?;
-    let total: f64 = data
-        .iter()
-        .filter_map(|row| row.as_object()?.get("value").and_then(value_as_f64))
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .sum();
-    let mut lines = Vec::new();
-    if let Some(title) = prop_non_empty(props, "title") {
-        lines.push(format!("[{title}]"));
-    }
-    for row in data.iter().take(MAX_CHART_ROWS) {
-        if let Some(obj) = row.as_object() {
-            let label = obj
-                .get("label")
-                .map(value_to_inline_string)
-                .unwrap_or_default();
-            let raw_val = obj
-                .get("value")
-                .map(value_to_inline_string)
-                .unwrap_or_default();
-            if total > 0.0
-                && let Some(num) = obj.get("value").and_then(value_as_f64)
-                && num.is_finite()
-            {
-                let pct = (num / total * 100.0).round() as i64;
-                lines.push(format!("- {label}: {raw_val} ({pct}%)"));
-            } else if !label.is_empty() || !raw_val.is_empty() {
-                lines.push(format!("- {label}: {raw_val}"));
-            }
-        }
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(RenderedChunk {
-            text: lines.join("\n"),
-            kind: RenderedKind::Block,
-        })
-    }
-}
-
-fn render_scatter_chart(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let data = props?.get("data")?.as_array()?;
-    let x_key = prop_non_empty(props, "xKey")?;
-    let y_key = prop_non_empty(props, "yKey")?;
-    let mut columns = Vec::new();
-    if let Some(label_key) = prop_non_empty(props, "labelKey") {
-        columns.push(Value::String(label_key.to_owned()));
-    }
-    columns.push(Value::String(x_key.to_owned()));
-    columns.push(Value::String(y_key.to_owned()));
-    let mut table_props = Map::new();
-    table_props.insert("columns".into(), Value::Array(columns));
-    table_props.insert(
-        "rows".into(),
-        Value::Array(data.iter().take(MAX_CHART_ROWS).cloned().collect()),
-    );
-    if let Some(title) = prop_non_empty(props, "title") {
-        table_props.insert("caption".into(), Value::String(format!("[{title}]")));
-    }
-    render_table(Some(&table_props))
-}
-
-fn render_heatmap(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let x_labels = props?.get("xLabels")?.as_array()?;
-    let y_labels = props?.get("yLabels")?.as_array()?;
-    let values = props?.get("values")?.as_array()?;
-    let mut columns = vec![Value::String(String::new())];
-    columns.extend(x_labels.iter().cloned());
-    let mut rows = Vec::new();
-    for (idx, row_vals) in values.iter().take(MAX_CHART_ROWS).enumerate() {
-        let mut cells = vec![y_labels.get(idx).cloned().unwrap_or(Value::Null)];
-        if let Some(arr) = row_vals.as_array() {
-            cells.extend(arr.iter().cloned());
-        }
-        rows.push(Value::Array(cells));
-    }
-    let mut table_props = Map::new();
-    table_props.insert("columns".into(), Value::Array(columns));
-    table_props.insert("rows".into(), Value::Array(rows));
-    if let Some(title) = prop_non_empty(props, "title") {
-        table_props.insert("caption".into(), Value::String(format!("[{title}]")));
-    }
-    render_table(Some(&table_props))
-}
-
-fn render_sparkline(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let data = props?.get("data")?.as_array()?;
-    let nums: Vec<f64> = data
-        .iter()
-        .filter_map(value_as_f64)
-        .filter(|n| n.is_finite())
-        .collect();
-    if nums.is_empty() {
-        return None;
-    }
-    let summary = if nums.len() <= 8 {
-        nums.iter()
-            .map(|&n| format_compact_num(n))
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        let min = nums.iter().copied().reduce(f64::min).unwrap_or(0.0);
-        let max = nums.iter().copied().reduce(f64::max).unwrap_or(0.0);
-        let last = nums.last().copied().unwrap_or(0.0);
-        format!(
-            "{}–{} (latest: {})",
-            format_compact_num(min),
-            format_compact_num(max),
-            format_compact_num(last)
-        )
-    };
-    let text = match prop_non_empty(props, "label") {
-        Some(label) => format!("- {label}: {summary}"),
-        None => summary,
-    };
+    let text = label.map_or(suffix.clone(), |l| format!("{l}: {suffix}"));
     Some(RenderedChunk {
         text,
         kind: RenderedKind::Inline,
     })
 }
 
-fn render_link(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let label = prop_non_empty(props, "label");
-    let href = prop_non_empty(props, "href");
-    let text = match (label, href) {
-        (Some(l), Some(h)) if l == h => l.to_owned(),
-        (Some(l), Some(h)) => format!("{l} ({h})"),
-        (Some(l), None) => l.to_owned(),
-        (None, Some(h)) => h.to_owned(),
-        (None, None) => return None,
-    };
-    Some(RenderedChunk {
-        text,
-        kind: RenderedKind::Inline,
-    })
-}
-
-fn render_form_field(props: Option<&Map<String, Value>>) -> Option<RenderedChunk> {
-    let label = prop_non_empty(props, "label")?;
-    let val = props
-        .and_then(|p| p.get("value").or_else(|| p.get("checked")))
-        .map(value_to_inline_string)
-        .filter(|s| !s.trim().is_empty());
-    let v = val?;
-    let text = format!("- {label}: {v}");
-    Some(RenderedChunk {
-        text,
-        kind: RenderedKind::Inline,
-    })
-}
-
-fn resolve_repeat_items(repeat: &Value, ctx: EvalContext<'_, '_>) -> Vec<Value> {
-    let target = match repeat {
-        Value::Object(map) => map.get("statePath").unwrap_or(repeat),
-        other => other,
-    };
+fn resolve_repeat_items(repeat: &Value, ctx: EvalContext<'_, '_>) -> (Vec<Value>, bool) {
+    let target = repeat
+        .as_object()
+        .and_then(|m| m.get("statePath"))
+        .unwrap_or(repeat);
     match target {
         Value::String(path) => resolve_repeat_path_str(path, ctx),
-        Value::Array(arr) => arr.iter().take(MAX_REPEAT_ITEMS).cloned().collect(),
+        Value::Array(arr) => take_bounded_items(arr),
         Value::Object(_) => match ctx.resolve_value(target, 0) {
-            Value::Array(arr) => arr.into_iter().take(MAX_REPEAT_ITEMS).collect(),
+            Value::Array(arr) => {
+                let cut = arr.len() > MAX_REPEAT_ITEMS;
+                (arr.into_iter().take(MAX_REPEAT_ITEMS).collect(), cut)
+            }
             Value::String(path) => resolve_repeat_path_str(&path, ctx),
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         },
-        _ => Vec::new(),
+        _ => (Vec::new(), false),
     }
 }
 
-fn resolve_repeat_path_str(path: &str, ctx: EvalContext<'_, '_>) -> Vec<Value> {
+fn resolve_repeat_path_str(path: &str, ctx: EvalContext<'_, '_>) -> (Vec<Value>, bool) {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        if let Some(Value::Array(arr)) = ctx.repeat_item {
-            return arr.iter().take(MAX_REPEAT_ITEMS).cloned().collect();
-        }
-        if let Value::Array(arr) = ctx.state {
-            return arr.iter().take(MAX_REPEAT_ITEMS).cloned().collect();
-        }
-        return Vec::new();
+        return ctx
+            .repeat_item
+            .and_then(Value::as_array)
+            .or_else(|| ctx.state.as_array())
+            .map_or((Vec::new(), false), |a| take_bounded_items(a));
     }
     let looked_up = if trimmed.starts_with('/') {
         ctx.resolve_state(trimmed)
@@ -2650,15 +1778,20 @@ fn resolve_repeat_path_str(path: &str, ctx: EvalContext<'_, '_>) -> Vec<Value> {
     };
     looked_up
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().take(MAX_REPEAT_ITEMS).cloned().collect())
-        .unwrap_or_default()
+        .map_or((Vec::new(), false), |a| take_bounded_items(a))
+}
+
+fn take_bounded_items(arr: &[Value]) -> (Vec<Value>, bool) {
+    (
+        arr.iter().take(MAX_REPEAT_ITEMS).cloned().collect(),
+        arr.len() > MAX_REPEAT_ITEMS,
+    )
 }
 
 fn extract_string_list(value: Option<&Value>) -> Vec<&str> {
-    match value {
-        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    }
+    value
+        .and_then(Value::as_array)
+        .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_str).collect())
 }
 
 fn prop_str<'a>(props: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
@@ -2676,14 +1809,9 @@ fn prop_bool(props: Option<&Map<String, Value>>, key: &str) -> Option<bool> {
 }
 
 fn prop_scalar(props: Option<&Map<String, Value>>, key: &str) -> Option<String> {
-    let val = props?.get(key)?;
-    let s = value_to_inline_string(val);
+    let s = value_to_inline_string(props?.get(key)?);
     let trimmed = s.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[cfg(test)]
@@ -2837,28 +1965,64 @@ mod tests {
     }
 
     #[test]
-    fn evaluates_state_repeat_item_index_template_and_cond() {
+    fn evaluates_state_repeat_item_index_template_and_strict_cond() {
         let input = r##"~~~spec
 {"op":"add","path":"/root","value":"card"}
-{"op":"add","path":"/elements/card","value":{"type":"Card","props":{"title":{"$template":"Sprint ${/sprint} (${/env})"}},"children":["summary","tasks"]}}
+{"op":"add","path":"/elements/card","value":{"type":"Card","props":{"title":{"$template":"Sprint ${/sprint} (${/env})"}},"children":["summary","code_check","num_check","tasks"]}}
 {"op":"add","path":"/elements/summary","value":{"type":"Text","props":{"text":{"$cond":{"$state":"/healthy","eq":true},"$then":"All green","$else":"Needs attention"}}}}
+{"op":"add","path":"/elements/code_check","value":{"type":"Text","props":{"text":{"$cond":{"$state":"/code","eq":"1"},"$then":"Passed","$else":"Failed"}}}}
+{"op":"add","path":"/elements/num_check","value":{"type":"Text","props":{"text":{"$cond":{"$state":"/code","eq":1},"$then":"WrongTypeMatch","$else":"StrictTypeMismatch"}}}}
 {"op":"add","path":"/elements/tasks","value":{"type":"List","props":{"ordered":true},"repeat":{"statePath":"/tasks","key":"id"},"children":["task-row"]}}
 {"op":"add","path":"/elements/task-row","value":{"type":"ListItem","props":{"title":{"$item":"title"},"trailing":{"$template":"#${$index} · ${$item/owner}"}}}}
 {"op":"add","path":"/state/sprint","value":42}
 {"op":"add","path":"/state/env","value":"prod"}
 {"op":"add","path":"/state/healthy","value":true}
+{"op":"add","path":"/state/code","value":"01"}
 {"op":"add","path":"/state/tasks","value":[{"id":"a","title":"Ship fallback","owner":"alice"},{"id":"b","title":"Run CI","owner":"bob"}]}
 ~~~"##;
 
         let out = format_channel_text(input);
         assert!(out.contains("[Sprint 42 (prod)]"), "{out}");
         assert!(out.contains("All green"), "{out}");
+        assert!(
+            out.contains("Failed"),
+            "string \"01\" must not equal \"1\": {out}"
+        );
+        assert!(!out.contains("Passed"), "{out}");
+        assert!(
+            out.contains("StrictTypeMismatch"),
+            "string must not equal number: {out}"
+        );
         assert!(out.contains("1. Ship fallback — #0 · alice"), "{out}");
         assert!(out.contains("2. Run CI — #1 · bob"), "{out}");
     }
 
     #[test]
-    fn handles_rfc6902_ops_and_whole_json_spec() {
+    fn unrecognized_directives_degrade_explicitly_without_wrong_values_or_dropping_text() {
+        let input = r#"```spec
+{"op":"add","path":"/root","value":"root"}
+{"op":"add","path":"/elements/root","value":{"type":"Stack","children":["t_fmt","m_fmt","m_comp","cond_math"]}}
+{"op":"add","path":"/elements/t_fmt","value":{"type":"Text","props":{"text":{"$format":"percent","value":0.42}}}}
+{"op":"add","path":"/elements/m_fmt","value":{"type":"Metric","props":{"label":"Conversion","value":{"$format":"percent","value":0.42}}}}
+{"op":"add","path":"/elements/m_comp","value":{"type":"Metric","props":{"label":"Clamped","value":{"$computed":"clamp","args":{"value":150,"min":0,"max":100}}}}}
+{"op":"add","path":"/elements/cond_math","value":{"type":"Text","props":{"text":{"$cond":{"$math":"add","a":1,"b":2},"$then":"Yes","$else":"No"}}}}
+```"#;
+        let out = format_channel_text(input);
+        assert!(out.contains(DYNAMIC_PLACEHOLDER), "{out}");
+        assert!(
+            out.contains(&format!("- Conversion: {DYNAMIC_PLACEHOLDER}")),
+            "must not emit raw 0.42 without percent unit: {out}"
+        );
+        assert!(
+            out.contains(&format!("- Clamped: {DYNAMIC_PLACEHOLDER}")),
+            "{out}"
+        );
+        assert!(!out.contains("0.42"), "{out}");
+        assert!(!out.contains("Yes") && !out.contains("No"), "{out}");
+    }
+
+    #[test]
+    fn handles_streaming_patch_ops_and_whole_json_spec() {
         let patch_spec = r#"```spec
 {"op":"add","path":"/root","value":"card"}
 {"op":"add","path":"/elements/card","value":{"type":"Card","props":{"title":"Draft"},"children":["t1","t2"]}}
@@ -2871,6 +2035,7 @@ mod tests {
 {"op":"add","path":"/state/a~1b","value":"escaped-slash"}
 {"op":"add","path":"/elements/t4","value":{"type":"Text","props":{"text":{"$state":"/a~1b"}}}}
 {"op":"add","path":"/elements/card/children/0","value":"t4"}
+{"op":"copy","from":"/state","path":"/state/dup"}
 ```"#;
         let out = format_channel_text(patch_spec);
         assert!(out.contains("[Final Title]"), "{out}");
@@ -2890,6 +2055,84 @@ mod tests {
 }
 ```"#;
         assert_eq!(format_channel_text(whole_json), "- RPS: 900");
+    }
+
+    #[test]
+    fn large_state_report_is_not_silently_truncated_and_real_overflows_emit_explicit_notice() {
+        let mut large_report = String::from("```spec\n");
+        large_report.push_str("{\"op\":\"add\",\"path\":\"/root\",\"value\":\"tbl\"}\n");
+        large_report.push_str(
+            "{\"op\":\"add\",\"path\":\"/elements/tbl\",\"value\":{\"type\":\"Table\",\"props\":{\"columns\":[\"id\",\"name\",\"status\",\"region\",\"owner\",\"note\"],\"rows\":{\"$state\":\"/rows\"}}}}\n",
+        );
+        let rows: Vec<Value> = (0..250)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "name": format!("svc-{i:03}"),
+                    "status": "Healthy",
+                    "region": "ap-northeast-1",
+                    "owner": "platform",
+                    "note": "steady"
+                })
+            })
+            .collect();
+        large_report.push_str(&format!(
+            "{{\"op\":\"add\",\"path\":\"/state/rows\",\"value\":{}}}\n```",
+            serde_json::to_string(&rows).unwrap()
+        ));
+        let rendered_large = format_channel_text(&large_report);
+        assert!(rendered_large.contains("svc-000"), "{rendered_large}");
+        assert!(
+            rendered_large.contains(TRUNCATED_NOTICE),
+            "{rendered_large}"
+        );
+        assert!(rendered_large.len() <= MAX_RENDERED_OUTPUT_BYTES + 64);
+
+        let mut medium_report = String::from("```spec\n");
+        medium_report.push_str("{\"op\":\"add\",\"path\":\"/root\",\"value\":\"t\"}\n");
+        medium_report.push_str(
+            "{\"op\":\"add\",\"path\":\"/elements/t\",\"value\":{\"type\":\"Text\",\"props\":{\"text\":{\"$state\":\"/tail\"}}}}\n",
+        );
+        let big_meta: Vec<Value> = (0..1_200)
+            .map(|i| serde_json::json!({"a": i, "b": i, "c": i, "d": i}))
+            .collect();
+        medium_report.push_str(&format!(
+            "{{\"op\":\"add\",\"path\":\"/state/meta\",\"value\":{}}}\n",
+            serde_json::to_string(&big_meta).unwrap()
+        ));
+        medium_report.push_str(
+            "{\"op\":\"add\",\"path\":\"/state/tail\",\"value\":\"Reached tail state\"}\n```",
+        );
+        assert_eq!(format_channel_text(&medium_report), "Reached tail state");
+
+        let oversized_input = format!("```spec\n{}\n```", " ".repeat(MAX_SPEC_INPUT_BYTES + 16));
+        assert_eq!(format_channel_text(&oversized_input), FALLBACK_NOTICE);
+
+        let mut too_many_elements =
+            String::from("```spec\n{\"op\":\"add\",\"path\":\"/root\",\"value\":\"e0\"}\n");
+        for i in 0..=MAX_SPEC_ELEMENTS {
+            too_many_elements.push_str(&format!(
+                "{{\"op\":\"add\",\"path\":\"/elements/e{i}\",\"value\":{{\"type\":\"Text\",\"props\":{{\"text\":\"x\"}}}}}}\n"
+            ));
+        }
+        too_many_elements.push_str("```");
+        assert_eq!(format_channel_text(&too_many_elements), FALLBACK_NOTICE);
+
+        let big_leaf = "A".repeat(1_024);
+        let mut dag =
+            String::from("```spec\n{\"op\":\"add\",\"path\":\"/root\",\"value\":\"n0\"}\n");
+        for i in 0..10 {
+            dag.push_str(&format!(
+                "{{\"op\":\"add\",\"path\":\"/elements/n{i}\",\"value\":{{\"type\":\"Stack\",\"children\":[\"n{next}\",\"n{next}\"]}}}}\n",
+                next = i + 1
+            ));
+        }
+        dag.push_str(&format!(
+            "{{\"op\":\"add\",\"path\":\"/elements/n10\",\"value\":{{\"type\":\"Text\",\"props\":{{\"text\":\"{big_leaf}\"}}}}}}\n```"
+        ));
+        let dag_out = format_channel_text(&dag);
+        assert!(dag_out.contains(TRUNCATED_NOTICE), "{dag_out}");
+        assert!(dag_out.len() <= MAX_RENDERED_OUTPUT_BYTES + 64);
     }
 
     #[test]
@@ -2924,21 +2167,6 @@ mod tests {
         let cyclic_out = format_channel_text(cyclic);
         assert!(cyclic_out.contains("[Loop Root]"), "{cyclic_out}");
         assert!(cyclic_out.contains("Still reachable"), "{cyclic_out}");
-
-        let mut dag =
-            String::from("```spec\n{\"op\":\"add\",\"path\":\"/root\",\"value\":\"n0\"}\n");
-        for i in 0..25 {
-            dag.push_str(&format!(
-                "{{\"op\":\"add\",\"path\":\"/elements/n{i}\",\"value\":{{\"type\":\"Stack\",\"children\":[\"n{next}\",\"n{next}\"]}}}}\n",
-                next = i + 1
-            ));
-        }
-        dag.push_str(
-            "{\"op\":\"add\",\"path\":\"/elements/n25\",\"value\":{\"type\":\"Text\",\"props\":{\"text\":\"leaf\"}}}\n```",
-        );
-        let dag_out = format_channel_text(&dag);
-        assert!(!dag_out.is_empty());
-        assert!(dag_out.len() < 50_000, "output must stay bounded");
     }
 
     #[test]
@@ -2972,18 +2200,17 @@ mod tests {
             out.contains("First:\r\nBlock One\r\n\r\nSecond:\r\nVal="),
             "{out:?}"
         );
-        assert!(
-            !out.contains("Val=Block One"),
-            "state must not leak across blocks: {out}"
-        );
+        assert!(!out.contains("Val=Block One"), "{out}");
     }
 
     #[test]
-    fn repeat_on_card_preserves_title_and_visible_filtering_renumbers_ordered_list() {
+    fn repeat_on_card_handles_empty_filtered_items_and_preserves_non_empty_header() {
         let input = r#"```spec
 {"op":"add","path":"/root","value":"stack"}
-{"op":"add","path":"/elements/stack","value":{"type":"Stack","children":["card","list"]}}
-{"op":"add","path":"/elements/card","value":{"type":"Card","props":{"title":"Active Alerts"},"repeat":{"statePath":"/alerts"},"children":["alert_row"]}}
+{"op":"add","path":"/elements/stack","value":{"type":"Stack","children":["card_active","card_empty","list"]}}
+{"op":"add","path":"/elements/card_active","value":{"type":"Card","props":{"title":"Active Alerts"},"repeat":{"statePath":"/alerts"},"children":["alert_row"]}}
+{"op":"add","path":"/elements/card_empty","value":{"type":"Card","props":{"title":"Filtered Out Card"},"slots":{"header":["hdr"]},"repeat":{"statePath":"/alerts"},"visible":{"$item":"name","eq":"NonExistent"},"children":["alert_row"]}}
+{"op":"add","path":"/elements/hdr","value":{"type":"Text","props":{"text":"Should not leak"}}}
 {"op":"add","path":"/elements/alert_row","value":{"type":"StatusLine","props":{"label":{"$item":"name"},"status":"warning"}}}
 {"op":"add","path":"/elements/list","value":{"type":"List","props":{"ordered":true},"repeat":{"statePath":"/tasks"},"visible":{"$item":"open","eq":true},"children":["task_txt"]}}
 {"op":"add","path":"/elements/task_txt","value":{"type":"Text","props":{"text":{"$item":"title"}}}}
@@ -2992,51 +2219,10 @@ mod tests {
 ```"#;
         let out = format_channel_text(input);
         assert!(out.contains("[Active Alerts]\n⚠ CPU\n⚠ Disk"), "{out}");
+        assert!(!out.contains("Filtered Out Card"), "{out}");
+        assert!(!out.contains("Should not leak"), "{out}");
         assert!(out.contains("1. Open A\n2. Open B"), "{out}");
         assert!(!out.contains("Closed"), "{out}");
-    }
-
-    #[test]
-    fn charts_timeline_accordion_collapsible_dialog_and_computed_render_cleanly() {
-        let input = r#"```spec
-{"op":"add","path":"/root","value":"root"}
-{"op":"add","path":"/elements/root","value":{"type":"Stack","children":["pie","line","spark","tl","acc","col","closed_dlg","open_dlg","total_metric"]}}
-{"op":"add","path":"/elements/pie","value":{"type":"PieChart","props":{"title":"Traffic Mix","data":[{"label":"Desktop","value":65},{"label":"Mobile","value":35}]}}}
-{"op":"add","path":"/elements/line","value":{"type":"LineChart","props":{"title":"RPS","xKey":"t","series":[{"key":"v","label":"Req/s"}],"data":[{"t":"T1","v":120},{"t":"T2","v":240}]}}}
-{"op":"add","path":"/elements/spark","value":{"type":"Sparkline","props":{"label":"Trend","data":[10,20,30]}}}
-{"op":"add","path":"/elements/tl","value":{"type":"Timeline","props":{"items":[{"title":"Built","time":"10:01","status":"completed"},{"title":"Rolling out","time":"10:05","status":"active","description":"25%"}]}}}
-{"op":"add","path":"/elements/acc","value":{"type":"Accordion","props":{"items":[{"title":"Cause","content":"Pool full"}]}}}
-{"op":"add","path":"/elements/col","value":{"type":"Collapsible","props":{"title":"Details"},"children":["col_txt"]}}
-{"op":"add","path":"/elements/col_txt","value":{"type":"Text","props":{"text":"Expanded detail"}}}
-{"op":"add","path":"/elements/closed_dlg","value":{"type":"Dialog","props":{"title":"Hidden Modal","openPath":"/closed"},"children":["dlg_hidden"]}}
-{"op":"add","path":"/elements/dlg_hidden","value":{"type":"Text","props":{"text":"Should not render"}}}
-{"op":"add","path":"/elements/open_dlg","value":{"type":"Dialog","props":{"title":"Open Modal","openPath":"/open"},"children":["dlg_shown"]}}
-{"op":"add","path":"/elements/dlg_shown","value":{"type":"Text","props":{"text":"Visible modal body"}}}
-{"op":"add","path":"/elements/total_metric","value":{"type":"Metric","props":{"label":"Total","value":{"$computed":"sum","args":{"values":{"$state":"/nums"}}}}}}
-{"op":"add","path":"/state/closed","value":false}
-{"op":"add","path":"/state/open","value":true}
-{"op":"add","path":"/state/nums","value":[10,20,30]}
-```"#;
-        let out = format_channel_text(input);
-        assert!(
-            out.contains("[Traffic Mix]\n- Desktop: 65 (65%)\n- Mobile: 35 (35%)"),
-            "{out}"
-        );
-        assert!(
-            out.contains("[RPS]\n| t | Req/s |\n| --- | --- |\n| T1 | 120 |\n| T2 | 240 |"),
-            "{out}"
-        );
-        assert!(out.contains("- Trend: 10, 20, 30"), "{out}");
-        assert!(
-            out.contains("✓ [10:01] Built\n● [10:05] Rolling out — 25%"),
-            "{out}"
-        );
-        assert!(out.contains("### Cause\nPool full"), "{out}");
-        assert!(out.contains("### Details\nExpanded detail"), "{out}");
-        assert!(!out.contains("Hidden Modal"), "{out}");
-        assert!(!out.contains("Should not render"), "{out}");
-        assert!(out.contains("[Open Modal]\nVisible modal body"), "{out}");
-        assert!(out.contains("- Total: 60"), "{out}");
     }
 
     #[test]
@@ -3054,7 +2240,6 @@ mod tests {
         assert!(!out.contains("[Warning] Warning:"), "{out}");
         assert!(out.contains("Still rendered"), "{out}");
 
-        // Callout alone with matching tag title and empty content falls back cleanly without panicking.
         let solo_callout = r#"```spec
 {"op":"add","path":"/root","value":"c"}
 {"op":"add","path":"/elements/c","value":{"type":"Callout","props":{"type":"tip","title":"Tip"}}}
@@ -3063,94 +2248,10 @@ mod tests {
     }
 
     #[test]
-    fn copy_patch_blocks_ancestor_self_copy_exponential_oom_and_elements_cap_bypass() {
-        // 1. Ancestor-into-descendant copy and exponential doubling chain are rejected cleanly.
-        let mut bomb = String::from("```spec\n");
-        bomb.push_str(r#"{"op":"add","path":"/root","value":"t"}"#);
-        bomb.push('\n');
-        bomb.push_str(
-            r#"{"op":"add","path":"/elements/t","value":{"type":"Text","props":{"text":"safe"}}}"#,
-        );
-        bomb.push('\n');
-        bomb.push_str(
-            r#"{"op":"add","path":"/state/a","value":{"x":"0123456789abcdef0123456789abcdef"}}"#,
-        );
-        bomb.push('\n');
-        bomb.push_str(r#"{"op":"copy","from":"/state/a","path":"/state/a/child"}"#);
-        bomb.push('\n');
-        for i in 0..30 {
-            bomb.push_str(&format!(
-                r#"{{"op":"copy","from":"/state/a","path":"/state/b{i}"}}"#
-            ));
-            bomb.push('\n');
-            bomb.push_str(&format!(
-                r#"{{"op":"add","path":"/state/a","value":{{"l":{{"$state":"/b{i}"}},"r":{{"$state":"/b{i}"}}}}}}"#
-            ));
-            bomb.push('\n');
-            bomb.push_str(&format!(
-                r#"{{"op":"copy","from":"/state/b{i}","path":"/state/a/l"}}"#
-            ));
-            bomb.push('\n');
-            bomb.push_str(&format!(
-                r#"{{"op":"copy","from":"/state/b{i}","path":"/state/a/r"}}"#
-            ));
-            bomb.push('\n');
-        }
-        bomb.push_str("```");
-        assert_eq!(format_channel_text(&bomb), "safe");
-
-        // 2. copy and move into /elements/<new> enforce MAX_SPEC_ELEMENTS.
-        let mut doc = Value::Object(Map::new());
-        let mut budget = PatchBudget {
-            remaining_nodes: 100_000,
-            remaining_bytes: 10 * 1024 * 1024,
-        };
-        let stub = serde_json::json!({"type": "Text", "props": {"text": "x"}});
-        for i in 0..MAX_SPEC_ELEMENTS {
-            assert!(apply_patch(
-                &mut doc,
-                "add",
-                &format!("/elements/e{i}"),
-                Some(&stub),
-                None,
-                &mut budget,
-            ));
-        }
-        assert!(!apply_patch(
-            &mut doc,
-            "copy",
-            "/elements/overflow_copy",
-            None,
-            Some("/elements/e0"),
-            &mut budget,
-        ));
-        assert!(apply_patch(
-            &mut doc,
-            "add",
-            "/state/extra",
-            Some(&stub),
-            None,
-            &mut budget,
-        ));
-        assert!(!apply_patch(
-            &mut doc,
-            "move",
-            "/elements/overflow_move",
-            None,
-            Some("/state/extra"),
-            &mut budget,
-        ));
-        assert_eq!(
-            doc.get("elements").and_then(Value::as_object).map(Map::len),
-            Some(MAX_SPEC_ELEMENTS)
-        );
-    }
-
-    #[test]
     fn nested_repeat_dynamic_state_path_dynamic_list_ordered_tab_repeat_and_object_scalars() {
         let input = r#"```spec
 {"op":"add","path":"/root","value":"root"}
-{"op":"add","path":"/elements/root","value":{"type":"Stack","children":["groups","matrix","tabs","tbl"]}}
+{"op":"add","path":"/elements/root","value":{"type":"Stack","children":["groups","matrix","tabs","tbl","generic_col","closed_dlg"]}}
 {"op":"add","path":"/elements/groups","value":{"type":"Stack","repeat":{"statePath":"/groups"},"children":["group_card"]}}
 {"op":"add","path":"/elements/group_card","value":{"type":"Card","props":{"title":{"$item":"name"}},"children":["sub_list"]}}
 {"op":"add","path":"/elements/sub_list","value":{"type":"List","props":{"ordered":{"$state":"/useOrdered"}},"repeat":{"statePath":{"$item":"subItems"}},"children":["sub_item"]}}
@@ -3162,7 +2263,12 @@ mod tests {
 {"op":"add","path":"/elements/tab_alerts","value":{"type":"TabContent","props":{"value":"alerts"},"repeat":{"statePath":"/alerts"},"children":["alert_line"]}}
 {"op":"add","path":"/elements/alert_line","value":{"type":"StatusLine","props":{"label":{"$item":"msg"},"status":"warning"}}}
 {"op":"add","path":"/elements/tbl","value":{"type":"Table","props":{"columns":["Metric","Score","Ok"],"rows":[[{"label":"CPU"},{"value":95},{"value":true}]]}}}
+{"op":"add","path":"/elements/generic_col","value":{"type":"Collapsible","props":{"title":"Extra Notes"},"children":["col_txt"]}}
+{"op":"add","path":"/elements/col_txt","value":{"type":"Text","props":{"text":"Inside collapsible"}}}
+{"op":"add","path":"/elements/closed_dlg","value":{"type":"Dialog","props":{"title":"Hidden Modal","openPath":"/closed"},"children":["dlg_hidden"]}}
+{"op":"add","path":"/elements/dlg_hidden","value":{"type":"Text","props":{"text":"Should not render"}}}
 {"op":"add","path":"/state/useOrdered","value":true}
+{"op":"add","path":"/state/closed","value":false}
 {"op":"add","path":"/state/groups","value":[{"name":"Backend","subItems":[{"label":"API"},{"label":"DB"}]},{"name":"Frontend","subItems":[{"label":"Web"}]}]}
 {"op":"add","path":"/state/matrix","value":[["M1","M2"]]}
 {"op":"add","path":"/state/alerts","value":[{"msg":"High latency"},{"msg":"Retry spike"}]}
@@ -3176,5 +2282,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("| CPU | 95 | true |"), "{out}");
+        assert!(out.contains("Extra Notes\nInside collapsible"), "{out}");
+        assert!(!out.contains("Hidden Modal"), "{out}");
     }
 }
