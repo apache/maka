@@ -586,12 +586,6 @@ pub(crate) fn clear() {
     }
 }
 
-pub(crate) fn clear_surface(surface: &Surface) {
-    if let Some(current) = take(surface.key(), None) {
-        end(current);
-    }
-}
-
 /// Drops any TLS area selection owned by `surface_key` when that surface
 /// stops or drops so its view cannot outlive the surface.
 pub(crate) fn clear_for(surface_key: u64) {

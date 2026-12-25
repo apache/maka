@@ -619,6 +619,12 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
 
 /// What collecting a text block's text gathers about its attachments, and
 /// what it places them by.
+pub(super) struct TextCollectAcc<'a, 'b> {
+    pub(super) out: &'a mut AttributedText,
+    pub(super) parts: &'a mut TextAttachments<'b>,
+    pub(super) sources: &'a mut SourceCollector,
+}
+
 pub(super) struct TextAttachments<'a> {
     /// Where each sits in its line.
     pub(super) alignments: crate::AttachmentAlignments,

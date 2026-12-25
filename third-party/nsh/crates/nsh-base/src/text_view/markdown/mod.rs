@@ -1347,7 +1347,7 @@ impl<'a> Converter<'a> {
         // What follows the closing tag in its block.
         let before_close = out.len();
         out.extend(html::blocks(self.parser, &close_node.value));
-        if let Some(rows) = rows.as_deref_mut() {
+        if let Some(rows) = rows {
             let r = self.source.ranges(node_range(&nodes[close]));
             rows.resize(rows.len() + (out.len() - before_close), r);
         }

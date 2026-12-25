@@ -61,7 +61,11 @@ static void schedule(void) {
     BGAppRefreshTaskRequest *request =
         [[BGAppRefreshTaskRequest alloc] initWithIdentifier:identifier];
     NSError *error = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    // Minimum deployment target is iOS 15; completionHandler variant is iOS 27 SDK-only.
     submitted = [scheduler submitTaskRequest:request error:&error];
+#pragma clang diagnostic pop
     if (!submitted) NSLog(@"Session refresh scheduling failed (%ld)", (long)error.code);
 }
 

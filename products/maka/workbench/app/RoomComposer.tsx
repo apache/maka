@@ -23,7 +23,6 @@ import {
   computed,
   effect,
   keymap,
-  Overlay,
   Scroll,
   signal,
   Storage,
@@ -79,6 +78,7 @@ import { Icon } from './Icon';
 import { RoomAvatar } from './RoomAvatar';
 import { isObservationCancelled } from './text';
 import {
+  AnimatedOverlay,
   Button,
   actionFocusStyle,
   actionHoverStyle,
@@ -105,6 +105,7 @@ import {
 } from './ui';
 import { tr } from './locale';
 import {
+  appendRoomPrompt,
   buildRoomMentionChoices,
   extractInlineMentionIds,
   extractInlineRoleMentions,
@@ -394,9 +395,9 @@ export function RoomComposer(props: {
       const incoming = formatRoomPromptBlock(action);
       const fileList = action.files ?? [];
       if (!incoming && fileList.length === 0) return false;
-      const existing = text().trim();
+      const existing = text();
       const hasExistingDraft =
-        existing.length > 0 ||
+        existing.trim().length > 0 ||
         attachments.files().length > 0 ||
         replyTo() !== null ||
         extraMentions().length > 0;
@@ -413,7 +414,7 @@ export function RoomComposer(props: {
         );
       }
       if (incoming) {
-        text.set(existing ? `${existing}\n\n${incoming}` : incoming);
+        text.set(appendRoomPrompt(existing, incoming));
         changed();
       }
       // Only auto-send in a Room when the incoming payload explicitly addresses a member/role,
@@ -1086,6 +1087,17 @@ export function RoomComposer(props: {
     props.retryStream?.();
   };
 
+  const lastPickerChoices = signal<RoomMentionChoice[]>([]);
+  const lastPickerChoosing = signal(false);
+  effect(() => {
+    if (pickerOpen()) {
+      lastPickerChoosing.set(choosing());
+      lastPickerChoices.set(visibleChoices());
+    }
+  });
+  const shownChoosing = () => (pickerOpen() ? choosing() : lastPickerChoosing());
+  const shownChoices = () => (pickerOpen() ? visibleChoices() : lastPickerChoices());
+
   return (
     <View
       style={{
@@ -1094,272 +1106,277 @@ export function RoomComposer(props: {
         alignSelf: 'center',
         gap: 6,
         paddingHorizontal: 24,
-        paddingBottom: 20,
+        paddingBottom: 13,
       }}
     >
-      <If when={pickerOpen() && composerCard() !== null}>
-        <Overlay
-          anchor={composerCard()!}
-          placement="top"
-          align="start"
-          offset={8}
-          margin={16}
-          onPressOutside={() => dismissPicker()}
-          onCancel={cancelPicker}
-          accessibilityLabel={tr('Mention a session')}
-          style={{
-            ...floatingStyle(),
-            width: Math.min(460, Math.max(240, windowSize().width - 48)),
-            maxHeight: Math.min(380, Math.max(160, windowSize().height - 120)),
-            padding: 8,
-            gap: 4,
-          }}
-        >
-          <If when={choosing()}>
-            <View
+      <AnimatedOverlay
+        open={pickerOpen() && composerCard() !== null}
+        anchor={composerCard()}
+        placement="top"
+        align="start"
+        offset={8}
+        margin={8}
+        onPressOutside={() => dismissPicker()}
+        onCancel={cancelPicker}
+        onClosed={() => {
+          if (!pickerOpen()) {
+            lastPickerChoosing.set(false);
+            lastPickerChoices.set([]);
+          }
+        }}
+        accessibilityLabel={tr('Mention a session')}
+        style={{
+          ...floatingStyle(),
+          width: Math.min(440, Math.max(240, windowSize().width - 32)),
+          maxHeight: Math.min(380, Math.max(160, windowSize().height - 120)),
+          padding: 4,
+          gap: 2,
+        }}
+      >
+        <If when={shownChoosing()}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderBottomWidth: lineWidth(),
+              borderBottomColor: C.lineSoft,
+              marginBottom: 4,
+            }}
+          >
+            <Icon name="search" size={14} color={C.muted} />
+            <Input
+              ref={(node) => searchField.set(node)}
+              onFocus={() => searchFocused.set(true)}
+              onBlur={() => searchFocused.set(false)}
+              autoFocus={!isTouchIdiom()}
+              accessibilityLabel={tr('Search sessions…')}
+              placeholder={tr('Search sessions…')}
+              value={query()}
+              onChange={({ value }) => query.set(value)}
+              onSubmit={() => {
+                const item = visibleChoices()[choice()];
+                if (item) void selectChoice(item);
+              }}
               style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                paddingHorizontal: 8,
+                ...inputTextStyle,
+                color: C.text,
+                placeholderColor: C.muted,
+                flex: 1,
                 paddingVertical: 4,
-                borderBottomWidth: 1,
-                borderBottomColor: C.lineSoft,
-                marginBottom: 4,
               }}
-            >
-              <Icon name="search" size={14} color={C.muted} />
-              <Input
-                ref={(node) => searchField.set(node)}
-                onFocus={() => searchFocused.set(true)}
-                onBlur={() => searchFocused.set(false)}
-                autoFocus={!isTouchIdiom()}
-                accessibilityLabel={tr('Search sessions…')}
-                placeholder={tr('Search sessions…')}
-                value={query()}
-                onChange={({ value }) => query.set(value)}
-                onSubmit={() => {
-                  const item = visibleChoices()[choice()];
-                  if (item) void selectChoice(item);
-                }}
-                style={{ ...inputTextStyle, color: C.text, flex: 1, paddingVertical: 4 }}
-              />
-            </View>
-          </If>
-          <If when={searching() && visibleChoices().length === 0}>
-            <View style={{ padding: 10 }}>
-              <LoadingIndicator />
-            </View>
-          </If>
-          <If when={visibleChoices().length > 0}>
-            <Scroll
-              ref={(node) => {
-                pickerScroll = node;
-              }}
-              style={{
-                maxHeight: Math.min(310, Math.max(120, windowSize().height - 190)),
-                minHeight: 0,
-                flexShrink: 1,
-                flexGrow: 0,
-              }}
-              contentStyle={{ gap: 2 }}
-              onLayout={({ bounds }) => {
-                pickerViewportHeight = bounds.size.height;
-              }}
-              onScroll={(event) => {
-                pickerScrollY = event.offset.y;
-                pickerViewportHeight = event.size.height;
-              }}
-            >
-              <Each of={visibleChoices()} key={(entry) => entry.id}>
-                {(entry, index) => {
-                  const sectionHeader = () => {
-                    const section = choiceSection(entry());
-                    if (section === 'all') return null;
-                    const prev = index() > 0 ? visibleChoices()[index() - 1] : undefined;
-                    if (prev && choiceSection(prev) === section) return null;
-                    if (section === 'members') return tr('Room members');
-                    if (section === 'roles') return tr('Roles');
-                    if (section === 'rooms') return tr('Rooms');
-                    return tr('Other conversations');
-                  };
-                  const roleMeta = () => {
-                    const cur = entry();
-                    if (cur.kind === 'agent') return cur.roleName ?? null;
-                    if (cur.kind !== 'role') return null;
-                    const parts: string[] = [];
-                    if (cur.backendLabel) parts.push(cur.backendLabel);
-                    if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
-                    if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
-                    return parts.join(' · ') || cur.description || null;
-                  };
-                  const duplicateWorkspace = () => {
-                    const cur = entry();
-                    if (cur.kind === 'all' || cur.kind === 'role' || !cur.workspacePath) return '';
-                    return (duplicateTitles().get(`${cur.kind}:${cur.title}`) ?? 0) > 1
-                      ? workspaceTailName(cur.workspacePath)
-                      : '';
-                  };
-                  const activity = () => {
-                    const cur = entry();
-                    return cur.kind === 'agent' ? cur.activity : 'idle';
-                  };
-                  return (
-                    <View
-                      style={{ gap: 2 }}
-                      onLayout={({ bounds }) => {
-                        rowBounds.set(entry().id, {
-                          y: bounds.origin.y,
-                          height: bounds.size.height,
-                        });
+            />
+          </View>
+        </If>
+        <If when={searching() && shownChoices().length === 0}>
+          <View style={{ padding: 10 }}>
+            <LoadingIndicator />
+          </View>
+        </If>
+        <If when={shownChoices().length > 0}>
+          <Scroll
+            ref={(node) => {
+              pickerScroll = node;
+            }}
+            style={{
+              maxHeight: Math.min(310, Math.max(120, windowSize().height - 190)),
+              minHeight: 0,
+              flexShrink: 1,
+              flexGrow: 0,
+            }}
+            contentStyle={{ gap: 2 }}
+            onLayout={({ bounds }) => {
+              pickerViewportHeight = bounds.size.height;
+            }}
+            onScroll={(event) => {
+              pickerScrollY = event.offset.y;
+              pickerViewportHeight = event.size.height;
+            }}
+          >
+            <Each of={shownChoices()} key={(entry) => entry.id}>
+              {(entry, index) => {
+                const sectionHeader = () => {
+                  const section = choiceSection(entry());
+                  if (section === 'all') return null;
+                  const prev = index() > 0 ? shownChoices()[index() - 1] : undefined;
+                  if (prev && choiceSection(prev) === section) return null;
+                  if (section === 'members') return tr('Room members');
+                  if (section === 'roles') return tr('Roles');
+                  if (section === 'rooms') return tr('Rooms');
+                  return tr('Other conversations');
+                };
+                const roleMeta = () => {
+                  const cur = entry();
+                  if (cur.kind === 'agent') return cur.roleName ?? null;
+                  if (cur.kind !== 'role') return null;
+                  const parts: string[] = [];
+                  if (cur.backendLabel) parts.push(cur.backendLabel);
+                  if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
+                  if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
+                  return parts.join(' · ') || cur.description || null;
+                };
+                const duplicateWorkspace = () => {
+                  const cur = entry();
+                  if (cur.kind === 'all' || cur.kind === 'role' || !cur.workspacePath) return '';
+                  return (duplicateTitles().get(`${cur.kind}:${cur.title}`) ?? 0) > 1
+                    ? workspaceTailName(cur.workspacePath)
+                    : '';
+                };
+                const activity = () => {
+                  const cur = entry();
+                  return cur.kind === 'agent' ? cur.activity : 'idle';
+                };
+                return (
+                  <View
+                    style={{ gap: 2 }}
+                    onLayout={({ bounds }) => {
+                      rowBounds.set(entry().id, {
+                        y: bounds.origin.y,
+                        height: bounds.size.height,
+                      });
+                    }}
+                  >
+                    <If when={sectionHeader() !== null}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.muted,
+                          paddingHorizontal: 10,
+                          paddingTop: index() > 0 ? 6 : 4,
+                        }}
+                      >
+                        {sectionHeader()!}
+                      </Text>
+                    </If>
+                    <Button
+                      accessibilityLabel={entry().title}
+                      onPress={() => void selectChoice(entry())}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 10,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        borderRadius: radius(8),
+                        backgroundColor: index() === choice() ? stateLayer('hover') : 'transparent',
                       }}
+                      focusVisibleStyle={controlFocusStyle()}
                     >
-                      <If when={sectionHeader() !== null}>
-                        <Text
+                      <If
+                        when={entry().kind === 'all'}
+                        else={
+                          <If
+                            when={entry().kind === 'role'}
+                            else={
+                              <If
+                                when={entry().kind === 'room'}
+                                else={
+                                  <RoomAvatar
+                                    id={() => entry().id}
+                                    name={() => entry().title}
+                                    size={22}
+                                    fontSize={fontSizes.caption}
+                                    sessionId={props.sessionId}
+                                    avatarId={() => props.avatarId?.(entry().id)}
+                                  />
+                                }
+                              >
+                                <View
+                                  style={{
+                                    width: 22,
+                                    height: 22,
+                                    borderRadius: radius(6),
+                                    backgroundColor: C.surface,
+                                    borderWidth: lineWidth(),
+                                    borderColor: C.line,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                  }}
+                                >
+                                  <Icon name="symbol" size={12} color={C.secondary} />
+                                </View>
+                              </If>
+                            }
+                          >
+                            <View
+                              style={{
+                                width: 22,
+                                height: 22,
+                                borderRadius: radius(6),
+                                backgroundColor: C.surface,
+                                borderWidth: lineWidth(),
+                                borderColor: C.line,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                              }}
+                            >
+                              <Icon name="bot" size={12} color={C.accentText} />
+                            </View>
+                          </If>
+                        }
+                      >
+                        <View
                           style={{
-                            ...captionTextStyle,
-                            color: C.muted,
-                            paddingHorizontal: 10,
-                            paddingTop: index() > 0 ? 6 : 4,
+                            width: 22,
+                            height: 22,
+                            borderRadius: 11,
+                            backgroundColor: C.accent,
+                            alignItems: 'center',
+                            justifyContent: 'center',
                           }}
                         >
-                          {sectionHeader()!}
-                        </Text>
+                          <Icon name="rooms" size={12} color={C.onAccent} />
+                        </View>
                       </If>
-                      <Button
-                        accessibilityLabel={entry().title}
-                        onPress={() => void selectChoice(entry())}
-                        style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          gap: 10,
-                          paddingHorizontal: 10,
-                          paddingVertical: 8,
-                          borderRadius: radius(8),
-                          backgroundColor:
-                            index() === choice() ? stateLayer('hover') : 'transparent',
-                        }}
-                        focusVisibleStyle={controlFocusStyle()}
-                      >
-                        <If
-                          when={entry().kind === 'all'}
-                          else={
-                            <If
-                              when={entry().kind === 'role'}
-                              else={
-                                <If
-                                  when={entry().kind === 'room'}
-                                  else={
-                                    <RoomAvatar
-                                      id={() => entry().id}
-                                      name={() => entry().title}
-                                      size={22}
-                                      fontSize={fontSizes.caption}
-                                      sessionId={props.sessionId}
-                                      avatarId={() => props.avatarId?.(entry().id)}
-                                    />
-                                  }
-                                >
-                                  <View
-                                    style={{
-                                      width: 22,
-                                      height: 22,
-                                      borderRadius: radius(6),
-                                      backgroundColor: C.surface,
-                                      borderWidth: lineWidth(),
-                                      borderColor: C.line,
-                                      alignItems: 'center',
-                                      justifyContent: 'center',
-                                    }}
-                                  >
-                                    <Icon name="symbol" size={12} color={C.secondary} />
-                                  </View>
-                                </If>
-                              }
-                            >
-                              <View
-                                style={{
-                                  width: 22,
-                                  height: 22,
-                                  borderRadius: radius(6),
-                                  backgroundColor: C.surface,
-                                  borderWidth: lineWidth(),
-                                  borderColor: C.line,
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                }}
-                              >
-                                <Icon name="bot" size={12} color={C.accentText} />
-                              </View>
-                            </If>
-                          }
-                        >
-                          <View
-                            style={{
-                              width: 22,
-                              height: 22,
-                              borderRadius: 11,
-                              backgroundColor: C.accent,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                            }}
-                          >
-                            <Icon name="rooms" size={12} color={C.onAccent} />
-                          </View>
-                        </If>
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                            <Text
-                              style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}
-                            >
-                              {entry().title}
-                            </Text>
-                            <If when={Boolean(roleMeta())}>
-                              <Text
-                                style={[
-                                  { ...captionTextStyle, color: C.muted, flexShrink: 1 },
-                                  { numberOfLines: 1 },
-                                ]}
-                              >
-                                {roleMeta()!}
-                              </Text>
-                            </If>
-                          </View>
-                          <If when={Boolean(duplicateWorkspace())}>
+                      <View style={{ flex: 1, minWidth: 0 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
+                            {entry().title}
+                          </Text>
+                          <If when={Boolean(roleMeta())}>
                             <Text
                               style={[
-                                { ...captionTextStyle, color: C.muted },
+                                { ...captionTextStyle, color: C.muted, flexShrink: 1 },
                                 { numberOfLines: 1 },
                               ]}
                             >
-                              {duplicateWorkspace()}
+                              {roleMeta()!}
                             </Text>
                           </If>
                         </View>
-                        <If when={activity() !== 'idle'}>
-                          <View
-                            style={{
-                              width: 7,
-                              height: 7,
-                              borderRadius: 4,
-                              backgroundColor: activity() === 'waiting' ? C.warning : C.accent,
-                            }}
-                          />
+                        <If when={Boolean(duplicateWorkspace())}>
+                          <Text
+                            style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}
+                          >
+                            {duplicateWorkspace()}
+                          </Text>
                         </If>
-                      </Button>
-                    </View>
-                  );
-                }}
-              </Each>
-            </Scroll>
-          </If>
-          <If when={!searching() && visibleChoices().length === 0}>
-            <Text style={{ ...captionTextStyle, color: C.muted, padding: 10 }}>
-              {tr('No matching sessions')}
-            </Text>
-          </If>
-        </Overlay>
-      </If>
+                      </View>
+                      <If when={activity() !== 'idle'}>
+                        <View
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 4,
+                            backgroundColor: activity() === 'waiting' ? C.warning : C.accent,
+                          }}
+                        />
+                      </If>
+                    </Button>
+                  </View>
+                );
+              }}
+            </Each>
+          </Scroll>
+        </If>
+        <If when={!searching() && shownChoices().length === 0}>
+          <Text style={{ ...captionTextStyle, color: C.muted, padding: 10 }}>
+            {tr('No matching sessions')}
+          </Text>
+        </If>
+      </AnimatedOverlay>
 
       <View
         style={{
@@ -1435,9 +1452,9 @@ export function RoomComposer(props: {
                   ...sheetElevation(),
                 }),
             borderRadius: radius(18),
-            paddingHorizontal: 12,
+            paddingHorizontal: 10,
             paddingTop: 11,
-            paddingBottom: 9,
+            paddingBottom: 10,
             gap: 8,
           }}
         >
@@ -1447,6 +1464,7 @@ export function RoomComposer(props: {
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
+                marginHorizontal: 6,
                 borderLeftWidth: 2,
                 borderLeftColor: C.accent,
                 paddingLeft: 10,
@@ -1487,7 +1505,7 @@ export function RoomComposer(props: {
               return extraMentions().some((id) => !inline.has(id));
             })()}
           >
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 6 }}>
               <Each
                 of={(() => {
                   const inline = new Set(extractInlineMentionIds(text()));
@@ -1532,11 +1550,13 @@ export function RoomComposer(props: {
           </If>
 
           <If when={projection}>
-            <DraftAttachments
-              draft={projection!}
-              preview={props.preview}
-              openAttachment={props.openAttachment}
-            />
+            <View style={{ paddingHorizontal: 6 }}>
+              <DraftAttachments
+                draft={projection!}
+                preview={props.preview}
+                openAttachment={props.openAttachment}
+              />
+            </View>
           </If>
           <RichInput
             ref={(node) => editor.set(node)}
@@ -1546,7 +1566,7 @@ export function RoomComposer(props: {
             readonly={!ready() || busy() || pending() !== null}
             placeholder={tr('Message this room…')}
             autoFocus={false}
-            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200 }}
+            style={{ minHeight: bodyTextStyle.lineHeight, maxHeight: 200, paddingHorizontal: 6 }}
             onChange={({ value }) => {
               text.set(value);
               changed();

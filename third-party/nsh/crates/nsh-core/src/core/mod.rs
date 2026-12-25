@@ -61,6 +61,7 @@ mod ui_scale;
 #[cfg(not(target_arch = "wasm32"))]
 mod video_source;
 mod viewport;
+pub use viewport::ScrollListenerSnapshot;
 mod views;
 mod watch;
 mod web_evaluation;

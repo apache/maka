@@ -1345,11 +1345,9 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
             pointers.append(&mut current);
             *current = pointers;
         }
-        Command::ClearJsResponder => {
-            if surface.input.js_block.replace(false) {
-                surface.input.cursor_changed.set(true);
-                surface.input.hover_dirty.set(true);
-            }
+        Command::ClearJsResponder if surface.input.js_block.replace(false) => {
+            surface.input.cursor_changed.set(true);
+            surface.input.hover_dirty.set(true);
         }
         _ => {}
     }
@@ -3162,9 +3160,7 @@ fn up(
     time: f64,
     cancelled: bool,
 ) -> Option<Item> {
-    let Some(mut p) = take(surface, key) else {
-        return None;
-    };
+    let mut p = take(surface, key)?;
     if let Some((x, y)) = at {
         // The release's own movement still scrolls or pans.
         if let Mode::Scroll(view, last) = &mut p.mode
@@ -7617,7 +7613,10 @@ mod tests {
                 clicks: 0,
             },
         );
-        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button.clone()]);
+        assert_eq!(
+            surface.input.hovered.borrow().as_slice(),
+            std::slice::from_ref(&button)
+        );
         let _ = surface.take_events();
 
         command(
@@ -7719,7 +7718,10 @@ mod tests {
                 },
             );
         }
-        assert_eq!(surface.input.hovered.borrow().as_slice(), &[button.clone()]);
+        assert_eq!(
+            surface.input.hovered.borrow().as_slice(),
+            std::slice::from_ref(&button)
+        );
 
         // Blocking JS responder clears hover; ClearJsResponder + batch_applied run
         // outside `app_window::enter`, as during real batch application.

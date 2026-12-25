@@ -84,6 +84,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  SearchClearButton,
   stateLayer,
   textTooltip,
   fontSizes,
@@ -529,7 +530,7 @@ export function RoomHeaderControls(props: {
           placement="bottom"
           align="end"
           offset={6}
-          margin={10}
+          margin={8}
           {...dropdownMotionProps('bottom', 'end')}
           popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 360, padding: 12, gap: 8 }}
           trigger={
@@ -548,7 +549,6 @@ export function RoomHeaderControls(props: {
                 position: 'relative',
                 backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
               }}
-              focusStyle={quietFocusStyle()}
             >
               <Icon
                 name="pin"
@@ -643,9 +643,9 @@ export function RoomHeaderControls(props: {
           placement="bottom"
           align="end"
           offset={6}
-          margin={10}
+          margin={8}
           {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 380, padding: 10, gap: 8 }}
+          popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 380, padding: 12, gap: 8 }}
           trigger={
             <Button
               accessibilityLabel={tr('Search messages')}
@@ -661,7 +661,6 @@ export function RoomHeaderControls(props: {
                 justifyContent: 'center',
                 backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
               }}
-              focusStyle={quietFocusStyle()}
             >
               <Icon
                 name="search"
@@ -701,7 +700,6 @@ export function RoomHeaderControls(props: {
             justifyContent: 'center',
             backgroundColor: props.inspectorOpen?.() ? stateLayer('selected') : 'transparent',
           }}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="panelRight" size={14} color={props.inspectorOpen?.() ? C.text : C.muted} />
         </Button>
@@ -813,8 +811,10 @@ function RoomSearchPopoverBody(props: {
           gap: 6,
           paddingHorizontal: 8,
           height: 30,
-          borderRadius: radius(8),
-          backgroundColor: C.surface,
+          borderRadius: inputBorderRadius(),
+          borderWidth: lineWidth(),
+          borderColor: C.line,
+          backgroundColor: C.background,
         }}
       >
         <Icon name="search" size={13} color={C.muted} />
@@ -826,11 +826,21 @@ function RoomSearchPopoverBody(props: {
           placeholder={tr('rooms.search_messages')}
           value={query()}
           onChange={({ value }) => query.set(value)}
-          style={{ ...captionTextStyle, color: C.text, flex: 1 }}
+          style={{
+            ...captionTextStyle,
+            color: C.text,
+            placeholderColor: C.muted,
+            backgroundColor: 'transparent',
+            borderWidth: 0,
+            paddingHorizontal: 0,
+            paddingVertical: 0,
+            flex: 1,
+          }}
         />
         <If when={showSearchLoading()}>
           <LoadingIndicator size={12} />
         </If>
+        <SearchClearButton compact visible={query().length > 0} onPress={() => query.set('')} />
       </View>
       <If when={Boolean(error())}>
         <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>

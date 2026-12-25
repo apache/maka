@@ -906,11 +906,13 @@ pub(crate) async fn dictation_connections(store: &ConfigurationStore) -> Result<
     crate::connections::encode(options)
 }
 
+type ValidatedRequestHints = (Option<String>, Option<String>, Option<String>);
+
 fn validate_request_hints(
     model: Option<String>,
     language: Option<String>,
     prompt: Option<String>,
-) -> Result<(Option<String>, Option<String>, Option<String>), TranscriptionError> {
+) -> Result<ValidatedRequestHints, TranscriptionError> {
     let model = normalize_dictation_optional_value("model", model, MAX_DICTATION_MODEL_CHARS)
         .map_err(TranscriptionError::InvalidInput)?;
     let language =

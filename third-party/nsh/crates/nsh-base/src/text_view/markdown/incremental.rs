@@ -2203,7 +2203,7 @@ impl Edit {
             self.headings.clone()
         };
         let next = Edit {
-            source: (&*new).to_owned(),
+            source: (*new).to_owned(),
             spans: next_spans,
             blocks: next_blocks,
             footnotes: self.footnotes.clone(),

@@ -208,6 +208,7 @@ pub(crate) fn append_taken(
 /// stream of messages each handled more slowly than the next arrives, so
 /// that the queue never empties, no longer holds the turn off (its timers,
 /// its commit, its collection) for as long as the stream lasts.
+#[cfg(not(target_arch = "wasm32"))]
 const COALESCE_LONGEST: Duration = nsh_core::time::FRAME;
 
 /// The shortest time between two deliveries of mouse motion: a frame at
@@ -2182,9 +2183,14 @@ impl EngineConfig {
     /// install one, so a host process is not quit out from under it.
     #[doc(hidden)]
     pub fn __on_engine_panic(&mut self, hook: impl Fn() + Send + Sync + 'static) {
-        self.context = self.context.clone().with(OnEnginePanic {
-            hook: std::sync::Arc::new(hook),
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.context = self.context.clone().with(OnEnginePanic {
+                hook: std::sync::Arc::new(hook),
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = hook;
     }
 
     /// Where a runner opens the main window of an app with nsh.json
@@ -2417,7 +2423,7 @@ enum Message {
     /// data.
     HostEvent(String, nsh_core::JsonValue),
     /// A parent `<PluginSurface>` JSON message delivered to `SpaceBridge.onMessage`.
-    SpaceMessage(nsh_core::JsonValue),
+    SpaceJson(nsh_core::JsonValue),
     /// A parent `<PluginSurface>` raw binary frame delivered to `SpaceBridge.onBinary`.
     SpaceBinary(Vec<u8>),
     /// An event of one of this app's calls ([`HostSender`]): delivered as
@@ -3028,7 +3034,7 @@ impl EngineControl {
     /// Delivers a JSON control message from a parent `<PluginSurface>` into
     /// this child engine's `SpaceBridge.onMessage` listeners.
     pub fn send_space_message(&self, data: nsh_core::JsonValue) {
-        let _ = self.tx.send(Message::SpaceMessage(data));
+        let _ = self.tx.send(Message::SpaceJson(data));
     }
 
     /// Delivers raw bytes from a parent `<PluginSurface>` into this child
@@ -3049,11 +3055,13 @@ impl EngineControl {
 /// Runs on the engine thread after a panic is caught, before the thread
 /// returns. Installed by a platform backend
 /// ([`EngineConfig::__on_engine_panic`]). Not a public type.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 struct OnEnginePanic {
     hook: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl OnEnginePanic {
     fn call(&self) {
         (self.hook)();
@@ -4256,6 +4264,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                         }),
                         host: Rc::new(host_bridge),
                         lazy_rows: config.content_culling,
+                        #[cfg(feature = "js-core")]
                         embedded: config.context.get::<EmbeddedHost>().is_some(),
                     }
                 };
@@ -4366,6 +4375,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// When the loop wakes next for timers or throttled work (excluding idle GC).
+    #[cfg(not(target_arch = "wasm32"))]
     fn work_deadline(&self) -> Option<Instant> {
         if self.clock.is_manual() {
             None
@@ -5270,6 +5280,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// that one is due even with messages queued ([`drive`]): a quiet
     /// moment waits for an empty queue, and a queue that never empties
     /// would otherwise never collect.
+    #[cfg(not(target_arch = "wasm32"))]
     fn collection_overdue(&self) -> bool {
         self.last_gc.elapsed() >= self.gc_longest()
     }
@@ -7604,7 +7615,7 @@ fn handle<M: TextEngine>(
                 script.host_event(&name, data);
             }
         }
-        Message::SpaceMessage(data) => {
+        Message::SpaceJson(data) => {
             if let Some(script) = script {
                 script.deliver_space_message(&data);
             }

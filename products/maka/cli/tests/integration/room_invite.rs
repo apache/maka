@@ -1350,7 +1350,7 @@ async fn scoped_room_grants_enforce_auth_survive_invite_expiry_and_relay_restart
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls),
-            Some(root_secret_str.into()),
+            Some(root_secret_str),
         )
         .await
         .unwrap();
@@ -1536,7 +1536,7 @@ async fn scoped_room_grants_enforce_auth_survive_invite_expiry_and_relay_restart
             Some(relay_addr),
             None,
             Some(&tls),
-            Some(root_secret_str.into()),
+            Some(root_secret_str),
         )
         .await
         .unwrap();
@@ -1684,7 +1684,7 @@ async fn joined_host_mints_room_grants_via_maka_server_without_local_root_secret
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls),
-            Some(root_secret_str.into()),
+            Some(root_secret_str),
         )
         .await
         .unwrap();
@@ -1904,7 +1904,7 @@ async fn room_relay_switch_pushes_routes_online_and_recovers_offline_guest_via_n
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls_a),
-            Some(secret_a_str.into()),
+            Some(secret_a_str),
         )
         .await
         .unwrap();
@@ -1913,7 +1913,7 @@ async fn room_relay_switch_pushes_routes_online_and_recovers_offline_guest_via_n
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls_b),
-            Some(secret_b_str.into()),
+            Some(secret_b_str),
         )
         .await
         .unwrap();
@@ -5612,7 +5612,7 @@ async fn rejoin_with_fresh_invite_supersedes_dead_route_leaving_and_cleans_up_ol
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls_a),
-            Some(secret_a_str.into()),
+            Some(secret_a_str),
         )
         .await
         .unwrap();
@@ -5621,7 +5621,7 @@ async fn rejoin_with_fresh_invite_supersedes_dead_route_leaving_and_cleans_up_ol
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls_b),
-            Some(secret_b_str.into()),
+            Some(secret_b_str),
         )
         .await
         .unwrap();
@@ -5946,7 +5946,7 @@ async fn concurrent_rejoin_with_two_invites_supersedes_leaving_and_leaves_single
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls_a),
-            Some(secret_a_str.into()),
+            Some(secret_a_str),
         )
         .await
         .unwrap();
@@ -5955,7 +5955,7 @@ async fn concurrent_rejoin_with_two_invites_supersedes_leaving_and_leaves_single
             Some("127.0.0.1:0".parse().unwrap()),
             None,
             Some(&tls_b),
-            Some(secret_b_str.into()),
+            Some(secret_b_str),
         )
         .await
         .unwrap();

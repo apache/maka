@@ -500,11 +500,8 @@ pub(super) async fn supervise(
             RemoteAccessCommand::Update { .. }
             | RemoteAccessCommand::UpdateBuiltinServer { .. } => {
                 type Reply = Box<dyn FnOnce(Result<BuiltinServerStatus, String>) + Send>;
-                let (mut config, reply, prev_public_rollback): (
-                    _,
-                    Reply,
-                    Option<(Arc<PublicRelay>, Option<RemoteTransport>)>,
-                ) = match command {
+                type PublicRollback = Option<(Arc<PublicRelay>, Option<RemoteTransport>)>;
+                let resolved: (_, Reply, PublicRollback) = match command {
                     RemoteAccessCommand::UpdateBuiltinServer { config, reply } => (
                         config,
                         Box::new(move |result| {
@@ -657,6 +654,7 @@ pub(super) async fn supervise(
                     }
                     _ => unreachable!(),
                 };
+                let (mut config, reply, prev_public_rollback) = resolved;
                 if matches!(routing, Directory::Joined(_)) {
                     reply(Err(
                         "This computer is already joined to an external Maka Server.".into(),
@@ -1050,8 +1048,7 @@ pub(super) async fn supervise(
         }
     }
     drop(commands);
-    let shutdown = routing.stop().await;
-    shutdown
+    routing.stop().await
 }
 
 #[derive(Debug)]
@@ -1247,12 +1244,15 @@ async fn start_unmanaged(
         ));
         return (Directory::None(None), Some(error.to_string()));
     }
-    let running = start_public(
-        &public.rooms,
+    let wiring = TransportWiring {
+        rooms: &public.rooms,
         host,
         ingress,
         stop,
         router,
+    };
+    let running = start_public(
+        wiring,
         public.config.borrow().clone(),
         public.initial.take(),
         &[],
@@ -1345,16 +1345,28 @@ fn remote_transport_to_update(transport: RemoteTransport) -> RemoteAccessUpdate 
     }
 }
 
+#[derive(Clone, Copy)]
+struct TransportWiring<'a> {
+    rooms: &'a RoomListener,
+    host: &'a Arc<Host>,
+    ingress: &'a mpsc::Sender<AuthenticatedPeerStream>,
+    stop: &'a CancellationToken,
+    router: &'a Arc<DirectoryRouter>,
+}
+
 fn start_public(
-    rooms: &RoomListener,
-    host: &Arc<Host>,
-    ingress: &mpsc::Sender<AuthenticatedPeerStream>,
-    stop: &CancellationToken,
-    router: &Arc<DirectoryRouter>,
+    wiring: TransportWiring<'_>,
     config: Arc<PublicRelay>,
     initial: Option<HostPeerTransport>,
     defaults: &[maka_remote_pairing::RelayEndpoint],
 ) -> Option<Running> {
+    let TransportWiring {
+        rooms,
+        host,
+        ingress,
+        stop,
+        router,
+    } = wiring;
     rooms.set_local_relay_secrets(&config.relays);
     let shared: Vec<_> = defaults
         .iter()
@@ -1455,14 +1467,16 @@ async fn start_sync(
                     tokio::join!(
                         async {
                             sync_directory(
-                                &rooms,
-                                &host,
+                                TransportWiring {
+                                    rooms: &rooms,
+                                    host: &host,
+                                    ingress: &ingress,
+                                    stop: &cancel,
+                                    router: &router,
+                                },
                                 &client,
                                 membership.clone(),
-                                ingress.clone(),
                                 web_enabled,
-                                &cancel,
-                                router,
                                 config,
                                 initial,
                             )
@@ -1517,17 +1531,21 @@ async fn start_sync(
 }
 
 async fn sync_directory(
-    rooms: &RoomListener,
-    host: &Arc<Host>,
+    wiring: TransportWiring<'_>,
     client: &maka_remote_transport::maka_server::MakaServerClient,
     mut membership: Membership,
-    ingress: mpsc::Sender<AuthenticatedPeerStream>,
     web_enabled: tokio::sync::watch::Sender<bool>,
-    stop: &CancellationToken,
-    router: Arc<DirectoryRouter>,
     mut public: watch::Receiver<Arc<PublicRelay>>,
     mut initial: Option<HostPeerTransport>,
 ) {
+    let TransportWiring {
+        rooms,
+        host,
+        ingress: _,
+        stop,
+        router,
+    } = wiring;
+    let router = router.clone();
     use maka_host_runtime::application::host::{PeerAccessSync, PeerId};
     use maka_remote_transport::maka_server::{ApiError, DirectoryUpdateKind, HeartbeatRequest};
 
@@ -1583,11 +1601,7 @@ async fn sync_directory(
         }
     };
     let mut manual: Option<Running> = start_public(
-        rooms,
-        host,
-        &ingress,
-        stop,
-        &router,
+        wiring,
         effective_public(&initial_public),
         initial.take(),
         &membership.relay_urls,
@@ -1631,16 +1645,7 @@ async fn sync_directory(
                 transport_relay_only = None;
                 request.since_revision = None;
             }
-            manual = start_public(
-                rooms,
-                host,
-                &ingress,
-                stop,
-                &router,
-                next_effective,
-                None,
-                &membership.relay_urls,
-            );
+            manual = start_public(wiring, next_effective, None, &membership.relay_urls);
         }
         request.relay_urls = host.native_relays();
         let update = tokio::select! {
@@ -1814,11 +1819,7 @@ async fn sync_directory(
                     previous.stop().await?;
                 }
                 manual = start_public(
-                    rooms,
-                    host,
-                    &ingress,
-                    stop,
-                    &router,
+                    wiring,
                     effective_public.clone(),
                     initial.take(),
                     &membership.relay_urls,
@@ -1827,15 +1828,11 @@ async fn sync_directory(
             if transport.is_none() {
                 let relays = membership.relays()?;
                 transport = Some(start_joined(
-                    rooms,
-                    host,
+                    wiring,
                     relays,
                     membership.control_relays().to_vec(),
                     desired_relay_only,
                     effective_public.output.clone(),
-                    ingress.clone(),
-                    stop,
-                    router.clone(),
                     client.clone(),
                     membership.host_token.clone(),
                 ));
@@ -1935,7 +1932,7 @@ async fn sync_directory(
                     && !is_api_error
                     && !membership.ephemeral
                     && let Some(next_client) =
-                        roam_host_endpoint(&mut membership, host, &router, &mut transport, &client)
+                        roam_host_endpoint(&mut membership, host, &router, &mut transport, client)
                             .await
                 {
                     log::info!(
@@ -2009,8 +2006,7 @@ async fn sync_directory(
             );
             if !membership.ephemeral
                 && let Some(next_client) =
-                    roam_host_endpoint(&mut membership, host, &router, &mut transport, &client)
-                        .await
+                    roam_host_endpoint(&mut membership, host, &router, &mut transport, client).await
                 && client.server_url() != next_client.server_url()
             {
                 client.switch_and_close_previous(&next_client).await;
@@ -2091,18 +2087,23 @@ async fn roam_host_endpoint(
 }
 
 fn start_joined(
-    rooms: &RoomListener,
-    host: &Arc<Host>,
+    wiring: TransportWiring<'_>,
     relays: Vec<Relay>,
     control_relays: Vec<maka_remote_pairing::RelayEndpoint>,
     relay_only: bool,
     output: Option<std::sync::mpsc::SyncSender<String>>,
-    ingress: mpsc::Sender<AuthenticatedPeerStream>,
-    stop: &CancellationToken,
-    router: Arc<DirectoryRouter>,
     client: maka_remote_transport::maka_server::MakaServerClient,
     host_token: String,
 ) -> Running {
+    let TransportWiring {
+        rooms,
+        host,
+        ingress,
+        stop,
+        router,
+    } = wiring;
+    let ingress = ingress.clone();
+    let router = router.clone();
     rooms.set_server_relays(&relays);
     let rooms = rooms.clone();
     let cancel = stop.child_token();
