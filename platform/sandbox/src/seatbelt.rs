@@ -58,9 +58,9 @@ fn render(
     let policy = filesystem.policy();
     let mut profile = include_str!("seatbelt/base.sbpl").to_owned();
     let mut args = Vec::<OsString>::new();
-    let mut rules = vec![Rule::subtree("/", policy.default)];
-    rules.extend(policy.rules.iter().cloned());
-    for (index, rule) in rules.iter().enumerate() {
+    let root = Rule::subtree("/", policy.default);
+    let rules = || std::iter::once(&root).chain(&policy.rules).enumerate();
+    for (index, rule) in rules() {
         args.push(format!("-DP{index}={}", rule.path.display()).into());
     }
     for (operation, permits) in [
@@ -70,17 +70,28 @@ fn render(
         ),
         ("file-write*", Access::can_write as fn(Access) -> bool),
     ] {
-        for (index, rule) in rules.iter().enumerate().filter(|(_, r)| permits(r.access)) {
-            let mut filters = vec![filter(index, rule.scope)];
-            for (excluded, child) in rules.iter().enumerate().skip(1) {
-                if !permits(child.access) && (index == 0 || more_specific(child, rule)) {
-                    filters.push(format!("(require-not {})", filter(excluded, child.scope)));
+        let exclusions: Vec<_> = rules()
+            .skip(1)
+            .filter(|(_, rule)| !permits(rule.access))
+            .collect();
+        let mut remaining = exclusions.as_slice();
+        for (index, rule) in rules().filter(|(_, rule)| permits(rule.access)) {
+            profile.push_str(&format!("\n(allow {operation} (require-all "));
+            profile.push_str(&filter(index, rule.scope));
+            if rule.scope == Scope::Subtree {
+                while remaining.first().is_some_and(|(i, _)| *i < index) {
+                    remaining = &remaining[1..];
+                }
+                for &(excluded, child) in remaining {
+                    if index != 0 && !crate::path::within(&child.path, &rule.path) {
+                        break;
+                    }
+                    profile.push_str(" (require-not ");
+                    profile.push_str(&filter(excluded, child.scope));
+                    profile.push(')');
                 }
             }
-            profile.push_str(&format!(
-                "\n(allow {operation} (require-all {}))",
-                filters.join(" ")
-            ));
+            profile.push_str("))");
         }
     }
     // A rename of an allowed ancestor could move protected descendants outside
@@ -140,14 +151,6 @@ fn filter(index: usize, scope: Scope) -> String {
         Scope::Subtree => {
             format!("(require-any (literal (param \"P{index}\")) (subpath (param \"P{index}\")))")
         }
-    }
-}
-
-fn more_specific(child: &Rule, parent: &Rule) -> bool {
-    if crate::path::compare(&child.path, &parent.path).is_eq() {
-        child.scope > parent.scope || (child.scope == parent.scope && child.access > parent.access)
-    } else {
-        parent.scope == Scope::Subtree && crate::path::within(&child.path, &parent.path)
     }
 }
 
