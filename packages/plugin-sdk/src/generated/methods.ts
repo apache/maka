@@ -11202,6 +11202,8 @@ export interface AgentGithubPullRequestDetailOutput_AgentGitHubPullDetail {
   state: string;
   draft: boolean;
   merged: boolean;
+  mergedAt: string | null;
+  mergedBy: string | null;
   author: string;
   headRef: string;
   headSha: string;

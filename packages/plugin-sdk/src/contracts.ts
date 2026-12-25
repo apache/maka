@@ -19578,6 +19578,12 @@ export const contracts: {
                   merged: {
                     type: 'boolean',
                   },
+                  mergedAt: {
+                    type: ['string', 'null'],
+                  },
+                  mergedBy: {
+                    type: ['string', 'null'],
+                  },
                   author: {
                     type: 'string',
                   },
@@ -19656,6 +19662,8 @@ export const contracts: {
                   'state',
                   'draft',
                   'merged',
+                  'mergedAt',
+                  'mergedBy',
                   'author',
                   'headRef',
                   'headSha',
