@@ -695,3 +695,143 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod contention {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        time::Instant,
+    };
+
+    fn open(dir: &Path) -> Registry {
+        Registry::open_in(dir, vec![private_root(dir.to_owned()).unwrap()]).unwrap()
+    }
+
+    fn handoff(registry: Registry) -> MountLease {
+        let (lease, sync) = registry.finish().unwrap();
+        drop(sync);
+        lease
+    }
+
+    #[test]
+    fn empty_and_shared_leases_preserve_live_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let shared = dir.join("shared");
+        let mut owner = open(dir);
+        owner.create(&shared, true).unwrap();
+        let owner = handoff(owner);
+        let empty = handoff(open(dir));
+        let mut other = open(dir);
+        other.retain(&shared).unwrap();
+        let other = handoff(other);
+        let directory = empty.directory.clone();
+        empty.finish().unwrap();
+        assert!(!directory.try_exists().unwrap());
+        owner.finish().unwrap();
+        assert!(shared.is_dir());
+        other.finish().unwrap();
+        assert!(!shared.try_exists().unwrap());
+    }
+
+    #[test]
+    fn abandoned_targets_are_recovered_on_next_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let empty = handoff(open(dir));
+        let path = dir.join("abandoned");
+        let mut owner = open(dir);
+        owner.create(&path, true).unwrap();
+        drop(handoff(owner));
+        empty.finish().unwrap();
+        let next = open(dir);
+        assert!(!path.try_exists().unwrap());
+        next.abort().unwrap();
+    }
+
+    const WORKER: &str = "MAKA_MOUNT_BENCH_ROOT";
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_contention() {
+        if let Some(dir) = std::env::var_os(WORKER) {
+            let dir = PathBuf::from(dir);
+            println!("\nready");
+            for line in io::stdin().lock().lines() {
+                let shared = line.unwrap() == "shared";
+                let start = Instant::now();
+                let mut registry = open(&dir);
+                if shared {
+                    registry.retain(&dir.join("target-0")).unwrap();
+                }
+                handoff(registry).finish().unwrap();
+                println!("{}", start.elapsed().as_nanos());
+            }
+            return;
+        }
+
+        for (active, request) in [(0, "empty"), (64, "empty"), (64, "shared")] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut owners = Vec::new();
+            for i in 0..active {
+                let mut registry = open(dir);
+                registry
+                    .create(&dir.join(format!("target-{i}")), true)
+                    .unwrap();
+                owners.push(handoff(registry));
+            }
+            for workers in [1, 2, 4, 8, 16] {
+                let mut pool = Vec::new();
+                for _ in 0..workers {
+                    let mut child = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--ignored",
+                            "--exact",
+                            "linux::mounts::contention::benchmark_contention",
+                            "--nocapture",
+                        ])
+                        .env(WORKER, dir)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+                    assert!(lines.any(|line| line.unwrap() == "ready"));
+                    pool.push((child, lines));
+                }
+                let mut samples = Vec::new();
+                let start = Instant::now();
+                for _ in 0..20 {
+                    for (child, _) in &mut pool {
+                        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+                    }
+                    for (_, lines) in &mut pool {
+                        let ns = lines.next().unwrap().unwrap().parse::<u64>().unwrap();
+                        samples.push(ns);
+                    }
+                }
+                let rate = samples.len() as f64 / start.elapsed().as_secs_f64();
+                samples.sort_unstable();
+                let p95 = samples[samples.len() * 95 / 100 - 1] as f64 / 1e6;
+                println!(
+                    "\nactive={active} request={request} workers={workers} ops={rate:.2} p95_ms={p95:.4}"
+                );
+                for (mut child, _lines) in pool {
+                    assert!(child.wait().unwrap().success());
+                }
+            }
+            for lease in owners {
+                lease.finish().unwrap();
+            }
+            assert_eq!(
+                fs::read_dir(private_root(dir.to_owned()).unwrap())
+                    .unwrap()
+                    .count(),
+                1
+            );
+        }
+    }
+}
