@@ -106,6 +106,10 @@ impl Registry {
             .into_iter()
             .map(private_root)
             .collect::<Result<_, _>>()?;
+        Self::open_in(cwd, roots)
+    }
+
+    fn open_in(cwd: &Path, roots: Vec<PathBuf>) -> Result<Self, Error> {
         let device = cwd.metadata()?.dev();
         let root = roots
             .iter()
@@ -523,4 +527,75 @@ fn home() -> Result<Option<PathBuf>, Error> {
     }
     let directory = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_bytes();
     Ok((!directory.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(directory))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn open(dir: &Path) -> Registry {
+        Registry::open_in(dir, vec![private_root(dir.to_owned()).unwrap()]).unwrap()
+    }
+
+    fn finish(registry: Registry) -> MountLease {
+        let (lease, sync) = registry.finish().unwrap();
+        drop(sync);
+        lease
+    }
+
+    #[test]
+    #[ignore = "manual Linux mount journal benchmark; run in release mode"]
+    fn benchmark_mount_journal() {
+        for (created, retained) in [(0, 0), (1, 0), (8, 0), (0, 1), (0, 8), (1, 8)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let shared: Vec<_> = (0..retained)
+                .map(|i| dir.join(format!("shared-{i}")))
+                .collect();
+            let fresh: Vec<_> = (0..created)
+                .map(|i| dir.join(format!("fresh-{i}")))
+                .collect();
+            let owner = if shared.is_empty() {
+                None
+            } else {
+                let mut owner = open(dir);
+                for path in &shared {
+                    owner.create(path, true).unwrap();
+                }
+                Some(finish(owner))
+            };
+            let measure = || {
+                let start = Instant::now();
+                let mut registry = open(dir);
+                for path in &shared {
+                    registry.retain(path).unwrap();
+                }
+                for path in &fresh {
+                    registry.create(path, true).unwrap();
+                }
+                let lease = finish(registry);
+                let elapsed = start.elapsed();
+                assert_eq!(
+                    read(&lease.directory).unwrap().len(),
+                    shared.len() + fresh.len()
+                );
+                lease.finish().unwrap();
+                elapsed.as_nanos()
+            };
+            measure();
+            let mut times = [0; 21];
+            for sample in &mut times {
+                *sample = measure();
+            }
+            times.sort_unstable();
+            println!(
+                "created={created} retained={retained} median_ns={}",
+                times[times.len() / 2]
+            );
+            if let Some(owner) = owner {
+                owner.finish().unwrap();
+            }
+        }
+    }
 }
