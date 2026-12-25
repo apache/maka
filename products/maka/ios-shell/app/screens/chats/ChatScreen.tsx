@@ -5318,8 +5318,8 @@ export function ChatScreen(
               bottom: 0,
               left: 0,
               paddingTop: insets().top,
-              paddingLeft: left(),
-              paddingRight: right(),
+              paddingLeft: insets().left,
+              paddingRight: insets().right,
               paddingBottom: keyboardFrame().height || insets().bottom,
               backgroundColor: token('canvas'),
             }}
@@ -5341,6 +5341,9 @@ export function ChatScreen(
             layout={roomSpace.layout}
             activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
             installedSpaces={roomSpace.installedSpaces}
+            layoutError={roomSpace.layoutError}
+            catalogError={roomSpace.catalogError}
+            onRetry={roomSpace.openSpaces}
             escapedToChat={roomSpace.escapedFromPlugin}
             busy={roomSpace.busy}
             onSelectLocalSpace={() => roomSpace.returnToSpace()}
