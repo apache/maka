@@ -196,3 +196,147 @@ test('real cross-bundle UiError, ActionPending, and SessionRevisionConflict surv
     },
   });
 });
+
+test('assertWorkspaceChangeResult maps revision conflicts and rejections consistently', () => {
+  wbLifecycle.assertWorkspaceChangeResult({ kind: 'changed' });
+
+  assert.throws(
+    () =>
+      wbLifecycle.assertWorkspaceChangeResult({
+        kind: 'revision_conflict',
+        expected: 1,
+        actual: 2,
+      }),
+    (err) => err instanceof wbLifecycle.SessionRevisionConflict,
+  );
+
+  let refreshed = false;
+  assert.throws(
+    () =>
+      wbLifecycle.assertWorkspaceChangeResult({ kind: 'revision_conflict' }, () => {
+        refreshed = true;
+        return new wbText.UiError('This conversation changed. Open the workspace picker again.');
+      }),
+    (err) => {
+      assert.equal(refreshed, true);
+      assert.equal(err instanceof wbText.UiError, true);
+      assert.deepEqual(
+        err.text,
+        wbText.message('This conversation changed. Open the workspace picker again.'),
+      );
+      return true;
+    },
+  );
+
+  const rejectionCases = [
+    ['busy', 'Stop the current run and clear any queued messages before changing workspaces.'],
+    ['workspace_unavailable', 'The selected workspace is unavailable. Choose another folder.'],
+    [
+      'session_unavailable',
+      'Could not change the workspace. Reopen the conversation and try again.',
+    ],
+  ];
+  for (const [reason, expectedKey] of rejectionCases) {
+    assert.throws(
+      () => wbLifecycle.assertWorkspaceChangeResult({ kind: 'rejected', reason }),
+      (err) => {
+        assert.equal(err instanceof wbText.UiError, true);
+        assert.deepEqual(err.text, wbText.message(expectedKey));
+        return true;
+      },
+    );
+  }
+});
+
+test('unpinMovedSession re-observes latest revision before unpinning and isolates transport failures', async () => {
+  const calls = [];
+  await wbLifecycle.unpinMovedSession(
+    async (method, input) => {
+      calls.push({ method, input });
+      return { kind: 'committed', session: { id: 'sess-1' } };
+    },
+    async () => ({
+      id: 'sess-1',
+      revision: 9,
+      title: 'Moved',
+      labels: ['a'],
+      archived: false,
+      pinned: true,
+      workspace: { path: '/work/beta' },
+    }),
+    () => true,
+  );
+  assert.deepEqual(calls, [
+    {
+      method: 'metadata',
+      input: {
+        sessionId: 'sess-1',
+        expectedRevision: 9,
+        title: 'Moved',
+        labels: ['a'],
+        pinned: false,
+      },
+    },
+  ]);
+
+  // Skips unpin if already unpinned or unmounted.
+  let called = false;
+  await wbLifecycle.unpinMovedSession(
+    async () => {
+      called = true;
+      return { kind: 'committed', session: {} };
+    },
+    async () => ({
+      id: 'sess-1',
+      revision: 10,
+      title: 'Moved',
+      labels: [],
+      archived: false,
+      pinned: false,
+      workspace: { path: '/work/beta' },
+    }),
+    () => true,
+  );
+  assert.equal(called, false);
+
+  // Preserves UiError (e.g. revision_conflict) and wraps non-UiError transport failures as conversation update errors.
+  await assert.rejects(
+    wbLifecycle.unpinMovedSession(
+      async () => ({ kind: 'revision_conflict' }),
+      async () => ({
+        id: 'sess-1',
+        revision: 9,
+        title: 'Moved',
+        labels: [],
+        archived: false,
+        pinned: true,
+        workspace: { path: '/work/beta' },
+      }),
+      () => true,
+    ),
+    (err) => err instanceof wbLifecycle.SessionRevisionConflict,
+  );
+
+  await assert.rejects(
+    wbLifecycle.unpinMovedSession(
+      async () => {
+        throw new Error('socket closed');
+      },
+      async () => ({
+        id: 'sess-1',
+        revision: 9,
+        title: 'Moved',
+        labels: [],
+        archived: false,
+        pinned: true,
+        workspace: { path: '/work/beta' },
+      }),
+      () => true,
+    ),
+    (err) => {
+      assert.equal(err instanceof wbText.UiError, true);
+      assert.deepEqual(err.text, wbText.message('Could not update the conversation.'));
+      return true;
+    },
+  );
+});

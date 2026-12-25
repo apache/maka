@@ -32,9 +32,9 @@ import {
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { appUpdater } from './appUpdater';
-import { errorText, message, renderText, UiError } from './text';
+import { errorText, message, renderText } from './text';
 import { toast } from './toastStore';
-import { tr, isRtlLayout } from './locale';
+import { tr, isRtlLayout, type MessageKey } from './locale';
 import {
   batch,
   cleanup,
@@ -165,10 +165,12 @@ import {
 import { workspaceSessions } from './sessionNesting';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import {
+  assertWorkspaceChangeResult,
   hasForkPrefix,
   performSessionAction,
   sessionActionTarget,
   SessionRevisionConflict,
+  unpinMovedSession,
   unwrapControlReceipt,
   type SessionAction,
   type SessionActionTarget,
@@ -1269,49 +1271,38 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       });
       const result: import('../../../../packages/plugin-sdk/src/index.js').ServiceMethods['agent']['changeSessionWorkspace']['output'] =
         unwrapControlReceipt('changeSessionWorkspace', reply.reply);
-      if (result.kind === 'revision_conflict') {
+      assertWorkspaceChangeResult(result, () => {
         props.fleet?.catalog.refresh();
-        throw new SessionRevisionConflict();
-      }
-      if (result.kind === 'rejected') {
-        switch (result.reason) {
-          case 'busy':
-            throw new UiError(
-              'Stop the current run and clear any queued messages before changing workspaces.',
-            );
-          case 'workspace_unavailable':
-            throw new UiError('The selected workspace is unavailable. Choose another folder.');
-          default:
-            throw new UiError(
-              'Could not change the workspace. Reopen the conversation and try again.',
-            );
-        }
-      }
+        return new SessionRevisionConflict();
+      });
       workspaceChanged = true;
       if (unpin && entry.session.pinned && alive) {
-        const observed = await scoped.query('agent', 'observe', {
-          sessionId: entry.ref.sessionId,
-        });
-        if (alive && observed.session.pinned) {
-          await performSessionAction(
-            async (method, input) =>
-              unwrapControlReceipt(method, (await scoped.control(method, input)).reply),
-            { kind: 'unpin', session: sessionActionTarget(observed.session) },
-          );
-        }
+        await unpinMovedSession(
+          async (method, input) =>
+            unwrapControlReceipt(method, (await scoped.control(method, input)).reply),
+          async () =>
+            (await scoped.query('agent', 'observe', { sessionId: entry.ref.sessionId })).session,
+          () => alive,
+        );
       }
       return true;
     } finally {
       if (workspaceChanged && alive) {
-        props.fleet?.catalog.refresh();
+        try {
+          await props.fleet?.onRemoteSessionChanged?.(entry.ref);
+        } catch (reason) {
+          console.warn('Could not refresh remote session after workspace change:', reason);
+        }
+        if (alive) props.fleet?.catalog.refresh();
       }
     }
   };
   const runEntryWorkspaceMove = (entry: UnifiedSessionEntry, target: FolderDropTarget) => {
-    const showWorkspaceError = (reason: unknown) => {
-      const message = renderText(
-        errorText(reason, 'Could not change the workspace. Reopen the conversation and try again.'),
-      );
+    const showWorkspaceError = (
+      reason: unknown,
+      fallback: MessageKey = 'Could not change the workspace. Reopen the conversation and try again.',
+    ) => {
+      const message = renderText(errorText(reason, fallback));
       if (message) {
         toast.show({
           id: 'workbench.session-workspace-error',
@@ -1335,7 +1326,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           await changeEntryPin(entry, 'unpin');
           expandTarget();
         } catch (reason) {
-          showWorkspaceError(reason);
+          showWorkspaceError(reason, 'Could not update the conversation.');
         } finally {
           if (alive) workspaceMoveCount.set(Math.max(0, workspaceMoveCount() - 1));
         }
@@ -3956,15 +3947,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const nestedOffset = () => (inProject() ? projectIndent : 0);
                 const row = (
                   <View
-                    ref={
-                      isRemote() && !canActRemote()
-                        ? undefined
-                        : sessionDrop.registerTarget(
-                            `drop:row:${key()}`,
-                            { kind: 'row', sessionId: key() },
-                            { priority: 15, clip: 'list' },
-                          )
-                    }
+                    ref={sessionDrop.registerTarget(
+                      `drop:row:${key()}`,
+                      { kind: 'row', sessionId: key() },
+                      { priority: 15, clip: 'list' },
+                    )}
                     style={{
                       flexDirection: 'row',
                       height: itemHeight(),

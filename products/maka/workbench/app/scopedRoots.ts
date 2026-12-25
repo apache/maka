@@ -193,7 +193,7 @@ export function groupLogicalProjects(
 ): LogicalProjectGroup[] {
   const groups = new Map<string, LogicalProjectGroup>();
   const registrations = new Map<string, CatalogProject>();
-  const added = new Set<string>();
+  const added = new Map<string, ProjectCheckout>();
 
   const groupFor = (
     checkout: ProjectCheckout,
@@ -209,9 +209,13 @@ export function groupLogicalProjects(
       group = { key, name: repo?.split('/').at(-1) ?? name ?? path, checkouts: [], sessions: [] };
       groups.set(key, group);
     }
-    if (!added.has(checkoutId)) {
-      added.add(checkoutId);
-      group.checkouts.push({ rootId, path, projectId });
+    const existing = added.get(checkoutId);
+    if (!existing) {
+      const entry: ProjectCheckout = { rootId, path, projectId };
+      added.set(checkoutId, entry);
+      group.checkouts.push(entry);
+    } else if (existing.projectId === null && projectId !== null) {
+      existing.projectId = projectId;
     }
     return group;
   };
@@ -229,7 +233,8 @@ export function groupLogicalProjects(
     // Sessions belonging to a registered project roll up to that project's checkout
     // instead of spawning duplicate project groups/checkouts for ephemeral or deleted worktrees.
     const path = project?.path ?? rawPath;
-    const projectId = project?.path === path && project.available ? (id ?? null) : null;
+    const projectId =
+      project?.path === path && project.available && !project.archived ? (id ?? null) : null;
     const repo =
       identities.get(checkoutKey(rootId, path)) ??
       (rawPath !== path ? identities.get(checkoutKey(rootId, rawPath)) : undefined) ??

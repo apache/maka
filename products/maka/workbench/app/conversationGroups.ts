@@ -483,7 +483,7 @@ export function groupWorkspace(
 
 export type FolderDropTarget = {
   groupKey: string;
-  projectId: string | null;
+  projectId: string;
   path: string;
   label: string;
 };
@@ -494,7 +494,6 @@ export type FolderDropCheckout = {
   projectId: string | null;
 };
 
-/** Resolve a local sidebar folder group (registered project or path) to a workspace drop target. */
 export function folderDropTarget(
   group: ConversationGroup<Pick<AgentProject, 'reference' | 'archived' | 'available' | 'path'>> & {
     name: string;
@@ -510,27 +509,17 @@ export function folderDropTarget(
   ) {
     return null;
   }
-  if (group.project) {
-    if (group.project.archived || !group.project.available || !group.project.path) return null;
-    return {
-      groupKey: group.key,
-      projectId: group.project.reference.id,
-      path: group.project.path,
-      label: group.name,
-    };
+  if (!group.project || group.project.archived || !group.project.available || !group.project.path) {
+    return null;
   }
-  if (group.key.startsWith('path:') && group.path) {
-    return {
-      groupKey: group.key,
-      projectId: null,
-      path: group.path,
-      label: group.name,
-    };
-  }
-  return null;
+  return {
+    groupKey: group.key,
+    projectId: group.project.reference.id,
+    path: group.project.path,
+    label: group.name,
+  };
 }
 
-/** Resolve a sidebar folder group to a workspace drop target for a local or remote root session. */
 export function folderDropTargetForRoot(
   group: ConversationGroup<Pick<AgentProject, 'reference' | 'archived' | 'available' | 'path'>> & {
     name: string;
@@ -549,8 +538,12 @@ export function folderDropTargetForRoot(
   ) {
     return null;
   }
-  const checkout = group.checkouts?.find((item) => item.rootId === rootId && Boolean(item.path));
-  if (!checkout) return null;
+  const rootCheckouts = (group.checkouts ?? []).filter(
+    (item) => item.rootId === rootId && Boolean(item.path),
+  );
+  if (rootCheckouts.length !== 1) return null;
+  const checkout = rootCheckouts[0]!;
+  if (checkout.projectId === null) return null;
   return {
     groupKey: group.key,
     projectId: checkout.projectId,
@@ -561,12 +554,9 @@ export function folderDropTargetForRoot(
 
 export function sessionBelongsToFolder(
   session: { workspace: { projectId?: string | null; path: string } },
-  target: Pick<FolderDropTarget, 'projectId' | 'path'>,
+  target: Pick<FolderDropTarget, 'projectId'>,
 ): boolean {
-  if (target.projectId !== null) {
-    return (session.workspace.projectId ?? null) === target.projectId;
-  }
-  return session.workspace.path === target.path;
+  return (session.workspace.projectId ?? null) === target.projectId;
 }
 
 export function canDropSessionOnFolder(
@@ -576,7 +566,7 @@ export function canDropSessionOnFolder(
     kind?: string;
     workspace: { projectId?: string | null; path: string };
   },
-  target: Pick<FolderDropTarget, 'projectId' | 'path'>,
+  target: Pick<FolderDropTarget, 'projectId'>,
   canChangeWorkspace: boolean,
 ): boolean {
   if (session.archived || session.kind === 'room') return false;

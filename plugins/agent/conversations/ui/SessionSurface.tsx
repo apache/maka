@@ -282,9 +282,10 @@ import {
   topChromeBar,
 } from '../../../../products/maka/workbench/app/chrome';
 import {
+  assertWorkspaceChangeResult,
   performSessionAction,
-  sessionActionTarget,
   SessionRevisionConflict,
+  unpinMovedSession,
   type SessionAction,
   type SessionActionTarget,
 } from '../../../../products/maka/workbench/app/sessionLifecycle';
@@ -1471,8 +1472,6 @@ export function createConversationUi(
       report(reason);
     }
   };
-  const busyWorkspaceMessage =
-    'Stop the current run and clear any queued messages before changing workspaces.';
   const runWorkspaceChangeControl = async (
     sessionId: string,
     expectedRevision: number,
@@ -1485,17 +1484,25 @@ export function createConversationUi(
         expectedRevision,
         path,
       });
-    if (result.kind === 'revision_conflict') throw conflictError();
-    if (result.kind === 'rejected') {
-      switch (result.reason) {
-        case 'busy':
-          throw new UiError(busyWorkspaceMessage);
-        case 'workspace_unavailable':
-          throw new UiError('The selected workspace is unavailable. Choose another folder.');
-        default:
-          throw new UiError(
-            'Could not change the workspace. Reopen the conversation and try again.',
-          );
+    assertWorkspaceChangeResult(result, conflictError);
+  };
+  const syncChangedSession = async (sessionId: string) => {
+    try {
+      if (shell()?.sessionChanged) await shell()!.sessionChanged!(sessionId);
+      else if (handle()?.sessionId === sessionId) {
+        await handle()!.refresh();
+        if (alive && handle()?.sessionId === sessionId) {
+          await handle()!.refreshWorkspace();
+        }
+      }
+    } catch (reason) {
+      console.warn('Could not refresh session after workspace change:', reason);
+    }
+    if (alive) {
+      try {
+        await browsing.refresh();
+      } catch (reason) {
+        console.warn('Could not refresh sidebar after workspace change:', reason);
       }
     }
   };
@@ -1511,12 +1518,10 @@ export function createConversationUi(
         path,
         () => new UiError('This conversation changed. Open the workspace picker again.'),
       );
-      if (alive && handle() === owner) {
-        await owner.refresh();
-        await owner.refreshWorkspace();
-        owner.focus();
+      if (alive) {
+        await syncChangedSession(target.sessionId);
+        if (alive && handle() === owner) owner.focus();
       }
-      if (alive) await browsing.refresh();
     } catch (reason) {
       if (handle() === owner) {
         if (reason instanceof UiError || reason instanceof ActionPending) report(reason);
@@ -1534,7 +1539,9 @@ export function createConversationUi(
     path: string,
     options?: { unpin?: boolean },
   ): Promise<boolean> => {
-    if (!alive || switching() || busy()) return false;
+    if (!alive || switching() || isRevisionControlActive(session.id)) {
+      throw new UiError('This conversation action is no longer current.');
+    }
     let workspaceChanged = false;
     try {
       await runWorkspaceChangeControl(session.id, session.revision, path, () => {
@@ -1543,23 +1550,16 @@ export function createConversationUi(
       });
       workspaceChanged = true;
       if (options?.unpin && session.pinned && alive) {
-        const observed = await host.query('agent', 'observe', { sessionId: session.id });
-        if (alive && observed.session.pinned) {
-          await performSessionAction(control, {
-            kind: 'unpin',
-            session: sessionActionTarget(observed.session),
-          });
-        }
+        await unpinMovedSession(
+          control,
+          async () => (await host.query('agent', 'observe', { sessionId: session.id })).session,
+          () => alive,
+        );
       }
       return true;
     } finally {
       if (workspaceChanged && alive) {
-        if (shell()?.sessionChanged) await shell()!.sessionChanged!(session.id);
-        else if (handle()?.sessionId === session.id) {
-          await handle()!.refresh();
-          await handle()!.refreshWorkspace();
-        }
-        if (alive) await browsing.refresh();
+        await syncChangedSession(session.id);
       }
     }
   };
@@ -3960,9 +3960,13 @@ export function createConversationUi(
     async refreshSession(sessionId) {
       const owner = handle();
       if (owner?.sessionId === sessionId) {
+        const previousWorkspace = owner.workspace();
         await owner.refresh();
         if (alive && handle() === owner && owner.workspaceUnavailable()) {
           await owner.refreshWorkspace();
+        }
+        if (alive && handle() === owner && owner.workspace() !== previousWorkspace) {
+          void browsing.refresh().catch(() => {});
         }
       }
     },
