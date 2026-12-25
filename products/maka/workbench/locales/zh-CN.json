@@ -5043,5 +5043,6 @@
   "Deepgram": "Deepgram",
   "DashScope": "阿里百炼",
   "Volcengine Doubao": "火山豆包",
-  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "火山语音资源 ID，例如 volc.bigasr.auc_turbo。"
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "火山语音资源 ID，例如 volc.bigasr.auc_turbo。",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "所选模型不支持离线批量听写，请更换兼容的批量识别模型。"
 }

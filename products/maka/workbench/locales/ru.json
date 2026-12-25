@@ -5043,5 +5043,6 @@
   "Deepgram": "Deepgram",
   "DashScope": "DashScope",
   "Volcengine Doubao": "Volcengine Doubao",
-  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Идентификатор речевого ресурса Volcengine, например volc.bigasr.auc_turbo."
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Идентификатор речевого ресурса Volcengine, например volc.bigasr.auc_turbo.",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "Выбранная модель не поддерживает пакетную диктовку. Выберите модель с поддержкой пакетного распознавания."
 }

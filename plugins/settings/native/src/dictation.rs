@@ -753,11 +753,13 @@ pub(crate) async fn dictation_status_json(store: &ConfigurationStore) -> Result<
 }
 
 fn choice_auto_runnable(choice: &DictationChoice) -> bool {
+    let transcriber = transcriber_for(choice.default_protocol);
     choice.ready
-        && (!transcriber_for(choice.default_protocol)
-            .capabilities()
-            .requires_model
-            || choice.default_model.is_some())
+        && (!transcriber.capabilities().requires_model
+            || choice
+                .default_model
+                .as_deref()
+                .is_some_and(|model| transcriber.supports_batch_model(model)))
 }
 
 fn resolve_policy_choice(
@@ -796,6 +798,10 @@ fn resolve_policy_choice(
                 choice.blocked_reason.clone()
             } else if requires_model && effective_model.is_none() {
                 Some("missing_model".into())
+            } else if let Some(model_name) = effective_model.as_deref()
+                && !transcriber_for(*protocol).supports_batch_model(model_name)
+            {
+                Some("incompatible_model".into())
             } else {
                 None
             };
@@ -1014,6 +1020,13 @@ pub async fn transcribe_inner(
     };
     if requires_model && model.is_none() {
         return Err(TranscriptionError::MissingModel);
+    }
+    if let Some(model_name) = model.as_deref()
+        && !transcriber_for(protocol).supports_batch_model(model_name)
+    {
+        return Err(TranscriptionError::InvalidInput(
+            "Selected model is not supported for batch dictation".into(),
+        ));
     }
 
     let hints = TranscriptionHints {
@@ -2705,5 +2718,170 @@ mod tests {
             volc_choice.blocked_reason.as_deref(),
             Some("missing_credential")
         );
+    }
+
+    #[tokio::test]
+    async fn dictation_status_and_transcribe_reject_streaming_only_models_for_batch_adapters() {
+        let (_dir, store) = test_store().await;
+        let dg = add_api_connection(
+            &store,
+            "Deepgram Prod",
+            "deepgram",
+            "https://api.deepgram.com/v1",
+            Some("dg-key"),
+        )
+        .await;
+        let ali = add_api_connection(
+            &store,
+            "Alibaba CN",
+            "alibaba-cn",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            Some("ali-key"),
+        )
+        .await;
+        let volc = add_api_connection(
+            &store,
+            "Doubao Speech",
+            "volcengine-speech",
+            "https://openspeech.bytedance.com/api/v3",
+            Some("volc-key"),
+        )
+        .await;
+
+        let wav = BatchAudio::from_base64_wav(
+            &sample_wav_b64(),
+            DictationProtocol::OpenaiAudioTranscriptions,
+        )
+        .unwrap();
+        let cases = [
+            (
+                dg.clone(),
+                DictationProtocol::DeepgramListenV1,
+                "flux-general-en",
+                "nova-3-medical",
+                "https://api.deepgram.com/v1/listen",
+            ),
+            (
+                ali.clone(),
+                DictationProtocol::DashscopeAsr,
+                "paraformer-realtime-v2",
+                "qwen3-asr-flash-2025-09-08",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+            (
+                ali.clone(),
+                DictationProtocol::DashscopeAsr,
+                "qwen3-asr-flash-realtime",
+                "qwen3-asr-flash",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+            (
+                ali.clone(),
+                DictationProtocol::DashscopeAsr,
+                "qwen3-asr-flash-filetrans",
+                "qwen3-asr-flash",
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+            ),
+            (
+                volc.clone(),
+                DictationProtocol::VolcengineAsrFlash,
+                "volc.bigasr.sauc.duration",
+                "volc.bigasr.auc_turbo",
+                "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+            ),
+        ];
+
+        let mut revision = 0_u64;
+        for (basis, protocol, bad_model, good_model, endpoint_url) in cases {
+            store
+                .set_dictation(
+                    revision,
+                    DictationPolicy {
+                        target: Some(DictationTarget::Connection {
+                            connection_id: basis.connection_id.clone(),
+                            protocol,
+                            model: Some(bad_model.into()),
+                        }),
+                        allow_loopback: false,
+                        language: None,
+                        prompt: None,
+                    },
+                )
+                .await
+                .unwrap();
+            revision += 1;
+
+            let status = dictation_status(&store).await.unwrap();
+            let resolved = status.resolved.expect("resolved target");
+            assert!(
+                !resolved.ready,
+                "{bad_model} on {protocol:?} must not be ready"
+            );
+            assert_eq!(
+                resolved.blocked_reason.as_deref(),
+                Some("incompatible_model"),
+                "{bad_model} on {protocol:?} must report incompatible_model"
+            );
+
+            // Wire codec rejects incompatible models directly as well.
+            let codec_err = transcriber_for(protocol)
+                .build_request(
+                    wav.clone(),
+                    &ResolvedEndpoint {
+                        url: Url::parse(endpoint_url).unwrap(),
+                        protocol,
+                        model: Some(bad_model.into()),
+                        api_key: Some("secret".into()),
+                        is_loopback: false,
+                        audio_destination: DictationAudioDestination::RemoteEndpoint,
+                    },
+                    &TranscriptionHints::default(),
+                )
+                .unwrap_err();
+            assert_eq!(codec_err.code(), "dictation_invalid_input");
+
+            // transcribe() fails closed before decoding audio or issuing any network request.
+            let err = transcribe_inner(
+                &store,
+                DictationInput {
+                    connection: resolved.basis.clone().expect("resolved basis"),
+                    audio: sample_wav_b64(),
+                    protocol: Some(protocol),
+                    model: None,
+                    language: None,
+                    prompt: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "dictation_invalid_input");
+
+            // Switching to a batch-compatible model restores ready status.
+            store
+                .set_dictation(
+                    revision,
+                    DictationPolicy {
+                        target: Some(DictationTarget::Connection {
+                            connection_id: basis.connection_id.clone(),
+                            protocol,
+                            model: Some(good_model.into()),
+                        }),
+                        allow_loopback: false,
+                        language: None,
+                        prompt: None,
+                    },
+                )
+                .await
+                .unwrap();
+            revision += 1;
+
+            let ready_status = dictation_status(&store).await.unwrap();
+            let ready_resolved = ready_status.resolved.expect("resolved target");
+            assert!(
+                ready_resolved.ready,
+                "{good_model} on {protocol:?} should be ready"
+            );
+            assert_eq!(ready_resolved.blocked_reason, None);
+        }
     }
 }

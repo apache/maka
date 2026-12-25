@@ -120,6 +120,10 @@ pub trait SpeechTranscriber: Sync {
     fn protocol(&self) -> DictationProtocol;
     fn capabilities(&self) -> TranscriberCapabilities;
 
+    fn supports_batch_model(&self, _model: &str) -> bool {
+        true
+    }
+
     fn resolve_url(
         &self,
         base_url: &str,
@@ -383,6 +387,11 @@ impl SpeechTranscriber for DeepgramTranscriber {
         }
     }
 
+    fn supports_batch_model(&self, model: &str) -> bool {
+        let lower = model.trim().to_ascii_lowercase();
+        !(lower == "flux" || lower.starts_with("flux-") || lower.starts_with("flux_"))
+    }
+
     fn resolve_url(
         &self,
         base_url: &str,
@@ -409,6 +418,11 @@ impl SpeechTranscriber for DeepgramTranscriber {
         hints: &TranscriptionHints,
     ) -> Result<PreparedHttpRequest, TranscriptionError> {
         let model = required_model(endpoint)?;
+        if !self.supports_batch_model(&model) {
+            return Err(TranscriptionError::InvalidInput(
+                "Selected model requires streaming and is incompatible with Deepgram batch transcription".into(),
+            ));
+        }
         let mut url = endpoint.url.clone();
         {
             let mut query = url.query_pairs_mut();
@@ -422,12 +436,11 @@ impl SpeechTranscriber for DeepgramTranscriber {
             }
             if let Some(prompt) = non_empty_trimmed(hints.prompt.as_deref()) {
                 let lower_model = model.to_ascii_lowercase();
-                let param_name =
-                    if lower_model.starts_with("nova-3") || lower_model.starts_with("flux") {
-                        "keyterm"
-                    } else {
-                        "keywords"
-                    };
+                let param_name = if lower_model.starts_with("nova-3") {
+                    "keyterm"
+                } else {
+                    "keywords"
+                };
                 for term in parse_hint_terms(prompt) {
                     query.append_pair(param_name, &term);
                 }
@@ -483,6 +496,16 @@ impl SpeechTranscriber for DashscopeTranscriber {
         }
     }
 
+    fn supports_batch_model(&self, model: &str) -> bool {
+        let lower = model.trim().to_ascii_lowercase();
+        !lower.contains("realtime")
+            && !lower.contains("filetrans")
+            && !lower.starts_with("paraformer")
+            && !lower.starts_with("fun-asr")
+            && !lower.starts_with("gummy")
+            && !lower.starts_with("sensevoice")
+    }
+
     fn resolve_url(
         &self,
         base_url: &str,
@@ -512,6 +535,12 @@ impl SpeechTranscriber for DashscopeTranscriber {
         hints: &TranscriptionHints,
     ) -> Result<PreparedHttpRequest, TranscriptionError> {
         let model = required_model(endpoint)?;
+        if !self.supports_batch_model(&model) {
+            return Err(TranscriptionError::InvalidInput(
+                "Selected model is incompatible with DashScope synchronous batch transcription"
+                    .into(),
+            ));
+        }
         let data_url = format!(
             "data:{};base64,{}",
             audio.mime_type,
@@ -672,6 +701,11 @@ impl SpeechTranscriber for VolcengineFlashTranscriber {
         }
     }
 
+    fn supports_batch_model(&self, model: &str) -> bool {
+        let lower = model.trim().to_ascii_lowercase();
+        !(lower.contains(".sauc.") || lower.ends_with(".sauc"))
+    }
+
     fn resolve_url(
         &self,
         base_url: &str,
@@ -698,6 +732,11 @@ impl SpeechTranscriber for VolcengineFlashTranscriber {
         hints: &TranscriptionHints,
     ) -> Result<PreparedHttpRequest, TranscriptionError> {
         let resource_id = required_model(endpoint)?;
+        if !self.supports_batch_model(&resource_id) {
+            return Err(TranscriptionError::InvalidInput(
+                "Selected resource ID requires streaming and is incompatible with Volcengine flash transcription".into(),
+            ));
+        }
         let mut headers = match endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
             Some(secret) => volcengine_auth_headers(secret),
             None => Vec::new(),

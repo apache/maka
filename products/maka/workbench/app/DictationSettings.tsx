@@ -28,6 +28,7 @@ import {
   blockedReasonMessageKey,
   defaultModelPlaceholder,
   hasRelevantLoopback,
+  isBatchModelCompatible,
   isLoopbackDestination,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
@@ -242,7 +243,13 @@ export function DictationSettings(props: {
 
   const blockedMessage = (): string | null => {
     const current = resolved();
-    if (!current || current.ready) return null;
+    if (!current) return null;
+    if (current.model && !isBatchModelCompatible(current.protocol, current.model)) {
+      return tr(
+        'The selected model is not supported for batch dictation. Choose a batch-compatible model.',
+      );
+    }
+    if (current.ready) return null;
     const key = blockedReasonMessageKey(current.blockedReason);
     return key ? tr(key) : null;
   };

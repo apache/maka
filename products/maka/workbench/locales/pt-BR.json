@@ -5043,5 +5043,6 @@
   "Deepgram": "Deepgram",
   "DashScope": "DashScope",
   "Volcengine Doubao": "Volcengine Doubao",
-  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "ID de recurso de voz da Volcengine, como volc.bigasr.auc_turbo."
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "ID de recurso de voz da Volcengine, como volc.bigasr.auc_turbo.",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "O modelo selecionado não é compatível com o ditado em lote. Escolha um modelo compatível."
 }

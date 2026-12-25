@@ -5043,5 +5043,6 @@
   "Deepgram": "Deepgram",
   "DashScope": "DashScope",
   "Volcengine Doubao": "Volcengine Doubao",
-  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Volcengine 음성 리소스 ID(예: volc.bigasr.auc_turbo)."
+  "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "Volcengine 음성 리소스 ID(예: volc.bigasr.auc_turbo).",
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "선택한 모델은 일괄 받아쓰기를 지원하지 않습니다. 일괄 처리 호환 모델을 선택하세요."
 }

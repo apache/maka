@@ -224,6 +224,7 @@ export type DictationBlockedMessageKey =
   | 'Turn on "Allow local connections" to use this endpoint.'
   | 'Add an API key for this connection in Models settings.'
   | 'Enter a transcription model name and save.'
+  | 'The selected model is not supported for batch dictation. Choose a batch-compatible model.'
   | 'The selected connection is disabled. Re-enable it in Models or choose another.'
   | 'The selected connection was removed. Choose another connection.'
   | 'The selected connection no longer supports transcription. Choose another connection.'
@@ -239,6 +240,8 @@ export function blockedReasonMessageKey(
       return 'Add an API key for this connection in Models settings.';
     case 'missing_model':
       return 'Enter a transcription model name and save.';
+    case 'incompatible_model':
+      return 'The selected model is not supported for batch dictation. Choose a batch-compatible model.';
     case 'connection_disabled':
       return 'The selected connection is disabled. Re-enable it in Models or choose another.';
     case 'connection_missing':
@@ -403,6 +406,13 @@ export function resolveRecordingTarget(
   }
   const resolved = effective.resolved;
   if (resolved) {
+    if (resolved.model && !isBatchModelCompatible(resolved.protocol, resolved.model)) {
+      return {
+        kind: 'blocked',
+        messageKey:
+          'The selected model is not supported for batch dictation. Choose a batch-compatible model.',
+      };
+    }
     if (resolved.ready && resolved.basis) {
       return { kind: 'ready', basis: resolved.basis };
     }
@@ -794,6 +804,35 @@ export function protocolSupportsModelAndHints(
   protocol: DictationProtocol | null | undefined,
 ): boolean {
   return protocol !== null && protocol !== undefined && protocol !== 'deepseek_tools_asr';
+}
+
+export function isBatchModelCompatible(
+  protocol: DictationProtocol | null | undefined,
+  model: string | null | undefined,
+): boolean {
+  const normalized = normalizeOptionalText(model)?.toLowerCase();
+  if (!normalized || !protocol) return true;
+  switch (protocol) {
+    case 'deepgram_listen_v1':
+      return !(
+        normalized === 'flux' ||
+        normalized.startsWith('flux-') ||
+        normalized.startsWith('flux_')
+      );
+    case 'dashscope_asr':
+      return (
+        !normalized.includes('realtime') &&
+        !normalized.includes('filetrans') &&
+        !normalized.startsWith('paraformer') &&
+        !normalized.startsWith('fun-asr') &&
+        !normalized.startsWith('gummy') &&
+        !normalized.startsWith('sensevoice')
+      );
+    case 'volcengine_asr_flash':
+      return !(normalized.includes('.sauc.') || normalized.endsWith('.sauc'));
+    default:
+      return true;
+  }
 }
 
 export function defaultModelPlaceholder(protocol: DictationProtocol | null | undefined): string {

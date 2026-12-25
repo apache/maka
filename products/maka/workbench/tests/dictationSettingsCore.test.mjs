@@ -29,6 +29,7 @@ import {
   protocolSupportsModelAndHints,
   createDictationPreferences,
   hasRelevantLoopback,
+  isBatchModelCompatible,
   isLoopbackBaseUrl,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
@@ -983,7 +984,7 @@ test('proprietary STT protocols echo saved model and save custom model without d
       'alibaba-cn',
       'dashscope_asr',
       'qwen3-asr-flash',
-      'paraformer-realtime-v2',
+      'qwen3-asr-flash-2025-09-08',
       'dashscope.aliyuncs.com',
     ],
     [
@@ -1091,6 +1092,99 @@ test('proprietary STT protocols echo saved model and save custom model without d
       model: nextModel,
     });
     assert.equal(savedTextDraft(prefs.status()).model, nextModel);
+  }
+});
+
+test('streaming-only models are rejected for batch STT protocols before recording', () => {
+  assert.equal(isBatchModelCompatible('deepgram_listen_v1', 'nova-3'), true);
+  assert.equal(isBatchModelCompatible('deepgram_listen_v1', 'nova-3-medical'), true);
+  assert.equal(isBatchModelCompatible('deepgram_listen_v1', 'flux-general-en'), false);
+  assert.equal(isBatchModelCompatible('dashscope_asr', 'qwen3-asr-flash'), true);
+  assert.equal(isBatchModelCompatible('dashscope_asr', 'qwen3-asr-flash-2025-09-08'), true);
+  assert.equal(isBatchModelCompatible('dashscope_asr', 'paraformer-realtime-v2'), false);
+  assert.equal(isBatchModelCompatible('dashscope_asr', 'qwen3-asr-flash-realtime'), false);
+  assert.equal(isBatchModelCompatible('dashscope_asr', 'qwen3-asr-flash-filetrans'), false);
+  assert.equal(isBatchModelCompatible('volcengine_asr_flash', 'volc.bigasr.auc_turbo'), true);
+  assert.equal(isBatchModelCompatible('volcengine_asr_flash', 'volc.bigasr.sauc.duration'), false);
+  assert.equal(
+    blockedReasonMessageKey('incompatible_model'),
+    'The selected model is not supported for batch dictation. Choose a batch-compatible model.',
+  );
+
+  for (const [connId, providerName, protocol, badModel, hostName] of [
+    ['conn-dg', 'deepgram', 'deepgram_listen_v1', 'flux-general-en', 'api.deepgram.com'],
+    ['conn-ds', 'alibaba-cn', 'dashscope_asr', 'paraformer-realtime-v2', 'dashscope.aliyuncs.com'],
+    [
+      'conn-volc',
+      'volcengine-speech',
+      'volcengine_asr_flash',
+      'volc.bigasr.sauc.duration',
+      'openspeech.bytedance.com',
+    ],
+  ]) {
+    // Blocked when Host reports blockedReason='incompatible_model'.
+    const hostBlocked = resolveRecordingTarget(
+      {
+        revision: 2,
+        policy: {
+          target: { kind: 'connection', connectionId: connId, protocol, model: badModel },
+          allowLoopback: false,
+          language: null,
+          prompt: null,
+        },
+        choices: [],
+        resolved: {
+          connectionId: connId,
+          name: providerName,
+          providerName,
+          basis: { connectionId: connId, revision: 1 },
+          protocol,
+          model: badModel,
+          audioDestination: 'remote_endpoint',
+          endpointHost: hostName,
+          ready: false,
+          blockedReason: 'incompatible_model',
+        },
+      },
+      false,
+    );
+    assert.deepEqual(hostBlocked, {
+      kind: 'blocked',
+      messageKey:
+        'The selected model is not supported for batch dictation. Choose a batch-compatible model.',
+    });
+
+    // Defense-in-depth: blocked even if a stub/older Host marks ready=true with a streaming-only model.
+    const clientBlocked = resolveRecordingTarget(
+      {
+        revision: 2,
+        policy: {
+          target: { kind: 'connection', connectionId: connId, protocol, model: badModel },
+          allowLoopback: false,
+          language: null,
+          prompt: null,
+        },
+        choices: [],
+        resolved: {
+          connectionId: connId,
+          name: providerName,
+          providerName,
+          basis: { connectionId: connId, revision: 1 },
+          protocol,
+          model: badModel,
+          audioDestination: 'remote_endpoint',
+          endpointHost: hostName,
+          ready: true,
+          blockedReason: null,
+        },
+      },
+      false,
+    );
+    assert.deepEqual(clientBlocked, {
+      kind: 'blocked',
+      messageKey:
+        'The selected model is not supported for batch dictation. Choose a batch-compatible model.',
+    });
   }
 });
 
