@@ -60,8 +60,8 @@ clap = { workspace = true, optional = true }
 fastrand.workspace = true
 futures-util.workspace = true
 http-body-util = "0.1.5"
-hyper = { version = "1.13.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 jsonschema.workspace = true
 maka-provider-protocol = { path = "../../plugins/agent/provider-protocol", optional = true }
 regex = { workspace = true, optional = true }

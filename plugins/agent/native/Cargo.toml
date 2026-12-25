@@ -94,7 +94,7 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 tokio-tungstenite.workspace = true
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 uuid.workspace = true
 yaml-rust2 = { version = "0.13.2", default-features = false }
 
@@ -103,7 +103,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [dev-dependencies]
 maka-mock-ai.workspace = true
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt"] }
 maka-packages.workspace = true
 maka-processes-native.workspace = true
 rusqlite = { workspace = true, features = ["functions"] }

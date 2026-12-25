@@ -557,7 +557,7 @@ ambient-authority@0.0.2 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); a
 anyhow@1.0.105 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 append-only-vec@0.1.10 (MIT OR Apache-2.0); authors declared by package: David Roundy <daveroundy@gmail.com>
 async-channel@2.5.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
-async-executor@1.14.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
+async-executor@1.14.1 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
 async-io@2.6.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
 async-lock@3.4.2 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
 async-process@2.5.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
@@ -617,7 +617,7 @@ paste@1.0.15 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dto
 pastey@0.2.3 (MIT OR Apache-2.0); authors declared by package: Aditya Kumar <git@adityais.dev>, David Tolnay <dtolnay@gmail.com>
 pathdiff@0.2.3 (MIT/Apache-2.0); authors declared by package: Manish Goregaokar <manishsmail@gmail.com>
 pin-project-internal@1.1.13 (Apache-2.0 OR MIT)
-pin-project-lite@0.2.17 (Apache-2.0 OR MIT)
+pin-project-lite@0.2.19 (Apache-2.0 OR MIT)
 pin-project@1.1.13 (Apache-2.0 OR MIT)
 piper@0.2.5 (MIT OR Apache-2.0); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
 polling@3.11.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
@@ -634,17 +634,17 @@ rustc-hash@2.1.3 (Apache-2.0 OR MIT); authors declared by package: The Rust Proj
 rustix-linux-procfs@0.1.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 rustix-openpty@0.2.0 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 rustix@0.38.44 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
-rustix@1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+rustix@1.1.7 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
 rustversion@1.0.23 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 semver@1.0.28 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 seq-macro@0.3.6 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 serde-saphyr@1.3.0 (MIT OR Apache-2.0)
-serde@1.0.229 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde@1.0.230 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 serde_bytes@0.11.19 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-serde_core@1.0.229 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
-serde_derive@1.0.229 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_core@1.0.230 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_derive@1.0.230 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 serde_derive_internals@0.30.0 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
-serde_json@1.0.154 (MIT OR Apache-2.0)
+serde_json@1.0.157 (MIT OR Apache-2.0)
 serde_path_to_error@0.1.20 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 serde_repr@0.1.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 serde_yaml@0.9.34+deprecated (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
@@ -654,9 +654,9 @@ syn@3.0.10 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtoln
 system-deps@9.0.1 (MIT OR Apache-2.0); authors declared by package: Guillaume Desmottes <guillaume.desmottes@collabora.com>, Josh Triplett <josh@joshtriplett.org>
 thin-vec@0.2.21 (MIT OR Apache-2.0); authors declared by package: Aria Beingessner <a.beingessner@gmail.com>
 thiserror-impl@1.0.69 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-thiserror-impl@2.0.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
+thiserror-impl@2.0.24 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 thiserror@1.0.69 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-thiserror@2.0.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
+thiserror@2.0.24 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 tokio-rustls-acme@0.11.0 (Apache-2.0 OR MIT); authors declared by package: dignifiedquire <me@dignifiedquire.com>, Florian Uekermann <florian@uekermann.me>
 typed-path@0.13.0 (MIT OR Apache-2.0); authors declared by package: Chip Senkbeil <chip@senkbeil.org>
 unicode-id-start@1.5.0 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: David Tolnay <dtolnay@gmail.com>, Boshen <boshenc@gmail.com>
@@ -677,7 +677,7 @@ https://crates.io/api/v1/crates/ambient-authority/0.0.2/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/anyhow/1.0.105/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/append-only-vec/0.1.10/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/async-channel/2.5.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/async-executor/1.14.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/async-executor/1.14.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/async-lock/3.4.2/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/async-process/2.5.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/async-recursion/1.2.0/download :: LICENSE-MIT
@@ -736,7 +736,7 @@ https://crates.io/api/v1/crates/paste/1.0.15/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/pastey/0.2.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/pathdiff/0.2.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/pin-project-internal/1.1.13/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/pin-project-lite/0.2.17/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/pin-project/1.1.13/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/piper/0.2.5/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/polling/3.11.0/download :: LICENSE-MIT
@@ -753,17 +753,17 @@ https://crates.io/api/v1/crates/rustc-hash/2.1.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rustix-linux-procfs/0.1.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rustix-openpty/0.2.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rustix/0.38.44/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/rustix/1.1.6/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/rustix/1.1.7/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rustversion/1.0.23/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/semver/1.0.28/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/seq-macro/0.3.6/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde-saphyr/1.3.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/serde/1.0.229/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/serde/1.0.230/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_bytes/0.11.19/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/serde_core/1.0.229/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/serde_derive/1.0.229/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/serde_core/1.0.230/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/serde_derive/1.0.230/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_derive_internals/0.30.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/serde_json/1.0.154/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/serde_json/1.0.157/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_path_to_error/0.1.20/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_repr/0.1.21/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/serde_yaml/0.9.34+deprecated/download :: LICENSE-MIT
@@ -773,9 +773,9 @@ https://crates.io/api/v1/crates/syn/3.0.10/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/system-deps/9.0.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/thin-vec/0.2.21/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/thiserror-impl/1.0.69/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/thiserror-impl/2.0.21/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/thiserror-impl/2.0.24/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/thiserror/1.0.69/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/thiserror/2.0.21/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/thiserror/2.0.24/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/tokio-rustls-acme/0.11.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/typed-path/0.13.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-id-start/1.5.0/download :: LICENSE-MIT
@@ -1081,7 +1081,7 @@ const-oid@0.10.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto De
 cpubits@0.1.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 cpufeatures@0.2.17 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 cpufeatures@0.3.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-crypto-bigint@0.7.8 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+crypto-bigint@0.7.12 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 crypto-common@0.1.7 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 crypto-common@0.2.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 cshake@0.2.1 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
@@ -1090,7 +1090,7 @@ der@0.8.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developer
 der_derive@0.8.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 digest@0.10.7 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 digest@0.11.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-elliptic-curve@0.14.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+elliptic-curve@0.14.3 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 ghash@0.6.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 hkdf@0.12.4 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 hkdf@0.13.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
@@ -1102,7 +1102,7 @@ keccak@0.2.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Develo
 md-5@0.11.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 p256@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 p384@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers, Frank Denis <github@pureftpd.org>
-p521@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+p521@0.14.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 pbkdf2@0.13.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 pem-rfc7468@1.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 pkcs1@0.8.0-rc.5 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1116,7 +1116,7 @@ sha1@0.10.7 (MIT OR Apache-2.0); authors declared by package: RustCrypto Develop
 sha1@0.11.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 sha1dc@0.1.5 (MIT OR Apache-2.0)
 sha2@0.10.9 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-sha2@0.11.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
+sha2@0.11.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 sha3@0.12.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 shake@0.1.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 signature@3.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
@@ -1142,7 +1142,7 @@ https://crates.io/api/v1/crates/const-oid/0.10.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cpubits/0.1.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cpufeatures/0.2.17/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cpufeatures/0.3.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/crypto-bigint/0.7.8/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/crypto-bigint/0.7.12/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/crypto-common/0.1.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/crypto-common/0.2.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cshake/0.2.1/download :: LICENSE-APACHE
@@ -1151,7 +1151,7 @@ https://crates.io/api/v1/crates/der/0.8.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/der_derive/0.8.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/digest/0.10.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/digest/0.11.3/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/elliptic-curve/0.14.2/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/elliptic-curve/0.14.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ghash/0.6.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hkdf/0.12.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/hkdf/0.13.0/download :: LICENSE-APACHE
@@ -1163,7 +1163,7 @@ https://crates.io/api/v1/crates/keccak/0.2.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/md-5/0.11.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p256/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/p384/0.14.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/p521/0.14.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/p521/0.14.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pbkdf2/0.13.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pem-rfc7468/1.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pkcs1/0.8.0-rc.5/download :: LICENSE-APACHE
@@ -1177,7 +1177,7 @@ https://crates.io/api/v1/crates/sha1/0.10.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/sha1/0.11.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/sha1dc/0.1.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/sha2/0.10.9/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/sha2/0.11.2/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/sha2/0.11.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/sha3/0.12.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/shake/0.1.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/signature/3.0.0/download :: LICENSE-APACHE
@@ -1738,7 +1738,7 @@ asn1-rs-impl@0.2.0 (MIT/Apache-2.0); authors declared by package: Pierre Chiffli
 asn1-rs@0.7.2 (MIT OR Apache-2.0); authors declared by package: Pierre Chifflier <chifflier@wzdftpd.net>
 async-channel@2.5.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
 async-compression@0.4.51 (MIT OR Apache-2.0); authors declared by package: Wim Looman <wim@nemo157.com>, Allen Bui <fairingrey@gmail.com>
-async-executor@1.14.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
+async-executor@1.14.1 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, John Nunley <dev@notgull.net>
 async-io@2.6.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
 async-lock@3.4.2 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
 async-process@2.5.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
@@ -1760,7 +1760,7 @@ camino@1.2.6 (MIT OR Apache-2.0); authors declared by package: Without Boats <sa
 cap-fs-ext@4.0.3 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
 cap-primitives@4.0.3 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
 cap-std@4.0.3 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
-cc@1.11.3 (MIT OR Apache-2.0)
+cc@1.15.0 (MIT OR Apache-2.0)
 cexpr@0.6.0 (Apache-2.0/MIT); authors declared by package: Jethro Beekman <jethro@jbeekman.nl>
 cfg-if@1.0.5 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 cmake@0.1.58 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
@@ -1769,7 +1769,6 @@ compression-core@0.4.34 (MIT OR Apache-2.0); authors declared by package: Wim Lo
 concurrent-queue@2.5.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>, Taiki Endo <te316e89@gmail.com>, John Nunley <dev@notgull.net>
 core-foundation-sys@0.8.7 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 core-foundation@0.10.1 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
-core-foundation@0.9.4 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 core-graphics-types@0.2.0 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 core-graphics@0.24.0 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 critical-section@1.2.0 (MIT OR Apache-2.0)
@@ -1796,7 +1795,7 @@ event-listener@5.4.2 (Apache-2.0 OR MIT); authors declared by package: Stjepan G
 fastrand@2.5.0 (Apache-2.0 OR MIT); authors declared by package: Stjepan Glavina <stjepang@gmail.com>
 ff@0.14.0 (MIT/Apache-2.0); authors declared by package: Sean Bowe <ewillbefull@gmail.com>, Jack Grigg <thestr4d@gmail.com>
 filetime@0.2.29 (MIT/Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
-find-msvc-tools@0.1.15 (MIT OR Apache-2.0)
+find-msvc-tools@0.1.18 (MIT OR Apache-2.0)
 fixedbitset@0.5.7 (MIT OR Apache-2.0); authors declared by package: bluss
 flate2@1.1.11 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Josh Triplett <josh@joshtriplett.org>
 fnv@1.0.7 (Apache-2.0 / MIT); authors declared by package: Alex Crichton <alex@alexcrichton.com>
@@ -1909,9 +1908,9 @@ rusticata-macros@4.1.0 (MIT/Apache-2.0); authors declared by package: Pierre Chi
 rustix-linux-procfs@0.1.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 rustix-openpty@0.2.0 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 rustix@0.38.44 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
-rustix@1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+rustix@1.1.7 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
 rustls-native-certs@0.8.5 (Apache-2.0 OR ISC OR MIT)
-rustls@0.23.46 (Apache-2.0 OR ISC OR MIT)
+rustls@0.23.49 (Apache-2.0 OR ISC OR MIT)
 scopeguard@1.2.0 (MIT OR Apache-2.0); authors declared by package: bluss
 secret-service@5.2.0 (MIT OR Apache-2.0); authors declared by package: Walther Chen <walther.chen@gmail.com>
 security-framework-sys@2.17.0 (MIT OR Apache-2.0); authors declared by package: Steven Fackler <sfackler@gmail.com>, Kornel <kornel@geekhood.net>
@@ -1925,7 +1924,7 @@ signal-hook@0.3.18 (Apache-2.0/MIT); authors declared by package: Michal 'vorner
 signal-hook@0.4.5 (MIT OR Apache-2.0); authors declared by package: Michal 'vorner' Vaner <vorner@vorner.cz>, Thomas Himmelstoss <thimm@posteo.de>
 simplecss@0.2.2 (Apache-2.0 OR MIT)
 smallvec@1.16.4 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
-socket2@0.6.5 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
+socket2@0.6.7 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
 stable_deref_trait@1.2.1 (MIT OR Apache-2.0); authors declared by package: Robert Grosse <n210241048576@gmail.com>
 stacker@0.1.25 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Simonas Kazlauskas <stacker@kazlauskas.me>
 string_cache@0.11.0 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
@@ -1934,10 +1933,9 @@ string_cache_codegen@0.11.2 (MIT OR Apache-2.0); authors declared by package: Th
 string_cache_codegen@0.5.4 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 svgtypes@0.16.2 (Apache-2.0 OR MIT)
 system-configuration-sys@0.6.0 (MIT OR Apache-2.0); authors declared by package: Mullvad VPN
-system-configuration@0.7.0 (MIT OR Apache-2.0); authors declared by package: Mullvad VPN
 system-configuration@0.8.0 (MIT OR Apache-2.0); authors declared by package: Mullvad VPN
 system-deps@9.0.1 (MIT OR Apache-2.0); authors declared by package: Guillaume Desmottes <guillaume.desmottes@collabora.com>, Josh Triplett <josh@joshtriplett.org>
-tar@0.4.46 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
+tar@0.4.47 (MIT OR Apache-2.0)
 tempfile@3.27.0 (MIT OR Apache-2.0); authors declared by package: Steven Allen <steven@stebalien.com>, The Rust Project Developers, Ashley Mannix <ashleymannix@live.com.au>, Jason White <me@jasonwhite.io>
 tendril@0.4.3 (MIT/Apache-2.0); authors declared by package: Keegan McAllister <mcallister.keegan@gmail.com>, Simon Sapin <simon.sapin@exyr.org>, Chris Morgan <me@chrismorgan.info>
 tendril@0.5.1 (MIT OR Apache-2.0); authors declared by package: Keegan McAllister <mcallister.keegan@gmail.com>, Simon Sapin <simon.sapin@exyr.org>, Chris Morgan <me@chrismorgan.info>
@@ -1953,7 +1951,7 @@ unicode-bidi@0.3.18 (MIT OR Apache-2.0); authors declared by package: The Servo 
 unicode-id@0.3.7 (MIT OR Apache-2.0); authors declared by package: Boshen <boshenc@gmail.com>, erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-normalization@0.1.26 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-properties@0.1.3 (MIT/Apache-2.0); authors declared by package: Charles Lew <crlf0710@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
-unicode-segmentation@1.13.3 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
+unicode-segmentation@1.14.0 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-truncate@2.0.1 (MIT OR Apache-2.0); authors declared by package: Aetf <aetf@unlimitedcodeworks.xyz>
 unicode-vo@0.1.0 (MIT/Apache-2.0); authors declared by package: Evgeniy Reizner <razrfalcon@gmail.com>
 unicode-width@0.2.3 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
@@ -1961,7 +1959,7 @@ unicode-xid@0.2.6 (MIT OR Apache-2.0); authors declared by package: erick.tryzel
 unicode_names2@4.0.0 ((MIT OR Apache-2.0) AND Unicode-DFS-2016); authors declared by package: Huon Wilson <dbau.pp@gmail.com>, Kang Seonghoon <public+rust@mearie.org>, Valentin Lorentz <progval+git@progval.net>, Jeong YunWon <jeong@youknowone.org>
 unicode_names2_generator@4.0.0 (MIT OR Apache-2.0); authors declared by package: Huon Wilson <dbau.pp@gmail.com>
 url@2.5.9 (MIT OR Apache-2.0); authors declared by package: The rust-url developers
-uuid@1.29.3 (Apache-2.0 OR MIT)
+uuid@1.30.0 (Apache-2.0 OR MIT)
 vcpkg@0.2.15 (MIT/Apache-2.0); authors declared by package: Jim McGrath <jimmc2@gmail.com>
 version_check@0.9.5 (MIT/Apache-2.0); authors declared by package: Sergio Benitez <sb@sergio.bz>
 web_atoms@0.3.0 (MIT OR Apache-2.0); authors declared by package: The html5ever Project Developers
@@ -1980,7 +1978,7 @@ https://crates.io/api/v1/crates/asn1-rs-derive/0.6.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/asn1-rs/0.7.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/async-channel/2.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/async-compression/0.4.51/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/async-executor/1.14.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/async-executor/1.14.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/async-lock/3.4.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/async-process/2.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/async-recursion/1.2.0/download :: LICENSE-APACHE
@@ -2001,7 +1999,7 @@ https://crates.io/api/v1/crates/camino/1.2.6/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cap-fs-ext/4.0.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cap-primitives/4.0.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cap-std/4.0.3/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/cc/1.11.3/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/cc/1.15.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cexpr/0.6.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cfg-if/1.0.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/cmake/0.1.58/download :: LICENSE-APACHE
@@ -2010,7 +2008,6 @@ https://crates.io/api/v1/crates/compression-core/0.4.34/download :: LICENSE-APAC
 https://crates.io/api/v1/crates/concurrent-queue/2.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/core-foundation-sys/0.8.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/core-foundation/0.10.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/core-foundation/0.9.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/core-graphics-types/0.2.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/core-graphics/0.24.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/critical-section/1.2.0/download :: LICENSE-APACHE
@@ -2037,7 +2034,7 @@ https://crates.io/api/v1/crates/event-listener/5.4.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fastrand/2.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ff/0.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/filetime/0.2.29/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/find-msvc-tools/0.1.15/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/find-msvc-tools/0.1.18/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fixedbitset/0.5.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/flate2/1.1.11/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/fnv/1.0.7/download :: LICENSE-APACHE
@@ -2149,9 +2146,9 @@ https://crates.io/api/v1/crates/rusticata-macros/4.1.0/download :: LICENSE-APACH
 https://crates.io/api/v1/crates/rustix-linux-procfs/0.1.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rustix-openpty/0.2.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rustix/0.38.44/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/rustix/1.1.6/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/rustix/1.1.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rustls-native-certs/0.8.5/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/rustls/0.23.46/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/rustls/0.23.49/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/scopeguard/1.2.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/secret-service/5.2.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/security-framework-sys/2.17.0/download :: LICENSE-APACHE
@@ -2165,7 +2162,7 @@ https://crates.io/api/v1/crates/signal-hook/0.3.18/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/signal-hook/0.4.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/simplecss/0.2.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/smallvec/1.16.4/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/socket2/0.6.5/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/socket2/0.6.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/stable_deref_trait/1.2.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/stacker/0.1.25/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/string_cache/0.11.0/download :: LICENSE-APACHE
@@ -2174,10 +2171,9 @@ https://crates.io/api/v1/crates/string_cache_codegen/0.11.2/download :: LICENSE-
 https://crates.io/api/v1/crates/string_cache_codegen/0.5.4/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/svgtypes/0.16.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/system-configuration-sys/0.6.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/system-configuration/0.7.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/system-configuration/0.8.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/system-deps/9.0.1/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/tar/0.4.46/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/tar/0.4.47/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tempfile/3.27.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tendril/0.4.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/tendril/0.5.1/download :: LICENSE-APACHE
@@ -2193,7 +2189,7 @@ https://crates.io/api/v1/crates/unicode-bidi/0.3.18/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-id/0.3.7/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-normalization/0.1.26/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-properties/0.1.3/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/unicode-segmentation/1.13.3/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-truncate/2.0.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-vo/0.1.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-width/0.2.3/download :: LICENSE-APACHE
@@ -2201,7 +2197,7 @@ https://crates.io/api/v1/crates/unicode-xid/0.2.6/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode_names2/4.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode_names2_generator/4.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/url/2.5.9/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/uuid/1.29.3/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/uuid/1.30.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/vcpkg/0.2.15/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/version_check/0.9.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/web_atoms/0.3.0/download :: LICENSE-APACHE
@@ -2426,14 +2422,14 @@ encoding_rs_io@0.1.8 (MIT OR Apache-2.0); authors declared by package: Andrew Ga
 globset@0.4.22 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 ignore@0.4.35 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-core@0.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff-core@1.0.2 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff-static@1.0.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff-core@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff-static@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb-platform@0.1.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb-platform@1.0.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb@0.1.9 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb@1.0.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff@0.2.38 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff@1.0.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 memchr@2.8.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>, bluss
 termcolor@1.4.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 walkdir@2.5.0 (Unlicense/MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
@@ -2445,14 +2441,14 @@ https://crates.io/api/v1/crates/encoding_rs_io/0.1.8/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/globset/0.4.22/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/ignore/0.4.35/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jiff-core/0.1.1/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/jiff-core/1.0.2/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/jiff-static/1.0.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/jiff-core/1.1.1/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/jiff-static/1.1.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jiff-tzdb-platform/0.1.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jiff-tzdb-platform/1.0.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jiff-tzdb/0.1.9/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jiff-tzdb/1.0.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jiff/0.2.38/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/jiff/1.0.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/jiff/1.1.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/memchr/2.8.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/termcolor/1.4.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/walkdir/2.5.0/download :: LICENSE-MIT
@@ -2487,14 +2483,14 @@ byteorder@1.5.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant 
 globset@0.4.22 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 ignore@0.4.35 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-core@0.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff-core@1.0.2 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff-static@1.0.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff-core@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff-static@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb-platform@0.1.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb-platform@1.0.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb@0.1.9 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb@1.0.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff@0.2.38 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff@1.0.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 memchr@2.8.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>, bluss
 meval@0.2.0 (Unlicense/MIT); authors declared by package: Norbert Pozar <bertapozar@gmail.com>
 same-file@1.0.6 (Unlicense/MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
@@ -2508,14 +2504,14 @@ https://crates.io/api/v1/crates/byteorder/1.5.0/download :: UNLICENSE
 https://crates.io/api/v1/crates/globset/0.4.22/download :: UNLICENSE
 https://crates.io/api/v1/crates/ignore/0.4.35/download :: UNLICENSE
 https://crates.io/api/v1/crates/jiff-core/0.1.1/download :: UNLICENSE
-https://crates.io/api/v1/crates/jiff-core/1.0.2/download :: UNLICENSE
-https://crates.io/api/v1/crates/jiff-static/1.0.3/download :: UNLICENSE
+https://crates.io/api/v1/crates/jiff-core/1.1.1/download :: UNLICENSE
+https://crates.io/api/v1/crates/jiff-static/1.1.1/download :: UNLICENSE
 https://crates.io/api/v1/crates/jiff-tzdb-platform/0.1.3/download :: UNLICENSE
 https://crates.io/api/v1/crates/jiff-tzdb-platform/1.0.0/download :: UNLICENSE
 https://crates.io/api/v1/crates/jiff-tzdb/0.1.9/download :: UNLICENSE
 https://crates.io/api/v1/crates/jiff-tzdb/1.0.0/download :: UNLICENSE
 https://crates.io/api/v1/crates/jiff/0.2.38/download :: UNLICENSE
-https://crates.io/api/v1/crates/jiff/1.0.3/download :: UNLICENSE
+https://crates.io/api/v1/crates/jiff/1.1.1/download :: UNLICENSE
 https://crates.io/api/v1/crates/memchr/2.8.3/download :: UNLICENSE
 https://crates.io/api/v1/crates/meval/0.2.0/download :: UNLICENSE
 https://crates.io/api/v1/crates/same-file/1.0.6/download :: UNLICENSE
@@ -2555,14 +2551,14 @@ byteorder@1.5.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant 
 globset@0.4.22 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 ignore@0.4.35 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-core@0.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff-core@1.0.2 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff-static@1.0.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff-core@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff-static@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb-platform@0.1.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb-platform@1.0.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb@0.1.9 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff-tzdb@1.0.0 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 jiff@0.2.38 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
-jiff@1.0.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
+jiff@1.1.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 memchr@2.8.3 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>, bluss
 same-file@1.0.6 (Unlicense/MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
 termcolor@1.4.1 (Unlicense OR MIT); authors declared by package: Andrew Gallant <jamslam@gmail.com>
@@ -2574,14 +2570,14 @@ https://crates.io/api/v1/crates/byteorder/1.5.0/download :: COPYING
 https://crates.io/api/v1/crates/globset/0.4.22/download :: COPYING
 https://crates.io/api/v1/crates/ignore/0.4.35/download :: COPYING
 https://crates.io/api/v1/crates/jiff-core/0.1.1/download :: COPYING
-https://crates.io/api/v1/crates/jiff-core/1.0.2/download :: COPYING
-https://crates.io/api/v1/crates/jiff-static/1.0.3/download :: COPYING
+https://crates.io/api/v1/crates/jiff-core/1.1.1/download :: COPYING
+https://crates.io/api/v1/crates/jiff-static/1.1.1/download :: COPYING
 https://crates.io/api/v1/crates/jiff-tzdb-platform/0.1.3/download :: COPYING
 https://crates.io/api/v1/crates/jiff-tzdb-platform/1.0.0/download :: COPYING
 https://crates.io/api/v1/crates/jiff-tzdb/0.1.9/download :: COPYING
 https://crates.io/api/v1/crates/jiff-tzdb/1.0.0/download :: COPYING
 https://crates.io/api/v1/crates/jiff/0.2.38/download :: COPYING
-https://crates.io/api/v1/crates/jiff/1.0.3/download :: COPYING
+https://crates.io/api/v1/crates/jiff/1.1.1/download :: COPYING
 https://crates.io/api/v1/crates/memchr/2.8.3/download :: COPYING
 https://crates.io/api/v1/crates/same-file/1.0.6/download :: COPYING
 https://crates.io/api/v1/crates/termcolor/1.4.1/download :: COPYING
@@ -2877,7 +2873,7 @@ evdev@0.12.2 (Apache-2.0 OR MIT); authors declared by package: Corey Richardson 
 indoc@2.0.8 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 inventory@0.3.25 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 itoa@1.0.18 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-libc@0.2.191 (MIT OR Apache-2.0)
+libc@0.2.192 (MIT OR Apache-2.0)
 litrs@1.0.1 (MIT OR Apache-2.0); authors declared by package: Lukas Kalbertodt <lukas.kalbertodt@gmail.com>
 mach2@0.6.0 (BSD-2-Clause OR MIT OR Apache-2.0)
 num_enum@0.7.6 (BSD-3-Clause OR MIT OR Apache-2.0); authors declared by package: Daniel Wagner-Hall <dawagner@gmail.com>, Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>, Vincent Esche <regexident@gmail.com>
@@ -2897,12 +2893,12 @@ ryu@1.0.23 (Apache-2.0 OR BSL-1.0); authors declared by package: David Tolnay <d
 semver@1.0.28 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 seq-macro@0.3.6 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 serde-saphyr@1.3.0 (MIT OR Apache-2.0)
-serde@1.0.229 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde@1.0.230 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 serde_bytes@0.11.19 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-serde_core@1.0.229 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
-serde_derive@1.0.229 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_core@1.0.230 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
+serde_derive@1.0.230 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
 serde_derive_internals@0.30.0 (MIT OR Apache-2.0); authors declared by package: Erick Tryzelaar <erick.tryzelaar@gmail.com>, David Tolnay <dtolnay@gmail.com>
-serde_json@1.0.154 (MIT OR Apache-2.0)
+serde_json@1.0.157 (MIT OR Apache-2.0)
 serde_path_to_error@0.1.20 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 serde_repr@0.1.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 serde_urlencoded@0.7.1 (MIT/Apache-2.0); authors declared by package: Anthony Ramine <n.oxyde@gmail.com>
@@ -2911,9 +2907,9 @@ syn@2.0.119 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtol
 syn@3.0.10 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 thin-vec@0.2.21 (MIT OR Apache-2.0); authors declared by package: Aria Beingessner <a.beingessner@gmail.com>
 thiserror-impl@1.0.69 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-thiserror-impl@2.0.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
+thiserror-impl@2.0.24 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 thiserror@1.0.69 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
-thiserror@2.0.21 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
+thiserror@2.0.24 (MIT OR Apache-2.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
 typed-path@0.13.0 (MIT OR Apache-2.0); authors declared by package: Chip Senkbeil <chip@senkbeil.org>
 unicode-id-start@1.5.0 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: David Tolnay <dtolnay@gmail.com>, Boshen <boshenc@gmail.com>
 unicode-ident@1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: David Tolnay <dtolnay@gmail.com>
@@ -2938,7 +2934,7 @@ https://crates.io/api/v1/crates/evdev/0.12.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/indoc/2.0.8/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/inventory/0.3.25/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/itoa/1.0.18/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/libc/0.2.191/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/libc/0.2.192/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/litrs/1.0.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/mach2/0.6.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/num_enum/0.7.6/download :: LICENSE-APACHE
@@ -2958,12 +2954,12 @@ https://crates.io/api/v1/crates/ryu/1.0.23/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/semver/1.0.28/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/seq-macro/0.3.6/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/serde-saphyr/1.3.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/serde/1.0.229/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/serde/1.0.230/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/serde_bytes/0.11.19/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/serde_core/1.0.229/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/serde_derive/1.0.229/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/serde_core/1.0.230/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/serde_derive/1.0.230/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/serde_derive_internals/0.30.0/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/serde_json/1.0.154/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/serde_json/1.0.157/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/serde_path_to_error/0.1.20/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/serde_repr/0.1.21/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/serde_urlencoded/0.7.1/download :: LICENSE-APACHE
@@ -2972,9 +2968,9 @@ https://crates.io/api/v1/crates/syn/2.0.119/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/syn/3.0.10/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/thin-vec/0.2.21/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/thiserror-impl/1.0.69/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/thiserror-impl/2.0.21/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/thiserror-impl/2.0.24/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/thiserror/1.0.69/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/thiserror/2.0.21/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/thiserror/2.0.24/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/typed-path/0.13.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-id-start/1.5.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/unicode-ident/1.0.27/download :: LICENSE-APACHE
@@ -3213,7 +3209,7 @@ linux-raw-sys@0.4.15 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); auth
 rustix-linux-procfs@0.1.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 rustix-openpty@0.2.0 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>
 rustix@0.38.44 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
-rustix@1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+rustix@1.1.7 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
 target-lexicon@0.13.5 (Apache-2.0 WITH LLVM-exception); authors declared by package: Dan Gohman <sunfish@mozilla.com>
 v8x@149.4.0-rc.4 (MIT OR Apache-2.0); authors declared by package: Divy Srivastava <me@littledivy.com>
 winx@0.36.4 (Apache-2.0 WITH LLVM-exception); authors declared by package: Jakub Konka <kubkon@jakubkonka.com>, Dan Gohman <dev@sunfishcode.online>
@@ -3231,7 +3227,7 @@ https://crates.io/api/v1/crates/linux-raw-sys/0.4.15/download :: LICENSE-Apache-
 https://crates.io/api/v1/crates/rustix-linux-procfs/0.1.1/download :: LICENSE-Apache-2.0_WITH_LLVM-exception
 https://crates.io/api/v1/crates/rustix-openpty/0.2.0/download :: LICENSE-Apache-2.0_WITH_LLVM-exception
 https://crates.io/api/v1/crates/rustix/0.38.44/download :: LICENSE-Apache-2.0_WITH_LLVM-exception
-https://crates.io/api/v1/crates/rustix/1.1.6/download :: LICENSE-Apache-2.0_WITH_LLVM-exception
+https://crates.io/api/v1/crates/rustix/1.1.7/download :: LICENSE-Apache-2.0_WITH_LLVM-exception
 https://crates.io/api/v1/crates/target-lexicon/0.13.5/download :: LICENSE
 https://crates.io/api/v1/crates/v8x/149.4.0-rc.4/download :: vendor/wamr/LICENSE
 https://crates.io/api/v1/crates/winx/0.36.4/download :: LICENSE
@@ -4045,7 +4041,7 @@ codepage@0.1.3 (Apache-2.0 OR MIT); authors declared by package: Henri Sivonen <
 codespan-reporting@0.13.1 (Apache-2.0); authors declared by package: Brendan Zabarauskas <bjzaba@yahoo.com.au>
 coset@0.4.2 (Apache-2.0); authors declared by package: David Drysdale <drysdale@google.com>, Paul Crowley <paulcrowley@google.com>
 crypto-primes@0.7.2 (Apache-2.0 OR MIT)
-ctutils@0.4.5 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+ctutils@0.4.9 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 doom-fish-utils@0.3.3 (MIT OR Apache-2.0); authors declared by package: Per Johansson <per@doom.fish>
 encoding_rs@0.8.35 ((Apache-2.0 OR MIT) AND BSD-3-Clause); authors declared by package: Henri Sivonen <hsivonen@hsivonen.fi>
 enum-assoc@1.4.2 (MIT OR Apache-2.0); authors declared by package: Griffin O'Neill <gsoneill1003@gmail.com>
@@ -4116,7 +4112,7 @@ https://crates.io/api/v1/crates/codepage/0.1.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/codespan-reporting/0.13.1/download :: LICENSE
 https://crates.io/api/v1/crates/coset/0.4.2/download :: LICENSE
 https://crates.io/api/v1/crates/crypto-primes/0.7.2/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/ctutils/0.4.5/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ctutils/0.4.9/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/doom-fish-utils/0.3.3/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/encoding_rs/0.8.35/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/escape-simd/0.1.1/download :: LICENSE-APACHE
@@ -6035,9 +6031,9 @@ SOFTWARE.
 
 ================================================================================
 
-asyncband@0.8.0 (Apache-2.0)
+asyncband@0.8.1 (Apache-2.0)
 
-https://crates.io/api/v1/crates/asyncband/0.8.0/download :: LICENSE
+https://crates.io/api/v1/crates/asyncband/0.8.1/download :: LICENSE
 
 Apache License
                            Version 2.0, January 2004
@@ -6315,25 +6311,21 @@ read guards use separate borrowed and owned types rather than changing a type
 parameter on the original read guard. All mapped guards use filter_map naming,
 and mutable mapped guards carry explicit invariance.
 
-Portions of the following files originated from Tokio 1.47.0's OnceCell. Each
-local path is followed by its upstream source path:
-
-  asyncband/src/once/once_cell/mod.rs
-    tokio/src/sync/once_cell.rs
-  asyncband/src/internal/value_cell.rs
-    tokio/src/sync/once_cell.rs
-
-The exact Tokio 1.47.0 source is:
+Portions of asyncband/src/once/once_cell/mod.rs originated from Tokio 1.47.0's
+OnceCell:
 
   https://github.com/tokio-rs/tokio/blob/3911cb8523f190142f61c64b66881c07c0d3e7be/tokio/src/sync/once_cell.rs
 
-Asyncband substantially changed this implementation. OnceCell uses a permit
-only to serialize initialization and does not close its semaphore when a value
-is published. It can remove a value and later initialize the cell again, and
-its set operation waits for an in-progress initializer instead of reporting a
-closed or initializing state. ValueCell factors storage out of OnceCell,
-contains no semaphore or closed-state invariant, supports mutation, removal,
-and reinitialization, and is shared by OnceCell and LazyCell.
+Asyncband substantially changed this implementation. OnceCell delegates value
+storage to Asyncband's own ValueCell and synchronization to Asyncband's own
+OnceState instead of a closed semaphore. It can remove a value and later
+initialize the cell again, and its set operation waits for an in-progress
+initializer instead of reporting a closed or initializing state.
+
+The standard ASF source header on asyncband/src/once/once_cell/mod.rs applies
+to the substantial modifications contributed to Apache Asyncband. It does not
+replace the Tokio copyright notice or MIT License applicable to the incorporated
+portions.
 
 Portions of the following files originated from Tokio 1.42.0's public and
 internal semaphore implementations:
@@ -6477,16 +6469,20 @@ The exact upstream revision is:
   https://github.com/fast/fastpool/tree/e4c65f1ed38395abc58d68eda8bd09925c13028e/fastpool
 
 Asyncband retains Fastpool's runtime-agnostic design and caller-side timeout
-composition. Fastpool is licensed under Apache-2.0, and its source carries the
-following copyright notice:
+composition, and substantially rewrote bounded.rs, state.rs, and unbounded.rs
+around shared PoolCore state, panic-safe in-place retention, inline semaphore
+capacity, best-effort replenishment, and non-Send factory closures. The
+standard ASF source headers on those files cover the substantial modifications
+contributed to Apache Asyncband; the incorporated Fastpool-derived portions
+remain under Apache-2.0 with the following upstream copyright notice:
 
   Copyright 2025 FastLabs Developers
 
 ================================================================================
 
-asyncband@0.8.0 (Apache-2.0)
+asyncband@0.8.1 (Apache-2.0)
 
-https://crates.io/api/v1/crates/asyncband/0.8.0/download :: NOTICE
+https://crates.io/api/v1/crates/asyncband/0.8.1/download :: NOTICE
 
 Apache Asyncband (Incubating)
 Copyright 2026 The Apache Software Foundation
@@ -7156,9 +7152,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-aws-lc-rs@1.19.0 (ISC AND (Apache-2.0 OR ISC)); authors declared by package: AWS-LibCrypto
+aws-lc-rs@1.20.0 (ISC AND (Apache-2.0 OR ISC)); authors declared by package: AWS-LibCrypto
 
-https://crates.io/api/v1/crates/aws-lc-rs/1.19.0/download :: LICENSE
+https://crates.io/api/v1/crates/aws-lc-rs/1.20.0/download :: LICENSE
 
 SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC)
 
@@ -7365,10 +7361,10 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ================================================================================
 
-aws-lc-sys@0.47.0 (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)); authors declared by package: AWS-LC
+aws-lc-sys@0.48.0 (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)); authors declared by package: AWS-LC
 
-https://crates.io/api/v1/crates/aws-lc-sys/0.47.0/download :: LICENSE
-https://crates.io/api/v1/crates/aws-lc-sys/0.47.0/download :: aws-lc/LICENSE
+https://crates.io/api/v1/crates/aws-lc-sys/0.48.0/download :: LICENSE
+https://crates.io/api/v1/crates/aws-lc-sys/0.48.0/download :: aws-lc/LICENSE
 
 AWS Libcrypto (AWS-LC)
 
@@ -7689,9 +7685,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 
-aws-lc-sys@0.47.0 (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)); authors declared by package: AWS-LC
+aws-lc-sys@0.48.0 (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)); authors declared by package: AWS-LC
 
-https://crates.io/api/v1/crates/aws-lc-sys/0.47.0/download :: aws-lc/third_party/fiat/LICENSE
+https://crates.io/api/v1/crates/aws-lc-sys/0.48.0/download :: aws-lc/third_party/fiat/LICENSE
 
 The MIT License (MIT)
 
@@ -10452,30 +10448,30 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-cc@1.11.3 (MIT OR Apache-2.0)
+cc@1.15.0 (MIT OR Apache-2.0)
 cfg-if@1.0.5 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 cmake@0.1.58 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 filetime@0.2.29 (MIT/Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
-find-msvc-tools@0.1.15 (MIT OR Apache-2.0)
+find-msvc-tools@0.1.18 (MIT OR Apache-2.0)
 jobserver@0.1.35 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 miow@0.6.1 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 openssl-probe@0.2.1 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
 openssl-sys@0.9.117 (MIT); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Steven Fackler <sfackler@gmail.com>
 pkg-config@0.3.34 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
-socket2@0.6.5 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
+socket2@0.6.7 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>
 stacker@0.1.25 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>, Simonas Kazlauskas <stacker@kazlauskas.me>
 
-https://crates.io/api/v1/crates/cc/1.11.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/cc/1.15.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/cfg-if/1.0.5/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/cmake/0.1.58/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/filetime/0.2.29/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/find-msvc-tools/0.1.15/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/find-msvc-tools/0.1.18/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/jobserver/0.1.35/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/miow/0.6.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/openssl-probe/0.2.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/openssl-sys/0.9.117/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/pkg-config/0.3.34/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/socket2/0.6.5/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/socket2/0.6.7/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/stacker/0.1.25/download :: LICENSE-MIT
 
 Copyright (c) 2014 Alex Crichton
@@ -11197,9 +11193,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-clipboard-rs@0.3.5 (MIT); authors declared by package: ChurchTao <swkzymlyy@gmail.com>
+clipboard-rs@0.3.6 (MIT); authors declared by package: ChurchTao <swkzymlyy@gmail.com>
 
-https://crates.io/api/v1/crates/clipboard-rs/0.3.5/download :: LICENSE
+https://crates.io/api/v1/crates/clipboard-rs/0.3.6/download :: LICENSE
 
 MIT License
 
@@ -11225,7 +11221,7 @@ SOFTWARE.
 
 ================================================================================
 
-clipboard-win@5.4.3 (BSL-1.0); authors declared by package: Douman <douman@gmx.se>
+clipboard-win@5.5.1 (BSL-1.0); authors declared by package: Douman <douman@gmx.se>
 dragonbox_ecma@0.1.12 (Apache-2.0 WITH LLVM-exception OR BSL-1.0); authors declared by package: David Tolnay <dtolnay@gmail.com>, magic-akari <akari.ccino@gmail.com>
 error-code@3.4.0 (BSL-1.0); authors declared by package: Douman <douman@gmx.se>
 ryu-js@1.0.4 (Apache-2.0 OR BSL-1.0); authors declared by package: David Tolnay <dtolnay@gmail.com>, boa-dev
@@ -11241,7 +11237,7 @@ https://crates.io/api/v1/crates/ryu/1.0.23/download :: LICENSE-BOOST
 https://crates.io/api/v1/crates/whoami/2.1.3/download :: LICENSE_BOOST
 https://crates.io/api/v1/crates/windows-win/3.0.0/download :: LICENSE
 https://crates.io/api/v1/crates/xxhash-rust/0.8.19/download :: LICENSE
-https://raw.githubusercontent.com/DoumanAsh/clipboard-win/ed27008ae5d1f10cfbb266de039f0fb35fd05a56/LICENSE
+https://raw.githubusercontent.com/DoumanAsh/clipboard-win/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE
 
 Boost Software License - Version 1.0 - August 17th, 2003
 
@@ -12041,7 +12037,6 @@ SOFTWARE.
 
 core-foundation-sys@0.8.7 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 core-foundation@0.10.1 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
-core-foundation@0.9.4 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 core-graphics-types@0.2.0 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 core-graphics@0.24.0 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
 euclid@0.22.14 (MIT OR Apache-2.0); authors declared by package: The Servo Project Developers
@@ -12052,7 +12047,6 @@ string_cache_codegen@0.5.4 (MIT OR Apache-2.0); authors declared by package: The
 
 https://crates.io/api/v1/crates/core-foundation-sys/0.8.7/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/core-foundation/0.10.1/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/core-foundation/0.9.4/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/core-graphics-types/0.2.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/core-graphics/0.24.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/euclid/0.22.14/download :: LICENSE-MIT
@@ -13699,11 +13693,11 @@ SOFTWARE.
 
 ================================================================================
 
-crypto-bigint@0.7.8 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+crypto-bigint@0.7.12 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 sec1@0.8.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 spki@0.8.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/crypto-bigint/0.7.8/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/crypto-bigint/0.7.12/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/sec1/0.8.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/spki/0.8.1/download :: LICENSE-MIT
 
@@ -14235,9 +14229,9 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ================================================================================
 
-ctutils@0.4.5 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+ctutils@0.4.9 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/ctutils/0.4.5/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/ctutils/0.4.9/download :: LICENSE-MIT
 
 Copyright (c) 2025-2026 The RustCrypto Project Developers
 
@@ -14740,12 +14734,13 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 ================================================================================
 
-curve25519-dalek@5.0.0 (BSD-3-Clause); authors declared by package: Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
+curve25519-dalek@5.1.0 (BSD-3-Clause); authors declared by package: Isis Lovecruft <isis@patternsinthevoid.net>, Henry de Valence <hdevalence@hdevalence.ca>
 
-https://crates.io/api/v1/crates/curve25519-dalek/5.0.0/download :: LICENSE
+https://crates.io/api/v1/crates/curve25519-dalek/5.1.0/download :: LICENSE
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -16712,11 +16707,11 @@ SOFTWARE.
 
 ================================================================================
 
-ecdsa@0.17.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+ecdsa@0.17.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 ed25519@3.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 rfc6979@0.6.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/ecdsa/0.17.0/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/ecdsa/0.17.1/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/ed25519/3.0.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rfc6979/0.6.0/download :: LICENSE-APACHE
 
@@ -16924,12 +16919,12 @@ limitations under the License.
 
 ================================================================================
 
-ecdsa@0.17.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+ecdsa@0.17.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 ed25519@3.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 rfc6979@0.6.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 signature@3.0.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/ecdsa/0.17.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/ecdsa/0.17.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/ed25519/3.0.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rfc6979/0.6.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/signature/3.0.0/download :: LICENSE-MIT
@@ -17041,13 +17036,13 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-elliptic-curve@0.14.2 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+elliptic-curve@0.14.3 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 p256@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
-p521@0.14.0 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
+p521@0.14.1 (Apache-2.0 OR MIT); authors declared by package: RustCrypto Developers
 
-https://crates.io/api/v1/crates/elliptic-curve/0.14.2/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/elliptic-curve/0.14.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/p256/0.14.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/p521/0.14.0/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/p521/0.14.1/download :: LICENSE-MIT
 
 Copyright (c) 2020-2026 RustCrypto Developers
 
@@ -18178,7 +18173,7 @@ normpath@1.5.2 (MIT OR Apache-2.0); authors declared by package: dylni
 num-conv@0.2.2 (MIT OR Apache-2.0); authors declared by package: Jacob Pratt <jacob@jhpratt.dev>
 pdfjs-dist@6.5.438 (Apache-2.0)
 pin-project-internal@1.1.13 (Apache-2.0 OR MIT)
-pin-project-lite@0.2.17 (Apache-2.0 OR MIT)
+pin-project-lite@0.2.19 (Apache-2.0 OR MIT)
 pin-project@1.1.13 (Apache-2.0 OR MIT)
 portable-atomic@1.15.0 (Apache-2.0 OR MIT)
 range-alloc@0.1.5 (MIT OR Apache-2.0); authors declared by package: the gfx-rs Developers
@@ -18263,7 +18258,7 @@ https://crates.io/api/v1/crates/naga/30.0.2/download :: LICENSE.APACHE
 https://crates.io/api/v1/crates/normpath/1.5.2/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/num-conv/0.2.2/download :: LICENSE-Apache
 https://crates.io/api/v1/crates/pin-project-internal/1.1.13/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/pin-project-lite/0.2.17/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/pin-project-lite/0.2.19/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/pin-project/1.1.13/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/portable-atomic/1.15.0/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/range-alloc/0.1.5/download :: LICENSE.APACHE
@@ -19136,7 +19131,7 @@ unicode-bidi@0.3.18 (MIT OR Apache-2.0); authors declared by package: The Servo 
 unicode-id@0.3.7 (MIT OR Apache-2.0); authors declared by package: Boshen <boshenc@gmail.com>, erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-normalization@0.1.26 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-properties@0.1.3 (MIT/Apache-2.0); authors declared by package: Charles Lew <crlf0710@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
-unicode-segmentation@1.13.3 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
+unicode-segmentation@1.14.0 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-width@0.2.3 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-xid@0.2.6 (MIT OR Apache-2.0); authors declared by package: erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 
@@ -19146,7 +19141,7 @@ https://crates.io/api/v1/crates/unicode-bidi/0.3.18/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-id/0.3.7/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-normalization/0.1.26/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-properties/0.1.3/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/unicode-segmentation/1.13.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-width/0.2.3/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/unicode-xid/0.2.6/download :: LICENSE-MIT
 
@@ -19175,34 +19170,6 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-
-================================================================================
-
-fs_extra@1.3.0 (MIT); authors declared by package: Denis Kurilenko <webdesus@gmail.com>
-
-https://crates.io/api/v1/crates/fs_extra/1.3.0/download :: LICENSE
-
-MIT License
-
-Copyright (c) 2017 Denis Kurilenko
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 
 ================================================================================
 
@@ -20908,9 +20875,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-h2@0.4.20 (MIT); authors declared by package: Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
+h2@0.4.21 (MIT); authors declared by package: Carl Lerche <me@carllerche.com>, Sean McArthur <sean@seanmonstar.com>
 
-https://crates.io/api/v1/crates/h2/0.4.20/download :: LICENSE
+https://crates.io/api/v1/crates/h2/0.4.21/download :: LICENSE
 
 Copyright (c) 2017 h2 authors
 
@@ -21842,11 +21809,11 @@ THE SOFTWARE.
 
 hyper-rustls@0.27.10 (Apache-2.0 OR ISC OR MIT)
 rustls-native-certs@0.8.5 (Apache-2.0 OR ISC OR MIT)
-rustls@0.23.46 (Apache-2.0 OR ISC OR MIT)
+rustls@0.23.49 (Apache-2.0 OR ISC OR MIT)
 
 https://crates.io/api/v1/crates/hyper-rustls/0.27.10/download :: LICENSE-ISC
 https://crates.io/api/v1/crates/rustls-native-certs/0.8.5/download :: LICENSE-ISC
-https://crates.io/api/v1/crates/rustls/0.23.46/download :: LICENSE-ISC
+https://crates.io/api/v1/crates/rustls/0.23.49/download :: LICENSE-ISC
 
 ISC License (ISC)
 Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>
@@ -21868,11 +21835,11 @@ THIS SOFTWARE.
 
 hyper-rustls@0.27.10 (Apache-2.0 OR ISC OR MIT)
 rustls-native-certs@0.8.5 (Apache-2.0 OR ISC OR MIT)
-rustls@0.23.46 (Apache-2.0 OR ISC OR MIT)
+rustls@0.23.49 (Apache-2.0 OR ISC OR MIT)
 
 https://crates.io/api/v1/crates/hyper-rustls/0.27.10/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rustls-native-certs/0.8.5/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/rustls/0.23.46/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/rustls/0.23.49/download :: LICENSE-MIT
 
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -21902,9 +21869,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-hyper-util@0.1.21 (MIT); authors declared by package: Sean McArthur <sean@seanmonstar.com>
+hyper-util@0.1.22 (MIT); authors declared by package: Sean McArthur <sean@seanmonstar.com>
 
-https://crates.io/api/v1/crates/hyper-util/0.1.21/download :: LICENSE
+https://crates.io/api/v1/crates/hyper-util/0.1.22/download :: LICENSE
 
 Copyright (c) 2023-2025 Sean McArthur
 
@@ -21928,10 +21895,10 @@ THE SOFTWARE.
 
 ================================================================================
 
-hyper@1.13.0 (MIT); authors declared by package: Sean McArthur <sean@seanmonstar.com>
+hyper@1.13.1 (MIT); authors declared by package: Sean McArthur <sean@seanmonstar.com>
 unicase@2.10.0 (MIT OR Apache-2.0); authors declared by package: Sean McArthur <sean@seanmonstar.com>
 
-https://crates.io/api/v1/crates/hyper/1.13.0/download :: LICENSE
+https://crates.io/api/v1/crates/hyper/1.13.1/download :: LICENSE
 https://crates.io/api/v1/crates/unicase/2.10.0/download :: LICENSE-MIT
 
 Copyright (c) 2014-2026 Sean McArthur
@@ -24668,9 +24635,9 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-libc@0.2.191 (MIT OR Apache-2.0)
+libc@0.2.192 (MIT OR Apache-2.0)
 
-https://crates.io/api/v1/crates/libc/0.2.191/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/libc/0.2.192/download :: LICENSE-MIT
 
 Copyright (c) The Rust Project Developers
 
@@ -25997,11 +25964,11 @@ DEALINGS IN THE SOFTWARE.
 
 md-5@0.11.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 sha1@0.11.0 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
-sha2@0.11.2 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
+sha2@0.11.3 (MIT OR Apache-2.0); authors declared by package: RustCrypto Developers
 
 https://crates.io/api/v1/crates/md-5/0.11.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/sha1/0.11.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/sha2/0.11.2/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/sha2/0.11.3/download :: LICENSE-MIT
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -26679,9 +26646,9 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 ================================================================================
 
-mio@1.2.4 (MIT); authors declared by package: Carl Lerche <me@carllerche.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>, Tokio Contributors <team@tokio.rs>
+mio@1.2.6 (MIT); authors declared by package: Carl Lerche <me@carllerche.com>, Thomas de Zeeuw <thomasdezeeuw@gmail.com>, Tokio Contributors <team@tokio.rs>
 
-https://crates.io/api/v1/crates/mio/1.2.4/download :: LICENSE
+https://crates.io/api/v1/crates/mio/1.2.6/download :: LICENSE
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -27280,21 +27247,20 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ================================================================================
 
 msvc_spectre_libs@0.1.3 (MIT OR Apache-2.0)
-mxc-sdk@1.1.0 (MIT)
+mxc-sdk@1.3.0 (MIT)
 windows-collections@0.2.0 (MIT OR Apache-2.0)
 windows-collections@0.3.2 (MIT OR Apache-2.0)
 windows-core@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-core@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.61.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.62.2 (MIT OR Apache-2.0)
 windows-future@0.2.1 (MIT OR Apache-2.0)
 windows-future@0.3.2 (MIT OR Apache-2.0)
 windows-implement@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-implement@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-implement@0.60.2 (MIT OR Apache-2.0)
 windows-interface@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-interface@0.59.3 (MIT OR Apache-2.0)
 windows-link@0.1.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
+windows-link@0.101.0 (MIT OR Apache-2.0)
 windows-link@0.2.1 (MIT OR Apache-2.0)
 windows-numerics@0.2.0 (MIT OR Apache-2.0)
 windows-numerics@0.3.1 (MIT OR Apache-2.0)
@@ -27303,37 +27269,33 @@ windows-result@0.2.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.3.4 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.4.1 (MIT OR Apache-2.0)
 windows-strings@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-strings@0.3.1 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.4.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.5.1 (MIT OR Apache-2.0)
+windows-sys@0.101.0 (MIT OR Apache-2.0)
 windows-sys@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-sys@0.61.2 (MIT OR Apache-2.0)
 windows-targets@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-targets@0.53.5 (MIT OR Apache-2.0)
 windows-threading@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.2.1 (MIT OR Apache-2.0)
 windows@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.61.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.62.2 (MIT OR Apache-2.0)
 windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows_x86_64_msvc@0.53.1 (MIT OR Apache-2.0)
 
 https://crates.io/api/v1/crates/msvc_spectre_libs/0.1.3/download :: LICENSE
 https://crates.io/api/v1/crates/windows-collections/0.2.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-collections/0.3.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-core/0.58.0/download :: license-mit
-https://crates.io/api/v1/crates/windows-core/0.59.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-core/0.61.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-core/0.62.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-future/0.2.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-future/0.3.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-implement/0.58.0/download :: license-mit
-https://crates.io/api/v1/crates/windows-implement/0.59.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-implement/0.60.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-interface/0.58.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-interface/0.59.3/download :: license-mit
 https://crates.io/api/v1/crates/windows-link/0.1.3/download :: license-mit
+https://crates.io/api/v1/crates/windows-link/0.101.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-link/0.2.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-numerics/0.2.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-numerics/0.3.1/download :: license-mit
@@ -27342,22 +27304,19 @@ https://crates.io/api/v1/crates/windows-result/0.2.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-result/0.3.4/download :: license-mit
 https://crates.io/api/v1/crates/windows-result/0.4.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.1.0/download :: license-mit
-https://crates.io/api/v1/crates/windows-strings/0.3.1/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.4.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-strings/0.5.1/download :: license-mit
+https://crates.io/api/v1/crates/windows-sys/0.101.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-sys/0.59.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-sys/0.61.2/download :: license-mit
 https://crates.io/api/v1/crates/windows-targets/0.52.6/download :: license-mit
-https://crates.io/api/v1/crates/windows-targets/0.53.5/download :: license-mit
 https://crates.io/api/v1/crates/windows-threading/0.1.0/download :: license-mit
 https://crates.io/api/v1/crates/windows-threading/0.2.1/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.58.0/download :: license-mit
-https://crates.io/api/v1/crates/windows/0.59.0/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.61.3/download :: license-mit
 https://crates.io/api/v1/crates/windows/0.62.2/download :: license-mit
 https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download :: license-mit
-https://crates.io/api/v1/crates/windows_x86_64_msvc/0.53.1/download :: license-mit
-https://raw.githubusercontent.com/microsoft/mxc/6a89e69c72104bdf83b1f682a2f576b529b8bd65/LICENSE.md
+https://raw.githubusercontent.com/microsoft/mxc/6ed7dd96129b1acce9abcf612a353e5ef93cf20c/LICENSE.md
 
 MIT License
 
@@ -29277,9 +29236,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-notify@9.0.0 (CC0-1.0); authors declared by package: Félix Saparelli <me@passcod.name>, Daniel Faust <hessijames@gmail.com>, Aron Heinecke <Ox0p54r36@t-online.de>
+notify@9.0.1 (CC0-1.0); authors declared by package: Félix Saparelli <me@passcod.name>, Daniel Faust <hessijames@gmail.com>, Aron Heinecke <Ox0p54r36@t-online.de>
 
-https://crates.io/api/v1/crates/notify/9.0.0/download :: LICENSE-CC0
+https://crates.io/api/v1/crates/notify/9.0.1/download :: LICENSE-CC0
 
 Creative Commons CC0 1.0 Universal
 
@@ -39648,16 +39607,35 @@ SOFTWARE.
 
 ================================================================================
 
-rand@0.10.3 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand@0.8.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand@0.10.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+
+https://crates.io/api/v1/crates/rand/0.10.5/download :: COPYRIGHT
+
+Copyrights in the Rand project are retained by their contributors. No
+copyright assignment is required to contribute to the Rand project.
+
+For full authorship information, see the version control history.
+
+Except as otherwise noted (below and/or in individual files), Rand is
+licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
+<https://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT> or <https://opensource.org/license/mit>, at your option.
+
+The Rand project includes code from the Rust project
+published under these same licenses.
+
+================================================================================
+
+rand@0.10.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand@0.8.8 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
 rand@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
 rand_chacha@0.3.1 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
 rand_chacha@0.9.0 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
 rand_core@0.6.4 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
 rand_core@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
 
-https://crates.io/api/v1/crates/rand/0.10.3/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/rand/0.8.5/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/rand/0.10.5/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/rand/0.8.8/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rand/0.9.5/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rand_chacha/0.3.1/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/rand_chacha/0.9.0/download :: LICENSE-MIT
@@ -39693,48 +39671,13 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-rand@0.10.3 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand@0.8.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand_chacha@0.3.1 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
-rand_chacha@0.9.0 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
-rand_core@0.6.4 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand_core@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand_pcg@0.10.2 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
-rand_xoshiro@0.8.1 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
-
-https://crates.io/api/v1/crates/rand/0.10.3/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand/0.8.5/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand/0.9.5/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand_chacha/0.3.1/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand_chacha/0.9.0/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand_core/0.6.4/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand_core/0.9.5/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand_pcg/0.10.2/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rand_xoshiro/0.8.1/download :: COPYRIGHT
-
-Copyrights in the Rand project are retained by their contributors. No
-copyright assignment is required to contribute to the Rand project.
-
-For full authorship information, see the version control history.
-
-Except as otherwise noted (below and/or in individual files), Rand is
-licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
-<http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-<LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
-
-The Rand project includes code from the Rust project
-published under these same licenses.
-
-================================================================================
-
-rand@0.10.3 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
-rand@0.8.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand@0.10.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand@0.8.8 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
 rand@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
 rand_chacha@0.9.0 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
 
-https://crates.io/api/v1/crates/rand/0.10.3/download :: LICENSE-APACHE
-https://crates.io/api/v1/crates/rand/0.8.5/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/rand/0.10.5/download :: LICENSE-APACHE
+https://crates.io/api/v1/crates/rand/0.8.8/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rand/0.9.5/download :: LICENSE-APACHE
 https://crates.io/api/v1/crates/rand_chacha/0.9.0/download :: LICENSE-APACHE
 
@@ -39914,6 +39857,39 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
    of your accepting any such warranty or additional liability.
 
 END OF TERMS AND CONDITIONS
+
+================================================================================
+
+rand@0.8.8 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand_chacha@0.3.1 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
+rand_chacha@0.9.0 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
+rand_core@0.6.4 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand_core@0.9.5 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers, The Rust Project Developers
+rand_pcg@0.10.2 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
+rand_xoshiro@0.8.1 (MIT OR Apache-2.0); authors declared by package: The Rand Project Developers
+
+https://crates.io/api/v1/crates/rand/0.8.8/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand/0.9.5/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand_chacha/0.3.1/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand_chacha/0.9.0/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand_core/0.6.4/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand_core/0.9.5/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand_pcg/0.10.2/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rand_xoshiro/0.8.1/download :: COPYRIGHT
+
+Copyrights in the Rand project are retained by their contributors. No
+copyright assignment is required to contribute to the Rand project.
+
+For full authorship information, see the version control history.
+
+Except as otherwise noted (below and/or in individual files), Rand is
+licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
+<http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+<LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
+
+The Rand project includes code from the Rust project
+published under these same licenses.
 
 ================================================================================
 
@@ -40514,9 +40490,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-rcgen@0.14.10 (MIT OR Apache-2.0)
+rcgen@0.14.12 (MIT OR Apache-2.0)
 
-https://crates.io/api/v1/crates/rcgen/0.14.10/download :: LICENSE
+https://crates.io/api/v1/crates/rcgen/0.14.12/download :: LICENSE
 
 Copyright (c) 2019-2026 est31 <MTest31@outlook.com> and contributors
 
@@ -43111,10 +43087,10 @@ at your option.
 ================================================================================
 
 rustix@0.38.44 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
-rustix@1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
+rustix@1.1.7 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT); authors declared by package: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
 
 https://crates.io/api/v1/crates/rustix/0.38.44/download :: COPYRIGHT
-https://crates.io/api/v1/crates/rustix/1.1.6/download :: COPYRIGHT
+https://crates.io/api/v1/crates/rustix/1.1.7/download :: COPYRIGHT
 
 Short version for non-lawyers:
 
@@ -44126,10 +44102,10 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 ================================================================================
 
 self_cell@1.3.0 (Apache-2.0 OR GPL-2.0-only); authors declared by package: Lukas Bergdoll <lukas.bergdoll@gmail.com>
-zstd-sys@2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-sys@2.2.1+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
 
 https://crates.io/api/v1/crates/self_cell/1.3.0/download :: LICENSE-GPLv2
-https://crates.io/api/v1/crates/zstd-sys/2.2.0+zstd.1.6.0/download :: zstd/COPYING
+https://crates.io/api/v1/crates/zstd-sys/2.2.1+zstd.1.6.0/download :: zstd/COPYING
 
 GNU GENERAL PUBLIC LICENSE
                        Version 2, June 1991
@@ -45132,12 +45108,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 spin@0.10.1 (MIT); authors declared by package: Mathijs van de Nes <git@mathijs.vd-nes.nl>, John Ericson <git@JohnEricson.me>, Joshua Barretto <joshua.s.barretto@gmail.com>
 spin@0.9.9 (MIT); authors declared by package: Mathijs van de Nes <git@mathijs.vd-nes.nl>, John Ericson <git@JohnEricson.me>, Joshua Barretto <joshua.s.barretto@gmail.com>
 tracing-core@0.1.36 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
-zip@9.8.2 (MIT); authors declared by package: Mathijs van de Nes <git@mathijs.vd-nes.nl>, Marli Frost <marli@frost.red>, Ryan Levick <ryan.levick@gmail.com>, Chris Hennick <hennickc@amazon.com>
+zip@9.10.1 (MIT); authors declared by package: Mathijs van de Nes <git@mathijs.vd-nes.nl>, Marli Frost <marli@frost.red>, Ryan Levick <ryan.levick@gmail.com>, Chris Hennick <hennickc@amazon.com>
 
 https://crates.io/api/v1/crates/spin/0.10.1/download :: LICENSE
 https://crates.io/api/v1/crates/spin/0.9.9/download :: LICENSE
 https://crates.io/api/v1/crates/tracing-core/0.1.36/download :: src/spin/LICENSE
-https://crates.io/api/v1/crates/zip/9.8.2/download :: LICENSE
+https://crates.io/api/v1/crates/zip/9.10.1/download :: LICENSE
 
 The MIT License (MIT)
 
@@ -46078,11 +46054,9 @@ SOFTWARE.
 ================================================================================
 
 system-configuration-sys@0.6.0 (MIT OR Apache-2.0); authors declared by package: Mullvad VPN
-system-configuration@0.7.0 (MIT OR Apache-2.0); authors declared by package: Mullvad VPN
 system-configuration@0.8.0 (MIT OR Apache-2.0); authors declared by package: Mullvad VPN
 
 https://crates.io/api/v1/crates/system-configuration-sys/0.6.0/download :: LICENSE-MIT
-https://crates.io/api/v1/crates/system-configuration/0.7.0/download :: LICENSE-MIT
 https://crates.io/api/v1/crates/system-configuration/0.8.0/download :: LICENSE-MIT
 
 Copyright (c) 2024 Mullvad VPN AB
@@ -46170,9 +46144,9 @@ SOFTWARE.
 
 ================================================================================
 
-tar@0.4.46 (MIT OR Apache-2.0); authors declared by package: Alex Crichton <alex@alexcrichton.com>
+tar@0.4.47 (MIT OR Apache-2.0)
 
-https://crates.io/api/v1/crates/tar/0.4.46/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/tar/0.4.47/download :: LICENSE-MIT
 
 Copyright (c) The tar-rs Project Contributors
 
@@ -46720,20 +46694,20 @@ SOFTWARE.
 ================================================================================
 
 tokio-native-tls@0.3.1 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
-tracing-attributes@0.1.31 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>, Eliza Weisman <eliza@buoyant.io>, David Barsky <dbarsky@amazon.com>
+tracing-attributes@0.1.32 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>, Eliza Weisman <eliza@buoyant.io>, David Barsky <dbarsky@amazon.com>
 tracing-core@0.1.36 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
 tracing-log@0.2.0 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
 tracing-serde@0.2.0 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
-tracing-subscriber@0.3.23 (MIT); authors declared by package: Eliza Weisman <eliza@buoyant.io>, David Barsky <me@davidbarsky.com>, Tokio Contributors <team@tokio.rs>
-tracing@0.1.44 (MIT); authors declared by package: Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
+tracing-subscriber@0.3.24 (MIT); authors declared by package: Eliza Weisman <eliza@buoyant.io>, David Barsky <me@davidbarsky.com>, Tokio Contributors <team@tokio.rs>
+tracing@0.1.45 (MIT); authors declared by package: Eliza Weisman <eliza@buoyant.io>, Tokio Contributors <team@tokio.rs>
 
 https://crates.io/api/v1/crates/tokio-native-tls/0.3.1/download :: LICENSE
-https://crates.io/api/v1/crates/tracing-attributes/0.1.31/download :: LICENSE
+https://crates.io/api/v1/crates/tracing-attributes/0.1.32/download :: LICENSE
 https://crates.io/api/v1/crates/tracing-core/0.1.36/download :: LICENSE
 https://crates.io/api/v1/crates/tracing-log/0.2.0/download :: LICENSE
 https://crates.io/api/v1/crates/tracing-serde/0.2.0/download :: LICENSE
-https://crates.io/api/v1/crates/tracing-subscriber/0.3.23/download :: LICENSE
-https://crates.io/api/v1/crates/tracing/0.1.44/download :: LICENSE
+https://crates.io/api/v1/crates/tracing-subscriber/0.3.24/download :: LICENSE
+https://crates.io/api/v1/crates/tracing/0.1.45/download :: LICENSE
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -47033,11 +47007,11 @@ SOFTWARE.
 
 tokio-stream@0.1.19 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
 tokio-util@0.7.20 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
-tokio@1.54.1 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
+tokio@1.55.0 (MIT); authors declared by package: Tokio Contributors <team@tokio.rs>
 
 https://crates.io/api/v1/crates/tokio-stream/0.1.19/download :: LICENSE
 https://crates.io/api/v1/crates/tokio-util/0.7.20/download :: LICENSE
-https://crates.io/api/v1/crates/tokio/1.54.1/download :: LICENSE
+https://crates.io/api/v1/crates/tokio/1.55.0/download :: LICENSE
 
 MIT License
 
@@ -47094,9 +47068,9 @@ THE SOFTWARE.
 
 ================================================================================
 
-tokio-websockets@0.13.3 (MIT)
+tokio-websockets@0.13.4 (MIT)
 
-https://crates.io/api/v1/crates/tokio-websockets/0.13.3/download :: LICENSE
+https://crates.io/api/v1/crates/tokio-websockets/0.13.4/download :: LICENSE
 
 Copyright (c) 2021 Jens Reidel
 
@@ -47938,7 +47912,7 @@ authorization of the copyright holder.
 unicode-id@0.3.7 (MIT OR Apache-2.0); authors declared by package: Boshen <boshenc@gmail.com>, erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-normalization@0.1.26 ((MIT OR Apache-2.0) AND Unicode-3.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-properties@0.1.3 (MIT/Apache-2.0); authors declared by package: Charles Lew <crlf0710@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
-unicode-segmentation@1.13.3 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
+unicode-segmentation@1.14.0 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-truncate@2.0.1 (MIT OR Apache-2.0); authors declared by package: Aetf <aetf@unlimitedcodeworks.xyz>
 unicode-width@0.2.3 (MIT OR Apache-2.0); authors declared by package: kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
 unicode-xid@0.2.6 (MIT OR Apache-2.0); authors declared by package: erick.tryzelaar <erick.tryzelaar@gmail.com>, kwantam <kwantam@gmail.com>, Manish Goregaokar <manishsmail@gmail.com>
@@ -47946,7 +47920,7 @@ unicode-xid@0.2.6 (MIT OR Apache-2.0); authors declared by package: erick.tryzel
 https://crates.io/api/v1/crates/unicode-id/0.3.7/download :: COPYRIGHT
 https://crates.io/api/v1/crates/unicode-normalization/0.1.26/download :: COPYRIGHT
 https://crates.io/api/v1/crates/unicode-properties/0.1.3/download :: COPYRIGHT
-https://crates.io/api/v1/crates/unicode-segmentation/1.13.3/download :: COPYRIGHT
+https://crates.io/api/v1/crates/unicode-segmentation/1.14.0/download :: COPYRIGHT
 https://crates.io/api/v1/crates/unicode-truncate/2.0.1/download :: COPYRIGHT
 https://crates.io/api/v1/crates/unicode-width/0.2.3/download :: COPYRIGHT
 https://crates.io/api/v1/crates/unicode-xid/0.2.6/download :: COPYRIGHT
@@ -48498,9 +48472,9 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
-uuid@1.29.3 (Apache-2.0 OR MIT)
+uuid@1.30.0 (Apache-2.0 OR MIT)
 
-https://crates.io/api/v1/crates/uuid/1.29.3/download :: LICENSE-MIT
+https://crates.io/api/v1/crates/uuid/1.30.0/download :: LICENSE-MIT
 
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
@@ -51423,10 +51397,10 @@ SOFTWARE.
 ================================================================================
 
 which@6.0.3 (MIT); authors declared by package: Harry Fei <tiziyuanfang@gmail.com>
-which@8.0.6 (MIT); authors declared by package: Harry Fei <tiziyuanfang@gmail.com>, Jacob Kiesel <jake@bitcrafters.co>
+which@8.0.7 (MIT); authors declared by package: Harry Fei <tiziyuanfang@gmail.com>, Jacob Kiesel <jake@bitcrafters.co>
 
 https://crates.io/api/v1/crates/which/6.0.3/download :: LICENSE.txt
-https://crates.io/api/v1/crates/which/8.0.6/download :: LICENSE.txt
+https://crates.io/api/v1/crates/which/8.0.7/download :: LICENSE.txt
 
 Copyright (c) 2015 fangyuanziti
 
@@ -51739,17 +51713,16 @@ SOFTWARE.
 windows-collections@0.2.0 (MIT OR Apache-2.0)
 windows-collections@0.3.2 (MIT OR Apache-2.0)
 windows-core@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-core@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.61.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-core@0.62.2 (MIT OR Apache-2.0)
 windows-future@0.2.1 (MIT OR Apache-2.0)
 windows-future@0.3.2 (MIT OR Apache-2.0)
 windows-implement@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-implement@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-implement@0.60.2 (MIT OR Apache-2.0)
 windows-interface@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-interface@0.59.3 (MIT OR Apache-2.0)
 windows-link@0.1.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
+windows-link@0.101.0 (MIT OR Apache-2.0)
 windows-link@0.2.1 (MIT OR Apache-2.0)
 windows-numerics@0.2.0 (MIT OR Apache-2.0)
 windows-numerics@0.3.1 (MIT OR Apache-2.0)
@@ -51758,36 +51731,32 @@ windows-result@0.2.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.3.4 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-result@0.4.1 (MIT OR Apache-2.0)
 windows-strings@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-strings@0.3.1 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.4.2 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-strings@0.5.1 (MIT OR Apache-2.0)
+windows-sys@0.101.0 (MIT OR Apache-2.0)
 windows-sys@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-sys@0.61.2 (MIT OR Apache-2.0)
 windows-targets@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows-targets@0.53.5 (MIT OR Apache-2.0)
 windows-threading@0.1.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows-threading@0.2.1 (MIT OR Apache-2.0)
 windows@0.58.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows@0.59.0 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.61.3 (MIT OR Apache-2.0); authors declared by package: Microsoft
 windows@0.62.2 (MIT OR Apache-2.0)
 windows_x86_64_msvc@0.52.6 (MIT OR Apache-2.0); authors declared by package: Microsoft
-windows_x86_64_msvc@0.53.1 (MIT OR Apache-2.0)
 
 https://crates.io/api/v1/crates/windows-collections/0.2.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-collections/0.3.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-core/0.58.0/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-core/0.59.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-core/0.61.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-core/0.62.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-future/0.2.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-future/0.3.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-implement/0.58.0/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-implement/0.59.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-implement/0.60.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-interface/0.58.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-interface/0.59.3/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-link/0.1.3/download :: license-apache-2.0
+https://crates.io/api/v1/crates/windows-link/0.101.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-link/0.2.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-numerics/0.2.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-numerics/0.3.1/download :: license-apache-2.0
@@ -51796,21 +51765,18 @@ https://crates.io/api/v1/crates/windows-result/0.2.0/download :: license-apache-
 https://crates.io/api/v1/crates/windows-result/0.3.4/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-result/0.4.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-strings/0.1.0/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-strings/0.3.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-strings/0.4.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-strings/0.5.1/download :: license-apache-2.0
+https://crates.io/api/v1/crates/windows-sys/0.101.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-sys/0.59.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-sys/0.61.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-targets/0.52.6/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows-targets/0.53.5/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-threading/0.1.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows-threading/0.2.1/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.58.0/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows/0.59.0/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.61.3/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows/0.62.2/download :: license-apache-2.0
 https://crates.io/api/v1/crates/windows_x86_64_msvc/0.52.6/download :: license-apache-2.0
-https://crates.io/api/v1/crates/windows_x86_64_msvc/0.53.1/download :: license-apache-2.0
 
 Apache License
                            Version 2.0, January 2004
@@ -53703,15 +53669,17 @@ Apache License
 
 ================================================================================
 
-zstd-safe@7.3.0 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
-zstd-safe@8.4.0 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
-zstd-sys@2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
-zstd@0.14.5 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-safe@7.4.2 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-safe@8.5.0 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-sys@2.2.1+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd@0.13.6 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd@0.14.6 (BSD-3-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
 
-https://crates.io/api/v1/crates/zstd-safe/7.3.0/download :: LICENSE
-https://crates.io/api/v1/crates/zstd-safe/8.4.0/download :: LICENSE
-https://crates.io/api/v1/crates/zstd-sys/2.2.0+zstd.1.6.0/download :: LICENSE
-https://crates.io/api/v1/crates/zstd/0.14.5/download :: LICENSE
+https://crates.io/api/v1/crates/zstd-safe/7.4.2/download :: LICENSE
+https://crates.io/api/v1/crates/zstd-safe/8.5.0/download :: LICENSE
+https://crates.io/api/v1/crates/zstd-sys/2.2.1+zstd.1.6.0/download :: LICENSE
+https://crates.io/api/v1/crates/zstd/0.13.6/download :: LICENSE
+https://crates.io/api/v1/crates/zstd/0.14.6/download :: LICENSE
 
 BSD 3-Clause License
 
@@ -53744,9 +53712,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 
-zstd-sys@2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-sys@2.2.1+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
 
-https://crates.io/api/v1/crates/zstd-sys/2.2.0+zstd.1.6.0/download :: LICENSE.BSD-2-Clause
+https://crates.io/api/v1/crates/zstd-sys/2.2.1+zstd.1.6.0/download :: LICENSE.BSD-2-Clause
 
 The decoders for legacy formats, in zstd/lib/legacy/, include code under the
 2-clause BSD license:
@@ -53780,9 +53748,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 
-zstd-sys@2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-sys@2.2.1+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
 
-https://crates.io/api/v1/crates/zstd-sys/2.2.0+zstd.1.6.0/download :: LICENSE.BSD-3-Clause
+https://crates.io/api/v1/crates/zstd-sys/2.2.1+zstd.1.6.0/download :: LICENSE.BSD-3-Clause
 
 The auto-generated bindings are under the 3-clause BSD license:
 
@@ -53819,9 +53787,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 
-zstd-sys@2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
+zstd-sys@2.2.1+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
 
-https://crates.io/api/v1/crates/zstd-sys/2.2.0+zstd.1.6.0/download :: zstd/LICENSE
+https://crates.io/api/v1/crates/zstd-sys/2.2.1+zstd.1.6.0/download :: zstd/LICENSE
 
 BSD License
 
@@ -53853,21 +53821,6 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-================================================================================
-
-zstd@0.13.2 (MIT); authors declared by package: Alexandre Bury <alexandre.bury@gmail.com>
-
-https://crates.io/api/v1/crates/zstd/0.13.2/download :: LICENSE
-
-The MIT License (MIT)
-Copyright (c) 2016 Alexandre Bury
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 

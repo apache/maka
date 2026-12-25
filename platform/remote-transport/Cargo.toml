@@ -39,11 +39,11 @@ log = "0.4.35"
 flate2 = { version = "1.1.11", optional = true }
 futures-util.workspace = true
 axum = { version = "=0.8.9", default-features = false, features = ["json"], optional = true }
-hyper = { version = "1.13.0", features = ["client", "http1"], optional = true }
-hyper-util = { version = "0.1.21", features = ["tokio"], optional = true }
+hyper = { version = "1.13.1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1.22", features = ["tokio"], optional = true }
 maka-event-log = { workspace = true, optional = true }
 netdev = { version = "0.48.1", optional = true }
-socket2 = { version = "0.6.5", optional = true }
+socket2 = { version = "0.6.7", optional = true }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"], optional = true }
 rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
 serde.workspace = true
@@ -60,8 +60,8 @@ maka-room-runtime.workspace = true
 bytes = "1.12.2"
 async-channel = "2.5.0"
 n0-error = "1.0.3"
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"], optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2.workspace = true
 subtle = { version = "2.6.1", optional = true }
 tempfile = { workspace = true, optional = true }
@@ -80,7 +80,7 @@ x509-parser = { version = "0.18.1", default-features = false }
 iroh = { version = "=1.6.0", default-features = false, features = ["fast-apple-datapath"] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 maka-event-log.workspace = true
 maka-packages.workspace = true
 tempfile.workspace = true
