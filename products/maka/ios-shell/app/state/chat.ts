@@ -29,6 +29,7 @@ import {
   joinHistory,
 } from './earlierPages';
 import { escapePathText, formatFilePath } from './filePath';
+import { consumeSentQuotes, saveQuoteComment } from './draftQuotes';
 import {
   canSubmitInteraction,
   type InteractionQueue,
@@ -462,6 +463,27 @@ export function appendDraftQuotes(
   return true;
 }
 
+export function appendCommentedQuote(
+  rootId: string,
+  sessionId: string,
+  quote: Omit<DraftQuote, 'id'>,
+  note: string,
+): boolean {
+  if (!trimHostWhitespace(quote.reference.text)) return false;
+  const next = saveQuoteComment(
+    getDraft(rootId, sessionId).quotes,
+    draftQuote(quote.sourceKey, quote.reference, quote.anchor),
+    note,
+    quoteLimit,
+  );
+  if (!next) {
+    showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+    return false;
+  }
+  updateDraft(rootId, sessionId, (draft) => ({ ...draft, quotes: next }));
+  return true;
+}
+
 export function removeDraftQuote(rootId: string, sessionId: string, id: number) {
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
@@ -638,13 +660,12 @@ function hasContent(draft: DraftContent) {
 }
 
 function consumeDraft(rootId: string, sessionId: string, snapshot: DraftContent) {
-  const sentQuoteIds = new Set(snapshot.quotes.map((quote) => quote.id));
   consumeAttachments(conversationKey(rootId, sessionId), snapshot.attachments);
   updateDraft(rootId, sessionId, (draft) => ({
     ...draft,
     reply: draft.reply === snapshot.reply ? undefined : draft.reply,
     input: draft.input === snapshot.input ? emptyDraft.input : draft.input,
-    quotes: draft.quotes.filter((quote) => !sentQuoteIds.has(quote.id)),
+    quotes: consumeSentQuotes(draft.quotes, snapshot.quotes),
     links: draft.links.filter((link) => !snapshot.links.includes(link)),
   }));
 }

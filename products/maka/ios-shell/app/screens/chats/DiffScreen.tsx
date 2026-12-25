@@ -34,12 +34,21 @@ import { DiffView, type DiffLineRange, type DiffViewRef, NavPage } from 'nsh/bas
 import { createTextCopy } from '../../copyText';
 import { diffLines, type Selection } from '../../diffSelection';
 import { formatCount, tr } from '../../locale';
-import { appendFileQuote, getDraft, quoteLimit, type ParsedDiffFile } from '../../state/chat';
+import {
+  appendCommentedQuote,
+  appendFileQuote,
+  getDraft,
+  quoteLimit,
+  type ParsedDiffFile,
+} from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton, Button, Icon, ScreenHeader } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
+import { fileQuote } from '../../draftQuotes';
+import { QuoteNoteEditor } from './QuoteNoteEditor';
+import { findDraftQuote } from '../../state/draftQuotes';
 
 export function DiffScreen(props: {
   rootId: string;
@@ -52,9 +61,18 @@ export function DiffScreen(props: {
   onQuotedBackToChat: () => void;
 }) {
   const selected = signal<Selection | null>(null);
+  const commenting = signal<DiffLineRange | null>(null);
   const lines = computed(() => diffLines(props.file.patch));
   const limitReached = () => getDraft(props.rootId, props.sessionId).quotes.length >= quoteLimit;
   const fileName = () => props.file.path.split('/').pop() || props.file.path;
+  const quoteForRange = (range: DiffLineRange) =>
+    fileQuote(props.file.path, lines().label(range), {
+      side: range.side,
+      text: lines().snippet(range),
+    });
+  const canComment = (range: DiffLineRange) =>
+    !limitReached() ||
+    !!findDraftQuote(getDraft(props.rootId, props.sessionId).quotes, quoteForRange(range));
   const normalizedPatch = () =>
     props.file.patch.endsWith('\n') ? props.file.patch : props.file.patch + '\n';
 
@@ -162,6 +180,12 @@ export function DiffScreen(props: {
           });
       }
       actions.push({ name: 'copy', label: tr('Copy'), run: copySelection });
+      if (canComment(range))
+        actions.push({
+          name: 'comment',
+          label: tr('Add comment'),
+          run: () => commenting.set(range),
+        });
       if (!limitReached())
         actions.push({
           name: 'quote',
@@ -352,6 +376,17 @@ export function DiffScreen(props: {
                 {extendButton(-1)}
                 {extendButton(1)}
               </If>
+              <ActionButton
+                title={tr('Comment')}
+                variant="glassQuiet"
+                compact
+                minHeight={spacing.rowMinHeight}
+                disabled={
+                  !(selected() ?? lines().defaultQuote) ||
+                  !canComment((selected() ?? lines().defaultQuote)!)
+                }
+                onPress={() => commenting.set(selected() ?? lines().defaultQuote)}
+              />
               <View style={{ flexShrink: 1 }}>
                 <ActionButton
                   title={
@@ -374,6 +409,26 @@ export function DiffScreen(props: {
               </View>
             </View>
           </View>
+        </If>
+        <If when={commenting()}>
+          {(range) => {
+            const picked = range();
+            const quote = quoteForRange(picked);
+            const existing = findDraftQuote(getDraft(props.rootId, props.sessionId).quotes, quote);
+            return (
+              <QuoteNoteEditor
+                reference={existing?.reference ?? quote.reference}
+                required={!existing}
+                onCancel={() => commenting.set(null)}
+                onSave={(note) => {
+                  if (!appendCommentedQuote(props.rootId, props.sessionId, quote, note)) return;
+                  commenting.set(null);
+                  hapticNotification('success');
+                  if (!existing?.reference.note && note.trim()) showToast(tr('Comment added'));
+                }}
+              />
+            );
+          }}
         </If>
       </View>
     );
