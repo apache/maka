@@ -153,7 +153,7 @@ import {
 } from '../../ui';
 import { DisclosureSymbol } from '../../ui/FeedbackSymbol';
 
-import { attachmentReports, replyAttachment } from '../../state/replyAttachment';
+import { attachmentReports, liveReplyTurnId, replyAttachment } from '../../state/replyAttachment';
 import {
   conversationImage,
   createAttachmentPreview,
@@ -2342,8 +2342,9 @@ export function ChatScreen(
     </If>
   );
   const reports = computed(() => attachmentReports(historyRows()));
-  const openReplyLink = (chunk: AgentHistoryChunk | undefined, url: string) => {
-    const source = replyAttachment(url, sessionId, chunk, reports);
+  const liveTurnId = () => liveReplyTurnId(ctrl.observation()?.run, ctrl.livePreview().runId);
+  const openReplyLink = (turn: AgentHistoryChunk | string | undefined, url: string) => {
+    const source = replyAttachment(url, sessionId, turn, reports);
     if (source) openPreview({ location: { kind: 'remote', source } });
     else onLink(url);
   };
@@ -2356,7 +2357,7 @@ export function ChatScreen(
     },
   };
   const imagesFor = (
-    chunk: AgentHistoryChunk | undefined,
+    turn: AgentHistoryChunk | string | (() => string | undefined) | undefined,
     text: string,
   ): TextViewProps['renderImage'] =>
     text.includes('attachment:') ||
@@ -2366,7 +2367,13 @@ export function ChatScreen(
           renderReplyImage(
             image,
             context,
-            () => replyAttachment(image.src, sessionId, chunk, reports),
+            () =>
+              replyAttachment(
+                image.src,
+                sessionId,
+                typeof turn === 'function' ? turn() : turn,
+                reports,
+              ),
             replyImages,
           )
       : undefined;
@@ -4411,8 +4418,8 @@ export function ChatScreen(
                         paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
                       }}
                       onShareFile={shareWorkspaceFile}
-                      renderImage={imagesFor(undefined, ctrl.livePreview().body)}
-                      onLinkPress={({ url }) => openReplyLink(undefined, url)}
+                      renderImage={imagesFor(liveTurnId, ctrl.livePreview().body)}
+                      onLinkPress={({ url }) => openReplyLink(liveTurnId(), url)}
                     />
                   </If>
                 </View>
@@ -4534,7 +4541,10 @@ export function ChatScreen(
                                 selectable
                                 options={{ preserveLineBreaks: true }}
                                 styles={{ paragraph: { ...type.body, color: token('foreground') } }}
-                                onLinkPress={({ url }) => onLink(url)}
+                                renderImage={imagesFor((row() as DisplayTurn).first, text())}
+                                onLinkPress={({ url }) =>
+                                  openReplyLink((row() as DisplayTurn).first, url)
+                                }
                               />
                             )}
                           </If>
