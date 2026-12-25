@@ -181,6 +181,7 @@ import {
   evictHotSession,
   evictRevealSession,
   expireRevealGrace,
+  heldPreviousSession,
   hotSessionPoolLimit,
   INITIAL_REVEAL_STATE,
   markRevealReady,
@@ -987,10 +988,7 @@ export function createConversationUi(
       () => botSession() ?? null,
     ),
   );
-  const composerSession = computed(() => {
-    const owner = handle();
-    return owner && owner.sessionId === selected() ? cachedComposerSession(owner) : null;
-  });
+  const composerSession = computed(() => cachedComposerSession(handle()));
   const presentedComposerSession = computed(() =>
     cachedComposerSession(
       resolvePresentedHandle(revealState(), selected(), poolLimit(), handles()),
@@ -1026,6 +1024,16 @@ export function createConversationUi(
     if (compactInput === undefined && composerEditorOwner() !== target) return;
     pendingFocusSessionId.set(null);
     untracked(() => owner.focus());
+  });
+  const holdingPrevious = () =>
+    heldPreviousSession(revealState(), selected(), poolLimit()) !== null;
+  // A held editor stays mounted and keeps native keyboard focus after selection moves on.
+  effect(() => {
+    const heldId = heldPreviousSession(revealState(), selected(), poolLimit());
+    if (heldId === null) return;
+    untracked(() => {
+      if (composerEditorOwner() === heldId) composerEditor()?.blur?.();
+    });
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
@@ -2405,7 +2413,8 @@ export function createConversationUi(
   const insertPinnedPrompt = (content: string) => {
     const botId = botSession();
     const owner = handle();
-    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable() || holdingPrevious())
+      return;
     const editor = composerEditor();
     if (editor?.insertText) {
       void editor
@@ -2464,6 +2473,7 @@ export function createConversationUi(
     },
     highlight: (label) => draggedReferenceLabel.set(label),
     insert(path) {
+      if (holdingPrevious()) return;
       const name = decodeFilePath(path);
       if (name === null) {
         error.set(tr('This file name cannot be inserted as text.'));
@@ -2477,6 +2487,7 @@ export function createConversationUi(
     !hasOpenModalSurface() &&
     !reloading() &&
     !automationsOpen() &&
+    !holdingPrevious() &&
     composerSession()?.editable() &&
     composerEditor()?.insertReference &&
     measureComposerCard()
@@ -2493,7 +2504,8 @@ export function createConversationUi(
   const referenceBotWorker = (worker: ActiveWorker) => {
     const botId = botSession();
     const owner = handle();
-    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable() || holdingPrevious())
+      return;
     if (hasWorkerReferenceInDraft(owner.draft(), worker.id)) {
       owner.focus();
       return;
@@ -3967,16 +3979,7 @@ export function createConversationUi(
   const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
     const presentedHandle = () =>
       resolvePresentedHandle(revealState(), selected(), poolLimit(), handles());
-    const composerEmpty = () => {
-      if (poolLimit() > 1) {
-        const presented = revealState().presented;
-        if (presented !== null) {
-          const current = handles().get(presented);
-          if (current) return current.empty();
-        }
-      }
-      return input.session()?.empty() ?? true;
-    };
+    const composerEmpty = () => presentedHandle()?.empty() ?? true;
     let container: ViewRef | undefined;
     let lastInset = untracked(() => {
       const current = presentedHandle();

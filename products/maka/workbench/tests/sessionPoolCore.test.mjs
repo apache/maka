@@ -26,6 +26,7 @@ import {
   evictHotSession,
   evictRevealSession,
   expireRevealGrace,
+  heldPreviousSession,
   hotSessionPoolLimit,
   INITIAL_REVEAL_STATE,
   markRevealReady,
@@ -238,27 +239,23 @@ test('createStableProjectionCache + resolvePresentedHandle preserve reference id
   const handleB = { sessionId: 'B' };
   const handles = new Map([['A', handleA]]);
 
-  // Steady state on A.
   let reveal = selectRevealSession(INITIAL_REVEAL_STATE, 'A', true, false);
   const initialA = project(resolvePresentedHandle(reveal, 'A', 4, handles));
   assert.equal(initialA?.sessionId, 'A');
   assert.equal(projections, 1);
 
-  // Cold switch A -> B enters Hold-Previous; presented session stays the exact same A reference.
   reveal = selectRevealSession(reveal, 'B', false, true);
   assert.equal(reveal.selected, 'B');
   assert.equal(reveal.presented, 'A');
   const heldBeforeBAttach = project(resolvePresentedHandle(reveal, 'B', 4, handles));
   assert.equal(heldBeforeBAttach, initialA);
 
-  // B attaches into handles map while still staging; presented A reference still does not change.
   const handlesWithB = new Map(handles);
   handlesWithB.set('B', handleB);
   const heldAfterBAttach = project(resolvePresentedHandle(reveal, 'B', 4, handlesWithB));
   assert.equal(heldAfterBAttach, initialA);
   assert.equal(projections, 1);
 
-  // Rapid switch back A -> B(hold) -> A before B reveals keeps exact same A object reference.
   reveal = selectRevealSession(reveal, 'A', true, true);
   assert.equal(reveal.selected, 'A');
   assert.equal(reveal.presented, 'A');
@@ -266,7 +263,6 @@ test('createStableProjectionCache + resolvePresentedHandle preserve reference id
   assert.equal(returnedA, initialA);
   assert.equal(projections, 1);
 
-  // Switching to B once ready projects B once and keeps B stable; remounting A with a new handle projects fresh.
   reveal = selectRevealSession(reveal, 'B', true, true);
   const projectedB = project(resolvePresentedHandle(reveal, 'B', 4, handlesWithB));
   assert.equal(projectedB?.sessionId, 'B');
@@ -277,4 +273,25 @@ test('createStableProjectionCache + resolvePresentedHandle preserve reference id
   const freshA = project(remountedA);
   assert.notEqual(freshA, initialA);
   assert.equal(projections, 3);
+});
+
+test('heldPreviousSession reports the outgoing session only while it is presented in place of the selection', () => {
+  let reveal = selectRevealSession(INITIAL_REVEAL_STATE, 'A', true, false);
+  assert.equal(heldPreviousSession(reveal, 'A', 4), null);
+
+  reveal = selectRevealSession(reveal, 'B', false, true);
+  assert.equal(heldPreviousSession(reveal, 'B', 4), 'A');
+  assert.equal(heldPreviousSession(reveal, 'B', 1), null);
+
+  const superseded = selectRevealSession(reveal, 'C', false, true);
+  assert.equal(heldPreviousSession(superseded, 'C', 4), 'A');
+
+  assert.equal(heldPreviousSession(markRevealReady(reveal, 'B'), 'B', 4), null);
+  assert.equal(heldPreviousSession(expireRevealGrace(reveal, 'B'), 'B', 4), null);
+  assert.equal(heldPreviousSession(evictRevealSession(reveal, 'A'), 'B', 4), null);
+  assert.equal(heldPreviousSession(selectRevealSession(reveal, 'A', true, true), 'A', 4), null);
+  assert.equal(heldPreviousSession(selectRevealSession(reveal, null, false, false), null, 4), null);
+
+  const handleB = { sessionId: 'B' };
+  assert.equal(resolvePresentedHandle(reveal, 'B', 4, new Map([['B', handleB]])), handleB);
 });
