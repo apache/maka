@@ -30,6 +30,7 @@ import {
   Text,
   token,
   View,
+  type JSX,
   type ViewRef,
 } from 'nsh';
 import {
@@ -55,6 +56,7 @@ import {
 } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
+import { moreReplyMenuItems } from './replyActions';
 import { motion, spacing, type } from '../../theme/tokens';
 import {
   Button,
@@ -392,6 +394,7 @@ export function MessageBody(props: {
 }
 
 const replyActionStyle = {
+  borderRadius: 22,
   width: 44,
   height: 44,
   justifyContent: 'center',
@@ -439,6 +442,9 @@ export function createReplyActions(
 }
 
 export function ReplyActions(props: {
+  enabled: boolean;
+  menuEnabled?: boolean;
+  children?: JSX.Element;
   drag: (view: ViewRef) => void;
   details: MessageDetailsAction;
   bodies: readonly HistoryRow[];
@@ -483,6 +489,7 @@ export function ReplyActions(props: {
       menu.push({ id: 'select-multiple', label: tr('Select messages'), icon: 'checkmark.circle' });
     return menu;
   });
+  const more = computed(() => moreReplyMenuItems(items(), props.share?.id));
   const select = ({ id }: { id: string }) => {
     if (id === 'quote') quoteReply(props.onQuote);
     else if (id === props.share?.id) void props.share.onSelect();
@@ -494,69 +501,96 @@ export function ReplyActions(props: {
   };
   const voiceOver = messageActions(items, select);
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-      {/* Keep UIKit's context recognizer off the selectable text. */}
-      <View ref={props.drag} style={{ flex: 1 }}>
-        <ContextMenu
-          trigger={
-            <View
-              accessible
-              accessibilityActions={voiceOver.actions()}
-              onAccessibilityAction={voiceOver.perform}
-              style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}
-            >
-              <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
-            </View>
-          }
-          preview={
-            <View style={{ width: 276, padding: 16, gap: 6, backgroundColor: token('surface') }}>
-              <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
-              <Text
+    <>
+      <If
+        when={props.menuEnabled ?? props.enabled}
+        else={
+          <View
+            style={{
+              minHeight: spacing.rowMinHeight,
+              justifyContent: 'center',
+            }}
+          >
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+          </View>
+        }
+      >
+        {/* Keep UIKit's context recognizer off the selectable text. */}
+        <View ref={props.drag}>
+          <ContextMenu
+            trigger={
+              <View
+                accessible
+                accessibilityActions={voiceOver.actions()}
+                onAccessibilityAction={voiceOver.perform}
                 style={{
-                  ...type.body,
-                  color: token('foreground'),
-                  numberOfLines: 4,
-                  textOverflow: 'ellipsis',
+                  minHeight: spacing.rowMinHeight,
+                  justifyContent: 'center',
                 }}
               >
-                {props.bodies.at(-1)?.text.slice(0, 256)}
-              </Text>
-            </View>
-          }
-          items={items()}
-          onSelect={select}
-        />
-      </View>
-      <If when={props.onAskSide}>
-        <Button
-          accessibilityLabel={tr('Ask Side Question')}
-          style={replyActionStyle}
-          onPress={() => props.onAskSide?.()}
-        >
-          <Icon name="sideQuestion" color={token('muted-foreground')} size={16} />
-        </Button>
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+              </View>
+            }
+            preview={
+              <View
+                style={{
+                  width: 276,
+                  padding: 16,
+                  gap: 6,
+                  backgroundColor: token('surface'),
+                }}
+              >
+                <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
+                <Text
+                  style={{
+                    ...type.body,
+                    color: token('foreground'),
+                    numberOfLines: 4,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {props.bodies.at(-1)?.text.slice(0, 256)}
+                </Text>
+              </View>
+            }
+            items={items()}
+            onSelect={select}
+          />
+        </View>
       </If>
-      <If when={props.share}>
-        {(share) => (
+      {props.children}
+      <If when={props.enabled}>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
           <Button
-            accessibilityLabel={tr('Share or export full reply…')}
+            accessibilityLabel={tr('Copy reply')}
             style={replyActionStyle}
-            onPress={() => void share().onSelect()}
+            onPress={copyReply}
           >
-            <Icon name="share" color={token('muted-foreground')} size={18} />
+            <Icon name="copy" color={token('muted-foreground')} size={18} />
           </Button>
-        )}
+          <If when={props.share}>
+            {(share) => (
+              <Button
+                accessibilityLabel={tr('Share or export full reply…')}
+                style={replyActionStyle}
+                onPress={() => void share().onSelect()}
+              >
+                <Icon name="share" color={token('muted-foreground')} size={18} />
+              </Button>
+            )}
+          </If>
+          <MenuButton
+            accessibilityLabel={tr('More')}
+            style={replyActionStyle}
+            activeStyle={{ backgroundColor: token('row-pressed') }}
+            items={more()}
+            onSelect={select}
+          >
+            <Icon name="more" color={token('muted-foreground')} size={20} />
+          </MenuButton>
+        </View>
       </If>
-      <MenuButton
-        accessibilityLabel={tr('More')}
-        style={{ ...replyActionStyle, borderRadius: 22 }}
-        activeStyle={{ backgroundColor: token('row-pressed') }}
-        items={items()}
-        onSelect={select}
-      >
-        <Icon name="more" color={token('muted-foreground')} size={20} />
-      </MenuButton>
-    </View>
+    </>
   );
 }
 

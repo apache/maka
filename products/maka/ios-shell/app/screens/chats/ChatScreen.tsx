@@ -268,6 +268,7 @@ import { SideQuestionList } from './ChatSideQuestions';
 import { createMessageSelection, unchanged, type SelectionTurn } from './messageSelection';
 import { selectionStroke } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
+import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
@@ -2683,57 +2684,64 @@ export function ChatScreen(
             onLayout={({ bounds }) => measureHead(bounds.size.height)}
             style={{ width: '100%', gap: 4 }}
           >
-            <If
-              when={!selection.active() && props.hasReply}
-              else={
-                <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
-                  <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
-                </View>
-              }
+            <ReplyActions
+              menuEnabled={canShowSenderMenu({
+                selecting: selection.active(),
+                hasReply: props.hasReply,
+              })}
+              enabled={canShowReplyActions({
+                selecting: selection.active(),
+                hasReply: props.hasReply,
+                turn: props.turn,
+                activeRunId: ctrl.runTarget()?.runId,
+                isCompleteRow: isCompleteHistoryRow,
+              })}
+              drag={props.drag}
+              details={detailsAction(props.turn.key)}
+              onSelectMessages={props.onSelectMessages}
+              share={props.share}
+              bodies={props.turn.bodies}
+              actions={props.actions}
+              onQuote={quoteMessage}
+              fork={canFork() ? forkReply(props.turn.bodies) : undefined}
+              onAskSide={askAboutReply(props.turn.bodies)}
             >
-              <ReplyActions
-                drag={props.drag}
-                details={detailsAction(props.turn.key)}
-                onSelectMessages={props.onSelectMessages}
-                share={props.share}
-                bodies={props.turn.bodies}
-                actions={props.actions}
-                onQuote={quoteMessage}
-                fork={canFork() ? forkReply(props.turn.bodies) : undefined}
-                onAskSide={askAboutReply(props.turn.bodies)}
+              <CollapsibleActivity
+                activity={activity()}
+                history={{
+                  summary: historyActivitySummary(props.turn),
+                  expanded: expanded(),
+                  detail: detail(),
+                  onToggle: () => toggleActivity(props.turn.activityKey),
+                  onRetry: () => retryActivity(props.turn.activityKey),
+                }}
+                renderBody={(entry) => (
+                  <AssistantBody
+                    turn={props.turn}
+                    row={entry().row}
+                    projected={entry().projected}
+                  />
+                )}
               />
-            </If>
-            <CollapsibleActivity
-              activity={activity()}
-              history={{
-                summary: historyActivitySummary(props.turn),
-                expanded: expanded(),
-                detail: detail(),
-                onToggle: () => toggleActivity(props.turn.activityKey),
-                onRetry: () => retryActivity(props.turn.activityKey),
-              }}
-              renderBody={(entry) => (
-                <AssistantBody turn={props.turn} row={entry().row} projected={entry().projected} />
-              )}
-            />
-            <Each of={bodies().tail} key={(row) => row.key}>
-              {(row) => (
-                <AssistantBody
-                  turn={props.turn}
-                  row={row()}
-                  projected
-                  share={props.share}
-                  publishOutline={
-                    props.turn.bodies.length === 1 &&
-                    !expanded() &&
-                    (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
-                      ? publishOutline
-                      : undefined
-                  }
-                  onSelectMessages={props.onSelectMessages}
-                />
-              )}
-            </Each>
+              <Each of={bodies().tail} key={(row) => row.key}>
+                {(row) => (
+                  <AssistantBody
+                    turn={props.turn}
+                    row={row()}
+                    projected
+                    share={props.share}
+                    publishOutline={
+                      props.turn.bodies.length === 1 &&
+                      !expanded() &&
+                      (!hasMoreBefore() || props.turn.key !== turns()[0]?.key)
+                        ? publishOutline
+                        : undefined
+                    }
+                    onSelectMessages={props.onSelectMessages}
+                  />
+                )}
+              </Each>
+            </ReplyActions>
             <Each of={props.turn.failures ?? []} key={(row) => row.key}>
               {(row) => <TurnFailure text={row().text} />}
             </Each>
