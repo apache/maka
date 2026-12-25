@@ -283,6 +283,7 @@ import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
 } from '../../../../products/maka/workbench/app/WorkspaceBrowser';
+import { needsStandaloneBotSelfCatalog } from '../../../../products/maka/workbench/app/bakaAvatarState';
 import { createBotWorkers } from '../../../../products/maka/workbench/app/botWorkers';
 import {
   activeWorkers,
@@ -2560,7 +2561,9 @@ export function createConversationUi(
   const notificationSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationRootSessionsRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationBotHeadRef = signal<(() => BotHead | null) | null>(null);
+  const botSelfCatalogRef = signal<(() => readonly AgentSession[] | null) | null>(null);
   const notificationSessionsSource = () => notificationSessionsRef()?.() ?? null;
+  const botSelfCatalogSource = () => botSelfCatalogRef()?.() ?? null;
   const notificationRootSessionsSource = () => notificationRootSessionsRef()?.() ?? null;
   const notificationBotHead = () => notificationBotHeadRef()?.() ?? null;
   const resolvedBotHead = () =>
@@ -3188,6 +3191,26 @@ export function createConversationUi(
         if (alive && head) botSession.set(head.sessionId ?? null);
       });
       notificationBotHeadRef.set(() => botHead());
+      // Independent active_or_unread root subscription whenever this local root is not
+      // already covered by ownTitleBar's activeOrUnread or by rootCatalog (e.g. Terminal
+      // fleets exclude localRootId), so switching to Archived or Needs you preserves Bot state.
+      const botSelfCatalog = createScopedCatalog(
+        host,
+        () => {
+          const fleet = effectiveFleet();
+          return needsStandaloneBotSelfCatalog({
+            hasAppActiveOrUnread: false,
+            hasBotSession: Boolean(botSession()),
+            hasFleet: Boolean(fleet),
+            fleetLocalRootId: fleet?.localRootId ?? null,
+            hostRootId: host.rootId,
+          })
+            ? { kind: 'all' }
+            : null;
+        },
+        { kind: 'agent', filter: 'active_or_unread', rootsOnly: true },
+      );
+      botSelfCatalogRef.set(() => (botSelfCatalog.ready() ? botSelfCatalog() : null));
     }
   }
   const recoverControls = async () => {
@@ -3874,7 +3897,22 @@ export function createConversationUi(
     automationsActive: automationsOpen,
     openAutomations: side ? undefined : () => openAutomations(null),
     botSession,
+    botSelfSession: () => {
+      const botId = botSession();
+      if (!botId) return null;
+      const activeOrUnread = notificationSessionsSource() ?? botSelfCatalogSource();
+      if (activeOrUnread) {
+        return activeOrUnread.find((session) => session.id === botId) ?? null;
+      }
+      const fromFleet = effectiveFleet()?.catalog.botStates().get(host.rootId)?.session ?? null;
+      if (fromFleet) return fromFleet;
+      return browsing.filter() === 'all'
+        ? (browsing.sessions().find((session) => session.id === botId) ?? null)
+        : null;
+    },
     botWorkers: botWorkers.sessions,
+    botActiveWorkers: botWorkers.activeSessions,
+    botWorkerReceipts: botWorkers.receipts,
     botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
     bubbledChildren,
     onSelectBubble: (bubble) => stickyBubble.set(bubble),

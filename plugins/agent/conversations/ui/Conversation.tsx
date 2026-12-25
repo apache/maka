@@ -289,6 +289,7 @@ import {
   botTurnEnding,
   reportedWorker,
   botChatHidesRow,
+  resolveBotHiddenTailAnchorKey,
   createBotTranscript,
 } from '../../../../products/maka/workbench/app/botTranscript';
 import {
@@ -8574,12 +8575,33 @@ export function Conversation(props: ConversationProps) {
       };
     }
     const id = stableRowId(tail);
-    const entry = display().find((item) =>
+    const entries = display();
+    const entry = entries.find((item) =>
       item.kind === 'row'
         ? item.rowId === id
         : item.kind === 'process' && item.group.rowIds.includes(id),
     );
-    if (!entry || !visibleRows().has(entry.key)) return null;
+    if (!entry) {
+      if (
+        botView() !== 'bot' ||
+        reading() !== 'chat' ||
+        !botChatHidesRow(tail) ||
+        innerReader() !== null ||
+        historyBelow() ||
+        bot.outboxStatus() !== 'ready'
+      )
+        return null;
+      const anchorKey = resolveBotHiddenTailAnchorKey(tail, entries);
+      if (anchorKey !== null && !visibleRows().has(anchorKey)) return null;
+      return {
+        kind: 'row' as const,
+        observed,
+        exposure,
+        messageId: observed.tailMessageId,
+        identity: historyIdentity,
+      };
+    }
+    if (!visibleRows().has(entry.key)) return null;
     if (entry.kind === 'process') {
       const state = groupState(entry.key);
       if (!state.open()) {
