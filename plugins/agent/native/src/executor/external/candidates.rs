@@ -21,8 +21,9 @@ use super::*;
 use futures_util::stream::{self, StreamExt};
 use maka_agent_api::external::ExternalAcpCandidate;
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const PROBE_CONCURRENCY: usize = 4;
@@ -31,38 +32,83 @@ struct KnownAgent {
     name: &'static str,
     binary: &'static str,
     args: &'static [&'static str],
+    confirm_origin: Option<fn(&Path) -> bool>,
+}
+
+const fn known(
+    name: &'static str,
+    binary: &'static str,
+    args: &'static [&'static str],
+) -> KnownAgent {
+    KnownAgent {
+        name,
+        binary,
+        args,
+        confirm_origin: None,
+    }
+}
+
+/// Cursor installs a generic `agent` alias alongside `cursor-agent`; require a
+/// Cursor-owned ancestor directory before probing so unrelated `agent` binaries
+/// are never executed.
+fn is_cursor_origin(canonical: &Path) -> bool {
+    canonical.ancestors().skip(1).any(|ancestor| {
+        ancestor
+            .file_name()
+            .map(|name| {
+                let name = name.to_string_lossy().to_lowercase();
+                name == "cursor"
+                    || name == "@cursor"
+                    || name.starts_with("cursor.")
+                    || name.starts_with("cursor-")
+            })
+            .unwrap_or(false)
+    })
 }
 
 #[rustfmt::skip]
 const KNOWN_AGENTS: &[KnownAgent] = &[
-    KnownAgent { name: "Gemini CLI", binary: "gemini", args: &["--acp"] },
-    KnownAgent { name: "Claude Agent", binary: "claude-agent-acp", args: &[] },
-    KnownAgent { name: "Codex ACP", binary: "codex-acp", args: &[] },
-    KnownAgent { name: "GitHub Copilot", binary: "copilot", args: &["--acp"] },
-    KnownAgent { name: "OpenCode", binary: "opencode", args: &["acp"] },
-    KnownAgent { name: "Qwen Code", binary: "qwen", args: &["--acp"] },
-    KnownAgent { name: "Kimi", binary: "kimi", args: &["acp"] },
-    KnownAgent { name: "Cursor", binary: "cursor-agent", args: &["acp"] },
-    KnownAgent { name: "Auggie CLI", binary: "auggie", args: &["--acp"] },
-    KnownAgent { name: "Factory Droid", binary: "droid", args: &["exec", "--output-format", "acp-daemon"] },
-    KnownAgent { name: "Mistral Vibe", binary: "vibe-acp", args: &[] },
-    KnownAgent { name: "goose", binary: "goose", args: &["acp"] },
-    KnownAgent { name: "Cline", binary: "cline", args: &["--acp"] },
-    KnownAgent { name: "Kilo", binary: "kilo", args: &["acp"] },
-    KnownAgent { name: "Amp", binary: "amp-acp", args: &[] },
-    KnownAgent { name: "Autohand Code", binary: "autohand", args: &["--acp"] },
-    KnownAgent { name: "Qoder CLI", binary: "qodercli", args: &["--acp"] },
-    KnownAgent { name: "Codebuddy Code", binary: "codebuddy", args: &["--acp"] },
-    KnownAgent { name: "Kiro CLI", binary: "kiro-cli", args: &["acp"] },
-    KnownAgent { name: "DeepAgents", binary: "deepagents-acp", args: &[] },
-    KnownAgent { name: "pi ACP", binary: "pi-acp", args: &[] },
-    KnownAgent { name: "GLM Agent", binary: "glm-acp-agent", args: &[] },
-    KnownAgent { name: "MiniMax Code", binary: "code-acp", args: &["acp"] },
+    known("Gemini CLI", "gemini", &["--acp"]),
+    known("Claude Agent", "claude-agent-acp", &[]),
+    known("Claude Code ACP", "claude-code-acp", &[]),
+    known("Codex ACP", "codex-acp", &[]),
+    known("Antigravity", "agy", &["acp"]),
+    known("DeepSeek Harness", "dsh", &["--profile", "acp"]),
+    known("GitHub Copilot", "copilot", &["--acp"]),
+    known("OpenCode", "opencode", &["acp"]),
+    known("Qwen Code", "qwen", &["--acp"]),
+    known("Kimi", "kimi", &["acp"]),
+    known("Cursor", "cursor-agent", &["acp"]),
+    KnownAgent {
+        name: "Cursor",
+        binary: "agent",
+        args: &["acp"],
+        confirm_origin: Some(is_cursor_origin),
+    },
+    known("Auggie CLI", "auggie", &["--acp"]),
+    known("Factory Droid", "droid", &["exec", "--output-format", "acp-daemon"]),
+    known("Mistral Vibe", "vibe-acp", &[]),
+    known("goose", "goose", &["acp"]),
+    known("Cline", "cline", &["--acp"]),
+    known("Kilo", "kilo", &["acp"]),
+    known("Amp", "amp-acp", &[]),
+    known("Autohand Code", "autohand", &["--acp"]),
+    known("Qoder CLI", "qodercli", &["--acp"]),
+    known("Qoder", "qoder", &["--acp"]),
+    known("Qoder (CN)", "qodercn", &["--acp"]),
+    known("Codebuddy Code", "codebuddy", &["--acp"]),
+    known("Kiro CLI", "kiro-cli", &["acp"]),
+    known("DeepAgents", "deepagents-acp", &[]),
+    known("pi ACP", "pi-acp", &[]),
+    known("GLM Agent", "glm-acp-agent", &[]),
+    known("MiniMax Code", "code-acp", &["acp"]),
 ];
 
 struct Detected {
     name: String,
     command: NativeCommand,
+    canonical_target: PathBuf,
+    logical_args: Vec<String>,
 }
 
 pub(crate) async fn acp_candidates(
@@ -82,11 +128,14 @@ async fn discover_in(
         return Err(Error::Cancelled);
     }
     let mut detected = Vec::new();
+    let mut seen: HashSet<(PathBuf, Vec<String>)> = HashSet::new();
     for agent in catalog {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if let Some(entry) = detect(agent, &cwd, search_path).await {
+        if let Some(entry) = detect(agent, &cwd, search_path).await
+            && seen.insert((entry.canonical_target.clone(), entry.logical_args.clone()))
+        {
             detected.push(entry);
         }
     }
@@ -131,6 +180,20 @@ async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<De
     let runtime::Resolution::Native(resolved) = runtime::resolve(&config, cwd).await else {
         return None;
     };
+    // On Windows npm `.cmd` shims unwrap to `node.exe` + `shim_target`; inspect
+    // the unwrapped target for origin checks and alias deduplication.
+    let target = resolved
+        .shim_target
+        .as_deref()
+        .unwrap_or(resolved.executable.as_path());
+    let canonical_target = tokio::fs::canonicalize(target)
+        .await
+        .unwrap_or_else(|_| target.to_path_buf());
+    if let Some(confirm) = agent.confirm_origin
+        && !confirm(&canonical_target)
+    {
+        return None;
+    }
     Some(Detected {
         name: agent.name.to_owned(),
         command: NativeCommand {
@@ -138,6 +201,8 @@ async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<De
             args: resolved.args(),
             env: config.env,
         },
+        canonical_target,
+        logical_args: config.args,
     })
 }
 
@@ -157,14 +222,22 @@ fn common_bin_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
+    common_bin_dirs_for(home.as_deref())
+}
+
+fn common_bin_dirs_for(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = &home {
+    if let Some(home) = home {
         for relative in [
             ".local/bin",
             ".npm-global/bin",
             ".cargo/bin",
             ".bun/bin",
             ".volta/bin",
+            ".kimi-code/bin",
+            ".codebuddy/bin",
+            ".gemini/antigravity/bin",
+            "bin",
         ] {
             dirs.push(home.join(relative));
         }
@@ -250,11 +323,7 @@ mod tests {
             bin.join("gemini")
         };
         write_executable(&file, "");
-        let agent = KnownAgent {
-            name: "Gemini CLI",
-            binary: "gemini",
-            args: &["--acp"],
-        };
+        let agent = known("Gemini CLI", "gemini", &["--acp"]);
         let search = OsString::from(bin.to_string_lossy().into_owned());
         let detected = detect(&agent, dir.path().to_str().expect("cwd"), &search)
             .await
@@ -297,16 +366,8 @@ rl.on('line', (line) => {
         write_executable(&bin.join("maka-mock-acp"), acp_script);
         write_executable(&bin.join("maka-mock-plain"), "#!/bin/sh\nexit 1\n");
         let catalog = [
-            KnownAgent {
-                name: "Mock ACP",
-                binary: "maka-mock-acp",
-                args: &[],
-            },
-            KnownAgent {
-                name: "Mock Plain",
-                binary: "maka-mock-plain",
-                args: &[],
-            },
+            known("Mock ACP", "maka-mock-acp", &[]),
+            known("Mock Plain", "maka-mock-plain", &[]),
         ];
         let cwd = dir.path().to_string_lossy().into_owned();
         let candidates = discover_in(
@@ -325,5 +386,117 @@ rl.on('line', (line) => {
                 args: Vec::new(),
             }]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deduplicates_symlinked_aliases_before_probing() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("bin");
+        let origin = dir.path().join("cursor-agent/versions/1.0");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::create_dir_all(&origin).expect("origin dir");
+        let acp_script = r#"#!/usr/bin/env node
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 2, info: { name: 'cursor', version: '1.0' }, capabilities: {}, authMethods: [] } }) + '\n');
+  }
+});
+"#;
+        let real = origin.join("cursor-agent");
+        write_executable(&real, acp_script);
+        std::os::unix::fs::symlink(&real, bin.join("cursor-agent")).expect("symlink primary");
+        std::os::unix::fs::symlink(&real, bin.join("agent")).expect("symlink alias");
+        let catalog = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            KnownAgent {
+                name: "Cursor",
+                binary: "agent",
+                args: &["acp"],
+                confirm_origin: Some(is_cursor_origin),
+            },
+        ];
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let candidates = discover_in(
+            &catalog,
+            cwd,
+            &test_search_path(&bin),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("discover candidates");
+        assert_eq!(
+            candidates,
+            vec![ExternalAcpCandidate {
+                name: "Cursor".into(),
+                executable: bin.join("cursor-agent").to_string_lossy().into_owned(),
+                args: vec!["acp".into()],
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_agent_alias_skips_unrelated_agent_binary() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("notcursor");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        write_executable(&bin.join("agent"), "#!/bin/sh\nexit 0\n");
+        let agent_rule = KnownAgent {
+            name: "Cursor",
+            binary: "agent",
+            args: &["acp"],
+            confirm_origin: Some(is_cursor_origin),
+        };
+        let search = OsString::from(bin.to_string_lossy().into_owned());
+        let detected = detect(&agent_rule, dir.path().to_str().expect("cwd"), &search).await;
+        assert!(detected.is_none());
+
+        let cursor_dir = dir.path().join("cursor-agent");
+        std::fs::create_dir_all(&cursor_dir).expect("cursor dir");
+        write_executable(&cursor_dir.join("agent"), "#!/bin/sh\nexit 0\n");
+        let cursor_search = OsString::from(cursor_dir.to_string_lossy().into_owned());
+        let confirmed = detect(
+            &agent_rule,
+            dir.path().to_str().expect("cwd"),
+            &cursor_search,
+        )
+        .await;
+        assert!(confirmed.is_some());
+    }
+
+    #[test]
+    fn cursor_origin_accepts_cursor_ancestors_and_rejects_unrelated_paths() {
+        assert!(!is_cursor_origin(Path::new("/tmp/notcursor/agent")));
+        assert!(!is_cursor_origin(Path::new(
+            "/Program Files/nodejs/node.exe"
+        )));
+        assert!(is_cursor_origin(Path::new(
+            "/Users/demo/.local/share/cursor-agent/versions/1.0/cursor-agent"
+        )));
+        assert!(is_cursor_origin(Path::new(
+            "/Users/demo/AppData/Roaming/npm/node_modules/@cursor/agent/dist/cli.js"
+        )));
+    }
+
+    #[test]
+    fn common_bin_dirs_includes_additional_agent_install_locations() {
+        let home = Path::new("/tmp/maka-home-test");
+        let dirs = common_bin_dirs_for(Some(home));
+        for expected in [
+            ".kimi-code/bin",
+            ".codebuddy/bin",
+            ".gemini/antigravity/bin",
+            "bin",
+        ] {
+            assert!(
+                dirs.contains(&home.join(expected)),
+                "expected {expected} in common_bin_dirs"
+            );
+        }
     }
 }

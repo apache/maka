@@ -22,7 +22,9 @@ import test from 'node:test';
 import { setImmediate as settle } from 'node:timers/promises';
 import { drainCleanups } from './settingsTestHost.mjs';
 
-const { createExternalAgentSettings } = await import('../app/externalAgentSettingsState.ts');
+const { createExternalAgentSettings, filterAcpCandidates } = await import(
+  '../app/externalAgentSettingsState.ts'
+);
 
 function deferred() {
   let resolve;
@@ -176,4 +178,38 @@ test('failed discovery keeps manual entry usable and refresh recovers', async (t
   h.owner.refreshAcpDiscovery(h.owner.action());
   await waitFor(() => h.owner.discovery().candidates.length === 1);
   assert.equal(h.owner.discovery().error, null);
+});
+
+test('discovery query filters candidates by name, executable, and args and resets on close', async (t) => {
+  const candidates = [
+    { name: 'Gemini CLI', executable: '/opt/homebrew/bin/gemini', args: ['--acp'] },
+    { name: 'DeepSeek Harness', executable: '/usr/local/bin/dsh', args: ['--profile', 'acp'] },
+    { name: 'Antigravity', executable: '/Users/demo/.local/bin/agy', args: ['acp'] },
+  ];
+  assert.equal(filterAcpCandidates(candidates, '').length, 3);
+  assert.deepEqual(
+    filterAcpCandidates(candidates, 'deepseek').map((c) => c.name),
+    ['DeepSeek Harness'],
+  );
+  assert.deepEqual(
+    filterAcpCandidates(candidates, '/.local/bin/agy').map((c) => c.name),
+    ['Antigravity'],
+  );
+  assert.deepEqual(
+    filterAcpCandidates(candidates, '--profile').map((c) => c.name),
+    ['DeepSeek Harness'],
+  );
+  assert.deepEqual(filterAcpCandidates(candidates, 'nonexistent'), []);
+
+  const h = createHarness(t);
+  h.activate();
+  await waitFor(() => h.owner.basis() !== null);
+
+  h.owner.openAddAcp(h.owner.action());
+  await waitFor(() => !h.owner.discovery().loading);
+  h.owner.setAcpDiscoveryQuery({ ...h.owner.action(), value: 'gem' });
+  assert.equal(h.owner.discovery().query, 'gem');
+
+  h.owner.closeEditor();
+  assert.equal(h.owner.discovery().query, '');
 });
