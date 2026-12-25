@@ -23,7 +23,9 @@ import type { AgentHistoryChunk } from '../app/bridge';
 import { createReplyActions, ReplyActions } from '../app/screens/chats/ChatQuotes';
 import { createMessageSelection } from '../app/screens/chats/messageSelection';
 import { MessageSelectionBar } from '../app/screens/chats/MessageSelectionBar';
+import { canShowReplyActions, moreReplyMenuItems } from '../app/screens/chats/replyActions';
 import { finalReply, projectReply, replyShare } from '../app/screens/chats/replyShare';
+import { isCompleteHistoryRow } from '../app/state/chat';
 import { currentToastMessage } from '../app/state/hostPool';
 import { Button } from '../app/ui';
 
@@ -105,6 +107,46 @@ mount(() => {
   const previewImage = (rows: Parameters<typeof projectReply>[0]) =>
     preview.set('Preview ' + ++previews + ': ' + projectReply(rows, 'txt').replaceAll('\n\n', ' '));
   const share = replyShare(complete, () => () => true, previewImage);
+  const filteredMore = moreReplyMenuItems(
+    [
+      { id: 'copy', label: 'Copy reply' },
+      { id: 'details', label: 'Details' },
+      { id: share.id, label: 'Share or export full reply…' },
+      { id: 'ask-side', label: 'Ask Side Question' },
+    ],
+    share.id,
+  ).map((item) => item.id);
+  const unterminated = row('historical', {
+    runId: 'past-run',
+    timing: { startedAt: 1, finished: null },
+  });
+  const foldedPartial = row('partial', { offset: 1 });
+  if (
+    filteredMore.join(',') !== 'details,ask-side' ||
+    !canShowReplyActions({
+      selecting: false,
+      hasReply: true,
+      turn: { bodies: [unterminated] },
+      activeRunId: null,
+      isCompleteRow: isCompleteHistoryRow,
+    }) ||
+    canShowReplyActions({
+      selecting: false,
+      hasReply: true,
+      turn: { bodies: [unterminated] },
+      activeRunId: 'past-run',
+      isCompleteRow: isCompleteHistoryRow,
+    }) ||
+    !canShowReplyActions({
+      selecting: false,
+      hasReply: true,
+      turn: { bodies: [foldedPartial], folded: foldedPartial.first },
+      activeRunId: null,
+      isCompleteRow: isCompleteHistoryRow,
+    })
+  ) {
+    throw new Error('Unexpected reply action policy');
+  }
   const batch = createMessageSelection({
     previewImage,
     canQuote: () => true,
@@ -119,6 +161,8 @@ mount(() => {
     compact: () => true,
   });
   const status = signal('ready');
+  const replyActionsEnabled = signal(true);
+  const senderMenuEnabled = signal(true);
   let closed = 0;
   const didClose = () => status.set(currentToastMessage() ?? 'closed ' + ++closed);
   return (
@@ -151,12 +195,27 @@ mount(() => {
       >
         <Text>Batch</Text>
       </Button>
+      <Button
+        accessibilityLabel="Toggle reply actions"
+        onPress={() => replyActionsEnabled.update((value) => !value)}
+      >
+        <Text>Toggle reply actions</Text>
+      </Button>
+      <Button
+        accessibilityLabel="Toggle sender menu"
+        onPress={() => senderMenuEnabled.update((value) => !value)}
+      >
+        <Text>Toggle sender menu</Text>
+      </Button>
       <ReplyActions
-        enabled
+        drag={() => {}}
+        menuEnabled={senderMenuEnabled()}
+        enabled={replyActionsEnabled()}
         details={{ label: 'Details', onSelect: () => status.set('details') }}
         bodies={bodies}
         actions={actions}
         onQuote={() => false}
+        onAskSide={() => status.set('ask-side')}
         share={{
           ...share,
           async onSelect() {
@@ -164,7 +223,9 @@ mount(() => {
             didClose();
           },
         }}
-      />
+      >
+        <Text>Reply body</Text>
+      </ReplyActions>
       <Button
         accessibilityLabel="Selection"
         onPress={async () => {

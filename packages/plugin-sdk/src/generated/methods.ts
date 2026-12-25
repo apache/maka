@@ -8412,6 +8412,7 @@ export interface ServiceMethods {
       mode: 'subscription';
       input: {
         query?: string;
+        limit?: number | null;
       };
       output: Runtime.AgentModelsPage;
     };
@@ -9999,6 +10000,7 @@ export interface ServiceMethods {
       mode: 'mutation';
       input: {
         path: string;
+        recursive?: boolean;
       };
       output: {
         deleted: boolean;
@@ -10090,6 +10092,7 @@ export interface ServiceMethods {
       input: {
         id: string;
         targetId: string;
+        title?: string | null;
       };
       output: {
         note: NotesMoveNoteOutput_NoteDocument;
@@ -10218,6 +10221,11 @@ export interface ServiceMethods {
             fromId: string;
             toId: string;
             revision: string;
+          }
+        | {
+            kind: 'folder_deleted';
+            path: string;
+            deletedIds: string[];
           }
         | {
             kind: 'folder_moved';
@@ -11194,6 +11202,8 @@ export interface AgentGithubPullRequestDetailOutput_AgentGitHubPullDetail {
   state: string;
   draft: boolean;
   merged: boolean;
+  mergedAt: string | null;
+  mergedBy: string | null;
   author: string;
   headRef: string;
   headSha: string;

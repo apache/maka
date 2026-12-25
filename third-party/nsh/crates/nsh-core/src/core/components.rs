@@ -10554,7 +10554,11 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .chain(overlay)
             .collect();
-        Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
+        Arc::new(
+            crate::keymap::Keymap::new(bindings)
+                .with_typed(typed)
+                .with_titles(self.components.js_keymap.titles.clone()),
+        )
     }
 
     /// The insets where `host` renders: its screen's or modal's, else the

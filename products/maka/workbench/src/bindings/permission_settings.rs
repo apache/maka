@@ -266,7 +266,7 @@ pub(super) async fn host_action(client: &Client, action: &str, grant: &str) -> R
         "request" => {
             let grant = serde_json::from_value(json!(grant)).map_err(|e| e.to_string())?;
             match client
-                .local_owner_control(Request::RequestComputerPermission { grant })
+                .host_control(Request::RequestComputerPermission { grant })
                 .await?
             {
                 Response::ComputerPermissionRequested(result) => result,

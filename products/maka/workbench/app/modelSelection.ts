@@ -48,6 +48,12 @@ export const routeKey = (backend: ModelBackend): string =>
 export const sameRoute = (left: BackendIdentity, right: BackendIdentity): boolean =>
   left === null || right === null ? left === right : routeKey(left) === routeKey(right);
 
+export {
+  groupModelChoices,
+  sourceGroupKey,
+  type ModelSourceGroup,
+} from './modelGroupingCore';
+
 export const availableSpeeds = (choice: ModelChoice | null) =>
   choice?.serviceTiers?.filter((tier) => tier.id !== 'default') ?? [];
 

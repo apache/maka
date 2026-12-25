@@ -867,6 +867,52 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
 }
 
 #[test]
+fn closing_overlay_keeps_its_origin_until_reopened() {
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+    use StyleValue::Number;
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    let anchor = |y| {
+        overlay_prop(
+            2,
+            OverlayProp::Anchor(OverlayAnchor::Point(point(px(160.0), px(y)))),
+        )
+    };
+    apply(&mut c, vec![anchor(440.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 20.0)));
+    assert!(batch.items.iter().any(|item| matches!(
+        item, MountItem::ViewProps { id: 2, props } if props.overlay_closing
+    )));
+    apply(&mut c, vec![anchor(40.0)]);
+    c.commit();
+    assert_eq!(c.measure(2).unwrap().page, point(px(100.0), px(340.0)));
+
+    apply(&mut c, vec![overlay_prop(2, OverlayProp::Closing(false))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 40.0, 120.0, 20.0)));
+}
+
+#[test]
 fn anchored_overlays_go_beside_their_anchor_and_follow_it() {
     use StyleValue::Number;
     let mut c = core();
