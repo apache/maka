@@ -107,7 +107,7 @@ impl Shell {
     #[cfg(target_os = "macos")]
     pub(crate) fn enable_permission_restart(&self, bindings: &maka_workbench::bindings::Bindings) {
         if let Some(controller) = self.updater.clone()
-            && crate::relaunch::supported()
+            && crate::relaunch::can_advertise()
         {
             let exit = self.exit.clone();
             bindings.set_permission_restart(move |reply| {
@@ -126,7 +126,7 @@ impl Shell {
             let _ = exit.send(());
         });
         if let Some(controller) = self.updater.clone()
-            && crate::relaunch::supported()
+            && crate::relaunch::can_advertise()
         {
             let mut params = config.host.params();
             params.insert("canRestart".into(), JsonValue::Bool(true));
@@ -319,7 +319,7 @@ impl Shell {
         crate::key_mapping::register(&config.host);
         #[cfg(target_os = "macos")]
         if let Some(controller) = self.updater.clone()
-            && crate::relaunch::supported()
+            && crate::relaunch::can_advertise()
         {
             let lease_exit = self.exit.clone();
             config.host.handle("desktopLeases.restart", move |call| {

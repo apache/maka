@@ -4647,6 +4647,7 @@
   "All available quick tools are in the menu.": "Tous les outils rapides disponibles sont déjà dans le menu.",
   "Shown when icon is visible": "Actif lorsque l’icône est visible",
   "{count} items": "{count} éléments",
+  "Hidden while restart is unavailable": "Masqué tant que le redémarrage est indisponible",
   "Hidden while updates are unavailable": "Masqué tant que les mises à jour sont indisponibles",
   "Idea": "Idée",
   "Filters": "Filtres",

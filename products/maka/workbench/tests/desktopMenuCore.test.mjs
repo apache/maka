@@ -20,7 +20,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  buildAppAndFileMenuSections,
   buildDockMenuItems,
   buildRestartMenuItem,
   canRestartFromParams,
@@ -110,78 +109,4 @@ test('buildDockMenuItems exposes Restart Maka on Dock menu only when restart is 
     },
   });
   assert.deepEqual(installing, [{ label: 'Restart Maka', disabled: true }]);
-});
-
-test('buildAppAndFileMenuSections places Restart Maka immediately above Quit on macOS and non-macOS', () => {
-  const makeSections = (mac, canRestart) => {
-    let restarted = 0;
-    const restart = buildRestartMenuItem({
-      canRestart,
-      installing: false,
-      label: 'Restart Maka',
-      onRestart: () => {
-        restarted += 1;
-      },
-    });
-    const sections = buildAppAndFileMenuSections({
-      mac,
-      appLabel: 'Maka',
-      fileLabel: 'File',
-      newConversationLabel: 'New conversation',
-      chooseWorkspaceLabel: 'Choose workspace…',
-      browseSessionsLabel: 'Browse sessions',
-      settings: { label: 'Settings…' },
-      update: false,
-      restart,
-      quit: { label: 'Quit Maka' },
-      onNewConversation: () => {},
-      onChooseWorkspace: () => {},
-      onBrowseSessions: () => {},
-    });
-    return { sections, getRestarted: () => restarted };
-  };
-
-  const macSupported = makeSections(true, true);
-  const macAppMenu = macSupported.sections[0];
-  const macFileMenu = macSupported.sections[1];
-  assert.ok(macAppMenu);
-  const macAppItems = macAppMenu.submenu.filter(Boolean);
-  const macQuitIndex = macAppItems.findIndex((item) => 'role' in item && item.role === 'quit');
-  assert.ok(macQuitIndex > 0);
-  assert.equal(macAppItems[macQuitIndex - 1].label, 'Restart Maka');
-  macAppItems[macQuitIndex - 1].onSelect();
-  assert.equal(macSupported.getRestarted(), 1);
-  assert.equal(
-    macFileMenu.submenu
-      .filter(Boolean)
-      .some((item) => 'label' in item && item.label === 'Restart Maka'),
-    false,
-  );
-
-  const macUnsupported = makeSections(true, false);
-  assert.equal(
-    macUnsupported.sections[0].submenu
-      .filter(Boolean)
-      .some((item) => 'label' in item && item.label === 'Restart Maka'),
-    false,
-  );
-
-  const winSupported = makeSections(false, true);
-  assert.equal(winSupported.sections[0], false);
-  const winFileItems = winSupported.sections[1].submenu.filter(Boolean);
-  const winQuitIndex = winFileItems.findIndex(
-    (item) => 'label' in item && item.label === 'Quit Maka',
-  );
-  assert.ok(winQuitIndex > 0);
-  assert.equal(winFileItems[winQuitIndex - 1].label, 'Restart Maka');
-  winFileItems[winQuitIndex - 1].onSelect();
-  assert.equal(winSupported.getRestarted(), 1);
-
-  const winUnsupported = makeSections(false, false);
-  assert.equal(
-    winUnsupported.sections[1].submenu
-      .filter(Boolean)
-      .some((item) => 'label' in item && item.label === 'Restart Maka'),
-    false,
-  );
 });

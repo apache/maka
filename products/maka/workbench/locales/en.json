@@ -4647,6 +4647,7 @@
   "All available quick tools are in the menu.": "All available quick tools are in the menu.",
   "Shown when icon is visible": "Shown when icon is visible",
   "{count} items": "{count} items",
+  "Hidden while restart is unavailable": "Hidden while restart is unavailable",
   "Hidden while updates are unavailable": "Hidden while updates are unavailable",
   "Idea": "Idea",
   "Filters": "Filters",

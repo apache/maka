@@ -4647,6 +4647,7 @@
   "All available quick tools are in the menu.": "所有可用的快速工具都已加入選單。",
   "Shown when icon is visible": "圖示可見時生效",
   "{count} items": "{count} 個項目",
+  "Hidden while restart is unavailable": "重新啟動無法使用時自動隱藏",
   "Hidden while updates are unavailable": "更新無法使用時自動隱藏",
   "Idea": "靈感",
   "Filters": "篩選",

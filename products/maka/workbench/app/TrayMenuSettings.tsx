@@ -287,11 +287,13 @@ export function TrayMenuSettings() {
               const id = () => (current() as Extract<TrayMenuEntry, { kind: 'system' }>).id;
               const hiddenByQuickTools = () => id() === 'quick-launcher' && !quickToolsEnabled();
               const hiddenByUpdates = () => id() === 'check-updates' && !updatesAvailable();
-              const hidden = () => hiddenByQuickTools() || hiddenByUpdates();
+              const hiddenByRestart = () => id() === 'restart' && !canRestartDesktop();
+              const hidden = () => hiddenByQuickTools() || hiddenByUpdates() || hiddenByRestart();
               const description = () => {
                 if (id() === 'quit') return tr('Always kept in the menu');
                 if (hiddenByQuickTools()) return tr('Hidden while quick tools are off');
                 if (hiddenByUpdates()) return tr('Hidden while updates are unavailable');
+                if (hiddenByRestart()) return tr('Hidden while restart is unavailable');
                 const shortcut = systemShortcut(id());
                 return shortcut ? `${tr('System')} · ${shortcut}` : tr('System');
               };

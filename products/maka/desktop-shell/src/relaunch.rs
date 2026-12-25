@@ -67,13 +67,17 @@ pub(crate) fn launcher_supported() -> bool {
     std::env::var(maka_updater::RELAUNCH_SUPPORTED_ENV).as_deref() == Ok("1")
 }
 
-pub(crate) fn supported() -> bool {
+pub(crate) fn can_advertise() -> bool {
     (launcher_supported() || DIRECT_LAUNCH.load(Ordering::Acquire))
-        && executable_identity().is_some_and(|id| STARTED_EXECUTABLE.get() == Some(&id))
+        && STARTED_EXECUTABLE.get().is_some()
+}
+
+fn supported() -> bool {
+    can_advertise() && executable_identity().is_some_and(|id| STARTED_EXECUTABLE.get() == Some(&id))
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn restart(
+fn dispatch_restart(
     call: Sender<Result<(), String>>,
     updater: Arc<crate::updater::Controller>,
     _exit: UnboundedSender<()>,
@@ -81,10 +85,6 @@ pub(crate) fn restart(
     use dispatch2::DispatchQueue;
     use nsh_platform_macos::objc2::MainThreadMarker;
 
-    if !supported() {
-        let _ = call.send(Err("The current launcher cannot reopen this desktop".into()));
-        return;
-    }
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("restart runs on AppKit's main thread");
         if !updater.reserve_desktop_restart() {
@@ -102,15 +102,11 @@ pub(crate) fn restart(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn restart(
+fn dispatch_restart(
     call: Sender<Result<(), String>>,
     updater: Arc<crate::updater::Controller>,
     exit: UnboundedSender<()>,
 ) {
-    if !supported() {
-        let _ = call.send(Err("The current launcher cannot reopen this desktop".into()));
-        return;
-    }
     if !updater.reserve_desktop_restart() {
         let _ = call.send(Err("An update or restart is in progress".into()));
         return;
@@ -125,6 +121,28 @@ pub(crate) fn restart(
     }
 }
 
+pub(crate) fn restart(
+    call: Sender<Result<(), String>>,
+    updater: Arc<crate::updater::Controller>,
+    exit: UnboundedSender<()>,
+) {
+    if !can_advertise() {
+        let _ = call.send(Err("The current launcher cannot reopen this desktop".into()));
+        return;
+    }
+    let runtime = updater.runtime().clone();
+    runtime.spawn(async move {
+        let ok = tokio::task::spawn_blocking(supported)
+            .await
+            .unwrap_or(false);
+        if !ok {
+            let _ = call.send(Err("The current launcher cannot reopen this desktop".into()));
+            return;
+        }
+        dispatch_restart(call, updater, exit);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +151,7 @@ mod tests {
     fn remember_and_direct_relaunch_enable_support() {
         remember_executable();
         enable_direct_relaunch();
+        assert!(can_advertise());
         assert!(supported());
     }
 }

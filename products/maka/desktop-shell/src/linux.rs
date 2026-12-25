@@ -277,12 +277,12 @@ fn run_deferred(
         updater.wait_for_in_flight_swap();
     }
     if let Some(detach) = detach_slot.borrow_mut().take() {
-        let quit_host = !crate::relaunch::is_restarting()
-            && updating_slot
-                .borrow()
-                .as_ref()
-                .is_none_or(|rx| !*rx.borrow());
-        glib::MainContext::default().block_on(detach.start(quit_host));
+        let updating = updating_slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|rx| *rx.borrow());
+        let disposition = ShutdownDisposition::resolve(updating, crate::relaunch::is_restarting());
+        glib::MainContext::default().block_on(detach.start(disposition));
     } else if let Some(runtime) = runtime_slot.borrow_mut().take() {
         runtime.shutdown_background();
     }
@@ -453,8 +453,9 @@ fn run(first: Connection, root: Root, runtime: tokio::runtime::Runtime) -> Resul
     updater_exit.wait_for_in_flight_swap();
     // Run host::quit only after GTK exits and any in-flight update swap settles,
     // matching AppKit and Direct2D so closing never races the live UI.
-    glib::MainContext::default()
-        .block_on(detach.start(!*updating_exit.borrow() && !crate::relaunch::is_restarting()));
+    let disposition =
+        ShutdownDisposition::resolve(*updating_exit.borrow(), crate::relaunch::is_restarting());
+    glib::MainContext::default().block_on(detach.start(disposition));
     if result == glib::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -750,8 +751,17 @@ fn follow(
                 PutResult::Accepted => {}
                 PutResult::DeferredToShutdown => return,
                 PutResult::QuitNow(bindings) => {
-                    if !*updating.borrow() {
-                        let _ = runtime.spawn(host::quit(bindings)).await;
+                    match ShutdownDisposition::resolve(
+                        *updating.borrow(),
+                        crate::relaunch::is_restarting(),
+                    ) {
+                        ShutdownDisposition::Quit => {
+                            let _ = runtime.spawn(host::quit(bindings)).await;
+                        }
+                        ShutdownDisposition::Detach => {
+                            let _ = runtime.spawn(detach_bindings(bindings)).await;
+                        }
+                        ShutdownDisposition::Drop => {}
                     }
                     return;
                 }
@@ -768,6 +778,33 @@ fn follow(
 /// Detaches the client once: its tasks stop and its Host connection closes.
 #[derive(Clone)]
 struct Detach(Rc<RefCell<DetachState>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownDisposition {
+    Quit,
+    Detach,
+    Drop,
+}
+
+impl ShutdownDisposition {
+    fn resolve(updating: bool, restarting: bool) -> Self {
+        if updating {
+            Self::Drop
+        } else if restarting {
+            Self::Detach
+        } else {
+            Self::Quit
+        }
+    }
+}
+
+async fn detach_bindings(bindings: Bindings) {
+    match tokio::time::timeout(host::DETACH_LIMIT, bindings.close()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("maka-desktop-shell: Host cleanup: {error}"),
+        Err(_) => eprintln!("maka-desktop-shell: Host cleanup did not finish in time"),
+    }
+}
 
 enum PutResult {
     Accepted,
@@ -812,26 +849,32 @@ impl Detach {
     }
 
     /// Starts detaching (once) after GTK exits and returns a future that ends when it has.
-    fn start(&self, quit_host: bool) -> impl Future<Output = ()> + use<> {
+    fn start(&self, disposition: ShutdownDisposition) -> impl Future<Output = ()> + use<> {
         let mut state = self.0.borrow_mut();
         if !state.started {
             state.quitting = true;
             state.started = true;
             let done = state.done.clone();
-            match state.bindings.take() {
-                Some(bindings) if quit_host => {
+            match (state.bindings.take(), disposition) {
+                (Some(bindings), ShutdownDisposition::Quit) => {
                     state.runtime.spawn(async move {
                         host::quit(bindings).await;
                         done.send_replace(true);
                     });
                 }
-                Some(_bindings) => {
+                (Some(bindings), ShutdownDisposition::Detach) => {
+                    state.runtime.spawn(async move {
+                        detach_bindings(bindings).await;
+                        done.send_replace(true);
+                    });
+                }
+                (Some(_bindings), ShutdownDisposition::Drop) => {
                     done.send_replace(true);
                 }
                 // Between two Hosts no client is connected; a move under way
                 // (the stale client closing, or the next Host being reached)
                 // finishes first.
-                None => {
+                (None, _) => {
                     let mut moving = state.moving.subscribe();
                     state.runtime.spawn(async move {
                         let _ = moving.wait_for(|moving| !*moving).await;

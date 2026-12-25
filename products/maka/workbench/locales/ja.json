@@ -4647,6 +4647,7 @@
   "All available quick tools are in the menu.": "利用可能なクイックツールはすべてメニューに追加されています。",
   "Shown when icon is visible": "アイコン表示時に有効",
   "{count} items": "{count} 項目",
+  "Hidden while restart is unavailable": "再起動が利用できない間は非表示",
   "Hidden while updates are unavailable": "アップデートが利用できない間は非表示",
   "Idea": "アイデア",
   "Filters": "フィルター",
