@@ -4498,6 +4498,7 @@ export function createConversationUi(
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
           },
+          botSession: () => botSession() ?? null,
           hideWorkspaceTools: (id) => Boolean(botSession()) && id === botSession(),
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,

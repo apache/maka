@@ -37,6 +37,13 @@ impl Processes {
         if input.command.is_some() && input.size.is_some() {
             return Err(failed("Pipe command cannot have a terminal size"));
         }
+        let is_agent = context.native_context::<NativeCallContext>().is_some();
+        let human_only = input.human_only.unwrap_or(false);
+        if is_agent && human_only {
+            return Err(failed(
+                "Human-only terminals cannot be started from an Agent context",
+            ));
+        }
         let configuration = self
             .terminal_session(&input.session_id, true, context)
             .await?
@@ -78,7 +85,6 @@ impl Processes {
         .await?;
         let workspace = captured.workspace;
         let requested_cwd = input.cwd;
-        let human_only = input.human_only.unwrap_or(false);
         let (command, source, pty, launch_cwd) =
             tokio::task::spawn_blocking(move || match input.command {
                 Some(source) => {
@@ -343,13 +349,15 @@ mod tests {
             resolve_terminal_launch_cwd(Some("repos/maka"), base, true, Some(home)).unwrap(),
             Some(std::path::PathBuf::from("/Users/alice/repos/maka"))
         );
+        let custom = std::env::temp_dir().join("maka-quick-terminal-custom");
+        let custom_str = custom.to_str().expect("temp dir utf-8");
         assert_eq!(
-            resolve_terminal_launch_cwd(Some("/tmp/custom"), base, true, Some(home)).unwrap(),
-            Some(std::path::PathBuf::from("/tmp/custom"))
+            resolve_terminal_launch_cwd(Some(custom_str), base, true, Some(home)).unwrap(),
+            Some(custom.clone())
         );
         assert_eq!(
-            resolve_terminal_launch_cwd(Some("/tmp/custom"), base, true, None).unwrap(),
-            Some(std::path::PathBuf::from("/tmp/custom"))
+            resolve_terminal_launch_cwd(Some(custom_str), base, true, None).unwrap(),
+            Some(custom)
         );
         assert!(matches!(
             resolve_terminal_launch_cwd(None, base, true, None),

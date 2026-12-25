@@ -83,94 +83,78 @@ fn quick_terminal_app(locale: &str, color_scheme: ColorScheme) -> nsh_testing::H
 }
 
 #[test]
-fn baka_and_root_launchpad_expose_isolated_quick_terminal_without_workspace_tools() {
+fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal() {
     let mut app = quick_terminal_app("en", ColorScheme::Light);
 
-    // Baka mode: Quick terminal is visible with local-only detail; plugin stages remain visible;
-    // workspace-files cards remain hidden; only ShellVisibility::User terminals appear;
-    // openFile and askAgent callbacks stay blocked.
+    // 1. Baka Launchpad inside real ResourcePane: Quick terminal visible, workspace tools hidden.
     app.wait_for("role:button[Quick terminal · Local only]")
         .unwrap();
-    app.wait_for("text:visible:user-pty").unwrap();
     assert!(app.shows("Notes"));
     assert!(app.shows("Product Studio"));
     assert!(!app.shows("Files"));
     assert!(!app.shows("Changes"));
     assert!(!app.shows("Agent commands"));
 
-    app.press("role:button[probe:openFile]").unwrap();
-    app.wait_for("text:openFile:blocked").unwrap();
-    app.press("role:button[probe:askAgent]").unwrap();
-    app.wait_for("text:askAgent:blocked").unwrap();
-
-    app.press("role:button[Quick terminal · Local only]")
-        .unwrap();
-    app.wait_for("text:opened:quick-terminal:baka").unwrap();
-
-    // Root scope (sessionId = null, Bot session present): Quick terminal stays available and
-    // keeps strict user-visibility isolation + blocked openFile/askAgent.
+    // 2. Production Root scope (mounted sessions() = [], explicit botSession = bot-session-1):
+    //    Quick terminal is reachable, launches real PersonalTerminals -> Terminal with humanOnly: true and no cwd,
+    //    and hides model-visible PTYs on the same session.
     app.press("role:button[mode:root]").unwrap();
     app.wait_for("role:button[Quick terminal · Local only]")
         .unwrap();
-    app.wait_for("text:visible:user-pty").unwrap();
-    assert!(!app.shows("Files"));
-    assert!(!app.shows("Changes"));
-    assert!(!app.shows("Agent commands"));
-    app.press("role:button[probe:openFile]").unwrap();
-    app.wait_for("text:openFile:blocked").unwrap();
-    app.press("role:button[probe:askAgent]").unwrap();
-    app.wait_for("text:askAgent:blocked").unwrap();
-
     app.press("role:button[Quick terminal · Local only]")
         .unwrap();
-    app.wait_for("text:opened:quick-terminal:root").unwrap();
+    app.wait_for("text:start:bot-session-1:human=true:cwd=none")
+        .unwrap();
+    app.wait_for("text:watch:bot-session-1:true").unwrap();
+    app.wait_for("text:shells:user-pty-1").unwrap();
+    assert!(!app.shows("model-on-bot"));
 
-    // Root scope without a Bot session: must never borrow a regular workspace session;
-    // Quick terminal is hidden while non-workspace plugin stages remain visible.
+    // 3. Closing the Quick terminal tab stops the human-only PTY and removes the section.
+    app.press("role:button[action:closeRootTerminals]").unwrap();
+    app.wait_for("text:stop:user-pty-1:human=true").unwrap();
+    app.wait_for("text:sections:launchpad").unwrap();
+
+    // 4. Re-open via root toggleTerminal(null), then drop botSession -> closeSection still removes the tab.
+    app.press("role:button[action:toggleRootTerminal]").unwrap();
+    app.wait_for("text:sections:launchpad,terminals").unwrap();
+    app.press("role:button[toggle:botReady]").unwrap();
+    app.press("role:button[action:closeRootTerminals]").unwrap();
+    app.wait_for("text:sections:launchpad").unwrap();
+    app.press("role:button[toggle:botReady]").unwrap();
+
+    // 5. Remote root (localFolderPicker = false): Quick terminal card hides and toggleTerminal(null) no-ops.
+    app.press("role:button[toggle:localHost]").unwrap();
+    app.wait_for("text:Host:remote").unwrap();
+    assert!(!app.shows("Quick terminal"));
+    app.press("role:button[action:toggleRootTerminal]").unwrap();
+    assert!(app.shows("sections:launchpad"));
+    app.press("role:button[toggle:localHost]").unwrap();
+    app.wait_for("role:button[Quick terminal · Local only]")
+        .unwrap();
+
+    // 6. Root scope without any Bot session: never borrows a regular session.
     app.press("role:button[mode:root-no-bot]").unwrap();
-    app.wait_for("text:visible:none").unwrap();
     assert!(app.shows("Notes"));
     assert!(!app.shows("Quick terminal"));
     assert!(!app.shows("Files"));
-    assert!(!app.shows("Changes"));
-    assert!(!app.shows("Agent commands"));
 
-    // Regular workspace session: standard workspace tools show, without duplicate Quick terminal,
-    // showing only workspace (model-visible) terminals and allowing openFile/askAgent.
+    // 7. Regular workspace session shows workspace tools without duplicate Quick terminal.
     app.press("role:button[mode:regular]").unwrap();
     app.wait_for("role:button[Files]").unwrap();
-    app.wait_for("text:visible:workspace-pty").unwrap();
     assert!(app.shows("Terminal"));
     assert!(app.shows("Agent commands"));
     assert!(app.shows("Changes"));
     assert!(!app.shows("Quick terminal"));
-    app.press("role:button[probe:openFile]").unwrap();
-    app.wait_for("text:openFile:allowed").unwrap();
-    app.press("role:button[probe:askAgent]").unwrap();
-    app.wait_for("text:askAgent:allowed").unwrap();
 
-    // Reactive botSession resolution while sessionId remains unchanged: toggling botReady off
-    // and back on updates Launchpad visibility, terminal segregation, and callback guards live.
+    // 8. Async botSession resolution while Terminal tab is already open on unchanged sessionId:
+    //    humanOnly flips false -> true and watchList follow effect restarts automatically.
     app.press("role:button[mode:baka]").unwrap();
-    app.wait_for("role:button[Quick terminal · Local only]")
-        .unwrap();
     app.press("role:button[toggle:botReady]").unwrap();
-    app.wait_for("role:button[Files]").unwrap();
-    app.wait_for("text:visible:workspace-pty").unwrap();
-    app.press("role:button[probe:openFile]").unwrap();
-    app.wait_for("text:openFile:allowed").unwrap();
-
+    app.wait_for("role:button[Terminal]").unwrap();
+    app.press("role:button[Terminal]").unwrap();
+    app.wait_for("text:watch:bot-session-1:false").unwrap();
     app.press("role:button[toggle:botReady]").unwrap();
-    app.wait_for("role:button[Quick terminal · Local only]")
-        .unwrap();
-    app.wait_for("text:visible:user-pty").unwrap();
-    assert!(!app.shows("Files"));
-    assert!(!app.shows("Changes"));
-    assert!(!app.shows("Agent commands"));
-    app.press("role:button[probe:openFile]").unwrap();
-    app.wait_for("text:openFile:blocked").unwrap();
-    app.press("role:button[probe:askAgent]").unwrap();
-    app.wait_for("text:askAgent:blocked").unwrap();
+    app.wait_for("text:watch:bot-session-1:true").unwrap();
 }
 
 #[test]

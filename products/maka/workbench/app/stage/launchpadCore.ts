@@ -82,8 +82,10 @@ export function resolveTerminalBackingSession(
   sessionId: string | null,
   sessions: readonly string[],
   hideWorkspaceTools?: (sessionId: string) => boolean,
+  botSessionId?: string | null,
 ): string | null {
   if (sessionId !== null) return sessionId;
+  if (botSessionId) return botSessionId;
   // Root scope only backs its human-only quick terminal with the hidden-workspace Bot
   // session ($HOME); never borrow a regular workspace session.
   return sessions.find((id) => hideWorkspaceTools?.(id) ?? false) ?? null;
@@ -92,7 +94,10 @@ export function resolveTerminalBackingSession(
 export function canOpenTerminalSection(
   sessionId: string | null,
   backingSessionId: string | null,
+  options?: { hideWorkspaceTools?: boolean; localHost?: boolean },
 ): boolean {
+  const humanOnly = isHumanOnlyTerminalScope(sessionId, options?.hideWorkspaceTools);
+  if (humanOnly && options?.localHost === false) return false;
   return sessionId !== null || (backingSessionId !== null && backingSessionId !== '');
 }
 

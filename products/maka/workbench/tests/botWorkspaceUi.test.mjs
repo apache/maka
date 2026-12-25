@@ -328,9 +328,30 @@ test('root-scoped human quick terminal enables isolated terminal in Bot and root
   assert.equal(isHumanOnlyTerminalScope('regular-session-1', false), false);
 
   assert.equal(resolveTerminalBackingSession(null, sessions, hideForBot), 'bot-session-1');
+  // Production Root scope has sessions() = [] and resolves backing from explicit botSession.
+  assert.equal(
+    resolveTerminalBackingSession(null, [], hideForBot, 'bot-session-1'),
+    'bot-session-1',
+  );
   // Root scope must never borrow a regular workspace session when no Bot session exists.
   assert.equal(resolveTerminalBackingSession(null, ['regular-session-1'], hideForBot), null);
   assert.equal(resolveTerminalBackingSession(null, [], hideForBot), null);
+  // Remote roots hide human-only Quick terminal while keeping regular workspace terminals available.
+  assert.equal(canOpenTerminalSection(null, 'bot-session-1', { localHost: false }), false);
+  assert.equal(
+    canOpenTerminalSection('bot-session-1', 'bot-session-1', {
+      hideWorkspaceTools: true,
+      localHost: false,
+    }),
+    false,
+  );
+  assert.equal(
+    canOpenTerminalSection('regular-session-1', 'regular-session-1', {
+      hideWorkspaceTools: false,
+      localHost: false,
+    }),
+    true,
+  );
   assert.equal(
     resolveTerminalBackingSession('bot-session-1', sessions, hideForBot),
     'bot-session-1',

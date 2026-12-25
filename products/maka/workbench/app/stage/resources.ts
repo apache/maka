@@ -175,6 +175,7 @@ export function createResources(
     onToggle?(open: boolean): void;
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
+    botSession?(): string | null;
     hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
@@ -415,8 +416,15 @@ export function createResources(
   const workspaceToolsHidden = (sessionId: string | null) =>
     sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false);
 
+  const localHost = () => host.localFolderPicker !== false;
+
   const terminalBackingFor = (sessionId: string | null) =>
-    resolveTerminalBackingSession(sessionId, options.sessions(), options.hideWorkspaceTools);
+    resolveTerminalBackingSession(
+      sessionId,
+      options.sessions(),
+      options.hideWorkspaceTools,
+      options.botSession?.() ?? null,
+    );
 
   const terminalBackingSession = computed(() => terminalBackingFor(session()));
 
@@ -424,9 +432,15 @@ export function createResources(
     isHumanOnlyTerminalScope(session(), workspaceToolsHidden(session())),
   );
 
+  const canOpenTerminalFor = (sessionId: string | null) =>
+    canOpenTerminalSection(sessionId, terminalBackingFor(sessionId), {
+      hideWorkspaceTools: workspaceToolsHidden(sessionId),
+      localHost: localHost(),
+    });
+
   const canOpenHumanQuickTerminal = (sessionId: string | null) =>
     isHumanOnlyTerminalScope(sessionId, workspaceToolsHidden(sessionId)) &&
-    canOpenTerminalSection(sessionId, terminalBackingFor(sessionId));
+    canOpenTerminalFor(sessionId);
 
   const reveal = () => {
     if (!shown()) {
@@ -934,7 +948,7 @@ export function createResources(
 
   const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
     if (target.kind === 'terminals') {
-      if (!canOpenTerminalSection(target.sessionId, terminalBackingFor(target.sessionId))) return;
+      if (!canOpenTerminalFor(target.sessionId)) return;
     } else {
       if (target.sessionId === null && target.kind !== 'launchpad') return;
       if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
@@ -1154,6 +1168,7 @@ export function createResources(
     if (target.section === 'terminals') {
       const terminalSession = terminalBackingFor(target.sessionId);
       if (terminalSession !== null) terminals.requestCloseAll(terminalSession);
+      else removeSection('terminals');
     } else removeSection(target.section);
   };
 
@@ -1541,9 +1556,15 @@ export function createResources(
     imageViewer.set(state);
   };
 
+  const terminalSessions = () => {
+    const mounted = options.sessions();
+    const bot = options.botSession?.();
+    return bot && !mounted.includes(bot) ? [...mounted, bot] : mounted;
+  };
+
   const terminals = createTerminals(host, {
     sessionId: terminalBackingSession,
-    sessions: options.sessions,
+    sessions: terminalSessions,
     active: () => {
       const section = active();
       return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
@@ -1610,7 +1631,7 @@ export function createResources(
   const toggleTerminal = (sessionId: string | null) => {
     const targetScope = scopeForSession(sessionId);
     if (!admitsScope(targetScope)) return;
-    if (!canOpenTerminalSection(sessionId, terminalBackingFor(sessionId))) return;
+    if (!canOpenTerminalFor(sessionId)) return;
     if (shown() && sameScope(scope(), targetScope) && active() === 'terminals') {
       const onlyTerminal =
         openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;

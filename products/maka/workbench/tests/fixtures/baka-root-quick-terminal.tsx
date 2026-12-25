@@ -20,39 +20,51 @@
 import { host as nativeHost } from 'maka/host';
 import { mount, signal, Text, View, type JSX } from 'nsh';
 import { Button } from 'nsh/base';
-import type { UiContributionRef, UiRuntime } from '../../../../../packages/plugin-sdk/src/index.js';
+import type {
+  ResourceUpdate,
+  TerminalOutputEvent,
+  UiContributionRef,
+  UiRuntime,
+} from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { currentLocale, tr } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
-import { createReviewStore } from '../../app/reviewState';
-import { StageLaunchpad } from '../../app/StageLaunchpad';
-import {
-  canOpenTerminalSection,
-  isHumanOnlyTerminalScope,
-  isPersonalTerminalForScope,
-  resolveTerminalBackingSession,
-  WORKSPACE_FILES_PACKAGE_ID,
-} from '../../app/stage/launchpadCore';
-import { C, captionTextStyle, fontWeights, layered, radius, sheetStyle } from '../../app/ui';
+import { viewRuntimeContext } from '../../app/plugins/viewContext';
+import { WORKSPACE_FILES_PACKAGE_ID } from '../../app/stage/launchpadCore';
+import { ResourcePane } from '../../app/stage/ResourcePane';
+import { createResources } from '../../app/stage/resources';
+import { C, captionTextStyle, fontWeights, layered, radius } from '../../app/ui';
 
 type Mode = 'baka' | 'root' | 'root-no-bot' | 'regular';
 
-const SAMPLE_TERMINALS = [
-  {
-    id: 'user-pty',
-    initiator: 'user' as const,
-    ownership: { kind: 'local' },
-    visibility: 'user' as const,
-    result: { mode: 'pty' },
-  },
-  {
-    id: 'workspace-pty',
-    initiator: 'user' as const,
-    ownership: { kind: 'local' },
-    visibility: 'model' as const,
-    result: { mode: 'pty' },
-  },
-];
+const PTY_SIZE = { cols: 80, rows: 24 };
+const completed = <T,>(value: T) => ({ kind: 'completed' as const, value });
+
+function makeStream(...initial: unknown[]) {
+  const queue = [...initial];
+  let wake: ((value: unknown) => void) | undefined;
+  return {
+    next() {
+      if (queue.length) return Promise.resolve(completed(queue.shift()));
+      return new Promise((resolve) => {
+        wake = resolve;
+      });
+    },
+    emit(value: unknown) {
+      if (wake) {
+        const resolve = wake;
+        wake = undefined;
+        resolve(completed(value));
+      } else {
+        queue.push(value);
+      }
+    },
+    async close() {
+      wake?.(null);
+      wake = undefined;
+    },
+  };
+}
 
 function makeStage(
   pkgId: string,
@@ -80,6 +92,34 @@ function makeStage(
   } as unknown as UiContributionRef;
 }
 
+function makePty(
+  sessionId: string,
+  ref: string,
+  visibility: 'user' | 'model',
+  cwd: string,
+  cmd: string,
+  startedAt: number,
+): ResourceUpdate {
+  return {
+    sessionId,
+    ownership: { kind: 'local' },
+    correlation: {},
+    visibility,
+    initiator: 'user',
+    result: {
+      ref,
+      kind: 'shell_run',
+      mode: 'pty',
+      status: 'running',
+      cwd,
+      cmd,
+      startedAt,
+      updatedAt: startedAt,
+      revision: 1,
+    },
+  };
+}
+
 mount(() => {
   const rawLocale =
     typeof nativeHost?.systemLocale === 'string' && nativeHost.systemLocale.length > 0
@@ -90,15 +130,183 @@ mount(() => {
 
   const mode = signal<Mode>('baka');
   const botReady = signal(true);
-  const opened = signal('none');
-  const guardResult = signal('guard:idle');
+  const localHost = signal(true);
+  const startLog = signal('start:none');
+  const watchLog = signal('watch:none');
+  const stopLog = signal('stop:none');
+
+  const shells: ResourceUpdate[] = [
+    makePty('bot-session-1', 'model-on-bot', 'model', '/workspace/hidden', 'workspace-shell', 1),
+    makePty(
+      'regular-session-1',
+      'workspace-pty',
+      'model',
+      '/workspace/project',
+      'project-shell',
+      2,
+    ),
+  ];
+  let nextShell = 0;
+  let nextController = 0;
+  const listListeners = new Set<() => void>();
+
+  const filteredPage = (sessionId: string, humanOnly?: boolean) => {
+    const items = shells.filter((entry) => {
+      if (entry.sessionId !== sessionId) return false;
+      if (humanOnly === true) return entry.visibility === 'user';
+      if (humanOnly === false) return entry.visibility === 'model';
+      return true;
+    });
+    return {
+      resources: items,
+      total: items.length,
+      revision: items
+        .map((s) => `${s.result.ref}:${s.result.revision}:${s.result.status}`)
+        .join(','),
+    };
+  };
+
+  const notifyLists = () => {
+    for (const fn of listListeners) fn();
+  };
 
   const host = {
-    query: async () => null,
+    get localFolderPicker() {
+      return localHost();
+    },
     pathLabel: (p: { bytesBase64: string }) => p.bytesBase64,
+    async query(service: string, method: string, input: any) {
+      if (service === 'terminal' && method === 'list') {
+        return completed(filteredPage(input.sessionId, input.humanOnly));
+      }
+      return null;
+    },
+    async subscribe(service: string, method: string, input: any) {
+      if (service === 'terminal' && method === 'watchList') {
+        watchLog.set(`watch:${input.sessionId}:${String(input.humanOnly)}`);
+        const s = makeStream(filteredPage(input.sessionId, input.humanOnly));
+        const push = () => s.emit(filteredPage(input.sessionId, input.humanOnly));
+        listListeners.add(push);
+        return {
+          ...s,
+          async close() {
+            listListeners.delete(push);
+            await s.close();
+          },
+        };
+      }
+      if (service === 'terminal' && method === 'acquire') {
+        const shell = shells.find((entry) => entry.result.ref === input.ref);
+        if (!shell) throw new Error('Active PTY is not available');
+        const output = {
+          mode: 'pty' as const,
+          ...PTY_SIZE,
+          screen: '',
+          scrollback: '',
+          cursor: { x: 0, y: 0, visible: true },
+          alternateScreen: false,
+          truncated: false,
+          redacted: false,
+        };
+        const resource: ResourceUpdate = { ...shell, result: { ...shell.result, output } };
+        const controllerId = `ctrl-${++nextController}`;
+        return makeStream({ held: true, controllerId, nextSequence: 1, resource });
+      }
+      if (service === 'terminal' && method === 'watchOutput') {
+        const geometry = { size: PTY_SIZE, initialSize: PTY_SIZE };
+        const events: TerminalOutputEvent[] = [
+          { kind: 'resize', sequence: 1, ...geometry },
+          { kind: 'data', sequence: 2, ...geometry, dataBase64: 'UXVpY2sgb2s=' },
+          { kind: 'pending', after: 2, ...geometry },
+        ];
+        return makeStream(...events);
+      }
+      return makeStream();
+    },
+    session(sid: string) {
+      return {
+        sessionId: sid,
+        async pendingTerminals() {
+          return [];
+        },
+        async terminal(method: string, input: any) {
+          if (method === 'start') {
+            const ref = `user-pty-${++nextShell}`;
+            const humanOnly = Boolean(input.humanOnly);
+            startLog.set(`start:${input.sessionId}:human=${humanOnly}:cwd=${input.cwd ?? 'none'}`);
+            const created = makePty(
+              input.sessionId,
+              ref,
+              humanOnly ? 'user' : 'model',
+              humanOnly ? '/Users/alice' : '/workspace/project',
+              humanOnly ? 'quick-shell' : 'workspace-shell',
+              shells.length + 10,
+            );
+            shells.push(created);
+            notifyLists();
+            return {
+              reply: {
+                receipt: {
+                  kind: 'recorded',
+                  outcome: { kind: 'returned', result: { value: completed(created) } },
+                },
+              },
+            };
+          }
+          if (method === 'stop') {
+            stopLog.set(`stop:${input.ref}:human=${String(input.humanOnly)}`);
+            const idx = shells.findIndex((entry) => entry.result.ref === input.ref);
+            if (idx >= 0) {
+              const prev = shells[idx]!;
+              shells[idx] = {
+                ...prev,
+                result: {
+                  ...prev.result,
+                  status: 'cancelled',
+                  revision: prev.result.revision + 1,
+                },
+              };
+              notifyLists();
+            }
+            return {
+              reply: {
+                receipt: {
+                  kind: 'recorded',
+                  outcome: {
+                    kind: 'returned',
+                    result: { value: completed({ applied: true, resource: shells[idx] }) },
+                  },
+                },
+              },
+            };
+          }
+          if (method === 'release') {
+            return {
+              reply: {
+                receipt: {
+                  kind: 'recorded',
+                  outcome: {
+                    kind: 'returned',
+                    result: {
+                      value: completed({ controllerId: input.controllerId, released: true }),
+                    },
+                  },
+                },
+              },
+            };
+          }
+          return {
+            reply: {
+              receipt: {
+                kind: 'recorded',
+                outcome: { kind: 'returned', result: { value: completed({}) } },
+              },
+            },
+          };
+        },
+      };
+    },
   } as unknown as Host;
-
-  const reviewStore = createReviewStore();
 
   const stages: readonly UiContributionRef[] = [
     makeStage(WORKSPACE_FILES_PACKAGE_ID, 'terminals', 'Terminal', 'terminal', 20),
@@ -111,209 +319,181 @@ mount(() => {
   ];
 
   const runtime = {
+    ready: () => true,
+    locale: () => currentLocale(),
     stages: () => stages,
     searchStages: async () => [],
+    handleStages: () => () => {},
+    renderer: () => null,
   } as unknown as UiRuntime<JSX.Element>;
 
-  const sessions = () =>
-    mode() === 'root-no-bot' ? ['regular-session-1'] : ['regular-session-1', 'bot-session-1'];
-  const isHiddenSession = (sid: string) => botReady() && sid === 'bot-session-1';
-  const sessionId = () =>
-    mode() === 'baka' ? 'bot-session-1' : mode() === 'regular' ? 'regular-session-1' : null;
-  const hideWorkspaceTools = () => {
-    const sid = sessionId();
-    return sid !== null && isHiddenSession(sid);
-  };
-  const backingSession = () =>
-    resolveTerminalBackingSession(sessionId(), sessions(), isHiddenSession);
-  const humanOnlyTerminal = () => isHumanOnlyTerminalScope(sessionId(), hideWorkspaceTools());
-  const canOpenHumanQuickTerminal = () =>
-    humanOnlyTerminal() && canOpenTerminalSection(sessionId(), backingSession());
-  const visibleTerminals = () => {
-    if (!canOpenTerminalSection(sessionId(), backingSession())) return 'visible:none';
-    const ids = SAMPLE_TERMINALS.filter((entry) =>
-      isPersonalTerminalForScope(entry, humanOnlyTerminal()),
-    ).map((entry) => entry.id);
-    return `visible:${ids.join(',') || 'none'}`;
+  const botSessionId = () =>
+    mode() === 'root-no-bot' ? null : botReady() ? 'bot-session-1' : null;
+  const mountedSessions = () =>
+    mode() === 'baka' ? ['bot-session-1'] : mode() === 'regular' ? ['regular-session-1'] : [];
+
+  const resources = createResources(host, {
+    runtime,
+    sessions: mountedSessions,
+    botSession: botSessionId,
+    blocked: () => false,
+    directory: (sid) => (sid === 'regular-session-1' ? '/workspace/project' : '/Users/alice'),
+    hideWorkspaceTools: (sid) => Boolean(botSessionId()) && sid === botSessionId(),
+    canPrompt: () => true,
+    prompt: () => true,
+    report: () => {},
+  });
+
+  const switchMode = (next: Mode) => {
+    mode.set(next);
+    if (next === 'baka') resources.openLaunchpad({ sessionId: 'bot-session-1' });
+    else if (next === 'regular') resources.openLaunchpad({ sessionId: 'regular-session-1' });
+    else resources.openLaunchpad({ sessionId: null });
   };
 
-  const probeOpenFile = () => {
-    if (humanOnlyTerminal() || sessionId() === null) {
-      guardResult.set('openFile:blocked');
-      return;
-    }
-    guardResult.set('openFile:allowed');
-  };
-
-  const probeAskAgent = () => {
-    if (humanOnlyTerminal() || sessionId() === null) {
-      guardResult.set('askAgent:blocked');
-      return;
-    }
-    guardResult.set('askAgent:allowed');
-  };
+  resources.openLaunchpad({ sessionId: 'bot-session-1' });
+  const ViewRuntime = viewRuntimeContext.Provider;
 
   return (
     <HostProvider value={host}>
-      <View
-        style={{
-          flex: 1,
-          backgroundColor: C.background,
-          flexDirection: 'row',
-        }}
-      >
-        {/* Left pane: Baka / Session context preview */}
-        <View
-          style={{
-            width: 340,
-            borderRightWidth: 1,
-            borderRightColor: C.lineSoft,
-            padding: 20,
-            gap: 12,
-            backgroundColor: C.background,
-          }}
-        >
-          <Text style={{ fontSize: 15, fontWeight: fontWeights.semibold, color: C.text }}>
-            {mode() === 'baka' ? 'Baka' : mode() === 'regular' ? 'Workspace' : 'Root'}
-          </Text>
-          <View style={{ ...sheetStyle(12), padding: 12, gap: 6 }}>
-            <Text style={{ ...captionTextStyle, color: C.secondary }}>
-              {mode() === 'baka'
-                ? currentLocale().startsWith('zh')
-                  ? 'Baka 不直接接触本地文件与命令；右侧栏仅保留本机用户专用的快捷终端。'
-                  : 'Baka never touches local files or commands; the Stage offers a local-only Quick terminal for you.'
-                : tr('Terminal')}
-            </Text>
-          </View>
-          <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
-            <Button
-              accessibilityLabel="mode:baka"
-              onPress={() => mode.set('baka')}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: mode() === 'baka' ? layered(C.card, 'selected') : C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>Baka</Text>
-            </Button>
-            <Button
-              accessibilityLabel="mode:root"
-              onPress={() => mode.set('root')}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: mode() === 'root' ? layered(C.card, 'selected') : C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>Root</Text>
-            </Button>
-            <Button
-              accessibilityLabel="mode:root-no-bot"
-              onPress={() => mode.set('root-no-bot')}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: mode() === 'root-no-bot' ? layered(C.card, 'selected') : C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>Root (No Bot)</Text>
-            </Button>
-            <Button
-              accessibilityLabel="mode:regular"
-              onPress={() => mode.set('regular')}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: mode() === 'regular' ? layered(C.card, 'selected') : C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>Regular</Text>
-            </Button>
-            <Button
-              accessibilityLabel="toggle:botReady"
-              onPress={() => botReady.set(!botReady())}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {botReady() ? 'Bot:ready' : 'Bot:pending'}
-              </Text>
-            </Button>
-            <Button
-              accessibilityLabel="probe:openFile"
-              onPress={probeOpenFile}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>OpenFile</Text>
-            </Button>
-            <Button
-              accessibilityLabel="probe:askAgent"
-              onPress={probeAskAgent}
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 6,
-                borderRadius: radius(8),
-                backgroundColor: C.card,
-              }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>AskAgent</Text>
-            </Button>
-          </View>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{opened()}</Text>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{visibleTerminals()}</Text>
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{guardResult()}</Text>
-        </View>
-
-        {/* Right pane: Stage Launchpad */}
-        <View style={{ flex: 1, minWidth: 0, backgroundColor: C.background }}>
+      <ViewRuntime value={runtime}>
+        <View style={{ flex: 1, backgroundColor: C.background, flexDirection: 'row' }}>
           <View
             style={{
-              height: 40,
-              borderBottomWidth: 1,
-              borderBottomColor: C.lineSoft,
-              paddingHorizontal: 16,
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
+              width: 260,
+              borderRightWidth: 1,
+              borderRightColor: C.lineSoft,
+              padding: 12,
+              gap: 8,
             }}
           >
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
-              {tr('New tab')}
+            <Text style={{ fontSize: 14, fontWeight: fontWeights.semibold, color: C.text }}>
+              {mode() === 'baka' ? 'Baka' : mode() === 'regular' ? 'Workspace' : 'Root'}
             </Text>
-            <If when={humanOnlyTerminal()}>
-              <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Local only')}</Text>
-            </If>
+            <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
+              <Button
+                accessibilityLabel="mode:baka"
+                onPress={() => switchMode('baka')}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: mode() === 'baka' ? layered(C.card, 'selected') : C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>Baka</Text>
+              </Button>
+              <Button
+                accessibilityLabel="mode:root"
+                onPress={() => switchMode('root')}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: mode() === 'root' ? layered(C.card, 'selected') : C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>Root</Text>
+              </Button>
+              <Button
+                accessibilityLabel="mode:root-no-bot"
+                onPress={() => switchMode('root-no-bot')}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: mode() === 'root-no-bot' ? layered(C.card, 'selected') : C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>Root No Bot</Text>
+              </Button>
+              <Button
+                accessibilityLabel="mode:regular"
+                onPress={() => switchMode('regular')}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: mode() === 'regular' ? layered(C.card, 'selected') : C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>Regular</Text>
+              </Button>
+              <Button
+                accessibilityLabel="toggle:botReady"
+                onPress={() => botReady.set(!botReady())}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>
+                  {botReady() ? 'Bot:ready' : 'Bot:pending'}
+                </Text>
+              </Button>
+              <Button
+                accessibilityLabel="toggle:localHost"
+                onPress={() => localHost.set(!localHost())}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>
+                  {localHost() ? 'Host:local' : 'Host:remote'}
+                </Text>
+              </Button>
+              <Button
+                accessibilityLabel="action:toggleRootTerminal"
+                onPress={() => resources.toggleTerminal(null)}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>Toggle Root Term</Text>
+              </Button>
+              <Button
+                accessibilityLabel="action:closeRootTerminals"
+                onPress={() => resources.closeSection({ sessionId: null, section: 'terminals' })}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  borderRadius: radius(8),
+                  backgroundColor: C.card,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.text }}>Close Root Term</Text>
+              </Button>
+            </View>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{startLog()}</Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{watchLog()}</Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>{stopLog()}</Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {`sections:${resources.openSections().join(',')}`}
+            </Text>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {`shells:${
+                resources.terminals
+                  .shells()
+                  .map((s) => s.value().result.ref)
+                  .join(',') || 'none'
+              }`}
+            </Text>
           </View>
-          <StageLaunchpad
-            sessionId={sessionId()}
-            hideWorkspaceTools={hideWorkspaceTools}
-            canOpenHumanQuickTerminal={canOpenHumanQuickTerminal}
-            reviewStore={reviewStore}
-            runtime={runtime}
-            openTerminals={() => opened.set(`opened:quick-terminal:${mode()}`)}
-            openAgentTerminals={() => opened.set('opened:agent-terminals')}
-            openChanges={() => opened.set('opened:changes')}
-            openFiles={() => opened.set('opened:files')}
-            openFile={() => {}}
-            openPullRequest={() => {}}
-            openPluginStage={(item) => opened.set(`opened:stage:${item.id}`)}
-          />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Each of={resources.scope() ? [resources.scope()!] : []} key={(scope) => scope}>
+              {() => <ResourcePane resources={resources} docked={true} />}
+            </Each>
+          </View>
         </View>
-      </View>
+      </ViewRuntime>
     </HostProvider>
   );
 });

@@ -728,9 +728,15 @@ export function createTerminals(
 
   effect(() => {
     const selectedSession = options.sessionId();
+    const humanOnly = isHumanOnly();
     const observing = observe();
     untracked(() => {
-      if (selectedSession && selectedSession === scope?.sessionId && observing) {
+      if (
+        selectedSession &&
+        selectedSession === scope?.sessionId &&
+        humanOnly === scopeHumanOnly &&
+        observing
+      ) {
         if (!watch) follow(selectedSession);
       } else stopList();
     });
