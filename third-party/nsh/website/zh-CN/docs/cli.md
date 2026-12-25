@@ -138,7 +138,7 @@ nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst]
 ## nsh test
 
 ```sh
-nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
+nsh test [PATH] [--filter <NAME>] [--only-failed] [--bail[=<N>]] [--retry <N>] [--changed[=<BASE>]] [--release] [--coverage] [--trace] [--fps] [--reporter <REPORTER>] [--junit <FILE>] [--jobs <N>] [--target <TARGET>] [--browser <PATH>] [--web-host <JS>] [--device <DEVICE>] [--display <N>] [--foreground] [--headless] [--attach[=<PORT>]]
 ```
 
 以无界面方式运行应用的测试（[测试](./testing-and-trace.md)）：运行目录 `PATH`（默认为当前目录；跳过隐藏目录、`node_modules`、`target` 和 Git 忽略的内容，除非 `PATH` 就是这个目录）中的测试文件（`*.test.tsx`、`*.test.ts`，导入 `nsh/test`），或者测试文件 `PATH` 本身。如果传入的是带有自己 Rust crate 的应用（`nsh.json` `"rust"`：Rust 应用，或带 crate 的 TSX 应用）的目录，它会先在目录中每个 crate 自己的目录下运行 `cargo test`，并把每个 Rust 测试与 TypeScript 测试一起显示和计数，归在其测试目标的文件下（`src/lib.rs › tests::adds`）；只有 Rust 测试的 Rust 应用也这样测试。每个测试文件在各自的引擎上运行，测试打开的每个应用又在另一个全新的引擎上运行。它为每个测试打印一行；失败时还会打印抛出的内容、它在测试文件中的位置和屏幕上的文字。只要有失败，就以非零退出码结束。如果传入的是应用入口（`nsh test App.tsx`；Rust 应用为 `nsh test nsh.json`），它会在真实网络下打开应用，让它运行 1.2 s，然后执行标准输入给出的步骤（`await app.press("Add")`，其中 `app` 就是这个应用）。TSX 应用在 CLI 自己的进程里运行；带有自己 Rust crate 的应用在用这些 crate 构建的无界面运行器中运行，由 CLI 为它构建入口。除非测试以 Android 打开应用（`open` 的 `platform`），无界面运行按 iOS 处理：`platform.os` 为 `"ios"`，`ios:` 类和 `ios={{…}}` 属性都会生效。
@@ -151,10 +151,15 @@ nsh test [PATH] [--filter <NAME>] [--release] [--coverage] [--trace] [--fps] [--
 | 参数 | 说明 |
 |---|---|
 | `--filter <NAME>` | 只运行名称（前面带上所在 `describe` 块的名称）包含 `NAME` 的测试；对 crate 则是 `cargo test <NAME>`。 |
+| `--only-failed` | 只重新运行上一次运行中失败的测试文件和测试用例（记录在 `.nsh/test/last-failed.json`）。 |
+| `--bail[=<N>]` | 出现 `N` 次失败后，停止运行剩余的测试和文件（不带值时为 1）。省略 `N` 时，请把 `PATH` 写在 `--bail` 前面，或写成 `--bail=N` 或 `--`。 |
+| `--retry <N>` | 失败的测试最多再重试 `N` 次（默认 0），每次都会干净地重新运行 `beforeEach` 和 `afterEach`，并重新打开全新的应用。 |
+| `--changed[=<BASE>]` | 只运行受 Git 变更影响的测试文件，变更包括自 `BASE` 以来暂存的、未暂存的、已提交的和未跟踪的文件。`BASE` 默认为 `HEAD`；工作区干净时，回退到与 `origin/main` 的合并基点（依次再试 `main`、`origin/master`、`master`）。共享配置、清单、Rust 源码或被删除的非测试文件发生变化时，改为运行全部测试。省略 `BASE` 时，请把 `PATH` 写在 `--changed` 前面，或写成 `--changed=BASE`。 |
 | `--release` | 对被测应用 bundle 压缩代码并去掉调试信息。对带有 Rust crate（`nsh.json` `"rust"` 或 Rust nshm）的应用，还会以 `cargo test --release` 运行其 crate 测试，并以优化模式（`--release`）构建其无界面运行器和开发宿主，与打包时一致。 |
 | `--coverage` | 在无界面测试中收集行覆盖率和函数覆盖率。 |
 | `--trace` | 打印测试所打开应用的每个挂载批次，标注它所属的步骤（`── press(Add): 7 items`），以及每次 commit 的耗时：首帧、一个步骤或一帧滚动的开销。加上 `--target` 时，是 host 的批次和耗时。 |
 | `--fps` | 配合 `--target linux`、`macos`、`windows`、`ios` 或 `android`：host 每秒输出一行性能监视器读数（帧率、帧各阶段、commit、CPU、内存），用 `-v` 显示。 |
+| `--reporter <REPORTER>` | 结果的格式：`default` 是 stderr 上的终端输出；`json` 在 stdout 上输出一份带版本号的 JSON 文档，供智能体和工具使用。`json` 与 `--trace` 冲突。 |
 | `--junit <FILE>` | 同时把结果以 JUnit XML 报告写入 `FILE`，CI 服务按这种格式展示测试结果：每个测试文件一个 `testsuite`，每个测试一个 `testcase`。 |
 | `-j, --jobs <N>` | 同时运行的测试文件数，每个文件用自己的引擎（默认等于 CPU 核数）。结果仍按文件顺序逐个显示。仅限无界面运行：带 `--target` 或 `--trace` 时逐个运行。 |
 | `--target <TARGET>` | 在该平台的开发 host 上运行测试打开的应用，而不是 headless（`macos`、`linux`、`windows`、`gpui`、`tui`、`web`、`ios` 和 `android`；`tui` 在内存终端里运行，`web` 在 headless 的 Chrome、Edge 或 Chromium 里运行）：步骤用平台自己的输入执行（[测试](./testing-and-trace.md#在真实平台上运行)），`open` 会按该平台检查它的选项，平台无法满足的选项会被拒绝（`ERR_NSH_TEST_UNSUPPORTED`：iOS 和 Android 上的 `width` 与 `height`、属于另一类设备的 `platform`）。crate 的 Rust 测试在本机运行，属于不带 `--target` 的运行。 |
@@ -225,8 +230,12 @@ nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 | `nsh-tsconfig` | `nsh` | warning | `tsconfig.json` 没有继承 `./.nsh/tsconfig.json`。 |
 | `nsh-nshm-requirement` | `nsh` | warning | 按 nshm 的 [API 记录](./nshm.md#recording-its-api)，`nsh.json` 接受的某个 Rust nshm 版本早于首次提供应用所用内容的版本。 |
 | `nsh-nshm-untagged` | `nsh` | warning | 来自 Git 的 nshm 锁定在其版本标签以外的提交上，宿主无法区分二者。 |
-| `nsh-warning` | `nsh` | warning | 其他警告，例如 NSH 忽略的 `nsh.json` 键。 |
+| `nsh-unknown-key` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了无法识别的键。 |
+| `nsh-invalid-value` | `nsh` | warning | 解析 `nsh.json` 时，NSH 忽略了格式不正确的值。 |
+| `nsh-warning` | `nsh` | warning | 其他警告，包括没有字段路径的清单警告。 |
 | `nsh-error` | `nsh` | error | 中止检查的错误，下面附有详情（crate 编译失败时是 Cargo 的错误）。 |
+
+`nsh-unknown-key` 和 `nsh-invalid-value` 都包含 `"file": "nsh.json"` 和字段路径 `path`，例如 `web.connect[1]`。如果你的工具只匹配 `nsh-warning`，请把这两个代码也加入筛选条件。
 
 代码和字段在各版本间保持稳定；以后可能增加新的代码和字段。
 
@@ -359,6 +368,17 @@ nsh update [NAME]...
 nsh remove <NAME>...
 ```
 
+## nsh vendor
+
+把应用的 Rust 构建从 crates.io 和 Git 获取的 crate 下载到应用目录下的 `.nsh/vendor`，和 `cargo vendor` 一样。之后的构建不再需要网络：给任意命令加 `--offline`。
+
+```sh
+nsh vendor [DIR]
+nsh build --offline
+```
+
+联网时运行一次；修改应用的 crate、nshm 或 nsh 版本后再运行一次。没有网络的构建沙箱（Nix、发行版打包、离线 CI）里，把 `.nsh/vendor` 和应用源码放在一起即可，应用放在哪个目录都能用。用 `nsh add` 安装的 Rust nshm 需要在离线构建前已经在 `~/.nsh/nshms` 里。没有 Rust crate 的 TSX 应用不需要 vendor。
+
 ## nsh component
 
 添加、删除或列出已安装 `nsh` 旁边的运行时：它所在平台之外的那些（`android`、`android-symbols`、`ios`、`web`、`gpui`、`tui`），以及 Windows、Apple 芯片 Mac 和 Linux 上 `nsh package` 用的链接器（`windows-linker`、`macos-linker`、`linux-linker`）。需要某个运行时的命令第一次运行时会自己添加它（[安装](./installation.md#组件)）。
@@ -402,12 +422,13 @@ nsh keygen <NAME>
 ### nsh update-manifest
 
 ```sh
-nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--base-url <URL>] [-o <DIR>]
+nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--key <FILE>] [--notes <FILE>] [--notes <TAG>=<FILE>]... [--link ios=<URL>] [--link android=<URL>] [--previous <ARCHIVE>]... [--previous-package <FILE.nshpkg>]... [--base-url <URL>] [-o <DIR>]
 ```
 
 根据各平台 `nsh package` 产出的压缩包写出 `latest.json`（加 `--key` 时还有 `latest.json.sig`）；加 `--package` 时还写入应用代码的签名包（`nsh publish` 产出），写入前会按应用 id 和 `updater.packages.roots` 校验它，详见 [OTA 更新](/zh-CN/docs/ota-updates)。一个版本可以只有包。[扩展包](./extensions.md#更新)也用同样的方式描述，在扩展自己的目录里运行。
 `--notes <TAG>=<FILE>` 加入另一种语言（BCP 47 标签）的更新说明，写在清单旁边的 `notes.<TAG>.md`；需要同时给不带标签的 `--notes`。
 `--previous <ARCHIVE>` 传入上一版本某平台的压缩包，在清单旁写出从它到新版本的补丁（`<压缩包>.from-<版本>.patch`）；运行那个版本的应用会下载补丁，而不是整个压缩包。
+`--previous-package <FILE.nshpkg>`（需同时给 `--package`，可重复）传入应用更早的包，在清单旁写出从它到新包的补丁（`<包>.from-<构建号>-<标识>.nshpatch`）；装有那个包的应用会下载补丁，而不是整个包（见 [OTA 更新](/zh-CN/docs/ota-updates#smaller-downloads)）。
 `--base-url <URL>` 让压缩包、补丁和多语言说明的地址写成它下面的绝对地址，而不是清单旁的相对地址；在 GitHub 上传这个 Release 自己的 `https://github.com/<owner>/<repo>/releases/download/<tag>`，这样发布新版本后地址不会跟着移动（见[应用更新](/zh-CN/docs/app-updates#publish-a-release)）。
 
 ### nsh certify
@@ -531,7 +552,7 @@ nsh publish doctor windows [--entry <DIR>] [--product-id <ID>]
 nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 ```
 
-按信任给定根密钥的应用的方式校验一个包。不带 `--root` 时只检查包自身的签名。它会打印包的 SHA-256，`nsh revoke --package` 接受的就是这个值。对扩展包，还会打印宿主应用和扩展针对的 API。
+按信任给定根密钥的应用的方式校验一个包。不带 `--root` 时只检查包自身的签名。它会打印包的 SHA-256，`nsh revoke --package` 接受的就是这个值：这是包的标识，无论文件是否压缩存储都相同，因此不是压缩文件的校验和。对扩展包，还会打印宿主应用和扩展针对的 API。
 
 ### nsh symbolicate
 
@@ -539,9 +560,9 @@ nsh verify <PACKAGE> [--root <ROOT.pub>]... [--revocations <LIST>]
 nsh symbolicate <MAP> [INPUT]
 ```
 
-把包上报的报错中的 bundle 位置（`bundle.js:LINE:COL`）改写为你的源码位置并打印结果。`MAP` 是 source map
-（`nsh publish --source-map file` 输出的 `<package>.map`，或 `bundle.js.map`），或带有 source map 的包；`INPUT`
-是报错文本（默认：标准输入）。
+把签名包或打包应用的报错中的 bundle 位置（`bundle.js:LINE:COL`）改写为你的源码位置并打印结果。`MAP` 是 source map
+（`nsh package` 输出的 `<Name>-<target>.map`、`nsh publish --source-map file` 输出的 `<package>.map`，或
+`bundle.js.map`），或带有 source map 的签名包；`INPUT` 是报错文本，例如应用的日志文件（默认：标准输入）。
 
 ### nsh revoke
 

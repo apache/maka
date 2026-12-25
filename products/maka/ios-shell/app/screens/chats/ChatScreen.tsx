@@ -245,7 +245,15 @@ import { goalStatus } from '../../state/goal';
 import { ChatContext, contextPageHeight, type ContextPin } from './ChatContext';
 import { ChatSearchBar, matchLabel } from './ChatSearchBar';
 import { chatSearchKeyScope, transcriptInsets, type SearchHit } from '../../state/chatSearch';
-import { botRows, visibleBotRead, type BotOutbox } from './botTranscript';
+import {
+  botBefore,
+  botRows,
+  prependBotPage,
+  visibleBotRead,
+  watchBotTail,
+  type BotOutbox,
+  type BotWindow,
+} from './botTranscript';
 import { chatDrag } from './chatDrag';
 import { dragScope, dragReference } from './dragReference';
 import { SwipeReply } from './SwipeReply';
@@ -261,7 +269,7 @@ import { createMessageSelection, unchanged, type SelectionTurn } from './message
 import { selectionStroke } from './selectionStroke';
 import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
-import { isFinalBody, replyShare, withinPreviewBudget, type ReplyShare } from './replyShare';
+import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
 
 type ActivityEntry =
@@ -901,17 +909,20 @@ export function ChatScreen(
     });
   const accessoryId = 'maka-chat-accessory:' + conversationKey(rootId, sessionId);
   const generation = computed(() => activeHostInfo(rootId)?.generation);
-  const botPage = signal<{ generation: number; outbox: BotOutbox }>();
+  const botPage = signal<{ generation: number; outbox: BotWindow }>();
+  const bot = computed(() => {
+    const page = botPage();
+    if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
+      return page;
+  });
+  const botConnection = computed(() =>
+    props.active() && lifecycle() === 'active' && network().online && isBot()
+      ? generation()
+      : undefined,
+  );
   effect(() => {
-    const connection = generation();
-    if (
-      connection == null ||
-      !isBot() ||
-      !props.active() ||
-      lifecycle() !== 'active' ||
-      !network().online
-    )
-      return;
+    const connection = botConnection();
+    if (connection == null) return;
     cleanup(
       watchHost<BotOutbox>(
         rootId,
@@ -919,15 +930,57 @@ export function ChatScreen(
         crypto.randomUUID(),
         'watchBotOutbox',
         { sessionId, tail: true },
-        (outbox) => botPage.set({ generation: connection, outbox }),
+        (tail) => {
+          const outbox = watchBotTail(bot()?.outbox, tail, ctrl.chunks());
+          botPage.set({ generation: connection, outbox });
+        },
         (cause) => console.warn('Could not watch Baka messages', cause),
       ),
     );
   });
-  const bot = computed(() => {
-    const page = botPage();
-    if (page && page.generation === generation() && page.outbox.sessionId === sessionId)
-      return page;
+  const botCursor = computed(() => {
+    const page = bot();
+    if (
+      page &&
+      page.generation === botConnection() &&
+      ctrl.historyFence()?.generation === page.generation
+    )
+      return botBefore(page.outbox, ctrl.chunks());
+  });
+  const botFailure = signal<{ generation: number; before: number }>();
+  const botEarlierFailed = () => {
+    const failed = botFailure();
+    return failed && failed.generation === botConnection() && failed.before === botCursor();
+  };
+  const loadingEarlier = () =>
+    ctrl.loadingEarlier() || (botCursor() != null && !botEarlierFailed());
+  effect(() => {
+    const before = botCursor();
+    const connection = botConnection();
+    if (before == null || connection == null || botEarlierFailed()) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void untracked(() =>
+      hostQuery<BotOutbox>('agent', 'botOutbox', { sessionId, before }, rootId, connection),
+    )
+      .then((older) => {
+        if (!current) return;
+        const page = bot();
+        if (!page || page.generation !== connection) return;
+        if (older.sessionId !== sessionId) {
+          botPage.set(undefined);
+          return;
+        }
+        const outbox = prependBotPage(page.outbox, before, older);
+        botPage.set({ generation: connection, outbox });
+      })
+      .catch((cause) => {
+        if (!current) return;
+        botFailure.set({ generation: connection, before });
+        console.warn('Could not load earlier Baka messages', cause);
+      });
   });
   const historyRows = computed(() => assembleHistoryRows(ctrl.chunks()));
   const replies = computed(() => {
@@ -1844,7 +1897,7 @@ export function ChatScreen(
       ctrl.loading() ||
       !!ctrl.roomWindow() ||
       !hasMoreBefore() ||
-      ctrl.loadingEarlier() ||
+      loadingEarlier() ||
       ctrl.earlierFailed() !== retry
     )
       return;
@@ -1860,7 +1913,7 @@ export function ChatScreen(
         props.active() &&
         !searching() &&
         generation() === connection &&
-        !ctrl.loadingEarlier() &&
+        !loadingEarlier() &&
         !reading.canScroll() &&
         (!position || (position.index === 0 && position.offset <= 1))
       ) {
@@ -1911,10 +1964,6 @@ export function ChatScreen(
   const previewImage = (rows: readonly HistoryRow[]) => {
     if (codeBlockOpen() || replyImage()) return;
     closeSearch();
-    if (!withinPreviewBudget(rows)) {
-      showToast(tr('This reply is too large for one image.'));
-      return;
-    }
     inputRef?.blur();
     replyImage.set(rows);
   };
@@ -4190,7 +4239,7 @@ export function ChatScreen(
             sectionRequest++;
             if (quoteJump()?.kind === 'seeking') cancelJump();
             pagingDrag =
-              searching() || ctrl.loading() || ctrl.loadingEarlier() || ctrl.earlierFailed()
+              searching() || ctrl.loading() || loadingEarlier() || ctrl.earlierFailed()
                 ? undefined
                 : generation();
             // UIKit reports a drag even when a short transcript only bounces.
@@ -4212,7 +4261,7 @@ export function ChatScreen(
             }
             if (!searchHit()) {
               if (delta.y < 0 && !nearEnd) followLatest.set(false);
-              if (nearEnd && !ctrl.loadingEarlier()) followLatest.set(true);
+              if (nearEnd && !loadingEarlier()) followLatest.set(true);
             }
             if (delta.y < 0 && offset.y <= size.height * 0.2) loadEarlierFromDrag();
           }}
@@ -4283,7 +4332,7 @@ export function ChatScreen(
                   />
                 )}
               </If>
-              <If when={!searching() && !ctrl.roomWindow() && ctrl.loadingEarlier()}>
+              <If when={!searching() && !ctrl.roomWindow() && loadingEarlier()}>
                 <Text
                   style={{
                     ...type.footnote,
@@ -4295,14 +4344,20 @@ export function ChatScreen(
                 </Text>
               </If>
               <If
-                when={!searching() && !ctrl.roomWindow() && ctrl.earlierFailed() && hasMoreBefore()}
+                when={
+                  !searching() &&
+                  !ctrl.roomWindow() &&
+                  (botEarlierFailed() || (ctrl.earlierFailed() && hasMoreBefore()))
+                }
               >
                 <View style={{ alignItems: 'center' }}>
                   <ActionButton
                     title={tr('Retry')}
                     variant="quiet"
                     compact
-                    onPress={() => startEarlier(true)}
+                    onPress={() =>
+                      botEarlierFailed() ? botFailure.set(undefined) : startEarlier(true)
+                    }
                   />
                 </View>
               </If>
@@ -4569,7 +4624,7 @@ export function ChatScreen(
               active={props.active()}
               rows={transcript()}
               hasEarlier={hasMoreBefore()}
-              busy={ctrl.loadingEarlier() || ctrl.loading() || ctrl.jumping()}
+              busy={loadingEarlier() || ctrl.loading() || ctrl.jumping()}
               failed={ctrl.earlierFailed()}
               offline={!hostOnline()}
               onEarlier={(signal) => {
@@ -5310,7 +5365,7 @@ export function ChatScreen(
           <TurnTocSheet
             entries={entries()}
             hasEarlier={hasMoreBefore()}
-            busy={ctrl.loadingEarlier() || ctrl.loading()}
+            busy={loadingEarlier() || ctrl.loading()}
             failed={ctrl.earlierFailed()}
             onEarlier={() => startEarlier(ctrl.earlierFailed())}
             onClose={() => tocOpen.set(false)}
@@ -5326,8 +5381,8 @@ export function ChatScreen(
               bottom: 0,
               left: 0,
               paddingTop: insets().top,
-              paddingLeft: left(),
-              paddingRight: right(),
+              paddingLeft: insets().left,
+              paddingRight: insets().right,
               paddingBottom: keyboardFrame().height || insets().bottom,
               backgroundColor: token('canvas'),
             }}
@@ -5349,6 +5404,9 @@ export function ChatScreen(
             layout={roomSpace.layout}
             activeSpaceId={() => roomSpace.activeBinding()?.id ?? ''}
             installedSpaces={roomSpace.installedSpaces}
+            layoutError={roomSpace.layoutError}
+            catalogError={roomSpace.catalogError}
+            onRetry={roomSpace.openSpaces}
             escapedToChat={roomSpace.escapedFromPlugin}
             busy={roomSpace.busy}
             onSelectLocalSpace={() => roomSpace.returnToSpace()}

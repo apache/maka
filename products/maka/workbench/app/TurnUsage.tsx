@@ -41,6 +41,7 @@ import {
   fontSizes,
   fontWeights,
   lineWidth,
+  prettyTextClass,
   quietFocusStyle,
   radius,
 } from './ui';
@@ -251,6 +252,7 @@ export function TurnUsage(props: {
     ...captionTextStyle,
     color: C.text,
     fontWeight: fontWeights.medium,
+    fontVariant: ['tabular-nums'] as ['tabular-nums'],
   });
   const renderMetricRow = (row: {
     label(): string;
@@ -359,7 +361,7 @@ export function TurnUsage(props: {
             </View>
           </If>
           <If when={!props.reported && reading().kind === 'loading'}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
               {tr('Reading original usage… {count} records checked', {
                 count: (reading() as Extract<Reading, { kind: 'loading' }>).checked,
               })}
@@ -385,14 +387,21 @@ export function TurnUsage(props: {
             </Button>
           </If>
           <If when={reading().kind === 'ready' && attempts().length === 0}>
-            <Text style={{ ...captionTextStyle, color: C.muted }}>
+            <Text class={prettyTextClass} style={{ ...captionTextStyle, color: C.muted }}>
               {tr(
                 'No model usage is recorded for this turn in this conversation. Copied and imported history does not add model charges.',
               )}
             </Text>
           </If>
           <If when={reading().kind === 'ready' && attempts().length > 0}>
-            <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.muted }}>
+            <Text
+              style={{
+                fontSize: fontSizes.small,
+                lineHeight: 16,
+                color: C.muted,
+                fontVariant: ['tabular-nums'],
+              }}
+            >
               {tr('turn.main_model_requests_count', {
                 count: attempts().length,
               })}
@@ -439,7 +448,10 @@ export function TurnUsage(props: {
                 index: () => counters().length + (props.promptCache ? 1 : 0),
               })}
             </View>
-            <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+            <Text
+              class={prettyTextClass}
+              style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}
+            >
               {tr('Auxiliary requests and tools are counted separately.')}
             </Text>
           </If>

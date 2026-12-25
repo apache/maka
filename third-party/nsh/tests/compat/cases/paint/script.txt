@@ -292,6 +292,9 @@ style id:one clipPath inset(4 4 4 4 round 0 0 0 0)
 style id:two clipPath inset(10% 2 10% 2 round 0 0 0 0)
 style id:four clipPath inset(1 2 3 4 round 6 6 6 6)
 style id:corners clipPath inset(0 0 0 0 round 2 4 6 8)
+style id:calc clipPath inset(calc(-8 + 50%) 0 0 0 round 0 0 0 0)
+style id:polygon clipPath polygon(nonzero, 0 0, calc(-12 + 100%) 0, 100% 12, 100% 100%, 0 100%)
+style id:evenodd clipPath polygon(evenodd, 0 0, 100% 0, 50% 16)
 nostyle id:none clipPath
 nostyle id:unclipped clipPath
 style id:panel clipPath inset(0 0 100% 100% round 12 12 12 12)
@@ -406,6 +409,8 @@ style id:variant-old fontVariant oldstyle-nums, proportional-nums
 style id:variant-lining fontVariant lining-nums
 style id:variant-lining fontFeatureSettings "liga" 0, "ss01" 2
 style id:features-class fontFeatureSettings "liga" 0, "ss01" 2
+style id:variations fontVariationSettings "GRAD" 150, "wdth" 75
+style id:variations-class fontVariationSettings "GRAD" 150
 style id:underline textDecorationLine underline
 style id:underline textDecorationColor #ff3b30ff
 style id:struck textDecorationLine line-through
@@ -479,6 +484,7 @@ covers [styles] fontSize
 covers [styles] fontStyle
 covers [styles] fontVariant
 covers [styles] fontFeatureSettings
+covers [styles] fontVariationSettings
 covers [styles] letterSpacing
 covers [styles] lineHeight
 covers [styles] textAlign

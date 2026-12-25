@@ -26,6 +26,7 @@ const icons = {
 
 <script>
   import { playSelect } from '../lib/sound';
+  import { fadeTheme } from '../lib/theme-change';
 
   const root = document.documentElement;
   for (const group of document.querySelectorAll<HTMLElement>('.theme-switch')) {
@@ -44,7 +45,11 @@ const icons = {
         if (pref === 'system') localStorage.removeItem('theme');
         else localStorage.setItem('theme', pref);
       } catch {}
-      (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
+      const apply = () => (window as unknown as { __applyTheme?: () => void }).__applyTheme?.();
+      const dark = pref === 'dark' || (pref === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+      // System to Light on a light system changes nothing on the page.
+      if (dark === root.classList.contains('dark')) apply();
+      else fadeTheme(apply);
       sync();
     };
     sync();
@@ -78,5 +83,5 @@ const icons = {
 </script>
 
 <style is:global>
-  .theme-switch { flex-shrink: 0; margin-right: 0.25rem; }
+  .theme-switch { flex-shrink: 0; }
 </style>

@@ -236,14 +236,37 @@ final class SystemUi {
             for (int k = 0; k < Math.min(texts.length, 3); k++) {
                 android.widget.Button button = shown.getButton(which[k]);
                 int color = styles[texts.length - 1 - k] == 2 && destructive != 0 ? destructive : buttonColor;
-                if (button != null && color != 0) button.setTextColor(color);
+                // All flat when any is in the app's colors, so the bar is all of one kind.
+                if (button != null && (buttonColor != 0 || destructive != 0)) appButton(button, color);
             }
         } else {
             // The sheet's cancel button.
             android.widget.Button button = shown.getButton(AlertDialog.BUTTON_NEGATIVE);
-            if (button != null && buttonColor != 0) button.setTextColor(buttonColor);
+            if (button != null && buttonColor != 0) appButton(button, buttonColor);
         }
         if (field != null) followTextField(shown, field, styles, required);
+    }
+
+    /**
+     * Draws an alert's {@code button} with the app's text {@code color} on a borderless background, so the text is on
+     * the alert's surface, the color it was chosen for: some device themes fill or outline the buttons in the user's
+     * accent color (a Motorola's pill), where the app's color may not be readable. A {@code color} of 0 keeps the
+     * theme's text color.
+     */
+    private static void appButton(android.widget.Button button, int color) {
+        if (color != 0) button.setTextColor(color);
+        android.util.TypedValue value = new android.util.TypedValue();
+        if (!button.getContext().getTheme().resolveAttribute(android.R.attr.selectableItemBackground, value, true)
+                || value.resourceId == 0) return;
+        // The padding is the style's: a borderless background has none of its own to put in its place.
+        int start = button.getPaddingStart(), top = button.getPaddingTop();
+        int end = button.getPaddingEnd(), bottom = button.getPaddingBottom();
+        button.setBackgroundTintList(null);
+        button.setBackgroundResource(value.resourceId);
+        button.setPaddingRelative(start, top, end, bottom);
+        // A filled button's style lifts it while pressed: a borderless one stays flat.
+        button.setStateListAnimator(null);
+        button.setElevation(0);
     }
 
     /**
@@ -492,18 +515,51 @@ final class SystemUi {
         }
     }
 
-    /** {@code Clipboard.writeText}: a plain text clip. */
-    static void setClipboard(Context context, String text) {
-        android.content.ClipboardManager clipboard =
-                (android.content.ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newPlainText(null, text));
+    /**
+     * The text menu's Share: the system's share sheet with {@code text}. Nothing shows when no app takes text, or for a
+     * text larger than an intent carries (one binder transaction, as {@link #setClip}).
+     */
+    static void shareText(Context context, String text) {
+        android.content.Intent send = new android.content.Intent(android.content.Intent.ACTION_SEND)
+                .setType("text/plain")
+                .putExtra(android.content.Intent.EXTRA_TEXT, text);
+        android.content.Intent chooser = android.content.Intent.createChooser(send, null);
+        if (activity(context) == null) chooser.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            context.startActivity(chooser);
+        } catch (RuntimeException e) {
+            android.util.Log.w("nsh", "the selected text was not shared", e);
+        }
     }
 
-    /** {@code Clipboard.write}: a clip of text with its HTML, which apps that read formatting paste. */
+    /** {@code Clipboard.writeText}: a plain text clip. */
+    static void setClipboard(Context context, String text) {
+        setClip(context, android.content.ClipData.newPlainText(null, text));
+    }
+
+    /**
+     * {@code Clipboard.write}: a clip of text with its HTML, which apps that read formatting paste; the text alone
+     * when the two together are more than the clipboard takes.
+     */
     static void setClipboardHtml(Context context, String text, String html) {
+        if (!setClip(context, android.content.ClipData.newHtmlText(null, text, html))) setClipboard(context, text);
+    }
+
+    /**
+     * Puts {@code clip} on the clipboard: whether it took it. A clip goes to the system in one binder transaction, of
+     * about 1 MB at most, and {@code setPrimaryClip} throws for a larger one: the clipboard keeps what it had.
+     */
+    private static boolean setClip(Context context, android.content.ClipData clip) {
         android.content.ClipboardManager clipboard =
                 (android.content.ClipboardManager) context.getSystemService(Context.CLIPBOARD_SERVICE);
-        if (clipboard != null) clipboard.setPrimaryClip(android.content.ClipData.newHtmlText(null, text, html));
+        if (clipboard == null) return false;
+        try {
+            clipboard.setPrimaryClip(clip);
+            return true;
+        } catch (RuntimeException e) {
+            android.util.Log.w("nsh", "the clipboard did not take the text", e);
+            return false;
+        }
     }
 
     /**

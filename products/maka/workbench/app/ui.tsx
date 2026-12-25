@@ -378,6 +378,8 @@ export const motion = {
 
   overlayEnter: 250,
   overlayExit: 150,
+  panelEnter: 300,
+  panelExit: 200,
   sheetEnter: 400,
   sheetExit: 250,
   toastEnter: 350,
@@ -504,6 +506,34 @@ export function tooltipMotionProps(placement: TooltipPlacement = 'top'): {
   };
 }
 
+export function inspectorPanelMotionProps(variant: 'docked' | 'floating' = 'docked'): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  if (variant === 'floating') {
+    return {
+      class: `transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+      startingClass: `opacity-0 translate-x-[16px] scale-[${motion.scaleTooltip}]`,
+      endingClass: `opacity-0 translate-x-[10px] scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    };
+  }
+  return {
+    class: `transition-[opacity,transform] duration-${motion.panelEnter} ${EASE_TW}`,
+    startingClass: 'opacity-0 translate-x-[12px]',
+    endingClass: `opacity-0 translate-x-[8px] duration-${motion.panelExit}`,
+  };
+}
+
+export function inspectorLayoutTransition(opening: boolean) {
+  return {
+    type: 'bezier' as const,
+    bezier: [...motion.easeCurve] as [number, number, number, number],
+    duration: opening ? motion.panelEnter : motion.panelExit,
+  };
+}
+
 /** How long motion takes: `fast` for press and hover feedback, `base` for what appears or
  * moves in place, `slow` for what crosses the window. */
 export const durations = { fast: 150, base: 200, slow: 300 } as const;
@@ -558,6 +588,8 @@ export const sidebarLabelStyle: TextStyle =
       };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+/** Prevents lone trailing words on static multi-line descriptions; omitted on terminal cells. */
+export const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,

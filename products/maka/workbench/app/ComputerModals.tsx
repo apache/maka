@@ -41,6 +41,7 @@ import {
   bodyTextStyle,
   captionTextStyle,
   compact,
+  prettyTextClass,
   controlDisabledStyle,
   controlHoverStyle,
   controlStyle,
@@ -192,6 +193,7 @@ export function WslActivationPanel(props: {
         {props.distro}
       </Text>
       <Text
+        class={prettyTextClass}
         style={[
           {
             ...bodyTextStyle,

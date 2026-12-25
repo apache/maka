@@ -1,0 +1,5 @@
+{
+  "name": "Extensions",
+  "id": "com.longbridge.nsh.extensionchecks",
+  "capabilities": { "host": ["done"] }
+}

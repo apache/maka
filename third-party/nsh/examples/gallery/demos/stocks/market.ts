@@ -178,8 +178,8 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
   for (let d = 120; d >= 1; d--) {
     const o = close * (1 - gauss(rand) * sigma * 6);
     const c = close;
-    const h = Math.max(o, c) * (1 + rand() * sigma * 14);
-    const l = Math.min(o, c) * (1 - rand() * sigma * 14);
+    const h = Math.max(o, c) * (1 + rand() * sigma * 4);
+    const l = Math.min(o, c) * (1 - rand() * sigma * 4);
     days.unshift({ t: d, o: round(o, tick), h: round(h, tick), l: round(l, tick), c: round(c, tick), v: 2e6 + rand() * 6e6, a: c });
     close = o;
   }
@@ -188,11 +188,14 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
   let price = round(prevClose * (1 + gauss(rand) * sigma * 4), tick);
   const open = price;
   let high = price, low = price, volume = 0, turnover = 0;
+  // A lean that holds for five minutes, over a smaller jitter: a candle travels further than it wavers.
+  let lean = 0;
   for (let t = OPEN; t < START; t += 60) {
+    if ((t - OPEN) % 300 === 0) lean = gauss(rand) * sigma * 0.11;
     const o = price;
     let h = o, l = o, v = 0;
     for (let s = 0; s < 60; s += 4) {
-      price = round(price + gauss(rand) * sigma * 2 * price - 0.002 * (price - prevClose), tick);
+      price = round(price + (lean + gauss(rand) * sigma * 0.45) * price - 0.002 * (price - prevClose), tick);
       h = Math.max(h, price);
       l = Math.min(l, price);
       const size = lotSize(rand);

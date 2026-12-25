@@ -1,7 +1,7 @@
 import { effect, signal, Text, untracked, View } from "nsh";
 import { Animated, createAnimatedValue, Easing, LayoutAnimation } from "nsh";
 import { Icon } from "../../icons";
-import { Button, colors, finish, isDark, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../../ui";
+import { alpha, Button, colors, finish, isDark, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../../ui";
 import { grouped, type Stock, price } from "./market";
 
 export type Side = "buy" | "sell";
@@ -168,12 +168,12 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
                       borderRadius: radius.control,
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: quantity() === q() ? tints.accent : colors.raised,
+                      backgroundColor: quantity() === q() ? alpha(colors.text, 0.08) : colors.raised,
                       borderWidth: 1,
-                      borderColor: quantity() === q() ? colors.accent : colors.border,
+                      borderColor: quantity() === q() ? colors.text : colors.border,
                     }}
                   >
-                    <Text style={{ fontSize: 14, fontWeight: "600", fontVariant: ["tabular-nums"], color: quantity() === q() ? colors.accent : colors.text }}>
+                    <Text style={{ fontSize: 14, fontWeight: "600", fontVariant: ["tabular-nums"], color: quantity() === q() ? colors.text : colors.muted }}>
                       {q() >= 1000 ? `${q() / 1000}K` : `${q()}`}
                     </Text>
                   </View>
@@ -218,7 +218,7 @@ export function Ticket(props: { open: () => boolean; stock: Stock; side: () => S
             <Text style={{ flex: 1, fontSize: 15, fontWeight: "600", color: tone() }}>
               {verb()} {grouped(quantity(), 0)} {props.stock.code}
             </Text>
-            <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>LIMIT · DAY</Text>
+            <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>Limit, day</Text>
           </View>
           <View style={{ gap: terminal ? 0 : 2 }}>
             <Line label="Limit" value={p(limit())} />

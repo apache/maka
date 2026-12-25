@@ -42,6 +42,7 @@ import {
   keymap,
   windowSize,
   platform,
+  reduceMotion,
   Storage,
   type InputRef,
   type ViewRef,
@@ -159,6 +160,7 @@ import {
   controlStyle,
   fontWeights,
   Header,
+  inspectorLayoutTransition,
   radius,
   textTooltip,
   type BrowserHeader,
@@ -3733,18 +3735,53 @@ export function createConversationUi(
     refreshConnections();
   });
   const composerTarget = context.configuration.composer as UiTarget;
-  const ComposerView = (input: ComposerViewInput<JSX.Element>) => (
-    <View
-      style={{
-        flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
-        flexShrink: 1,
-        minHeight: 0,
-        paddingRight: handle()?.inspectorInset() ?? 0,
-      }}
-    >
-      {runtime.renderView(composerTarget, composerViewContract, input)}
-    </View>
-  );
+  const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
+    let container: ViewRef | undefined;
+    let lastInset = untracked(() => {
+      const current = handle();
+      return {
+        handle: current,
+        inset: current?.inspectorInset() ?? 0,
+        sideBySide: current?.inspectorSideBySide() ?? false,
+      };
+    });
+    effect(() => {
+      const current = handle();
+      const next = {
+        handle: current,
+        inset: current?.inspectorInset() ?? 0,
+        sideBySide: current?.inspectorSideBySide() ?? false,
+      };
+      const prev = lastInset;
+      lastInset = next;
+      if (
+        prev.handle !== next.handle ||
+        prev.sideBySide !== next.sideBySide ||
+        prev.inset === next.inset ||
+        platform.idiom === 'terminal' ||
+        reduceMotion() ||
+        !(shell()?.visible() ?? false)
+      ) {
+        return;
+      }
+      container?.animateLayout(inspectorLayoutTransition(next.inset > prev.inset));
+    });
+    return (
+      <View
+        ref={(node) => {
+          container = node;
+        }}
+        style={{
+          flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
+          flexShrink: 1,
+          minHeight: 0,
+          paddingRight: handle()?.inspectorInset() ?? 0,
+        }}
+      >
+        {runtime.renderView(composerTarget, composerViewContract, input)}
+      </View>
+    );
+  };
   const commandCandidates = computed(() =>
     runtime
       .contributions()
@@ -3823,16 +3860,7 @@ export function createConversationUi(
   effect(() => {
     if (composerSession()?.run() !== null) sideAttached.set(false);
   });
-  const sideSettled = () => {
-    const session = composerSession();
-    return (
-      session !== null &&
-      !session.empty() &&
-      session.run() === null &&
-      !session.recovering() &&
-      session.draft().trim() === ''
-    );
-  };
+  const sideSettled = () => handle()?.sideSettled?.() ?? false;
   const discardSide = async (card: ConversationCompact) => {
     const id = selected();
     if (id === null) return;
@@ -4940,8 +4968,11 @@ export function createConversationUi(
                 <If when={sideSettled()}>
                   <SideReactions
                     followUp={(item) => {
-                      const session = composerSession();
-                      if (session && !session.sendBlock()) session.submit({ text: item.message });
+                      const owner = handle();
+                      if (!owner || owner.sendBlock()) return false;
+                      if (owner.submitFollowUp) return owner.submitFollowUp(item.message);
+                      owner.submit({ text: item.message });
+                      return true;
                     }}
                     attached={sideAttached}
                     attach={() => {

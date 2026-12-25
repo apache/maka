@@ -991,6 +991,7 @@ export function SessionInspector(props: {
                         ...menuDetailTextStyle,
                         color: C.success,
                         fontWeight: fontWeights.medium,
+                        fontVariant: ['tabular-nums'],
                       }}
                     >
                       {`+${formatCount(diffStats()!.added)}`}
@@ -1000,6 +1001,7 @@ export function SessionInspector(props: {
                         ...menuDetailTextStyle,
                         color: C.danger,
                         fontWeight: fontWeights.medium,
+                        fontVariant: ['tabular-nums'],
                       }}
                     >
                       {`-${formatCount(diffStats()!.deleted)}`}

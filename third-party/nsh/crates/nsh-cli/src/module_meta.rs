@@ -22,7 +22,10 @@
 //! NSCameraUsageDescription = "..."
 //!
 //! [package.metadata.nsh.features.camera.android]
-//! permissions = ["android.permission.CAMERA"]
+//! permissions = [
+//!   "android.permission.CAMERA",
+//!   { name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" },
+//! ]
 //! queries = ['<intent><action android:name="android.media.action.IMAGE_CAPTURE"/></intent>']
 //! application = ['<service android:name="..." android:exported="false"/>']
 //! libraries = ["android/libs/scanner-glue.jar"]
@@ -70,14 +73,18 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
 };
 
 use anyhow::{Context as _, bail};
 use serde_json::{Map, Value};
 
-use crate::{android::Library, apple::ApplePlatform, package::AppConfig, ui};
+use crate::{
+    android::Library,
+    apple::ApplePlatform,
+    package::{AndroidPermission, AppConfig},
+    ui,
+};
 
 /// The elements `android.queries` takes.
 const QUERY_ELEMENTS: &[&str] = &["intent", "package", "provider"];
@@ -107,7 +114,7 @@ pub(crate) struct ModuleMeta {
     /// [`Self::ios_strings`] (`nsh.json`'s `macos.infoPlistStrings`).
     pub(crate) macos_strings: Map<String, Value>,
     /// Android permissions (`<uses-permission>`).
-    pub(crate) android_permissions: Vec<String>,
+    pub(crate) android_permissions: Vec<AndroidPermission>,
     /// Elements of the manifest's `<queries>`.
     pub(crate) android_queries: Vec<String>,
     /// Elements of the manifest's `<application>`.
@@ -135,8 +142,8 @@ pub(crate) enum Platform {
 #[derive(Debug, Clone, PartialEq)]
 struct Clash {
     /// `ios.infoPlist`, `ios.infoPlistStrings`, `ios.entitlements`,
-    /// `macos.infoPlist`, `macos.infoPlistStrings` or `macos.entitlements`,
-    /// the same in `nsh.json`.
+    /// `macos.infoPlist`, `macos.infoPlistStrings`, `macos.entitlements` or
+    /// `android.permissions`, the same in `nsh.json`.
     kind: &'static str,
     /// The key; a language's, `<lang>.<key>`, in `infoPlistStrings`.
     key: String,
@@ -155,7 +162,7 @@ impl Clash {
             ) | (
                 Platform::Macos,
                 "macos.infoPlist" | "macos.infoPlistStrings" | "macos.entitlements"
-            )
+            ) | (Platform::Android, "android.permissions")
         )
     }
 }
@@ -228,7 +235,7 @@ impl ModuleMeta {
         manifest: &Path,
         triples: &[&str],
     ) -> anyhow::Result<(Self, Vec<String>)> {
-        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = crate::rust_app::cargo_command();
         cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
             .arg(manifest);
         for triple in triples {
@@ -279,7 +286,18 @@ impl ModuleMeta {
             let dir = package["manifest_path"]
                 .as_str()
                 .and_then(|manifest| Path::new(manifest).parent());
-            meta.merge_section(name, dir, "[package.metadata.nsh]", nsh, &mut warnings)?;
+            // Validate self-conflicts within a single Cargo package ID (across
+            // its base section and all enabled features) before cross-crate
+            // merging so another crate cannot mask an intra-package conflict.
+            let mut package_permissions = Vec::new();
+            meta.merge_section(
+                name,
+                dir,
+                "[package.metadata.nsh]",
+                nsh,
+                &mut package_permissions,
+                &mut warnings,
+            )?;
             let features = nsh.get("features").and_then(Value::as_object);
             let enabled = node["features"].as_array().into_iter().flatten();
             for feature in enabled.filter_map(Value::as_str) {
@@ -288,8 +306,18 @@ impl ModuleMeta {
                     .and_then(Value::as_object)
                 {
                     let at = format!("[package.metadata.nsh.features.{feature}]");
-                    meta.merge_section(name, dir, &at, section, &mut warnings)?;
+                    meta.merge_section(
+                        name,
+                        dir,
+                        &at,
+                        section,
+                        &mut package_permissions,
+                        &mut warnings,
+                    )?;
                 }
+            }
+            for perm in package_permissions {
+                meta.merge_crate_android_permission(name, perm);
             }
         }
         meta.drop_untranslatable(&mut warnings);
@@ -304,6 +332,7 @@ impl ModuleMeta {
         dir: Option<&Path>,
         at: &str,
         section: &Map<String, Value>,
+        package_permissions: &mut Vec<AndroidPermission>,
         warnings: &mut Vec<String>,
     ) -> anyhow::Result<()> {
         for (key, value) in section {
@@ -312,7 +341,9 @@ impl ModuleMeta {
                 "features" if at == "[package.metadata.nsh]" => {}
                 "ios" => self.merge_apple(name, at, ApplePlatform::Ios, value, warnings)?,
                 "macos" => self.merge_apple(name, at, ApplePlatform::Macos, value, warnings)?,
-                "android" => self.merge_android(name, dir, at, value, warnings)?,
+                "android" => {
+                    self.merge_android(name, dir, at, value, package_permissions, warnings)?
+                }
                 _ => warnings.push(format!(
                     "{name}: {at} `{key}` is not something this nsh reads: left out"
                 )),
@@ -535,6 +566,7 @@ impl ModuleMeta {
         dir: Option<&Path>,
         at: &str,
         android: &Value,
+        package_permissions: &mut Vec<AndroidPermission>,
         warnings: &mut Vec<String>,
     ) -> anyhow::Result<()> {
         let android = android
@@ -554,17 +586,10 @@ impl ModuleMeta {
             match key.as_str() {
                 "permissions" => {
                     let at = format!("{name}: {at} `android.permissions`");
-                    let names = strings()?;
-                    warnings.extend(
-                        names
-                            .iter()
-                            .filter_map(|p| crate::package::lower_case_android_warning(p, &at)),
-                    );
-                    let names = names
-                        .iter()
-                        .map(|p| crate::package::android_permission(p, &at))
-                        .collect::<anyhow::Result<Vec<_>>>()?;
-                    join_strings(&mut self.android_permissions, names);
+                    let entries = parse_android_permissions(value, &at, warnings)?;
+                    for entry in entries {
+                        merge_package_android_permission(package_permissions, &at, entry)?;
+                    }
                 }
                 "queries" => {
                     let elements = strings()?;
@@ -646,6 +671,7 @@ impl ModuleMeta {
                 }
                 "ios.entitlements" => config.ios.entitlements.contains_key(&clash.key),
                 "macos.infoPlist" => config.macos.info_plist.contains_key(&clash.key),
+                "android.permissions" => is_android_permission_settled(&config.android, &clash.key),
                 _ => config.macos.entitlements.contains_key(&clash.key),
             };
             if !settled {
@@ -661,28 +687,87 @@ impl ModuleMeta {
         under(&mut config.ios.entitlements, &self.ios_entitlements);
         under(&mut config.macos.info_plist, &self.macos_info);
         under(&mut config.macos.entitlements, &self.macos_entitlements);
-        self.apply_android(&mut config.android);
+        self.merge_android_into(&mut config.android);
         Ok(())
     }
 
-    /// The APK and the development host take the app's entries first.
-    pub(crate) fn apply_android(&self, config: &mut crate::package::AndroidConfig) {
-        join_strings(&mut config.permissions, self.android_permissions.clone());
+    /// Checks Android permission clashes against `config` (settling any
+    /// permission the app declares in `nsh.json`), then merges crate Android
+    /// entries into `config`. Shared by Android packaging and development
+    /// host builds so both enforce identical conflict and override rules.
+    pub(crate) fn apply_android(
+        &self,
+        config: &mut crate::package::AndroidConfig,
+    ) -> anyhow::Result<()> {
+        for clash in self
+            .clashes
+            .iter()
+            .filter(|c| c.applies_to(Platform::Android))
+        {
+            if !is_android_permission_settled(config, &clash.key) {
+                bail!("{clash}");
+            }
+        }
+        self.merge_android_into(config);
+        Ok(())
+    }
+
+    /// Merges crate Android entries into `config`: the app's own `nsh.json`
+    /// entries come first and keep explicit app provenance; crate-supplied
+    /// permissions record their owning crate in `crate_permission_owners` so
+    /// AAR merging treats them as dependency declarations rather than app
+    /// overrides.
+    fn merge_android_into(&self, config: &mut crate::package::AndroidConfig) {
+        join_permissions(
+            &mut config.permissions,
+            &mut config.crate_permission_owners,
+            &self.android_permissions,
+            &self.owners,
+        );
         join_strings(&mut config.queries, self.android_queries.clone());
         join_strings(&mut config.application, self.android_application.clone());
         // The app's own first, then the crates'.
         join_libraries(&mut config.libraries, self.android_libraries.clone());
     }
+
+    fn merge_crate_android_permission(&mut self, crate_name: &str, incoming: AndroidPermission) {
+        let owner_key = format!("android.permissions.{}", incoming.name);
+        if let Some(existing) = self
+            .android_permissions
+            .iter_mut()
+            .find(|have| have.name == incoming.name)
+        {
+            if existing.uses_permission_flags != incoming.uses_permission_flags {
+                let first = self
+                    .owners
+                    .get(&owner_key)
+                    .map_or("another crate", String::as_str)
+                    .to_owned();
+                self.clashes.push(Clash {
+                    kind: "android.permissions",
+                    key: incoming.name,
+                    first,
+                    second: crate_name.to_owned(),
+                });
+            }
+            existing.max_sdk_version = crate::package::widen_android_max_sdk(
+                existing.max_sdk_version,
+                incoming.max_sdk_version,
+            );
+        } else {
+            self.owners.insert(owner_key, crate_name.to_owned());
+            self.android_permissions.push(incoming);
+        }
+    }
 }
 
-/// What the current app's crates declare for a development host built for
-/// `triple`: nothing when the app has no crates; a failure is reported and
-/// nothing taken, so the session still runs.
-pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
+/// Reads cached crate metadata for a development host without emitting
+/// premature clash warnings.
+fn read_dev_host(triple: &str) -> ModuleMeta {
     let Some(app) = crate::rust_app::current() else {
         return ModuleMeta::default();
     };
-    let meta = match ModuleMeta::cached(&app.workspace().join("Cargo.toml"), &[triple]) {
+    match ModuleMeta::cached(&app.workspace().join("Cargo.toml"), &[triple]) {
         Ok(meta) => (*meta).clone(),
         Err(error) => {
             ui::warn(format!(
@@ -690,7 +775,21 @@ pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
             ));
             ModuleMeta::default()
         }
-    };
+    }
+}
+
+/// What the current app's crates declare for an Android development host built
+/// for `triple`: permission clashes are resolved against the app's `nsh.json`
+/// in [`ModuleMeta::apply_android`] rather than warned of prematurely.
+pub(crate) fn for_android_dev_host(triple: &str) -> ModuleMeta {
+    read_dev_host(triple)
+}
+
+/// What the current app's crates declare for a development host built for
+/// `triple`: nothing when the app has no crates; a failure is reported and
+/// nothing taken, so the session still runs.
+pub(crate) fn for_dev_host(triple: &str, platform: Platform) -> ModuleMeta {
+    let meta = read_dev_host(triple);
     // The host is the same for every app: it takes the first crate's value,
     // where a package takes the app's.
     for clash in meta.clashes.iter().filter(|c| c.applies_to(platform)) {
@@ -804,6 +903,140 @@ fn join_strings(list: &mut Vec<String>, more: Vec<String>) {
             list.push(value);
         }
     }
+}
+
+/// Whether the app's `nsh.json` explicitly declares `canonical_name`, settling
+/// any crate clash for that permission.
+fn is_android_permission_settled(
+    config: &crate::package::AndroidConfig,
+    canonical_name: &str,
+) -> bool {
+    config
+        .permissions
+        .iter()
+        .any(|p| crate::package::canonical_android_permission(&p.name) == canonical_name)
+}
+
+/// Merges one permission entry within a single Cargo package (base section and
+/// enabled features): widens `maxSdkVersion` and fails immediately on
+/// contradictory `usesPermissionFlags`.
+fn merge_package_android_permission(
+    package_permissions: &mut Vec<AndroidPermission>,
+    at: &str,
+    incoming: AndroidPermission,
+) -> anyhow::Result<()> {
+    if let Some(existing) = package_permissions
+        .iter_mut()
+        .find(|have| have.name == incoming.name)
+    {
+        if existing.uses_permission_flags != incoming.uses_permission_flags {
+            bail!(
+                "{at}: `{}` is declared with different `usesPermissionFlags` ({} and {})",
+                incoming.name,
+                crate::package::describe_android_permission_flags(
+                    existing.uses_permission_flags.as_deref()
+                ),
+                crate::package::describe_android_permission_flags(
+                    incoming.uses_permission_flags.as_deref()
+                ),
+            );
+        }
+        existing.max_sdk_version = crate::package::widen_android_max_sdk(
+            existing.max_sdk_version,
+            incoming.max_sdk_version,
+        );
+    } else {
+        package_permissions.push(incoming);
+    }
+    Ok(())
+}
+
+/// Appends each crate permission whose canonical name the app has not
+/// already declared: the app's own `nsh.json` entry wins, and crate-supplied
+/// permissions record their owning crate in `crate_owners`.
+fn join_permissions(
+    list: &mut Vec<AndroidPermission>,
+    crate_owners: &mut BTreeMap<String, String>,
+    more: &[AndroidPermission],
+    owners: &BTreeMap<String, String>,
+) {
+    for permission in more {
+        let declared = list.iter().any(|have| {
+            crate::package::canonical_android_permission(&have.name) == permission.name
+        });
+        if !declared {
+            let owner = owners
+                .get(&format!("android.permissions.{}", permission.name))
+                .cloned()
+                .unwrap_or_else(|| "a crate".to_owned());
+            crate_owners.insert(permission.name.clone(), owner);
+            list.push(permission.clone());
+        }
+    }
+}
+
+/// Parses `[package.metadata.nsh.android].permissions`: each item is either a
+/// permission name string or an object `{ name, maxSdkVersion?, usesPermissionFlags? }`.
+fn parse_android_permissions(
+    value: &Value,
+    at: &str,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<AndroidPermission>> {
+    let list = value
+        .as_array()
+        .with_context(|| format!("{at} is a list of permission names or objects"))?;
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        let raw = match entry {
+            Value::String(name) => AndroidPermission::new(name),
+            Value::Object(map) => {
+                let perm_name = map.get("name").and_then(Value::as_str).with_context(|| {
+                    format!("{at}: each permission object must set string `name`")
+                })?;
+                let mut max_sdk_version = None;
+                let mut uses_permission_flags = None;
+                for (key, val) in map {
+                    match key.as_str() {
+                        "name" => {}
+                        "maxSdkVersion" => {
+                            let n = val
+                                .as_u64()
+                                .and_then(|v| u32::try_from(v).ok())
+                                .with_context(|| {
+                                    format!(
+                                        "{at}: `{perm_name}` `maxSdkVersion` must be a positive integer"
+                                    )
+                                })?;
+                            max_sdk_version = Some(n);
+                        }
+                        "usesPermissionFlags" => {
+                            let flags = val.as_str().with_context(|| {
+                                format!(
+                                    "{at}: `{perm_name}` `usesPermissionFlags` must be a string"
+                                )
+                            })?;
+                            uses_permission_flags = Some(flags.to_owned());
+                        }
+                        _ => warnings.push(format!(
+                            "{at}: unknown key `{key}` on `{perm_name}` is not something this nsh reads: left out"
+                        )),
+                    }
+                }
+                AndroidPermission {
+                    name: perm_name.to_owned(),
+                    max_sdk_version,
+                    uses_permission_flags,
+                }
+            }
+            _ => bail!("{at} entries must be strings or objects with `name`"),
+        };
+        let checked = raw.checked(at)?;
+        if let Some(warning) = crate::package::lower_case_android_warning(&raw.name, at) {
+            warnings.push(warning);
+        }
+        out.push(checked);
+    }
+    Ok(out)
 }
 
 /// One of a crate's linker arguments: what the linker takes as one argument
@@ -1063,8 +1296,8 @@ mod tests {
         assert_eq!(
             meta.android_permissions,
             [
-                "android.permission.CAMERA",
-                "android.permission.POST_NOTIFICATIONS"
+                AndroidPermission::new("android.permission.CAMERA"),
+                AndroidPermission::new("android.permission.POST_NOTIFICATIONS"),
             ]
         );
         assert_eq!(meta.android_application.len(), 1);
@@ -1388,7 +1621,10 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             meta.android_permissions,
-            ["android.permission.CAMERA", "com.example.permission.SCAN"]
+            [
+                AndroidPermission::new("android.permission.CAMERA"),
+                AndroidPermission::new("com.example.permission.SCAN"),
+            ]
         );
         // A bare name in lower case is most likely a typo: warned of, with
         // the crate's name.
@@ -1403,6 +1639,208 @@ mod tests {
             error.starts_with("scanner: [package.metadata.nsh] `android.permissions`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn crates_structured_permissions_merge_clash_and_let_app_win() {
+        let ble = json!({ "nsh": { "android": { "permissions": [
+            { "name": "BLUETOOTH", "maxSdkVersion": 30 },
+            { "name": "BLUETOOTH_ADMIN", "maxSdkVersion": 30 },
+            { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+            "BLUETOOTH_CONNECT",
+            { "name": "ACCESS_FINE_LOCATION", "maxSdkVersion": 30 }
+        ] } } });
+        let gps = json!({ "nsh": { "android": { "permissions": [
+            { "name": "BLUETOOTH", "maxSdkVersion": 32 },
+            "ACCESS_FINE_LOCATION",
+            { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" }
+        ] } } });
+        let (meta, warnings) =
+            ModuleMeta::from_metadata(&metadata(&[("ble", ble.clone(), &[]), ("gps", gps, &[])]))
+                .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            meta.android_permissions,
+            [
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH".into(),
+                    max_sdk_version: Some(32),
+                    uses_permission_flags: None,
+                },
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH_ADMIN".into(),
+                    max_sdk_version: Some(30),
+                    uses_permission_flags: None,
+                },
+                AndroidPermission {
+                    name: "android.permission.BLUETOOTH_SCAN".into(),
+                    max_sdk_version: None,
+                    uses_permission_flags: Some("neverForLocation".into()),
+                },
+                AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
+                // Wider `ACCESS_FINE_LOCATION` (no maxSdkVersion) wins over maxSdkVersion=30.
+                AndroidPermission::new("android.permission.ACCESS_FINE_LOCATION"),
+            ]
+        );
+
+        // Two crates disagreeing on `usesPermissionFlags` clash on Android,
+        // do not affect iOS, and are settled when the app declares the permission.
+        let beacon = json!({ "nsh": { "android": { "permissions": ["BLUETOOTH_SCAN"] } } });
+        let (clash_meta, _) =
+            ModuleMeta::from_metadata(&metadata(&[("beacon", beacon, &[]), ("ble", ble, &[])]))
+                .unwrap();
+        let err = clash_meta
+            .apply(&mut AppConfig::default(), Platform::Android)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("beacon")
+                && err.contains("ble")
+                && err.contains("android.permission.BLUETOOTH_SCAN"),
+            "{err}"
+        );
+        // iOS packaging is unaffected by an Android permission clash.
+        clash_meta
+            .apply(&mut AppConfig::default(), Platform::Ios)
+            .unwrap();
+
+        // App settles the clash with a plain bare permission (removing neverForLocation).
+        let mut plain_app = AppConfig::default();
+        plain_app.android.permissions.push("BLUETOOTH_SCAN".into());
+        clash_meta.apply(&mut plain_app, Platform::Android).unwrap();
+        let resolved = plain_app.android.permissions().unwrap();
+        assert_eq!(
+            resolved[0],
+            AndroidPermission::new("android.permission.BLUETOOTH_SCAN")
+        );
+        assert_eq!(
+            resolved
+                .iter()
+                .filter(|p| p.name == "android.permission.BLUETOOTH_SCAN")
+                .count(),
+            1
+        );
+
+        // App settles the clash with an explicit attribute object; app entries stay first.
+        let mut flagged_app = AppConfig::default();
+        flagged_app.android.permissions.push(AndroidPermission {
+            name: "BLUETOOTH_SCAN".into(),
+            max_sdk_version: Some(34),
+            uses_permission_flags: Some("neverForLocation".into()),
+        });
+        clash_meta
+            .apply(&mut flagged_app, Platform::Android)
+            .unwrap();
+        let resolved = flagged_app.android.permissions().unwrap();
+        assert_eq!(
+            resolved[0],
+            AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: Some(34),
+                uses_permission_flags: Some("neverForLocation".into()),
+            }
+        );
+
+        // A single crate contradicting itself on usesPermissionFlags fails immediately,
+        // even when another earlier crate already declared the same permission or
+        // when the conflict spans the crate's base section and an enabled feature.
+        let self_conflict = json!({ "nsh": { "android": { "permissions": [
+            { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" },
+            "BLUETOOTH_SCAN"
+        ] } } });
+        let err = ModuleMeta::from_metadata(&metadata(&[("ble", self_conflict, &[])]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ble:") && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        let earlier = json!({ "nsh": { "android": { "permissions": ["BLUETOOTH_SCAN"] } } });
+        let feature_self_conflict = json!({ "nsh": {
+            "android": { "permissions": ["BLUETOOTH_SCAN"] },
+            "features": { "scan": { "android": { "permissions": [
+                { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" }
+            ] } } }
+        } });
+        let err = ModuleMeta::from_metadata(&metadata(&[
+            ("a-earlier", earlier, &[]),
+            ("z-self-bad", feature_self_conflict, &["scan"]),
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("z-self-bad:") && err.contains("usesPermissionFlags"),
+            "{err}"
+        );
+
+        // `apply_android` records crate provenance only for permissions not
+        // declared by the app itself, and rejects unsettled clashes directly.
+        assert!(
+            clash_meta
+                .apply_android(&mut crate::package::AndroidConfig::default())
+                .is_err()
+        );
+        let mut app_cfg = crate::package::AndroidConfig::default();
+        app_cfg.permissions.push("BLUETOOTH_SCAN".into());
+        clash_meta.apply_android(&mut app_cfg).unwrap();
+        assert!(
+            !app_cfg
+                .crate_permission_owners
+                .contains_key("android.permission.BLUETOOTH_SCAN")
+        );
+        assert_eq!(
+            app_cfg
+                .crate_permission_owners
+                .get("android.permission.BLUETOOTH")
+                .map(String::as_str),
+            Some("ble")
+        );
+
+        // Unknown keys inside a permission object warn and are ignored; invalid values error.
+        let with_unknown = json!({ "nsh": { "android": { "permissions": [
+            { "name": "bluetooth_scan", "usesPermissionFlags": "neverForLocation", "futureAttr": true }
+        ] } } });
+        let (meta, warnings) =
+            ModuleMeta::from_metadata(&metadata(&[("ble", with_unknown, &[])])).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("futureAttr")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("bluetooth_scan")),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            meta.android_permissions,
+            [AndroidPermission {
+                name: "android.permission.bluetooth_scan".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            }]
+        );
+
+        for bad in [
+            json!([123]),
+            json!([{ "maxSdkVersion": 30 }]),
+            json!([{ "name": "BLUETOOTH", "maxSdkVersion": 0 }]),
+            json!([{ "name": "BLUETOOTH", "maxSdkVersion": -1 }]),
+            json!([{ "name": "BLUETOOTH", "maxSdkVersion": "30" }]),
+            json!([{ "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "" }]),
+            json!([{ "name": "BLUETOOTH_SCAN", "usesPermissionFlags": 1 }]),
+            json!([{ "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "never\" /><evil" }]),
+        ] {
+            assert!(
+                ModuleMeta::from_metadata(&metadata(&[(
+                    "ble",
+                    json!({ "nsh": { "android": { "permissions": bad } } }),
+                    &[],
+                )]))
+                .is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1719,7 +2157,10 @@ mod tests {
         assert_eq!(config.ios.entitlements["aps-environment"], "development");
         assert_eq!(
             config.android.permissions,
-            ["CAMERA", "android.permission.POST_NOTIFICATIONS"]
+            [
+                AndroidPermission::new("CAMERA"),
+                AndroidPermission::new("android.permission.POST_NOTIFICATIONS"),
+            ]
         );
         assert_eq!(config.android.queries.len(), 1);
     }

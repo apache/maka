@@ -358,3 +358,150 @@ test('terminal split actions follow the space left by navigation and Stage', () 
     assert.equal(view.sideOverlay, false);
   }
 });
+
+test('computeFloatingSideCardPlacement defaults to conversation right edge and allows free dragging across panel', () => {
+  const minTop = 48 + layout.SIDE_CARD_EDGE_INSET;
+  const base = {
+    containerWidth: 1200,
+    defaultAnchorWidth: 700,
+    containerHeight: 800,
+    containerTop: 40,
+    anchorTop: 300,
+    minTop,
+    cardWidth: 376,
+  };
+
+  assert.deepEqual(layout.computeFloatingSideCardPlacement(base), {
+    left: 312,
+    top: 260,
+    bottom: 12,
+    maxHeight: 528,
+    custom: false,
+  });
+
+  // RTL defaults to the end (left) edge of the primary pane on the right side of the container.
+  assert.deepEqual(layout.computeFloatingSideCardPlacement({ ...base, rtl: true }), {
+    left: 512,
+    top: 260,
+    bottom: 12,
+    maxHeight: 528,
+    custom: false,
+  });
+
+  // Dragging freely across the full 1200px panel (including over preview pane) and clamping edges.
+  assert.deepEqual(
+    layout.computeFloatingSideCardPlacement({ ...base, position: { left: 780, top: 100 } }),
+    { left: 780, top: 100, bottom: 12, maxHeight: 688, custom: true },
+  );
+  assert.deepEqual(
+    layout.computeFloatingSideCardPlacement({ ...base, position: { left: 9999, top: -50 } }),
+    { left: 812, top: 60, bottom: 12, maxHeight: 728, custom: true },
+  );
+  // Bottom clamping uniformly reserves SIDE_CARD_MIN_HEIGHT (280px) so short ask cards can grow without clipping.
+  assert.deepEqual(
+    layout.computeFloatingSideCardPlacement({ ...base, position: { left: -40, top: 999 } }),
+    { left: 12, top: 508, bottom: 12, maxHeight: 280, custom: true },
+  );
+
+  // Unmeasured container degrades safely without NaN.
+  assert.deepEqual(
+    layout.computeFloatingSideCardPlacement({
+      containerWidth: 0,
+      containerHeight: 0,
+      minTop,
+      cardWidth: 376,
+      position: { left: Number.NaN, top: Number.NaN },
+    }),
+    { left: null, top: 60, bottom: 12, maxHeight: 0, custom: false },
+  );
+});
+
+test('createSideCardDragController handles slop, clamping, resize re-drag, cancel, and double-click reset', () => {
+  const minTop = 48 + layout.SIDE_CARD_EDGE_INSET;
+  let containerWidth = 1000;
+  let containerHeight = 800;
+  let customPosition = null;
+  let dragging = false;
+  let clock = 1000;
+
+  const getBounds = () => ({
+    containerWidth,
+    defaultAnchorWidth: 1000,
+    containerHeight,
+    containerTop: 0,
+    anchorTop: 240,
+    minTop,
+    cardWidth: 376,
+  });
+  const getPlacement = () =>
+    layout.computeFloatingSideCardPlacement({ ...getBounds(), position: customPosition });
+
+  const controller = layout.createSideCardDragController({
+    canDrag: () => true,
+    getPlacement,
+    getBounds,
+    getCustomPosition: () => customPosition,
+    setCustomPosition: (next) => {
+      customPosition = next;
+    },
+    setDragging: (active) => {
+      dragging = active;
+    },
+    now: () => clock,
+  });
+
+  assert.deepEqual(getPlacement(), {
+    left: 612,
+    top: 240,
+    bottom: 12,
+    maxHeight: 548,
+    custom: false,
+  });
+
+  // Stationary click within slop stays anchored.
+  assert.equal(controller.start({ pageX: 700, pageY: 260 }), true);
+  assert.equal(dragging, true);
+  controller.move({ pageX: 702, pageY: 261 });
+  assert.equal(customPosition, null);
+  controller.release({ pageX: 702, pageY: 261 });
+  assert.equal(dragging, false);
+  assert.equal(customPosition, null);
+
+  // Dragging moves freely and clamps within bounds.
+  controller.start({ pageX: 700, pageY: 260 });
+  controller.move({ pageX: 300, pageY: 160 });
+  assert.deepEqual(customPosition, { left: 212, top: 140 });
+  controller.release({ pageX: 250, pageY: 120 });
+  assert.equal(dragging, false);
+  assert.deepEqual(customPosition, { left: 162, top: 100 });
+
+  // Escape mid-drag cancels and restores the pre-drag custom position, ignoring later moves.
+  controller.start({ pageX: 200, pageY: 120 });
+  controller.move({ pageX: 500, pageY: 400 });
+  assert.deepEqual(customPosition, { left: 462, top: 380 });
+  controller.cancel();
+  assert.equal(dragging, false);
+  assert.deepEqual(customPosition, { left: 162, top: 100 });
+  controller.move({ pageX: 600, pageY: 450 });
+  assert.deepEqual(customPosition, { left: 162, top: 100 });
+
+  // Re-dragging after container shrinks starts from the clamped visual box.
+  customPosition = { left: 580, top: 200 };
+  containerWidth = 700;
+  assert.equal(getPlacement().left, 312);
+  controller.start({ pageX: 350, pageY: 220 });
+  controller.move({ pageX: 300, pageY: 220 });
+  assert.deepEqual(customPosition, { left: 262, top: 200 });
+  controller.release({ pageX: 300, pageY: 220 });
+
+  // Double-clicking the header resets back to the default anchor.
+  clock = 2000;
+  controller.start({ pageX: 300, pageY: 220 });
+  controller.release({ pageX: 300, pageY: 220 });
+  assert.notEqual(customPosition, null);
+  clock = 2200;
+  controller.start({ pageX: 301, pageY: 221 });
+  controller.release({ pageX: 301, pageY: 221 });
+  assert.equal(customPosition, null);
+  assert.equal(getPlacement().custom, false);
+});

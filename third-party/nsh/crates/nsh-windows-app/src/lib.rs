@@ -15,7 +15,7 @@
 pub fn main() -> std::process::ExitCode {
     use nsh_platform_windows::{AppSource, AssetBase, Bundle, run_app};
 
-    let (dir, mut options) = setup();
+    let (dir, mut options) = setup(None);
     // SAFETY: the bytecode is a resource of this app's own package.
     let bundle = match unsafe { Bundle::read_trusted(&dir.join("bundle.nshc")) } {
         Ok(bundle) => bundle,
@@ -47,7 +47,7 @@ pub fn main() -> std::process::ExitCode {
 /// the package's assets, name, id and appearance as [`main`] has them.
 #[cfg(windows)]
 pub fn run_rust(root: nsh_platform_windows::Root) -> std::process::ExitCode {
-    let (_, options) = setup();
+    let (_, options) = setup(development_dir());
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
 }
 
@@ -60,15 +60,30 @@ pub fn main() -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
 
-/// Reads the package and installs the logger (unless the app has its
-/// own): its `nsh` directory (next to the executable, or `NSH_APP_DIR`:
-/// `nsh run` of a Rust app) and the window's options.
+/// The `nsh` directory `nsh run` of a Rust app names (`NSH_APP_DIR`), as it
+/// runs the runner in place, in a debug build. A packaged app ignores the
+/// variable: its resources are its own package's. [`main`] never reads it:
+/// it trusts the bytecode it finds, and `nsh run` runs a JS app in the
+/// development host.
 #[cfg(windows)]
-fn setup() -> (std::path::PathBuf, nsh_platform_windows::AppOptions) {
+fn development_dir() -> Option<std::ffi::OsString> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("NSH_APP_DIR")
+    } else {
+        None
+    }
+}
+
+/// Reads the package and installs the logger (unless the app has its
+/// own): its `nsh` directory (next to the executable, or `development`:
+/// [`development_dir`]) and the window's options.
+#[cfg(windows)]
+fn setup(
+    development: Option<std::ffi::OsString>,
+) -> (std::path::PathBuf, nsh_platform_windows::AppOptions) {
     use nsh_platform_windows::{AppOptions, Appearance, AssetBase, Limits};
 
     // Run by `nsh run`: the app's own logs go to its terminal too.
-    let development = std::env::var_os("NSH_APP_DIR");
     let developing = development.is_some();
 
     let dir = match development {

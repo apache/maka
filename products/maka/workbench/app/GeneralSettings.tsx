@@ -428,8 +428,35 @@ function PreferenceEditor(props: {
             }
           />
           <If when={shellEditor()?.preference === 'git_bash'}>
+            <Each of={shellEditor()?.basis.gitBashCandidates ?? []} key={(path) => path}>
+              {(path) => (
+                <SettingsRow
+                  label={tr('Detected Git Bash')}
+                  description={path()}
+                  trailing={
+                    <SettingsButton
+                      label={tr('Use')}
+                      accessibilityLabel={tr('Use {path}', { path: path() })}
+                      tone="quiet"
+                      disabled={owner.disabled()}
+                      onPress={() =>
+                        owner.useGitBashCandidate({
+                          request: owner.action(),
+                          executable: path(),
+                        })
+                      }
+                    />
+                  }
+                />
+              )}
+            </Each>
             <SettingsInput
               label={tr('Git Bash executable')}
+              description={
+                (shellEditor()?.basis.gitBashCandidates ?? []).length === 0
+                  ? tr('Not detected automatically. Enter the path to bash.exe.')
+                  : undefined
+              }
               value={shellEditor()?.executable ?? ''}
               change={(text) =>
                 owner.editShell({ request: owner.action(), change: { executable: text } })

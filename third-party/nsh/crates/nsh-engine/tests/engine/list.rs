@@ -1,15 +1,16 @@
 //! The runtime's `List` with the engine: rows render, scrolling rebinds
 //! recycled cells and `onLoadMore` reaches JS.
 
-use std::{sync::mpsc, time::Duration};
+use std::time::Duration;
 
+use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, ViewKind, geometry::px};
 use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
 
 /// Sends batches to the test, and answers a request for a display frame
 /// at once, as a display would at its next refresh.
 struct Sink(
-    mpsc::Sender<MountBatch>,
+    Sender<MountBatch>,
     std::sync::Arc<std::sync::OnceLock<nsh_engine::EngineControl>>,
 );
 
@@ -145,14 +146,15 @@ fn config(app: &str) -> (EngineConfig, std::path::PathBuf) {
 
 /// Bundles `app` and starts it on a 320 x 500 viewport: the engine, its
 /// batches and the app's directory (the caller removes it).
-fn start(app: &str) -> (Engine, mpsc::Receiver<MountBatch>, std::path::PathBuf) {
+fn start(app: &str) -> (Engine, Receiver<MountBatch>, std::path::PathBuf) {
     let (config, dir) = config(app);
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = crossbeam_channel::unbounded();
     let control = std::sync::Arc::new(std::sync::OnceLock::new());
     let engine = Engine::start(config, || ApproxTextEngine, Sink(tx, control.clone())).unwrap();
     let _ = control.set(engine.control());
     // A frame asked for before the control was there.
     engine.control().frame();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx, dir)
 }
 
@@ -373,7 +375,7 @@ struct Seen {
     frame: std::sync::atomic::AtomicBool,
 }
 
-struct PacedSink(mpsc::Sender<MountBatch>, std::sync::Arc<Seen>);
+struct PacedSink(Sender<MountBatch>, std::sync::Arc<Seen>);
 
 impl MountSink for PacedSink {
     fn submit(&self, batch: MountBatch) {
@@ -396,7 +398,7 @@ impl MountSink for PacedSink {
 /// frame the engine asked for. Keeps what each text view shows.
 struct Paced {
     engine: nsh_engine::LocalEngine<ApproxTextEngine>,
-    rx: mpsc::Receiver<MountBatch>,
+    rx: Receiver<MountBatch>,
     seen: std::sync::Arc<Seen>,
     texts: std::collections::HashMap<nsh_core::NodeId, String>,
     /// Text views made so far.
@@ -423,7 +425,7 @@ impl Paced {
     }
 
     fn start_with(config: EngineConfig, dir: std::path::PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = crossbeam_channel::unbounded();
         let seen = std::sync::Arc::new(Seen::default());
         let engine =
             nsh_engine::LocalEngine::start(config, ApproxTextEngine, PacedSink(tx, seen.clone()))

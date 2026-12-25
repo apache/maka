@@ -65,10 +65,28 @@ const DXC_FILES: [&str; 4] = [
     "dxcompiler.LICENSE-MS.txt",
 ];
 
-/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature:
-/// wgpu compiles a shader view's pipeline with it, next to the executable,
-/// about ten times faster than with Windows' own FXC (#4763). An app
-/// without shader views is packaged without it (22 MB). `None` also when
+/// Whether the app's release runner has the `shader` feature. A Rust app
+/// has no bundle to read: its runner has what Cargo built it with.
+pub(crate) fn keeps_shader(
+    app: Option<&crate::rust_app::RustApp>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+) -> bool {
+    if let Some(app) = app
+        && built.rust_root
+    {
+        return app.windows_runner_links_shaders();
+    }
+    let rust = app.map(crate::rust_app::rust_code_use).unwrap_or_default();
+    crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
+        .into_iter()
+        .any(|c| c.feature == "shader" && c.keep)
+}
+
+/// The runtime's `dxcompiler.dll` when the app keeps the `shader` feature
+/// ([`keeps_shader`]): wgpu compiles a shader view's pipeline with it, next
+/// to the executable, about ten times faster than with Windows' own FXC
+/// (#4763). An app without shader views is packaged without it (22 MB). `None` also when
 /// the runtime has none (a checkout's, an older one): the app then
 /// compiles with FXC, as before.
 fn shader_compiler(
@@ -76,13 +94,8 @@ fn shader_compiler(
     built: &crate::build::Built,
     runner: &Path,
 ) -> Option<std::path::PathBuf> {
-    let rust = crate::rust_app::current()
-        .map(|app| crate::rust_app::rust_code_use(&app))
-        .unwrap_or_default();
-    let shader = crate::native_features::choose(built.native_use.as_ref(), &config.features, rust)
-        .into_iter()
-        .any(|c| c.feature == "shader" && c.keep);
-    if !shader {
+    if !keeps_shader(crate::rust_app::current().as_ref(), config, built) {
+        ui::debug("leave out `dxcompiler.dll`: the runner has no `shader`");
         return None;
     }
     let runtime_dir = |root: std::path::PathBuf| root.join(Platform::Windows.dir());
@@ -217,13 +230,8 @@ pub(crate) fn package(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = resources.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &resources.join("assets"), target)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = crate::package::desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
@@ -516,6 +524,12 @@ fn inno_script(app: &InnoApp<'_>) -> String {
     // The bundle and assets of the previous version go: a file it had and
     // this one has not must not stay.
     s.push_str("Type: filesandordirs; Name: \"{app}\\nsh\"\n");
+    // The optional DirectX Shader Compiler lives next to the executable,
+    // outside `{app}\nsh`; remove any copies from a previous version so an
+    // upgrade that drops the `shader` feature does not leave them behind.
+    for file in DXC_FILES {
+        s.push_str(&format!("Type: files; Name: \"{{app}}\\{file}\"\n"));
+    }
     s.push_str("\n[Files]\n");
     s.push_str(&format!(
         "Source: \"{}\\*\"; DestDir: \"{{app}}\"; Flags: ignoreversion recursesubdirs createallsubdirs\n",
@@ -1307,6 +1321,38 @@ mod tests {
         assert!(script.contains(r"DefaultDirName={autopf}\MyApp"));
         assert!(script.contains(r#"Source: "MyApp\*""#));
         assert!(script.contains("OutputBaseFilename=MyApp-setup\n"));
+    }
+
+    #[test]
+    fn installer_scripts_delete_stale_dxcompiler_files_before_installing() {
+        let script = inno_script(&InnoApp {
+            name: "Hopper",
+            id: "com.example.hopper",
+            version: "1.0.0",
+            source: "Hopper",
+            exe: "Hopper.exe",
+            setup: "Hopper-setup",
+            icon: None,
+            arch: "x64",
+            removes: Vec::new(),
+        });
+        let install_delete_start = script
+            .find("\n[InstallDelete]\n")
+            .expect("an [InstallDelete] section");
+        let files_start = script.find("\n[Files]\n").expect("a [Files] section");
+        assert!(
+            install_delete_start < files_start,
+            "[InstallDelete] must precede [Files]\n{script}"
+        );
+        let rest = &script[install_delete_start + "\n[InstallDelete]\n".len()..];
+        let install_delete = &rest[..rest.find("\n[").unwrap_or(rest.len())];
+        for file in DXC_FILES {
+            let expected = format!("Type: files; Name: \"{{app}}\\{file}\"");
+            assert!(
+                install_delete.lines().any(|line| line == expected),
+                "missing `{expected}` in [InstallDelete]\n{script}"
+            );
+        }
     }
 
     fn removes(config: serde_json::Value) -> Vec<String> {

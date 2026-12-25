@@ -2,7 +2,7 @@
 
 Read [rust.md](rust.md) first. This page goes family by family: the real constructor, the props and events that matter,
 one snippet, and what trips people up. Full prop tables and Rust examples are at
-`https://nsh.dev/elements/{name}.md` (`website/elements/` in an NSH checkout).
+`https://nsh.dev/elements/{kebab-case-name}.md` (`website/elements/` in an NSH checkout).
 Check the project’s resolved crate source when its version differs from the site.
 
 Host elements come from `nsh_core::prelude`: `view`, `text`, `scroll`, `image`, `svg`, `list`, `canvas`,
@@ -146,7 +146,8 @@ fn shortcuts(find: Signal<bool>) {
 }
 ```
 
-- Controlled input: `.value` and `.on_change` together. Without `.on_change` writing the signal, typing is thrown back.
+- Controlled input: `.value` and `.on_change` together. A write to the signal puts the input back to it, even one that
+  leaves the signal as it was (a rejected letter goes); until something writes it, the input keeps what was typed.
   For a value the app never reads while typing, `.default_value` is simpler and avoids a round trip per key.
 - Do not transform text on a CJK composition. While `on_composition_change` reports composing, do not search or rewrite
   `value`: it breaks pinyin. See `website/docs/forms-and-keyboard.md`, "Controlled and uncontrolled inputs".

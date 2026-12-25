@@ -12,7 +12,10 @@ use nsh_core::{
     },
 };
 
-use super::{bindings::Bindings, values::Value};
+use super::{
+    bindings::Bindings,
+    values::{Args, Value},
+};
 fn drawing(list: &Value) -> Result<nsh_core::canvas::Drawing, PropError> {
     let len = list
         .length()?
@@ -144,7 +147,7 @@ impl HostInput for Item {
         }
     }
 }
-pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, PropError> {
+pub(super) fn call(host: &Bindings, op: u32, args: &Args) -> Result<Value, PropError> {
     match op {
         600 => {
             let mut types = TsTypes::default();
@@ -163,7 +166,7 @@ pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, Prop
                 .index(0)?
                 .node()
                 .ok_or_else(|| PropError("canvas: expected a node".into()))?;
-            let drawing = drawing(&args.index(1)?)?;
+            let drawing = drawing(args.index(1)?)?;
             host.ops.borrow_mut().push(Op::Draw {
                 id,
                 drawing: std::sync::Arc::new(drawing),
@@ -171,14 +174,14 @@ pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, Prop
             Ok(Value(0))
         }
         602 => {
-            let Ok(drawing) = drawing(&args.index(0)?) else {
+            let Ok(drawing) = drawing(args.index(0)?) else {
                 return Ok(Value(2));
             };
             let path = args.index(1)?;
             let path = if path.is_nullish() {
                 None
             } else {
-                let recorded = Value::array([Value::number(19.0), path])?;
+                let recorded = Value::array([Value::number(19.0), path.clone()])?;
                 match self::drawing(&recorded)
                     .ok()
                     .and_then(|mut drawing| drawing.ops.pop())
@@ -223,7 +226,7 @@ pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, Prop
         // `[width, height, type, scale]` and the promise's call: rendered
         // as `nsh-js`'s (`Op::RenderCanvas`), settled by the core's reply.
         604 => {
-            let drawing = drawing(&args.index(0)?)?;
+            let drawing = drawing(args.index(0)?)?;
             let options = args.index(1)?;
             let number = |i: usize| -> Result<f32, PropError> {
                 Ok(options.index(i)?.as_number().unwrap_or(f64::NAN) as f32)

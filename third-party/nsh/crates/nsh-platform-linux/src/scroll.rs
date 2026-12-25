@@ -93,6 +93,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
         let scrolled =
             self.surface
                 .anim
@@ -120,6 +121,7 @@ impl ScrollHost for Host<'_> {
         self.view.queue_allocate();
         self.view.queue_draw();
         pin_sticky(self.surface, self.view);
+        pin_descendant_bars(self.surface, self.view);
     }
 
     fn redraw(&self) {
@@ -213,18 +215,37 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
+    let bar_shift = {
+        let state = view.state();
+        let Some(s) = &state.scroll else { return };
+        if s.sticky.is_empty() {
+            return;
+        }
+        if s.sticky.iter().any(|c| c.pinned) {
+            let frame_size = state.frame.size;
+            let horizontal = s.horizontal;
+            drop(state);
+            shared::visible_bar_shift(frame_size, view.visible_bounds(), horizontal)
+        } else {
+            Point::default()
+        }
+    };
     let state = view.state();
     let Some(s) = &state.scroll else { return };
-    if s.sticky.is_empty() {
-        return;
-    }
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
-    for (cell, shift) in s.sticky_shifts_with(value) {
+    let origin = s.origin();
+    for c in &s.sticky {
+        let extra = c.offset.map_or(0.0, value);
+        let mut shift = c.shift(origin, s.horizontal, Points(extra));
+        if c.pinned {
+            shift.x += bar_shift.x;
+            shift.y += bar_shift.y;
+        }
         let shift = (shift.x.0, shift.y.0);
-        with_cell(surface, view, cell, |cell| {
+        with_cell(surface, view, c.cell, |cell| {
             let mut cs = cell.state_mut();
             if cs.shift != shift {
                 cs.shift = shift;
@@ -232,6 +253,38 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
                 cell.moved();
             }
         });
+    }
+}
+
+/// Nested built-in bars follow a parent that scrolled or resized: only
+/// branches holding a scroll view (`scroll_count`) are walked.
+fn pin_descendant_bars(surface: &Surface, view: &NshView) {
+    if view.scroll_count() <= u32::from(view.state().scroll.is_some()) {
+        return;
+    }
+    visit_nested_scrolls(view, &mut |child| {
+        pin_sticky(surface, child);
+    });
+}
+
+fn visit_nested_scrolls(view: &NshView, f: &mut impl FnMut(&NshView)) {
+    let mut child = view.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        let Ok(view) = widget.downcast::<NshView>() else {
+            continue;
+        };
+        let nested = view.scroll_count();
+        if nested == 0 {
+            continue;
+        }
+        let itself = u32::from(view.state().scroll.is_some());
+        if itself != 0 {
+            f(&view);
+        }
+        if nested > itself {
+            visit_nested_scrolls(&view, f);
+        }
     }
 }
 
@@ -333,6 +386,11 @@ pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>)
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     shared::resized(&Host::new(surface, view));
+    // Nested bars sit on the visible part of a taller view: a clipping
+    // ancestor that changed size moves that part.
+    if view.state().clips() {
+        pin_descendant_bars(surface, view);
+    }
 }
 
 /// `ScrollBy`.
@@ -447,10 +505,13 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// indicator, faded out or not: on the desktop it is a scroll bar.
 pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
     let state = view.state();
-    state
-        .scroll
-        .as_ref()
-        .is_some_and(|s| s.grabs_thumb(state.frame.size, point(Points(x), Points(y))))
+    state.scroll.as_ref().is_some_and(|s| {
+        s.grabs_thumb_within(
+            state.frame.size,
+            view.visible_bounds(),
+            point(Points(x), Points(y)),
+        )
+    })
 }
 
 /// Reveal the indicator when the pointer reaches its draggable thumb.
@@ -488,8 +549,9 @@ pub(crate) type ContentFade = (bool, f32, FadeStops);
 /// content at the ends of its axis (`fadingEdgeLength`), as it is
 /// scrolled now, with the axis (`true` along x) and the viewport's length
 /// along it: positions run over the viewport from the view's own edges
-/// (not the content inset). `None` when neither end fades, so nothing is
-/// pushed.
+/// (not the content inset). A mirrored view's offset counts from the right:
+/// what lies past its left edge is the content past its far end. `None` when
+/// neither end fades, so nothing is pushed.
 pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let s = state.scroll.as_ref()?;
     let fade = s.behavior.fading_edge;
@@ -499,7 +561,8 @@ pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let size = state.frame.size;
     let max = s.max(size);
     let (viewport, max, offset) = if s.horizontal {
-        (size.width, max.x, s.x)
+        let offset = if s.mirrored { max.x - s.x } else { s.x };
+        (size.width, max.x, offset)
     } else {
         (size.height, max.y, s.y)
     };
@@ -564,8 +627,9 @@ pub(crate) fn push_fade(
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
-/// and the refresh spinner.
-pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
+/// and the refresh spinner. The indicator runs along what the views
+/// around `view` leave in sight of it ([`NshView::visible_bounds`]).
+pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState) {
     let Some(s) = &state.scroll else { return };
     let size = state.frame.size;
     if let Some((center, progress)) =
@@ -584,7 +648,7 @@ pub(crate) fn draw_indicator(snapshot: &gtk::Snapshot, state: &ViewState) {
     if !s.indicator || s.live.alpha <= 0.0 {
         return;
     }
-    let Some((thumb, _)) = s.thumb(size) else {
+    let Some((thumb, _)) = s.thumb_within(size, view.visible_bounds()) else {
         return;
     };
     let rect = graphene::Rect::new(
@@ -970,6 +1034,39 @@ mod tests {
                 "a sticky header is content"
             );
             assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
+        });
+    }
+
+    #[test]
+    fn a_right_to_left_list_fades_the_side_its_content_goes_on() {
+        crate::gtk_test::run(|| {
+            let view = NshView::new(2, ViewKind::Scroll);
+            let opacities = |x: f32| {
+                let mut state = view.state_mut();
+                state.frame = crate::gtk_test::frame(0.0, 0.0, 100.0, 40.0);
+                let s = state.scroll.as_mut().unwrap();
+                s.content = nsh_core::geometry::size(Points(300.0), Points(40.0));
+                s.horizontal = true;
+                s.mirrored = true;
+                s.x = Points(x);
+                s.behavior.fading_edge = nsh_core::FadingEdge {
+                    start: Points(20.0),
+                    end: Points(40.0),
+                };
+                drop(state);
+                let [left, a, b, right] = content_fade(&view.state()).unwrap().2;
+                assert_eq!(
+                    (a.1, b.1),
+                    (0.2, 0.6),
+                    "`start` is the left, `end` the right"
+                );
+                (left.0, right.0)
+            };
+            // It starts at its right: more of it lies to the left only.
+            assert_eq!(opacities(0.0), (0.0, 1.0));
+            assert_eq!(opacities(100.0), (0.0, 0.0));
+            assert_eq!(opacities(190.0), (0.5, 0.0), "near its left end");
+            assert_eq!(opacities(200.0), (1.0, 0.0));
         });
     }
 

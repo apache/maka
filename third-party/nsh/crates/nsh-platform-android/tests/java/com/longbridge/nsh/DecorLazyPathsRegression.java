@@ -38,6 +38,8 @@ public final class DecorLazyPathsRegression extends Instrumentation {
         failed += run("single-color non-uniform border keeps side null", DecorLazyPathsRegression::singleColorSideBorder);
         failed += run("inset shadow reuses shadowPath and shadowHole", DecorLazyPathsRegression::insetShadowReuse);
         failed += run("clipShape allocates on demand and reuses instance", DecorLazyPathsRegression::clipShapeReuse);
+        failed += run("a polygon clip path draws and takes presses inside its fill rule",
+                this::clipPolygon);
         failed += run("outline provider skips Path for uniform radii and reuses for odd radii",
                 this::outlineProviderReuse);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
@@ -158,6 +160,34 @@ public final class DecorLazyPathsRegression extends Instrumentation {
         Path first = d.clipShape(100, 100);
         Path second = d.clipShape(120, 80);
         if (first == null || first != second) return "clipShape was not reused";
+        return null;
+    }
+
+    /**
+     * A box with a square hole, both squares clockwise: `evenodd` leaves the hole out of what is drawn and pressed,
+     * `nonzero` does not.
+     */
+    private String clipPolygon() {
+        Decor d = new Decor();
+        View view = new View(getTargetContext());
+        view.layout(0, 0, 100, 60);
+        d.clipPath = new float[] {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 20, -20, 20, -20, -20, 20, -20, 20, 20,
+            0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0,
+        };
+        for (int kind = 2; kind <= 3; kind++) {
+            d.clipKind = kind;
+            boolean hole = kind == 3;
+            Bitmap bitmap = Bitmap.createBitmap(100, 60, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            canvas.clipPath(d.clipShape(100, 60));
+            canvas.drawColor(RED);
+            if (bitmap.getPixel(5, 30) != RED) return "kind " + kind + " does not draw its edge";
+            if ((bitmap.getPixel(50, 30) != RED) != hole) return "kind " + kind + " draws the wrong middle";
+            if (d.clipsOut(view, 5, 30)) return "kind " + kind + " refuses a press on its edge";
+            if (d.clipsOut(view, 50, 30) != hole) return "kind " + kind + " is wrong about a press in the middle";
+            if (!d.clipsOut(view, 101, 30)) return "kind " + kind + " takes a press outside";
+        }
         return null;
     }
 

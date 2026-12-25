@@ -4,7 +4,11 @@
 // and is placed where `vertical` says, without an animation here; in a
 // patch the line counts in the file named by `path`, and `"nearest"` (the
 // default) brings it to the edge it is past. `onScroll` reports where the
-// rows went.
+// rows went. A card the app's `renderAnnotation` fills 100 ms after the
+// reveal (its content arrives later through the app's own function) still
+// leaves the line where the card's whole height puts it: the card is between
+// the row at the top of the revealed view and the line, so keeping that row
+// in place would not move the view, only aiming at the line again does.
 import { Text, View, signal } from "nsh";
 import { DiffView, type DiffRevealOptions, type DiffViewRef } from "nsh/base";
 
@@ -31,6 +35,9 @@ ${context("b", 21, 2)}-b23
 export default function BaseDiffReveal() {
   let diff!: DiffViewRef;
   let patch!: DiffViewRef;
+  let late!: DiffViewRef;
+  const filled = signal(false);
+  const lateScrolled = signal("none");
   const scrolled = signal("none");
   const patchScrolled = signal("none");
   const centered: DiffRevealOptions = { vertical: "center", animated: false };
@@ -60,6 +67,31 @@ export default function BaseDiffReveal() {
         testID="reveal-patch"
         style={{ height: 20 }}
         onPress={() => patch.revealLine("new", 21, { path: "b.txt", animated: false })}
+      />
+      <View style={{ width: 390, height: 100 }}>
+        <DiffView
+          ref={r => (late = r)}
+          oldValue={OLD}
+          newValue={NEW}
+          expandAll
+          annotations={[{ id: "late", side: "new", line: 39 }]}
+          renderAnnotation={() => (
+            <View style={{ height: filled() ? 200 : 0 }}>
+              <Text>{filled() ? "Late card" : ""}</Text>
+            </View>
+          )}
+          onScroll={({ offset, contentSize }) => lateScrolled.set(`${offset.y} ${contentSize.height}`)}
+          style={{ flex: 1 }}
+        />
+      </View>
+      <Text>{() => `Late scrolled: ${lateScrolled()}`}</Text>
+      <View
+        testID="reveal-late"
+        style={{ height: 20 }}
+        onPress={() => {
+          late.revealLine("new", 40, centered);
+          setTimeout(() => filled.set(true), 100);
+        }}
       />
     </View>
   );

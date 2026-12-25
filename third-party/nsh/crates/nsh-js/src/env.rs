@@ -617,6 +617,38 @@ pub(crate) fn set_appearance(cx: *mut JsContext, appearance: Appearance) -> JsVa
     reactive::finish_value(cx, UNDEFINED)
 }
 
+/// Takes in an appearance set on the core (from Rust's `set_color_scheme`):
+/// `colorScheme()` and `accentColor()` follow it without sending the root
+/// prop back.
+pub(crate) fn apply_appearance(cx: *mut JsContext, appearance: Appearance) -> Result<(), ()> {
+    let e = env(cx);
+    if e.appearance.replace(appearance) == appearance {
+        return Ok(());
+    }
+    let env = current(cx);
+    let color_scheme = string(cx, scheme(e, &env));
+    let accent_color = accent(cx, e, &env);
+    reactive::batch_with(cx, || {
+        reactive::set_signal(
+            cx,
+            e.signals[Part::ColorScheme as usize].get(),
+            color_scheme,
+        );
+        reactive::set_signal(
+            cx,
+            e.signals[Part::AccentColor as usize].get(),
+            accent_color,
+        );
+    });
+    let failed = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(failed) } {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
 /// The system's accent in the shade of the appearance shown, as `#RRGGBB`;
 /// `null` where the system reports none.
 fn accent(cx: *mut JsContext, e: &Env, env: &Environment) -> JsValue {

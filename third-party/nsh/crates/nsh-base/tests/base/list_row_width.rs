@@ -6,9 +6,7 @@
 //! lands among rows of their real heights and fills the viewport; with the
 //! narrow sizes kept it mounted the one row of the target.
 
-use std::cell::Cell;
-use std::rc::Rc;
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use nsh_core::prelude::*;
 use nsh_engine::EngineConfig;

@@ -94,6 +94,8 @@ export type RuntimeProtocol =
   | AgentExecutors
   | AgentExternalAgentsRead
   | AgentExternalAgents
+  | AgentExternalAcpCandidatesRead
+  | AgentExternalAcpCandidates
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -6986,6 +6988,15 @@ export interface AgentExternalRuntime {
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
 }
+export interface AgentExternalAcpCandidatesRead {}
+export interface AgentExternalAcpCandidates {
+  candidates: AgentExternalAcpCandidate[];
+}
+export interface AgentExternalAcpCandidate {
+  name: string;
+  executable: string;
+  args: string[];
+}
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
  * No path, invocation or conversation key is authority.
@@ -7610,6 +7621,7 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  gitBashCandidates: string[];
   decisions: DecisionPolicy;
   promptTemplates: PromptTemplate[];
   imageGeneration: ImageGenerationPolicy;

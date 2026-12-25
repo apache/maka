@@ -144,6 +144,17 @@ impl AssetBase {
         dirs.iter()
             .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
+
+    /// Resolves an `asset:/…` URI to an existing file on disk inside one of
+    /// this base's directories (links resolved, query/fragment stripped).
+    /// Returns `None` for non-`asset:/` URIs, HTTP bases, paths escaping the
+    /// base directories, or missing / non-file entries.
+    #[doc(hidden)]
+    pub fn asset_file(&self, uri: &str) -> Option<PathBuf> {
+        let path = uri.strip_prefix("asset:/")?.trim_start_matches('/');
+        let file = self.file(file_path(path))?;
+        (self.confines(&file) && file.is_file()).then_some(file)
+    }
 }
 
 /// Reads an `asset:/…` URI (the engine's [`Context::read_asset`]): blocking.

@@ -6088,6 +6088,11 @@ export interface ServiceMethods {
       input: Runtime.AgentExecutorsRead;
       output: Runtime.AgentExecutors;
     };
+    externalAcpCandidates: {
+      mode: 'query';
+      input: Runtime.AgentExternalAcpCandidatesRead;
+      output: Runtime.AgentExternalAcpCandidates;
+    };
     externalAgents: {
       mode: 'query';
       input: Runtime.AgentExternalAgentsRead;
@@ -8546,6 +8551,7 @@ export interface ServiceMethods {
         memory: SettingsAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsAssistantPreferencesOutput_Mode;
         shell: SettingsAssistantPreferencesOutput_ShellPolicy;
+        gitBashCandidates: string[];
         decisions: SettingsAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsAssistantPreferencesOutput_PromptTemplate[];
         imageGeneration: SettingsAssistantPreferencesOutput_ImageGenerationPolicy;
@@ -9291,6 +9297,7 @@ export interface ServiceMethods {
         memory: SettingsWatchAssistantPreferencesOutput_MemoryPolicy;
         defaultSandboxMode: SettingsWatchAssistantPreferencesOutput_Mode;
         shell: SettingsWatchAssistantPreferencesOutput_ShellPolicy;
+        gitBashCandidates: string[];
         decisions: SettingsWatchAssistantPreferencesOutput_DecisionPolicy;
         promptTemplates: SettingsWatchAssistantPreferencesOutput_PromptTemplate[];
         imageGeneration: SettingsWatchAssistantPreferencesOutput_ImageGenerationPolicy;

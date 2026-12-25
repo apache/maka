@@ -289,6 +289,33 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Repeats before each focus the last props a later round gave its view:
+    /// the platforms take the items in order and refuse a focus to a view that
+    /// is not focusable yet (a group's next stop, until the group hears that
+    /// the one before left). The commands keep their order, and the later
+    /// props stay: the views they name (`Accessibility::controls`) may be made
+    /// only after the focus. The copy names such a view too early, so a
+    /// platform looks it up when the batch is done or when asked, and skips
+    /// one that is not there.
+    pub(super) fn ready_focused(&mut self) {
+        let mut at = 0;
+        while let Some(item) = self.mount.get(at) {
+            if let MountItem::Command {
+                id,
+                command: Command::Focus | Command::FocusInPlace,
+            } = *item
+                && let Some(props) = self.mount[at..]
+                    .iter()
+                    .rfind(|i| matches!(i, MountItem::ViewProps { id: to, .. } if *to == id))
+                    .cloned()
+            {
+                self.mount.insert(at, props);
+                at += 1;
+            }
+            at += 1;
+        }
+    }
+
     /// A dialog opening gives the keyboard focus to its first control, as
     /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
     /// is already inside it or goes there in this commit (`autoFocus`, the

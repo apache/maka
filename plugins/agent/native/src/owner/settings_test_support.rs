@@ -882,6 +882,11 @@ impl Boundary {
             .await;
     }
 
+    pub(crate) async fn reactivate_bot(&mut self, bot: bool) {
+        self.bot = bot;
+        self.reactivate_external(None).await;
+    }
+
     pub(crate) async fn reactivate_external_with_root_seed<T>(
         &mut self,
         external: Option<Value>,
