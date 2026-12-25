@@ -29,7 +29,7 @@ import {
   windowSize,
   type JSX,
 } from 'nsh';
-import { Input, Menu, Popover } from 'nsh/base';
+import { Input, Menu, Popover, Tabs } from 'nsh/base';
 import type {
   AgentCreated,
   AgentRoomDeliveryState,
@@ -89,6 +89,7 @@ import {
   fontSizes,
   fontWeights,
   sectionHeaderTextStyle,
+  ViewSegment,
 } from './ui';
 
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
@@ -2400,6 +2401,19 @@ export function RoomInspectorPane(props: {
     if (props.onSelectTab) props.onSelectTab(next);
     else localTab.set(next);
   };
+  const inspectorTab = (id: RoomInspectorTab, label: () => string) => (
+    <ViewSegment
+      label={label()}
+      selected={tab() === id}
+      onPress={() => selectTab(id)}
+      style={{ height: 26, paddingHorizontal: 8, borderRadius: radius(6) }}
+      textStyle={{
+        ...captionTextStyle,
+        fontWeight: tab() === id ? fontWeights.medium : fontWeights.regular,
+        color: tab() === id ? C.text : C.muted,
+      }}
+    />
+  );
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
   const humanMembers = () => activeMembers().filter(isHumanRoomMember);
   const agentMembers = () => activeMembers().filter((m) => !isHumanRoomMember(m));
@@ -2516,7 +2530,8 @@ export function RoomInspectorPane(props: {
         flexDirection: 'column',
       }}
     >
-      <View
+      <Tabs
+        orientation="horizontal"
         style={{
           flexDirection: 'row',
           alignItems: 'center',
@@ -2526,81 +2541,19 @@ export function RoomInspectorPane(props: {
           borderBottomWidth: lineWidth(),
           borderBottomColor: C.lineSoft,
         }}
+        indicatorStyle={{
+          top: 8,
+          bottom: 8,
+          borderRadius: radius(6),
+          backgroundColor: stateLayer('selected'),
+        }}
       >
-        <Button
-          accessibilityLabel={tr('Members')}
-          selected={tab() === 'members'}
-          onPress={() => selectTab('members')}
-          style={{
-            height: 26,
-            paddingHorizontal: 8,
-            borderRadius: radius(6),
-            justifyContent: 'center',
-            backgroundColor: tab() === 'members' ? stateLayer('selected') : 'transparent',
-          }}
-          focusStyle={quietFocusStyle()}
-        >
-          <Text
-            style={{
-              ...captionTextStyle,
-              fontWeight: tab() === 'members' ? fontWeights.medium : fontWeights.regular,
-              color: tab() === 'members' ? C.text : C.muted,
-            }}
-          >
-            {tr('Members')}
-          </Text>
-        </Button>
-        <Button
-          accessibilityLabel={tr('Pinned')}
-          selected={tab() === 'pinned'}
-          onPress={() => selectTab('pinned')}
-          style={{
-            height: 26,
-            paddingHorizontal: 8,
-            borderRadius: radius(6),
-            justifyContent: 'center',
-            backgroundColor: tab() === 'pinned' ? stateLayer('selected') : 'transparent',
-          }}
-          focusStyle={quietFocusStyle()}
-        >
-          <Text
-            style={{
-              ...captionTextStyle,
-              fontWeight: tab() === 'pinned' ? fontWeights.medium : fontWeights.regular,
-              color: tab() === 'pinned' ? C.text : C.muted,
-            }}
-          >
-            {props.pinned().length > 0
-              ? `${tr('Pinned')} (${props.pinned().length})`
-              : tr('Pinned')}
-          </Text>
-        </Button>
-        <If when={Boolean(props.guest)}>
-          <Button
-            accessibilityLabel={tr('Connection')}
-            selected={tab() === 'connection'}
-            onPress={() => selectTab('connection')}
-            style={{
-              height: 26,
-              paddingHorizontal: 8,
-              borderRadius: radius(6),
-              justifyContent: 'center',
-              backgroundColor: tab() === 'connection' ? stateLayer('selected') : 'transparent',
-            }}
-            focusStyle={quietFocusStyle()}
-          >
-            <Text
-              style={{
-                ...captionTextStyle,
-                fontWeight: tab() === 'connection' ? fontWeights.medium : fontWeights.regular,
-                color: tab() === 'connection' ? C.text : C.muted,
-              }}
-            >
-              {tr('Connection')}
-            </Text>
-          </Button>
-        </If>
-      </View>
+        {inspectorTab('members', () => tr('Members'))}
+        {inspectorTab('pinned', () =>
+          props.pinned().length > 0 ? `${tr('Pinned')} (${props.pinned().length})` : tr('Pinned'),
+        )}
+        <If when={Boolean(props.guest)}>{inspectorTab('connection', () => tr('Connection'))}</If>
+      </Tabs>
 
       <Scroll style={{ flex: 1, minHeight: 0 }} contentStyle={{ padding: 10, gap: 14 }}>
         <If when={tab() === 'members'}>

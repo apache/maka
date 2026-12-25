@@ -739,18 +739,29 @@ impl Client {
         self.phase == Phase::Ready && self.peer.is_none() && !self.target.is_remote()
     }
 
+    pub fn host_control(&self, request: Request) -> impl Future<Output = Result<Response>> + use<> {
+        let ready = self.phase == Phase::Ready && self.peer.is_none();
+        let target = self.target.clone();
+        let epoch = self.connected.epoch;
+        async move {
+            if !ready {
+                return Err("Host control requires a ready application session".into());
+            }
+            control_stream(target.open().await?, Some(epoch), request).await
+        }
+    }
+
     pub fn local_owner_control(
         &self,
         request: Request,
     ) -> impl Future<Output = Result<Response>> + use<> {
         let local = self.is_local_owner();
-        let target = self.target.clone();
-        let epoch = self.connected.epoch;
+        let call = self.host_control(request);
         async move {
             if !local {
                 return Err("Host control requires a ready local owner session".into());
             }
-            target.owner_control(epoch, request).await
+            call.await
         }
     }
 

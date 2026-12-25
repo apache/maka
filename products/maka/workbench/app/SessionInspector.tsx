@@ -30,7 +30,7 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Input, Popover, Tab, Tabs } from 'nsh/base';
+import { Input, Popover, Tab } from 'nsh/base';
 
 import type {
   WorkspacePullRequestTarget,
@@ -85,6 +85,7 @@ import {
   sectionHeaderTextStyle,
   sheetStyle,
   textTooltip,
+  ViewSegmentGroup,
 } from './ui';
 import { compactHomePath, WorktreePicker } from './WorktreePicker';
 import { countPatchLines } from './patchStats';
@@ -371,7 +372,7 @@ export function SessionInspector(props: {
           minWidth: 0,
           height: 26,
           paddingHorizontal: 8,
-          borderRadius: radius(6),
+          borderRadius: radius(PILL),
           flexDirection: 'row',
           alignItems: 'center',
           justifyContent: 'center',
@@ -1220,31 +1221,12 @@ export function SessionInspector(props: {
       }}
     >
       <View style={{ paddingHorizontal: 12, paddingTop: 10, paddingBottom: 8, flexShrink: 0 }}>
-        <Tabs
-          orientation="horizontal"
-          accessibilityLabel={tr('Inspector sections')}
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 2,
-            padding: 2,
-            borderRadius: radius(8),
-            backgroundColor: ink(0.055),
-          }}
-          indicatorStyle={{
-            top: 2,
-            bottom: 2,
-            backgroundColor: C.raised,
-            borderWidth: lineWidth(),
-            borderColor: C.lineSoft,
-            borderRadius: radius(6),
-          }}
-        >
+        <ViewSegmentGroup accessibilityLabel={tr('Inspector sections')}>
           <InspectorTabButton id="assets" label={tr('Assets')} count={() => props.links().length} />
           <If when={hasWorkspaceTab()}>
             <InspectorTabButton id="workspace" label={tr('Workspace')} />
           </If>
-        </Tabs>
+        </ViewSegmentGroup>
       </View>
       <View style={{ height: 1, backgroundColor: C.lineSoft, flexShrink: 0 }} />
 

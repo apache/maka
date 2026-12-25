@@ -23,15 +23,15 @@ mod drag;
 
 use crate::{
     bridge::AttachmentHost,
-    media::{self, MediaPick},
+    media::{self, MediaPick, StagedFile, UploadFile},
 };
 use bytes::Bytes;
 use maka_remote_client::{Attachments, ReadResource, RemoteClientError};
 use nsh_core::{
     ImageData,
     element::{
-        Arg, Callback, Instance, JsError, JsIn, Later, NodeRef, PropError, Registry, System,
-        TsTypes, blocking,
+        Arg, Callback, Instance, JsError, JsIn, JsKind, Later, NodeRef, PropError, Registry,
+        System, TsTypes, blocking,
     },
 };
 use nsh_extra::share::{self, ShareRequest};
@@ -70,6 +70,79 @@ impl Arg for PickedBlob {
 impl AsRef<[u8]> for PickedBlob {
     fn as_ref(&self) -> &[u8] {
         self.0.bytes()
+    }
+}
+
+enum UploadSource {
+    Blob(PickedBlob),
+    File(Arc<StagedFile>, usize),
+}
+
+impl Arg for UploadSource {
+    fn ts_type(types: &mut TsTypes) -> String {
+        format!("string | {}", <Instance<UploadFile> as Arg>::ts_type(types))
+    }
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if matches!(value.kind(), JsKind::String) {
+            return PickedBlob::from_js(value).map(Self::Blob);
+        }
+        let instance = Instance::<UploadFile>::from_js(value)?;
+        if instance.is_disposed() {
+            return Err(PropError("Disposed attachment".into()));
+        }
+        let (file, size) = instance.with(UploadFile::snapshot);
+        Ok(Self::File(file, size))
+    }
+}
+
+impl UploadSource {
+    fn prepare(self, cancelled: impl Fn() -> bool) -> Result<(String, usize, ReadResource), Value> {
+        use std::io::{Read, Seek};
+        let mut digest = Sha256::new();
+        let mut update = |part: &[u8]| {
+            if cancelled() {
+                return Err(status("not_submitted"));
+            }
+            digest.update(part);
+            Ok(())
+        };
+        let (size, resource) = match self {
+            Self::Blob(blob) => {
+                let bytes = blob.as_ref();
+                if bytes.len() > MAX_BYTES {
+                    return Err(status("too_large"));
+                }
+                for part in bytes.chunks(64 * 1024) {
+                    update(part)?;
+                }
+                (bytes.len(), ReadResource::binary(Bytes::from_owner(blob)))
+            }
+            Self::File(snapshot, size) => {
+                let failed = |err: std::io::Error| {
+                    log::warn!("read staged attachment: {err}");
+                    status("not_submitted")
+                };
+                let mut file = snapshot.open().map_err(failed)?;
+                let mut buffer = vec![0; 64 * 1024];
+                let mut remaining = size;
+                while remaining > 0 {
+                    let len = buffer.len().min(remaining);
+                    file.read_exact(&mut buffer[..len]).map_err(failed)?;
+                    update(&buffer[..len])?;
+                    remaining -= len;
+                }
+                if file.read(&mut [0]).map_err(failed)? != 0 {
+                    return Err(status("not_submitted"));
+                }
+                file.rewind().map_err(failed)?;
+                (size, ReadResource::file(file, size))
+            }
+        };
+        Ok((
+            format!("sha256:{}", hex::encode(digest.finalize())),
+            size,
+            resource,
+        ))
     }
 }
 
@@ -230,7 +303,7 @@ struct UploadRequest {
     generation: u64,
     session: String,
     name: String,
-    blob: PickedBlob,
+    source: UploadSource,
 }
 
 #[nsh_core::element::class]
@@ -271,6 +344,22 @@ impl IosAttachments {
 
     pub fn supports_document(&self, mime_type: String) -> bool {
         media::document_suffix(&mime_type).is_some()
+    }
+
+    pub fn pick_files(
+        &self,
+        sys: System,
+        limit: u32,
+        inline_bytes: usize,
+    ) -> Result<Later<media::PickedFiles>, JsError> {
+        if !sys.access.allows_picker() {
+            return Err(JsError::access_denied(
+                "Picker is not granted",
+                "picker",
+                "",
+            ));
+        }
+        Ok(Later::new(media::pick_files(limit, inline_bytes)))
     }
 
     pub fn document_preview(
@@ -380,7 +469,7 @@ impl IosAttachments {
         session_id: String,
         attempt_id: String,
         name: String,
-        blob: PickedBlob,
+        source: UploadSource,
     ) -> Later<Value> {
         let Some(host) = self.host.clone() else {
             return Later::new(ready(Err("attachment Host is unavailable")));
@@ -413,7 +502,7 @@ impl IosAttachments {
                 generation,
                 session: session_id,
                 name,
-                blob,
+                source,
             },
         ));
         Later::new(async move { task.await.map_err(|err| err.to_string())? })
@@ -505,7 +594,7 @@ async fn upload(
         generation,
         session,
         name,
-        blob,
+        source,
     } = request;
     let cancelled = || status("cancelled");
     let Some(connection) = host.connection(&root, generation).await else {
@@ -523,29 +612,17 @@ async fn upload(
     let hash_cancel = cancel.clone();
     let hash_retired = retired.clone();
     let hashed = tokio::task::spawn_blocking(move || {
-        let bytes = blob.as_ref();
-        if bytes.len() > MAX_BYTES {
-            return Err(status("too_large"));
-        }
-        let mut digest = Sha256::new();
-        for part in bytes.chunks(64 * 1024) {
-            if hash_cancel.is_cancelled() || hash_retired.is_cancelled() {
-                return Err(status("not_submitted"));
-            }
-            digest.update(part);
-        }
-        let digest = format!("sha256:{}", hex::encode(digest.finalize()));
-        Ok((digest, Bytes::from_owner(blob)))
+        source.prepare(|| hash_cancel.is_cancelled() || hash_retired.is_cancelled())
     });
     let prepare = async {
-        let (digest, bytes) = match hashed.await.map_err(|err| err.to_string())? {
+        let (digest, size, resource) = match hashed.await.map_err(|err| err.to_string())? {
             Ok(hashed) => hashed,
             Err(outcome) => return Ok(Err(outcome)),
         };
         let input = json!({
-            "sessionId": session, "name": name, "bytes": bytes.len(), "digest": digest,
+            "sessionId": session, "name": name, "bytes": size, "digest": digest,
         });
-        let resources = Attachments::from([("file".into(), ReadResource::binary(bytes))]);
+        let resources = Attachments::from([("file".into(), resource)]);
         Ok(connection
             .calls()
             .prepare_mutation("agent", "uploadAttachment", input, resources)

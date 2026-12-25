@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   adjacentChat,
+  adjacentChatKey,
   beginBatch,
   botReadTarget,
   planBatch,
@@ -300,6 +301,18 @@ test('keyboard switching follows displayed order across hosts and wraps only wit
   assert.equal(adjacentChat(rows, a.key, 1), b);
   assert.equal(adjacentChat([a], a.key, 1), undefined);
   assert.equal(adjacentChat([b, c], a.key, -1), undefined);
+});
+
+test('keyboard navigation follows visible chat identities and stops at either edge', () => {
+  const rows = [{ key: 'b' }, { key: 'a' }, { key: 'c' }];
+  assert.equal(adjacentChatKey([], undefined, 1), undefined);
+  assert.equal(adjacentChatKey(rows, undefined, 1), 'b');
+  assert.equal(adjacentChatKey(rows, undefined, -1), 'c');
+  assert.equal(adjacentChatKey(rows, 'b', -1), 'b');
+  assert.equal(adjacentChatKey(rows, 'c', 1), 'c');
+  assert.equal(adjacentChatKey(rows, 'a', -1), 'b');
+  assert.equal(adjacentChatKey(rows, 'a', 1), 'c');
+  assert.equal(adjacentChatKey(rows, 'removed', 1), undefined);
 });
 
 test('Baka marks only unread cursors, including an outbox outside the loaded catalog', () => {

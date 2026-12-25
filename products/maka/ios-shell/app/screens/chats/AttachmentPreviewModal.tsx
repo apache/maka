@@ -37,20 +37,19 @@ import {
 } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
-import { hasLiquidGlass } from 'nsh/mobile';
 import { tr } from '../../locale';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
-import { isPreviewableImage, isVideo } from '../../state/attachments';
+import { isPreviewableImage, isVideo, memoryIssue } from '../../state/attachments';
 import { documentCandidate, documentResult, documentRoute } from '../../state/documentPreview';
 import { spacing, type } from '../../theme/tokens';
 import { PreviewSession } from '../../state/previewSession';
-import { ActionButton, Button, glassSurfaceStyle, Icon } from '../../ui';
+import { ActionButton, Button, glassSurfaceStyle, Icon, useLiquidGlass } from '../../ui';
 import { sizeLabel } from './AttachmentStrip';
 import { ChatSheet } from './ChatSheet';
 import { PreviewImage } from './PreviewImage';
 
 function previewGlass(interactive = false) {
-  if (hasLiquidGlass) return glassSurfaceStyle(22, { interactive });
+  if (useLiquidGlass()) return glassSurfaceStyle(22, { interactive });
   return {
     ...glassSurfaceStyle(22, { interactive }),
     backgroundColor: token('image-viewer-glass'),
@@ -62,7 +61,7 @@ type PreviewProps = {
   preview: AttachmentPreview;
   onShareFile: (path: string, version: string) => void;
   onRemove?: () => void;
-  markup?: (file: File) => boolean;
+  markup?: (file: File) => boolean | { issue: string };
   draftAction?: { issue?: string; add(): void };
 };
 
@@ -144,7 +143,9 @@ function createPreviewActions(props: PreviewProps) {
   type Session = PreviewSession<NonNullable<ReturnType<typeof iosAttachments.documentPreview>>>;
   const route = signal<'download' | 'viewer' | 'native' | null>(null);
   const document = signal<Session | null>(null);
-  const action = signal<'preview' | 'share' | 'previewFailed' | 'shareFailed' | null>(null);
+  const action = signal<
+    'preview' | 'share' | 'previewFailed' | 'shareFailed' | { issue: string } | null
+  >(null);
   const sharing = () => action() === 'share' || action() === 'preview';
   const present = async (
     session: Session,
@@ -182,7 +183,11 @@ function createPreviewActions(props: PreviewProps) {
     if (!next) return;
     if (next.route === 'close') return preview.close();
     if (failure) console.warn('Could not preview document', failure.cause);
-    action.set(next.action);
+    action.set(
+      image && (failure?.cause as { code?: string })?.code === 'memory'
+        ? { issue: memoryIssue() }
+        : next.action,
+    );
     route.set(next.route);
   };
   const quickLook = (source: string) => {
@@ -255,6 +260,11 @@ function PreviewBody(
     return state?.kind === 'ready' ? state.url : null;
   };
   const { document, action, sharing, quickLook } = props.actions;
+  const markupIssue = () => {
+    const state = action();
+    if (state === 'previewFailed') return tr('Could not add marked-up copy');
+    if (state && typeof state === 'object') return state.issue;
+  };
   const shareFailed = () => action() === 'shareFailed';
   const addToDraft = (source: string | null) => {
     if (source && source === url() && !sharing()) props.draftAction?.add();
@@ -318,7 +328,7 @@ function PreviewBody(
               accessibilityLabel={tr('Retry')}
               onPress={props.preview.retry}
               activeStyle={
-                hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }
+                useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
               }
               style={{
                 ...previewGlass(true),
@@ -373,7 +383,7 @@ function PreviewBody(
                           }
                           onPress={inputAction(quickLook, file())}
                           activeStyle={
-                            hasLiquidGlass
+                            useLiquidGlass()
                               ? undefined
                               : { backgroundColor: token('image-viewer-pressed') }
                           }
@@ -597,9 +607,9 @@ function PreviewBody(
               {tr('Could not share attachment')}
             </Text>
           </If>
-          <If when={image() && action() === 'previewFailed'}>
+          <If when={image() && markupIssue()}>
             <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>
-              {tr('Could not add marked-up copy')}
+              {markupIssue()}
             </Text>
           </If>
           <If when={image() && document() && props.markup}>
@@ -643,7 +653,9 @@ function PreviewAction(props: {
       disabled={props.disabled}
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }}
+      activeStyle={
+        useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
+      }
       style={{
         ...previewGlass(true),
         minHeight: spacing.rowMinHeight,
@@ -699,7 +711,9 @@ function PreviewButton(props: { name: 'close' | 'trash'; label: string; onPress:
     <Button
       accessibilityLabel={props.label}
       onPress={props.onPress}
-      activeStyle={hasLiquidGlass ? undefined : { backgroundColor: token('image-viewer-pressed') }}
+      activeStyle={
+        useLiquidGlass() ? undefined : { backgroundColor: token('image-viewer-pressed') }
+      }
       style={{
         ...previewGlass(true),
         width: spacing.rowMinHeight,
