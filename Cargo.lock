@@ -7326,6 +7326,7 @@ dependencies = [
  "libc",
  "maka-agent-facts",
  "maka-capabilities",
+ "maka-desktop-script",
  "maka-i18n",
  "maka-i18n-build",
  "maka-plugin-core",

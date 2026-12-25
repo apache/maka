@@ -178,6 +178,7 @@ maka-agent-native = { path = "plugins/agent/native" }
 maka-assistant = { path = "plugins/agent/assistant" }
 maka-config = { path = "plugins/settings/store" }
 maka-computer-use = { path = "platform/computer-use", default-features = false }
+maka-desktop-script = { path = "platform/desktop-script" }
 maka-event-log = { path = "platform/event-log" }
 maka-external-agent = { path = "plugins/agent/acp-executor/engine" }
 maka-docx-preview = { path = "plugins/workspace/docx-preview" }

@@ -248,6 +248,12 @@ impl Desktop {
     pub(super) fn emergency_stopped(&self) -> bool {
         self.input.as_ref().is_some_and(DesktopInput::stopped)
     }
+    pub(super) fn listen(&mut self) -> Result<(), ToolError> {
+        if self.input.is_none() {
+            self.input = Some(DesktopInput::listen().map_err(failed)?);
+        }
+        Ok(())
+    }
 }
 fn inventory(apps: bool) -> Value {
     if apps {
@@ -689,7 +695,7 @@ fn track_held(held: &mut Vec<String>, step: &Step) {
         _ => {}
     }
 }
-static DEVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static DEVICE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 impl Desktop {
     pub fn run(
         &mut self,
