@@ -145,7 +145,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
               width: 26,
               height: 2,
               backgroundColor: props.distance === 0 || active() ? C.text : C.secondary,
-              opacity: active() || props.distance === 0 ? 1 : 0.4,
+              opacity: active() || props.distance === 0 ? 1 : props.distance <= 2 ? 0.5 : 0.24,
               transformOrigin: 'left',
               transform: [
                 { scaleX: Math.max(markerScale[props.distance] ?? 0, active() ? 14 / 26 : 6 / 26) },
