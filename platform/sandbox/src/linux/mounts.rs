@@ -56,6 +56,7 @@ pub struct MountLease {
     roots: Vec<PathBuf>,
     directory: PathBuf,
     lock: Option<File>,
+    empty: bool,
 }
 
 impl MountLease {
@@ -68,7 +69,16 @@ impl MountLease {
         // bubblewrap's outer monitor can report exit just before its namespace
         // reaper closes --sync-fd. A concurrent fork may also briefly inherit a
         // CLOEXEC copy. Observe the kernel lease, not merely the root's exit.
-        acquire(&released)?;
+        acquire(&released, std::time::Duration::from_millis(10))?;
+        if self.empty {
+            let _gate = gate(&self.roots[0])?;
+            // A collector can unlink our lease between dropping the inherited
+            // lock and acquiring the independent descriptor above.
+            if released.metadata()?.nlink() != 0 {
+                fs::remove_dir_all(&self.directory)?;
+            }
+            return Ok(());
+        }
         drop(released);
         let _gate = gate(&self.roots[0])?;
         collect(&self.roots).map(|_| ())
@@ -82,7 +92,7 @@ pub(super) struct Registry {
     lock: File,
     targets: Vec<Target>,
     persisted_targets: usize,
-    known: BTreeSet<Target>,
+    known: Vec<Target>,
     _gate: File,
 }
 
@@ -134,7 +144,7 @@ impl Registry {
             lock,
             targets: Vec::new(),
             persisted_targets: 0,
-            known,
+            known: known.into_iter().collect(),
             _gate: gate,
         })
     }
@@ -147,7 +157,13 @@ impl Registry {
     /// our reference before releasing the registry gate, so its cleanup cannot
     /// remove a target while this command is being prepared or running.
     pub fn retain(&mut self, path: &Path) -> Result<(), Error> {
-        for target in self.known.iter().filter(|target| target.path == path) {
+        let start = self
+            .known
+            .partition_point(|target| target.path.as_path() < path);
+        for target in self.known[start..]
+            .iter()
+            .take_while(|target| target.path == path)
+        {
             if matches(target)? && !self.targets.contains(target) {
                 self.targets.push(target.clone());
                 break;
@@ -283,6 +299,7 @@ impl Registry {
             roots: self.roots,
             directory: self.directory,
             lock: Some(self.lock),
+            empty: false,
         };
         drop(self._gate);
         lease.finish()
@@ -309,6 +326,7 @@ impl Registry {
                 roots: self.roots,
                 directory: self.directory,
                 lock: Some(self.lock),
+                empty: self.targets.is_empty(),
             },
             inherited,
         ))
@@ -351,17 +369,19 @@ fn gate(root: &Path) -> Result<File, Error> {
         .create(true)
         .truncate(false)
         .open(root.join("lock"))?;
-    acquire(&file)?;
+    acquire(&file, std::time::Duration::from_millis(1))?;
     Ok(file)
 }
 
-fn acquire(file: &File) -> Result<(), Error> {
+fn acquire(file: &File, max_delay: std::time::Duration) -> Result<(), Error> {
+    let mut delay = std::time::Duration::from_micros(50);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(max_delay);
             }
             Err(error) => return Err(io::Error::from(error).into()),
         }
@@ -749,6 +769,39 @@ mod contention {
         let next = open(dir);
         assert!(!path.try_exists().unwrap());
         next.abort().unwrap();
+    }
+
+    #[test]
+    fn concurrent_collection_preserves_the_current_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("target");
+        let moved = dir.join("moved");
+        let mut first = open(dir);
+        first.create(&path, true).unwrap();
+        let first = handoff(first);
+        fs::rename(&path, &moved).unwrap();
+        let mut second = open(dir);
+        second.create(&path, true).unwrap();
+        let second = handoff(second);
+        let mut borrower = open(dir);
+        borrower.retain(&path).unwrap();
+        let borrower = handoff(borrower);
+        let empty = handoff(open(dir));
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for lease in [first, second, empty] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    lease.finish().unwrap();
+                });
+            }
+        });
+        assert!(path.is_dir());
+        borrower.finish().unwrap();
+        assert!(!path.try_exists().unwrap());
+        assert!(moved.is_dir());
     }
 
     const WORKER: &str = "MAKA_MOUNT_BENCH_ROOT";
