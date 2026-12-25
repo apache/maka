@@ -91,15 +91,43 @@ impl Compiled {
                     "deny glob directory prefix must be materialized on the execution Host".into(),
                 ));
             }
+            #[cfg(target_os = "linux")]
+            let mut buffer = directory
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Error::Invalid("policy path is not Unicode".into()))?;
+            #[cfg(target_os = "linux")]
+            let prefix = buffer.len();
             for entry in entries {
                 let entry = entry?;
-                let candidate = entry.path();
-                path::validate(&candidate)?;
                 let kind = entry.file_type()?;
-                let text = path::glob_text(candidate.to_str().ok_or_else(|| {
-                    Error::Invalid("deny glob scan encountered a non-Unicode path".into())
-                })?)?;
-                if self.denied.is_match(text) {
+                #[cfg(target_os = "linux")]
+                let (candidate, matched) = {
+                    // Linux read_dir omits dot segments and names cannot contain
+                    // '/' or NUL. The prefix was built from validated components.
+                    let name = entry.file_name();
+                    let name = name
+                        .to_str()
+                        .ok_or_else(|| Error::Invalid("policy path is not Unicode".into()))?;
+                    buffer.truncate(prefix);
+                    buffer.push('/');
+                    buffer.push_str(name);
+                    let matched = self.denied.is_match(&buffer);
+                    if !matched && !kind.is_dir() {
+                        continue;
+                    }
+                    (PathBuf::from(&buffer), matched)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let (candidate, matched) = {
+                    let candidate = entry.path();
+                    path::validate(&candidate)?;
+                    let text = path::glob_text(candidate.to_str().ok_or_else(|| {
+                        Error::Invalid("deny glob scan encountered a non-Unicode path".into())
+                    })?)?;
+                    (candidate, self.denied.is_match(text))
+                };
+                if matched {
                     // Binding a symlink itself is not safe on either native
                     // backend. Mask its resolved target, including aliases.
                     denied.insert(materialized(&candidate)?);
