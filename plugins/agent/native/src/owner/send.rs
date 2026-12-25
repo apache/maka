@@ -744,12 +744,16 @@ impl Owner {
             mentions: _,
             reply_to: _,
         } = input;
-        let delivery = if matches!(
-            origin,
-            Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
-        ) && self.bot.is(&id)
-        {
-            SendDelivery::Queue
+        let delivery = if self.bot.is(&id) {
+            match origin {
+                Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }) => {
+                    SendDelivery::Queue
+                }
+                Some(MessageOrigin::Session { .. }) if self.settings.bot => {
+                    delivery.unwrap_or(SendDelivery::Queue)
+                }
+                _ => delivery.unwrap_or(SendDelivery::Steer),
+            }
         } else {
             delivery.unwrap_or(SendDelivery::Steer)
         };
