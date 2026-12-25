@@ -160,10 +160,24 @@ impl Policy {
         // Keep only authority transitions, not redundant mount/guard boundaries.
         // In particular a missing read-only path under a read-only parent needs
         // no synthetic mount and must not prevent a Linux command from starting.
+        let mut ancestors: Vec<usize> = Vec::new();
+        let retained = &mut compiled.policy.rules;
         for rule in rules {
-            if compiled.path_access(&rule.path, rule.scope == Scope::Exact) != rule.access {
-                compiled.policy.rules.push(rule);
+            while let Some(&index) = ancestors.last()
+                && !crate::path::within(&rule.path, &retained[index].path)
+            {
+                ancestors.pop();
             }
+            let inherited = ancestors
+                .last()
+                .map_or(compiled.policy.default, |&index| retained[index].access);
+            if rule.access == inherited {
+                continue;
+            }
+            if rule.scope == Scope::Subtree {
+                ancestors.push(retained.len());
+            }
+            retained.push(rule);
         }
         Ok(compiled)
     }
