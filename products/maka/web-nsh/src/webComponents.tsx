@@ -82,13 +82,13 @@ export type ComposerInputProps = {
   sourceOffset?: number;
   valueCount?: number;
   readOnly?: boolean;
-  openSessionReferences?: boolean;
   pasteFiles?: boolean;
-  onOpenSessionReference?(event: { sessionId: string; rootId?: string | null }): void;
   placeholder?: string;
-  tokenColor?: string;
-  tokenBackgroundColor?: string;
-  tokenIcon?: string;
+  linkColor: string;
+  renderReference?(reference: {
+    name: string;
+    session?: { sessionId: string; rootId?: string | null } | null;
+  }): JSX.Element;
   captureKeys?: { key: string; fallback: boolean }[];
   styles?: {
     root?: TextStyle;
