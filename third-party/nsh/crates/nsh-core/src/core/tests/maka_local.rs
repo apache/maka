@@ -2831,8 +2831,8 @@ fn mid_table_with_culled_header_and_no_trailing_paragraph_does_not_bounce_back()
                     .child(text("Header").text_source(shared_source("Header"))),
             );
             // Keep enough uncreated spacer views closer to MidRow than Header so
-            // scrolling to MidRow realizes MidRow while Header stays `!created`.
-            for _ in 0..80 {
+            // scrolling to MidRow and subsequent layout updates keep Header `!created`.
+            for _ in 0..110 {
                 table = table.child(view().h(px(10.0)));
             }
             root.child(
@@ -2868,14 +2868,13 @@ fn mid_table_with_culled_header_and_no_trailing_paragraph_does_not_bounce_back()
         "Header must be genuinely held/culled past PACE_AFTER"
     );
 
-    // Jump straight to MidRow (2140..2180) with NO trailing paragraph in view.
-    // This exercises both set_scroll_offset (flush=false) and commit (flush=true).
-    let scrolls = rig.scroll_to(2140.0);
+    // Jump straight to MidRow (2440..2480) with NO trailing paragraph in view.
+    let scrolls = rig.scroll_to(2440.0);
     assert!(
         scrolls.is_empty(),
         "scrolling to mid-table with culled header must not bounce upward: {scrolls:?}"
     );
-    assert_eq!(rig.y, 2140.0);
+    assert_eq!(rig.y, 2440.0);
     assert!(
         !rig.c.nodes[header_key as usize].created,
         "Header must remain culled when jumping to MidRow"
@@ -2885,18 +2884,52 @@ fn mid_table_with_culled_header_and_no_trailing_paragraph_does_not_bounce_back()
         "MidRow must be realized once visible in viewport"
     );
 
-    // A subsequent commit (layout update) must not bounce back up to Header's Y.
-    let update_scrolls = rig.update(|| {
+    let list_key = rig.c.key(rig.list).unwrap();
+    // First update after MidRow is created: `lists.rs:924` runs `first_visible_source`
+    // with `flush = true` and must still skip MidRow while Header is culled.
+    let update1 = rig.update(|| {
         MID_TOP.get().unwrap().set(140.0);
     });
     assert!(
-        update_scrolls.iter().all(|&(_, dy)| dy >= 0.0),
-        "subsequent commit must not bounce upward to culled Header: {update_scrolls:?}"
+        update1.iter().all(|&(_, dy)| dy >= 0.0),
+        "first update must not bounce upward to culled Header: {update1:?}"
     );
     assert!(
-        rig.y >= 2140.0,
-        "viewport must not jump upward: y={}",
+        !rig.c.nodes[header_key as usize].created,
+        "Header must remain culled across the first update"
+    );
+    assert!(
+        rig.c.nodes[list_key as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .reading_point()
+            .is_none(),
+        "flush=true capture must not establish a bogus Pin::Reading past culled Header"
+    );
+
+    // Second update: if a bogus pin had been established in update1, `reading_position`
+    // would uncull Header here and emit a large negative ScrollBy bounce.
+    let update2 = rig.update(|| {
+        MID_TOP.get().unwrap().set(180.0);
+    });
+    assert!(
+        update2.iter().all(|&(_, dy)| dy >= 0.0),
+        "second update must not bounce upward to culled Header: {update2:?}"
+    );
+    assert!(
+        rig.y >= 2440.0,
+        "viewport must not jump upward across repeated updates: y={}",
         rig.y
+    );
+    assert!(
+        rig.c.nodes[list_key as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .reading_point()
+            .is_none(),
+        "reading_point must stay None while Header remains culled"
     );
 }
 
