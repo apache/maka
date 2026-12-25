@@ -665,7 +665,6 @@ fn register_space_web_scheme() {
 pub fn ui_registry() -> Registry {
     let mut registry = Registry::ui_set("maka/host");
     registry.register::<crate::composer_input::ComposerInput>();
-    registry.register::<crate::live_image::LiveImage>();
     registry.register::<crate::composer_input::file::MarkdownFileEditor>();
     registry.class::<crate::composer_input::ComposerInputState>();
     registry.register::<uploads::AttachmentPicker>();
@@ -1826,10 +1825,6 @@ impl ApplicationHost {
             }
         });
         Ok(())
-    }
-
-    pub fn markdown_link(&self, target: String) -> Result<links::MarkdownLink, String> {
-        links::markdown_link(&target)
     }
 
     /// Convert diagram labels to paths locally; NSH keeps its existing SVG loader.

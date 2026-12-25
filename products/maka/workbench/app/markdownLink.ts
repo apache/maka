@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { bytesToBase64 } from './contentDigest.ts';
+import { Buffer } from 'buffer';
 
 export type ParsedMarkdownLink =
   | { kind: 'attachment'; id: string }
@@ -101,19 +101,19 @@ function splitColonSuffix(rawPath: string): [string, LinkAnchor] {
 
 function percentDecodeBytes(input: string): Uint8Array {
   const utf8 = new TextEncoder().encode(input);
-  const out: number[] = [];
+  let length = 0;
   for (let i = 0; i < utf8.length; i++) {
     if (utf8[i] === 0x25 && i + 2 < utf8.length) {
       const hex = String.fromCharCode(utf8[i + 1], utf8[i + 2]);
       if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        out.push(Number.parseInt(hex, 16));
+        utf8[length++] = Number.parseInt(hex, 16);
         i += 2;
         continue;
       }
     }
-    out.push(utf8[i]);
+    utf8[length++] = utf8[i];
   }
-  return Uint8Array.from(out);
+  return utf8.subarray(0, length);
 }
 
 function parseDisk(target: string): ParsedMarkdownLink {
@@ -135,17 +135,13 @@ function parseDisk(target: string): ParsedMarkdownLink {
   }
   return {
     kind: 'disk',
-    pathBytes: bytesToBase64(bytes),
+    pathBytes: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString('base64'),
     line: anchor.line,
     endLine: anchor.endLine,
     column: anchor.column,
   };
 }
 
-/**
- * Mirrors desktop `products/maka/workbench/src/bindings/links.rs` so Web NSH
- * classifies URLs, attachments, file:// authorities, and line/column anchors identically.
- */
 export function parseMarkdownLink(target: string): ParsedMarkdownLink {
   if (!target || hasControlChar(target)) {
     throw new Error('The link is empty or contains control characters.');
@@ -154,7 +150,7 @@ export function parseMarkdownLink(target: string): ParsedMarkdownLink {
     const id = target.startsWith(ATTACHMENT_PREFIX)
       ? target.slice(ATTACHMENT_PREFIX.length)
       : target.slice('attachment:'.length);
-    if (!id || id.includes('/') || id.includes('\\') || id === '.' || id === '..') {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
       throw new Error('Invalid session image reference.');
     }
     return { kind: 'attachment', id };
