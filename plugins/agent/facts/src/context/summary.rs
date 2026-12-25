@@ -26,3 +26,7 @@ pub fn summary_format_template(language: Language) -> &'static str {
 pub fn default_compaction_prompt(language: Language) -> &'static str {
     crate::i18n::summary::compaction_prompt(language)
 }
+
+pub fn default_bot_compaction_prompt(language: Language) -> &'static str {
+    crate::i18n::summary::bot_compaction_prompt(language)
+}

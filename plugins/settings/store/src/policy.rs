@@ -71,7 +71,7 @@ impl ConfigurationStore {
                         memory_epoch FROM runtime_policy WHERE singleton=1"
             )?
                 .query_row([], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
-                .unwrap_or((false, 0));
+                .unwrap_or((true, 0));
             Ok((enabled, crate::database::unsigned(epoch)?))
         }).await
     }
@@ -449,7 +449,7 @@ pub(crate) fn write(connection: &Connection, snapshot: &RuntimePolicySnapshot) -
            WHEN ((runtime_policy.document->>'$.policy.memory.enabled') AND (runtime_policy.document->>'$.policy.memory.agentReadEnabled'))
              <> ((excluded.document->>'$.policy.memory.enabled') AND (excluded.document->>'$.policy.memory.agentReadEnabled'))
            THEN ?3 ELSE runtime_policy.memory_epoch END",
-        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { revision } else { 0 }, revision],
+        rusqlite::params![document, if snapshot.policy.memory.enabled && snapshot.policy.memory.agent_read_enabled { 0 } else { revision }, revision],
     )?;
     Ok(())
 }

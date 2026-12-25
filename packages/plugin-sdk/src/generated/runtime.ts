@@ -3185,74 +3185,7 @@ export type AgentScheduleResult =
       kind: 'rejected';
       reason: string;
     };
-export type MemoryKind = 'unspecified' | 'fact' | 'preference' | 'instruction';
-export type MemoryStatement = 'unspecified' | 'assertion' | 'preference' | 'intention';
-export type MemoryTemporal =
-  | {
-      kind: 'unspecified';
-    }
-  | {
-      kind: 'timeless';
-    }
-  | {
-      kind: 'interval';
-      start: number;
-      end?: number | null;
-    };
-export type MemoryScope =
-  | {
-      kind: 'personal';
-    }
-  | {
-      kind: 'project';
-      sessionId: string;
-    }
-  | {
-      kind: 'registered_project';
-      projectId: string;
-      path: string;
-    };
-export type RecallFactSource =
-  | {
-      kind: 'user_operation';
-      operationId: string;
-      [k: string]: unknown | undefined;
-    }
-  | {
-      kind: 'conversation';
-      sessionId: string;
-      row: HistoryRowAddress;
-      start: number;
-      end: number;
-      [k: string]: unknown | undefined;
-    };
-/**
- * An original row within the actual read capability supplied by the caller.
- * Marker paths are relative to that capability; none of these fields grants access.
- */
-export type HistoryRowAddress =
-  | {
-      kind: 'live';
-      sequence: number;
-      fact: FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'snapshot';
-      path: RunId[];
-      snapshot: string;
-      sequence: number;
-      fact: FactId;
-      itemIndex: number;
-    }
-  | {
-      kind: 'imported';
-      path: RunId[];
-      snapshot: string;
-      messageOrdinal: number;
-      partOrdinal: number;
-    };
-export type FactId = string;
+export type MemorySource = 'user' | 'baka';
 /**
  * Safe declarative workspace access bound for a role.
  * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
@@ -3288,6 +3221,33 @@ export type AgentForkPosition =
       kind: 'before_source_turn';
       position: HistoryRowAddress;
     };
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type FactId = string;
 export type AgentSessionActivity = 'idle' | 'working' | 'waiting';
 export type Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentImportsRead =
@@ -8682,20 +8642,15 @@ export interface AgentRecallPage {
   gaps: string[];
 }
 export interface RecallFact {
-  metadata: MemoryMetadata;
   id: string;
-  revision: number;
-  assertion: number;
-  scope: MemoryScope;
-  body: string;
-  sources: RecallFactSource[];
-  sourcesComplete: boolean;
-  [k: string]: unknown | undefined;
-}
-export interface MemoryMetadata {
-  kind: MemoryKind;
-  statement: MemoryStatement;
-  temporal: MemoryTemporal;
+  content: string;
+  pinned: boolean;
+  source: MemorySource;
+  sourceSessionId?: string | null;
+  sourceMessageId?: string | null;
+  expiresAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
 }
 export interface AgentSession {
   hostCapabilities?: HostCapabilities;

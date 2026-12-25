@@ -35,6 +35,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 pub(crate) mod document;
+pub use document::{
+    is_manage_memory_json, is_manage_memory_operation_reply, is_manage_memory_tool_name,
+    sanitize_recall_text_with_facts_json, strip_recall_memory_facts,
+};
 mod find;
 pub(crate) use find::{
     FindWork, find_index, landmark_ranks, landmarks_count_index, landmarks_selected_index,
@@ -49,7 +53,7 @@ pub(crate) mod migrate_v58;
 pub(crate) mod migrate_v89;
 pub(crate) mod query;
 mod scan;
-pub(crate) use query::{checked_source_cut, checked_source_range};
+pub(crate) use query::checked_source_cut;
 mod stages;
 pub(crate) mod terms;
 pub use find::{Find, FindPage, Found, Landmark};

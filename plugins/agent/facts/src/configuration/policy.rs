@@ -116,10 +116,7 @@ impl Default for RuntimePolicy {
             compaction_prompt: None,
             language: None,
             personalization: Personalization::default(),
-            memory: MemoryPolicy {
-                enabled: false,
-                agent_read_enabled: false,
-            },
+            memory: MemoryPolicy::default(),
             workspace_instructions: EnabledPolicy { enabled: true },
             chat_defaults: ChatDefaults::default(),
             shell: ShellPolicy {

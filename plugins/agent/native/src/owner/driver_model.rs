@@ -176,6 +176,14 @@ pub(in crate::owner) fn validate_native_compaction_producer(
 
 pub(super) struct DriverModel {
     pub memory: Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
+    pub compacted_memory: std::sync::Mutex<
+        Option<(
+            String,
+            Option<Arc<maka_agent_facts::memory::MemoryProjection>>,
+        )>,
+    >,
+    pub allow_memory_replay: bool,
+    pub exclude_memory_tools: bool,
     pub state: Store,
     pub history: SessionHistory,
     pub log: Arc<SessionStore>,
@@ -1463,7 +1471,14 @@ impl DriverModel {
                 calibration,
             )?;
             if purpose == ModelPurpose::Main {
-                self.check_pinned_window(model, &request.context_breakdown)?;
+                let active_memory = self
+                    .active_memory_for_baseline(view.run, view.baseline.as_ref())
+                    .await?;
+                self.check_pinned_window(
+                    model,
+                    &request.context_breakdown,
+                    active_memory.as_deref(),
+                )?;
             }
             if let Some(claim) = continuation {
                 if preflight.is_some() {
@@ -2075,7 +2090,12 @@ impl DriverModel {
                         )
                         .await?;
                         if !summary {
-                            self.append_pinned(&mut messages).await?;
+                            self.append_pinned_for_baseline(
+                                &mut messages,
+                                view.run,
+                                view.baseline.as_ref(),
+                            )
+                            .await?;
                         }
                         if let RunInput::Continuation { claim, .. } = input {
                             resolve_continuation_skills(
@@ -2150,7 +2170,12 @@ impl DriverModel {
                     )
                     .await?;
                     if !summary {
-                        self.append_pinned(&mut messages).await?;
+                        self.append_pinned_for_baseline(
+                            &mut messages,
+                            view.run,
+                            view.baseline.as_ref(),
+                        )
+                        .await?;
                     }
                     let (source, baseline) = box_future(|| {
                         self.request_base(target, reader, view.run, &request, &mut messages)
@@ -2575,12 +2600,71 @@ impl DriverModel {
         Ok(restored)
     }
 
-    fn pinned_digest(&self) -> Result<Option<String>, RunError> {
-        match &self.memory {
-            Some(memory) => Ok(Some(maka_agent_engine::digest(
-                &memory.message().map_err(RunError::Json)?,
+    pub(super) fn allows_memory_replay(&self) -> bool {
+        self.allow_memory_replay
+    }
+
+    fn cached_memory_for_baseline(
+        &self,
+        baseline: Option<&ContentRef>,
+    ) -> Option<Arc<maka_agent_facts::memory::MemoryProjection>> {
+        if let Some(baseline) = baseline
+            && let Some((digest, memory)) = self.compacted_memory.lock().unwrap().as_ref()
+            && digest == &baseline.digest
+        {
+            return memory.clone();
+        }
+        self.memory.clone()
+    }
+
+    pub(super) fn seed_compacted_memory(
+        &self,
+        baseline: &ContentRef,
+        compacted: &maka_agent_facts::context::CompactedContext,
+    ) -> Option<Arc<maka_agent_facts::memory::MemoryProjection>> {
+        if !self.allows_memory_replay() {
+            return None;
+        }
+        let effective = compacted
+            .memory_projection
+            .clone()
+            .map(Arc::new)
+            .or_else(|| self.memory.clone());
+        *self.compacted_memory.lock().unwrap() = Some((baseline.digest.clone(), effective.clone()));
+        effective
+    }
+
+    pub(super) async fn active_memory_for_baseline(
+        &self,
+        run: RunId,
+        baseline: Option<&ContentRef>,
+    ) -> Result<Option<Arc<maka_agent_facts::memory::MemoryProjection>>, RunError> {
+        if !self.allows_memory_replay() {
+            return Ok(None);
+        }
+        let Some(baseline) = baseline else {
+            return Ok(self.memory.clone());
+        };
+        if let Some((digest, cached)) = self.compacted_memory.lock().unwrap().as_ref()
+            && digest == &baseline.digest
+        {
+            return Ok(cached.clone());
+        }
+        let bytes = self.state.content(run, baseline.clone()).await?;
+        let compacted: maka_agent_facts::context::CompactedContext =
+            serde_json::from_slice(&bytes).map_err(RunError::Json)?;
+        Ok(self.seed_compacted_memory(baseline, &compacted))
+    }
+
+    fn pinned_digest(&self, baseline: Option<&ContentRef>) -> Result<Option<String>, RunError> {
+        if !self.allows_memory_replay() {
+            return Ok(None);
+        }
+        match self.cached_memory_for_baseline(baseline) {
+            Some(memory) if !memory.entries.is_empty() => Ok(Some(maka_agent_engine::digest(
+                &memory.pinned_message().map_err(RunError::Json)?,
             )?)),
-            None => Ok(None),
+            _ => Ok(Some("baka:recalled-only".into())),
         }
     }
 
@@ -2629,7 +2713,7 @@ impl DriverModel {
             || prev.target_digest != target_digest
             || prev.input_modalities != model.input_modalities()
             || prev.language != view.spec.language
-            || prev.pinned != self.pinned_digest()?
+            || prev.pinned != self.pinned_digest(view.baseline.as_ref())?
             || prev.source.current.through_sequence > cut.through_sequence
         {
             return Ok(None);
@@ -2759,7 +2843,7 @@ impl DriverModel {
         let Some(prompt_bytes) = messages.prefix_snapshot_bytes().await else {
             return Ok(());
         };
-        let pinned = self.pinned_digest()?;
+        let pinned = self.pinned_digest(view.baseline.as_ref())?;
         let stable_when_sealed = view.tools.values().all(|tool| tool.accepted.is_some())
             && view
                 .attempts
@@ -3231,12 +3315,13 @@ impl DriverModel {
         Ok(prompt
             .with_frozen_transport(frozen.instructions.as_deref(), frozen.normalization.clone()))
     }
-    fn check_pinned_window(
+    pub(super) fn check_pinned_window(
         &self,
         model: &maka_agent_engine::PreparedModel,
         budget: &maka_agent_facts::context::PreparedContextBreakdown,
+        memory: Option<&maka_agent_facts::memory::MemoryProjection>,
     ) -> Result<(), RunError> {
-        if let Some(memory) = &self.memory {
+        if let Some(memory) = memory {
             memory
                 .check_window(
                     model.context.as_ref().and_then(|context| {
@@ -3256,9 +3341,28 @@ impl DriverModel {
         &self,
         messages: &mut preparation::PromptBuilder,
     ) -> Result<(), RunError> {
-        if let Some(memory) = &self.memory {
+        if self.allows_memory_replay()
+            && let Some(memory) = &self.memory
+            && !memory.entries.is_empty()
+        {
             messages
-                .append_pinned_memory(memory.message().map_err(RunError::Json)?)
+                .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn append_pinned_for_baseline(
+        &self,
+        messages: &mut preparation::PromptBuilder,
+        run: RunId,
+        baseline: Option<&ContentRef>,
+    ) -> Result<(), RunError> {
+        if let Some(memory) = self.active_memory_for_baseline(run, baseline).await?
+            && !memory.entries.is_empty()
+        {
+            messages
+                .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
                 .await?;
         }
         Ok(())
@@ -3382,9 +3486,11 @@ impl DriverModel {
         )
         .await?;
         if let Err(original) = async {
-            if let Some(memory) = memory {
+            if let Some(memory) = memory
+                && !memory.entries.is_empty()
+            {
                 messages
-                    .append_pinned_memory(memory.message().map_err(RunError::Json)?)
+                    .append_pinned_memory(memory.pinned_message().map_err(RunError::Json)?)
                     .await?;
             }
             self.inherited_messages(
@@ -4785,7 +4891,9 @@ impl DriverModel {
         let io = self.preparation_io()?;
         let resources = self.resources.clone();
         let access = access.clone();
-        let memory = self.memory.clone();
+        let memory = self
+            .active_memory_for_baseline(view.run, view.baseline.as_ref())
+            .await?;
         let contract_ref = request.recovery_contract.clone();
         let can_replay_without_output = recovery.contract.is_some();
         let prefix_request = request.request.clone();

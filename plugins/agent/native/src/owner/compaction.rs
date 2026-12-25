@@ -84,10 +84,17 @@ impl Owner {
         prompt: Option<&str>,
         snapshot: &RuntimePolicySnapshot,
         language: Language,
+        is_bot: bool,
     ) -> String {
         prompt
             .or(snapshot.policy.compaction_prompt.as_deref())
-            .unwrap_or_else(|| maka_agent_facts::context::default_compaction_prompt(language))
+            .unwrap_or_else(|| {
+                if is_bot {
+                    maka_agent_facts::context::default_bot_compaction_prompt(language)
+                } else {
+                    maka_agent_facts::context::default_compaction_prompt(language)
+                }
+            })
             .into()
     }
 
@@ -99,6 +106,7 @@ impl Owner {
             .await
             .map_err(|_| "agent_configuration_unavailable")?;
         let language = self.resolve_language(&snapshot);
+        let is_bot = self.is_baka_memory_session(&input.session_id);
         Ok(CompactionPrompt {
             revision: session.revision,
             prompt: session.configuration.compaction_prompt.clone(),
@@ -106,8 +114,10 @@ impl Owner {
                 session.configuration.compaction_prompt.as_deref(),
                 &snapshot,
                 language,
+                is_bot,
             ),
-            default_compaction_prompt: self.effective_compaction_prompt(None, &snapshot, language),
+            default_compaction_prompt: self
+                .effective_compaction_prompt(None, &snapshot, language, is_bot),
         })
     }
 
@@ -297,8 +307,7 @@ impl super::driver::NativeDriver {
         );
         // The handoff uses the target's editing tools and has no original user message to mark.
         let edit = |name: &str| owner.editing_tools.iter().any(|(tool, _)| tool == name);
-        let markers: Vec<_> = owner.memory_extraction_tool_names().collect();
-        let keep = |name: &str| !edit(name) && !markers.contains(&name);
+        let keep = |name: &str| !edit(name);
         selection.definitions.retain(|tool| keep(&tool.name));
         selection.direct_only.retain(|name| keep(name));
         selection.definitions.extend(
@@ -315,22 +324,23 @@ impl super::driver::NativeDriver {
         );
         selection.definitions.sort_by(|a, b| a.name.cmp(&b.name));
         let tools = ContentBlob::json(&selection)?;
-        let policy = owner
-            .configuration
-            .runtime_policy()
-            .await
-            .map_err(|e| RunError::InvalidInput(e.to_string()))?;
+        let _ = metadata;
         let writer = self.access.data_writer().map_err(RunError::InvalidInput)?;
-        let user_run = writer
-            .query(maka_agent_state::memory::reads::OriginalUserRun(view.run))
-            .await?;
-        let (admission_kind, memory) = match user_run {
-            Some(user_run) => owner
-                .admit_memory(session, &metadata.configuration, user_run, &policy)
-                .await
-                .map_err(RunError::InvalidInput)?,
-            None => (maka_agent_facts::memory::MemoryAdmission::Unknown, None),
-        };
+        let (memory, admission_kind) =
+            if view.spec.memory_admission == maka_agent_facts::memory::MemoryAdmission::Excluded {
+                (None, maka_agent_facts::memory::MemoryAdmission::Excluded)
+            } else {
+                let memory = owner
+                    .capture_baka_memory_projection(session, true, true)
+                    .await
+                    .map_err(RunError::InvalidInput)?;
+                let kind = if memory.is_some() {
+                    maka_agent_facts::memory::MemoryAdmission::Enabled
+                } else {
+                    maka_agent_facts::memory::MemoryAdmission::Unknown
+                };
+                (memory, kind)
+            };
         if let Some(memory) = &memory {
             let system: Option<SystemPrompt> = owner
                 .run_content(view.run, &view.spec.system_prompt)

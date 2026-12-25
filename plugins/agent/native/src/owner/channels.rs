@@ -21,12 +21,12 @@ mod continue_session;
 mod interactive;
 mod spec_fallback;
 
+pub(in crate::owner) use self::continue_session::is_direct_message_target;
 pub(in crate::owner) use self::interactive::is_desktop_only_settings_approval;
 
 use self::continue_session::{
     ChannelRouteStore, execute_channel_command, extract_desktop_run_reply,
-    format_bound_session_unavailable, is_direct_message_target, load_continuable_session,
-    parse_channel_command,
+    format_bound_session_unavailable, load_continuable_session, parse_channel_command,
 };
 use self::interactive::{AddressablePrompt, AssignedPrompt, InteractiveTracker, ReplyDecision};
 use super::{BotOutboxRead, Owner};

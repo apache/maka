@@ -1095,6 +1095,29 @@ impl NativeDriver {
 }
 
 impl DriverPorts for NativeDriver {
+    fn refresh_memory_for_compaction<'a>(
+        &'a self,
+        view: &'a RunView,
+    ) -> BoxFuture<'a, Result<Option<maka_agent_facts::memory::MemoryProjection>, RunError>> {
+        async move {
+            if view.spec.memory_admission != maka_agent_facts::memory::MemoryAdmission::Enabled {
+                return Ok(None);
+            }
+            let Ok(model) = self.model() else {
+                return Ok(None);
+            };
+            if !model.allows_memory_replay() || model.memory.is_none() {
+                return Ok(None);
+            }
+            let refreshed = self
+                .owner
+                .capture_baka_memory_projection(&view.spec.session_id, true, false)
+                .await
+                .map_err(RunError::InvalidInput)?;
+            Ok(refreshed.map(|arc| (*arc).clone()))
+        }
+        .boxed()
+    }
     fn handoff_checkpoint<'a>(
         &'a self,
         view: &'a RunView,

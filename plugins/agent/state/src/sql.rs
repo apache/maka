@@ -28,7 +28,7 @@ use crate::{
 };
 use maka_agent_facts::{durable::*, model::ModelPart};
 use maka_event_log::{
-    CommitTopic, StoreError, content,
+    StoreError, content,
     writeback::{Notification, Prepared},
 };
 pub(crate) use model_evidence::validate_envelope as validate_private_partial_envelope;
@@ -1989,15 +1989,7 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         &[(&recorded, sequence)],
     )?;
     persist_known(c, &view, sequence, &owner_json)?;
-    if !matches!(view.spec.backend, BackendSpec::Model { .. })
-        && crate::session_catalog::sets_message_backend(&view.spec)
-    {
-        crate::memory::automatic::revocation::implicit_backend(
-            c,
-            &owner_json,
-            &view.spec.session_id,
-        )?;
-    }
+
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.
@@ -2043,7 +2035,7 @@ pub(crate) fn append(
     if changes.is_empty() {
         return Err(invalid("empty canonical batch"));
     }
-    if let Mode::Driver(claim, _) = mode {
+    if let Mode::Driver(claim) = mode {
         if claim.purpose() == crate::store::DriverPurpose::LateModelCleanup {
             let empty_artifacts = match artifacts {
                 crate::artifacts::ArtifactBatch::Pending(items) => items.is_empty(),
@@ -2188,7 +2180,7 @@ pub(crate) fn append(
     if let Some(expected) = expected {
         let actual = Head::from(&view);
         if actual != expected
-            && !(matches!(mode, Mode::Driver(claim, _) if claim.purpose() == crate::store::DriverPurpose::Business)
+            && !(matches!(mode, Mode::Driver(claim) if claim.purpose() == crate::store::DriverPurpose::Business)
                 && tool_write_after_model_cleanup(c, run, expected, actual, changes)?)
         {
             return Err(StoreError::RevisionConflict {
@@ -2197,18 +2189,18 @@ pub(crate) fn append(
             });
         }
     }
-    if matches!(mode, Mode::Driver(_, _)) && !matches!(view.spec.origin, RunOrigin::Local) {
+    if matches!(mode, Mode::Driver(_)) && !matches!(view.spec.origin, RunOrigin::Local) {
         return Err(invalid(
             "historical provenance cannot claim local execution",
         ));
     }
     if view.terminal.is_some()
-        && matches!(mode, Mode::Driver(claim, _) if claim.purpose() == crate::store::DriverPurpose::Business)
+        && matches!(mode, Mode::Driver(claim) if claim.purpose() == crate::store::DriverPurpose::Business)
     {
         return Err(invalid("terminal run has no business driver authority"));
     }
     if expected.is_none()
-        && matches!(mode, Mode::Driver(_, _))
+        && matches!(mode, Mode::Driver(_))
         && changes
             .iter()
             .any(|change| matches!(change.fact, Fact::ToolResultAccepted { .. }))
@@ -2230,7 +2222,7 @@ pub(crate) fn append(
     }
     crate::external_publication::validate_batch(&view, changes)?;
     let mut notification = Notification::METADATA.with_sessions([view.spec.session_id.clone()]);
-    let (value, topic, material_released) = commit_changes(
+    let (value, material_released) = commit_changes(
         c,
         run,
         view,
@@ -2243,14 +2235,7 @@ pub(crate) fn append(
         },
         steering,
         crate::cells::CellApprovalValidation::Check,
-        match mode {
-            Mode::Driver(_, Some(authority)) => authority.enabled_epoch,
-            _ => None,
-        },
     )?;
-    if let Some(topic) = topic {
-        notification = notification.with_topic(topic);
-    }
     if material_released {
         notification = notification.combine(Notification::MATERIAL_RELEASED);
     }
@@ -2453,7 +2438,7 @@ pub(crate) fn append_cell_child_admission(
             }
         }
     }
-    let (commit, _, _) = commit_changes(
+    let (commit, _) = commit_changes(
         c,
         run,
         view,
@@ -2462,7 +2447,6 @@ pub(crate) fn append_cell_child_admission(
         material,
         None,
         crate::cells::CellApprovalValidation::AlreadyVerified,
-        None,
     )?;
     Ok((
         crate::store::CellChildAdmissionOutcome::Committed(commit),
@@ -2483,8 +2467,7 @@ fn commit_changes(
     material: AppendMaterial<'_>,
     steering: Option<&crate::queue::Consume>,
     cell_approval_validation: crate::cells::CellApprovalValidation,
-    checkpoint_memory_epoch: Option<u64>,
-) -> Result<(Commit, Option<CommitTopic>, bool), StoreError> {
+) -> Result<(Commit, bool), StoreError> {
     let AppendMaterial {
         contents,
         precomputed_facts,
@@ -2498,7 +2481,6 @@ fn commit_changes(
     let mut dirty_cells = BTreeSet::new();
     let mut consumed_steering = None;
     let mut history_cursor = None;
-    let mut automatic_memory_ready = false;
     for (index, change) in changes.iter().enumerate() {
         if change.fact.is_admission() {
             view.check_effect_admission()?;
@@ -2507,17 +2489,15 @@ fn commit_changes(
         if let Fact::BlockerResolved { blocker, .. } = &change.fact {
             view.validate_blocker_resolution(*blocker)?;
         }
-        let checkpoint_source = if let Fact::ContextCompacted { baseline } = &change.fact {
+        if let Fact::ContextCompacted { baseline } = &change.fact {
             // A deferred checkpoint can become visible to the next Run once
             // this same commit closes the current Run.
             let saving_for_next_run = matches!(
                 &changes[index + 1..],
                 [next] if next.at == change.at && compaction::ends_run(&next.fact)
             );
-            compaction::validate(c, &view, baseline, change.at, saving_for_next_run)?
-        } else {
-            None
-        };
+            compaction::validate(c, &view, baseline, change.at, saving_for_next_run)?;
+        }
         if let Fact::ApprovalRecorded {
             approval,
             tool,
@@ -2654,9 +2634,6 @@ fn commit_changes(
             Some(&view.cells),
             &mut history_cursor,
         )?;
-        if let (Some(source), Some(epoch)) = (checkpoint_source, checkpoint_memory_epoch) {
-            automatic_memory_ready |= source.enqueue(c, &view, recorded.id, recorded.at, epoch)?;
-        }
         match &recorded.fact {
             Fact::StopRequested { diagnostic, .. } => {
                 crate::queue::stop_completions(c, &view.spec.session_id, run, recorded.at)?;
@@ -2664,19 +2641,8 @@ fn commit_changes(
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }
             }
-            Fact::RunTerminated { terminal, .. }
-                if matches!(view.spec.origin, RunOrigin::Local) =>
-            {
+            Fact::RunTerminated { .. } if matches!(view.spec.origin, RunOrigin::Local) => {
                 crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
-                if view.spec.automatic_memory_epoch.is_some() {
-                    automatic_memory_ready |= crate::memory::automatic::terminate(
-                        c,
-                        run,
-                        terminal,
-                        sequence,
-                        recorded.at.0,
-                    )?;
-                }
             }
             _ => {}
         }
@@ -2799,7 +2765,6 @@ fn commit_changes(
             head: Head::from(&view),
             facts,
         },
-        automatic_memory_ready.then_some(CommitTopic::AutomaticMemoryReady),
         material_released,
     ))
 }
@@ -3020,7 +2985,7 @@ pub(crate) fn rebuild(c: &Connection, run: RunId) -> Result<Head, StoreError> {
                 let saving_for_next_run = history(c, run, recorded.revision, 1)?
                     .first()
                     .is_some_and(|next| next.at == recorded.at && compaction::ends_run(&next.fact));
-                let _ = compaction::validate(c, &view, baseline, recorded.at, saving_for_next_run)?;
+                compaction::validate(c, &view, baseline, recorded.at, saving_for_next_run)?;
             }
             validate_external_final_message(c, &view, &recorded.fact)?;
             validate_private_provider_effect(c, &view, &recorded.fact)?;

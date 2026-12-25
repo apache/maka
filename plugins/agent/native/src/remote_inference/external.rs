@@ -82,6 +82,7 @@ pub(crate) struct RemoteExternalBackend {
     pub router: Arc<dyn RootRouter>,
     pub package_id: String,
     pub activation: String,
+    pub memory_refresh: Option<crate::executor::external::ExternalMemoryRefresh>,
 }
 
 impl RemoteExternalBackend {
@@ -320,7 +321,7 @@ impl RemoteExternalCall {
 
         let start = OutboundFrame {
             frame: ExternalClientFrame::Start {
-                session_id: self.request.execution.session_id.clone(),
+                session_id: self.request.conversation_key.clone(),
                 runtime: self.runtime.clone(),
                 model: self.request.settings.model.clone(),
                 effort: self
@@ -355,6 +356,8 @@ impl RemoteExternalCall {
         let mut cancel_sent = false;
         let mut finish_sent = false;
         let mut steering_closed = false;
+        let mut peak_context_used = 0u64;
+        let mut final_context_used = 0u64;
 
         let outcome: Result<Outcome, Error> = loop {
             tokio::select! {
@@ -462,6 +465,12 @@ impl RemoteExternalCall {
                 frame = reader.read_frame::<ExternalServerFrame>() => {
                     match frame {
                         Ok(Some(ExternalServerFrame::Output(item))) => {
+                            if let maka_agent_facts::executor::Output::ContextUsage(ref usage) =
+                                item
+                            {
+                                peak_context_used = peak_context_used.max(usage.used);
+                                final_context_used = usage.used;
+                            }
                             if let Err(error) = output.emit(item).await {
                                 break Err(error);
                             }
@@ -548,6 +557,18 @@ impl RemoteExternalCall {
         }
         drop(tx);
         let _ = writer_task.await;
+        if final_context_used > 0
+            && self.request.conversation_key == self.request.execution.session_id
+            && let Some(memory_refresh) = &self.backend.memory_refresh
+        {
+            memory_refresh
+                .observe_remote_context_usage(
+                    &self.request.execution.session_id,
+                    peak_context_used,
+                    final_context_used,
+                )
+                .await;
+        }
         settlement.wait_drained().await;
         self.binding.cleanup(OperationCleanup::Confirmed).await?;
         if let Ok(ref outcome) = outcome {

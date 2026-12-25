@@ -1760,9 +1760,7 @@ async fn pinned_memory_is_skipped_for_external_executor_without_blocking_send() 
         mutate(&sdk, "settings", "updateAssistantPreferences", json!({
             "expectedRevision": prefs["revision"], "mutation": {"kind":"memory","value":{"enabled":true,"agentReadEnabled":true}}
         })).await?;
-        let scope = json!({"kind":"personal"});
-        let entry = mutate(&sdk,"agent","changeMemory",json!({"scope":scope,"edit":{"kind":"create","body":"External boundary fixture"}})).await?;
-        let pin = mutate(&sdk,"agent","changeMemory",json!({"scope":scope,"edit":{"kind":"set_always","id":entry["id"],"expectedRevision":entry["revision"],"always":true}})).await?;
+        let pin = mutate(&sdk,"agent","changeMemory",json!({"kind":"create","content":"External boundary fixture","pinned":true})).await?;
         assert_eq!(pin["kind"], "saved", "{pin}");
         let session = mutate(&sdk,"agent","create",json!({
             "title":"External memory boundary","automaticTitle":false,"labels":[],

@@ -376,7 +376,7 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         version: 51,
         description: "current memory recall and restricted evidence",
         sql: include_str!("../migrations/0051_memory_recall.sql"),
-        configure: Some(memory::recall::configure_writer),
+        configure: Some(memory::configure_legacy_v51),
         data: None,
     },
     maka_event_log::migration::Migration {
@@ -692,6 +692,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         112,
         "index Recall user origins for chat history",
         include_str!("../migrations/0112_recall_user_origin.sql"),
+    ),
+    maka_event_log::migration::Migration::sql(
+        114,
+        "replace legacy scoped memory tables with Baka Memory v2",
+        include_str!("../migrations/0114_baka_memory_v2.sql"),
     ),
 ];
 

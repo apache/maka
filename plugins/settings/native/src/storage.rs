@@ -2869,12 +2869,12 @@ fn is_safe_single_component(name: &str) -> bool {
 
 fn is_search_index_table(name: &str) -> bool {
     name.starts_with("agent_recall_")
-        || name.starts_with("agent_memory_search")
+        || name.starts_with("baka_memory_terms")
         || name.starts_with("agent_room_search")
 }
 
 fn is_memory_table(name: &str) -> bool {
-    name.starts_with("agent_memor") && !name.starts_with("agent_memory_search")
+    name == "baka_memories"
 }
 
 fn is_plugin_table(name: &str) -> bool {

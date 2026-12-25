@@ -280,6 +280,24 @@ pub(crate) const INSERT_META_SQL: &str = r#"
     ORDER BY first.sequence,first.ordinal LIMIT 1
     ON CONFLICT(id) DO NOTHING"#;
 
+fn should_skip_tool_memory_fts(body: &str, fields: &[FieldSpan]) -> bool {
+    for span in fields {
+        if span.field == Field::ToolName
+            && let Some(slice) = body.get(span.start..span.end)
+            && document::is_manage_memory_tool_name(slice)
+        {
+            return true;
+        }
+        if span.field == Field::Result
+            && let Some(slice) = body.get(span.start..span.end)
+            && document::is_manage_memory_result_text(slice)
+        {
+            return true;
+        }
+    }
+    fields.is_empty() && document::is_manage_memory_result_text(body)
+}
+
 impl Postings {
     pub(super) fn new(
         id: i64,
@@ -287,8 +305,28 @@ impl Postings {
         fields: &[FieldSpan],
         conversation: bool,
     ) -> Result<Self, StoreError> {
+        if !conversation && should_skip_tool_memory_fts(body, fields) {
+            return Ok(Self {
+                id,
+                flags: 0,
+                words: String::new(),
+                grams: None,
+            });
+        }
         let projected = document::public_fields(body, fields)?;
-        let body = projected.as_ref().map_or(body, |(body, _)| body);
+        let raw_body = projected.as_ref().map_or(body, |(body, _)| body);
+        let stripped = (!conversation)
+            .then(|| document::strip_recall_memory_facts(raw_body))
+            .flatten();
+        let body = stripped.as_deref().unwrap_or(raw_body);
+        if body.is_empty() {
+            return Ok(Self {
+                id,
+                flags: 0,
+                words: String::new(),
+                grams: None,
+            });
+        }
         let folded = fold(body);
         let flags = 8 * i64::from(folded.eq_ignore_ascii_case(body));
         Ok(Self {
@@ -1065,13 +1103,16 @@ pub(super) fn load_legacy_evidenced(c: &Connection) -> Result<HashSet<String>, S
     Ok(rows)
 }
 
-pub(super) fn load_active_evidenced(c: &Connection) -> Result<HashSet<String>, StoreError> {
-    let exists: bool = c.query_row(
+fn has_legacy_memory_evidence_table(c: &Connection) -> Result<bool, StoreError> {
+    Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_memory_evidence')",
         [],
         |r| r.get(0),
-    )?;
-    if !exists {
+    )?)
+}
+
+pub(super) fn load_active_evidenced(c: &Connection) -> Result<HashSet<String>, StoreError> {
+    if !has_legacy_memory_evidence_table(c)? {
         return Ok(HashSet::new());
     }
     let mut stmt = c.prepare_cached(
@@ -1106,18 +1147,20 @@ fn is_protected_from_pruning(
         if legacy {
             return Ok(true);
         }
-        let evidenced: bool = c
-            .prepare_cached(
-                "SELECT EXISTS(
-                   SELECT 1 FROM agent_memory_evidence
-                   WHERE namespace = ?1
-                     AND json_extract(source, '$.kind') = 'conversation'
-                     AND CAST(json_extract(source, '$.reference.factId') AS TEXT) = ?2
-                 )",
-            )?
-            .query_row(params![owner_json, fact_id], |r| r.get(0))?;
-        if evidenced {
-            return Ok(true);
+        if has_legacy_memory_evidence_table(c)? {
+            let evidenced: bool = c
+                .prepare_cached(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM agent_memory_evidence
+                       WHERE namespace = ?1
+                         AND json_extract(source, '$.kind') = 'conversation'
+                         AND CAST(json_extract(source, '$.reference.factId') AS TEXT) = ?2
+                     )",
+                )?
+                .query_row(params![owner_json, fact_id], |r| r.get(0))?;
+            if evidenced {
+                return Ok(true);
+            }
         }
     }
     let _ = row_id;
@@ -3062,15 +3105,22 @@ fn project(
             ModelPart::ToolCall { call } => {
                 message.role = Role::ToolCall;
                 field(&mut message, Field::ToolName, &call.name, false);
-                let input = match &call.input {
-                    ToolInput::Json(v) => serde_json::to_string(v)?,
-                    ToolInput::InvalidJson { raw } => raw.clone(),
-                };
-                field(&mut message, Field::Arguments, &input, false);
+                if !document::is_manage_memory_tool_name(&call.name) {
+                    let input = match &call.input {
+                        ToolInput::Json(v) => serde_json::to_string(v)?,
+                        ToolInput::InvalidJson { raw } => raw.clone(),
+                    };
+                    field(&mut message, Field::Arguments, &input, false);
+                }
             }
             ModelPart::ToolResult { output, .. } => {
                 message.role = Role::ToolResult;
-                message.body = serde_json::to_string(output)?
+                let text = match output {
+                    Value::String(s) => document::sanitize_tool_result_text(s),
+                    value if document::is_manage_memory_json(value) => String::new(),
+                    value => document::sanitize_tool_result_text(&serde_json::to_string(value)?),
+                };
+                message.body = text;
             }
         },
         Rule::ExternalPrepared { key, descriptor } => {
@@ -3141,8 +3191,11 @@ fn project(
             message.role = Role::ToolResult;
             let outer_is_failure =
                 matches!(returned.body.projection, DurableToolProjection::Failure);
-            let text = projection(returned.body.projection);
-            field(&mut message, Field::Result, &text, false);
+            let text =
+                document::projection_with_output(returned.body.projection, &returned.body.output);
+            if !text.is_empty() {
+                field(&mut message, Field::Result, &text, false);
+            }
             if let Some(reference) = receipt {
                 field(
                     &mut message,
@@ -3263,7 +3316,10 @@ fn project(
                     } else {
                         None
                     };
-                    message.body = projection(returned.body.projection);
+                    message.body = document::projection_with_output(
+                        returned.body.projection,
+                        &returned.body.output,
+                    );
                     message.references.push(result);
                     message
                         .references
@@ -3323,18 +3379,18 @@ fn project(
                         .projection
                         .validate(&spec.session_id)
                         .map_err(invalid)?;
-                    field(
-                        &mut message,
-                        receipt_field,
-                        &serde_json::to_string(&reply)?,
-                        current,
-                    );
-                    field(
-                        &mut message,
-                        Field::Result,
-                        &projection(returned.body.projection),
-                        false,
-                    );
+                    if !document::is_manage_memory_operation_reply(&reply) {
+                        field(
+                            &mut message,
+                            receipt_field,
+                            &serde_json::to_string(&reply)?,
+                            current,
+                        );
+                        let projected = projection(returned.body.projection);
+                        if !projected.is_empty() {
+                            field(&mut message, Field::Result, &projected, false);
+                        }
+                    }
                     message.references.push(result);
                     message
                         .references
@@ -3347,35 +3403,36 @@ fn project(
                         &reply,
                         layout == MessageLayout::Current,
                     )?;
-                    field(
-                        &mut message,
-                        receipt_field,
-                        &serde_json::to_string(&reply)?,
-                        current,
-                    );
-                    if current {
+                    if !document::is_manage_memory_operation_reply(&reply) {
                         field(
                             &mut message,
-                            Field::Result,
-                            &document::operation_search_text(&reply),
-                            false,
+                            receipt_field,
+                            &serde_json::to_string(&reply)?,
+                            current,
                         );
+                        if current {
+                            let projected = document::operation_search_text(&reply);
+                            if !projected.is_empty() {
+                                field(&mut message, Field::Result, &projected, false);
+                            }
+                        }
                     }
                 }
                 AcceptedToolResult::Operation { reply, result } => {
-                    field(
-                        &mut message,
-                        receipt_field,
-                        &serde_json::to_string(&reply)?,
-                        current,
-                    );
-                    if current && result.is_none() {
+                    let is_memory_reply = document::is_manage_memory_operation_reply(&reply);
+                    if !is_memory_reply {
                         field(
                             &mut message,
-                            Field::Result,
-                            &document::operation_search_text(&reply),
-                            false,
+                            receipt_field,
+                            &serde_json::to_string(&reply)?,
+                            current,
                         );
+                        if current && result.is_none() {
+                            let projected = document::operation_search_text(&reply);
+                            if !projected.is_empty() {
+                                field(&mut message, Field::Result, &projected, false);
+                            }
+                        }
                     }
                     if let Some(result) = result {
                         let returned = tool_return(c, fact.run, &result, layout)?;
@@ -3384,12 +3441,12 @@ fn project(
                             .projection
                             .validate(&spec.session_id)
                             .map_err(invalid)?;
-                        field(
-                            &mut message,
-                            Field::Result,
-                            &projection(returned.body.projection),
-                            false,
-                        );
+                        if !is_memory_reply {
+                            let projected = projection(returned.body.projection);
+                            if !projected.is_empty() {
+                                field(&mut message, Field::Result, &projected, false);
+                            }
+                        }
                         message.references.push(result);
                         message
                             .references
@@ -3444,16 +3501,18 @@ fn project(
             Output::ToolStart { name, input, .. } => {
                 message.role = Role::ToolCall;
                 field(&mut message, Field::ToolName, name, false);
-                field(
-                    &mut message,
-                    Field::Arguments,
-                    &serde_json::to_string(input)?,
-                    false,
-                )
+                if !document::is_manage_memory_tool_name(name) {
+                    field(
+                        &mut message,
+                        Field::Arguments,
+                        &serde_json::to_string(input)?,
+                        false,
+                    );
+                }
             }
             Output::ToolProgress { text, .. } | Output::ToolResult { text, .. } => {
                 message.role = Role::ToolResult;
-                message.body = text.clone()
+                message.body = document::sanitize_tool_result_text(text);
             }
             _ => return Ok(()),
         },
@@ -3528,24 +3587,34 @@ fn project(
                             display_projection(&body.output, &mut value)?;
                         }
                         value.validate(&spec.session_id).map_err(invalid)?;
-                        field(&mut message, Field::Result, &projection(value), false);
+                        let projected = document::projection_with_output(value, &body.output);
+                        if !projected.is_empty() {
+                            field(&mut message, Field::Result, &projected, false);
+                        }
                     } else {
                         match body.output {
                             ToolOutput::Text(text) => {
-                                field(&mut message, Field::Result, &text, false)
+                                let sanitized = document::sanitize_tool_result_text(&text);
+                                if !sanitized.is_empty() {
+                                    field(&mut message, Field::Result, &sanitized, false);
+                                }
                             }
-                            ToolOutput::Json(value) => field(
-                                &mut message,
-                                Field::Result,
-                                &serde_json::to_string(&value)?,
-                                false,
-                            ),
-                            ToolOutput::Operation(reply) if current => field(
-                                &mut message,
-                                Field::Result,
-                                &document::operation_search_text(&reply),
-                                false,
-                            ),
+                            ToolOutput::Json(value) => {
+                                if !document::is_manage_memory_json(&value) {
+                                    let sanitized = document::sanitize_tool_result_text(
+                                        &serde_json::to_string(&value)?,
+                                    );
+                                    if !sanitized.is_empty() {
+                                        field(&mut message, Field::Result, &sanitized, false);
+                                    }
+                                }
+                            }
+                            ToolOutput::Operation(reply) if current => {
+                                let projected = document::operation_search_text(&reply);
+                                if !projected.is_empty() {
+                                    field(&mut message, Field::Result, &projected, false);
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -3563,8 +3632,11 @@ fn project(
                         message.role = Role::ToolCall;
                         field(&mut message, Field::ToolName, name, false);
                     }
-                    let input: Value = serde_json::from_slice(&exact(c, fact.run, input, layout)?)?;
-                    field(&mut message, Field::Arguments, &json_text(&input), false);
+                    if !document::is_manage_memory_tool_name(name) {
+                        let input: Value =
+                            serde_json::from_slice(&exact(c, fact.run, input, layout)?)?;
+                        field(&mut message, Field::Arguments, &json_text(&input), false);
+                    }
                 }
                 CellEvent::ChildApprovalRecorded { input, .. } => {
                     if compact {
@@ -3680,32 +3752,29 @@ fn project(
         }
         Rule::Receipt(reply) => {
             message.role = Role::ToolResult;
-            if current && compact {
-                field(
-                    &mut message,
-                    Field::Receipt,
-                    &serde_json::to_string(reply)?,
-                    true,
-                );
-            }
-            if !current || !compact || visible_receipt {
-                let reply =
-                    crate::operation::read_reply_with_encoding(c, fact.run, reply, current)?;
+            let decoded = crate::operation::read_reply_with_encoding(c, fact.run, reply, current)?;
+            if !document::is_manage_memory_operation_reply(&decoded) {
+                if current && compact {
+                    field(
+                        &mut message,
+                        Field::Receipt,
+                        &serde_json::to_string(reply)?,
+                        true,
+                    );
+                }
                 if !current || !compact {
                     field(
                         &mut message,
                         Field::Receipt,
-                        &serde_json::to_string(&reply)?,
+                        &serde_json::to_string(&decoded)?,
                         current,
                     );
                 }
                 if visible_receipt {
-                    field(
-                        &mut message,
-                        Field::Result,
-                        &document::operation_search_text(&reply),
-                        false,
-                    );
+                    let projected = document::operation_search_text(&decoded);
+                    if !projected.is_empty() {
+                        field(&mut message, Field::Result, &projected, false);
+                    }
                 }
             }
         }
@@ -4354,8 +4423,8 @@ pub(crate) fn rebuild_deferred_session(
         )?
         .query_map([namespace], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let active_evidenced = c
-        .prepare_cached(
+    let active_evidenced = if has_legacy_memory_evidence_table(c)? {
+        c.prepare_cached(
             "SELECT h.fact_id FROM agent_session_history h WHERE h.namespace_id=?1
          AND EXISTS (SELECT 1 FROM agent_memory_evidence e INDEXED BY agent_memory_evidence_address
                      WHERE e.namespace=?2
@@ -4363,7 +4432,10 @@ pub(crate) fn rebuild_deferred_session(
                        AND json_extract(e.source, '$.kind')='conversation')",
         )?
         .query_map(params![namespace, owner], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<_>>()?
+    } else {
+        HashSet::new()
+    };
     let terminal_runs: HashSet<String> = c
         .prepare_cached(
             "SELECT run FROM agent_runs WHERE owner=?1 AND session=?2 AND terminal IS NOT NULL",
@@ -5622,5 +5694,143 @@ mod tests {
             )
             .unwrap();
         assert_eq!(current_blk, failure_blk);
+    }
+
+    #[test]
+    fn postings_skip_manage_memory_and_strip_recall_memory_facts() {
+        // 1. ManageMemory tool call arguments must never be indexed into Recall FTS.
+        let call_body = "ManageMemory\n{\"action\":\"add\",\"content\":\"secret_deleted_phrase\"}";
+        let call_fields = vec![
+            FieldSpan {
+                field: Field::ToolName,
+                start: 0,
+                end: "ManageMemory".len(),
+                internal: false,
+            },
+            FieldSpan {
+                field: Field::Arguments,
+                start: "ManageMemory\n".len(),
+                end: call_body.len(),
+                internal: false,
+            },
+        ];
+        let call_postings = Postings::new(1, call_body, &call_fields, false).unwrap();
+        assert!(
+            call_postings.words.is_empty(),
+            "ManageMemory tool call must not be indexed: {}",
+            call_postings.words
+        );
+
+        // 2. ManageMemory JSON result (e.g. list output) must not be indexed.
+        let list_result = r#"{"ok":true,"counts":{"pinned":1,"maxPinned":20,"hot":1,"total":1},"entries":[{"id":"m_12345678","content":"ephemeral_memory_token","pinned":false,"source":"baka","createdAt":1000}]}"#;
+        let result_fields = vec![FieldSpan {
+            field: Field::Result,
+            start: 0,
+            end: list_result.len(),
+            internal: false,
+        }];
+        let list_postings = Postings::new(2, list_result, &result_fields, false).unwrap();
+        assert!(
+            list_postings.words.is_empty(),
+            "ManageMemory tool result must not be indexed: {}",
+            list_postings.words
+        );
+
+        // 3. Recall tool output must strip "Memory fact:" lines while keeping regular passages.
+        let recall_output = concat!(
+            "Search complete: true\n",
+            "Memory fact: {\"id\":\"m_12345678\",\"content\":\"ghost_memory_should_not_index\"}\n",
+            "Continue facts with facts_after=1\n",
+            "\nSession: Work chat (s1)\nAnchor: m1\nReal conversation keyword_keep_me\n"
+        );
+        let recall_fields = vec![FieldSpan {
+            field: Field::Result,
+            start: 0,
+            end: recall_output.len(),
+            internal: false,
+        }];
+        let recall_postings = Postings::new(3, recall_output, &recall_fields, false).unwrap();
+        assert!(
+            !recall_postings
+                .words
+                .contains("ghost_memory_should_not_index"),
+            "Recall Memory fact lines must be stripped from FTS: {}",
+            recall_postings.words
+        );
+        assert!(
+            recall_postings.words.contains("keyword_keep_me"),
+            "Regular Recall passage content must remain indexed: {}",
+            recall_postings.words
+        );
+
+        // 4. Real DurableToolProjection::Json (Host ManageMemory list return) must produce an
+        //    empty body at projection time so neither FTS nor raw snippet/scan reads leak it.
+        let list_json = serde_json::json!({
+            "ok": true,
+            "counts": { "pinned": 1, "maxPinned": 20, "hot": 1, "total": 1 },
+            "entries": [{
+                "id": "m_12345678",
+                "content": "deleted_ghost_secret_phrase",
+                "pinned": false,
+                "source": "baka",
+                "createdAt": 1000
+            }]
+        });
+        let projected_json = document::projection(DurableToolProjection::Json {
+            value: list_json.clone(),
+        });
+        assert!(
+            projected_json.is_empty(),
+            "DurableToolProjection::Json for ManageMemory must sanitize to empty body, got: {projected_json}"
+        );
+
+        // 5. Real DurableToolProjection::Text for Recall must strip Memory fact lines from
+        //    the stored body itself (not only FTS postings) while keeping regular passages.
+        let projected_recall = document::projection(DurableToolProjection::Text {
+            text: recall_output.to_owned(),
+        });
+        assert!(
+            !projected_recall.contains("ghost_memory_should_not_index"),
+            "Recall stored body must not retain Memory fact lines: {projected_recall}"
+        );
+        assert!(
+            !projected_recall.contains("Continue facts with facts_after="),
+            "Recall stored body must not retain facts pagination footer: {projected_recall}"
+        );
+        assert!(
+            projected_recall.contains("keyword_keep_me"),
+            "Recall stored body must preserve regular conversation passages: {projected_recall}"
+        );
+
+        // 6. Paginated Recall page 2 that starts mid-fact (no "Memory fact: " prefix on line 0)
+        //    must still strip the truncated fact tail via ToolOutput::Json facts metadata while
+        //    preserving the following passage.
+        let recall_json = serde_json::json!({
+            "searchedEverySession": true,
+            "facts": [{
+                "id": "m_12345678",
+                "content": "long_deleted_secret_cut_across_page_boundary"
+            }],
+            "passages": [{ "sessionId": "s1" }]
+        });
+        let page2_mid_fact = concat!(
+            "secret_cut_across_page_boundary\"}",
+            "\nContinue facts with facts_after=1\n",
+            "\nSession: Work chat (s1)\nAnchor: m1\nPage2 regular_passage_keep_me\n"
+        );
+        let projected_page2 = document::projection_with_output(
+            DurableToolProjection::Text {
+                text: page2_mid_fact.to_owned(),
+            },
+            &maka_agent_facts::tool_output::ToolOutput::Json(recall_json),
+        );
+        assert!(
+            !projected_page2.contains("secret_cut_across_page_boundary"),
+            "Paginated Recall page 2 mid-fact tail must be stripped: {projected_page2}"
+        );
+        assert!(
+            projected_page2.contains("regular_passage_keep_me"),
+            "Paginated Recall page 2 must preserve regular passages: {projected_page2}"
+        );
     }
 }

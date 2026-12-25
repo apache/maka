@@ -32,7 +32,9 @@ pub use breakdown::{ContextBucket, ContextCounts, PreparedContextBreakdown};
 mod checkpoint_mode;
 mod summary;
 pub use checkpoint_mode::CheckpointMode;
-pub use summary::{default_compaction_prompt, summary_format_template};
+pub use summary::{
+    default_bot_compaction_prompt, default_compaction_prompt, summary_format_template,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -218,6 +220,8 @@ pub struct CompactedContext {
     pub native: Option<NativeCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_origin: Option<SummaryOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_projection: Option<crate::memory::MemoryProjection>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
