@@ -438,16 +438,28 @@ pub(crate) const BODY_STREAM: u32 = 2;
 /// Starts request `id` (`headers`: JSON `[name, value]` pairs; `cache`:
 /// the Fetch cache mode); what
 /// happens to it comes back through the `nsh_fetch_*` exports.
-pub(crate) fn fetch_start(
-    id: u32,
-    method: &str,
-    url: &str,
-    headers: &str,
-    body: &[u8],
-    body_kind: u32,
-    follow: bool,
-    cache: &str,
-) {
+pub(crate) struct FetchStartArgs<'a> {
+    pub(crate) id: u32,
+    pub(crate) method: &'a str,
+    pub(crate) url: &'a str,
+    pub(crate) headers: &'a str,
+    pub(crate) body: &'a [u8],
+    pub(crate) body_kind: u32,
+    pub(crate) follow: bool,
+    pub(crate) cache: &'a str,
+}
+
+pub(crate) fn fetch_start(args: FetchStartArgs<'_>) {
+    let FetchStartArgs {
+        id,
+        method,
+        url,
+        headers,
+        body,
+        body_kind,
+        follow,
+        cache,
+    } = args;
     // SAFETY: the slices are valid for the call; JS copies them.
     unsafe {
         js_fetch_start(

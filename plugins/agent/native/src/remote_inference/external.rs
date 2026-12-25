@@ -1122,8 +1122,8 @@ pub(crate) async fn handle_external_stream(
     let finish_signal = CancellationToken::new();
     let steering_notify = Arc::new(Notify::new());
     let steering_queue: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let pending_tools: Arc<Mutex<BTreeMap<Uuid, oneshot::Sender<(Value, Option<Error>)>>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
+    type PendingToolMap = Arc<Mutex<BTreeMap<Uuid, oneshot::Sender<(Value, Option<Error>)>>>>;
+    let pending_tools: PendingToolMap = Arc::new(Mutex::new(BTreeMap::new()));
 
     let reader_cancel = turn_cancel.clone();
     let reader_finish = finish_signal.clone();

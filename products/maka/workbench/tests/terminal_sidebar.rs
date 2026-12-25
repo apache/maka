@@ -481,7 +481,7 @@ fn a_new_lease_restores_the_view_size_only_if_the_remote_pty_changed() {
         app.wait_for("id:terminal-cursor").unwrap();
         let sizes: Vec<_> = resizes.try_iter().collect();
         if remote == &other {
-            assert_eq!(sizes, [local.clone()]);
+            assert_eq!(sizes, std::slice::from_ref(&local));
         } else {
             assert!(sizes.is_empty(), "{sizes:?}");
         }
@@ -684,7 +684,7 @@ fn failed_restart_preserves_exited_pane_and_successful_restart_replaces_in_place
     press(&mut app, "Restart");
     app.wait_for("id:terminal-cursor").unwrap();
     gone(&mut app, "id:terminal-exit-bar");
-    assert_eq!(app.screen().matches("id:terminal-canvas").unwrap(), true);
+    assert!(app.screen().matches("id:terminal-canvas").unwrap());
 }
 
 #[test]

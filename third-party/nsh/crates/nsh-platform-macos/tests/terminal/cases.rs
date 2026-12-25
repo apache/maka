@@ -533,8 +533,10 @@ mount(App);
 
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
-    let mut options = AppOptions::default();
-    options.size = (320, 240);
+    let options = AppOptions {
+        size: (320, 240),
+        ..AppOptions::default()
+    };
     let view = AppView::new(mtm, options);
     let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let log = events.clone();

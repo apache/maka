@@ -1924,7 +1924,7 @@ impl ModelShareService {
     async fn follow_consumer_source(self: Arc<Self>, source_id: String) {
         enum FollowStep {
             Run {
-                record: ModelShareSourceRecord,
+                record: Box<ModelShareSourceRecord>,
                 link: Arc<ConsumerLink>,
             },
             WaitWake,
@@ -2050,7 +2050,10 @@ impl ModelShareService {
                                         }
                                     };
                                     match dialed {
-                                        Ok(link) => FollowStep::Run { record, link },
+                                        Ok(link) => FollowStep::Run {
+                                            record: Box::new(record),
+                                            link,
+                                        },
                                         Err(error) => {
                                             log::debug!(
                                                 "Model share source {} dial failed: {}",
@@ -2110,7 +2113,7 @@ impl ModelShareService {
                         }
                     }
                 }
-                FollowStep::Run { record, link } => (record, link),
+                FollowStep::Run { record, link } => (*record, link),
             };
 
             let event_outcome = self
@@ -2986,7 +2989,7 @@ impl ModelShareNetwork for ModelShareService {
                     )
                     .await?;
                     let _ = send.finish();
-                    Ok(room_recv(&mut recv).await?)
+                    room_recv(&mut recv).await
                 }
                 .await;
                 match via_existing {

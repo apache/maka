@@ -730,14 +730,13 @@ fn tree_window_inner<'a>(
                         resolved_anchor = Some(selected.row.chunk.position.clone());
                     }
                 }
-                Position::Event { .. } => {
+                Position::Event { .. }
                     if !selected.row.visible
                         || source::resolve_superseded_anchor(tree, &selected, &mut cache, stop)
                             .await?
-                            .is_some()
-                    {
-                        reverse = true;
-                    }
+                            .is_some() =>
+                {
+                    reverse = true;
                 }
                 _ => {}
             }
@@ -857,6 +856,7 @@ fn tree_window_inner<'a>(
             }
             let mut selected = match entry {
                 source::WindowRow::Work(chunk) => {
+                    let chunk = *chunk;
                     if page_bytes(through, &chunks, &chunk, reverse)? > 60 * 1024 {
                         if chunks.is_empty() {
                             return Err("agent_history_metadata_exceeds_page".into());
@@ -870,6 +870,7 @@ fn tree_window_inner<'a>(
                     continue;
                 }
                 source::WindowRow::Selected(selected) => {
+                    let selected = *selected;
                     if selected.row.chunk.work.is_some() {
                         if page_bytes(through, &chunks, &selected.row.chunk, reverse)? > 60 * 1024 {
                             if chunks.is_empty() {

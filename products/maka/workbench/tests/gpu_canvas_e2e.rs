@@ -133,12 +133,11 @@ mount(() => GpuCanvas({{ commands: batch, style: {{ width: 128, height: 128 }} }
                 } => {
                     gpu_node = Some((id, source));
                 }
-                MountItem::ComponentProps { id, props } => {
-                    if gpu_node.as_ref().is_some_and(|(nid, _)| *nid == id) || gpu_node.is_none() {
-                        if props.iter().any(|(k, _)| k.as_ref() == "commands") {
-                            gpu_props = props;
-                        }
-                    }
+                MountItem::ComponentProps { id, props }
+                    if gpu_node.as_ref().is_none_or(|(nid, _)| *nid == id)
+                        && props.iter().any(|(k, _)| k.as_ref() == "commands") =>
+                {
+                    gpu_props = props;
                 }
                 _ => {}
             }
@@ -208,7 +207,7 @@ mount(() => GpuCanvas({{ commands: batch, style: {{ width: 128, height: 128 }} }
     let mut green_sprite_pixels = 0usize;
     let mut distinct_lit_colors = HashSet::new();
 
-    for px in pixels.chunks_exact(4) {
+    for px in pixels.as_chunks::<4>().0 {
         let rgb = (px[0], px[1], px[2]);
         let diff =
             rgb.0.abs_diff(bg.0) as u32 + rgb.1.abs_diff(bg.1) as u32 + rgb.2.abs_diff(bg.2) as u32;
