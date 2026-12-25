@@ -230,7 +230,7 @@ fn compile_ui(
     };
     let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: entry.clone(),
-        minify: false,
+        minify: true,
         split: false,
         ui_sets,
         asset_root_from: asset_root.map(Path::to_path_buf),

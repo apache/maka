@@ -20,7 +20,7 @@
 import { computed, keymap, mount, Scroll, signal, Text, View } from 'nsh';
 import { TextView } from 'nsh/base';
 import { markdownExtensions, SpecView } from '../../app/SpecView';
-import { splitSpecMarkdown } from '../../app/spec/session.ts';
+import { splitSpecMarkdown } from '../../app/spec/split.ts';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 const block1BaseLines = [

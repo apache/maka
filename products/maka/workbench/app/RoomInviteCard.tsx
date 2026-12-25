@@ -21,7 +21,7 @@ import { Text, View } from 'nsh';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { openRoomJoin } from './roomInviteNavigation';
-import type { SpecMarkdownSegment } from './spec/session';
+import type { SpecMarkdownSegment } from './spec/split';
 import { bodyTextStyle, Button, C, captionTextStyle, lineWidth, radius, stateLayer } from './ui';
 
 const uri = /maka:\/\/room-invite\/v1\?payload=[\w-]+/.source;
