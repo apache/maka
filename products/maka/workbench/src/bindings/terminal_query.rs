@@ -22,6 +22,8 @@
 use super::terminal_osc::is_allowed_osc8_uri;
 use maka_process::terminal::display::View;
 use nsh_core::prelude::*;
+use regex::Regex;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct GridPos {
@@ -75,12 +77,7 @@ impl GridSelection {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SearchMatch {
-    pub line: usize,
-    pub start_col: u16,
-    pub end_col: u16,
-}
+pub(super) type SearchMatch = std::ops::Range<GridPos>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
 pub(super) enum TerminalLinkKind {
@@ -127,6 +124,7 @@ fn read_line(view: View<'_>, line: usize) -> LineText {
     LineText { text, cells }
 }
 
+#[cfg(test)]
 fn byte_to_col(cells: &[CellEntry], byte: usize, is_end: bool) -> u16 {
     for cell in cells {
         if is_end {
@@ -271,80 +269,46 @@ fn search_lowercase(ch: char) -> std::char::ToLowercase {
 }
 
 pub(super) fn search_grid(view: View<'_>, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
-    if query.is_empty() {
-        return Vec::new();
-    }
     let needle = if case_sensitive {
         query.to_owned()
     } else {
         query.chars().flat_map(search_lowercase).collect()
     };
-    if needle.is_empty() {
+    let Some(first_char) = needle.chars().next() else {
         return Vec::new();
-    }
-    let line_count = view.line_count();
+    };
     let mut matches = Vec::new();
+    let mut text = String::new();
+    let mut cells = Vec::new();
+    let mut scratch = String::new();
+    let line_count = view.line_count();
     for line in 0..line_count {
-        let lt = read_line(view, line);
-        if lt.text.trim().is_empty() {
+        view.visit_line_cells(line, &mut scratch, |col, width, grapheme, _| {
+            if case_sensitive {
+                text.push_str(grapheme);
+            } else {
+                text.extend(grapheme.chars().flat_map(search_lowercase));
+            }
+            cells.push((text.len(), GridPos { line, col }, width));
+        });
+        if line + 1 < line_count && view.line_wrapped(line) {
             continue;
         }
-        if case_sensitive {
-            let mut from = 0usize;
-            while let Some(pos) = lt.text[from..].find(&needle) {
-                let start_b = from + pos;
-                let end_b = start_b + needle.len();
-                let sc = byte_to_col(&lt.cells, start_b, false);
-                let ec = byte_to_col(&lt.cells, end_b, true);
-                if ec > sc {
-                    matches.push(SearchMatch {
-                        line,
-                        start_col: sc,
-                        end_col: ec,
-                    });
-                }
-                from = start_b + lt.text[start_b..].chars().next().map_or(1, char::len_utf8);
-                if from >= lt.text.len() {
-                    break;
-                }
-            }
-        } else {
-            let mut lowered = String::with_capacity(lt.text.len());
-            let mut lower_cells: Vec<CellEntry> = Vec::with_capacity(lt.cells.len());
-            for c in &lt.cells {
-                let b0 = lowered.len();
-                for ch in lt.text[c.byte_start..c.byte_end].chars() {
-                    for lc in search_lowercase(ch) {
-                        lowered.push(lc);
-                    }
-                }
-                let b1 = lowered.len();
-                lower_cells.push(CellEntry {
-                    col: c.col,
-                    width: c.width,
-                    byte_start: b0,
-                    byte_end: b1,
-                });
-            }
-            let mut from = 0usize;
-            while let Some(pos) = lowered[from..].find(&needle) {
-                let start_b = from + pos;
-                let end_b = start_b + needle.len();
-                let sc = byte_to_col(&lower_cells, start_b, false);
-                let ec = byte_to_col(&lower_cells, end_b, true);
-                if ec > sc {
-                    matches.push(SearchMatch {
-                        line,
-                        start_col: sc,
-                        end_col: ec,
-                    });
-                }
-                from = start_b + lowered[start_b..].chars().next().map_or(1, char::len_utf8);
-                if from >= lowered.len() {
-                    break;
-                }
+        if !text.trim().is_empty() {
+            let mut from = 0;
+            while let Some(pos) = text[from..].find(&needle) {
+                let start = from + pos;
+                let end = start + needle.len();
+                let first = cells.partition_point(|&(byte_end, ..)| byte_end <= start);
+                let last = cells.partition_point(|&(byte_end, ..)| byte_end < end);
+                let (_, mut limit, width) = cells[last];
+                limit.col += width;
+                matches.push(cells[first].1..limit);
+                from = start + first_char.len_utf8();
             }
         }
+        text.clear();
+        cells.clear();
     }
     matches
 }
@@ -364,25 +328,7 @@ pub(super) fn link_at(view: View<'_>, line: usize, col: u16) -> Option<TerminalL
         logical_end.line,
         is_allowed_osc8_uri,
     ) {
-        if uri.to_ascii_lowercase().starts_with("file://")
-            && let Some(path) = file_uri_to_path(&uri)
-        {
-            let (clean, l_num, c_num) = split_path_location(&path);
-            return Some(TerminalLink {
-                kind: TerminalLinkKind::File,
-                target: clean.to_owned(),
-                line: l_num,
-                column: c_num,
-                spans,
-            });
-        }
-        return Some(TerminalLink {
-            kind: TerminalLinkKind::Url,
-            target: uri,
-            line: None,
-            column: None,
-            spans,
-        });
+        return Some(uri_link(uri, spans));
     }
 
     let mut joined = String::new();
@@ -406,42 +352,31 @@ pub(super) fn link_at(view: View<'_>, line: usize, col: u16) -> Option<TerminalL
     if let Some((start_b, end_b, url)) = find_url(&joined, at) {
         let spans = spans_for_bytes(&row_map, start_b, end_b);
         if !spans.is_empty() {
-            if url.to_ascii_lowercase().starts_with("file://")
-                && let Some(path) = file_uri_to_path(&url)
-            {
-                let (clean, l, c) = split_path_location(&path);
-                return Some(TerminalLink {
-                    kind: TerminalLinkKind::File,
-                    target: clean.to_owned(),
-                    line: l,
-                    column: c,
-                    spans,
-                });
-            }
-            return Some(TerminalLink {
-                kind: TerminalLinkKind::Url,
-                target: url,
-                line: None,
-                column: None,
-                spans,
-            });
+            return Some(uri_link(url, spans));
         }
     }
 
-    if let Some((start_b, end_b, path, l, c)) = find_file_path(&joined, at) {
-        let spans = spans_for_bytes(&row_map, start_b, end_b);
-        if !spans.is_empty() {
-            return Some(TerminalLink {
-                kind: TerminalLinkKind::File,
-                target: path,
-                line: l,
-                column: c,
-                spans,
-            });
-        }
-    }
+    let (start, target) = find_file_path(&joined, at)?;
+    let spans = spans_for_bytes(&row_map, start, start + target.len);
+    (!spans.is_empty()).then(|| target.into_link(spans))
+}
 
-    None
+fn uri_link(uri: String, spans: Vec<(usize, u16, u16)>) -> TerminalLink {
+    if uri
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"file://"))
+        && let Some(path) = file_uri_to_path(&uri)
+    {
+        return parse_file_target(&path, PathSyntax::Literal).into_link(spans);
+    }
+    TerminalLink {
+        kind: TerminalLinkKind::Url,
+        target: uri,
+        line: None,
+        column: None,
+        spans,
+    }
 }
 
 fn spans_for_bytes(
@@ -468,6 +403,10 @@ fn spans_for_bytes(
 
 fn is_cjk(c: char) -> bool {
     matches!(c, '\u{3000}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
+}
+
+fn is_cjk_path_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '\u{3099}' | '\u{309a}')
 }
 
 fn trim_url_punctuation(url: &str) -> &str {
@@ -515,7 +454,7 @@ fn find_url(text: &str, at: usize) -> Option<(usize, usize, String)> {
                                 | '\u{2018}'
                                 | '\u{2019}'
                         )
-                        || is_cjk(c)
+                        || (is_cjk(c) && (scheme != "file://" || !is_cjk_path_char(c)))
                 })
                 .map_or(text.len(), |e| start + e);
             let url = trim_url_punctuation(&text[start..end]);
@@ -611,7 +550,7 @@ fn file_delimiter(text: &str, idx: usize, c: char) -> bool {
         ',' => !is_paren_location_comma(text, idx),
         '[' | ']' => !is_path_bracket(text, idx),
         '"' | '\'' | '`' | '<' | '>' | '{' | '}' | '|' | ';' | '*' | '?' => true,
-        _ => c.is_whitespace() || (is_cjk(c) && !c.is_alphanumeric()),
+        _ => c.is_whitespace() || (is_cjk(c) && !is_cjk_path_char(c)),
     }
 }
 
@@ -641,79 +580,166 @@ fn unquoted_file_range(text: &str, at: usize) -> (usize, usize) {
     }
     while let Some(last) = raw.chars().next_back() {
         if matches!(last, '.' | ':' | '!' | '?') {
-            end -= last.len_utf8();
             raw = &raw[..raw.len() - last.len_utf8()];
         } else if last == ')' && !raw.contains('(') {
-            end -= 1;
             raw = &raw[..raw.len() - 1];
         } else {
             break;
         }
     }
-    (start, end)
+    (start, start + raw.len())
 }
 
-fn find_file_path(
-    text: &str,
-    at: usize,
-) -> Option<(usize, usize, String, Option<u32>, Option<u32>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathSyntax {
+    Literal,
+    Terminal,
+}
+
+struct FileTarget<'a> {
+    path: &'a str,
+    location: Option<(u32, Option<u32>)>,
+    len: usize,
+}
+
+impl FileTarget<'_> {
+    fn into_link(self, spans: Vec<(usize, u16, u16)>) -> TerminalLink {
+        TerminalLink {
+            kind: TerminalLinkKind::File,
+            target: self.path.to_owned(),
+            line: self.location.map(|(line, _)| line),
+            column: self.location.and_then(|(_, column)| column),
+            spans,
+        }
+    }
+}
+
+fn location_number(field: &str) -> Option<u32> {
+    if !field.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok().filter(|&n| n > 0)
+}
+
+fn timestamp_in_path(raw: &str, clock: regex::Match<'_>) -> bool {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"[0-9]{4}[-._]?(?:0[1-9]|1[0-2])[-._]?(?:0[1-9]|[12][0-9]|3[01])[Tt_.-]$")
+            .expect("valid date regex")
+    });
+    let before = &raw[..clock.start()];
+    if DATE.is_match(before) {
+        return true;
+    }
+    if !before.is_empty() && !before.ends_with(['/', '\\', '_', '-']) {
+        return false;
+    }
+    let mut fields = raw[clock.end()..].split(':');
+    let suffix = fields.next().unwrap_or_default();
+    if fields
+        .next()
+        .is_some_and(|line| location_number(line).is_none())
+    {
+        return false;
+    }
+    if suffix.is_empty() {
+        return clock.as_str().contains(['+', '-']);
+    }
+    let Some(extension) = suffix.strip_prefix('.') else {
+        return false;
+    };
+    extension.bytes().any(|b| b.is_ascii_alphabetic())
+        && extension
+            .split(['.', '_', '-'])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn location_colons(raw: &str) -> impl Iterator<Item = usize> + '_ {
+    static CLOCK_OR_COLON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)
+            (?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]
+            (?:[Zz]|(?:\.[0-9]+)?[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?
+            | :",
+        )
+        .expect("valid clock regex")
+    });
+    CLOCK_OR_COLON
+        .find_iter(raw)
+        .filter(move |m| m.as_str() == ":" || !timestamp_in_path(raw, *m))
+        .flat_map(|m| {
+            m.as_str()
+                .match_indices(':')
+                .map(move |(i, _)| m.start() + i)
+        })
+}
+
+fn paren_location(raw: &str) -> Option<FileTarget<'_>> {
+    let (path, location) = raw.strip_suffix(')')?.rsplit_once('(')?;
+    if path.is_empty() {
+        return None;
+    }
+    let (line, column) = match location.split_once(',') {
+        Some((line, col)) => (line, Some(location_number(col)?)),
+        None => (location, None),
+    };
+    Some(FileTarget {
+        path,
+        location: Some((location_number(line)?, column)),
+        len: raw.len(),
+    })
+}
+
+fn parse_file_target(raw: &str, syntax: PathSyntax) -> FileTarget<'_> {
+    let target = paren_location(raw).unwrap_or(FileTarget {
+        path: raw,
+        location: None,
+        len: raw.len(),
+    });
+    if !target.path.contains(':') {
+        return target;
+    }
+    for i in location_colons(target.path) {
+        let mut fields = raw[i + 1..].split(':');
+        let first = fields.next().unwrap_or_default();
+        let Some(line) = location_number(first) else {
+            continue;
+        };
+        let mut len = i + 1 + first.len();
+        let column = fields.next().and_then(|field| {
+            let col = location_number(field)?;
+            len += 1 + field.len();
+            Some(col)
+        });
+        if i > 0 && (len == raw.len() || syntax == PathSyntax::Terminal) {
+            return FileTarget {
+                path: &raw[..i],
+                location: Some((line, column)),
+                len,
+            };
+        }
+    }
+    target
+}
+
+fn find_file_path(text: &str, at: usize) -> Option<(usize, FileTarget<'_>)> {
     if at >= text.len() {
         return None;
     }
-    let parse = |(start, end): (usize, usize), quoted: bool| {
-        let raw = &text[start..end];
-        if !(start..end).contains(&at) || raw.contains("://") {
+    let parse = |(start, end): (usize, usize), syntax| {
+        let target = parse_file_target(&text[start..end], syntax);
+        let end = start + target.len;
+        if !(start..end).contains(&at)
+            || target.path.contains("://")
+            || !looks_like_file_path(target.path)
+            || (syntax == PathSyntax::Literal && !looks_like_quoted_path(target.path))
+        {
             return None;
         }
-        let (path, line, col) = split_path_location(raw);
-        if !looks_like_file_path(path) || (quoted && !looks_like_quoted_path(path)) {
-            return None;
-        }
-        Some((start, end, path.to_owned(), line, col))
+        Some((start, target))
     };
     quoted_file_range(text, at)
-        .and_then(|range| parse(range, true))
-        .or_else(|| parse(unquoted_file_range(text, at), false))
-}
-
-fn split_path_location(raw: &str) -> (&str, Option<u32>, Option<u32>) {
-    if let Some(stripped) = raw.strip_suffix(')')
-        && let Some((prefix, inside)) = stripped.rsplit_once('(')
-        && !prefix.is_empty()
-    {
-        if let Some((l, c)) = inside.split_once(',')
-            && let (Ok(ln), Ok(cn)) = (l.parse::<u32>(), c.parse::<u32>())
-            && ln > 0
-            && cn > 0
-        {
-            return (prefix, Some(ln), Some(cn));
-        }
-        if let Ok(ln) = inside.parse::<u32>()
-            && ln > 0
-        {
-            return (prefix, Some(ln), None);
-        }
-    }
-    let mut parts = raw.rsplitn(3, ':');
-    if let Some(last) = parts.next()
-        && let Ok(last_num) = last.parse::<u32>()
-        && last_num > 0
-        && let Some(mid) = parts.next()
-    {
-        if let Ok(mid_num) = mid.parse::<u32>()
-            && mid_num > 0
-            && let Some(prefix) = parts.next()
-            && !prefix.is_empty()
-        {
-            return (prefix, Some(mid_num), Some(last_num));
-        }
-        let prefix_len = raw.len() - last.len() - 1;
-        let prefix = &raw[..prefix_len];
-        if !prefix.is_empty() {
-            return (prefix, Some(last_num), None);
-        }
-    }
-    (raw, None, None)
+        .and_then(|range| parse(range, PathSyntax::Literal))
+        .or_else(|| parse(unquoted_file_range(text, at), PathSyntax::Terminal))
 }
 
 fn has_file_extension(path: &str) -> bool {
@@ -776,34 +802,36 @@ mod tests {
     }
 
     #[test]
+    fn search_crosses_soft_wraps_but_not_hard_line_breaks() {
+        let wrapped = screen_with("ABC123", 3, 2);
+        let hard_break = screen_with("ABC\r\n123", 3, 2);
+
+        assert_eq!(search_grid(View::Live(&wrapped), "abc1", false).len(), 1);
+        assert!(search_grid(View::Live(&hard_break), "abc1", false).is_empty());
+    }
+
+    #[test]
     fn search_handles_ascii_and_cjk_columns() {
         let s = screen_with("hello 世界 cargo test\r\nCargo.toml", 40, 4);
         let matches = search_grid(View::Live(&s), "cargo", false);
         assert_eq!(matches.len(), 2);
         assert_eq!(
             matches[0],
-            SearchMatch {
-                line: 0,
-                start_col: 11,
-                end_col: 16
-            }
+            GridPos { line: 0, col: 11 }..GridPos { line: 0, col: 16 }
         );
         assert_eq!(
             matches[1],
-            SearchMatch {
-                line: 1,
-                start_col: 0,
-                end_col: 5
-            }
+            GridPos { line: 1, col: 0 }..GridPos { line: 1, col: 5 }
         );
     }
     #[test]
     fn case_insensitive_search_finds_copied_greek_capitals() {
         let s = screen_with("ΟΣ 世界 ος\r\nCARGO", 40, 4);
-        let at = |line, start_col, end_col| SearchMatch {
-            line,
-            start_col,
-            end_col,
+        let at = |line, start_col, end_col| {
+            GridPos {
+                line,
+                col: start_col,
+            }..GridPos { line, col: end_col }
         };
         let greek = vec![at(0, 0, 2), at(0, 8, 10)];
         assert_eq!(search_grid(View::Live(&s), "ΟΣ", false), greek);
@@ -957,7 +985,89 @@ mod tests {
 
     #[test]
     fn file_links_keep_the_same_path_and_location_across_every_cell() {
+        let (file_uri, local_path) = if cfg!(windows) {
+            ("file:///C:/项目/main.rs", r"C:\项目\main.rs")
+        } else {
+            ("file:///tmp/项目/main.rs", "/tmp/项目/main.rs")
+        };
+        let timestamp_cases = [
+            "logs/report-2026-12-24T06:30:00.json",
+            "logs/2026.12.24T06:30:00.json",
+            "logs/2026.12.24T06:30:00+08:00.json",
+            "logs/2026-12-24T06:30:45.123-03:30",
+            "logs/report_06:30:45.txt",
+            "logs/report_06:30:45+08:00",
+            "logs/report_06:30:45-07:45",
+            "logs/report_06:30:45.123-03:30",
+            "logs/report_06:30:45.123+08:00.log",
+        ]
+        .into_iter()
+        .flat_map(|path| {
+            [
+                ("", path, "", ""),
+                ("", path, ":17", ""),
+                ("", path, ":12:3", ""),
+                ("", path, "(12,3)", ""),
+                ("", path, ":12", ":matched"),
+                ("", path, ":17", ":matched text"),
+                ("", path, ":17:1", ":marker"),
+                ("", path, ":12:3", ":matched text"),
+            ]
+        });
+        let (kana_uri, kana_path) = if cfg!(windows) {
+            (
+                "file:///C:/カ\u{3099}イト\u{3099}.md",
+                "C:\\カ\u{3099}イト\u{3099}.md",
+            )
+        } else {
+            (
+                "file:///tmp/カ\u{3099}イト\u{3099}.md",
+                "/tmp/カ\u{3099}イト\u{3099}.md",
+            )
+        };
         for (prefix, path, location, suffix) in [
+            ("", file_uri, ":12:3", "。"),
+            ("", kana_uri, ":12:3", "。"),
+            ("", "src/ハ\u{309a}ス.md", ":12", "。"),
+            ("", "src/main.rs", ":12", ":fn main() {"),
+            ("", "src/main.rs", ":12", ":other.rs:17"),
+            ("", "src/main.rs", ":12:3", ":2026.json:17"),
+            ("", "logs/session.log1", ":17", ":2026.json:25"),
+            ("", "logs/session.log1", ":17:1", ":2026.json:25"),
+            ("", "logs/session.out12", ":17", ":30.json:25"),
+            ("", "logs/session.log.12", ":17", ":30.json:25"),
+            ("", "src/main.rs", ":17", ":+1:change"),
+            ("", "logs/2026.12.24T06:30:00.log1", ":17", ":2026.json:25"),
+            ("", "logs/2026.12.24T06:30:45/Makefile", ":17", ":target"),
+            ("", "logs/2026.12.24T06:30:45", "", ""),
+            ("", "logs/2026.12.24T06:30:45", ":17", ":2026.json:25"),
+            ("", "logs/report_06:30:45.log.1", "", ""),
+            ("", "logs/report_06:30:45.log.1.gz", ":12:3", ":matched"),
+            ("", "logs/file_02", ":12:33", ""),
+            ("", "logs/file_02", ":12:33", ":marker"),
+            ("", "logs/file_02", ":12", ":33Z"),
+            ("", "logs/file-02", ":12", ":33/config"),
+            ("", r"C:\logs\file-02", ":12", r":33\config"),
+            ("", "logs/file_02", ":12", ":33+1"),
+            ("", "logs/file_02", ":12", ":33+24:00"),
+            ("", "logs/file_02", ":12", ":33+08:60"),
+            ("", "logs/file_02", ":12", ":33+08:00/config"),
+            ("", "logs/file_02", ":12", ":33-03:30:error"),
+            ("", "logs/file-02", ":12", ":33-text"),
+            ("", "logs/file_02", ":12", ":33.14"),
+            ("", "logs/file_02", ":12", ":33.json/config"),
+            ("", "logs/file_02", ":12", ":33.json:error"),
+            ("", "logs/build-12345678-02", ":12", ":33Z"),
+            ("", "logs/build-20261239-02", ":12", ":33Z"),
+            ("", "logs/report_06:30:45.7z", ":12", ":matched"),
+            ("", "logs/file_02", ":12:3", ":33Z"),
+            ("", "logs/undated_02", ":12:1", ":33.json"),
+            ("", "logs/file_02", ":12:3", ":matched"),
+            ("", "src/Makefile", ":12", ":target"),
+            ("", "src/Makefile", ":12:3", ":other.rs:17"),
+            ("", "src/main.rs", ":12", ": fn main() {"),
+            ("", r"C:\src\main.ts", ":12:3", ":const value = 1;"),
+            ("", "src/name:part.rs", ":12:3", ""),
             ("错误：", r"C:\src\中文\main.ts", ":12:3", "。"),
             ("", r"C:\src\demo\报告.txt", ":12:3", ""),
             ("", r"C:\src\[id]\main.ts", ":12:3", ""),
@@ -989,7 +1099,10 @@ mod tests {
             ("\"don't\" '", r"C:\my dir\a.ts", "", "'"),
             ("[", "[id]/page.ts", ":12:3", "]"),
             ("[", "[[...slug]]/page.ts", ":12:3", "]"),
-        ] {
+        ]
+        .into_iter()
+        .chain(timestamp_cases)
+        {
             let text = format!("{prefix}{path}{location}{suffix}");
             let screen = screen_with(&text, 80, 2);
             let line = read_line(View::Live(&screen), 0);
@@ -1010,15 +1123,28 @@ mod tests {
                 link_at(View::Live(&screen), 0, end).is_none(),
                 "after {text}"
             );
-            let expected = if location.is_empty() {
-                (None, None)
+            let expected = match location {
+                "" => (None, None),
+                ":12" => (Some(12), None),
+                ":12:1" => (Some(12), Some(1)),
+                ":12:33" => (Some(12), Some(33)),
+                ":17" => (Some(17), None),
+                ":17:1" => (Some(17), Some(1)),
+                ":12:3" | "(12,3)" => (Some(12), Some(3)),
+                _ => panic!("unexpected test location: {location}"),
+            };
+            let target = if path == file_uri {
+                local_path
+            } else if path == kana_uri {
+                kana_path
             } else {
-                (Some(12), Some(3))
+                path
             };
             for col in start..end {
                 let hit = link_at(View::Live(&screen), 0, col)
                     .unwrap_or_else(|| panic!("missing link at {col} in {text}"));
-                assert_eq!(hit.target, path, "column {col} in {text}");
+                assert_eq!(hit.kind, TerminalLinkKind::File);
+                assert_eq!(hit.target, target, "column {col} in {text}");
                 assert_eq!((hit.line, hit.column), expected, "column {col} in {text}");
                 assert_eq!(hit.spans, [(0, start, end)]);
             }

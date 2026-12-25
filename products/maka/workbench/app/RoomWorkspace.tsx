@@ -92,6 +92,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   isTouchIdiom,
+  layered,
   lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
@@ -101,7 +102,9 @@ import {
   radius,
   SearchClearButton,
   sectionHeaderTextStyle,
-  selectedRowStyle,
+  sidebarLabelStyle,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
   SubtleNumber,
   textTooltip,
@@ -110,9 +113,15 @@ import {
   fontSizes,
 } from './ui';
 import { CONTROL_RADIUS } from './sideCardLayout';
-import { PANEL_INSET, sidebarRowHeight, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import {
+  PANEL_INSET,
+  sidebarIconSize,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  windowDrag,
+} from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
-import { ContextMenu, Input, inlineSidebarTitle } from './Workbench';
+import { ContextMenu, Input, inlineSidebarTitle, sidebarTopInset } from './Workbench';
 import { ModalDialog, DialogHeader, DialogFooter, hasOpenModalSurface } from './ModalDialog';
 import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
@@ -829,7 +838,8 @@ export function createRoomWorkspace(options: {
             minHeight: 0,
             backgroundColor: C.chrome,
             padding: platform.idiom === 'terminal' ? 12 : 16,
-            paddingTop: inlineSidebarTitle() ? 0 : platform.idiom === 'terminal' ? 12 : PANEL_INSET,
+            paddingTop: sidebarTopInset(),
+            paddingBottom: platform.idiom === 'terminal' ? 12 : PANEL_INSET,
             gap: 8,
           }}
         >
@@ -863,7 +873,7 @@ export function createRoomWorkspace(options: {
                     }),
               }}
             >
-              <Icon name="search" size={18} color={C.muted} />
+              <Icon name="search" size={sidebarIconSize()} color={C.muted} />
               <Input
                 ref={(node) => {
                   searchInput = node;
@@ -908,7 +918,7 @@ export function createRoomWorkspace(options: {
                   }}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Icon name="plus" size={15} color={C.secondary} />
+                  <Icon name="plus" size={sidebarIconSize()} color={C.secondary} />
                 </Button>
               }
             >
@@ -937,8 +947,8 @@ export function createRoomWorkspace(options: {
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="back" color={C.secondary} />
-              <Text style={{ color: C.secondary, fontSize: fontSizes.body }}>
+              <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+              <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
                 {tr('Back to active rooms')}
               </Text>
             </Button>
@@ -1013,16 +1023,23 @@ export function createRoomWorkspace(options: {
                               : sidebarRowHeight(),
                             borderRadius: radius(CONTROL_RADIUS),
                             backgroundColor: 'transparent',
-                            ...(isActive() ? selectedRowStyle() : {}),
+                            ...(isActive() ? sidebarSelectedRowStyle() : {}),
                           }}
                           hoverStyle={{
                             backgroundColor: isActive()
                               ? platform.idiom === 'terminal'
                                 ? C.raised
-                                : stateLayer('selected')
+                                : sidebarSelectedUsesSheet()
+                                  ? layered(C.sheet, 'hover')
+                                  : stateLayer('selected')
                               : stateLayer('quiet'),
                           }}
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          activeStyle={{
+                            backgroundColor:
+                              isActive() && sidebarSelectedUsesSheet()
+                                ? layered(C.sheet, 'press')
+                                : stateLayer('press'),
+                          }}
                           focusStyle={quietFocusStyle()}
                         >
                           <View
@@ -1053,7 +1070,7 @@ export function createRoomWorkspace(options: {
                             <Text
                               style={[
                                 {
-                                  fontSize: fontSizes.secondary,
+                                  ...sidebarLabelStyle,
                                   fontWeight: isActive() ? fontWeights.medium : fontWeights.regular,
                                   color: isActive() ? C.text : C.secondary,
                                 },
@@ -1190,20 +1207,21 @@ export function createRoomWorkspace(options: {
               style={{
                 ...controlStyle(),
                 minHeight: sidebarRowHeight(),
+                height: sidebarRowHeight(),
+                paddingVertical: 0,
                 flex: 1,
                 flexDirection: 'row',
                 justifyContent: 'flex-start',
                 alignItems: 'center',
                 gap: 8,
                 paddingHorizontal: 8,
+                borderRadius: radius(CONTROL_RADIUS),
               }}
               surface="subtle"
               focusStyle={quietFocusStyle()}
             >
-              <Icon name="settings" size={18} color={C.muted} />
-              <Text style={{ fontSize: fontSizes.secondary, color: C.secondary }}>
-                {tr('Settings')}
-              </Text>
+              <Icon name="settings" size={sidebarIconSize()} color={C.muted} />
+              <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>{tr('Settings')}</Text>
             </Button>
             <If when={roomFilter() === 'all'}>
               <Button
@@ -1222,7 +1240,7 @@ export function createRoomWorkspace(options: {
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="archive" size={18} color={C.muted} />
+                <Icon name="archive" size={sidebarIconSize()} color={C.muted} />
               </Button>
             </If>
             <SidebarUpdateButton />

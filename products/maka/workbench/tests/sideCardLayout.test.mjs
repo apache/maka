@@ -208,7 +208,9 @@ test('messageSelection.holdForMenu preserves pageBounds for context-menu askBesi
   drainCleanups();
 });
 
-const { createSidebarPreference } = await import('../app/sidebarPreferences.ts');
+const { createSidebarPreference, createStagePreference } = await import(
+  '../app/sidebarPreferences.ts'
+);
 
 test('a rejected preference read finishes startup without leaking the previous account', async (t) => {
   const log = t.mock.method(console, 'error', () => {});
@@ -267,6 +269,30 @@ test('an older account read cannot replace a newer one, even when switching back
   slow.resolve(null);
   await original;
   assert.equal(menu.expanded(), false);
+});
+
+test('a Stage width drag and a later close survive reload independently per account', async () => {
+  const values = new Map();
+  const storage = {
+    async getItem(key) {
+      return values.get(key) ?? null;
+    },
+    async setItem(key, value) {
+      values.set(key, value);
+    },
+  };
+  const first = createStagePreference(storage);
+  await first.load('alice');
+  await first.set({ open: true });
+  await first.set({ width: 418 });
+  const fresh = createStagePreference(storage);
+  await fresh.load('alice');
+  assert.deepEqual(fresh.value(), { open: true, width: 418 });
+  await fresh.set({ open: false });
+  await fresh.load('bob');
+  assert.deepEqual(fresh.value(), { open: false, width: 496 });
+  await first.load('alice');
+  assert.deepEqual(first.value(), { open: false, width: 418 });
 });
 
 test('at 1024 either panel can open first and Stage stays docked when both are open', () => {

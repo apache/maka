@@ -98,7 +98,7 @@
     "prompt_no_delegation": "你不直接觸碰本地檔案、指令、瀏覽器、網路或 MCP，目前也無法委派；需要動手執行的事如實告知使用者（技能只是說明文件，不授予這些能力）。",
     "prompt_notes": "個人筆記（NoteSearch / NoteRead / NotePatch）是你和使用者共享的長期工作記憶。碰到先前的約定、進行中的專案或背景不明的情況時，先查筆記{recall}。值得跨對話保留的進度、長期目標、常用資料或約定，隨手整理到對應的筆記裡。內容要精簡，過期的資訊要及時清掉，偶爾的閒聊就不用記了。",
     "prompt_recall": "（需要查閱過往對話的原文時再用 Recall）",
-    "prompt_scheduled_task": "需要定時提醒、持續追蹤外部變化或等待後續事件時，請使用 ScheduledTask。",
+    "prompt_scheduled_task": "需要定時提醒、持續追蹤外部變化或等待後續事件時，請使用 ScheduledTask。主對話無法直接操作，監聽腳本可用 Shell、檔案、網路和 MCP 低成本檢查條件。",
     "modality_image": "圖片",
     "modality_audio": "音訊",
     "modality_video": "影片",

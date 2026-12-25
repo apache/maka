@@ -2308,6 +2308,8 @@ export interface ActionEvent {
 }
 
 export interface KeyBindingOptions {
+  /** Localized shortcut menu title for Command character bindings on iPad. */
+  title?: string;
   /** When the binding fires while a text input (or a web view) has the
    * keyboard focus. By default it does unless the input uses the keystroke
    * itself: keys that type, move the caret or delete, and select all, cut,

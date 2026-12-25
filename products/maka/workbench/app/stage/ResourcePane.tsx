@@ -56,7 +56,7 @@ import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
-import { tr } from '../locale';
+import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
 import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
 import { basenameLabel } from '../reviewState';
@@ -158,15 +158,12 @@ export function ResourcePane(props: {
 
   const showTerminals = (kind: 'terminals' | 'agent-terminals') =>
     inputAction(resources.inventory, {
-      sessionId: closeTarget.sessionId,
+      sessionId,
       kind,
     });
 
   const tabs = resources.tabs;
-  const closeTarget = {
-    sessionId,
-    instance: resources.instance(),
-  };
+  const closeTarget = () => ({ sessionId, instance: resources.instance() });
   const symbolBatch = () =>
     sessionId !== null ? resources.reviewStore.symbolBatch(sessionId) : null;
 
@@ -176,7 +173,7 @@ export function ResourcePane(props: {
     resources.setFocused(false);
   });
   effect(() => {
-    if (!focused() || hasOpenModalSurface()) return;
+    if (!focused() || !resources.shown() || hasOpenModalSurface()) return;
     cleanup(
       keymap.bind(
         'escape',
@@ -189,7 +186,7 @@ export function ResourcePane(props: {
             resources.setFullscreen(false);
             return;
           }
-          resources.close(closeTarget);
+          resources.close(closeTarget());
         },
         { when: 'notEditing' },
       ),
@@ -218,13 +215,13 @@ export function ResourcePane(props: {
       return;
     // Keep default `overFocused: false` so a focused Terminal on Windows/Linux retains `Ctrl+W`
     // via its own `for_focus` binding instead of closing the tab.
-    return keymap.bind('mod+w', () => resources.closeActive(closeTarget), { when: 'always' });
+    return keymap.bind('mod+w', () => resources.closeActive(closeTarget()), { when: 'always' });
   });
 
   effect(() => {
     if (resources.focusRequest() && firstControl) {
       resources.focusHandled();
-      if (props.docked) firstControl.focus();
+      if (props.docked || platform.idiom !== 'terminal') firstControl.focus();
     }
   });
 
@@ -571,7 +568,8 @@ export function ResourcePane(props: {
                                     firstControl = node;
                                     if (resources.focusRequest()) {
                                       resources.focusHandled();
-                                      if (props.docked) node.focus();
+                                      if (props.docked || platform.idiom !== 'terminal')
+                                        node.focus();
                                     }
                                   }
                                 : undefined
@@ -738,7 +736,8 @@ export function ResourcePane(props: {
                                     firstControl = node;
                                     if (resources.focusRequest()) {
                                       resources.focusHandled();
-                                      if (props.docked) node.focus();
+                                      if (props.docked || platform.idiom !== 'terminal')
+                                        node.focus();
                                     }
                                   }
                                 : undefined
@@ -892,7 +891,7 @@ export function ResourcePane(props: {
               </If>
               <Button
                 accessibilityLabel={tr('Close workspace preview')}
-                onPress={inputAction(resources.close, closeTarget)}
+                onPress={inputAction(resources.close, closeTarget())}
                 tooltip={textTooltip(() => tr('Close workspace preview · Esc'), 'bottom')}
                 style={{
                   width: 28,
@@ -906,7 +905,9 @@ export function ResourcePane(props: {
                 focusStyle={quietFocusStyle()}
               >
                 <Icon
-                  name={props.docked ? 'panelRightClose' : 'close'}
+                  name={
+                    props.docked ? (isRtlLayout() ? 'sidebarCollapse' : 'panelRightClose') : 'close'
+                  }
                   size={props.docked ? 15 : 14}
                   color={C.secondary}
                 />

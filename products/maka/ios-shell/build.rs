@@ -22,8 +22,11 @@ fn main() {
     let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         compile_shortcuts(&output, &crate_dir.join("src/MakaShortcuts.swift"));
+        println!("cargo:rerun-if-changed=src/attachments/drag.m");
         let source = "src/attachments/document_scan.m";
         println!("cargo:rerun-if-changed=src/refresh.m");
+        println!("cargo:rerun-if-changed=src/rotors.m");
+        println!("cargo:rerun-if-changed=src/paste.m");
         println!("cargo:rerun-if-changed=src/symbols.m");
         println!("cargo:rustc-link-lib=framework=Symbols");
         println!("cargo:rerun-if-changed=src/catalog_search.m");
@@ -33,8 +36,11 @@ fn main() {
         println!("cargo:rerun-if-changed=src/live_activity.m");
         cc::Build::new()
             .object(live_text())
+            .file("src/attachments/drag.m")
             .file(source)
             .file("src/refresh.m")
+            .file("src/rotors.m")
+            .file("src/paste.m")
             .file("src/symbols.m")
             .file("src/catalog_search.m")
             .file("src/live_activity.m")

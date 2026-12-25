@@ -447,6 +447,10 @@ export function createHost(application: UiHost) {
     systemPermissionAction: (sessionId: string, requestId: string, action: string) =>
       nativeHost.systemPermissionAction(sessionId, requestId, action),
     stageIntake: (input: ComposerIntake) => nativeHost.stageIntake(input),
+    pickStagedAttachments: () =>
+      typeof nativeHost.pickStagedAttachments === 'function'
+        ? nativeHost.pickStagedAttachments()
+        : Promise.resolve({ kind: 'unsupported' as const }),
     recentWorkspaces: () => nativeHost.recentWorkspaces(),
     setRecentWorkspace: (path: string) => nativeHost.setRecentWorkspace(path),
     recentModel: () => nativeHost.recentModel() as Promise<RecentModel | null>,

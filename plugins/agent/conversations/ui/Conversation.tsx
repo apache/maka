@@ -4663,7 +4663,9 @@ export function Conversation(props: ConversationProps) {
     }
     if (modelRead?.route === route) return modelRead.task;
     const generation = ++modelGeneration;
-    modelProjection.set({ route, details: { kind: 'loading' } });
+    if (modelDetails().kind !== 'ready') {
+      modelProjection.set({ route, details: { kind: 'loading' } });
+    }
     const current = () => alive && generation === modelGeneration && modelRoute() === route;
     const task = Promise.resolve().then(async () => {
       try {
@@ -8822,7 +8824,7 @@ export function Conversation(props: ConversationProps) {
                     )
                   : undefined
               }
-              finalActions={(row, ownerKey, menu, selection, exporter) => (
+              finalActions={(row, ownerKey, menu, selection, exporter, trailingIcons) => (
                 <FinalActions
                   compact={props.compact}
                   exporter={exporter}
@@ -8837,6 +8839,7 @@ export function Conversation(props: ConversationProps) {
                   quote={quoteDraft}
                   comment={commentDraft}
                   side={sideActions}
+                  trailingIcons={trailingIcons}
                   extra={
                     platform.idiom !== 'terminal' && props.regenerate ? (
                       <RegenerateInFork

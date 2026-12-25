@@ -987,6 +987,21 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         denied.read::<Response>().await.unwrap(),
         Response::HostUpdate(Err(_))
     ));
+    let mut bridge = Client::connect_on(local_open.clone(), Some(epoch), None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        bridge.host_control(Request::CanManageHost).await.unwrap(),
+        Response::CanManageHost(true)
+    ));
+    assert!(matches!(
+        bridge
+            .host_control(Request::ListPeerPairings)
+            .await
+            .unwrap(),
+        Response::PeerAccess(Ok(_))
+    ));
+    bridge.close().await.unwrap();
     for channel in [local_open, ws] {
         let mut result = opening(
             &channel,
@@ -1225,6 +1240,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
         .is_err()
     );
 
+    use maka_remote_pairing::directory::ServerDeviceRole;
     let undated = PeerId::new("undated-grant".into()).unwrap();
     host.grant_peer_access(undated.clone()).await.unwrap();
     let roster_id = Uuid::new_v4();
@@ -1235,8 +1251,11 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
             roster_id,
             host.server_directory_generation(),
             [
-                (other.clone(), "Desktop".into()),
-                (undated.clone(), "Blocked".into())
+                (other.clone(), ("Desktop".into(), ServerDeviceRole::Control)),
+                (
+                    undated.clone(),
+                    ("Blocked".into(), ServerDeviceRole::Device)
+                )
             ]
             .into(),
             Some(web.clone()),
@@ -1251,6 +1270,75 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
             .await
             .unwrap();
     finish_log_read(read_call(&directory_client).await.unwrap()).await;
+    let admin = |peer: &PeerId, enabled| Request::SetHostAdmin {
+        roster_id,
+        peer_id: peer.as_str().into(),
+        enabled,
+    };
+    let can_manage = async || match directory_client
+        .host_control(Request::CanManageHost)
+        .await
+        .unwrap()
+    {
+        Response::CanManageHost(allowed) => allowed,
+        _ => panic!("expected management capability"),
+    };
+    let read_settings =
+        || directory_client.host_control(Request::RemoteAccessStatus { invite_id: None });
+    assert!(!can_manage().await);
+    assert!(read_settings().await.is_err());
+    assert!(
+        directory_client
+            .host_control(admin(&other, true))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        owner.host_control(admin(&undated, true)).await.unwrap(),
+        Response::ServerDeviceAccessSet(Err(_))
+    ));
+    assert!(matches!(
+        owner.host_control(admin(&other, true)).await.unwrap(),
+        Response::ServerDeviceAccessSet(Ok(()))
+    ));
+    assert!(can_manage().await);
+    let Response::RemoteAccessStatus(Ok(settings)) = read_settings().await.unwrap() else {
+        panic!("expected admin to read Host settings");
+    };
+    assert_eq!(settings.peer_id, host_peer_id);
+    assert!(
+        settings
+            .server_devices
+            .unwrap()
+            .devices
+            .iter()
+            .all(|device| !device.can_set_admin)
+    );
+    assert!(matches!(
+        directory_client
+            .host_control(Request::PreparePeerPairing(options(None, None)))
+            .await
+            .unwrap(),
+        Response::PeerPairingInvite(Ok(_))
+    ));
+    assert!(
+        directory_client
+            .host_control(admin(&other, false))
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        owner.host_control(admin(&other, false)).await.unwrap(),
+        Response::ServerDeviceAccessSet(Ok(()))
+    ));
+    assert!(!can_manage().await);
+    assert!(read_settings().await.is_err());
+    assert!(
+        directory_client
+            .host_control(Request::PreparePeerPairing(options(None, None)))
+            .await
+            .is_err()
+    );
     assert_eq!(status(&other).await.unwrap().current_version, "fixture");
     assert_eq!(status(&web).await.unwrap().current_version, "fixture");
     let grants = Client::list_peer_access(&socket, epoch).await.unwrap();

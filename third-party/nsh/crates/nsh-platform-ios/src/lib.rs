@@ -70,6 +70,7 @@ mod decor;
 pub mod dev;
 #[cfg(feature = "embed")]
 pub mod embed;
+pub mod file_budget;
 mod file_drop;
 mod fps;
 mod gpu;

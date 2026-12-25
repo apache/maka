@@ -443,6 +443,7 @@ function ChannelFixture() {
       <Each of={[reloadGeneration()]} key={(gen) => gen}>
         {() => (
           <ModelSettings
+            canManageHost={async () => false}
             context={context}
             input={viewInput}
             route={route}

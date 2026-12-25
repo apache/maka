@@ -6654,11 +6654,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             .await
             .unwrap();
         assert_eq!(granted, manifest.host_peer_id.is_some());
+        assert!(!settings.is_host_admin(peer.clone(), COMPAT_PEER_GRANT.into()).await.unwrap());
         if granted {
             let devices = settings.list_host_peer_access().await.unwrap();
             let device = devices.iter().find(|device| device.peer_id == peer.as_str()).unwrap();
             assert!(device.label.is_empty() && device.created_at.is_empty());
+            settings.set_host_admin(peer.clone(), COMPAT_PEER_GRANT.into(), true).await.unwrap();
+            assert!(settings.is_host_admin(peer.clone(), COMPAT_PEER_GRANT.into()).await.unwrap());
             assert!(settings.revoke_host_peer_access(peer.clone()).await.unwrap());
+            assert!(!settings.is_host_admin(peer.clone(), COMPAT_PEER_GRANT.into()).await.unwrap());
         }
         let redeem = async |settings: &ConfigurationStore| {
                 settings
@@ -6832,6 +6836,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&102));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&103));
         assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&112));
+        assert!(upgraded_migrations["runtime-rust.sqlite"].contains(&113));
         let versions = &manifest.migrations["runtime-rust.sqlite"];
         continue_room_invite(
             &dirs.root,

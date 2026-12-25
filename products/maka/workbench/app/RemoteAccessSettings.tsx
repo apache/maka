@@ -635,7 +635,11 @@ function Pairing({ owner, configure }: Props & { configure(): void }) {
           description={tr('Confirm this code matches on the new device.')}
           trailing={
             <Text
-              style={{ fontSize: fontSizes.body, fontWeight: fontWeights.medium, color: C.text }}
+              style={{
+                fontSize: fontSizes.secondary,
+                fontWeight: fontWeights.medium,
+                color: C.text,
+              }}
             >
               {owner.sas()!.sas}
             </Text>
@@ -650,7 +654,7 @@ function Computers({ owner }: Props) {
   const live = () => owner.status()!;
   const role = () => live().directoryRole;
   const builtin = () => live().builtinStatus;
-  const fleet = () => live().fleet.serverUrl;
+  const fleet = () => live().fleet?.serverUrl;
   const external = () => live().externalServer;
   const together = () =>
     role() === 'joined' &&
@@ -686,7 +690,7 @@ function Computers({ owner }: Props) {
               builtin().state === 'running'
                 ? [
                     tr('Share this computer'),
-                    live().fleet.builtinInstanceId === builtin().instanceId
+                    live().fleet?.builtinInstanceId === builtin().instanceId
                       ? tr('Browse other computers')
                       : null,
                   ]
@@ -713,7 +717,9 @@ function Computers({ owner }: Props) {
             <Expand label={tr('Add computers & devices')}>
               {() => <InviteDetails owner={owner} />}
             </Expand>
-            <ServerMembersSection owner={owner} scope="builtin" />
+            <If when={live().fleet}>
+              <ServerMembersSection owner={owner} scope="builtin" />
+            </If>
           </If>
         </If>
       </SettingsAnchor>
@@ -742,26 +748,47 @@ function Computers({ owner }: Props) {
             {() => (
               <Each of={roster().devices} key={(device) => device.peerId}>
                 {(device) => (
-                  <SettingsSwitch
-                    label={device().name}
-                    status={
-                      device().allowedOnHost && !device().grantApplied
-                        ? tr('Waiting for Server sync…')
-                        : undefined
-                    }
-                    accessibilityLabel={tr('Allow access to this computer for {device}', {
-                      device: device().name,
-                    })}
-                    checked={device().allowedOnHost}
-                    disabled={owner.serverDeviceAccessBusy() || !!owner.loadError()}
-                    onPress={() =>
-                      void owner.setServerDeviceAccess(
-                        roster().rosterId,
-                        device().peerId,
-                        !device().allowedOnHost,
-                      )
-                    }
-                  />
+                  <>
+                    <SettingsSwitch
+                      label={device().name}
+                      status={
+                        device().allowedOnHost && !device().grantApplied
+                          ? tr('Waiting for Server sync…')
+                          : undefined
+                      }
+                      accessibilityLabel={tr('Allow access to this computer for {device}', {
+                        device: device().name,
+                      })}
+                      checked={device().allowedOnHost}
+                      disabled={owner.serverDeviceAccessBusy() || !!owner.loadError()}
+                      onPress={() =>
+                        void owner.setServerDeviceAccess(
+                          roster().rosterId,
+                          device().peerId,
+                          'access',
+                          !device().allowedOnHost,
+                        )
+                      }
+                    />
+                    <If when={device().canSetAdmin}>
+                      <View style={{ paddingLeft: 24 }}>
+                        <SettingsSwitch
+                          label={tr('Admin')}
+                          accessibilityLabel={device().name + ' · ' + tr('Admin')}
+                          checked={device().hostAdmin}
+                          disabled={owner.serverDeviceAccessBusy() || !!owner.loadError()}
+                          onPress={() =>
+                            void owner.setServerDeviceAccess(
+                              roster().rosterId,
+                              device().peerId,
+                              'admin',
+                              !device().hostAdmin,
+                            )
+                          }
+                        />
+                      </View>
+                    </If>
+                  </>
                 )}
               </Each>
             )}
@@ -775,7 +802,7 @@ function Computers({ owner }: Props) {
         <SettingsRow label={tr('Browse other computers')} trailing={leave('fleet')} />
         <ServerMembersSection owner={owner} scope="external" />
       </If>
-      <If when={role() === 'none' || (!fleet() && role() === 'joined')}>
+      <If when={role() === 'none' || (!!live().fleet && !fleet() && role() === 'joined')}>
         <Expand label={role() === 'joined' ? tr('Browse other computers') : tr('Join a Server')}>
           {() => <Join owner={owner} />}
         </Expand>
@@ -795,65 +822,69 @@ function Computers({ owner }: Props) {
             <If when={fleet()}>
               <ExternalServerUpdates owner={owner} />
             </If>
-            <Expand label={tr('Connect computer manually (WebSocket)')}>
-              {() => (
-                <>
-                  <SettingsInput
-                    label={tr('Root ID')}
-                    placeholder={tr('64 hex characters')}
-                    value={owner.manualRootId()}
-                    disabled={owner.manualBusy()}
-                    change={owner.setManualRootId}
-                  />
-                  <SettingsInput
-                    label={tr('Endpoint URL')}
-                    placeholder={tr('e.g. {example}', { example: 'wss://host.example.com/ws' })}
-                    value={owner.manualEndpoint()}
-                    disabled={owner.manualBusy()}
-                    change={owner.setManualEndpoint}
-                  />
-                  <SettingsInput
-                    label={tr('Bearer token')}
-                    masked
-                    value={owner.manualBearer()}
-                    disabled={owner.manualBusy()}
-                    change={owner.setManualBearer}
-                  />
-                  <SettingsInput
-                    label={tr('Name (optional)')}
-                    placeholder={tr('Optional · e.g. {example}', { example: 'Linux Workstation' })}
-                    value={owner.manualName()}
-                    disabled={owner.manualBusy()}
-                    change={owner.setManualName}
-                  />
-                  <If when={owner.manualError()}>
-                    <SettingsRow
-                      label={tr('Error')}
-                      description={owner.manualError()}
-                      tone="danger"
+            <If when={live().fleet}>
+              <Expand label={tr('Connect computer manually (WebSocket)')}>
+                {() => (
+                  <>
+                    <SettingsInput
+                      label={tr('Root ID')}
+                      placeholder={tr('64 hex characters')}
+                      value={owner.manualRootId()}
+                      disabled={owner.manualBusy()}
+                      change={owner.setManualRootId}
                     />
-                  </If>
-                  <If when={owner.manualNotice()}>
-                    <SettingsRow label={tr('Status')} description={owner.manualNotice()} />
-                  </If>
-                  <SettingsRow
-                    label=""
-                    trailing={
-                      <SettingsButton
-                        label={owner.manualBusy() ? tr('Connecting…') : tr('Connect computer')}
-                        disabled={
-                          owner.manualBusy() ||
-                          !owner.manualRootId().trim() ||
-                          !owner.manualEndpoint().trim() ||
-                          !owner.manualBearer().trim()
-                        }
-                        onPress={() => void owner.connectManualComputer()}
+                    <SettingsInput
+                      label={tr('Endpoint URL')}
+                      placeholder={tr('e.g. {example}', { example: 'wss://host.example.com/ws' })}
+                      value={owner.manualEndpoint()}
+                      disabled={owner.manualBusy()}
+                      change={owner.setManualEndpoint}
+                    />
+                    <SettingsInput
+                      label={tr('Bearer token')}
+                      masked
+                      value={owner.manualBearer()}
+                      disabled={owner.manualBusy()}
+                      change={owner.setManualBearer}
+                    />
+                    <SettingsInput
+                      label={tr('Name (optional)')}
+                      placeholder={tr('Optional · e.g. {example}', {
+                        example: 'Linux Workstation',
+                      })}
+                      value={owner.manualName()}
+                      disabled={owner.manualBusy()}
+                      change={owner.setManualName}
+                    />
+                    <If when={owner.manualError()}>
+                      <SettingsRow
+                        label={tr('Error')}
+                        description={owner.manualError()}
+                        tone="danger"
                       />
-                    }
-                  />
-                </>
-              )}
-            </Expand>
+                    </If>
+                    <If when={owner.manualNotice()}>
+                      <SettingsRow label={tr('Status')} description={owner.manualNotice()} />
+                    </If>
+                    <SettingsRow
+                      label=""
+                      trailing={
+                        <SettingsButton
+                          label={owner.manualBusy() ? tr('Connecting…') : tr('Connect computer')}
+                          disabled={
+                            owner.manualBusy() ||
+                            !owner.manualRootId().trim() ||
+                            !owner.manualEndpoint().trim() ||
+                            !owner.manualBearer().trim()
+                          }
+                          onPress={() => void owner.connectManualComputer()}
+                        />
+                      }
+                    />
+                  </>
+                )}
+              </Expand>
+            </If>
           </>
         )}
       </Expand>
@@ -893,7 +924,7 @@ function Join({ owner }: Props) {
           change={owner.joinPin.set}
         />
       </If>
-      <If when={!hostOnly() && !hasFleet()}>
+      <If when={owner.fleetServer() && !hostOnly() && !hasFleet()}>
         <SettingsSwitch
           label={tr('Share this computer')}
           checked={owner.joinExposeAsHost()}
@@ -915,7 +946,7 @@ function Join({ owner }: Props) {
               disabled={owner.joinBusy()}
               change={owner.setJoinDisplayName}
             />
-            <If when={!hostOnly() && (hasFleet() || owner.joinExposeAsHost())}>
+            <If when={owner.joinExposeAsHost()}>
               <SettingsSwitch
                 label={tr('Mirror local conversations')}
                 checked={!owner.joinNoMirror()}
@@ -1005,7 +1036,7 @@ function InviteDetails({ owner }: Props) {
         />
         <If when={invite()!.role === 'device'}>
           <PairingCode grid={invite()?.qr} />
-          <If when={invite()!.localWebUrl}>
+          <If when={owner.fleetServer() && invite()!.localWebUrl}>
             <SettingsRow
               label={tr('This computer’s browser')}
               trailing={
