@@ -1088,6 +1088,163 @@ test('createRootCatalog groupedOnly stream prevents pending double-subscribe, cl
   while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
 });
 
+test('createRootCatalog reconnects the main catalog stream after it fails or ends and retries failed projects', async (t) => {
+  function makeStream() {
+    const queue = [];
+    let waiter = null;
+    let closed = false;
+    return {
+      push(value) {
+        if (closed) return;
+        if (waiter) {
+          const resolve = waiter.resolve;
+          waiter = null;
+          resolve(value);
+        } else queue.push(value);
+      },
+      fail(reason) {
+        if (closed) return;
+        closed = true;
+        if (waiter) {
+          const reject = waiter.reject;
+          waiter = null;
+          reject(reason);
+        }
+      },
+      next() {
+        if (closed) return Promise.reject(new Error('stream closed'));
+        if (queue.length > 0) return Promise.resolve(queue.shift());
+        return new Promise((resolve, reject) => {
+          waiter = { resolve, reject };
+        });
+      },
+      close() {
+        closed = true;
+        if (waiter) {
+          const resolve = waiter.resolve;
+          waiter = null;
+          resolve(null);
+        }
+        return Promise.resolve();
+      },
+      get isClosed() {
+        return closed;
+      },
+    };
+  }
+
+  const catalogStreams = [];
+  let projectCalls = 0;
+  const prevQuery = globalThis.__makaTestHost.rootQuery;
+  const prevSubscribe = globalThis.__makaTestHost.rootSubscribe;
+  const cleanupStart = cleanupHandlers.length;
+  t.after(() => {
+    while (cleanupHandlers.length > cleanupStart) cleanupHandlers.pop()();
+    globalThis.__makaTestHost.rootQuery = prevQuery;
+    globalThis.__makaTestHost.rootSubscribe = prevSubscribe;
+  });
+  globalThis.__makaTestHost.rootQuery = async (_rootId, _endpoint, method) => {
+    if (method === 'projects') {
+      projectCalls += 1;
+      if (projectCalls === 1) throw new Error('Connection to computer closed.');
+      return {
+        kind: 'projects',
+        projects: [
+          {
+            reference: { id: 'p1' },
+            name: 'Repo',
+            path: '/work/repo',
+            available: true,
+            archived: false,
+          },
+        ],
+        next: null,
+      };
+    }
+    if (method === 'gitRevisions') return { remotes: [], worktrees: [] };
+    return {};
+  };
+  globalThis.__makaTestHost.rootSubscribe = async (_rootId, _endpoint, method, input) => {
+    if (method === 'catalog' && input?.scope?.kind === 'all') {
+      const stream = makeStream();
+      catalogStreams.push(stream);
+      return stream;
+    }
+    return makeStream();
+  };
+
+  const { createRootCatalog } = await import('../app/rootCatalog.ts');
+  const catalog = createRootCatalog(
+    () => true,
+    () => [
+      { rootId: REMOTE_ROOT, name: 'Win', kind: 'remote', connected: true, endpoints: ['agent'] },
+    ],
+    () => {},
+  );
+  await flush();
+  assert.equal(catalogStreams.length, 1);
+  assert.equal(projectCalls, 1);
+  assert.equal(catalog.errors().length, 1, 'failed projects should surface an error');
+
+  const session = (id, updatedAt, projectId) => ({
+    id,
+    kind: 'agent',
+    title: id,
+    updatedAt,
+    pinned: false,
+    activity: 'idle',
+    workspace: { path: '/work/repo', projectId, worktree: null },
+  });
+  const first = catalogStreams[0];
+  first.push({ revision: 'r1', after: null, sessions: [session('s1', 2, 'p1')] });
+  await flush();
+  assert.deepEqual(
+    catalog.merged().rows.map((row) => row.ref.sessionId),
+    ['s1'],
+  );
+
+  // A dropped host stream must not leave the sidebar without data: keep rows and reconnect.
+  first.fail(new Error('Connection to computer closed.'));
+  await flush();
+  assert.deepEqual(
+    catalog.merged().rows.map((row) => row.ref.sessionId),
+    ['s1'],
+    'existing rows stay mounted while the stream reconnects',
+  );
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(catalogStreams.length, 2, 'should resubscribe after a stream error');
+  assert.equal(projectCalls, 2, 'should retry projects after the stream recovers');
+  assert.equal(projectCalls, 2, 'projects retry must not repeat on its own');
+
+  const second = catalogStreams[1];
+  second.push({
+    revision: 'r2',
+    after: null,
+    sessions: [session('s1', 2, 'p1'), session('s2', 1, 'p1')],
+  });
+  await flush();
+  assert.deepEqual(
+    catalog.merged().rows.map((row) => row.ref.sessionId),
+    ['s1', 's2'],
+  );
+  assert.equal(catalog.errors().length, 0, 'successful reconnect clears errors');
+  assert.deepEqual(
+    catalog.groups().map((group) => [group.name, group.sessions.length]),
+    [['Repo', 2]],
+  );
+
+  // A clean stream end (null) must also reconnect.
+  second.push(null);
+  await new Promise((resolve) => setTimeout(resolve, 320));
+  assert.equal(catalogStreams.length, 3, 'should resubscribe after stream end');
+  catalogStreams[2].push({ revision: 'r3', after: null, sessions: [session('s3', 3, 'p1')] });
+  await flush();
+  assert.deepEqual(
+    catalog.merged().rows.map((row) => row.ref.sessionId),
+    ['s3'],
+  );
+});
+
 test('acquireGroupedSessions lease keeps grouped stream alive across multiple consumers in both createRootCatalog and createBrowsing', async () => {
   function makeStream() {
     const queue = [];
