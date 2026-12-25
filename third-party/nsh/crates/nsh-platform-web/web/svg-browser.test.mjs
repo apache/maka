@@ -59,5 +59,5 @@ test('an svg() draws its currentColor in the color it is sent with', { skip: !ch
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], '224,64,64|0,0,0|64,128,224|0,255,0');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, Image, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
@@ -26,12 +26,19 @@ import { showToast } from '../../state/hostPool';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
 import { SheetHeader } from '../../ui/SheetHeader';
+import { chatDrag } from './chatDrag';
 import { ImageTooLarge, renderReplyImage, replyImageWidth } from './replyImage';
+import { PreviewImage } from './PreviewImage';
 
-export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close(): void }) {
-  const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
+export function ReplyImagePreview(props: {
+  rows: readonly HistoryRow[];
+  zoomSource: string;
+  close(): void;
+}) {
+  const image = signal<{ url: string; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
-  const phase = signal<'loading' | 'ready' | 'copying' | 'sharing' | 'shareFailed'>('loading');
+  const zoomed = signal(false);
+  const phase = signal<'idle' | 'copying' | 'sharing' | 'shareFailed'>('idle');
   let alive = true;
   cleanup(() => {
     alive = false;
@@ -59,7 +66,7 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
       if (!alive) return;
       if (!result) return finish(tr('No text to share.'));
       const { png, width, height, accessible } = result;
-      image.set({ png, url: URL.createObjectURL(png), aspect: height / width, accessible });
+      image.set({ url: URL.createObjectURL(png), aspect: height / width, accessible });
     } catch (error) {
       finish(
         error instanceof ImageTooLarge
@@ -70,14 +77,20 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
   };
   void render();
 
-  const ready = () => alive && (phase() === 'ready' || phase() === 'shareFailed');
+  // Exports read the rendered PNG, not the preview view's decoded pixels.
+  const ready = () =>
+    alive && image() !== null && (phase() === 'idle' || phase() === 'shareFailed');
+  const drag = chatDrag(() => {
+    const current = image();
+    if (current && ready()) return { image: current.url };
+  });
   const share = async () => {
     const current = image();
     if (!current || !ready()) return;
     phase.set('sharing');
     try {
       await iosAttachments.share(current.url, 'reply.png');
-      if (alive) phase.set('ready');
+      if (alive) phase.set('idle');
     } catch {
       if (alive) phase.set('shareFailed');
     }
@@ -88,19 +101,23 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
     if (!current || !ready()) return;
     phase.set('copying');
     try {
-      const bytes = await current.png.arrayBuffer();
-      if (!alive) return;
-      await Clipboard.writeImage('data:image/png;base64,' + Buffer.from(bytes).toString('base64'));
+      await iosAttachments.copyPng(current.url);
       finish(tr('Copied'));
     } catch {
       finish(tr('Could not copy to the clipboard.'));
     }
   };
 
+  const pageSheet = () => reduceMotion();
+
   return (
     <Dialog
-      presentation="fullScreen"
-      animation={reduceMotion() ? 'none' : 'fade'}
+      presentation={pageSheet() ? 'pageSheet' : 'fullScreen'}
+      detents={pageSheet() ? ['large'] : undefined}
+      grabber={pageSheet()}
+      ios={{ zoomTransition: pageSheet() ? undefined : props.zoomSource }}
+      closeOnSwipe={!zoomed()}
+      animation={pageSheet() ? 'none' : 'fade'}
       accessibilityLabel={tr('Image preview')}
       onOpenChange={({ open }) => {
         if (!open) close();
@@ -110,7 +127,9 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
       <View
         style={{
           flex: 1,
-          paddingTop: 'env(safe-area-inset-top)',
+          paddingTop: pageSheet()
+            ? 'calc(env(safe-area-inset-top) + 12px)'
+            : 'env(safe-area-inset-top)',
           paddingBottom: 'calc(env(safe-area-inset-bottom) + 8px)',
           paddingLeft: 'env(safe-area-inset-left)',
           paddingRight: 'env(safe-area-inset-right)',
@@ -134,17 +153,21 @@ export function ReplyImagePreview(props: { rows: readonly HistoryRow[]; close():
             }
           >
             {(preview) => (
-              <Scroll style={{ flex: 1 }} minimumZoomScale={1} maximumZoomScale={4} centerContent>
-                <Image
+              <Scroll
+                style={{ flex: 1 }}
+                minimumZoomScale={1}
+                maximumZoomScale={4}
+                onScroll={({ zoomScale }) => zoomed.set(zoomScale > 1.01)}
+                centerContent
+              >
+                <PreviewImage
+                  ref={drag}
                   src={preview().url}
                   accessibilityLabel={preview().accessible}
                   style={{
                     width: Math.min(width(), replyImageWidth),
                     height: Math.min(width(), replyImageWidth) * preview().aspect,
                     objectFit: 'contain',
-                  }}
-                  onLoad={() => {
-                    if (phase() === 'loading') phase.set('ready');
                   }}
                   onError={() => finish(tr('Could not load image'))}
                 />

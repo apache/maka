@@ -27,7 +27,7 @@ async function inChromium(prefix, html) {
       throw Error(`${chromium} failed: ${error.message}\n${error.stderr ?? ''}`, { cause: error });
     }
     return result.match(/data-result="([^"]*)"/)?.[1];
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 }
 
 // A page that keeps one player for its whole life (a player has no way to be disposed) moves it from view to view:
@@ -82,4 +82,74 @@ test('a sandboxed page reaching its own frame gets a SecurityError', { skip: !ch
     document.querySelector('iframe').srcdoc = ${JSON.stringify(child).replaceAll('</script', '<\\/script')};
     </script></body>`;
   assert.equal(await inChromium('realm-sandbox-browser-', html), 'passed');
+});
+
+test('opaque-origin plugin sandbox iframe with strict CSP blocks top.localStorage, top.fetch, cookie, and network fetch', { skip: !chromium }, async () => {
+  const csp = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';";
+  const child = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body><script>
+    (async () => {
+      const checks = {};
+      checks.opaqueOrigin = location.origin === 'null';
+      try { void window.top.localStorage; checks.topStorageBlocked = false; } catch (e) { checks.topStorageBlocked = e.name === 'SecurityError'; }
+      try { void window.top.fetch; checks.topFetchBlocked = false; } catch (e) { checks.topFetchBlocked = e.name === 'SecurityError'; }
+      try { void window.top.document; checks.topDocBlocked = false; } catch (e) { checks.topDocBlocked = e.name === 'SecurityError'; }
+      try { void localStorage; checks.ownStorageBlocked = false; } catch (e) { checks.ownStorageBlocked = e.name === 'SecurityError'; }
+      try { void document.cookie; checks.cookieBlocked = false; } catch (e) { checks.cookieBlocked = e.name === 'SecurityError'; }
+      try { await fetch('https://example.invalid/'); checks.fetchBlocked = false; } catch { checks.fetchBlocked = true; }
+      parent.postMessage(checks, '*');
+    })();
+  <\/script></body></html>`;
+  const html = `<!doctype html><body><iframe sandbox="allow-scripts"></iframe><script>
+    addEventListener('message', (e) => {
+      const c = e.data || {};
+      const ok = c.opaqueOrigin && c.topStorageBlocked && c.topFetchBlocked && c.topDocBlocked && c.ownStorageBlocked && c.cookieBlocked && c.fetchBlocked;
+      document.body.dataset.result = ok ? 'passed' : 'failed:' + JSON.stringify(c);
+    });
+    document.querySelector('iframe').srcdoc = ${JSON.stringify(child).replaceAll('</script', '<\\/script')};
+  </script></body>`;
+  assert.equal(await inChromium('plugin-sandbox-csp-', html), 'passed');
+});
+
+test('opaque-origin plugin sandbox iframe receives wasmBytes + MessagePort, runs WebAssembly.compile and blob: import()', { skip: !chromium }, async () => {
+  const csp = "default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none';";
+  const child = `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${csp}"></head><body><script>
+    const TOKEN = 'boot-wasm-1';
+    window.addEventListener('messageerror', () => {
+      parent.postMessage({ __bootErr: TOKEN, message: 'messageerror' }, '*');
+    });
+    window.addEventListener('message', async (e) => {
+      if (e.source !== parent || !e.data || e.data.__init !== TOKEN) return;
+      const port = e.ports[0];
+      try {
+        const mod = await WebAssembly.compile(e.data.wasmBytes);
+        const url = URL.createObjectURL(new Blob(['export const answer = 42;'], { type: 'text/javascript' }));
+        const imported = await import(url);
+        URL.revokeObjectURL(url);
+        port.postMessage({ ok: mod instanceof WebAssembly.Module && imported.answer === 42 && location.origin === 'null' });
+      } catch (err) {
+        port.postMessage({ ok: false, error: String(err?.message ?? err) });
+      }
+    });
+    parent.postMessage({ __boot: TOKEN }, '*');
+  <\/script></body></html>`;
+  const html = `<!doctype html><body><iframe sandbox="allow-scripts"></iframe><script>
+    const frame = document.querySelector('iframe');
+    const TOKEN = 'boot-wasm-1';
+    const ch = new MessageChannel();
+    ch.port1.onmessage = (e) => {
+      document.body.dataset.result = e.data?.ok ? 'passed' : 'failed:' + JSON.stringify(e.data);
+    };
+    addEventListener('message', (e) => {
+      if (e.source !== frame.contentWindow || !e.data) return;
+      if (e.data.__bootErr === TOKEN) {
+        document.body.dataset.result = 'failed:' + e.data.message;
+        return;
+      }
+      if (e.data.__boot !== TOKEN) return;
+      const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+      frame.contentWindow.postMessage({ __init: TOKEN, wasmBytes: wasmBytes.buffer }, '*', [ch.port2, wasmBytes.buffer]);
+    });
+    frame.srcdoc = ${JSON.stringify(child).replaceAll('</script', '<\\/script')};
+  </script></body>`;
+  assert.equal(await inChromium('plugin-sandbox-wasm-compile-', html), 'passed');
 });

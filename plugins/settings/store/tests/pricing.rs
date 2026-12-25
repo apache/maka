@@ -27,6 +27,7 @@ use maka_agent_facts::pricing::ResetEffect;
 use maka_agent_facts::pricing::Update;
 use maka_agent_facts::pricing::Updated;
 use maka_config::ConfigurationStore;
+use maka_config::pricing::builtin_pricing;
 
 async fn entries(store: &ConfigurationStore) -> (u64, Vec<Entry>) {
     let mut query = Query::Start;
@@ -83,6 +84,12 @@ async fn pricing_overrides_pages_and_captured_quotes_preserve_user_prices() {
         initial.len() > 128,
         "exercise pagination against the real offline catalog"
     );
+    for entry in &initial {
+        let rate = price(entry);
+        assert_eq!(builtin_pricing(&rate.model_key), Some(rate));
+        assert_eq!(quote(&store, &rate.model_key).await.1.as_ref(), Some(rate));
+    }
+    assert!(builtin_pricing("fixture:unlisted-model").is_none());
     let original = price(&initial[0]).clone();
     let mut custom = original.clone();
     custom.input_usd_per_million += 10.0;
@@ -131,6 +138,7 @@ async fn pricing_overrides_pages_and_captured_quotes_preserve_user_prices() {
     );
     let captured = quote(&store, &custom.model_key).await;
     assert_eq!(captured, (1, Some(custom.clone())));
+    assert_eq!(builtin_pricing(&custom.model_key), Some(&original));
     assert!(entries(&store).await.1.iter().any(|entry| *entry
         == Entry::Custom {
             pricing: custom.clone(),

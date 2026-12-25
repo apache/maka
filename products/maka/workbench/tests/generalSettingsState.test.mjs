@@ -57,6 +57,7 @@ function makePreferences(overrides = {}) {
     defaultCompactionPrompt: 'Default compaction',
     defaultSandboxMode: 'workspace_write',
     shell: { preference: 'auto', executable: '', titles: true },
+    gitBashCandidates: [],
     decisions: { recommendTools: true, recommendSkills: true, computerRisk: false },
     promptTemplates: [],
     imageGeneration: { mode: 'auto' },
@@ -444,6 +445,173 @@ test('predictions editor reloads models after deactivate and on snapshot restore
     await flush();
     assert.equal(restored.predictionModelsLoading(), false);
     assert.deepEqual(restored.predictionModels(), [modelChoice]);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('refresh and re-activation keep cached facts populated while reloading', async () => {
+  resetGlobals();
+  const deferredQueries = [];
+  const host = {
+    query(service, method) {
+      if (service === 'settings' && method === 'assistantPreferences') {
+        return new Promise((resolve) => deferredQueries.push(resolve));
+      }
+      throw new Error(`unexpected query ${service}.${method}`);
+    },
+    async subscribe() {
+      return makeStream();
+    },
+  };
+  try {
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    assert.equal(general.facts(), null);
+    deferredQueries.shift()(makePreferences({ revision: 1, displayName: 'Ada' }));
+    await flush();
+    assert.equal(general.facts()?.revision, 1);
+
+    // Foreground refresh must not wipe facts to null while the reload is in flight.
+    general.refresh();
+    assert.equal(general.loading(), true);
+    assert.equal(general.facts()?.revision, 1);
+    deferredQueries.shift()(makePreferences({ revision: 2, displayName: 'Grace' }));
+    await flush();
+    assert.equal(general.loading(), false);
+    assert.equal(general.facts()?.revision, 2);
+    assert.equal(general.facts()?.displayName, 'Grace');
+
+    // Switching away and back must also keep cached facts while re-activating.
+    general.deactivate();
+    assert.equal(general.facts()?.revision, 2);
+    general.activate();
+    assert.equal(general.loading(), true);
+    assert.equal(general.facts()?.revision, 2);
+    deferredQueries.shift()(makePreferences({ revision: 3, displayName: 'Linus' }));
+    await flush();
+    assert.equal(general.loading(), false);
+    assert.equal(general.facts()?.revision, 3);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('shell editor auto-fills and switches detected Git Bash candidates', async () => {
+  resetGlobals();
+  try {
+    const candidates = [
+      String.raw`C:\Program Files\Git\bin\bash.exe`,
+      String.raw`C:\Users\Ada\scoop\apps\git\current\bin\bash.exe`,
+    ];
+    const prefs = makePreferences({
+      revision: 2,
+      shell: { preference: 'auto', executable: '', titles: true },
+      gitBashCandidates: candidates,
+    });
+    const mutations = [];
+    const operations = makeOperations();
+    operations.mutate = async (plugin, method, params) => {
+      mutations.push({ plugin, method, params });
+      return { kind: 'committed', revision: 3 };
+    };
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, operations, () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'shell' });
+    general.editShell({ request: general.action(), change: { preference: 'git_bash' } });
+    assert.equal(general.editor()?.executable, candidates[0]);
+
+    general.useGitBashCandidate({ request: general.action(), executable: candidates[1] });
+    assert.equal(general.editor()?.executable, candidates[1]);
+    await general.save(general.action());
+    assert.equal(mutations.length, 1);
+    assert.deepEqual(mutations[0].params.mutation, {
+      kind: 'shell',
+      value: { preference: 'git_bash', executable: candidates[1], titles: true },
+    });
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('shell editor drops the autofilled path when returning to Automatic', async () => {
+  resetGlobals();
+  try {
+    const candidates = [String.raw`C:\Program Files\Git\bin\bash.exe`];
+    const prefs = makePreferences({
+      revision: 2,
+      shell: { preference: 'auto', executable: '', titles: true },
+      gitBashCandidates: candidates,
+    });
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'shell' });
+    general.editShell({ request: general.action(), change: { preference: 'git_bash' } });
+    assert.equal(general.editor()?.executable, candidates[0]);
+    assert.equal(general.dirty(), true);
+
+    general.editShell({ request: general.action(), change: { preference: 'auto' } });
+    assert.equal(general.editor()?.executable, '');
+    assert.equal(general.dirty(), false);
+  } finally {
+    drainCleanups();
+  }
+});
+
+test('shell editor tolerates preferences without Git Bash candidates', async () => {
+  resetGlobals();
+  try {
+    const prefs = makePreferences({
+      revision: 2,
+      shell: { preference: 'auto', executable: '', titles: true },
+      gitBashCandidates: undefined,
+    });
+    const host = {
+      async query() {
+        return prefs;
+      },
+      async subscribe() {
+        const stream = makeStream();
+        stream.push(prefs);
+        return stream;
+      },
+    };
+    const general = createGeneralSettings(host, makeOperations(), () => true);
+    general.activate();
+    await flush();
+
+    general.open({ request: general.action(), kind: 'shell' });
+    general.editShell({ request: general.action(), change: { preference: 'git_bash' } });
+    assert.equal(general.editor()?.executable, '');
+    general.useGitBashCandidate({
+      request: general.action(),
+      executable: String.raw`C:\Program Files\Git\bin\bash.exe`,
+    });
+    assert.equal(general.editor()?.executable, '');
   } finally {
     drainCleanups();
   }

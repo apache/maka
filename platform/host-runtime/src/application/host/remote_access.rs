@@ -24,7 +24,7 @@ pub use maka_config::access::PairingInviteState;
 pub use maka_config::remote_access::{
     RelayAuthUpdate, RemoteAccessConfig, RemoteAccessUpdate, RemoteRelayUpdate, RemoteTransport,
 };
-use maka_remote_pairing::RelayEndpoint;
+use maka_remote_pairing::{RelayEndpoint, directory::ServerDeviceRole};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -104,6 +104,24 @@ pub struct ExternalServerStatus {
     pub config_sync_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftServer {
+    pub left: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAccessUpdateReceipt {
+    #[serde(flatten)]
+    pub config: RemoteAccessConfig,
+    pub applied_live: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_overrides: Option<CliOverrides>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,14 +333,14 @@ impl BuiltinServerStatus {
 pub enum RemoteAccessCommand {
     Update {
         update: RemoteAccessUpdate,
-        reply: oneshot::Sender<Result<RemoteAccessConfig>>,
+        reply: oneshot::Sender<Result<RemoteAccessUpdateReceipt>>,
     },
     Join {
         request: JoinServer,
         reply: oneshot::Sender<Result<JoinedServer>>,
     },
     LeaveServer {
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<LeftServer>>,
     },
     UpdateBuiltinServer {
         config: BuiltinServerConfig,
@@ -353,13 +371,27 @@ impl RemoteAccessControl {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Runtime {
     supervisor: OnceLock<SupervisorChannel>,
     directory_refresh: Notify,
     directory_generation: AtomicU64,
+    room_relays_watch: watch::Sender<u64>,
     server_roster: Mutex<Option<ServerRoster>>,
     state: Mutex<RuntimeState>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        let (room_relays_watch, _) = watch::channel(0);
+        Self {
+            supervisor: OnceLock::new(),
+            directory_refresh: Notify::new(),
+            directory_generation: AtomicU64::new(0),
+            room_relays_watch,
+            server_roster: Mutex::new(None),
+            state: Mutex::new(RuntimeState::default()),
+        }
+    }
 }
 
 struct SupervisorChannel {
@@ -458,6 +490,7 @@ pub struct CliOverrides {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessStatus {
+    pub local_computer_name: String,
     pub directory_role: DirectoryRole,
     pub paths: Vec<RemotePath>,
     pub pairing_paths: Vec<PathSource>,
@@ -478,8 +511,15 @@ pub struct RemoteAccessStatus {
 
 struct ServerRoster {
     id: Uuid,
-    devices: BTreeMap<PeerId, String>,
+    devices: BTreeMap<PeerId, (String, ServerDeviceRole)>,
     error: Option<String>,
+}
+
+impl ServerRoster {
+    fn control_device(&self, peer: &PeerId) -> bool {
+        self.error.is_none()
+            && matches!(self.devices.get(peer), Some((_, ServerDeviceRole::Control)))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -493,6 +533,7 @@ pub struct ServerDevices {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerDeviceAccess {
+    pub can_set_admin: bool,
     pub peer_id: String,
     pub name: String,
     #[serde(flatten)]
@@ -510,7 +551,7 @@ impl Host {
         self: &Arc<Self>,
         id: Uuid,
         generation: u64,
-        names: BTreeMap<PeerId, String>,
+        names: BTreeMap<PeerId, (String, ServerDeviceRole)>,
         web_peer: Option<PeerId>,
         hosts: BTreeMap<PeerId, String>,
         revoked: Vec<PeerId>,
@@ -563,6 +604,67 @@ impl Host {
         }
     }
 
+    pub(super) async fn can_manage_host(&self, authority: &super::Authority) -> Result<bool> {
+        match authority {
+            super::Authority::Local => Ok(true),
+            super::Authority::AuthenticatedPeer { peer_id } => {
+                let _gate = self.access_gate.lock().await;
+                if !self
+                    .remote_access
+                    .server_roster
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|roster| roster.control_device(peer_id))
+                {
+                    return Ok(false);
+                }
+                self.access
+                    .is_host_admin(peer_id.clone(), self.device_grant.clone())
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(super) async fn require_host_management(&self, authority: &super::Authority) -> Result<()> {
+        self.can_manage_host(authority)
+            .await?
+            .then_some(())
+            .ok_or("Host management permission required".into())
+    }
+
+    pub(super) async fn set_host_admin(
+        &self,
+        roster_id: Uuid,
+        peer: PeerId,
+        enabled: bool,
+    ) -> Result<()> {
+        let _gate = self.access_gate.lock().await;
+        if !self
+            .remote_access
+            .server_roster
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|roster| {
+                roster.id == roster_id
+                    && if enabled {
+                        roster.control_device(&peer)
+                    } else {
+                        roster.devices.contains_key(&peer)
+                    }
+            })
+        {
+            return Err("Current Server Control device required".into());
+        }
+        self.access
+            .set_host_admin(peer, self.device_grant.clone(), enabled)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub(super) async fn set_server_device_access(
         self: &Arc<Self>,
         roster_id: Uuid,
@@ -603,7 +705,7 @@ impl Host {
         .map_err(|error| error.to_string())?
     }
 
-    async fn server_devices(&self) -> Result<Option<ServerDevices>> {
+    async fn server_devices(&self, owner: bool) -> Result<Option<ServerDevices>> {
         let _gate = self.access_gate.lock().await;
         let peers = match self.remote_access.server_roster.lock().unwrap().as_ref() {
             Some(roster) => roster
@@ -625,9 +727,12 @@ impl Host {
             devices: roster
                 .devices
                 .iter()
-                .map(|(peer, name)| {
+                .map(|(peer, (name, _))| {
                     let id = peer.as_str();
                     ServerDeviceAccess {
+                        can_set_admin: owner
+                            && policies[id].grant_applied
+                            && (policies[id].host_admin || roster.control_device(peer)),
                         peer_id: id.into(),
                         name: name.clone(),
                         policy: policies[id],
@@ -718,6 +823,9 @@ impl Host {
             }
             if path.is_ok_and(|relays| !relays.is_empty()) {
                 self.remote_access.directory_refresh.notify_one();
+                self.remote_access
+                    .room_relays_watch
+                    .send_modify(|v| *v = v.wrapping_add(1));
             }
         }
     }
@@ -764,6 +872,9 @@ impl Host {
         if refresh {
             self.remote_access.directory_refresh.notify_one();
         }
+        self.remote_access
+            .room_relays_watch
+            .send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 
@@ -784,6 +895,22 @@ impl Host {
             }
         }
         relays
+    }
+
+    pub fn subscribe_room_relays(&self) -> watch::Receiver<u64> {
+        self.remote_access.room_relays_watch.subscribe()
+    }
+
+    pub fn manual_room_relays(&self) -> Vec<RelayEndpoint> {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .get(&PathSource::ManualPublic)
+            .and_then(|p| p.as_ref().ok())
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn room_relays(&self) -> Vec<RelayEndpoint> {
@@ -925,10 +1052,19 @@ impl Host {
         Ok(())
     }
 
+    pub fn external_server_status(&self) -> Option<ExternalServerStatus> {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .external_server
+            .clone()
+    }
+
     pub(super) async fn request_remote_access_update(
         &self,
         update: RemoteAccessUpdate,
-    ) -> Result<RemoteAccessConfig> {
+    ) -> Result<RemoteAccessUpdateReceipt> {
         let apply = &self
             .remote_access
             .supervisor
@@ -962,7 +1098,7 @@ impl Host {
             .map_err(|_| "remote access transport stopped before completing enrollment")?
     }
 
-    pub(super) async fn request_server_leave(&self) -> Result<()> {
+    pub(super) async fn request_server_leave(&self) -> Result<LeftServer> {
         let apply = &self
             .remote_access
             .supervisor
@@ -1022,6 +1158,7 @@ impl Host {
     pub(super) async fn remote_access_status(
         &self,
         invite_id: Option<String>,
+        owner: bool,
     ) -> Result<RemoteAccessStatus> {
         self.wait_for_remote_access_ready().await?;
         let config = self
@@ -1029,7 +1166,7 @@ impl Host {
             .remote_access_config()
             .await
             .map_err(|error| error.to_string())?;
-        let server_devices = self.server_devices().await?;
+        let server_devices = self.server_devices(owner).await?;
         let now = now()?;
         let invite_state = match invite_id {
             Some(invite_id) => {
@@ -1110,6 +1247,7 @@ impl Host {
             })
             .collect();
         Ok(RemoteAccessStatus {
+            local_computer_name: super::default_host_name(),
             directory_role,
             paths,
             pairing_paths,

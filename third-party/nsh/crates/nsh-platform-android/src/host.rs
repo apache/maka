@@ -123,10 +123,14 @@ pub(crate) struct Host {
     /// The app's keyboard shortcuts, and the keys consumed by them or by
     /// a capture rule, matched on the UI thread.
     pub(crate) keymap: Mutex<crate::keymap::KeymapState>,
+    /// The view a mouse wheel's notches stay on while they keep coming.
+    wheel: Mutex<nsh_core::input::WheelLatch<NodeId>>,
     /// The performance monitor while it runs (`Native.perfMonitor`), used
     /// on the UI thread; each engine started meanwhile records its commits
     /// in it.
     fps: Mutex<Option<crate::fps::Fps>>,
+    plugin_children: Mutex<rustc_hash::FxHashMap<NodeId, Arc<Host>>>,
+    plugin_error_target: Mutex<Option<(EngineControl, NodeId)>>,
     #[cfg(feature = "dev")]
     pub(crate) dev: Mutex<Option<crate::dev::DevSession>>,
     /// A test session's model of the app (`nsh test --target android`):
@@ -137,9 +141,13 @@ pub(crate) struct Host {
 
 impl Host {
     /// The display's density: pixels per point.
-    #[cfg(feature = "dev")]
     pub(crate) fn density(&self) -> f32 {
         self.density.get()
+    }
+
+    /// The channel with the apps this surface runs.
+    pub(crate) fn channel(&self) -> nsh_engine::HostChannel {
+        self.host.clone()
     }
 
     /// Whether the native animation graph runs an animation that ends by
@@ -192,10 +200,139 @@ impl Host {
     /// The embedding app's theme overrides (`None`: the app's own theme):
     /// sent to the running app at once, and to every app loaded later
     /// before its first frame.
-    fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
+    pub(crate) fn set_host_tokens(&self, tokens: Option<nsh_engine::Tokens>) {
         *self.host_tokens.lock().expect("tokens") = tokens.clone();
         if let Some(control) = self.control() {
-            control.set_tokens(tokens);
+            control.set_tokens(tokens.clone());
+        }
+        let children: Vec<Arc<Host>> = self
+            .plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for child in children {
+            child.set_host_tokens(tokens.clone());
+        }
+    }
+
+    pub(crate) fn set_host_tokens_from_parent(&self, tokens: Option<nsh_engine::Tokens>) {
+        *self.host_tokens.lock().expect("tokens") = tokens;
+    }
+
+    pub(crate) fn current_host_tokens(&self) -> Option<nsh_engine::Tokens> {
+        self.host_tokens.lock().expect("tokens").clone()
+    }
+
+    pub(crate) fn current_environment(&self) -> Environment {
+        *self.environment.lock().expect("environment")
+    }
+
+    pub(crate) fn set_viewport_and_environment(&self, size: Size<Points>, env: Environment) {
+        *self.viewport.lock().expect("viewport") = size;
+        *self.environment.lock().expect("environment") = env;
+    }
+
+    pub(crate) fn resize_plugin(&self, size: Size<Points>, env: Environment) {
+        *self.viewport.lock().expect("viewport") = size;
+        *self.environment.lock().expect("environment") = env;
+        if let Some(control) = self.control() {
+            control.resize(size);
+            control.set_environment(env);
+        }
+    }
+
+    pub(crate) fn set_plugin_error_target(&self, target: Option<(EngineControl, NodeId)>) {
+        *self
+            .plugin_error_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = target;
+    }
+
+    pub(crate) fn register_plugin_child(&self, id: NodeId, child: Arc<Host>) {
+        self.plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, child);
+    }
+
+    pub(crate) fn unregister_plugin_child(&self, id: NodeId) {
+        self.plugin_children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    pub(crate) fn stop(self: &Arc<Self>) {
+        *self.answers.lock().expect("answers") = None;
+        let old = self.engine.lock().expect("engine").take();
+        if let Some(old) = old {
+            drop(old);
+            self.app_stopped();
+        }
+        *self.animation_queue.lock().expect("queue") = VecDeque::new();
+        self.keymap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.ui.lock().expect("ui").reset();
+        self.gpu_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.components
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_app_state();
+    }
+
+    pub(crate) fn load_with_config(self: &Arc<Self>, config: EngineConfig) {
+        *self.access.lock().expect("access") = Arc::new(
+            Policy {
+                granted: Some(nsh_engine::Capabilities::default()),
+                ..Policy::default()
+            }
+            .access(),
+        );
+        self.stop();
+        *self.flattener.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+        let web_generation = self.web_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let density = self.density.clone();
+        let tokens = self.host_tokens.lock().expect("tokens").clone();
+        let fonts = self.fonts.lock().expect("fonts").clone();
+        let sink = Sink(self.clone(), web_generation);
+        let setup = move |control: &EngineControl| {
+            if tokens.is_some() {
+                control.set_tokens(tokens);
+            }
+            for font in fonts {
+                control.register_font(font);
+            }
+        };
+        match Engine::start_with(
+            config,
+            move || AndroidTextEngine::new(density.clone()),
+            sink,
+            setup,
+        ) {
+            Ok(engine) => {
+                *self.image_cache.lock().expect("image cache") = engine.image_cache();
+                *self.answers.lock().expect("answers") = Some(engine.control());
+                *self.engine.lock().expect("engine") = Some(engine);
+            }
+            Err(err) => {
+                let message = format!("failed to start the plugin engine: {err}");
+                log::error!("{message}");
+                if let Some((control, id)) = self
+                    .plugin_error_target
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    control.dispatch_event(id, EventKind::Error, EventPayload::Error { message });
+                }
+            }
         }
     }
 
@@ -463,6 +600,22 @@ struct InlineSources {
     pixels: rustc_hash::FxHashSet<Arc<str>>,
 }
 
+/// The images `item` shows.
+fn image_sources(item: &MountItem) -> impl Iterator<Item = &nsh_core::ImageSource> {
+    use nsh_core::{Command, notifications::NotificationCommand};
+    let (first, second) = match item {
+        MountItem::Image {
+            source, options, ..
+        } => (source.as_ref(), options.placeholder.as_ref()),
+        MountItem::Command {
+            command: Command::Notification(NotificationCommand::Show { notification, .. }),
+            ..
+        } => (notification.icon.as_ref(), None),
+        _ => (None, None),
+    };
+    first.into_iter().chain(second)
+}
+
 /// Makes the bytes of the in-memory images `batch` shows (`data:` URIs,
 /// blobs, pixel buffers) reachable by their URI for `Images.java`, and
 /// forgets those no view's source holds any more: returns the pixel buffers
@@ -470,13 +623,7 @@ struct InlineSources {
 fn register_inline_images(host: &Host, batch: &MountBatch) -> Vec<Arc<str>> {
     let mut inline = None;
     for item in &batch.items {
-        let MountItem::Image {
-            source, options, ..
-        } = item
-        else {
-            continue;
-        };
-        for source in source.iter().chain(&options.placeholder) {
+        for source in image_sources(item) {
             let Some(data) = &source.data else { continue };
             let inline =
                 inline.get_or_insert_with(|| host.inline_images.lock().expect("inline images"));
@@ -554,6 +701,10 @@ impl MountSink for Sink {
                         let array = env.byte_array_from_slice(bytes.bytes())?;
                         env.set_object_array_element(&objects, i as i32, array)?;
                     }
+                    Obj::RawBytes(bytes) => {
+                        let array = env.byte_array_from_slice(bytes)?;
+                        env.set_object_array_element(&objects, i as i32, array)?;
+                    }
                     Obj::Layout(layout) => {
                         env.set_object_array_element(&objects, i as i32, layout.as_obj())?;
                     }
@@ -613,6 +764,14 @@ impl MountSink for Sink {
         });
     }
 
+    #[cfg(feature = "js")]
+    fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
+        with_env(|env| {
+            let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
+            crate::package::set_asset_dirs(env, &self.0, "useInstalledExtensionAssets", &dirs)
+        });
+    }
+
     #[cfg(feature = "dev")]
     fn hot_update_failed(&self) {
         if let Some(dev) = self.0.dev.lock().ok().as_ref().and_then(|d| d.as_ref()) {
@@ -621,6 +780,22 @@ impl MountSink for Sink {
     }
 
     fn report_error(&self, message: &str) {
+        if let Some((control, id)) = self
+            .0
+            .plugin_error_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            control.dispatch_event(
+                id,
+                EventKind::Error,
+                EventPayload::Error {
+                    message: message.to_owned(),
+                },
+            );
+            return;
+        }
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.0.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
             model.error(message);
@@ -684,7 +859,7 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             Ok(context) => context,
             Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: no Context for the TLS verifier: {err}");
+                crate::logger::early_error!("nsh: no Context for the TLS verifier: {err}");
                 return;
             }
         };
@@ -704,9 +879,11 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             jni_verifier::Outcome::Ok(()) => {}
             jni_verifier::Outcome::Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: TLS verifier setup failed: {err}");
+                crate::logger::early_error!("nsh: TLS verifier setup failed: {err}");
             }
-            jni_verifier::Outcome::Panic(_) => log::error!("nsh: TLS verifier setup panicked"),
+            jni_verifier::Outcome::Panic(_) => {
+                crate::logger::early_error!("nsh: TLS verifier setup panicked")
+            }
         }
     });
 }
@@ -720,10 +897,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     trace: jboolean,
     support_dir: JString<'_>,
     cache_dir: JString<'_>,
+    making: jlong,
 ) -> jlong {
+    // SAFETY: 0, or the `Making` on the stack of the `AppView::new` that is
+    // making this view, on this thread, until its constructor returns.
+    let mut making = unsafe { (making as *mut crate::view::Making).as_mut() };
+    let options = making.as_mut().and_then(|making| making.options.take());
+    let of_rust = options.is_some();
+    let options = options.unwrap_or_default();
     crate::context::init(&mut env, &view);
     #[cfg(feature = "websocket")]
     init_tls_verifier(&mut env, &view);
+    crate::init_logger();
     let Ok(view) = env.new_global_ref(view) else {
         return 0;
     };
@@ -731,6 +916,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .get_string(&support_dir)
         .ok()
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
+    let support_dir = options.support_dir.or(support_dir);
     let cache_dir = (!cache_dir.is_null())
         .then(|| env.get_string(&cache_dir).ok())
         .flatten()
@@ -747,7 +933,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     let host = Arc::new(Host {
         view,
         density: Density::new(density),
-        trace: trace != 0,
+        trace: trace != 0 || options.trace,
         engine: Mutex::new(None),
         web_generation: AtomicU64::new(0),
         answers: Mutex::new(None),
@@ -762,6 +948,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             // bitmaps with the on-screen canvas's painter.
             canvas_render: true,
             web_evaluate: true,
+            // `WebBox.sendInput`: touches and keys given to the page's view.
+            web_input: true,
+            // A web view's downloads (`WebDownloads.java`): the core's
+            // `StartDownload` and `CancelDownload`.
+            webview_requests: true,
             // wgpu on Vulkan or GLES, in builds with it, until it finds no
             // GPU.
             shaders: nsh_engine::shader::LINKED,
@@ -774,30 +965,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         ui: Mutex::new(ui),
         gpu_views: Mutex::default(),
         epoch: Instant::now(),
-        granted: Mutex::new(None),
-        limits: Mutex::new(nsh_engine::Limits::default()),
-        content_culling: AtomicBool::new(true),
-        runtime: Mutex::new(None),
+        granted: Mutex::new(options.granted),
+        limits: Mutex::new(options.limits),
+        content_culling: AtomicBool::new(options.content_culling),
+        runtime: Mutex::new(options.runtime),
         support_dir,
-        storage: Mutex::new(None),
+        storage: Mutex::new(options.storage),
         access: Mutex::new(Arc::default()),
         host_tokens: Mutex::new(None),
         early_events: Mutex::default(),
         fonts: Mutex::new(Vec::new()),
         inline_images: Mutex::default(),
         flattener: Arc::default(),
-        cache: Mutex::default(),
+        cache: Mutex::new(options.cache),
         system_cache_dir: cache_dir,
         image_cache: Mutex::new(None),
-        host: nsh_engine::HostChannel::new(),
-        components: Mutex::new(crate::component::HostComponents::new()),
+        host: options.host,
+        components: Mutex::new(crate::component::HostComponents::new(
+            of_rust.then_some(options.components),
+        )),
         keymap: Mutex::default(),
+        wheel: Mutex::default(),
         fps: Mutex::new(None),
+        plugin_children: Mutex::default(),
+        plugin_error_target: Mutex::new(None),
         #[cfg(feature = "dev")]
         dev: Mutex::new(None),
         #[cfg(feature = "dev")]
         test_model: Mutex::new(None),
     });
+    if let Some(making) = making {
+        making.host = Some(host.clone());
+    }
     Box::into_raw(Box::new(host)) as jlong
 }
 
@@ -1363,6 +1562,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_destroy(
     let host = unsafe { Box::from_raw(handle as *mut Arc<Host>) };
     #[cfg(feature = "dev")]
     drop(host.dev.lock().expect("dev").take());
+    let children: Vec<Arc<Host>> = host
+        .plugin_children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, child)| child)
+        .collect();
+    for child in children {
+        child.stop();
+    }
     *host.answers.lock().expect("answers") = None;
     drop(host.engine.lock().expect("engine").take());
     // The surface's pixel buffers go with it.
@@ -1426,6 +1635,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     capabilities: JString<'_>,
     app: JString<'_>,
     updater: JString<'_>,
+    extensions: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
@@ -1461,16 +1671,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
-    // it downloaded instead.
+    // it downloaded instead, and its extensions beside either.
     #[cfg(feature = "js")]
-    if bytecode != 0
-        && !updater.is_null()
-        && let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater)
-    {
-        return host.load(run);
+    if bytecode != 0 && !updater.is_null() {
+        if let Some(run) = crate::package::downloaded(&mut env, host, &mut bundle, &updater) {
+            bundle = run;
+        }
+        crate::package::extensions(&mut env, host, &mut bundle, &extensions);
     }
     #[cfg(not(feature = "js"))]
-    let _ = updater;
+    let _ = (updater, extensions);
     host.load(bundle);
 }
 
@@ -1687,6 +1897,21 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
             control.remount();
         }
     }
+    let children: Vec<Arc<Host>> = host
+        .plugin_children
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for child in children {
+        let size = *child.viewport.lock().expect("viewport");
+        let child_env = crate::plugin_surface::child_environment(environment, size);
+        *child.environment.lock().expect("environment") = child_env;
+        if let Some(control) = child.control() {
+            control.set_environment(child_env);
+        }
+    }
 }
 
 /// The software keyboard moved in the surface's window, and `environment`
@@ -1799,7 +2024,8 @@ fn pointer_type(kind: jint) -> nsh_core::PointerType {
 }
 
 /// A mouse event of view `id` (see `Native.mouse`): `onMouseEnter`,
-/// `onMouseMove` or `onMouseLeave`.
+/// `onMouseMove` or `onMouseLeave`, or the `onContextMenu` of its secondary
+/// button or of the keyboard.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_mouse(
@@ -1820,7 +2046,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
     let Some(kind) = encode::kind_from(kind).filter(|k| {
         matches!(
             k,
-            EventKind::MouseEnter | EventKind::MouseMove | EventKind::MouseLeave
+            EventKind::MouseEnter
+                | EventKind::MouseMove
+                | EventKind::MouseLeave
+                | EventKind::ContextMenu
         )
     }) else {
         return;
@@ -1832,16 +2061,134 @@ extern "system" fn Java_com_longbridge_nsh_Native_mouse(
         cmd: modifiers & 8 != 0,
         alt_graph: false,
     };
-    // Android's hover events only come with no button down.
-    let event = nsh_core::MouseEvent::new(
+    let (position, page) = (point(px(x), px(y)), point(px(page_x), px(page_y)));
+    let payload = if kind == EventKind::ContextMenu {
+        EventPayload::ContextMenu(nsh_core::ContextMenuEvent::new(
+            position,
+            page,
+            modifiers,
+            // -1: the keyboard asked.
+            (pointer >= 0).then(|| pointer_type(pointer)),
+        ))
+    } else {
+        // Android's hover events only come with no button down.
+        EventPayload::Mouse(
+            nsh_core::MouseEvent::new(position, page, modifiers, None).with_pointer(
+                pointer_type(pointer),
+                0.0,
+                0.0,
+                0.0,
+            ),
+        )
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(id as NodeId, kind, payload);
+    }
+}
+
+/// Which view hears a mouse wheel, and whether it takes it (see
+/// `Native.wheelTarget`): the rules every backend follows
+/// ([`nsh_core::input::wheel_listener`], [`nsh_core::input::WheelLatch`]).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_wheelTarget(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    views: JIntArray<'_>,
+    kinds: JIntArray<'_>,
+    pan: JFloatArray<'_>,
+    horizontal: jboolean,
+    control: jboolean,
+    alive: jboolean,
+    scrolled_horizontal: jboolean,
+    scrolled: jlong,
+    time: jlong,
+) -> jlong {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let count = env.get_array_length(&views).unwrap_or(0) as usize;
+    let (mut ids, mut flags) = (vec![0; count], vec![0; count]);
+    if env.get_int_array_region(&views, 0, &mut ids).is_err()
+        || env.get_int_array_region(&kinds, 0, &mut flags).is_err()
+    {
+        return -1;
+    }
+    let activation = (!pan.is_null())
+        .then(|| {
+            let mut v = [0f32; 6];
+            env.get_float_array_region(&pan, 0, &mut v).ok()?;
+            Some(encode::pan_activation(v))
+        })
+        .flatten();
+    let (horizontal, time) = (horizontal != 0, time as f64);
+    // Notches a scroll view moved by stay with it while they keep coming.
+    let scrolling = scrolled >= 0
+        && nsh_core::input::latch_holds(
+            scrolled_horizontal != 0,
+            scrolled as f64,
+            horizontal,
+            time,
+        );
+    let routed = host.wheel.lock().expect("wheel").route(
+        // Android reports a wheel's notches alone; a touchpad's scroll comes
+        // as a finger's drag.
+        nsh_core::input::WheelStep::Discrete {
+            horizontal,
+            precise: false,
+            time,
+        },
+        true,
+        scrolling,
+        |_| alive != 0,
+        || {
+            let (view, takes) = nsh_core::input::wheel_listener(
+                ids.iter().zip(&flags),
+                |(_, kind)| *kind & 1 != 0,
+                |(_, kind)| *kind & 2 != 0,
+            )?;
+            let along = nsh_core::input::wheel_along(activation, horizontal, control != 0);
+            Some((*view.0 as NodeId, takes && along))
+        },
+    );
+    match routed {
+        Some((id, takes)) => i64::from(id) | i64::from(takes) << 32,
+        None => -1,
+    }
+}
+
+/// `onWheel` of view `id` (see `Native.wheel`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_wheel(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    x: jfloat,
+    y: jfloat,
+    page_x: jfloat,
+    page_y: jfloat,
+    dx: jfloat,
+    dy: jfloat,
+    modifiers: jint,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let event = nsh_core::WheelEvent::new(
         point(px(x), px(y)),
         point(px(page_x), px(page_y)),
-        modifiers,
-        None,
-    )
-    .with_pointer(pointer_type(pointer), 0.0, 0.0, 0.0);
+        nsh_core::WheelDelta::Lines(point(dx, dy)),
+        nsh_core::keymap::Modifiers {
+            ctrl: modifiers & 1 != 0,
+            alt: modifiers & 2 != 0,
+            shift: modifiers & 4 != 0,
+            cmd: modifiers & 8 != 0,
+            alt_graph: false,
+        },
+    );
     if let Some(control) = host.control() {
-        control.dispatch_event(id as NodeId, kind, EventPayload::Mouse(event));
+        control.dispatch_event(id as NodeId, EventKind::Wheel, EventPayload::Wheel(event));
     }
 }
 
@@ -2081,6 +2428,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_paste(
     }
 }
 
+/// Text dropped on view `id` (see `Native.textDrop`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_textDrop(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    text: JString<'_>,
+    html: JString<'_>,
+    x: jfloat,
+    y: jfloat,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let text: String = env.get_string(&text).map(Into::into).unwrap_or_default();
+    let html: String = env.get_string(&html).map(Into::into).unwrap_or_default();
+    if text.is_empty() && html.is_empty() {
+        return;
+    }
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::TextDrop,
+            EventPayload::TextDrop(Box::new(nsh_core::TextDrop::new(
+                text,
+                html,
+                point(px(x), px(y)),
+            ))),
+        );
+    }
+}
+
 /// A file drag's enter or drop (`FileDrops.java`): `kind` is
 /// `onFileDragEnter` or `onFileDrop`, `uris` the files' `file:` URLs; a
 /// drop's point (`x`, `y`) is in the surface's points, as `pageX` / `pageY`.
@@ -2181,24 +2560,25 @@ extern "system" fn Java_com_longbridge_nsh_Native_canvasImage(
     }
 }
 
-/// Folds the caret Java reports as numbers (`caretX`, `caretY`,
-/// `caretWidth`, `caretHeight`, in dp) into `onCaretMove`'s `bounds`.
-fn caret_bounds(fields: &mut Vec<(&'static str, PayloadValue)>) {
-    let mut caret = [0.0f32; 4];
+/// Folds the box Java reports as numbers (`boundsX`, `boundsY`,
+/// `boundsWidth`, `boundsHeight`, in dp) into the `bounds` of `onCaretMove`
+/// (the caret) or `onSelectionChange` (the selected text).
+fn fold_bounds(fields: &mut Vec<(&'static str, PayloadValue)>) {
+    let mut sides = [0.0f32; 4];
     fields.retain(|(key, value)| {
         let slot = match *key {
-            "caretX" => 0,
-            "caretY" => 1,
-            "caretWidth" => 2,
-            "caretHeight" => 3,
+            "boundsX" => 0,
+            "boundsY" => 1,
+            "boundsWidth" => 2,
+            "boundsHeight" => 3,
             _ => return true,
         };
         if let PayloadValue::Number(n) = value {
-            caret[slot] = *n as f32;
+            sides[slot] = *n as f32;
         }
         false
     });
-    let [x, y, width, height] = caret;
+    let [x, y, width, height] = sides;
     fields.push((
         "bounds",
         PayloadValue::Bounds(nsh_core::Bounds {
@@ -2312,10 +2692,10 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "pressed" => "pressed",
         "reason" => "reason",
         "composing" => "composing",
-        "caretX" => "caretX",
-        "caretY" => "caretY",
-        "caretWidth" => "caretWidth",
-        "caretHeight" => "caretHeight",
+        "boundsX" => "boundsX",
+        "boundsY" => "boundsY",
+        "boundsWidth" => "boundsWidth",
+        "boundsHeight" => "boundsHeight",
         "kind" => "kind",
         "durationMs" => "durationMs",
         "positionMs" => "positionMs",
@@ -2331,6 +2711,163 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
             .flat_map(|&(node, offset)| [node, offset])
             .find(|&field| field == other)?,
     })
+}
+
+/// A Java string, or `None` for null.
+fn java_string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    env.get_string(s).ok().map(String::from)
+}
+
+/// Web view `id`'s page started a download (see `Native.downloadOffer`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    download: JString<'_>,
+    url: JString<'_>,
+    filename: JString<'_>,
+    mime_type: JString<'_>,
+    source: JString<'_>,
+) {
+    use nsh_core::webview::{self, DownloadOffer, WebDownloadSource};
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let (Some(download), Some(url)) = (
+        java_string(&mut env, &download),
+        java_string(&mut env, &url),
+    ) else {
+        return;
+    };
+    let source = match java_string(&mut env, &source).as_deref() {
+        Some("request") => WebDownloadSource::Request,
+        _ => WebDownloadSource::None,
+    };
+    let offer = DownloadOffer {
+        id: download,
+        url,
+        filename: java_string(&mut env, &filename).unwrap_or_default(),
+        mime_type: java_string(&mut env, &mime_type),
+        // Not the WebView's length: maybe a compressed one, and the core
+        // holds the file to a declared size.
+        bytes: None,
+        // The listener does not say how the page asked.
+        method: None,
+        source,
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::DownloadOffer,
+            webview::download_offer(&offer),
+        );
+    }
+}
+
+/// A download of web view `id` received bytes (see `Native.downloadProgress`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_downloadProgress(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    download: JString<'_>,
+    received: jlong,
+) {
+    use nsh_core::webview::{self, DownloadProgress};
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(download) = java_string(&mut env, &download) else {
+        return;
+    };
+    let progress = DownloadProgress {
+        id: download,
+        received: received.max(0) as u64,
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::DownloadProgress,
+            webview::download_progress(&progress),
+        );
+    }
+}
+
+/// A download of web view `id` stopped writing (see `Native.downloadEnd`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+extern "system" fn Java_com_longbridge_nsh_Native_downloadEnd(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    download: JString<'_>,
+    finished: jboolean,
+    bytes: jlong,
+    code: JString<'_>,
+    message: JString<'_>,
+) {
+    use nsh_core::webview::{self, DownloadEnd, DownloadOutcome};
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(download) = java_string(&mut env, &download) else {
+        return;
+    };
+    let outcome = if finished != 0 {
+        DownloadOutcome::Finished {
+            bytes: bytes.max(0) as u64,
+        }
+    } else {
+        DownloadOutcome::Failed {
+            code: java_string(&mut env, &code),
+            message: java_string(&mut env, &message).unwrap_or_default(),
+        }
+    };
+    let end = DownloadEnd {
+        id: download,
+        outcome,
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::DownloadEnd,
+            webview::download_end(&end),
+        );
+    }
+}
+
+/// The core's web view request was carried out (see `Native.webViewReply`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_webViewReply(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    id: jint,
+    request: JString<'_>,
+    error: JString<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    // The id the core gave, written in decimal (`encode.rs`).
+    let Some(request) = java_string(&mut env, &request).and_then(|r| r.parse::<u64>().ok()) else {
+        return;
+    };
+    let result = match java_string(&mut env, &error) {
+        Some(error) => Err(error),
+        None => Ok(nsh_core::JsonValue::Null),
+    };
+    if let Some(control) = host.control() {
+        control.dispatch_event(
+            id as NodeId,
+            EventKind::WebViewReply,
+            nsh_core::webview::reply(request, result),
+        );
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2430,8 +2967,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
                 fields.push((key, v));
             }
         }
-        if kind == EventKind::CaretMove {
-            caret_bounds(&mut fields);
+        // An area's selection without a place, and an input's, have none.
+        if fields.iter().any(|(key, _)| *key == "boundsX") {
+            fold_bounds(&mut fields);
         }
         if kind == EventKind::Audio {
             // `Audio.java`'s reports are the core's own typed events.

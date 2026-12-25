@@ -25,9 +25,10 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction,
-    CATransform3D, kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
-    kCAFilterLinear, kCAFilterNearest, kCAGravityResize, kCALineCapRound,
+    CAAnimation, CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer,
+    CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
+    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -83,11 +84,19 @@ pub(crate) struct Decor {
     rendering: ImageRendering,
     /// The image, kept to switch between plain and tinted display.
     contents: Option<(Retained<CGImage>, CGFloat)>,
+    /// Its natural size in points (the source's, not the decoded raster's
+    /// pixels over the screen scale), for `none` and `scale-down`.
+    natural: (f32, f32),
     /// `tintColor`: the image layer shows this color through a mask of the
     /// image.
     tint: Option<(Color, Retained<CALayer>)>,
     /// Borders whose sides differ: one even-odd ring per color.
     ring: Vec<Retained<CAShapeLayer>>,
+    /// On scroll views, viewport-fixed layers pinned by `NshScrollView`:
+    /// `back` holds `fill`, gradients and inset shadows (below content, as on
+    /// a view); `front` holds `stroke`, `ring`, outline and brightness veil.
+    back_overlay: Option<Retained<CALayer>>,
+    front_overlay: Option<Retained<CALayer>>,
     /// The shapes depend on the view's size: update them on resize.
     sized: bool,
     /// Layered shadows, gradients, outline, backdrop blur.
@@ -177,11 +186,12 @@ impl Decor {
         self.sized
     }
 
-    /// Shows `image` (fading in over `fade` seconds); an animated image
-    /// plays its frames, forever.
-    pub(crate) fn set_image(&mut self, image: Option<&UIImage>, fade: f64) {
+    /// Shows `image` with its natural size in points (fading in over `fade`
+    /// seconds); an animated image plays its frames, forever.
+    pub(crate) fn set_image(&mut self, image: Option<(&UIImage, (f32, f32))>, fade: f64) {
+        self.natural = image.map_or((0.0, 0.0), |(_, natural)| natural);
         // SAFETY: plain getters on a valid image.
-        self.contents = image.and_then(|i| unsafe { i.CGImage().map(|cg| (cg, i.scale())) });
+        self.contents = image.and_then(|(i, _)| unsafe { i.CGImage().map(|cg| (cg, i.scale())) });
         let Some(layer) = self.picture.clone() else {
             return;
         };
@@ -200,7 +210,7 @@ impl Decor {
         }
         quiet(|| self.fit_contents());
         // SAFETY: plain getters on a valid image.
-        let frames = image.and_then(|i| unsafe { i.images().map(|f| (f, i.duration())) });
+        let frames = image.and_then(|(i, _)| unsafe { i.images().map(|f| (f, i.duration())) });
         if let Some((frames, duration)) = frames.filter(|(f, _)| f.count() > 1)
             && self.tint.is_none()
         {
@@ -260,6 +270,12 @@ impl Decor {
         self.mode
     }
 
+    /// The frame the picture layer sits at, for tests.
+    #[cfg(test)]
+    pub(crate) fn picture_frame(&self) -> CGRect {
+        self.picture.as_ref().map_or(CGRect::ZERO, |p| p.frame())
+    }
+
     /// How an image view fits its image (`objectFit`), where it places
     /// it (`objectPosition`) and how it scales its pixels (`imageRendering`).
     pub(crate) fn set_fit(
@@ -284,14 +300,7 @@ impl Decor {
             return;
         };
         let bounds = layer.bounds().size;
-        let natural = self.contents.as_ref().map_or((0.0, 0.0), |(cg, scale)| {
-            let scale = scale.max(0.01);
-            (
-                (CGImage::width(Some(cg)) as CGFloat / scale) as f32,
-                (CGImage::height(Some(cg)) as CGFloat / scale) as f32,
-            )
-        });
-        let natural = size(px(natural.0), px(natural.1));
+        let natural = size(px(self.natural.0), px(self.natural.1));
         let bounds = size(px(bounds.width as f32), px(bounds.height as f32));
         let fitted = self.mode.fit(natural, bounds, self.position);
         let frame = CGRect::new(
@@ -470,17 +479,43 @@ impl Decor {
         quiet(|| self.apply_quietly(view, kind, style, background, mtm));
     }
 
-    /// Like [`Decor::apply`], letting the current transaction animate the
-    /// changes of the extra layers (transitions).
-    pub(crate) fn apply_animated(
-        &mut self,
-        view: &UIView,
-        kind: Kind,
-        style: &ViewStyle,
-        background: Color,
-        mtm: MainThreadMarker,
+    pub(crate) fn transition_keys(
+        &self,
+        visit: &mut impl FnMut(u8, &CALayer, &[&'static NSString]),
     ) {
-        self.apply_quietly(view, kind, style, background, mtm);
+        use nsh_core::TransitionProps as P;
+        if let Some(fill) = &self.fill {
+            visit(P::COLORS, fill, &[ns_string!("fillColor")]);
+            visit(P::SHAPE, fill, &[ns_string!("path")]);
+        }
+        if let Some(stroke) = &self.stroke {
+            visit(P::COLORS, stroke, &[ns_string!("strokeColor")]);
+            visit(
+                P::SHAPE,
+                stroke,
+                &[ns_string!("path"), ns_string!("lineWidth")],
+            );
+        }
+        for ring in &self.ring {
+            visit(P::COLORS, ring, &[ns_string!("fillColor")]);
+            visit(P::SHAPE, ring, &[ns_string!("path")]);
+        }
+        if let Some(content) = &self.content {
+            let layer = content.layer();
+            visit(P::COLORS, &layer, &[ns_string!("borderColor")]);
+            visit(
+                P::SHAPE,
+                &layer,
+                &[ns_string!("cornerRadius"), ns_string!("borderWidth")],
+            );
+        }
+        if let Some(mask) = &self.mask {
+            visit(P::SHAPE, mask, &[ns_string!("path")]);
+        }
+        if let Some(image) = &self.image {
+            visit(P::SHAPE, image, &[ns_string!("cornerRadius")]);
+        }
+        self.visual.transition_keys(visit);
     }
 
     /// Like [`Decor::apply`] once `view` was resized in a UIKit animation
@@ -528,6 +563,17 @@ impl Decor {
             // UIKit's frame animations add an offset to the model value;
             // these run from one value to the other.
             a.setAdditive(false);
+            // The view keeps its speed as UIKit's spring interrupts another,
+            // which still adds to it; these replace theirs, so they take the
+            // speed over. Not one with a begin time: they stood still through
+            // its delay, or it joins the keyboard's motion under way
+            // (`KeyboardMotion::aligned`), where a speed would count from
+            // back when that began.
+            if let Some(spring) = a.downcast_ref::<CASpringAnimation>()
+                && spring.beginTime() == 0.0
+            {
+                spring.setInitialVelocity(crate::spring::carried(&l, key, &from, &to));
+            }
             a.setRemovedOnCompletion(true);
             l.addAnimation_forKey(&a, Some(key));
         }
@@ -704,12 +750,48 @@ impl Decor {
         }
         set_corners(&layer, r, corners, raw.continuous);
 
+        // A scroll view's sublayers scroll with its content: viewport-fixed
+        // decorations go into back / front overlays that `NshScrollView` keeps
+        // at its viewport. Inset shadows stay below content, as on a view.
+        let effects = style.effects.as_deref();
+        let has_inset =
+            effects.is_some_and(|e| e.box_shadows.iter().any(|s| s.inset && s.is_visible()));
+        let has_grad =
+            effects.is_some_and(|e| !e.background_clip_text && !e.background_images.is_empty());
+        let back_needed = kind == Kind::Scroll && (fill || has_inset || has_grad);
+        let front_needed = kind == Kind::Scroll
+            && (stroke
+                || ring
+                || crate::visual::filter_brightness(style) < 1.0
+                || style.outline.is_visible());
+        let sync_overlay = |slot: &mut Option<Retained<CALayer>>, needed: bool, z: CGFloat| match (
+            needed,
+            slot.is_some(),
+        ) {
+            (true, false) => {
+                let o = CALayer::new();
+                o.setAnchorPoint(CGPoint::ZERO);
+                o.setZPosition(z);
+                layer.addSublayer(&o);
+                *slot = Some(o);
+            }
+            (false, true) => {
+                if let Some(o) = slot.take() {
+                    o.removeFromSuperlayer();
+                }
+            }
+            _ => {}
+        };
+        sync_overlay(&mut self.back_overlay, back_needed, BEHIND);
+        sync_overlay(&mut self.front_overlay, front_needed, IN_FRONT);
+
         // Background.
+        let fill_paint = self.back_overlay.clone().unwrap_or_else(|| paint.clone());
         match (fill, &self.fill) {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
-                paint.insertSublayer_atIndex(&f, 0);
+                fill_paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
             }
@@ -720,6 +802,7 @@ impl Decor {
             _ => {}
         }
         if let Some(f) = &self.fill {
+            crate::visual::ensure_parent(&fill_paint, f);
             f.setFrame(local);
             f.setPath(Some(&rounded(local, radii)));
         }
@@ -728,11 +811,13 @@ impl Decor {
         // Border: a stroke behind the children or for odd corners, else the
         // layer's own (on the content view when there is one, so the
         // children do not cover it).
+        let border_paint = self.front_overlay.clone().unwrap_or_else(|| paint.clone());
+
         match (stroke, &self.stroke) {
             (true, None) => {
                 let s = CAShapeLayer::new();
                 s.setFillColor(None);
-                paint.addSublayer(&s);
+                border_paint.addSublayer(&s);
                 self.stroke = Some(s);
             }
             (false, Some(s)) => {
@@ -743,6 +828,7 @@ impl Decor {
         }
         let (bw, bc) = uniform.unwrap_or((0.0, Color::TRANSPARENT));
         if let Some(s) = &self.stroke {
+            crate::visual::ensure_parent(&border_paint, s);
             s.setZPosition(if border_behind {
                 BORDER_BEHIND
             } else {
@@ -780,7 +866,7 @@ impl Decor {
             });
         }
         self.set_ring(
-            paint.as_ref(),
+            border_paint.as_ref(),
             ring.then_some(borders),
             local,
             radii,
@@ -800,9 +886,7 @@ impl Decor {
                 layer.setBorderWidth(0.0);
                 c.setFrame(local);
                 let cl = c.layer();
-                crate::interaction::animate_geometry(&cl, ns_string!("cornerRadius"), || {
-                    set_corners(&cl, r, corners, raw.continuous);
-                });
+                set_corners(&cl, r, corners, raw.continuous);
                 match shared {
                     Some(_) => {
                         cl.setMasksToBounds(true);
@@ -876,8 +960,26 @@ impl Decor {
             layer.setShadowOpacity(0.0);
             layer.setShadowPath(None);
         }
-        self.visual
-            .apply(view, self.glass.as_deref(), style, local, radii, kind, mtm);
+        self.visual.apply(
+            view,
+            self.glass.as_deref(),
+            style,
+            local,
+            radii,
+            self.back_overlay.as_deref(),
+            self.front_overlay.as_deref(),
+            kind,
+            mtm,
+        );
+        if kind == Kind::Scroll {
+            let backdrop = self.visual.backdrop_view().map(|v| v.layer());
+            crate::native_view::set_viewport_layers(
+                view,
+                self.front_overlay.as_deref(),
+                self.back_overlay.as_deref(),
+                backdrop.as_deref(),
+            );
+        }
     }
 
     /// Draws borders with differing sides: the ring between the outer and
@@ -1068,18 +1170,54 @@ fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     crate::interaction::value(presented.as_deref().unwrap_or(layer), key)
 }
 
-/// The animation UIKit just gave `layer`'s frame (the last one added): its
-/// timing is what the layers drawn at the view's size move with.
+/// The animation UIKit just gave `layer`'s frame: its timing is what the
+/// layers drawn at the view's size move with. An interrupted one runs on
+/// beside it, and UIKit lists the newer one first, so they are told apart by
+/// when they were added ([`dated_back`]) or else begin: one just added has no
+/// begin time until it is committed.
 fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    let since = |a: &CABasicAnimation| {
+        // SAFETY: an animation answers `nil` for a key it does not know.
+        let added: Option<Retained<AnyObject>> = unsafe { msg_send![a, valueForKey: added_key()] };
+        let added = added.and_then(|v| v.downcast::<NSNumber>().ok());
+        match (added, a.beginTime()) {
+            (Some(added), _) => added.as_f64(),
+            (None, 0.0) => f64::INFINITY,
+            (None, begin) => begin,
+        }
+    };
     let keys = layer.animationKeys()?.to_vec();
-    keys.iter().rev().find_map(|key| {
+    let frames = keys.iter().filter_map(|key| {
         if !(key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))) {
             return None;
         }
         // SAFETY: a plain getter.
         let a = unsafe { layer.animationForKey(key) }?;
         a.downcast::<CABasicAnimation>().ok()
+    });
+    frames.reduce(|newest, a| {
+        if since(&a) > since(&newest) {
+            a
+        } else {
+            newest
+        }
     })
+}
+
+/// Lets `animation`, added to a layer at `now`, begin at `begin` before that
+/// (both in the layer's time), and still count as the newest of its frame's.
+pub(crate) fn dated_back(animation: &CAAnimation, begin: f64, now: f64) {
+    animation.setBeginTime(begin);
+    let now = NSNumber::new_f64(now);
+    // SAFETY: Core Animation keeps a value of any key with an animation.
+    unsafe {
+        let _: () = msg_send![animation, setValue: &*now, forKey: added_key()];
+    }
+}
+
+/// The key [`dated_back`] notes the time under.
+fn added_key() -> &'static NSString {
+    ns_string!("nshAdded")
 }
 
 /// `p ↦ k·p + at`, a scale of the children of a shared element's move
@@ -1447,9 +1585,105 @@ mod tests {
     use nsh_core::{BoxShadow, Effects, Style, StyleValue};
     use nsh_platform_apple::canvas_image::bitmap_context;
     use objc2_core_graphics::{CGBitmapContextGetData, CGPath};
-    use objc2_quartz_core::CASpringAnimation;
+    use objc2_quartz_core::CACurrentMediaTime;
 
     use super::*;
+
+    #[test]
+    fn delay_only_holds_opacity_until_the_model_value_is_revealed() {
+        let layer = CALayer::new();
+        let key = ns_string!("opacity");
+        let mut style = Style::default();
+        style
+            .set("transition", StyleValue::Str("opacity 0ms linear 150ms"))
+            .unwrap();
+        let changes = crate::interaction::style_changes(
+            &layer,
+            &Decor::default(),
+            &ViewStyle::default(),
+            &style.view,
+        );
+        quiet(|| layer.setOpacity(0.25));
+        for change in changes {
+            change.start();
+        }
+        // SAFETY: read the animation installed on this layer.
+        let hold = unsafe { layer.animationForKey(key) }
+            .unwrap()
+            .downcast::<CABasicAnimation>()
+            .unwrap();
+        assert_eq!(hold.duration(), 0.15);
+        assert_eq!(hold.beginTime(), 0.0);
+        for endpoint in [hold.fromValue(), hold.toValue()] {
+            assert_eq!(
+                endpoint
+                    .unwrap()
+                    .downcast::<NSNumber>()
+                    .unwrap()
+                    .floatValue(),
+                1.0
+            );
+        }
+        assert!(hold.isRemovedOnCompletion());
+        assert_eq!(layer.opacity(), 0.25);
+    }
+
+    #[test]
+    fn style_tracks_keep_their_targets_and_cancel_on_the_owning_layers() {
+        use crate::interaction::style_changes;
+        let layer = CALayer::new();
+        let stroke = CAShapeLayer::new();
+        let ring = CAShapeLayer::new();
+        let decor = Decor {
+            stroke: Some(stroke.clone()),
+            ring: vec![ring.clone()],
+            ..Default::default()
+        };
+        let mut style = Style::default();
+        style
+            .set(
+                "transition",
+                StyleValue::Str("colors 150ms linear 40ms, border-width 250ms, opacity 100ms"),
+            )
+            .unwrap();
+        let style = style.view;
+        quiet(|| {
+            stroke.setStrokeColor(cg_color(Color::BLACK).as_deref());
+            ring.setFillColor(cg_color(Color::BLACK).as_deref());
+            stroke.setLineWidth(1.0);
+        });
+        let before = style_changes(&layer, &decor, &ViewStyle::default(), &style);
+        quiet(|| {
+            stroke.setStrokeColor(cg_color(Color(0xffff_ffff)).as_deref());
+            ring.setFillColor(cg_color(Color(0xffff_ffff)).as_deref());
+            stroke.setLineWidth(2.0);
+        });
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        for change in before {
+            change.start();
+        }
+        // SAFETY: read only the animations installed on these layers.
+        let animation = |layer: &CALayer, key| unsafe { layer.animationForKey(key) }.unwrap();
+        let color = ns_string!("strokeColor");
+        let width = ns_string!("lineWidth");
+        let start = animation(&stroke, color).beginTime();
+        assert!(start >= now + 0.039);
+        assert_eq!(animation(&stroke, color).duration(), 0.15);
+        assert_eq!(animation(&ring, ns_string!("fillColor")).duration(), 0.15);
+        assert_eq!(animation(&stroke, width).duration(), 0.25);
+        let before = style_changes(&layer, &decor, &style, &style);
+        quiet(|| layer.setOpacity(0.5));
+        for change in before {
+            change.start();
+        }
+        assert_eq!(animation(&stroke, color).beginTime(), start);
+        let mut reduced = style.clone();
+        reduced.additional_transitions = None;
+        let _ = style_changes(&layer, &decor, &style, &reduced);
+        // SAFETY: a plain getter.
+        assert!(unsafe { stroke.animationForKey(width) }.is_none());
+        assert_eq!(animation(&stroke, color).beginTime(), start);
+    }
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {
@@ -1741,6 +1975,44 @@ mod tests {
         }
     }
 
+    /// The newest animation of a frame, whatever the order and the begin
+    /// times: one that joins the keyboard's motion begins before the one it
+    /// interrupts.
+    #[test]
+    fn the_newest_frame_animation_is_the_one_added_last() {
+        let layer = CALayer::new();
+        let add = |key: &NSString, damping: f64, date: &dyn Fn(&CASpringAnimation)| {
+            let a = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+            a.setDamping(damping);
+            a.setDuration(100.0);
+            date(&a);
+            layer.addAnimation_forKey(&a, Some(key));
+        };
+        let newest = || {
+            let a = frame_animation(&layer).expect("an animation");
+            a.downcast::<CASpringAnimation>()
+                .expect("a spring")
+                .damping()
+        };
+        let now = CACurrentMediaTime();
+        CATransaction::begin();
+        add(ns_string!("bounds.size-2"), 2.0, &|a| {
+            a.setBeginTime(now - 0.1)
+        });
+        add(ns_string!("bounds.size"), 1.0, &|a| {
+            a.setBeginTime(now - 0.4)
+        });
+        assert_eq!(newest(), 2.0);
+        add(ns_string!("bounds.size-3"), 3.0, &|a| {
+            dated_back(a, now - 0.6, now)
+        });
+        add(ns_string!("position"), 1.0, &|a| a.setBeginTime(now - 0.4));
+        assert_eq!(newest(), 3.0);
+        add(ns_string!("bounds.size-4"), 4.0, &|_| {});
+        assert_eq!(newest(), 4.0);
+        CATransaction::commit();
+    }
+
     /// Once a layout animation resized a view (UIKit's spring on its own
     /// layer's frame), what is drawn at its size moves with it: the box
     /// shadow and its mask start from the old size on that spring. They
@@ -1816,6 +2088,442 @@ mod tests {
             };
             assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
             assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
+            assert_eq!(a.initialVelocity(), 0.0, "{key} starts from rest");
+            // As if it had been under way for a while, on a spring so soft
+            // that a busy machine still finds it moving.
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let a: Retained<CASpringAnimation> = unsafe { msg_send![&*a, copy] };
+            a.setStiffness(5.0);
+            a.setDamping(4.4);
+            a.setDuration(5.0);
+            a.setBeginTime(CACurrentMediaTime() - 0.4);
+            layer.addAnimation_forKey(&a, Some(key));
         }
+
+        // Sent back midway, the view goes on at its speed (UIKit's springs
+        // add up), and what is drawn at its size with it.
+        view.setBounds(CGRect::new(CGPoint::ZERO, old));
+        view.layer()
+            .addAnimation_forKey(&spring, Some(ns_string!("bounds.size-2")));
+        // The interrupted one runs on, listed after the new one as UIKit's.
+        // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+        let under_way: Retained<CASpringAnimation> = unsafe { msg_send![&*spring, copy] };
+        under_way.setBeginTime(CACurrentMediaTime() - 0.4);
+        under_way.setDuration(5.0);
+        view.layer()
+            .removeAnimationForKey(ns_string!("bounds.size"));
+        view.layer()
+            .addAnimation_forKey(&under_way, Some(ns_string!("bounds.size")));
+        decor.apply_along(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+        for (layer, key) in [
+            (&*shadow, ns_string!("shadowPath")),
+            (&*shadow, ns_string!("bounds")),
+            (&*mask, ns_string!("path")),
+        ] {
+            // SAFETY: a plain getter.
+            let a = unsafe { layer.animationForKey(key) }
+                .and_then(|a| a.downcast::<CASpringAnimation>().ok())
+                .unwrap_or_else(|| panic!("{key} moves back on the view's spring"));
+            let v = a.initialVelocity();
+            assert!(
+                (-10.0..-0.05).contains(&v),
+                "{key} goes on where it went: {v}"
+            );
+        }
+    }
+
+    fn make_border_scroll(
+        mtm: MainThreadMarker,
+    ) -> (Retained<UIView>, Retained<objc2_ui_kit::UIScrollView>) {
+        let host = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(260.0, 260.0)),
+        );
+        host.addSubview(&crate::native_view::scroll_view(mtm));
+        let scroll = crate::mount::first_scroll_view(&host).unwrap();
+        scroll.setFrame(CGRect::new(
+            CGPoint::new(20.0, 20.0),
+            CGSize::new(220.0, 220.0),
+        ));
+        scroll.setContentSize(CGSize::new(900.0, 2000.0));
+        (host, scroll)
+    }
+
+    fn apply_border_kv(
+        decor: &mut Decor,
+        scroll: &UIView,
+        kv: &[(&str, StyleValue)],
+        mtm: MainThreadMarker,
+    ) {
+        let mut style = Style::default();
+        for &(k, ref v) in kv {
+            style.set(k, v.clone()).unwrap();
+        }
+        decor.apply(scroll, Kind::Scroll, &style.view, Color::TRANSPARENT, mtm);
+    }
+
+    /// Renders `host` offscreen into fresh BGRA bytes (rows still bottom-up in
+    /// the raw buffer; `red_at` maps top-down coordinates).
+    fn render_bgra(host: &UIView) -> Vec<u8> {
+        let cx = bitmap_context(260, 260).unwrap();
+        host.layer().renderInContext(&cx);
+        // SAFETY: live 260x260 bitmap of 4-byte BGRA pixels.
+        unsafe {
+            std::slice::from_raw_parts(
+                CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                260 * 260 * 4,
+            )
+            .to_vec()
+        }
+    }
+
+    fn red_at(px: &[u8], x: usize, y: usize) -> bool {
+        let i = 4 * ((259 - y) * 260 + x);
+        px[i + 2] > 150 && px[i + 1] < 90 && px[i] < 100
+    }
+
+    fn red_frac(px: &[u8], horiz: bool, fixed: usize, a: usize, b: usize) -> f64 {
+        (a..b)
+            .filter(|&t| {
+                if horiz {
+                    red_at(px, t, fixed)
+                } else {
+                    red_at(px, fixed, t)
+                }
+            })
+            .count() as f64
+            / (b - a) as f64
+    }
+
+    fn red_bits(px: &[u8], horiz: bool, fixed: usize, a: usize, b: usize) -> Vec<bool> {
+        (a..b)
+            .map(|t| {
+                if horiz {
+                    red_at(px, t, fixed)
+                } else {
+                    red_at(px, fixed, t)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scroll_ring_stroke_and_layer_borders_stay_fixed_in_viewport_pixels() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+
+        let run_case = |label: &str, kv: &[(&str, StyleValue)], widths: [usize; 4], solid: bool| {
+            let (host, scroll) = make_border_scroll(mtm);
+            let content = UIView::new(mtm);
+            content.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(900.0, 2000.0)));
+            content.setBackgroundColor(Some(&UIColor::whiteColor()));
+            scroll.addSubview(&content);
+            let mut decor = Decor::default();
+            apply_border_kv(&mut decor, &scroll, kv, mtm);
+
+            let [tw, rw, bw, lw] = widths;
+            let top_y = 20 + tw / 2;
+            let right_x = 20 + 220 - (rw + 1) / 2;
+            let bottom_y = 20 + 220 - (bw + 1) / 2;
+            let left_x = 20 + lw / 2;
+
+            let sample = || {
+                let px = render_bgra(&host);
+                (
+                    [
+                        red_frac(&px, true, top_y, 60, 180),
+                        red_frac(&px, false, right_x, 60, 200),
+                        red_frac(&px, true, bottom_y, 60, 180),
+                        red_frac(&px, false, left_x, 60, 200),
+                    ],
+                    red_bits(&px, true, bottom_y, 60, 180),
+                    red_bits(&px, false, left_x, 60, 200),
+                )
+            };
+
+            let (base_f, base_b, base_l) = sample();
+            for (i, f) in base_f.iter().enumerate() {
+                if solid {
+                    assert!(
+                        *f > 0.9,
+                        "{label}: initial solid border line {i} red fraction {f} (expected >0.9)"
+                    );
+                } else {
+                    assert!(
+                        *f > 0.25 && *f < 0.8,
+                        "{label}: initial dashed line {i} fraction {f}"
+                    );
+                }
+            }
+
+            for (ox, oy) in [(0.0, 430.0), (25.0, 710.0)] {
+                let offset = CGPoint::new(ox, oy);
+                scroll.setContentOffset(offset);
+                assert_eq!(scroll.bounds().origin, offset);
+                let (f, bot, left) = sample();
+                for (i, v) in f.iter().enumerate() {
+                    let ok = if solid {
+                        *v > 0.9 && *v <= 1.0
+                    } else {
+                        *v > 0.25 && *v < 0.8
+                    };
+                    assert!(
+                        ok,
+                        "{label} after scroll ({ox},{oy}): border line {i} red fraction {v} moved with content"
+                    );
+                }
+                assert_eq!(
+                    bot, base_b,
+                    "{label} after scroll ({ox},{oy}): bottom border pixel pattern shifted"
+                );
+                assert_eq!(
+                    left, base_l,
+                    "{label} after scroll ({ox},{oy}): left border pixel pattern shifted"
+                );
+            }
+        };
+
+        run_case(
+            "ring unequal widths",
+            &[
+                ("borderTopWidth", StyleValue::Number(14.0)),
+                ("borderRightWidth", StyleValue::Number(18.0)),
+                ("borderBottomWidth", StyleValue::Number(10.0)),
+                ("borderLeftWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            [14, 18, 10, 8],
+            true,
+        );
+        run_case(
+            "uniform dashed stroke",
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+                ("borderStyle", StyleValue::Str("dashed".into())),
+            ],
+            [8, 8, 8, 8],
+            false,
+        );
+        run_case(
+            "uniform solid layer border control",
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            [8, 8, 8, 8],
+            true,
+        );
+    }
+
+    #[test]
+    fn scroll_border_overlay_releases_when_border_removed_or_becomes_layer_border() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+
+        let sample = || {
+            let px = render_bgra(&host);
+            (
+                red_frac(&px, true, 235, 60, 180),
+                red_frac(&px, true, 236, 60, 180),
+                red_frac(&px, false, 24, 60, 200),
+            )
+        };
+
+        // 1. Non-uniform ring: stays at viewport bottom after scroll.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderTopWidth", StyleValue::Number(14.0)),
+                ("borderRightWidth", StyleValue::Number(18.0)),
+                ("borderBottomWidth", StyleValue::Number(10.0)),
+                ("borderLeftWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 350.0));
+        assert!(sample().0 > 0.9);
+
+        // 2. Remove border: no red left anywhere on border lines (no stray leftover layers).
+        apply_border_kv(&mut decor, &scroll, &[], mtm);
+        assert_eq!(scroll.layer().borderWidth(), 0.0);
+        scroll.setContentOffset(CGPoint::new(0.0, 120.0));
+        let after_remove = sample();
+        assert!(
+            after_remove.0 < 0.05 && after_remove.1 < 0.05 && after_remove.2 < 0.05,
+            "leftover red after removal: {after_remove:?}"
+        );
+
+        // 3. Uniform solid -> layer's own border, fixed after scroll.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 610.0));
+        assert!(sample().0 > 0.95);
+
+        // 4. Switch same uniform border to dashed: fixed at bottom (y = 236) after scroll.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+                ("borderStyle", StyleValue::Str("dashed".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 900.0));
+        let dash_at_900 = sample().1;
+        assert!(
+            dash_at_900 > 0.2 && dash_at_900 < 0.85,
+            "dashed bottom fraction {dash_at_900}"
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 1300.0));
+        assert!((sample().1 - dash_at_900).abs() < 0.03);
+
+        // 5. Back to uniform solid: dashed stroke layer removed, solid layer border remains.
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("borderWidth", StyleValue::Number(8.0)),
+                ("borderColor", StyleValue::Str("#e01020".into())),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 1500.0));
+        assert!(sample().0 > 0.95);
+    }
+
+    fn px_bgr(px: &[u8], x: usize, y: usize) -> (u8, u8, u8) {
+        let i = 4 * ((259 - y) * 260 + x);
+        (px[i], px[i + 1], px[i + 2])
+    }
+
+    #[test]
+    fn scroll_gradient_and_inset_stay_fixed_below_content() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("backgroundColor", StyleValue::Str("#ffffff".into())),
+                (
+                    "backgroundImage",
+                    StyleValue::Str("linear-gradient(#e01020, #1448e0)".into()),
+                ),
+            ],
+            mtm,
+        );
+        let g0 = px_bgr(&render_bgra(&host), 100, 30);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let g1 = px_bgr(&render_bgra(&host), 100, 30);
+        assert_eq!(g0, g1, "gradient pixel at viewport top moved with content");
+
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[(
+                "boxShadow",
+                StyleValue::Str("inset 0 0 0 12px #00aa00".into()),
+            )],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 0.0));
+        let in_ring0 = px_bgr(&render_bgra(&host), 25, 100);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let in_ring1 = px_bgr(&render_bgra(&host), 25, 100);
+        assert_eq!(
+            in_ring0, in_ring1,
+            "inset shadow ring pixel moved with content"
+        );
+
+        // Inset shadows stay below content, as at offset 0.
+        let child = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(220.0, 600.0)),
+        );
+        child.setBackgroundColor(Some(&UIColor::redColor()));
+        scroll.addSubview(&child);
+        let covered = px_bgr(&render_bgra(&host), 25, 100);
+        assert!(
+            covered.2 > 180 && covered.1 < 90,
+            "inset shadow lifted over content: {covered:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_veil_and_outline_stay_at_viewport() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("backgroundColor", StyleValue::Str("#ffffff".into())),
+                ("filter", StyleValue::Str("brightness(0.5)".into())),
+            ],
+            mtm,
+        );
+        let v0 = px_bgr(&render_bgra(&host), 100, 100);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let v1 = px_bgr(&render_bgra(&host), 100, 100);
+        assert_eq!(v0, v1, "brightness veil pixel moved with content");
+
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[
+                ("filter", StyleValue::Str("brightness(1)".into())),
+                ("outlineWidth", StyleValue::Number(5.0)),
+                ("outlineColor", StyleValue::Str("#9333ea".into())),
+                ("outlineOffset", StyleValue::Number(3.0)),
+            ],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 0.0));
+        let before = render_bgra(&host);
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let after = render_bgra(&host);
+        assert_eq!(
+            before, after,
+            "outline drew pixels into the scrolled viewport"
+        );
+    }
+
+    #[test]
+    fn scroll_backdrop_layer_stays_at_viewport() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (_host, scroll) = make_border_scroll(mtm);
+        let mut decor = Decor::default();
+        apply_border_kv(
+            &mut decor,
+            &scroll,
+            &[("backdropFilter", StyleValue::Str("blur(12px)".into()))],
+            mtm,
+        );
+        scroll.setContentOffset(CGPoint::new(0.0, 110.0));
+        let origin = decor.visual.backdrop_view().unwrap().frame().origin;
+        assert_eq!(
+            origin.y,
+            scroll.bounds().origin.y,
+            "backdrop view left viewport origin"
+        );
     }
 }

@@ -13,11 +13,12 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
-    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, StickyCell,
-    ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EdgeInsets,
+    EventKind, EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation,
+    MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
+    StickyCell, ViewKind,
     element::{ClipboardItem, PropEnum},
+    input::{HitArea, hit_area},
     keymap::Keystroke,
 };
 
@@ -191,6 +192,12 @@ pub struct Screen {
     closed: HashSet<NodeId>,
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
+    /// The modals in the tree, the last one presented on top
+    /// ([`Screen::modals_among`]).
+    modal_order: Vec<NodeId>,
+    /// The modals that left the tree with a view around them: presented
+    /// again when it comes back.
+    gone_modals: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
     dialogs: Vec<AlertDialogRequest>,
     answered: usize,
@@ -392,6 +399,10 @@ struct View {
     /// soft-wrapped line's later parts): a copy joins them with nothing
     /// between.
     continues_text: bool,
+    /// Every line a selectable view shows (`ViewProps::selection_document`).
+    selection_document: Option<nsh_core::selection::SelectionDocument>,
+    /// The line of it a text shows (`ViewProps::document_line`).
+    document_line: Option<u32>,
     /// The interaction states it tracks (`TrackStates`: pressed, hovered).
     tracked: u16,
     /// The interaction states it is in (of those it tracks).
@@ -408,7 +419,7 @@ struct View {
     /// bottom left).
     corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<nsh_core::ClipPath>,
     /// Its `transform` and `transformOrigin`: where it is drawn, and so
     /// where a pointer finds it, unlike its frame.
     transform: nsh_core::Transform,
@@ -439,6 +450,8 @@ struct View {
     text_content: Bounds<Points>,
     /// Which touches it and its subtree receive (`pointerEvents`).
     pointer_events: PointerEvents,
+    /// How far around its bounds it takes touches (`hitSlop`).
+    hit_slop: EdgeInsets,
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
@@ -875,6 +888,7 @@ impl Screen {
                 if self.kind(*child) == Some(ViewKind::Modal) {
                     self.presented.push(*child);
                 }
+                self.present_modals(*child);
             }
             MountItem::Remove { id } => {
                 self.taken_out(*id);
@@ -908,13 +922,13 @@ impl Screen {
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
                 // The bar shows the `title` itself where no title item
-                // stands in for it (`headerTitle`).
+                // stands in for it (`headerTitle`), and none while hidden.
                 let system_title = self.system_title(
                     *id,
                     config
                         .title
                         .as_deref()
-                        .filter(|_| config.title_view.is_none()),
+                        .filter(|_| config.header_visible && config.title_view.is_none()),
                 );
                 self.headers.insert(
                     *id,
@@ -951,7 +965,7 @@ impl Screen {
                 let c = style.corner_radius;
                 view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
                     .map(|r| r.unwrap_or(style.border_radius));
-                view.clip_path = style.clip_path().copied();
+                view.clip_path = style.clip_path().cloned();
                 view.transform = style.transform;
                 view.transform_origin = style.transform_origin;
                 view.opacity = Some(style.opacity);
@@ -994,8 +1008,12 @@ impl Screen {
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
                 view.continues_text = props.continues_text;
+                view.selection_document
+                    .clone_from(&props.selection_document);
+                view.document_line = props.document_line;
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
+                view.hit_slop = props.hit_slop;
                 view.screen_order = props.screen_order;
                 view.beyond_root = props.beyond_root;
             }
@@ -1159,9 +1177,9 @@ impl Screen {
 
     /// The text a system bar shows as screen `id`'s title: `title` under a
     /// system bar (iOS, Android), as a view of the model's own the bar
-    /// places ([`Screen::place_header`]); none without a bar or a title.
-    /// iOS's navigation bar marks its title a header; Android's toolbar
-    /// shows it as plain text.
+    /// places ([`Screen::place_header`]); none without a bar (or with it
+    /// hidden) or a title. iOS's navigation bar marks its title a header;
+    /// Android's toolbar shows it as plain text.
     fn system_title(&mut self, id: NodeId, title: Option<&str>) -> Option<NodeId> {
         let (Some(bar), Some(title)) = (self.system_bar, title) else {
             if let Some(old) = self.system_titles.remove(&id) {
@@ -1673,6 +1691,12 @@ impl Screen {
     /// on (a JS cycle keeps it until a collection) while its component is
     /// gone, whose handlers must not run.
     fn taken_out(&mut self, id: NodeId) {
+        let (gone, shown): (Vec<_>, Vec<_>) = std::mem::take(&mut self.modal_order)
+            .into_iter()
+            .partition(|&m| self.within(m, id));
+        self.modal_order = shown;
+        self.gone_modals.extend(gone);
+        self.gone_modals.retain(|m| *m != id);
         let mut hovered = std::mem::take(&mut self.hovered);
         hovered.retain(|&v| {
             let inside = self.within(v, id);
@@ -1717,6 +1741,33 @@ impl Screen {
         let mut restated = std::mem::take(&mut self.restated);
         restated.retain(|(id, _)| self.nodes.contains_key(id));
         restated
+    }
+
+    /// View `id` was inserted: a modal, or the modals that had left with it,
+    /// go over the ones already presented, as on the platforms. A modal that
+    /// only moved in the tree keeps its place.
+    fn present_modals(&mut self, id: NodeId) {
+        if self.kind(id) == Some(ViewKind::Modal) && !self.modal_order.contains(&id) {
+            self.modal_order.push(id);
+        }
+        if !self.gone_modals.is_empty() {
+            let (back, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone_modals)
+                .into_iter()
+                .partition(|&m| self.within(m, id));
+            self.gone_modals = gone;
+            self.modal_order.extend(back);
+        }
+    }
+
+    /// The modals among `views`, the last one presented (the top one) last,
+    /// wherever they are in the tree. Not the windows of the app's own:
+    /// they are side by side with the main one, not over it.
+    fn modals_among(&self, views: &[NodeId]) -> Vec<NodeId> {
+        self.modal_order
+            .iter()
+            .copied()
+            .filter(|id| !self.is_window(*id) && views.contains(id))
+            .collect()
     }
 
     fn detach(&mut self, id: NodeId) {
@@ -2090,6 +2141,9 @@ impl Screen {
             return;
         };
         let width = view.frame.size.width.0;
+        // Android's toolbar has no row for a large title: the core gives
+        // the header none there.
+        let large_title = header.large_title && !bar.toolbar;
         // Not its stack's first screen: the bar leads with a back button.
         let back = header.back_visible
             && view
@@ -2154,7 +2208,7 @@ impl Screen {
                 let x = ((width - w) / 2.0).min(trailing - w).max(leading);
                 places.push((id, x, size));
             }
-            if header.large_title {
+            if large_title {
                 // A large title has the row under the bar's, inset at both
                 // ends.
                 (INSET, width - 2.0 * INSET)
@@ -2165,7 +2219,7 @@ impl Screen {
         // The bar's row: the top of the header, below the system UI (a
         // large title's row is under it). A hidden header has no height:
         // its row is above the screen.
-        let row = if header.large_title {
+        let row = if large_title {
             bar.heights.1
         } else {
             bar.heights.0
@@ -2181,7 +2235,7 @@ impl Screen {
             && let Some(item) = self.nodes.get_mut(&id)
         {
             let (x, w) = room;
-            let (y, h) = if header.large_title && !bar.toolbar {
+            let (y, h) = if large_title {
                 (top + bar.heights.0.0, bar.heights.1.0 - bar.heights.0.0)
             } else {
                 (top, bar.heights.0.0)
@@ -2249,11 +2303,7 @@ impl Screen {
     /// without one, the newest modal asks to close.
     pub(crate) fn back_target(&self) -> Back {
         let attached = self.attached();
-        let modal = attached
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| self.kind(*id) == Some(ViewKind::Modal) && !self.is_window(*id));
+        let modal = self.modals_among(&attached).last().copied();
         let can_go_back = |stack: NodeId| {
             let screens = self.screens(stack);
             screens.len() >= 2
@@ -2602,19 +2652,11 @@ impl Screen {
     /// topmost modal's first (the last presented), then the rest.
     fn by_layer(&self) -> Vec<NodeId> {
         let attached = self.shown();
-        // Windows of the app's own are side by side with the main one, not
-        // over it: their views are found in tree order.
-        let modals: Vec<NodeId> = attached
-            .iter()
-            .copied()
-            .filter(|id| self.kind(*id) == Some(ViewKind::Modal) && !self.is_window(*id))
-            .collect();
-        let Some(top) = modals.last() else {
+        let Some(&top) = self.modals_among(&attached).last() else {
             return attached;
         };
-        let (mut first, rest): (Vec<NodeId>, Vec<NodeId>) = attached
-            .into_iter()
-            .partition(|id| *id == *top || self.is_inside(*id, *top));
+        let (mut first, rest): (Vec<NodeId>, Vec<NodeId>) =
+            attached.into_iter().partition(|id| self.within(*id, top));
         first.extend(rest);
         first
     }
@@ -3007,6 +3049,20 @@ impl Screen {
         self.nodes.get(&id).is_some_and(|v| v.continues_text)
     }
 
+    /// Every line selectable view `area` shows, when it mounts only those
+    /// in view (`ViewProps::selection_document`).
+    pub(crate) fn selection_document(
+        &self,
+        area: NodeId,
+    ) -> Option<nsh_core::selection::SelectionDocument> {
+        self.nodes.get(&area)?.selection_document.clone()
+    }
+
+    /// The line of its area's document text view `id` shows.
+    pub(crate) fn document_line(&self, id: NodeId) -> Option<u32> {
+        self.nodes.get(&id)?.document_line
+    }
+
     /// The texts of selectable view `area` that take part in its selection,
     /// in document order, as the backends list them
     /// (`selection::list_texts`): each text view, its text, its content box
@@ -3392,11 +3448,11 @@ impl Screen {
         // top: a dialog is over its window wherever its node is in the
         // tree, so the views around that node (a card that clips) take no
         // part in where it is hit.
-        let dialogs = order.iter().rev().copied().filter(|id| {
-            self.kind(*id) == Some(ViewKind::Modal)
-                && !self.is_window(*id)
-                && self.window_of(*id) == window
-        });
+        let dialogs = self
+            .modals_among(&order)
+            .into_iter()
+            .rev()
+            .filter(|id| self.window_of(*id) == window);
         // The root is the platform's, at the root's origin.
         let local = |id: NodeId| match self.nodes.contains_key(&id) {
             true => self.local_point(id, at),
@@ -3420,31 +3476,28 @@ impl Screen {
     /// The view a pointer reaches in `id` (it or a view it holds), the
     /// pointer at `at` in `id`'s own box ([`Screen::local_point`]): each
     /// child takes it past its origin with its transform undone, as the
-    /// platforms hit views where they are drawn.
+    /// platforms hit views where they are drawn, their hit slop included.
     fn hit_in(&self, id: NodeId, at: Point<Points>, attached: &HashSet<NodeId>) -> Option<NodeId> {
         let view = self.nodes.get(&id);
         let receives = view.map_or(PointerEvents::Auto, |v| v.pointer_events);
         if receives == PointerEvents::None || view.is_some_and(|v| v.hidden) || self.unplaced(id) {
             return None;
         }
-        let inside = id == ROOT
-            || self.is_window(id)
-            || view.is_some_and(|v| Bounds::new(Point::default(), v.frame.size).contains(&at));
+        let window = id == ROOT || self.is_window(id);
         // Outside its clip path, neither it nor what it holds.
         if let Some(view) = view
-            && let Some(clip) = view.clip_path
+            && let Some(clip) = &view.clip_path
             && !clip.contains(view.frame.size, at)
         {
             return None;
         }
         // Unclipped children can receive a pointer outside their parent's box.
-        if !inside
-            && (receives == PointerEvents::BoxOnly
-                || view.is_some_and(|v| v.clips || v.scroll.is_some()))
-        {
-            return None;
-        }
+        let area = view.map_or_else(HitArea::default, |v| {
+            let clips = v.clips || v.scroll.is_some();
+            hit_area(at, v.frame.size, v.hit_slop, None, clips, false)
+        });
         if receives != PointerEvents::BoxOnly
+            && (window || area.children)
             && let Some(children) = self.children.get(&id)
         {
             // Header items are in the bar the platform draws over a
@@ -3488,7 +3541,7 @@ impl Screen {
                 }
             }
         }
-        (inside && receives != PointerEvents::BoxNone).then_some(id)
+        ((window || area.in_slop) && receives != PointerEvents::BoxNone).then_some(id)
     }
 
     /// The view a press on the selector's match goes to: it, or its nearest
@@ -3539,6 +3592,30 @@ impl Screen {
     /// controls.
     pub(crate) fn in_disabled_view(&self, id: NodeId) -> bool {
         self.disabled_from(id, Some(self.window_of(id)))
+    }
+
+    /// Whether `id` cannot be seen for its style or one around it: it has no
+    /// area (each view of a `display: none` subtree has an empty frame) or
+    /// is in a `visibility: hidden` view, as the desktops decide it
+    /// (`seen_by_keys` on macOS). Scrolled or clipped away it still can. A
+    /// link in a text is where its text is.
+    pub(crate) fn in_hidden_view(&self, id: NodeId) -> bool {
+        let id = self.span(id).map_or(id, |(text, ..)| text);
+        let Some(view) = self.nodes.get(&id) else {
+            return false;
+        };
+        let size = view.frame.size;
+        if size.width <= Points::ZERO || size.height <= Points::ZERO {
+            return true;
+        }
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.hidden {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
     }
 
     /// Whether `id` or a view around it, up to `until` (else the root), is
@@ -3779,6 +3856,15 @@ impl Screen {
         )
     }
 
+    /// Whether a press on `target` leaves the text selected elsewhere
+    /// selected ([`nsh_core::input::keeps_selection`]).
+    pub(crate) fn keeps_selection(&self, target: NodeId) -> bool {
+        nsh_core::input::keeps_selection(self.chain(target).into_iter().filter_map(|id| {
+            let view = self.nodes.get(&id)?;
+            Some((view.kind?, view.events, view.focusable))
+        }))
+    }
+
     /// Whether `id` is a sticky cell of the scroll view it is in: the
     /// platforms draw those over the other cells.
     fn is_sticky(&self, id: NodeId) -> bool {
@@ -3840,6 +3926,23 @@ impl Screen {
             at = p.parent;
         }
         Some(Bounds::new(origin, view.frame.size))
+    }
+
+    /// Direct parent of `id` in the current screen tree, if attached to one.
+    pub(crate) fn parent_of(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(&id).and_then(|v| v.parent)
+    }
+
+    /// Whether `id` is currently attached to the live surface root (`ROOT`).
+    pub(crate) fn is_attached(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(cur) = at {
+            if cur == ROOT {
+                return true;
+            }
+            at = self.nodes.get(&cur).and_then(|v| v.parent);
+        }
+        false
     }
 
     /// View `id`'s transform as the platforms draw it: its `transform`,
@@ -4196,13 +4299,33 @@ impl Screen {
     /// was unmounted, or is disabled, captures nothing.
     pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
         let window = self.window_of(id);
+        self.key_path_has(id, window, |id, view| {
+            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
+        })
+    }
+
+    /// Whether `id` or a view around it in its window listens to raw keys:
+    /// the platforms report none where nothing does.
+    pub(crate) fn hears_keys(&self, id: NodeId) -> bool {
+        self.key_path_has(id, self.window_of(id), |_, view| {
+            view.events.contains(EventKind::KeyDown) || view.events.contains(EventKind::KeyUp)
+        })
+    }
+
+    /// Whether `has` holds for `id` or a view around it by keyboard
+    /// ancestry, up to the root `window` of the window it is in.
+    fn key_path_has(
+        &self,
+        id: NodeId,
+        window: NodeId,
+        has: impl Fn(NodeId, &View) -> bool,
+    ) -> bool {
         let mut current = Some(id);
         while let Some(id) = current {
             let Some(view) = self.nodes.get(&id) else {
                 return false;
             };
-            if !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
-            {
+            if has(id, view) {
                 return true;
             }
             if id == window {
@@ -4262,7 +4385,13 @@ impl Screen {
         self.nodes.get(&id).is_some_and(|v| {
             matches!(
                 v.kind,
-                Some(ViewKind::WebView | ViewKind::Native | ViewKind::Video | ViewKind::Input)
+                Some(
+                    ViewKind::WebView
+                        | ViewKind::Native
+                        | ViewKind::Video
+                        | ViewKind::Input
+                        | ViewKind::PluginSurface,
+                )
             )
         })
     }
@@ -4387,19 +4516,15 @@ impl Screen {
     /// app's own, else the main window's): the desktops and the web keep
     /// Tab inside it, its views the only stops while it is shown.
     pub(crate) fn focus_scope(&self, window: NodeId) -> Option<NodeId> {
-        self.shown().into_iter().rev().find(|&id| {
-            self.kind(id) == Some(ViewKind::Modal)
-                && !self.is_window(id)
-                && self.window_of(id) == window
-        })
+        self.modals_among(&self.shown())
+            .into_iter()
+            .rev()
+            .find(|&id| self.window_of(id) == window)
     }
 
     /// The newest modal shown over any window (not a window's own root).
     pub(crate) fn newest_modal(&self) -> Option<NodeId> {
-        self.shown()
-            .into_iter()
-            .rev()
-            .find(|&id| self.kind(id) == Some(ViewKind::Modal) && !self.is_window(id))
+        self.modals_among(&self.shown()).last().copied()
     }
 
     /// Whether view `id` is `scope` or inside it.
@@ -4526,7 +4651,12 @@ impl Screen {
             let view = self.nodes.get(&id)?;
             if matches!(
                 view.kind,
-                Some(ViewKind::WebView | ViewKind::Native | ViewKind::Video)
+                Some(
+                    ViewKind::WebView
+                        | ViewKind::Native
+                        | ViewKind::Video
+                        | ViewKind::PluginSurface
+                )
             ) {
                 return Some(id);
             }
@@ -4763,6 +4893,7 @@ pub(crate) fn view_kind_name(kind: ViewKind) -> &'static str {
         ViewKind::WebView => "webView",
         ViewKind::Native => "native",
         ViewKind::Video => "video",
+        ViewKind::PluginSurface => "pluginSurface",
     }
 }
 
@@ -4784,6 +4915,7 @@ fn view_kind_from_name(name: &str) -> Result<ViewKind, String> {
         "webView" => Ok(ViewKind::WebView),
         "native" => Ok(ViewKind::Native),
         "video" => Ok(ViewKind::Video),
+        "pluginSurface" => Ok(ViewKind::PluginSurface),
         other => Err(format!("unknown view kind {other:?}")),
     }
 }
@@ -5073,6 +5205,44 @@ mod tests {
             insert(10, 12),
         ]));
         assert_eq!(screen.covering(6, at), Some(12));
+    }
+
+    #[test]
+    fn a_view_takes_a_pointer_in_its_hit_slop() {
+        let mut screen = Screen::default();
+        // 4 under 8, the child of 6: 8 is 4 points below 4, its slop 20.
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(4, ViewKind::View),
+            create(6, ViewKind::View),
+            create(8, ViewKind::View),
+            frame(2, 0.0, 0.0, 200.0, 200.0),
+            frame(4, 20.0, 20.0, 100.0, 20.0),
+            frame(6, 20.0, 44.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+            insert(6, 8),
+        ]));
+        screen.nodes.get_mut(&8).unwrap().hit_slop = EdgeInsets::all(Points(20.0));
+        let at = |x: f32, y: f32| Point::new(Points(x), Points(y));
+        // Past the parent that holds it, over what is drawn before it.
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), Some(8));
+        assert_eq!(screen.covering(8, at(70.0, 30.0)), None);
+        // Above the slop.
+        assert_eq!(screen.covering(4, at(70.0, 22.0)), None);
+        // A parent that clips cuts the slop, as it cuts what it holds.
+        screen.nodes.get_mut(&6).unwrap().clips = true;
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), None);
+        // A view's own clip path cuts its slop too.
+        let view = screen.nodes.get_mut(&6).unwrap();
+        view.clips = false;
+        view.hit_slop = EdgeInsets::all(Points(20.0));
+        screen.nodes.get_mut(&8).unwrap().hit_slop = EdgeInsets::default();
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), Some(6));
+        screen.nodes.get_mut(&6).unwrap().clip_path = Some(nsh_core::ClipInset::default().into());
+        assert_eq!(screen.covering(4, at(70.0, 30.0)), None);
     }
 
     #[test]
@@ -5975,6 +6145,99 @@ mod tests {
         );
         screen.apply(&batch(vec![MountItem::Remove { id: 8 }]));
         assert_eq!(screen.texts(), ["Home", "Close"]);
+    }
+
+    /// Two dialogs over the same place, 2 before 4 in the tree, whichever is
+    /// presented first.
+    fn two_dialogs(first: MountItem, second: MountItem) -> Screen {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Modal),
+            create(4, ViewKind::Modal),
+            create(6, ViewKind::Text),
+            create(8, ViewKind::Text),
+            text(6, "Close"),
+            text(8, "Close"),
+            frame(2, 0.0, 0.0, 100.0, 100.0),
+            frame(4, 0.0, 0.0, 100.0, 100.0),
+            frame(6, 0.0, 0.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(2, 6),
+            insert(4, 8),
+        ]));
+        screen.apply(&batch(vec![first]));
+        screen.apply(&batch(vec![second]));
+        screen
+    }
+
+    fn insert_before(parent: NodeId, child: NodeId, before: NodeId) -> MountItem {
+        MountItem::Insert {
+            parent,
+            child,
+            before: Some(before),
+        }
+    }
+
+    /// What presses, selectors, Tab and a back each take for the top dialog.
+    fn assert_top_dialog(screen: &Screen, modal: NodeId, close: NodeId) {
+        let at = Point::new(Points(10.0), Points(10.0));
+        assert_eq!(screen.hit_pointer_in(at, ROOT, None), close);
+        let found = screen.resolve(&Selector::parse("text:Close").unwrap());
+        assert_eq!(found.first(), Some(&close));
+        assert_eq!(screen.focus_scope(ROOT), Some(modal));
+        assert_eq!(screen.newest_modal(), Some(modal));
+        assert!(matches!(screen.back_target(), Back::Close { modal: m, .. } if m == modal));
+    }
+
+    #[test]
+    fn the_last_dialog_presented_is_on_top_wherever_it_is_in_the_tree() {
+        let screen = two_dialogs(insert(1, 2), insert(1, 4));
+        assert_top_dialog(&screen, 4, 8);
+        // Presented last, though it is written before the other one.
+        let mut screen = two_dialogs(insert(1, 4), insert_before(1, 2, 4));
+        assert_top_dialog(&screen, 2, 6);
+        // It closes: the other one is on top.
+        screen.apply(&batch(vec![MountItem::Remove { id: 2 }]));
+        assert_top_dialog(&screen, 4, 8);
+        // And opens again.
+        screen.apply(&batch(vec![insert_before(1, 2, 4)]));
+        assert_top_dialog(&screen, 2, 6);
+    }
+
+    #[test]
+    fn a_dialog_moved_in_the_tree_keeps_its_place_over_the_others() {
+        let mut screen = two_dialogs(insert(1, 2), insert(1, 4));
+        screen.apply(&batch(vec![insert(1, 2)]));
+        assert_top_dialog(&screen, 4, 8);
+    }
+
+    #[test]
+    fn dialogs_leave_and_come_back_with_the_view_that_holds_them() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(10, ViewKind::View),
+            frame(10, 0.0, 0.0, 100.0, 100.0),
+            create(2, ViewKind::Modal),
+            create(4, ViewKind::Modal),
+            create(6, ViewKind::Text),
+            create(8, ViewKind::Text),
+            text(6, "Close"),
+            text(8, "Close"),
+            frame(2, 0.0, 0.0, 100.0, 100.0),
+            frame(4, 0.0, 0.0, 100.0, 100.0),
+            frame(6, 0.0, 0.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(2, 6),
+            insert(4, 8),
+            insert(1, 10),
+            insert(10, 2),
+            insert(1, 4),
+        ]));
+        assert_top_dialog(&screen, 4, 8);
+        screen.apply(&batch(vec![MountItem::Remove { id: 10 }]));
+        assert_top_dialog(&screen, 4, 8);
+        screen.apply(&batch(vec![insert_before(1, 10, 4)]));
+        assert_top_dialog(&screen, 2, 6);
     }
 
     #[test]

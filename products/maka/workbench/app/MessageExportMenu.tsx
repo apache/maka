@@ -54,9 +54,10 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
-  interactiveTransition,
   isDark,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
@@ -539,29 +540,35 @@ export function MessageExportButton(props: {
   disabled?: boolean;
 }) {
   const label = () => (props.exporter.busy() ? tr('Exporting…') : tr('Export'));
+  const compactIcon = () =>
+    Boolean(props.compact) && platform.idiom !== 'terminal' && !isTouchIdiom();
   return (
     <Menu
       offset={4}
       margin={8}
+      {...dropdownMotionProps()}
       popupStyle={floatingStyle()}
       trigger={
         <Button
+          pressScale="icon"
           accessibilityLabel={label()}
           tooltip={textTooltip(label)}
           disabled={props.disabled || props.exporter.busy()}
           style={{
             ...controlStyle(),
-            ...interactiveTransition(),
-            width: props.compact ? 24 : 32,
-            minHeight: props.compact ? 24 : 32,
-            paddingVertical: props.compact ? 4 : 8,
-            paddingHorizontal: props.compact ? 4 : 8,
+            width: compactIcon() ? 24 : 32,
+            minHeight: compactIcon() ? 24 : 32,
+            paddingVertical: compactIcon() ? 4 : 8,
+            paddingHorizontal: compactIcon() ? 4 : 8,
             alignItems: 'center',
             justifyContent: 'center',
             flexShrink: 0,
           }}
         >
-          <If when={props.exporter.busy()} else={<Icon name="download" color={C.muted} />}>
+          <If
+            when={props.exporter.busy()}
+            else={<Icon name="download" size={compactIcon() ? 14 : 16} color={C.muted} />}
+          >
             <LoadingIndicator size={14} color={C.muted} label={tr('Exporting…')} />
           </If>
         </Button>

@@ -173,6 +173,18 @@ pub enum RemoteClientError {
     NoNativeRoute,
 }
 
+impl RemoteClientError {
+    pub fn is_stream_budget_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(source)
+                if source
+                    .downcast_ref::<maka_remote_transport::StreamBudgetExhausted>()
+                    .is_some()
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteDeploymentRef {
@@ -275,12 +287,13 @@ struct WireCallOpen {
 /// Named, immutable request-local resources.
 pub type Attachments = BTreeMap<String, ReadResource>;
 
-/// An in-memory Host resource. Its contents are never serialized or formatted.
+/// A request-local Host resource. Its contents are never serialized or formatted.
 pub struct ReadResource(ResourceData);
 
 enum ResourceData {
     Utf8(String),
     Binary(Bytes),
+    File(std::fs::File, usize),
 }
 
 impl ReadResource {
@@ -292,10 +305,17 @@ impl ReadResource {
         Self(ResourceData::Binary(bytes))
     }
 
+    /// An immutable binary snapshot, open at offset zero. The caller keeps its
+    /// contents unchanged until the call completes; each attempt owns its cursor.
+    pub fn file(file: std::fs::File, length: usize) -> Self {
+        Self(ResourceData::File(file, length))
+    }
+
     fn descriptor(&self) -> Value {
         let (encoding, name, length) = match &self.0 {
             ResourceData::Utf8(text) => ("utf8", "maka.text.utf8", text.len()),
             ResourceData::Binary(bytes) => ("bytes", "maka.bytes", bytes.len()),
+            ResourceData::File(_, length) => ("bytes", "maka.bytes", *length),
         };
         json!({
             "encoding": encoding,
@@ -305,25 +325,49 @@ impl ReadResource {
         })
     }
 
-    async fn write_to(&self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        let bytes = match &self.0 {
-            ResourceData::Utf8(text) => text.as_bytes(),
-            ResourceData::Binary(bytes) => bytes.as_ref(),
-        };
-        let mut start = 0;
-        while start < bytes.len() {
-            let end = start + (bytes.len() - start).min(RESOURCE_CHUNK_LIMIT);
-            let end = match &self.0 {
-                ResourceData::Utf8(text) => text.floor_char_boundary(end),
-                ResourceData::Binary(_) => end,
-            };
-            let chunk = &bytes[start..end];
-            stream.write_u32(chunk.len() as u32).await?;
-            stream.write_all(chunk).await?;
-            start = end;
+    async fn write_to(self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        match self.0 {
+            ResourceData::Utf8(text) => {
+                let mut text = text.as_str();
+                while !text.is_empty() {
+                    let (chunk, rest) =
+                        text.split_at(text.floor_char_boundary(RESOURCE_CHUNK_LIMIT));
+                    write_chunk(stream, chunk.as_bytes()).await?;
+                    text = rest;
+                }
+            }
+            ResourceData::Binary(bytes) => {
+                for chunk in bytes.chunks(RESOURCE_CHUNK_LIMIT) {
+                    write_chunk(stream, chunk).await?;
+                }
+            }
+            ResourceData::File(file, mut remaining) => {
+                let mut file = tokio::fs::File::from_std(file);
+                let mut buffer = vec![0; RESOURCE_CHUNK_LIMIT];
+                loop {
+                    let len = remaining.min(buffer.len());
+                    file.read_exact(&mut buffer[..len]).await?;
+                    remaining -= len;
+                    // Don't finish the advertised payload if the snapshot grew.
+                    if remaining == 0 && file.read(&mut [0]).await? != 0 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "resource grew"));
+                    }
+                    if len != 0 {
+                        write_chunk(stream, &buffer[..len]).await?;
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
         }
         Ok(())
     }
+}
+
+async fn write_chunk(stream: &mut (impl AsyncWrite + Unpin), chunk: &[u8]) -> io::Result<()> {
+    stream.write_u32(chunk.len() as u32).await?;
+    stream.write_all(chunk).await
 }
 
 #[derive(Serialize)]
@@ -698,7 +742,7 @@ impl RemoteCallHandle {
         endpoint: &str,
         method: &str,
         input: Value,
-        attachments: &Attachments,
+        attachments: Attachments,
         request: Uuid,
     ) -> Result<BufReader<BoxedStream>, RemoteClientError> {
         let Some(ep) = self.endpoints.get(endpoint) else {
@@ -768,7 +812,7 @@ impl RemoteCallHandle {
         }
 
         // The Host reserves the descriptors before accepting any payload bytes.
-        for resource in attachments.values() {
+        for resource in attachments.into_values() {
             resource.write_to(reader.get_mut()).await?;
         }
         reader.get_mut().flush().await?;
@@ -792,7 +836,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<Value, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
+            .open_call_channel(endpoint, method, input, Attachments::new(), Uuid::new_v4())
             .await?;
         loop {
             match read_frame::<_, WireReply>(&mut reader).await? {
@@ -888,9 +932,8 @@ impl RemoteCallHandle {
         request: Uuid,
     ) -> Result<PreparedMutation<'a>, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(&endpoint, &method, input, &attachments, request)
+            .open_call_channel(&endpoint, &method, input, attachments, request)
             .await?;
-        drop(attachments);
         let reply: Box<RawValue> = read_frame(&mut reader).await?;
         let reference = match serde_json::from_str(reply.get())? {
             WireReply::Prepared => {
@@ -932,7 +975,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<RemoteSubscription, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
+            .open_call_channel(endpoint, method, input, Attachments::new(), Uuid::new_v4())
             .await?;
         match read_frame::<_, WireReply>(&mut reader).await? {
             WireReply::Subscribed => {}
@@ -1321,6 +1364,11 @@ impl RemoteHostConnection {
         }
     }
 
+    /// Immediately close the underlying peer transport without waiting on the anchor.
+    pub fn abort(self) {
+        self.handle.link.close();
+    }
+
     /// Gracefully detach this remote session without stopping the Host.
     pub async fn close(mut self) -> Result<(), RemoteClientError> {
         write_frame(self.anchor.get_mut(), &SessionControl::Close).await?;
@@ -1336,6 +1384,69 @@ impl RemoteHostConnection {
                     ));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn staged_resource_streams_exact_frames_and_reopens_after_cancel() {
+        let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+        let chunk = vec![42; RESOURCE_CHUNK_LIMIT];
+        for _ in 0..256 {
+            snapshot.write_all(&chunk).unwrap();
+        }
+        snapshot.write_all(b"end").unwrap();
+        let size = 256 * RESOURCE_CHUNK_LIMIT + 3;
+        let open = || ReadResource::file(snapshot.reopen().unwrap(), size);
+        assert_eq!(open().descriptor()["length"], size);
+        for cancel in [true, false] {
+            let (mut tx, mut rx) = tokio::io::duplex(1024);
+            let task = tokio::spawn(async move {
+                let mut buf = vec![0; RESOURCE_CHUNK_LIMIT];
+                for _ in 0..256 {
+                    assert_eq!(rx.read_u32().await.unwrap() as usize, buf.len());
+                    rx.read_exact(&mut buf).await.unwrap();
+                    assert!(buf.iter().all(|b| *b == 42));
+                    if cancel {
+                        return;
+                    }
+                }
+                assert_eq!(rx.read_u32().await.unwrap(), 3);
+                assert_eq!(rx.read_exact(&mut buf[..3]).await.unwrap(), 3);
+                assert_eq!(&buf[..3], b"end");
+                assert_eq!(rx.read(&mut buf).await.unwrap(), 0);
+            });
+            let result = open().write_to(&mut tx).await;
+            drop(tx);
+            task.await.unwrap();
+            if cancel {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_resource_rejects_changed_lengths_before_final_frame() {
+        let mut snapshot = tempfile::NamedTempFile::new().unwrap();
+        snapshot.write_all(b"abc").unwrap();
+        for (length, kind) in [
+            (2, io::ErrorKind::InvalidData),
+            (4, io::ErrorKind::UnexpectedEof),
+        ] {
+            let mut wire = Vec::new();
+            let err = ReadResource::file(snapshot.reopen().unwrap(), length)
+                .write_to(&mut wire)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(wire.is_empty());
         }
     }
 }

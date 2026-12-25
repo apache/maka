@@ -38,7 +38,7 @@ function Item(props: {
       closeOnSelect={!props.keepOpen}
       destructive={props.danger}
       indicatorClass={menuIndicator}
-      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.accent} />}
+      indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.text} />}
       {...menuItemLook()}
     >
       <If when={props.icon && props.checked === undefined}>
@@ -161,7 +161,7 @@ function Preview(props: { sidebar: boolean; minimap: boolean; sort: SortBy; zoom
       >
         <Each of={sorted(props.sort)} key={(f) => f.name}>
           {(f, i) => (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 22, paddingHorizontal: 8, backgroundColor: i() === 0 ? alpha(colors.accent, 0.12) : "transparent" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5, height: 22, paddingHorizontal: 8, backgroundColor: i() === 0 ? alpha(colors.text, 0.08) : "transparent" }}>
               <LucideIcon name="file-text" size={11} tint={i() === 0 ? colors.accent : colors.faint} />
               <Text style={{ numberOfLines: 1, fontSize: 11, fontFamily: mono, color: i() === 0 ? colors.text : colors.muted }}>{f().name}</Text>
             </View>
@@ -523,12 +523,14 @@ export function Menus() {
       if (id.startsWith("move:")) folder.set(id.slice(5) as "Documents" | "Archive");
       log(`context menu · ${id}`);
     };
+    const shown = signal<string[]>(["Folders"]);
     const layout = signal(0);
     const layouts = ["List", "Grid", "Columns"] as const;
     const ios = platform.os === "ios";
-    const menuOff = !ios && !platform.desktop;
+    const android = platform.os === "android";
+    const menuOff = !ios && !android && !platform.desktop;
     return (
-      <Card icon="system" title="The system's menu" subtitle={ios ? "UIKit's menu and context menu" : platform.desktop ? "The platform's menu at the pointer" : "Phones without a system menu use Menu"}>
+      <Card icon="system" title="The system's menu" subtitle={ios ? "UIKit's menu and context menu" : android ? "Android's popup menu and context menu" : platform.desktop ? "The platform's menu at the pointer" : "Phones without a system menu use Menu"}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
           <MenuButton
             testID="system-menu"
@@ -539,9 +541,14 @@ export function Menus() {
               { id: "", label: "Sort by", inline: true, singleSelection: true, items: (["Name", "Date", "Size"] as const).map((by) => ({ id: `sort:${by}`, label: by, checked: sort() === by })) },
               { id: "share", label: "Share", subtitle: "AirDrop, Messages, Mail", icon: "square.and.arrow.up" },
               { id: "duplicate", label: "Duplicate", icon: "plus.square.on.square" },
+              { id: "", label: "Show", inline: true, items: ["Folders", "Hidden files", "Extensions"].map((what) => ({ id: `show:${what}`, label: what, checked: shown().includes(what), closeOnSelect: false })) },
               { id: "", label: "", inline: true, items: [{ id: "delete", label: "Delete", icon: "trash", destructive: true }] },
             ]}
             onSelect={({ id }) => {
+              if (id.startsWith("show:")) {
+                const what = id.slice(5);
+                shown.set(shown().includes(what) ? shown().filter((s) => s !== what) : [...shown(), what]);
+              }
               if (id.startsWith("sort:")) sort.set(id.slice(5) as "Name" | "Date" | "Size");
               log(`system menu · ${id}`);
             }}

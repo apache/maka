@@ -19,8 +19,9 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import {
+  computed,
   createMotion,
-  effect,
+  inputAction,
   LayoutAnimation,
   reduceMotion,
   Scroll,
@@ -31,14 +32,20 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { ContextMenu, Input, MenuButton, type MenuButtonItem } from 'nsh/base';
 import { tr } from '../../locale';
-import { sendPreview, type createConversationController } from '../../state/chat';
+import {
+  canRetryPendingSend,
+  sendPreview,
+  type createConversationController,
+} from '../../state/chat';
+import { roomText } from '../../state/roomDraft';
 import { createTextCopy } from '../../copyText';
 import { hapticSelection } from '../../state/preferences';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, Icon } from '../../ui';
+import { Button, Icon, type IconName } from '../../ui';
 import { type OnAttachmentPreview, UploadedAttachments } from './AttachmentStrip';
+import { sendMotionKey, sendTransition } from './sendMotion';
 
 type Controller = ReturnType<typeof createConversationController>;
 type QueuedMessage = NonNullable<Awaited<ReturnType<Controller['readQueuedMessage']>>>;
@@ -49,7 +56,7 @@ export type QueueEdit = {
   latest?: QueuedMessage;
 };
 
-export const pendingDockLimits = { delivery: 152, queue: 220 } as const;
+export const pendingDockLimits = { delivery: 152, compactDelivery: 56, queue: 220 } as const;
 
 const actions = { flexDirection: 'row', flexWrap: 'wrap', gap: 4 } as const;
 const preview = { ...type.footnote, numberOfLines: 1, textOverflow: 'ellipsis' } as const;
@@ -63,14 +70,15 @@ const dockSurface = () => ({
 
 function DockAction(props: {
   label: string;
+  icon?: IconName;
+  flipped?: boolean;
   onPress: () => void;
-  accessibilityLabel?: string;
   disabled?: boolean;
   destructive?: boolean;
 }) {
   return (
     <Button
-      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      accessibilityLabel={props.label}
       disabled={props.disabled}
       onPress={props.onPress}
       class="disabled:opacity-40"
@@ -84,56 +92,113 @@ function DockAction(props: {
         alignItems: 'center',
       }}
     >
-      <Text
-        style={{
-          ...type.subheadlineMedium,
-          color: token(props.destructive ? 'glass-destructive' : 'glass-accent'),
-        }}
+      <If
+        when={props.icon}
+        else={
+          <Text
+            style={{
+              ...type.subheadlineMedium,
+              color: token(props.destructive ? 'glass-destructive' : 'glass-accent'),
+            }}
+          >
+            {props.label}
+          </Text>
+        }
       >
-        {props.label}
-      </Text>
+        {(icon) => (
+          <View style={{ transform: [{ rotate: props.flipped ? '180deg' : '0deg' }] }}>
+            <Icon
+              name={icon()}
+              color={token(props.destructive ? 'glass-destructive' : 'glass-accent')}
+              size={18}
+            />
+          </View>
+        )}
+      </If>
     </Button>
   );
 }
 
-function SteeringPill(props: { text: string; sending?: boolean; queued?: boolean }) {
-  const fade = reduceMotion()
+function PendingBubble(props: {
+  text: string;
+  accessibilityLabel: string;
+  items: MenuButtonItem[];
+  onSelect: (event: { id: string }) => void;
+  compact: boolean;
+  problem?: boolean;
+  uncertain?: boolean;
+  motionKey?: string;
+  children?: JSX.Element;
+}) {
+  const entrance = reduceMotion()
     ? undefined
-    : createMotion({ enter: 'fadeIn', duration: motion.fast });
+    : createMotion({ enter: 'fadeInUp', duration: motion.normal });
   return (
     <View
       style={{
-        ...dockSurface(),
-        ...fade?.style,
+        ...entrance?.style,
         flexDirection: 'row',
+        justifyContent: 'flex-end',
         alignItems: 'center',
-        gap: 8,
-        paddingHorizontal: 12,
-        paddingVertical: 6,
       }}
     >
-      <View
-        style={{
-          width: 6,
-          height: 6,
-          borderRadius: 3,
-          backgroundColor: token('primary'),
-          animationName: props.sending && !reduceMotion() ? 'pulse' : 'none',
-          animationDuration: motion.skeletonPulse,
-          animationTimingFunction: 'ease-in-out',
-          animationIterationCount: 'infinite',
-          animationFrameRate: 24,
-        }}
-      />
-      <View style={{ flex: 1 }}>
-        <Text style={{ ...preview, color: token('glass-muted') }}>
-          {props.sending
-            ? tr('Sending…')
-            : props.queued
-              ? tr('Waiting for queue…')
-              : tr('Steer · Waiting for next step')}
-        </Text>
-        <Text style={{ ...preview, color: token('glass-foreground') }}>{props.text}</Text>
+      <If when={props.problem}>
+        <MenuButton
+          accessibilityLabel={props.accessibilityLabel}
+          items={props.items}
+          onSelect={props.onSelect}
+          style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <View
+            style={{
+              width: 20,
+              height: 20,
+              borderRadius: 10,
+              backgroundColor: token(props.uncertain ? 'glass-muted' : 'glass-destructive'),
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <Text style={{ fontSize: 14, fontWeight: '600', color: token('primary-foreground') }}>
+              !
+            </Text>
+          </View>
+        </MenuButton>
+      </If>
+      <View style={{ flexShrink: 1, maxWidth: '84%' }}>
+        <ContextMenu
+          items={props.items}
+          onSelect={props.onSelect}
+          trigger={
+            <View
+              accessibilityLabel={props.accessibilityLabel}
+              sharedBounds={props.motionKey}
+              sharedTransition={sendTransition}
+              style={{
+                backgroundColor: token('user-bubble-tint'),
+                gap: 4,
+                borderRadius: 18,
+                borderCurve: 'continuous',
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+              }}
+            >
+              <If when={props.text}>
+                <Text
+                  style={{
+                    ...type.body,
+                    color: token('foreground'),
+                    numberOfLines: props.compact ? 1 : undefined,
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {props.text}
+                </Text>
+              </If>
+              {props.children}
+            </View>
+          }
+        />
       </View>
     </View>
   );
@@ -167,11 +232,15 @@ function DockRegion(props: {
 
 export function ComposerPendingDock(props: {
   ctrl: Controller;
+  rootId: string;
+  sessionId: string;
   editor: ReturnType<typeof signal<QueueEdit | null>>;
   inSheet: boolean;
+  showQueue: boolean;
+  compactDelivery: boolean;
+  onOpenPending(): void;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
-  running: boolean;
   generation?: number;
   dictating: boolean;
   onPreview: OnAttachmentPreview;
@@ -179,6 +248,27 @@ export function ComposerPendingDock(props: {
 }) {
   const ctrl = props.ctrl;
   const editing = props.editor;
+  const deliveryCount = () => ctrl.pendingSends().length + ctrl.steeringMessages().length;
+  const foldedDelivery = () =>
+    !props.inSheet &&
+    (deliveryCount() > 1 ||
+      (props.compactDelivery && !!ctrl.pendingSends()[0]?.draft.attachments.length));
+  const hiddenProblem = computed(() =>
+    ctrl
+      .pendingSends()
+      .some(
+        (send, i, sends) =>
+          i < sends.length - 1 && (send.state === 'failed' || send.state === 'unknown'),
+      ),
+  );
+  const visibleSends = () =>
+    foldedDelivery() ? ctrl.pendingSends().slice(-1) : ctrl.pendingSends();
+  const visibleSteers = () =>
+    !foldedDelivery()
+      ? ctrl.steeringMessages()
+      : ctrl.pendingSends().length
+        ? []
+        : ctrl.steeringMessages().slice(-1);
   const composing = signal(false);
   const editorNotice = () => {
     const edit = editing();
@@ -230,137 +320,198 @@ export function ComposerPendingDock(props: {
     if (props.expanded) composing.set(false);
     props.onExpandedChange(!props.expanded);
   };
-  let pillCount = 0;
-  effect(() => {
-    const next =
-      ctrl.steeringMessages().length +
-      ctrl.pendingSends().filter((send) => send.state !== 'unknown' && send.state !== 'failed')
-        .length;
-    if (next < pillCount && !reduceMotion())
-      LayoutAnimation.configureNext(
-        LayoutAnimation.create(motion.fast, 'easeInEaseOut', 'opacity'),
-      );
-    pillCount = next;
-  });
 
   return (
-    <If
-      when={
-        ctrl.pendingSends().length ||
-        ctrl.steeringMessages().length ||
-        ctrl.queuedMessages().length ||
-        editing() ||
-        ctrl.queueError()
-      }
-    >
+    <If when={deliveryCount() || props.showQueue}>
       <View
         testID="composer-pending-dock"
         style={{ paddingBottom: 6, gap: 6, pointerEvents: 'box-none' }}
       >
-        <If when={ctrl.pendingSends().length || ctrl.steeringMessages().length}>
-          <DockRegion
-            inSheet={props.inSheet}
-            inlineLimit={pendingDockLimits.delivery}
-            contentStyle={{ gap: 5 }}
-          >
-            <Each of={ctrl.pendingSends()} key={(send) => send.id}>
-              {(send) => {
-                const failure = () => {
-                  const item = send();
-                  return item.state === 'unknown' || item.state === 'failed' ? item : null;
-                };
-                return (
-                  <View style={{ gap: 4 }}>
-                    <If
-                      when={failure()}
-                      else={
-                        <SteeringPill
-                          text={sendPreview(send().draft)}
-                          sending={send().state === 'sending'}
-                          queued={send().delivery === 'queue'}
-                        />
+        <If when={deliveryCount()}>
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <If when={foldedDelivery()}>
+              <Button
+                onPress={props.onOpenPending}
+                accessibilityLabel={tr('Pending') + ' · ' + deliveryCount()}
+                style={{
+                  minWidth: 44,
+                  minHeight: 44,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexDirection: 'row',
+                  gap: 4,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    backgroundColor: token('surface-muted'),
+                    borderRadius: 16,
+                    paddingVertical: 6,
+                    paddingHorizontal: 10,
+                  }}
+                >
+                  <Icon
+                    name={hiddenProblem() ? 'warning' : 'chevronDown'}
+                    size={15}
+                    color={token(hiddenProblem() ? 'destructive' : 'foreground')}
+                  />
+                  <Text style={{ ...type.footnote, color: token('foreground') }}>
+                    {deliveryCount()}
+                  </Text>
+                </View>
+              </Button>
+            </If>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <DockRegion
+                inSheet={props.inSheet}
+                inlineLimit={
+                  props.compactDelivery
+                    ? pendingDockLimits.compactDelivery
+                    : pendingDockLimits.delivery
+                }
+                contentStyle={{ gap: 5 }}
+              >
+                <Each of={visibleSends()} key={(send) => send.id}>
+                  {(send) => {
+                    const text = computed(() => {
+                      const preview = sendPreview(send().draft);
+                      return ctrl.isRoom() ? roomText(preview) : preview;
+                    });
+                    const failed = () => send().state === 'failed';
+                    const uncertain = () => send().state === 'unknown';
+                    const motionKey = () => {
+                      const messageId = send().messageId;
+                      return messageId
+                        ? sendMotionKey(props.rootId, props.sessionId, messageId)
+                        : undefined;
+                    };
+                    const detail = () => {
+                      const current = send();
+                      return current.state === 'failed' || current.state === 'unknown'
+                        ? current.detail
+                        : current.state === 'sending' || current.state === 'started'
+                          ? tr('Sending…')
+                          : current.delivery === 'queue'
+                            ? tr('Waiting for queue…')
+                            : tr('Steer · Waiting for next step');
+                    };
+                    const items = (): MenuButtonItem[] => {
+                      const copyItem = {
+                        id: 'copy',
+                        label: tr('Copy'),
+                        icon: 'doc.on.doc',
+                        disabled: !text(),
+                      };
+                      if (!failed() && !uncertain())
+                        return [{ id: 'detail', label: detail(), disabled: true }, copyItem];
+                      const offline = props.generation === undefined;
+                      const busy = ctrl.sending() || props.dictating;
+                      const menu: MenuButtonItem[] = [
+                        { id: 'detail', label: detail(), disabled: true },
+                        {
+                          id: 'edit',
+                          label: tr('Edit in composer'),
+                          icon: 'pencil',
+                          disabled: busy,
+                        },
+                      ];
+                      if (uncertain())
+                        menu.push({
+                          id: 'check',
+                          label: tr('Check status'),
+                          icon: 'arrow.clockwise',
+                          disabled: offline || ctrl.checkingSend() !== null,
+                        });
+                      if (canRetryPendingSend(send()))
+                        menu.push({
+                          id: 'retry',
+                          label: tr('Retry'),
+                          icon: 'arrow.clockwise',
+                          disabled: offline || busy,
+                        });
+                      return [
+                        ...menu,
+                        copyItem,
+                        { id: 'dismiss', label: tr('Dismiss'), icon: 'xmark' },
+                      ];
+                    };
+                    const select = ({ id }: { id: string }) => {
+                      if (id === 'copy') void copy(text(), tr('Copied'));
+                      else if (id === 'edit' && !props.dictating && ctrl.editPendingSend(send().id))
+                        props.focusComposer();
+                      else if (id === 'retry' && !props.dictating)
+                        void ctrl.retryPendingSend(send().id);
+                      else if (id === 'check') void ctrl.checkPendingSend(send().id);
+                      else if (id === 'dismiss') ctrl.dismissPendingSend(send().id);
+                    };
+                    return (
+                      <PendingBubble
+                        compact={props.compactDelivery}
+                        text={
+                          props.compactDelivery
+                            ? [text(), send().draft.attachments[0]?.name]
+                                .filter(Boolean)
+                                .join(' · ')
+                            : text()
+                        }
+                        accessibilityLabel={[
+                          text(),
+                          ...send().draft.attachments.map((item) => item.name),
+                          detail(),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        items={items()}
+                        onSelect={select}
+                        problem={failed() || uncertain()}
+                        uncertain={uncertain()}
+                        motionKey={motionKey()}
+                      >
+                        <If when={!props.compactDelivery}>
+                          <UploadedAttachments
+                            sheet={props.inSheet}
+                            items={send().draft.attachments}
+                            onPreview={props.onPreview}
+                          />
+                        </If>
+                      </PendingBubble>
+                    );
+                  }}
+                </Each>
+                <Each of={visibleSteers()} key={(entry) => entry.messageId}>
+                  {(entry) => (
+                    <PendingBubble
+                      compact={props.compactDelivery}
+                      text={entry().preview}
+                      accessibilityLabel={
+                        entry().preview + ' · ' + tr('Steer · Waiting for next step')
                       }
-                    >
-                      {(failed) => (
-                        <View
-                          style={{
-                            ...dockSurface(),
-                            paddingHorizontal: 12,
-                            paddingTop: 8,
-                            paddingBottom: 3,
-                            gap: 2,
-                          }}
-                        >
-                          <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 7 }}>
-                            <Icon
-                              name="warning"
-                              size={16}
-                              color={token(
-                                send().state === 'unknown' ? 'glass-muted' : 'glass-destructive',
-                              )}
-                            />
-                            <View style={{ flex: 1, gap: 2 }}>
-                              <Text style={{ ...preview, color: token('glass-foreground') }}>
-                                {sendPreview(send().draft)}
-                              </Text>
-                              <Text style={{ ...type.footnote, color: token('glass-muted') }}>
-                                {failed().detail}
-                              </Text>
-                            </View>
-                          </View>
-                          <View style={actions}>
-                            <DockAction
-                              label={tr('Edit')}
-                              disabled={ctrl.sending()}
-                              onPress={() => {
-                                if (ctrl.editPendingSend(send().id)) props.focusComposer();
-                              }}
-                            />
-
-                            <If
-                              when={(() => {
-                                const pending = failed();
-                                return (
-                                  pending.state === 'failed' ||
-                                  !!(pending.attempt && pending.messageId)
-                                );
-                              })()}
-                            >
-                              <DockAction
-                                label={tr('Retry')}
-                                disabled={
-                                  ctrl.sending() ||
-                                  props.generation === undefined ||
-                                  props.dictating
-                                }
-                                onPress={() => {
-                                  if (!props.dictating) void ctrl.retryPendingSend(send().id);
-                                }}
-                              />
-                            </If>
-                            <DockAction
-                              label={tr('Dismiss')}
-                              onPress={() => ctrl.dismissPendingSend(send().id)}
-                            />
-                          </View>
-                        </View>
-                      )}
-                    </If>
-                    <UploadedAttachments
-                      items={send().draft.attachments}
-                      onPreview={props.onPreview}
+                      items={[
+                        {
+                          id: 'detail',
+                          label: tr('Steer · Waiting for next step'),
+                          disabled: true,
+                        },
+                        {
+                          id: 'copy',
+                          label: tr('Copy'),
+                          icon: 'doc.on.doc',
+                          disabled: !entry().preview,
+                        },
+                      ]}
+                      onSelect={() => void copy(entry().preview, tr('Copied'))}
                     />
-                  </View>
-                );
-              }}
-            </Each>
-            <Each of={ctrl.steeringMessages()} key={(entry) => entry.messageId}>
-              {(entry) => <SteeringPill text={entry().preview} />}
-            </Each>
-          </DockRegion>
+                  )}
+                </Each>
+              </DockRegion>
+            </View>
+          </View>
         </If>
 
-        <If when={ctrl.queuedMessages().length || editing() || ctrl.queueError()}>
+        <If when={props.showQueue}>
           <View
             style={{
               ...dockSurface(),
@@ -432,21 +583,62 @@ export function ComposerPendingDock(props: {
                             {entry().preview || tr('Queued turn')}
                           </Text>
                           <View style={actions}>
+                            <If
+                              when={
+                                ctrl.canMoveQueuedMessage(entry().messageId, -1) ||
+                                ctrl.canMoveQueuedMessage(entry().messageId, 1)
+                              }
+                            >
+                              <DockAction
+                                icon="chevronDown"
+                                flipped
+                                label={tr('Move {name} up', {
+                                  name: entry().preview || tr('Queued turn'),
+                                })}
+                                disabled={
+                                  props.generation === undefined ||
+                                  ctrl.queueBusy() ||
+                                  !ctrl.canMoveQueuedMessage(entry().messageId, -1)
+                                }
+                                onPress={inputAction(ctrl.moveQueuedMessage, {
+                                  messageId: entry().messageId,
+                                  direction: -1,
+                                  revision: ctrl.queue()?.revision ?? -1,
+                                })}
+                              />
+                              <DockAction
+                                icon="chevronDown"
+                                label={tr('Move {name} down', {
+                                  name: entry().preview || tr('Queued turn'),
+                                })}
+                                disabled={
+                                  props.generation === undefined ||
+                                  ctrl.queueBusy() ||
+                                  !ctrl.canMoveQueuedMessage(entry().messageId, 1)
+                                }
+                                onPress={inputAction(ctrl.moveQueuedMessage, {
+                                  messageId: entry().messageId,
+                                  direction: 1,
+                                  revision: ctrl.queue()?.revision ?? -1,
+                                })}
+                              />
+                            </If>
                             <DockAction
+                              icon="send"
                               label={tr('Steer now')}
-                              disabled={!props.running || ctrl.queueBusy()}
+                              disabled={props.generation === undefined || ctrl.queueBusy()}
                               onPress={() => void ctrl.promoteQueuedMessage(entry().messageId)}
                             />
                             <DockAction
-                              label={tr('Edit')}
-                              accessibilityLabel={tr('Edit queued message')}
-                              disabled={ctrl.queueBusy()}
+                              icon="compose"
+                              label={tr('Edit queued message')}
+                              disabled={props.generation === undefined || ctrl.queueBusy()}
                               onPress={() => void startEdit(entry().messageId)}
                             />
                             <DockAction
-                              label={tr('Remove')}
-                              accessibilityLabel={tr('Remove queued message')}
-                              disabled={ctrl.queueBusy()}
+                              icon="trash"
+                              label={tr('Remove queued message')}
+                              disabled={props.generation === undefined || ctrl.queueBusy()}
                               destructive
                               onPress={() => void ctrl.cancelQueuedMessage(entry().messageId)}
                             />

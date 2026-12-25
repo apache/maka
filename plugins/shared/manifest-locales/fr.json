@@ -93,7 +93,10 @@
   "title.Clipboard History": "Historique du presse-papiers",
   "title.Commands": "Commandes",
   "title.Compact conversation": "Compacter la conversation",
+  "title.Configure MCP servers": "Configurer les serveurs MCP",
   "title.Connections & models": "Connexions et modèles",
+  "title.Copy reply": "Copier la réponse",
+  "title.Copy the latest reply or use /copy N to count back": "Copiez la dernière réponse ou remontez de N réponses avec /copy N",
   "title.Current diff": "Diff actuel",
   "title.Dictation": "Dictée vocale",
   "title.Discord": "Discord",
@@ -109,6 +112,8 @@
   "title.List notes": "Lister les notes",
   "title.Manage a Goal, or start one with /goal followed by an objective": "Gérer un objectif, ou en démarrer un avec /goal suivi d’un objectif",
   "title.MCP servers": "Serveurs MCP",
+  "title.Manage agent roles": "Gérer les rôles des agents",
+  "title.Manage installed skills": "Gérer les compétences installées",
   "title.Memory": "Mémoire",
   "title.Models": "Modèles",
   "title.Network": "Réseau",
@@ -126,6 +131,7 @@
   "title.Reset interface scale to 100%": "Réinitialiser l’échelle de l’interface à 100 %",
   "title.Resume a conversation": "Reprendre une conversation",
   "title.Return to the newest messages": "Revenir aux messages les plus récents",
+  "title.Review and manage saved memories": "Consulter et gérer les souvenirs enregistrés",
   "title.Roles": "Rôles",
   "title.Screenshot": "Capture d’écran",
   "title.Scroll the whole conversation": "Faire défiler toute la conversation",
@@ -155,5 +161,6 @@
   "title.Browser": "Navigateur",
   "title.Open Browser": "Ouvrir le navigateur",
   "title.Open the built-in Stage web browser": "Ouvrir le navigateur web intégré du Stage",
-  "title.Open in Browser": "Ouvrir dans le navigateur"
+  "title.Open in Browser": "Ouvrir dans le navigateur",
+  "title.Import": "Importation"
 }

@@ -2355,7 +2355,8 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
             DROP TABLE agent_recall_tool_stages;
             DROP TABLE agent_recall_stage_backfill;
             DROP TABLE agent_recall_block_repack;
-            DELETE FROM _sqlx_migrations WHERE version IN (107, 108);",
+            DROP INDEX agent_recall_user_origin;
+            DELETE FROM _sqlx_migrations WHERE version IN (107, 108, 112);",
         )
         .unwrap();
         assert_eq!(trace_count(&c), 0);
@@ -2387,11 +2388,21 @@ async fn v107_repairs_hot_and_frozen_recall_without_reviving_slimmed_traces() {
             .unwrap();
         assert_eq!(before, 2);
         maka_event_log::migration::run(&c, &catalog).unwrap();
+        let latest_version = catalog.iter().map(|m| m.version).max().unwrap();
         assert_eq!(
             c.query_row("SELECT MAX(version) FROM _sqlx_migrations", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
-            108
+            latest_version
+        );
+        assert_eq!(
+            c.query_row(
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version IN (107,108,112) AND success",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            3
         );
         assert!(
             c.query_row(

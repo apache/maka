@@ -426,7 +426,7 @@ function SelectionAcross() {
         selectable
         class="gap-3"
         onSelectionChange={({ text }) => selected.set(text)}
-        selectionMenu={[
+        contextMenu={[
           { label: "Highlight", onSelect: act("Highlight") },
           { type: "separator" },
           { label: "Define", onSelect: act("Define") },
@@ -441,7 +441,7 @@ function SelectionAcross() {
       </View>
       <Caption label="Drag from the question into the answer, or long press and move the handles" />
       <Caption label="Selected (onSelectionChange)" note={selected() || "nothing"} />
-      <Caption label="Chosen from the selection menu (selectionMenu)" note={chosen() || "nothing yet"} />
+      <Caption label="Chosen from the selection menu (contextMenu)" note={chosen() || "nothing yet"} />
     </Card>
   );
 }

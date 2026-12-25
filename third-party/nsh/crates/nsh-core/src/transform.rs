@@ -266,7 +266,7 @@ impl Matrix {
     }
 
     /// Splits the matrix into the separate properties of an Android view.
-    /// Skew has no view property and is dropped. `None` for degenerate
+    /// Skew has no view property and is left out. `None` for degenerate
     /// matrices (a zero scale).
     pub fn decompose(&self) -> Option<Decomposed> {
         if self.is_2d() {

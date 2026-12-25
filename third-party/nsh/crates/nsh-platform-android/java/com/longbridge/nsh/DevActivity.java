@@ -75,12 +75,14 @@ public final class DevActivity extends Activity {
         view.ownSystemBars();
         view.setMediaSessionEnabled(true);
         setContentView(view);
-        // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
-        if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
-            view.handleNotificationIntent(getIntent());
+        // A recreated activity's intent was handed in already, also by a process that is gone.
+        if (state == null) {
+            // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
+            if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
+                view.handleNotificationIntent(getIntent());
+            }
+            view.handleUrlSchemeIntent(getIntent());
         }
-        // A recreated activity's intent was handed in already.
-        if (state == null) view.handleUrlSchemeIntent(getIntent());
         String pkg = getIntent().getStringExtra("package");
         if (pkg != null) {
             trust = new NshTrust(new java.io.File(getCacheDir(), "nsh-trust"));
@@ -167,6 +169,21 @@ public final class DevActivity extends Activity {
         int night = activity.getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         systemBars(activity, night == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+    }
+
+    /**
+     * A color window background as dark as the {@code dark} content: the system reads it, not the app's
+     * appearance, to force light navigation bars (dark buttons) on Android 15+ ({@link ScreenTheme#windowBackground}).
+     */
+    static void windowBackground(Activity activity, boolean dark) {
+        if (activity == null) return;
+        android.view.Window window = activity.getWindow();
+        // Only a color background forces the bars; a launch screen color that already matches stays.
+        android.graphics.drawable.Drawable background = window.getDecorView().getBackground();
+        if (!(background instanceof android.graphics.drawable.ColorDrawable)) return;
+        int color = ((android.graphics.drawable.ColorDrawable) background).getColor();
+        int wanted = ScreenTheme.windowBackground(color, dark);
+        if (wanted != color) window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(wanted));
     }
 
     /** Light system bar icons over {@code dark} content, dark ones over light. */

@@ -206,7 +206,7 @@ fn open_sets_the_environment_and_routes_answer_requests() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 19);
+    assert_eq!(results.len(), 22);
 }
 
 #[test]
@@ -539,7 +539,7 @@ fn a_press_fails_on_a_view_another_covers() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 9);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -717,6 +717,20 @@ fn a_view_removed_under_the_pointer_or_with_the_focus_hears_no_more() {
 }
 
 #[test]
+fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/component-removed");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 4);
+}
+
+#[test]
 fn a_mouse_drag_selects_in_a_selectable_view() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
@@ -841,6 +855,20 @@ fn a_dialogs_children_are_built_once_whatever_a_sibling_shows() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn a_dialog_stays_while_its_open_runs_again_and_stays_true() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/dialog-open-rerun");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 2);
 }
 
 #[test]
@@ -1253,6 +1281,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+mod controlled_input;
 mod drag;
 mod list_reclaim;
 mod region_twice;
@@ -1274,6 +1303,85 @@ fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
         .join("queries/ReparentInButton.test.tsx");
     let results = run_file(&run, &file, &mut |_| {}).unwrap();
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+/// #7518: content JS made once keeps working as the component around it is
+/// made again (`{frame(height(), content)}` with a `TitleBar`).
+#[test]
+fn content_kept_as_the_component_around_it_is_made_again_works() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/KeptContent.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 4);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+/// `<Menu>{items().map(..)}</Menu>` and `<Popover>{on() ? a : b}</Popover>`:
+/// the one child follows the signals its expression reads while it shows.
+#[test]
+fn a_lazy_component_s_lone_child_follows_its_expression() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo().parent().unwrap().join("queries/LoneChild.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+/// `<Sheet open={user() !== null}>{card(user()!)}</Sheet>`: the child is not
+/// read again while the component goes, which `user.set(null)` starts.
+#[test]
+fn a_closing_component_keeps_its_lone_child() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ClosingChild.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 7);
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The same of `ErrorBoundary`, `Loading`, a context's `Provider`, a
+/// `NavPage` and a `Window`; what the child fails with goes to its own
+/// boundary, and a `Loading` keeps showing its children.
+#[test]
+fn a_boundary_s_lone_child_follows_its_expression() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    for (file, tests) in [
+        ("queries/LoneBoundaryChild.test.tsx", 4),
+        ("queries/LoneWindowChild.test.tsx", 2),
+    ] {
+        let file = todo().parent().unwrap().join(file);
+        let results = run_file(&run, &file, &mut |_| {}).unwrap();
+        assert_eq!(results.len(), tests);
+        for result in &results {
+            assert!(result.failure.is_none(), "{result:?}");
+        }
+    }
 }
 
 #[test]
@@ -1333,6 +1441,20 @@ fn a_rust_components_event_handler_runs_in_one_batch() {
         ..test_run(None)
     };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/handler-batch");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
+fn an_editors_line_number_texts_stand_beside_the_lines_in_view() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/editor-line-numbers");
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
@@ -1618,7 +1740,7 @@ fn return_during_a_composition_commits_it_and_does_not_submit() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 2);
+    assert_eq!(results.len(), 4);
 }
 
 #[test]

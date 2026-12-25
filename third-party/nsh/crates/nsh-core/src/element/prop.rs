@@ -30,7 +30,7 @@ enum Origin {
     Bound,
     /// An instance's: a signal of its own (which follows the binding a
     /// parent passed, if one did).
-    Held,
+    Held(Option<Node>),
 }
 
 impl<T> Clone for Prop<T> {
@@ -170,6 +170,20 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
         self.node.with_untracked::<T, R>("a prop", f)
     }
 
+    /// Updates the instance's prop from its live parent binding and returns
+    /// the value without subscribing.
+    #[doc(hidden)]
+    pub fn __take_pending(&self) -> T {
+        if let Origin::Held(Some(source)) = self.origin
+            && source.is_live()
+        {
+            let value = source.with_untracked::<T, _>("a prop binding", T::clone);
+            self.node.set::<T>(value.clone());
+            return value;
+        }
+        self.get_untracked()
+    }
+
     /// The prop of an instance, made when its view is: a value it was given
     /// stays in the signal it was made with (the instance's props are made
     /// under an owner that lives as long as the instance); a parent's
@@ -178,8 +192,8 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
     #[doc(hidden)]
     pub fn __hold(&self) -> Self {
         match self.origin {
-            Origin::Held => *self,
-            Origin::Value => Self::of(self.node, Origin::Held),
+            Origin::Held(_) => *self,
+            Origin::Value => Self::of(self.node, Origin::Held(None)),
             Origin::Bound => {
                 let binding = *self;
                 let node = signal(binding.get_untracked()).node();
@@ -187,12 +201,12 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
                 // that region runs again it goes, and the instance with it
                 // once the core releases its host. A write doing both may
                 // still reach this effect first; there is nothing to follow.
-                super::reactive::render_effect(move || {
+                super::reactive::copy_effect(node, move || {
                     if binding.node.is_live() {
                         node.set::<T>(binding.get());
                     }
                 });
-                Self::of(node, Origin::Held)
+                Self::of(node, Origin::Held(Some(binding.node)))
             }
         }
     }
@@ -204,16 +218,18 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
     #[doc(hidden)]
     pub fn __set(&mut self, value: Reactive<T>) -> bool {
         match (self.origin, value) {
-            (Origin::Value | Origin::Held, Reactive::Static(v)) => {
+            (Origin::Value | Origin::Held(_), Reactive::Static(v)) => {
                 // An equal value is no change: nothing is written (the
                 // prop's signal would compare it again and notify no one).
                 let changed = self.with_untracked(|old| *old != v);
                 if changed {
                     self.node.set::<T>(v);
+                } else {
+                    self.node.set_equal();
                 }
                 changed
             }
-            (Origin::Held, Reactive::Bound(_)) => {
+            (Origin::Held(_), Reactive::Bound(_)) => {
                 log::error!(
                     target: "js",
                     "a component's prop takes a binding only when its element is made"

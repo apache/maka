@@ -145,4 +145,39 @@ impl Owner {
             state,
         })
     }
+
+    pub(crate) async fn external_acp_candidates(
+        &self,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<maka_agent_api::external::ExternalAcpCandidates, String> {
+        let mut ticket = scope
+            .resources
+            .reserve()
+            .map_err(|error| error.to_string())?;
+        ticket.start();
+        let cwd = match self.external_cwd().await? {
+            Some(cwd) => cwd,
+            None => self
+                .home
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| ".".into()),
+        };
+        let result =
+            crate::executor::external::acp_candidates(cwd, scope.cancellation.clone()).await;
+        ticket.complete(
+            if matches!(
+                result,
+                Err(maka_agent_ports::executor::Error::CleanupUnconfirmed)
+            ) {
+                Err("ACP candidate probe cleanup is unconfirmed".into())
+            } else {
+                Ok(())
+            },
+        );
+        result
+            .map(|candidates| maka_agent_api::external::ExternalAcpCandidates { candidates })
+            .map_err(|error| error.to_string())
+    }
 }

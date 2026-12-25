@@ -374,16 +374,9 @@ async function disposeActiveDocument(): Promise<void> {
 
   const prevTask = loadingTask;
   loadingTask = null;
-  const prevDoc = pdfDoc;
   pdfDoc = null;
 
-  if (prevDoc) {
-    try {
-      await prevDoc.destroy();
-    } catch {
-      // Ignore destroy errors.
-    }
-  } else if (prevTask) {
+  if (prevTask) {
     try {
       await prevTask.destroy();
     } catch {
@@ -965,11 +958,9 @@ async function openDocument(
 
   const task = pdfjsLib.getDocument({
     range: rangeTransport,
-    length: totalBytes,
     rangeChunkSize: RANGE_CHUNK_SIZE,
     disableAutoFetch: true,
     disableStream: true,
-    isEvalSupported: false,
     enableXfa: false,
     useSystemFonts: true,
     verbosity: pdfjsLib.VerbosityLevel.ERRORS,
@@ -987,7 +978,7 @@ async function openDocument(
   }
 
   if (docId !== activeDocId) {
-    await doc.destroy().catch(() => {});
+    await task.destroy().catch(() => {});
     return;
   }
   pdfDoc = doc;

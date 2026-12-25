@@ -17,15 +17,32 @@
  * under the License.
  */
 
+import { historyTurnKey } from './historyTurns';
 import { approvalOutcome, approvalRejectionError } from '../approval';
+import {
+  assertHistoryAdvance,
+  earlierPages,
+  compareHistoryRows,
+  historyAddressKey,
+  sameHistoryField,
+  chunkEnd,
+  joinHistory,
+} from './earlierPages';
+import { escapePathText, formatFilePath } from './filePath';
 import {
   canSubmitInteraction,
   type InteractionQueue,
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { fileQuote, prepareQuote } from '../draftQuotes';
+import {
+  queueOrder,
+  visibleQueuedEntries,
+  type QueueMove,
+} from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
-import { batch, cleanup, computed, effect, signal, untracked } from 'nsh';
+import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
   hostMutate,
   hostQuery,
@@ -133,7 +150,7 @@ import {
 import { isActiveBotOutboxHead } from '../screens/chats/chatWorkspaceChrome';
 import { pendingModelSelection, type ModelSelectionResult } from './modelSelection';
 
-export { conversationKey };
+export { compareHistoryRows, conversationKey, historyAddressKey };
 
 export const backendKey = (backend: AgentBackendPreference) =>
   JSON.stringify(
@@ -164,17 +181,6 @@ export const displayModelKey = (backend: AgentBackendPreference) =>
         backend.selection.settings.model ?? null,
       ]);
 
-export function compareHistoryRows(
-  a: Pick<AgentHistoryChunk, 'order'>,
-  b: Pick<AgentHistoryChunk, 'order'>,
-): number {
-  for (let i = 0; i < Math.min(a.order.path.length, b.order.path.length); i++) {
-    const order = a.order.path[i] - b.order.path[i];
-    if (order) return order;
-  }
-  return a.order.path.length - b.order.path.length || a.order.itemIndex - b.order.itemIndex;
-}
-
 export interface HistoryRow {
   key: string;
   first: AgentHistoryChunk;
@@ -182,17 +188,8 @@ export interface HistoryRow {
   text: string;
 }
 
-const chunkEnd = (chunk: AgentHistoryChunk) => chunk.offset + Buffer.byteLength(chunk.text, 'utf8');
 const historyOrderKey = (chunk: AgentHistoryChunk) =>
   chunk.order.path.join('/') + ':' + String(chunk.order.itemIndex);
-
-function sameHistoryField(a: AgentHistoryChunk, b: AgentHistoryChunk) {
-  return (
-    a.field === b.field &&
-    compareHistoryRows(a, b) === 0 &&
-    historyAddressKey(a.position) === historyAddressKey(b.position)
-  );
-}
 
 export function assembleHistoryRows(chunks: readonly AgentHistoryChunk[]): HistoryRow[] {
   return coalesceHistoryRows(
@@ -233,30 +230,6 @@ export function coalesceHistoryRows(rows: HistoryRow[]): HistoryRow[] {
   return merged;
 }
 
-export function historyAddressKey(position: HistoryRowAddress): string {
-  switch (position.kind) {
-    case 'live':
-      return JSON.stringify([position.kind, position.sequence, position.fact, position.itemIndex]);
-    case 'snapshot':
-      return JSON.stringify([
-        position.kind,
-        position.path,
-        position.snapshot,
-        position.sequence,
-        position.fact,
-        position.itemIndex,
-      ]);
-    case 'imported':
-      return JSON.stringify([
-        position.kind,
-        position.path,
-        position.snapshot,
-        position.messageOrdinal,
-        position.partOrdinal,
-      ]);
-  }
-}
-
 export function historyQuote(row: HistoryRow, text: string): QuoteRef {
   const { messageId, turnId, role } = row.first;
   return {
@@ -270,15 +243,6 @@ export function historyQuote(row: HistoryRow, text: string): QuoteRef {
 export function isCompleteHistoryRow(row: HistoryRow): boolean {
   const { last } = row;
   return row.first.offset === 0 && chunkEnd(last) === last.totalBytes;
-}
-
-export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
-  const position = chunk.position;
-  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
-  if (id == null) return null;
-  return JSON.stringify(
-    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
-  );
 }
 
 type AgentPage = Extract<AgentHistoryPage, { kind: 'ready' }>;
@@ -311,18 +275,6 @@ function overlappingTail(existing: AgentHistoryChunk[], tail: AgentHistoryChunk[
   return false;
 }
 
-function checkFragmentSeam(older: AgentHistoryChunk | undefined, next: AgentHistoryChunk) {
-  if (
-    next.offset > 0 &&
-    (!older ||
-      !sameHistoryField(older, next) ||
-      older.offset >= next.offset ||
-      chunkEnd(older) !== next.offset)
-  ) {
-    throw new Error('Conversation history has a gap at the page boundary');
-  }
-}
-
 const projectionKey = (row: AgentHistoryChunk) =>
   row.position.kind === 'live' && row.runId ? row.runId : historyTurnKey(row);
 
@@ -340,40 +292,6 @@ function boundaryProjectionChanged(existing: AgentHistoryChunk[], tail: AgentHis
     if (row.finalOutput) final = false;
   }
   return folded || final;
-}
-
-function joinHistory(older: AgentHistoryChunk[], tail: AgentHistoryChunk[]) {
-  const first = tail[0];
-  if (!first) return older;
-  const prefix: AgentHistoryChunk[] = [];
-  for (const row of older) {
-    const order = compareHistoryRows(row, first);
-    if (order > 0 || (order === 0 && row.offset >= first.offset)) break;
-    if (order < 0) {
-      prefix.push(row);
-      continue;
-    }
-    if (!sameHistoryField(row, first)) break;
-    // The newer window owns row metadata, including on a prefix fetched
-    // before it. Only source data specific to the first fragment stays there.
-    const text =
-      chunkEnd(row) <= first.offset
-        ? row.text
-        : Buffer.from(row.text)
-            .subarray(0, first.offset - row.offset)
-            .toString('utf8');
-    prefix.push({
-      ...first,
-      offset: row.offset,
-      text,
-      attachments: row.attachments,
-      quotes: row.quotes,
-      citation: row.citation,
-      citationAnchor: row.citationAnchor,
-      hasReferences: row.hasReferences,
-    });
-  }
-  return [...prefix, ...tail];
 }
 
 type EarlierHistory =
@@ -413,8 +331,6 @@ function earlierTurnBoundary(head: AgentHistoryChunk | undefined) {
     return false;
   };
 }
-
-const maxEarlierPages = 24;
 
 export const quoteLimit = 16;
 
@@ -530,16 +446,17 @@ export function appendDraftQuotes(
   const { quotes } = getDraft(rootId, sessionId);
   const next = [...quotes];
   for (const { sourceKey, reference, anchor } of additions) {
-    const text = trimHostWhitespace(reference.text);
-    if (!text) return false;
-    if (next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === text))
+    const prepared = prepareQuote(reference);
+    if (!prepared) return false;
+    if (
+      next.some((quote) => quote.sourceKey === sourceKey && quote.reference.text === reference.text)
+    )
       continue;
     if (next.length >= quoteLimit) {
       showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
       return false;
     }
-    const label = trimHostWhitespace(reference.label ?? '') || undefined;
-    next.push(draftQuote(sourceKey, { ...reference, text, label }, anchor));
+    next.push(draftQuote(sourceKey, prepared, anchor));
   }
   if (next.length === quotes.length) {
     showToast(tr('Already quoted'));
@@ -564,14 +481,10 @@ export function appendFileQuote(
   rootId: string,
   sessionId: string,
   path: string,
-  line: number,
+  line: number | string,
   snippet?: { side: 'old' | 'new'; text: string },
 ): boolean {
-  const label = path + ':' + String(line);
-  return appendDraftQuote(rootId, sessionId, 'file:' + (snippet?.side ?? '') + ':' + label, {
-    label,
-    text: trimHostWhitespace(snippet?.text ?? '') || label,
-  });
+  return appendDraftQuotes(rootId, sessionId, [fileQuote(path, line, snippet)]);
 }
 
 export interface ParsedDiffFile {
@@ -592,43 +505,6 @@ const gitEscapes: Record<string, string> = {
   t: '\t',
   v: '\v',
 };
-
-const pathUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-function decodePathUtf8(bytes: Uint8Array): string | undefined {
-  try {
-    return pathUtf8.decode(bytes);
-  } catch (cause) {
-    if (!(cause instanceof TypeError)) throw cause;
-    return undefined; // Git paths may contain arbitrary non-UTF-8 bytes.
-  }
-}
-
-function escapePathText(text: string): string {
-  return text.replaceAll('\\', '\\\\');
-}
-
-// A shared path spelling for list keys and quote labels: literal backslashes
-// are doubled, so an octal escape always denotes an undecodable byte.
-export function formatFilePath(bytes: Uint8Array): string {
-  const text = decodePathUtf8(bytes);
-  if (text !== undefined) return escapePathText(text);
-
-  let path = '';
-  for (let i = 0; i < bytes.length; ) {
-    const first = bytes[i];
-    const width = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : 4;
-    const scalar = decodePathUtf8(bytes.subarray(i, i + width));
-    if (scalar === undefined) {
-      path += '\\' + first.toString(8).padStart(3, '0');
-      i += 1;
-    } else {
-      path += escapePathText(scalar);
-      i += width;
-    }
-  }
-  return path;
-}
 
 function quotedGitPath(text: string) {
   const match = /^"((?:[^"\\]|\\.)*)"/.exec(text);
@@ -726,41 +602,6 @@ export function parseUnifiedDiffFiles(fullPatch: string): ParsedDiffFile[] {
     files.push({ path: path ?? 'changes.diff', oldPath, status, added, deleted, patch });
   }
   return files;
-}
-
-export function extractPatchLineText(
-  patch: string,
-  side: 'old' | 'new',
-  targetLine: number,
-): string {
-  const lines = patch.split('\n');
-  let oldCur = 0;
-  let newCur = 0;
-  let inHunk = false;
-  for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-    if (hunk) {
-      oldCur = Number(hunk[1]);
-      newCur = Number(hunk[2]);
-      inHunk = true;
-      continue;
-    }
-    if (!inHunk) continue;
-    if (line.startsWith('+')) {
-      if (side === 'new' && newCur === targetLine) return line.slice(1);
-      newCur += 1;
-    } else if (line.startsWith('-')) {
-      if (side === 'old' && oldCur === targetLine) return line.slice(1);
-      oldCur += 1;
-    } else if (!line.startsWith('\\')) {
-      if ((side === 'new' && newCur === targetLine) || (side === 'old' && oldCur === targetLine)) {
-        return line.startsWith(' ') ? line.slice(1) : line;
-      }
-      oldCur += 1;
-      newCur += 1;
-    }
-  }
-  return '';
 }
 
 export async function fetchGitWorkspaceDiff(
@@ -866,13 +707,16 @@ function deliverDraft(
   );
 }
 
-function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, isBot = false) {
+function sendRejection(
+  result: Extract<AgentSendResult, { kind: 'rejected' }>,
+  isBot: () => boolean,
+) {
   switch (result.reason) {
     case 'turn_stopped':
       return stoppedSend();
     case 'workspace_unavailable':
       return tr(
-        isBot
+        isBot()
           ? 'Baka workspace is unavailable. Check your home folder or restart Baka, then retry.'
           : 'Not sent. Choose a workspace, then retry.',
       );
@@ -889,10 +733,7 @@ function sendRejection(result: Extract<AgentSendResult, { kind: 'rejected' }>, i
 
 const stoppedSend = () => tr('Stopped before delivery. Your message is kept.');
 
-const unconfirmedSend = () =>
-  tr(
-    'Could not confirm whether the message was sent. Check the conversation or queue before retrying.',
-  );
+const unconfirmedSend = () => tr('Delivery not confirmed.');
 
 // The fork receipt owns the first side-question send before its chat is mounted.
 export async function sendDraft(
@@ -967,7 +808,7 @@ type ComposerSend = ComposerSubmission &
     | { state: 'queued'; startsRun: boolean; messageId: string; revision: number }
     | { state: 'started'; messageId: string }
     | { state: 'failed'; detail: string; messageId?: string }
-    | { state: 'unknown'; detail: string; messageId?: string; attempt?: SendAttempt }
+    | { state: 'unknown'; detail: string; messageId?: string; attempt: SendAttempt }
   );
 
 type QueueSnapshot = { generation: number; value: AgentQueue };
@@ -977,6 +818,9 @@ type DeliveryCheck = { generation: number } & (
   | { kind: 'interrupted'; snapshot: QueueSnapshot }
   | { kind: 'delivered'; historyThrough: number }
 );
+
+export const canRetryPendingSend = (send: ComposerSend) =>
+  send.state === 'failed' || (send.state === 'unknown' && !!send.messageId);
 
 const sentMessageId = (send: ComposerSend) => ('messageId' in send ? send.messageId : undefined);
 
@@ -989,7 +833,7 @@ function settledSend(
   { id, generation, historyThrough, draft, delivery }: ComposerSubmission,
   startsRun: boolean,
   result: AgentSendResult | undefined,
-  isBot = false,
+  isBot: () => boolean,
 ): ComposerSend {
   const send = { id, generation, historyThrough, draft, delivery };
   if (!result) return { ...send, state: 'failed', detail: tr('Could not send the message.') };
@@ -1007,16 +851,16 @@ onRecoveredSend((receipt) => {
     const sends = all[key];
     if (!sends) return all;
     const index = sends.findIndex(
-      (send) => 'attempt' in send && send.attempt?.operationId === receipt.operationId,
+      (send) => 'attempt' in send && send.attempt.operationId === receipt.operationId,
     );
     if (index < 0) return all;
     const pending = sends[index]!;
-    if (!('attempt' in pending) || !pending.attempt) return all;
+    if (!('attempt' in pending)) return all;
     const settled = settledSend(
       pending,
       pending.attempt.startsRun,
       'value' in receipt ? receipt.value : undefined,
-      isHostBotSession(receipt.rootId, receipt.sessionId),
+      () => isHostBotSession(receipt.rootId, receipt.sessionId),
     );
     return { ...all, [key]: sends.with(index, settled) };
   });
@@ -1027,7 +871,6 @@ export function sendPreview(draft: DraftContent) {
     trimHostWhitespace(draft.input.text) ||
     draft.quotes[0]?.reference.text ||
     draft.links[0]?.title ||
-    draft.attachments[0]?.name ||
     ''
   );
 }
@@ -1076,12 +919,8 @@ export function createConversationController(
       ? snapshot.value
       : undefined;
   };
-  const queuedMessages = computed(
-    () =>
-      queue()?.entries.filter(
-        (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
-      ) ?? [],
-  );
+  const order = computed(() => queueOrder(queue()));
+  const queuedMessages = computed(() => visibleQueuedEntries(queue()));
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();
@@ -1186,26 +1025,10 @@ export function createConversationController(
     updateSends((sends) => sends.filter((send) => !ids.has(send.id)));
   });
 
-  const projectsInTranscript = (send: ComposerSend) => {
-    if (send.state === 'sending') return send.attempt.startsRun;
-    if (send.state !== 'started' && !(send.state === 'queued' && send.startsRun)) return false;
-    // A paginated tail can have advanced past an accepted send while this
-    // chat was closed. Keep it in the dock while checking that delivery.
-    const head = chunks()?.[0]?.position;
-    return (
-      earlierHistory()?.kind !== 'agent' ||
-      head?.kind !== 'live' ||
-      head.sequence <= send.historyThrough
-    );
-  };
-  const remainingSends = computed(() => {
+  const pendingSends = computed(() => {
     const hidden = new Set(handedOff());
     return composerSends().filter((send) => !hidden.has(send));
   });
-  const optimisticSends = computed(() => remainingSends().filter(projectsInTranscript));
-  const pendingSends = computed(() =>
-    remainingSends().filter((send) => !projectsInTranscript(send)),
-  );
   const isWithheld = (steering: SteeringObservation) =>
     steering.withheldBy !== undefined && steering.withheldBy === unacknowledgedSteer()?.id;
   const steeringMessages = computed(() => {
@@ -1349,10 +1172,6 @@ export function createConversationController(
     if (page.kind !== 'ready') throw new Error('Expected agent history', { cause: page.kind });
     return page;
   };
-  const assertHistoryAdvance = (current: unknown, next: unknown, count: number) => {
-    if (next != null && (!count || JSON.stringify(current) === JSON.stringify(next)))
-      throw new Error('Conversation history did not advance');
-  };
   const readBefore = async (
     head: AgentHistoryChunk | undefined,
     before: NonNullable<AgentPage['before']>,
@@ -1360,20 +1179,14 @@ export function createConversationController(
     current: () => boolean,
     enough: (chunks: AgentHistoryChunk[]) => boolean,
   ) => {
-    const pages: AgentHistoryChunk[][] = [];
-    let boundary = head;
-    let cursor: AgentPage['before'] = before;
-    for (let n = 0; n < maxEarlierPages && cursor != null; n++) {
-      const page = agentPage(await queryHistory({ kind: 'before', cursor }, through));
+    const pages = earlierPages(head, before, enough);
+    let step = pages.next();
+    while (!step.done) {
+      const page = agentPage(await queryHistory({ kind: 'before', cursor: step.value }, through));
       if (!current()) return;
-      assertHistoryAdvance(cursor, page.before, page.chunks.length);
-      if (boundary) checkFragmentSeam(page.chunks.at(-1), boundary);
-      pages.push(page.chunks);
-      boundary = page.chunks[0] ?? boundary;
-      cursor = page.before;
-      if (enough(page.chunks)) break;
+      step = pages.next(page);
     }
-    return { chunks: pages.reverse().flat(), before: cursor };
+    return step.value;
   };
 
   const readHistoryDetail = async (
@@ -1922,12 +1735,13 @@ export function createConversationController(
       rootId,
     );
 
-  const recoverDelivery = (messageId: string, cancelled: boolean) => {
+  const cancelDelivery = (messageId: string) => {
     const send = composerSends().find((item) => sentMessageId(item) === messageId);
     if (!send) {
-      if (cancelled) forgetSteering(new Set([messageId]));
+      forgetSteering(new Set([messageId]));
       return;
     }
+    if (send.state === 'sending' || send.state === 'failed') return;
     const { id, generation, historyThrough, draft, delivery } = send;
     const problem: ComposerSend = {
       id,
@@ -1936,9 +1750,8 @@ export function createConversationController(
       draft,
       delivery,
       messageId,
-      state: cancelled ? 'failed' : 'unknown',
-      detail: cancelled ? stoppedSend() : unconfirmedSend(),
-      ...(!cancelled && send.state === 'unknown' && { attempt: send.attempt }),
+      state: 'failed',
+      detail: stoppedSend(),
     };
     batch(() => {
       forgetSteering(new Set([messageId]));
@@ -1951,7 +1764,7 @@ export function createConversationController(
     const snapshot = queueSnapshot();
     if (!snapshot || !isCurrent(snapshot.generation) || isRoom()) return;
     const { generation, value } = snapshot;
-    const local = remainingSends();
+    const local = pendingSends();
     const steering = observedSteering();
     checkFinished();
     if (!local.length && !steering.size && !deliveryChecks.size) return;
@@ -2006,7 +1819,6 @@ export function createConversationController(
           return;
         }
         deliveryChecks.set(id, { generation, kind: 'interrupted', snapshot });
-        recoverDelivery(id, false);
       };
       void (async () => {
         try {
@@ -2049,8 +1861,8 @@ export function createConversationController(
               );
             }
             void loadHistory();
-          } else if (result.reason === 'cancelled' || queue()?.revision === check.revision) {
-            recoverDelivery(id, result.reason === 'cancelled');
+          } else if (result.reason === 'cancelled') {
+            cancelDelivery(id);
           }
         } catch (cause) {
           if (!isCurrent(generation)) return;
@@ -2250,8 +2062,13 @@ export function createConversationController(
     const connection = activeHostInfo(rootId);
     const foreground = () =>
       !disposed && active() && activeHostInfo(rootId)?.generation === connection?.generation;
+    const notifyFailure = (message: string, tone: 'error' | 'warning' = 'error') => {
+      if (!foreground()) return;
+      hapticNotification(tone);
+      if (lifecycle() === 'active') announce(message);
+    };
     const failPreflight = (message: string) => {
-      if (foreground()) hapticNotification('error');
+      notifyFailure(message);
       if (!disposed && retryId === undefined) error.set(message);
       showToast(message);
       return false;
@@ -2263,7 +2080,7 @@ export function createConversationController(
     try {
       const original = retryId === undefined ? undefined : failedSend(retryId);
       const pending = original?.state === 'unknown' ? original : undefined;
-      const pendingTarget = pending?.attempt?.target;
+      const pendingTarget = pending?.attempt.target;
       if (!room && !pendingTarget && (retryId !== undefined || !observation())) {
         await loadObserve(retryId !== undefined);
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
@@ -2271,7 +2088,7 @@ export function createConversationController(
       }
       const run = observation()?.run;
       const expectedRunId = pendingTarget ? pendingTarget.expectedRunId : (run?.runId ?? null);
-      const startsRun = pending?.attempt?.startsRun ?? run == null;
+      const startsRun = pending?.attempt.startsRun ?? run == null;
       const send = {
         id: retryId ?? ++nextSendId,
         generation,
@@ -2296,7 +2113,7 @@ export function createConversationController(
         const detail = observation()?.run
           ? tr('The active turn changed. Your message is kept.')
           : stoppedSend();
-        if (keep({ ...send, state: 'failed', detail }) && foreground()) hapticNotification('error');
+        if (keep({ ...send, state: 'failed', detail })) notifyFailure(detail);
         return false;
       };
 
@@ -2316,14 +2133,14 @@ export function createConversationController(
       }
       if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
       if (runChanged()) return rejectChangedRun();
-      let address = pending?.attempt?.address;
+      let address = pending?.attempt.address;
       if (room && !address) {
         const members = content.reply?.sender ? (await readRoom(rootId, sessionId)).members : [];
         if (!isCurrent(generation)) return failPreflight(tr('Computer is offline'));
         address = roomAddress(sessionId, content.input.text, content.reply, members);
       }
       const attempt: SendAttempt = {
-        operationId: pending?.attempt?.operationId ?? crypto.randomUUID(),
+        operationId: pending?.attempt.operationId ?? crypto.randomUUID(),
         startsRun,
         target: { backend, expectedRunId },
         ...(room && { address }),
@@ -2365,11 +2182,8 @@ export function createConversationController(
           cause instanceof MutationRejected ||
           (!pending && cause instanceof MutationNotSubmitted)
         ) {
-          if (
-            settle({ ...send, state: 'failed', detail: tr('Could not send the message.') }) &&
-            foreground()
-          )
-            hapticNotification('error');
+          const detail = tr('Could not send the message.');
+          if (settle({ ...send, state: 'failed', detail })) notifyFailure(detail);
         } else {
           if (
             settle({
@@ -2378,10 +2192,14 @@ export function createConversationController(
               detail: unconfirmedSend(),
               messageId: preparedMessageId,
               attempt,
-            }) &&
-            foreground()
-          )
-            hapticNotification('warning');
+            })
+          ) {
+            notifyFailure(unconfirmedSend(), 'warning');
+            if (isCurrent(generation)) {
+              void loadHistory();
+              void refreshQueue(generation);
+            }
+          }
         }
         return false;
       }
@@ -2389,10 +2207,10 @@ export function createConversationController(
         send,
         startsRun,
         result,
-        isBot() || isHostBotSession(rootId, sessionId),
+        () => isBot() || isHostBotSession(rootId, sessionId),
       );
       if (terminal.state === 'failed') {
-        if (settle(terminal) && foreground()) hapticNotification('error');
+        if (settle(terminal)) notifyFailure(terminal.detail);
         return false;
       }
       // The watch may have settled the optimistic row before the send receipt.
@@ -2470,7 +2288,7 @@ export function createConversationController(
         ? current.input.text
         : [current.input.text, send.draft.input.text].filter(Boolean).join('\n\n');
     return batch(() => {
-      if (!mergeAttachments(key, send.draft.attachments)) return false;
+      mergeAttachments(key, send.draft.attachments);
       updateDraft(rootId, sessionId, (draft) => ({
         ...draft,
         input: { text },
@@ -2482,10 +2300,25 @@ export function createConversationController(
       return true;
     });
   };
+  const checkingSend = signal<number | null>(null);
+  const checkPendingSend = async (id: number) => {
+    const send = failedSend(id);
+    const generation = activeHostInfo(rootId)?.generation;
+    if (send?.state !== 'unknown' || generation === undefined || checkingSend() !== null) return;
+    checkingSend.set(id);
+    const messageId = sentMessageId(send);
+    if (messageId !== undefined && deliveryChecks.get(messageId)?.kind !== 'pending')
+      deliveryChecks.delete(messageId);
+    try {
+      await Promise.all([refreshQueue(generation), loadHistory()]);
+    } finally {
+      if (!disposed && checkingSend() === id) checkingSend.set(null);
+    }
+  };
+
   const retryPendingSend = (id: number) => {
     const send = failedSend(id);
-    if (send?.state === 'failed' || (send?.state === 'unknown' && send.attempt && send.messageId))
-      return submit(send.draft, send.delivery, id);
+    if (send && canRetryPendingSend(send)) return submit(send.draft, send.delivery, id);
   };
 
   const runTarget = computed<RunTarget | null>(() => {
@@ -2822,10 +2655,7 @@ export function createConversationController(
   const reportQueueError = (generation: number, detail: string) => {
     if (isCurrent(generation)) queueNotice.set({ generation, detail });
   };
-  const changeQueue = async (
-    edit: Exclude<AgentQueueAction, { kind: 'reorder' }>,
-    expectedRevision = queue()?.revision,
-  ) => {
+  const changeQueue = async (edit: AgentQueueAction, expectedRevision = queue()?.revision) => {
     const generation = activeHostInfo(rootId)?.generation;
     if (disposed || generation === undefined || expectedRevision === undefined || queueBusy())
       return false;
@@ -3244,10 +3074,11 @@ export function createConversationController(
     queue,
     queuedMessages,
     steeringMessages,
-    optimisticSends,
     pendingSends,
     editPendingSend,
     retryPendingSend,
+    checkPendingSend,
+    checkingSend,
     dismissPendingSend,
     queueBusy,
     queueError,
@@ -3278,6 +3109,16 @@ export function createConversationController(
     continueRun,
     selectModel,
     readQueuedMessage,
+    canMoveQueuedMessage: (id: string, direction: -1 | 1) => order().canMove(id, direction),
+    moveQueuedMessage: (request: QueueMove) => {
+      if (disposed || queueBusy()) return;
+      const edit = order().move(request);
+      if (edit) void changeQueue(edit, request.revision);
+      else {
+        const generation = activeHostInfo(rootId)?.generation;
+        if (generation !== undefined) reportQueueError(generation, queueChanged());
+      }
+    },
     promoteQueuedMessage: (messageId: string) => changeQueue({ kind: 'promote', messageId }),
     updateQueuedMessage: (messageId: string, revision: number, message: string) =>
       changeQueue({ kind: 'update', messageId, message }, revision),

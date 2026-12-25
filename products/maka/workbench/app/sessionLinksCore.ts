@@ -834,6 +834,51 @@ export function extractWorkerReportSummary(
   };
 }
 
+export function extractFoldedWorkerReportSummaries(row: {
+  key: string;
+  metadataThrough?: number | null;
+  work?: { reportedAttachments?: readonly { attachmentId: string; sessionId: string }[] } | null;
+  foldedWork?: {
+    reportedAttachments?: readonly { attachmentId: string; sessionId: string }[];
+  } | null;
+}): WorkerReportSummary[] {
+  const entries = [
+    ...(row.work?.reportedAttachments ?? []),
+    ...(row.foldedWork?.reportedAttachments ?? []),
+  ];
+  if (entries.length === 0) return [];
+  const bySender = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    let ids = bySender.get(entry.sessionId);
+    if (!ids) {
+      ids = new Set();
+      bySender.set(entry.sessionId, ids);
+    }
+    ids.add(entry.attachmentId);
+  }
+  const summaries: WorkerReportSummary[] = [];
+  for (const [senderSessionId, ids] of bySender) {
+    summaries.push({
+      key: `${row.key}/reported/${senderSessionId}`,
+      senderSessionId,
+      originKind: 'bot_worker',
+      metadataThrough: row.metadataThrough ?? -1,
+      attachmentCount: ids.size,
+      textLength: 0,
+      attachmentIds: [...ids],
+      coverage: {
+        hasPrefix: true,
+        complete: true,
+        coveredBytes: 0,
+        finalOutput: true,
+        metadataThrough: row.metadataThrough ?? -1,
+        hasAttachments: ids.size > 0,
+      },
+    });
+  }
+  return summaries;
+}
+
 export function reportedImageSessionFromSummaries(
   summaries: Iterable<WorkerReportSummary>,
   target: string,

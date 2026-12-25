@@ -1,0 +1,186 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { AgentHistoryChunk, AgentRoomMessage, HistoryRowAddress } from '../bridge';
+import type { HistoryRow } from './chat';
+
+export interface DisplayTurn {
+  kind: 'agent';
+  key: string;
+  role: 'user' | 'assistant';
+  first: AgentHistoryChunk;
+  timing?: AgentHistoryChunk['timing'];
+  activityKey: string;
+  activity: HistoryRow[];
+  bodies: HistoryRow[];
+  failures?: HistoryRow[];
+  folded?: AgentHistoryChunk;
+  groups: AgentHistoryChunk[];
+  quotes?: AgentHistoryChunk['quotes'];
+  attachments?: {
+    items: NonNullable<AgentHistoryChunk['attachments']>;
+    position: HistoryRowAddress;
+  };
+  botText?: string;
+  goalObjective?: string;
+}
+
+export interface RoomTranscriptRow {
+  kind: 'room';
+  key: string;
+  message: AgentRoomMessage;
+}
+
+export function historyTurnKey(chunk: AgentHistoryChunk): string | null {
+  const position = chunk.position;
+  const id = position.kind === 'imported' ? chunk.importedTurn : chunk.turnId;
+  if (id == null) return null;
+  return JSON.stringify(
+    position.kind === 'live' ? ['live', id] : [position.kind, position.path, position.snapshot, id],
+  );
+}
+
+export function groupHistoryTurns(
+  rows: readonly HistoryRow[],
+  replies?: ReadonlyMap<string, readonly { key: string; text: string }[]>,
+): DisplayTurn[] {
+  const turns: DisplayTurn[] = [];
+  let lastTurn: string | null = null;
+  let previous: DisplayTurn | undefined;
+  function append(row: HistoryRow) {
+    const ch = row.first;
+    const user = ch.role === 'user' && !ch.work;
+    if (user) {
+      const origin = row.first.origin;
+      const goal = origin?.kind === 'goal' ? origin : null;
+      if (goal || row.text || ch.quotes?.length || ch.attachments?.length) {
+        turns.push({
+          kind: 'agent',
+          key: row.key,
+          role: 'user',
+          first: ch,
+          activityKey: row.key,
+          activity: [],
+          groups: [],
+          bodies: !goal && row.text ? [row] : [],
+          quotes: goal ? undefined : ch.quotes,
+          goalObjective: goal?.objective,
+          attachments:
+            !goal && ch.attachments?.length
+              ? { items: ch.attachments, position: ch.position }
+              : undefined,
+        });
+      }
+      if (!ch.foldedWork) return;
+    }
+
+    let target = turns.at(-1);
+    const turn = historyTurnKey(ch);
+    if (user || target?.role !== 'assistant' || lastTurn !== turn) {
+      // A steer splits a turn into segments, but usage belongs to the whole turn.
+      if (previous && turn !== null && lastTurn === turn) previous.timing = undefined;
+      const key = user ? `${row.key}/folded` : row.key;
+      target = {
+        kind: 'agent',
+        key,
+        role: 'assistant',
+        first: ch,
+        timing: ch.timing,
+        activityKey: key,
+        activity: [],
+        bodies: [],
+        groups: [],
+      };
+      turns.push(target);
+      previous = target;
+    }
+    lastTurn = turn;
+    if (ch.foldedWork) target.folded ??= ch;
+    if (user) return;
+    if (ch.role === 'failure') (target.failures ??= []).push(row);
+    else if (ch.work) target.groups.push(ch);
+    else if (!ch.tool && ch.field !== 'thinking') {
+      if (row.text) target.bodies.push(row);
+    } else target.activity.push(row);
+    // Use a surviving message as the list key even when older tools are
+    // prepended to this group.
+    if (target.bodies.length) target.key = target.bodies.at(-1)!.key;
+  }
+
+  if (!replies?.size) {
+    for (const row of rows) append(row);
+    return turns;
+  }
+
+  const anchors = new Map<string, HistoryRow>();
+  for (let i = rows.length - 1; i >= 0 && anchors.size < replies.size; i--) {
+    const { position, turnId } = rows[i].first;
+    if (position.kind === 'live' && turnId && !anchors.has(turnId) && replies.has(turnId))
+      anchors.set(turnId, rows[i]);
+  }
+  for (const row of rows) {
+    append(row);
+    const { turnId } = row.first;
+    if (!turnId || anchors.get(turnId) !== row) continue;
+    for (const { key, text } of replies.get(turnId)!) {
+      turns.push({
+        kind: 'agent',
+        role: 'assistant',
+        key,
+        first: row.first,
+        botText: text,
+        activityKey: key,
+        activity: [],
+        groups: [],
+        bodies: [],
+      });
+    }
+  }
+  return turns;
+}
+
+function replyBody(turn: DisplayTurn) {
+  return turn.bodies.findLast((row) => !row.first.sourceCitation) ?? turn.bodies.at(-1);
+}
+
+export function detailsKey(turn: DisplayTurn, body: HistoryRow) {
+  return body.key === replyBody(turn)?.key ? turn.key : body.key;
+}
+
+export function detailsVisible(showAll: boolean, override: string | null, key: string) {
+  return showAll !== (override === key);
+}
+
+export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
+  const last = body?.first ?? replyBody(row)?.first ?? row.first;
+  const { replyInfo, model } = last;
+  const timing = body ? undefined : row.timing;
+  const name =
+    replyInfo?.modelId ??
+    (model?.kind === 'native' ? (model.reportedModelId ?? model.requestedModelId) : model?.modelId);
+  const elapsed =
+    replyInfo?.durationMs ??
+    (timing?.finished && timing.finished.at >= timing.startedAt
+      ? timing.finished.at - timing.startedAt
+      : timing?.executorUsage?.durationMs);
+  const usage = replyInfo?.usage ?? timing?.modelTokens ?? timing?.executorUsage?.tokens;
+  const cache = timing?.promptCache;
+  const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
+  return { timestamp: last.timestamp, name, elapsed, usage, rate };
+}

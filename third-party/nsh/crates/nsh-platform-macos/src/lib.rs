@@ -20,6 +20,8 @@
 //! [`AppView`] is one surface as a view (for embedding); [`run_app`]
 //! opens one in a window. Off macOS this crate is empty.
 
+// `define_class!` recurses once per method of `view.rs`'s class.
+#![recursion_limit = "256"]
 #![cfg(target_os = "macos")]
 
 mod access;
@@ -57,11 +59,14 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod plugin_surface;
+mod pointer_lock;
 mod popup;
 mod presenting;
 mod screen_color;
 mod scroll;
 mod selectable_view;
+mod selection_menu;
 mod shader;
 mod sight;
 // Shared with iOS.

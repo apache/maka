@@ -33,6 +33,7 @@ import {
   shortDirName,
   splitPane,
   terminalShortcut,
+  usePowerShellQuoting,
 } from '../app/terminalLayout.ts';
 
 test('binary split tree splits, resizes, navigates neighbors, and collapses cleanly', () => {
@@ -93,7 +94,7 @@ test('formatShellLabel builds dynamic process · shortDir labels', () => {
     formatShellLabel({
       oscTitle: 'cargo test',
       cwd: '/Users/m4n5ter/maka',
-      command: 'exec "$SHELL" -l',
+      command: '"/bin/zsh" -l',
     }),
     { label: 'cargo test · maka', tooltip: 'cargo test\n/Users/m4n5ter/maka' },
   );
@@ -101,20 +102,33 @@ test('formatShellLabel builds dynamic process · shortDir labels', () => {
     formatShellLabel({
       oscTitle: 'm4n5ter@mac: ~/maka',
       cwd: '/Users/m4n5ter/maka',
-      command: '/bin/zsh -l',
+      command: '"/bin/zsh" -l',
     }),
     { label: 'zsh · maka', tooltip: '/Users/m4n5ter/maka' },
   );
   assert.deepEqual(
     formatShellLabel({
-      oscTitle: 'm4n5ter@M4n5terdeMacBook-Pro:~/maka-stage-terminal-canvas/products/maka/workbench',
-      cwd: '/Users/m4n5ter/maka-stage-terminal-canvas/products/maka/workbench',
+      oscTitle: 'm4n5ter@M4N5TER: ~',
+      cwd: '/home/m4n5ter',
+      command: '"/bin/bash" -l',
+    }),
+    { label: 'bash · ~', tooltip: '/home/m4n5ter' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: 'user@host:/srv/app',
+      cwd: '/srv/app',
+      command: '"/bin/sh" -l',
+    }),
+    { label: 'sh · app', tooltip: '/srv/app' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: 'm4n5ter@M4N5TER: ~',
+      cwd: '/home/m4n5ter',
       command: 'exec "$SHELL" -l',
     }),
-    {
-      label: 'zsh · workbench',
-      tooltip: '/Users/m4n5ter/maka-stage-terminal-canvas/products/maka/workbench',
-    },
+    { label: 'shell · ~', tooltip: '/home/m4n5ter' },
   );
 });
 
@@ -138,6 +152,26 @@ test('resolveTerminalFileTarget resolves relative paths via live CWD into worksp
     "'C:\\My Files\\$env:PATH''s.txt'",
   );
   assert.equal(sanitizeTerminalPaste('a\x03b\x1b[201~\t界\r\nz\x7f'), 'ab\t界\rz');
+});
+
+test('Windows terminal file arguments follow the launched shell', () => {
+  const bash = usePowerShellQuoting(true, '"C:\\Program Files\\Git\\bin\\BASH.EXE" -l');
+  assert.equal(bash, false);
+  assert.equal(escapeShellPath('C:\\tmp\\report.txt', bash), "'C:\\tmp\\report.txt'");
+  assert.equal(escapeShellPath("C:\\tmp\\O'Brien.txt", bash), "'C:\\tmp\\O'\\''Brien.txt'");
+  const powershell = usePowerShellQuoting(
+    true,
+    "& 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' -NoLogo",
+  );
+  assert.equal(powershell, true);
+  for (const quote of ["'", '‘', '’', '‚', '‛']) {
+    assert.equal(
+      escapeShellPath(`C:\\tmp\\O${quote}Brien.txt`, powershell),
+      `'C:\\tmp\\O${quote}${quote}Brien.txt'`,
+    );
+  }
+  assert.equal(usePowerShellQuoting(true, undefined), true);
+  assert.equal(usePowerShellQuoting(false, 'pwsh'), false);
 });
 
 test('reconcileShellTabs atomic replace does not spawn a stray tab while old exited ref is still in liveRefs', () => {
@@ -205,9 +239,17 @@ test('formatShellLabel and shortDirName handle Windows shells, paths, and OSC ti
     formatShellLabel({
       oscTitle: '',
       cwd: 'C:\\Users\\alice',
-      command: '%ComSpec%',
+      command: '"C:\\Windows\\System32\\cmd.exe" /d /q',
     }),
     { label: 'cmd · ~', tooltip: 'C:\\Users\\alice' },
+  );
+  assert.deepEqual(
+    formatShellLabel({
+      oscTitle: '',
+      cwd: 'C:\\Users\\alice',
+      command: '%ComSpec% /d /q',
+    }),
+    { label: 'shell · ~', tooltip: 'C:\\Users\\alice' },
   );
 });
 

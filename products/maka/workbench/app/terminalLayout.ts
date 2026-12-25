@@ -421,8 +421,9 @@ function shellBaseName(command: string | undefined | null): string {
     .replace(/^&\s+/, '')
     .trim();
   const token = firstShellToken(cleaned);
-  if (!token || token === '$SHELL') return 'zsh';
-  if (/^%comspec%$/i.test(token)) return 'cmd';
+  if (!token || /^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(token) || /^%[^%\s]+%$/.test(token)) {
+    return 'shell';
+  }
   const parts = token.split(/[\\/]/).filter(Boolean);
   const base = parts[parts.length - 1] || 'shell';
   return base.replace(/\.(exe|cmd|bat)$/i, '') || base;
@@ -466,12 +467,18 @@ export function formatShellLabel(input: {
   return { label, tooltip };
 }
 
-export function escapeShellPath(path: string, isWindows: boolean): string {
+export function usePowerShellQuoting(
+  isWindows: boolean,
+  command: string | undefined | null,
+): boolean {
+  return isWindows && shellBaseName(command).toLowerCase() !== 'bash';
+}
+
+export function escapeShellPath(path: string, powershell: boolean): string {
   if (!path) return "''";
-  if (isWindows) {
-    // PowerShell single-quoted literal prevents $var / backtick / subexpression expansion.
+  if (powershell) {
     if (/^[A-Za-z0-9\\/:._\-+]+$/.test(path)) return path;
-    return `'${path.replace(/'/g, "''")}'`;
+    return `'${path.replace(/['\u2018-\u201b]/g, (quote) => quote + quote)}'`;
   }
   if (/^[A-Za-z0-9/._\-+,:@%]+$/.test(path)) return path;
   return `'${path.replace(/'/g, "'\\''")}'`;

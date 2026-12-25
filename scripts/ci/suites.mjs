@@ -89,6 +89,9 @@ const skillInputs = [
   'skills/maka-generative-ui',
   'skills/maka-plugin-authoring',
   'skills/maka-theme',
+  'plugins/application/notes/package.ts',
+  'plugins/application/stage-browser/package.ts',
+  'plugins/application/stage-browser/contract.ts',
 ];
 const externalCodexFixture = 'products/maka/cli/tests/support/external_codex_cli.mjs';
 const externalAgentFixture = 'products/maka/terminal-shell/tests/support/external-agent-cli.mjs';
@@ -159,6 +162,7 @@ export const suites = {
           'products/maka/workbench/app/messageExportSelectionCore.ts',
           'products/maka/workbench/app/promptHistory.ts',
           'products/maka/workbench/app/promptTemplatesCore.ts',
+          'products/maka/workbench/app/queueOrder.ts',
           'products/maka/workbench/app/roomMessage.ts',
           'products/maka/workbench/app/scopedRoots.ts',
           'products/maka/workbench/app/skillMessageCore.ts',

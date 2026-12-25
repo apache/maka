@@ -8,13 +8,14 @@
 use std::collections::BTreeMap;
 
 use nsh_core::{
+    StyleError, StyleKey, StylePatch, StyleValue,
     element::{JsHost, JsIn, JsOwned, JsValue, PropError, Style, TsTypes},
     prelude::*,
 };
 use serde_json::Value;
 
 use crate::{
-    rich_editor::model::{Attrs, Mark, Node},
+    rich_editor::model::{Attrs, Mark, Node, css_declarations},
     text_view::PartStyle,
 };
 
@@ -380,6 +381,77 @@ fn lookup_style(map: Option<&PartStyles>, name: &str, attrs: &Attrs) -> Vec<Styl
         .collect()
 }
 
+/// The style a decoration's `style` attribute declares: CSS, as
+/// ProseMirror's. What NSH has no property or no such value for is left out
+/// and logged, as in an element's `style`.
+pub(crate) fn css_style(css: &str) -> Style {
+    let mut style = nsh_core::Style::default();
+    let mut patch = StylePatch::default();
+    let mut set = |name: &str, key: &str, value: &str| {
+        let mut set = patch.set(&mut style, key, StyleValue::Str(value));
+        // A property that takes numbers alone, not even `"0"`: `opacity: 0.5`,
+        // and `border-radius: 4px`, whose numbers are points.
+        if set == Err(StyleError::InvalidValue)
+            && StyleKey::parse(key).is_some_and(|k| k.parse_value(StyleValue::Str("0")).is_err())
+            && let Ok(number) = value.strip_suffix("px").unwrap_or(value).parse::<f32>()
+            && number.is_finite()
+        {
+            set = patch.set(&mut style, key, StyleValue::Number(number));
+        }
+        match set {
+            Ok(()) => {}
+            Err(StyleError::UnknownProperty) => {
+                log::warn!("unsupported style property `{name}` in a decoration")
+            }
+            Err(StyleError::InvalidValue) => {
+                log::warn!("invalid value for style `{name}` in a decoration: `{value}`")
+            }
+        }
+    };
+    for (name, value) in css_declarations(css) {
+        match name.as_str() {
+            "background" => set(&name, "backgroundColor", value),
+            // The line, its style and its color in any order: a spell
+            // checker's `underline wavy red`.
+            "text-decoration" => {
+                let (mut lines, mut color) = (Vec::new(), Vec::new());
+                for word in value.split_ascii_whitespace() {
+                    match word {
+                        "none" | "underline" | "line-through" => lines.push(word),
+                        "solid" | "double" | "dotted" | "dashed" | "wavy" => {
+                            set(&name, "textDecorationStyle", word)
+                        }
+                        word => color.push(word),
+                    }
+                }
+                if !lines.is_empty() {
+                    set(&name, "textDecorationLine", &lines.join(" "));
+                }
+                if !color.is_empty() {
+                    set(&name, "textDecorationColor", &color.join(" "));
+                }
+            }
+            _ => set(&name, &camel_case(&name), value),
+        }
+    }
+    patch.into()
+}
+
+/// `background-color` as `backgroundColor`.
+fn camel_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (i, word) in name.split('-').enumerate() {
+        match word.chars().next() {
+            Some(first) if i > 0 => {
+                out.push(first.to_ascii_uppercase());
+                out.push_str(&word[first.len_utf8()..]);
+            }
+            _ => out.push_str(word),
+        }
+    }
+    out
+}
+
 /// `classes` joined, `None` when there are none.
 pub(crate) fn join(classes: Vec<String>) -> Option<SharedString> {
     (!classes.is_empty()).then(|| SharedString::from(classes.join(" ")))
@@ -387,6 +459,8 @@ pub(crate) fn join(classes: Vec<String>) -> Option<SharedString> {
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::StyleDecl;
+
     use super::*;
 
     #[test]
@@ -409,5 +483,43 @@ mod tests {
             lookup(classes.nodes.as_ref(), "heading", &attrs),
             ["font-bold", "text-xl"]
         );
+    }
+
+    #[test]
+    fn a_style_attribute_is_read_as_css() {
+        let decls = |css: &str| css_style(css).decls().to_vec();
+        let set = |key: StyleKey, value: StyleValue<'_>| {
+            StyleDecl::Set(key, key.parse_value(value).unwrap())
+        };
+        assert_eq!(
+            decls("Color: #f00 !important; opacity: 0.5;background: #00ff00"),
+            [
+                set(StyleKey::Color, StyleValue::Str("#f00")),
+                set(StyleKey::Opacity, StyleValue::Number(0.5)),
+                set(StyleKey::BackgroundColor, StyleValue::Str("#00ff00")),
+            ]
+        );
+        assert_eq!(
+            decls("text-decoration: underline; border-top-left-radius: 4px"),
+            [
+                set(StyleKey::TextDecorationLine, StyleValue::Str("underline")),
+                set(StyleKey::BorderTopLeftRadius, StyleValue::Number(4.0)),
+            ]
+        );
+        assert_eq!(
+            decls("text-decoration: underline wavy rgb(255, 0, 0)"),
+            [
+                set(StyleKey::TextDecorationStyle, StyleValue::Str("wavy")),
+                set(StyleKey::TextDecorationLine, StyleValue::Str("underline")),
+                set(StyleKey::TextDecorationColor, StyleValue::Str("#ff0000")),
+            ]
+        );
+        // What NSH does not have, or cannot read, sets nothing.
+        assert_eq!(
+            decls("line-height: -1.5; opacity: nan; font-weight: 700px"),
+            []
+        );
+        assert_eq!(decls("float: left; color: nope; color; : red; ;"), []);
+        assert_eq!(decls(""), []);
     }
 }

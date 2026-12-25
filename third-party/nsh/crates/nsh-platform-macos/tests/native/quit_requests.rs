@@ -213,7 +213,12 @@ fn send_system_quit() {
         let _: Option<Retained<AnyObject>> = msg_send![&*event,
             sendEventWithOptions: 1usize, timeout: 1.0f64, error: &mut error
         ];
-        assert!(error.is_null(), "could not send the test quit event");
+        if !error.is_null() {
+            // An app that quits answers before AppKit's handler returns,
+            // which a sender in the same process hears as a timeout.
+            let code: isize = msg_send![&*error, code];
+            assert_eq!(code, -1712, "could not send the test quit event");
+        }
     }
 }
 

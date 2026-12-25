@@ -207,3 +207,24 @@ pub enum Models {
         detail: String,
     },
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "AgentExternalAcpCandidatesRead")]
+pub struct ExternalAcpCandidatesRead {}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentExternalAcpCandidates")]
+pub struct ExternalAcpCandidates {
+    pub candidates: Vec<ExternalAcpCandidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentExternalAcpCandidate")]
+pub struct ExternalAcpCandidate {
+    pub name: String,
+    pub executable: String,
+    pub args: Vec<String>,
+}

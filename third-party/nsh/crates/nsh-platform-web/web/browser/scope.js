@@ -17,6 +17,7 @@ export { createI18n } from "./i18n.js";
 export { installTesting } from "./testing.js";
 export { installFetch } from "./fetch.js";
 export { createHot } from "./hot.js";
+export { createBackHandler } from "./back.js";
 export { configureAddress } from "./address.js";
 
 
@@ -209,6 +210,7 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
     if ("children" in props) dom.rt.insert(node, () => props.children);
     return node;
   };
+  nsh.MediaSurface = nsh.gpuView("nsh/media-surface", { props: ["trackId", "fit", "mirror"] });
   nsh.nativeModule = specifier => { const namespace = modules.exports.get(specifier); if (!namespace) throw new Error(`unknown native module ${specifier}`); return namespace; };
 
   const mobile = modules.exports.get("nsh/mobile") ?? {};

@@ -56,6 +56,8 @@ pub struct LifecycleSweepReport {
     pub archived_compressed_bytes: u64,
     pub estimated_reclaimable_bytes: u64,
     pub skipped_busy: u64,
+    pub deferred_recall: u64,
+    pub deferred_recall_reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,9 @@ pub enum FreezeOutcome {
     AlreadyArchived,
     SkippedIneligible,
     SkippedBusy,
+    DeferredRecall {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,6 +644,39 @@ pub fn is_archived_sync(
     Ok(exists)
 }
 
+fn recall_head_matches_history_tail(
+    c: &Connection,
+    ns_id: i64,
+    owner_json: &str,
+    session: &str,
+    tail_sequence: i64,
+    tail_prefix_digest: &[u8; 32],
+) -> Result<bool, StoreError> {
+    let head: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT sequence, digest FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+        )?
+        .query_row(params![owner_json, session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((sequence, digest)) = head else {
+        return Ok(false);
+    };
+    if sequence != tail_sequence {
+        return Ok(false);
+    }
+    let expected: Option<String> = c
+        .prepare_cached(
+            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2",
+        )?
+        .query_row(params![ns_id, sequence], |r| {
+            crate::session_history::read_prefix_digest(r, 0)
+        })
+        .optional()?;
+    let expected =
+        expected.unwrap_or_else(|| format!("sha256:{}", hex::encode(tail_prefix_digest)));
+    Ok(digest == expected)
+}
+
 fn session_is_eligible_for_freeze(
     c: &Connection,
     ns_id: i64,
@@ -654,10 +692,7 @@ fn session_is_eligible_for_freeze(
         return Ok(false);
     }
 
-    let has_facts: bool = c
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM agent_session_history WHERE namespace_id=?1)")?
-        .query_row([ns_id], |r| r.get(0))?;
-    if !has_facts {
+    if !crate::session_history::session_has_facts(c, owner_json, session)? {
         return Ok(false);
     }
 
@@ -671,13 +706,11 @@ fn session_is_eligible_for_freeze(
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND (a.pending=1 OR a.cleanup_pending=1)))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_approvals a WHERE a.run=r.run AND a.pending=1))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1 AND NOT (json_extract(b.body,'$.reason.kind')='external_effect_unknown' AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=b.run AND e.task=json_extract(b.body,'$.reason.task') AND e.operation=json_extract(b.body,'$.reason.operation') AND json_extract(e.body,'$.admitted')=0))))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))
-                OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1 AND json_extract(e.body,'$.admitted')=1))
                 OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?2 AND r.session=?1 AND EXISTS(SELECT 1 FROM agent_external_steering s WHERE s.run=r.run AND s.admitted_fact IS NULL))
-                OR EXISTS(SELECT 1 FROM agent_cells cell WHERE cell.session=?1 AND cell.pending=1)
+                OR EXISTS(SELECT 1 FROM agent_cells cell LEFT JOIN agent_runs r ON r.run=cell.run WHERE cell.session=?1 AND cell.pending=1 AND (cell.run IS NULL OR r.run IS NULL OR r.owner<>?2 OR r.local=0))
                 OR EXISTS(SELECT 1 FROM agent_cell_notifications n WHERE n.session=?1 AND n.consumed_step IS NULL)
-                OR EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests req ON req.request=p.request WHERE req.session=?1)
+                OR EXISTS(SELECT 1 FROM agent_interaction_pending p JOIN agent_interaction_requests req ON req.request=p.request JOIN agent_runs r ON r.run=req.run WHERE req.session=?1 AND r.terminal IS NULL)
                 OR EXISTS(
                     SELECT 1 FROM agent_continuation_successors cs
                     JOIN agent_run_specs src ON src.run = cs.source_run
@@ -687,7 +720,37 @@ fn session_is_eligible_for_freeze(
                 )",
         )?
         .query_row(params![session, owner_json], |r| r.get(0))?;
-    Ok(!blocked)
+    if blocked {
+        return Ok(false);
+    }
+    // Unary + on r.owner keeps SQLite on agent_runs_session(session) instead of scanning agent_runs_due(owner).
+    let mut pending_runs = c.prepare_cached(
+        "SELECT r.run FROM agent_runs r
+         WHERE +r.owner=?2 AND r.session=?1
+           AND EXISTS(SELECT 1 FROM agent_blockers b WHERE b.run=r.run AND b.pending=1
+               AND NOT (json_extract(b.body,'$.reason.kind')='external_effect_unknown'
+                   AND EXISTS(SELECT 1 FROM agent_external_effects e
+                       WHERE e.run=b.run AND e.task=json_extract(b.body,'$.reason.task')
+                         AND e.operation=json_extract(b.body,'$.reason.operation')
+                         AND json_extract(e.body,'$.admitted')=0)))
+         UNION
+         SELECT r.run FROM agent_runs r
+         WHERE +r.owner=?2 AND r.session=?1
+           AND EXISTS(SELECT 1 FROM agent_external_effects e WHERE e.run=r.run AND e.pending=1 AND json_extract(e.body,'$.admitted')=1)
+         UNION
+         SELECT cell.run FROM agent_cells cell
+         JOIN agent_runs r ON r.run=cell.run
+         WHERE cell.session=?1 AND cell.pending=1 AND r.owner=?2 AND r.local=1",
+    )?;
+    let mut rows = pending_runs.query(params![session, owner_json])?;
+    while let Some(row) = rows.next()? {
+        let run: maka_agent_facts::durable::RunId =
+            serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
+        if !crate::sql::load(c, run, &[], false)?.settled_for_cold_archive() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct BlobCollector {
@@ -1315,12 +1378,18 @@ fn commit_freeze_in_tx(
         return Ok(FreezeOutcome::SkippedBusy);
     }
 
-    crate::recall::index::catch_up_session(
+    if !recall_head_matches_history_tail(
         c,
-        &serde_json::from_str(owner_json)?,
+        ns_id,
         owner_json,
         session,
-    )?;
+        expected_tail_sequence,
+        tail_prefix_digest,
+    )? {
+        return Ok(FreezeOutcome::DeferredRecall {
+            reason: "Recall head does not match the history tail".into(),
+        });
+    }
     denormalize_frozen_recall(c, ns_id)?;
 
     // Enqueue all content IDs referenced by these runs for deferred GC (shared blobs survive
@@ -1522,6 +1591,35 @@ pub fn backfill_archived_catalog_activity(c: &Connection) -> Result<(), StoreErr
     Ok(())
 }
 
+fn catch_up_session_atomically(
+    c: &Connection,
+    owner: &RunOwner,
+    owner_json: &str,
+    session: &str,
+) -> Result<bool, StoreError> {
+    // freeze_session_sync converts catch-up errors into Ok(DeferredRecall); a nested
+    // savepoint keeps partial history/Recall writes out of the committed statement.
+    c.execute_batch("SAVEPOINT freeze_recall_catch_up")?;
+    let result = crate::recall::index::catch_up_session(c, owner, owner_json, session);
+    match result {
+        Ok(changed) => {
+            c.execute_batch("RELEASE freeze_recall_catch_up")?;
+            Ok(changed)
+        }
+        Err(error) => {
+            if let Err(cleanup) = c
+                .execute_batch("ROLLBACK TO freeze_recall_catch_up; RELEASE freeze_recall_catch_up")
+            {
+                return Err(StoreError::RollbackFailed {
+                    cause: std::sync::Arc::new(error),
+                    cleanup,
+                });
+            }
+            Err(error)
+        }
+    }
+}
+
 pub fn freeze_session_sync(
     c: &Connection,
     owner_json: &str,
@@ -1531,7 +1629,18 @@ pub fn freeze_session_sync(
     if is_archived_sync(c, owner_json, session)? {
         return Ok(FreezeOutcome::AlreadyArchived);
     }
-    let Some(snap) = capture_freeze_snapshot(c, owner_json, session)? else {
+    let Some(ns_id) = crate::namespace::find_id(c, owner_json, session)? else {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    };
+    if !session_is_eligible_for_freeze(c, ns_id.as_i64(), owner_json, session)? {
+        return Ok(FreezeOutcome::SkippedIneligible);
+    }
+    let owner: RunOwner = serde_json::from_str(owner_json)?;
+    let canonical_owner = serde_json::to_string(&owner)?;
+    if let Err(error) = catch_up_session_atomically(c, &owner, &canonical_owner, session) {
+        return defer_catch_up_error(error);
+    }
+    let Some(snap) = capture_freeze_snapshot(c, &canonical_owner, session)? else {
         return Ok(FreezeOutcome::SkippedIneligible);
     };
     let Some(encoded) = encode_archive(&snap.archive)? else {
@@ -2519,6 +2628,26 @@ impl Statement for CommitFreeze {
     }
 }
 
+fn defer_catch_up_error(error: StoreError) -> Result<FreezeOutcome, StoreError> {
+    fn deferred(error: &StoreError) -> bool {
+        match error {
+            StoreError::Shared(inner) => deferred(inner),
+            StoreError::InvalidTransition(_)
+            | StoreError::EventConflict
+            | StoreError::Json(_)
+            | StoreError::SessionNotFound => true,
+            StoreError::StatementRejected { cause, .. } => deferred(cause),
+            _ => false,
+        }
+    }
+    if deferred(&error) {
+        return Ok(FreezeOutcome::DeferredRecall {
+            reason: error.to_string(),
+        });
+    }
+    Err(error)
+}
+
 /// Async off-lock freeze: reads snapshot on reader pool, compresses zstd-9 on blocking lane,
 /// then commits atomically with an optimistic concurrency guard on the writer lane.
 pub async fn freeze_session(
@@ -2537,14 +2666,17 @@ pub async fn freeze_session(
         return Ok(FreezeOutcome::SkippedIneligible);
     };
     if lagging {
-        crate::recall::catch_up_session_batches(
+        let catch_up = crate::recall::catch_up_session_batches(
             data,
             &serde_json::from_str(&owner_json)?,
             &session,
             None,
             None,
         )
-        .await?;
+        .await;
+        if let Err(error) = catch_up {
+            return defer_catch_up_error(error);
+        }
     }
     let Some(snap) = data
         .query(ReadFreezeSnapshot {
@@ -2658,9 +2790,9 @@ impl Query for FindLifecycleCandidates {
             let mut stmt = c.prepare_cached(
                 "SELECT ns.id, ns.owner, ns.session, MAX(f.at) AS last_at, COUNT(*) AS fcnt,
                         COALESCE(sc.archived, 0) AS is_archived
-                 FROM agent_session_history h
-                 JOIN agent_facts f ON f.sequence = h.sequence
-                 JOIN agent_namespaces ns ON ns.id = h.namespace_id
+                 FROM agent_facts f
+                 JOIN agent_run_specs rs ON rs.run = f.run
+                 JOIN agent_namespaces ns ON ns.owner = rs.owner AND ns.session = rs.session
                  LEFT JOIN session_control sc ON sc.id = ns.session
                  WHERE NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id = ns.id)
                  GROUP BY ns.id
@@ -2787,6 +2919,12 @@ pub async fn apply_storage_lifecycle(
             }
             FreezeOutcome::SkippedBusy => {
                 report.skipped_busy += 1;
+            }
+            FreezeOutcome::DeferredRecall { reason } => {
+                report.deferred_recall += 1;
+                report
+                    .deferred_recall_reasons
+                    .push(format!("{session}: {reason}"));
             }
             FreezeOutcome::AlreadyArchived | FreezeOutcome::SkippedIneligible => {}
         }

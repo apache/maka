@@ -269,9 +269,19 @@ export function installation(
       'Stop the active Run in a target Session. Omit runId to stop whichever Run is currently active, or pass a specific runId to avoid stopping a newer Run.',
     ],
     [
+      'roomSpaceObserve',
+      'RoomSpaceObserve',
+      'Observe the private seat-projected state, turn token, legalActions, and recent events of a mounted Room Space plugin. Omit spaceId to inspect the Room primary space.',
+    ],
+    [
+      'roomSpaceAct',
+      'RoomSpaceAct',
+      'Execute a legal action in a mounted Room Space plugin on behalf of this Agent seat. Pass the turn token returned by RoomSpaceObserve for optimistic turn concurrency.',
+    ],
+    [
       'sessionManage',
       'SessionManage',
-      'Manage Session metadata, custom system prompt, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), set_system_prompt (set or clear conversation-specific system prompt with prompt: string | null), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, room_delete, create_room_invite, revoke_room_invite or leave_room. Use join_room with uri and name to join as this Session. Only join_room accepts an omitted sessionId. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
+      'Manage Session metadata, custom system prompt, lifecycle, queued messages, native-model Run continuation, or Room collaboration state via action: update (title, labels, pinned), set_system_prompt (set or clear conversation-specific system prompt with prompt: string | null), archive, restore, remove (deletes history permanently; not needed to hide workers, which are already hidden from the main sidebar), edit_queue (retract, promote, update, or reorder messages sent by your Session), continue_run (continue an eligible terminal native-model Run), or for Rooms: room_read_core (layout and actors), room_detach_guest_agent (detach your own localSessionId), room_topic, room_members, room_react (lightweight acknowledgement like ✅ or 👀), room_pin, room_edit, room_delete, create_room_invite, revoke_room_invite or leave_room. Use join_room with uri and name to join as this Session. Only join_room accepts an omitted sessionId. Omit expectedRevision to apply against current state, or pass it for optimistic concurrency.',
     ],
   ] as const satisfies readonly (readonly [keyof ServiceMethods['agent'], string, string])[])
     tools.push({

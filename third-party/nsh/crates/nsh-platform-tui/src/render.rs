@@ -69,7 +69,7 @@ use nsh_core::{
 use ratatui_core::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
 };
 
 use crate::{
@@ -506,11 +506,11 @@ impl Painter<'_> {
             CellBounds::new(frame, cells, area)
         };
         // `clipPath`: what shows of the view and its children, and where it
-        // is hit, are the Cells of its rectangle (Cells have no rounded
-        // corners).
+        // is hit, are the Cells of the rectangle around it (Cells have no
+        // rounded corners and no slanted edges).
         let clip = match view.style.clip_path() {
             Some(c) => {
-                let (r, _) = c.resolve(view.frame.size);
+                let r = c.bounds(view.frame.size);
                 CellBounds::new(Bounds::new(at + r.origin, r.size), cells, area).clipped(clip)
             }
             None => clip,
@@ -563,7 +563,7 @@ impl Painter<'_> {
             && states & (state::FOCUSED | state::PRESSED | state::DISABLED) == 0
             && !view.props.accessibility.state.disabled
             && !banded(view);
-        let fill = if blank || rule_box || scrim {
+        let fill = if blank || rule_box || scrim || clips_background(view) {
             nsh_core::Color::TRANSPARENT
         } else {
             let color = if hovering {
@@ -1139,6 +1139,7 @@ impl Painter<'_> {
                         .and_then(|span| self.spans.get(&span))
                         .filter(|span| span.view == id)
                         .map(|span| span.range.clone()),
+                    clip: ClipFill::new(view, bounds, cells),
                 };
                 let rule = rule_axis(layout, view, ground, layer.handle || layer.rule)
                     .filter(|_| !layer.track);
@@ -1914,6 +1915,7 @@ fn stand_in(images: &crate::image::ImageStore, id: NodeId, view: &NshView) -> Op
     let what = match view.kind {
         ViewKind::Video => "Video",
         ViewKind::WebView => "Web page",
+        ViewKind::PluginSurface => "Plugin surface",
         ViewKind::Image => {
             if !images.hides(id) {
                 return None;
@@ -2150,6 +2152,8 @@ struct TextPlace<'a> {
     viewport: Option<Rect>,
     /// The characters of the link that has the keyboard focus.
     focused: Option<std::ops::Range<u32>>,
+    /// The background shown in the glyphs, not the box.
+    clip: Option<ClipFill>,
 }
 
 /// What the text painter records of the Cells it draws.
@@ -2182,6 +2186,7 @@ fn text(
         visible,
         viewport,
         focused,
+        clip,
     } = place;
     let visible = bounds.clipped(visible);
     let mut inline_links = None;
@@ -2210,8 +2215,7 @@ fn text(
     // A text on a fill of its own in a color beyond it (a code block's
     // language, ` ts ` in the page's color on the line color) is a label
     // in reverse: drawn as one, never as a fade on a faint band.
-    let own_fill =
-        view.kind == ViewKind::Text && !control(view) && view.style.background_color.0 & 255 != 0;
+    let own_fill = view.kind == ViewKind::Text && !control(view) && has_fill(view);
     // The end of the last row drawn: where a text cut below ends in `…`.
     let mut last_row = None;
     for (row_index, row) in layout.rows.iter().enumerate() {
@@ -2280,6 +2284,16 @@ fn text(
                         modifier = (modifier | Modifier::REVERSED) - Modifier::DIM;
                     }
                 }
+            }
+            // The background shows in the glyph where the text's own color
+            // does not cover it (`backgroundClip: "text"`).
+            if let Some(clip) = &clip
+                && let Some(own) = view.animated.color.or(glyph.color())
+                && own.0 & 255 != 255
+                && let Some(style) = clip.style((start, end), i32::from(y), own, ground)
+            {
+                fg = style.fg.unwrap_or(Color::Reset);
+                modifier = (modifier - (Modifier::HIDDEN | Modifier::DIM)) | style.add_modifier;
             }
             let range = glyph.range();
             // The focused link's characters are reversed, as a focused
@@ -3533,9 +3547,7 @@ fn has_box(tree: &Mounter, id: NodeId) -> bool {
             return false;
         }
         let widths = view.style.borders.widths.to_array();
-        if widths.iter().any(|w| *w > nsh_core::Points::ZERO)
-            || view.style.background_color.0 & 255 != 0
-        {
+        if widths.iter().any(|w| *w > nsh_core::Points::ZERO) || has_fill(view) {
             return true;
         }
         let Some(&first) = view.children.first() else {
@@ -3551,7 +3563,7 @@ fn filled_within(tree: &Mounter, id: NodeId, depth: usize) -> bool {
     let Some(view) = tree.get(id) else {
         return false;
     };
-    view.style.background_color.0 & 255 != 0
+    has_fill(view)
         || (depth > 0
             && view
                 .children
@@ -3685,7 +3697,7 @@ fn mark_only(buffer: &Buffer, view: &NshView, visible: Rect, ground: Color) -> b
         .animated
         .background
         .unwrap_or(view.style.background_color);
-    if own.0 & 255 != 0 || view.input.is_some() || visible.is_empty() {
+    if (own.0 & 255 != 0 && !clips_background(view)) || view.input.is_some() || visible.is_empty() {
         return false;
     }
     let line = visible.width == 1 || visible.height == 1;
@@ -3805,6 +3817,113 @@ fn has_line(buffer: &Buffer, bounds: CellBounds, visible: Rect, edges: &Edges) -
     })
 }
 
+/// Whether `view`'s background fills its glyphs, not its box
+/// (`backgroundClip: "text"`).
+pub(crate) fn clips_background(view: &NshView) -> bool {
+    view.style
+        .effects
+        .as_deref()
+        .is_some_and(|effects| effects.background_clip_text)
+}
+
+/// Whether `view`'s background color fills its box.
+fn has_fill(view: &NshView) -> bool {
+    view.style.background_color.0 & 255 != 0 && !clips_background(view)
+}
+
+/// The background of a text with `backgroundClip: "text"`, sampled for the
+/// color of each glyph.
+struct ClipFill {
+    /// The box the gradients run over.
+    bounds: CellBounds,
+    cells: CellSize,
+    /// The background color, under the gradients.
+    fill: nsh_core::Color,
+    /// The top layer last.
+    layers: Vec<crate::gradient::Sampler>,
+}
+
+impl ClipFill {
+    /// `None` when `view`'s background fills its box, or shows nothing.
+    fn new(view: &NshView, bounds: CellBounds, cells: CellSize) -> Option<Self> {
+        if !clips_background(view) {
+            return None;
+        }
+        let size = nsh_core::Size::new(
+            Points((bounds.right - bounds.left) as f32 * cells.width().0),
+            Points((bounds.bottom - bounds.top) as f32 * cells.height().0),
+        );
+        let layers: Vec<_> = view
+            .style
+            .effects
+            .as_deref()?
+            .background_images
+            .iter()
+            .rev()
+            .filter_map(|gradient| crate::gradient::Sampler::new(gradient, size))
+            .collect();
+        let fill = view
+            .animated
+            .background
+            .unwrap_or(view.style.background_color);
+        (!layers.is_empty() || !fill.is_transparent()).then_some(Self {
+            bounds,
+            cells,
+            fill,
+            layers,
+        })
+    }
+
+    /// The terminal style of the glyph over Cells `columns` of row `y`, the
+    /// background's color at its center under `own`, the text's translucent
+    /// color; `None` where the background is transparent.
+    fn style(
+        &self,
+        columns: (i32, i32),
+        y: i32,
+        own: nsh_core::Color,
+        ground: Ground,
+    ) -> Option<Style> {
+        let middle = (columns.0 + columns.1) as f32 / 2.0 - self.bounds.left as f32;
+        let row = (y - self.bounds.top) as f32 + 0.5;
+        let point = (middle * self.cells.width().0, row * self.cells.height().0);
+        let layers = std::iter::once(crate::gradient::premultiplied(self.fill))
+            .chain(self.layers.iter().map(|layer| layer.at(point)));
+        if layers.clone().all(|[.., alpha]| alpha <= 0.0) {
+            return None;
+        }
+        // What a translucent stop lets through: the surface the terminal
+        // shows under the text, as a box's gradient has it (`gradient`).
+        let under = match ground.ramp {
+            Some(ramp) if !ground.swatch => {
+                ramp.mix(palette::LADDER[ground.level.min(palette::LADDER.len() - 1)])
+            }
+            _ => ground.rgb,
+        };
+        let own = crate::gradient::premultiplied(own);
+        let rgb = crate::gradient::over(under, layers.chain(std::iter::once(own)));
+        if matches!(
+            ground.depth,
+            crate::ColorDepth::TrueColor | crate::ColorDepth::Ansi256
+        ) {
+            return Some(Style::new().fg(palette::convert(rgb, ground.depth)));
+        }
+        // Few colors: a glyph faded into its ground is faint, not the default
+        // foreground a near black is drawn in.
+        if rgb
+            .iter()
+            .zip(under)
+            .all(|(c, under)| c.abs_diff(under) <= 16)
+        {
+            return Some(Style::new().add_modifier(Modifier::DIM));
+        }
+        // Any other as the terminal draws text of that color.
+        let [red, green, blue] = rgb;
+        let color = nsh_core::Color(u32::from_be_bytes([red, green, blue, 255]));
+        Some(ink(color, ground))
+    }
+}
+
 /// A band of `color` behind every Cell of `rect`, modifiers untouched.
 /// Paints `view`'s gradients (`backgroundImage`) over its fill in its
 /// `visible` Cells, each Cell the color at its center, at the terminal's
@@ -3821,6 +3940,7 @@ fn gradient(
 ) -> Option<palette::Rgb> {
     let effects = view.style.effects.as_deref()?;
     if effects.background_images.is_empty()
+        || effects.background_clip_text
         || parent.ramp.is_none()
         || visible.is_empty()
         || matches!(

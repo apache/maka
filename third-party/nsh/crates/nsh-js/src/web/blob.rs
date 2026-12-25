@@ -422,6 +422,33 @@ pub(crate) fn resolve_image_source(cx: Ctx, prop: &mut nsh_core::Prop) {
     }
 }
 
+/// A video's `blob:` URL becomes a source with its blob's bytes, shared,
+/// which the core writes to a file the player can open. The URI is the URL
+/// followed by the blob's media type, as the core reads it (`video_source`).
+/// Nothing changes on the web, which has no files.
+pub(crate) fn resolve_video_source(cx: Ctx, prop: &mut nsh_core::Prop) {
+    use nsh_core::{ImageSource, NativeProp, Prop, WebSource};
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    let Prop::Native(NativeProp::Src(Some(url)) | NativeProp::Source(WebSource::Uri(url))) = prop
+    else {
+        return;
+    };
+    if !url.starts_with("blob:") {
+        return;
+    }
+    let Some(blob) = resolve_blob_url(cx, url) else {
+        return;
+    };
+    let source = ImageSource {
+        uri: format!("{url}#nsh-type={}", blob.mime).into(),
+        data: Some(blob.image_data()),
+        ..Default::default()
+    };
+    *prop = Prop::Source(Some(source));
+}
+
 /// The key and bytes of the image `blob:` URL `url` names: a source of it
 /// goes by a digest of them, as a `data:` URI's does. Made once per URL,
 /// so every source of it (a host `<Image>`'s, a Rust component's image
@@ -1084,7 +1111,7 @@ mod tests {
         )
         .unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .rev()
             .find_map(|op| match op {

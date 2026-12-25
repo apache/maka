@@ -44,7 +44,7 @@ import {
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { sendBlockNotice } from './sendBlockNotice';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { cleanup, effect, Image, inputAction, signal, Text, View } from 'nsh';
+import { cleanup, effect, Image, inputAction, signal, Text, untracked, View } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
 import { platform, windowSize } from 'nsh';
@@ -76,7 +76,9 @@ import {
   captionTextStyle,
   compact,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
+  layered,
   menuDetailTextStyle,
   menuRowHoverStyle,
   menuRowStyle,
@@ -293,7 +295,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       historyCursor.set(null);
     }
   });
-  const stepHistory = (direction: -1 | 1) => {
+  const historyEditor = () => {
     const owner = props.session();
     const current = predictionEditor();
     if (
@@ -308,35 +310,37 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       listening()
     )
       return;
+    return { owner, node: current.node };
+  };
+  if (platform.os !== 'web')
+    effect(() => {
+      const current = historyEditor();
+      if (current?.owner.promptHistory?.().length)
+        return current.node.bindKey('ctrl+r', () => completion.openHistory(current.owner));
+    });
+  const stepHistory = (direction: -1 | 1) => {
+    const owner = historyEditor()?.owner;
+    if (!owner) return;
     const entries = owner.promptHistory?.() ?? [];
-    const next = stepPromptHistory(entries, historyCursor(), owner.draft(), direction);
+    const recovered = direction === -1 ? completion.clearedDraft(owner) : null;
+    const next =
+      recovered === null
+        ? stepPromptHistory(entries, historyCursor(), owner.draft(), direction)
+        : { text: recovered, cursor: null };
     if (!next) return;
     completion.suppress(owner, next.text);
     owner.changeDraft(next.text);
     historyCursor.set(next.cursor);
   };
   effect(() => {
-    const owner = props.session();
-    const current = predictionEditor();
-    if (
-      !owner ||
-      current?.owner !== owner ||
-      !props.active() ||
-      props.blocked?.() ||
-      !owner.editable() ||
-      hasOpenModalSurface() ||
-      completion.composing() ||
-      completion.opened() !== null ||
-      listening()
-    )
-      return;
+    const current = historyEditor();
+    if (!current) return;
+    const owner = current.owner;
     const entries = owner.promptHistory?.() ?? [];
-    const dirs = promptHistoryDirections(
-      entries,
-      historyCursor(),
-      owner.draft(),
-      editorSelection(),
-    );
+    const dirs =
+      completion.clearedDraft(owner) !== null
+        ? { up: true, down: false }
+        : promptHistoryDirections(entries, historyCursor(), owner.draft(), editorSelection());
     const unbind: (() => void)[] = [];
     if (dirs.up) unbind.push(current.node.bindKey('up', () => stepHistory(-1), { repeat: true }));
     if (dirs.down)
@@ -344,10 +348,12 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     return () => unbind.forEach((remove) => remove());
   });
   const hero = () => props.session() === null || props.session()!.empty();
-  // A focused composer darkens its field's ring instead of drawing the accent.
+  // Focused composer highlights its ring via `composerFieldStyle`.
   const editorFocused = signal(false);
-  // On the desktop the card's 8-point inset makes its corners concentric with the 32-point round buttons.
-  const cardRadius = () => (platform.idiom === 'terminal' && compact() ? 16 : radius(24));
+  // Crisp desktop composer corner radius shared with its inline detail strip.
+  const COMPOSER_CORNER = 18;
+  const cardRadius = () =>
+    platform.idiom === 'terminal' && compact() ? 12 : radius(COMPOSER_CORNER);
   // Desktop only: the terminal keeps its start pane as it is.
   const noConnections = () => platform.idiom !== 'terminal' && (props.needsConnection?.() ?? false);
   const pending = () => props.pending?.() ?? null;
@@ -733,6 +739,18 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
     if (err) rows.push(err);
     return rows;
   };
+  const detailsVisibleSession = signal<string | null>(null);
+  const hasShelf = () => {
+    if (shelfStatuses().length > 0) return true;
+    const current = props.session();
+    if (current === null) return false;
+    const goal = current.goal?.view()?.current;
+    if (goal && !goal.dismissed) return true;
+    if (current.sends().length > 0) return true;
+    if (current.queue.snapshot()?.entries.some((entry) => entry.kind === 'followup')) return true;
+    if (current.projectMcp.proposal()) return true;
+    return detailsVisibleSession() === current.sessionId;
+  };
 
   return (
     <View
@@ -747,8 +765,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
         maxWidth: 800,
         alignSelf: 'center',
         paddingHorizontal: 16,
-        paddingTop: hero() || platform.idiom === 'terminal' ? 0 : 12,
-        paddingBottom: hero() || platform.idiom !== 'terminal' ? 16 : 8,
+        paddingTop: 0,
+        paddingBottom: platform.idiom === 'terminal' ? (hero() ? 16 : 8) : hero() ? 16 : 13,
       }}
     >
       <If when={hero() && platform.idiom !== 'terminal'}>
@@ -763,7 +781,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             gap: compact() ? 8 : 16,
             // The tray's band counts toward the space under the hero, so the field sits where
             // it would without one.
-            paddingBottom: 12 - (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
+            paddingBottom:
+              12 - (platform.idiom === 'terminal' || !hasShelf() ? 0 : COMPOSER_TRAY_INSET),
             ...(platform.idiom === 'terminal'
               ? {}
               : {
@@ -839,9 +858,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
       </If>
       {props.request}
       <If when={props.session() !== null}>{props.aboveTray}</If>
-      <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(COMPOSER_CORNER, hasShelf()) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
-          <ComposerShelf inset={24}>
+          <ComposerShelf inset={COMPOSER_CORNER}>
             <Each of={shelfStatuses()} key="index">
               {(item, index) => (
                 <ComposerShelfRow
@@ -863,7 +882,17 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             return (
               <View>
                 <ProjectMcp owner={owner.projectMcp} />
-                <ComposerDetails session={owner} statuses={shelfStatuses} />
+                <ComposerDetails
+                  session={owner}
+                  statuses={shelfStatuses}
+                  onVisibleChange={(visible) => {
+                    if (visible) {
+                      detailsVisibleSession.set(owner.sessionId);
+                    } else if (untracked(detailsVisibleSession) === owner.sessionId) {
+                      detailsVisibleSession.set(null);
+                    }
+                  }}
+                />
               </View>
             );
           }}
@@ -879,7 +908,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
             flexShrink: 0,
             ...(platform.idiom === 'terminal'
               ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
-              : composerFieldStyle(editorFocused())),
+              : composerFieldStyle(editorFocused(), !hasShelf())),
             borderRadius: cardRadius(),
             ...(fileDragging() || externalDrop()?.active ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
@@ -889,8 +918,8 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   paddingBottom: 8,
                   gap: 12,
                 }
-              : { padding: 8, gap: 8 }),
-            minHeight: hero() && !compact() ? 120 : undefined,
+              : { paddingHorizontal: 10, paddingTop: 11, paddingBottom: 10, gap: 8 }),
+            minHeight: hero() && !compact() ? 104 : undefined,
           }}
         >
           <Each
@@ -1004,10 +1033,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                       platform.idiom === 'terminal'
                         ? { gap: 8 }
                         : {
-                            gap: 8,
+                            gap: 4,
                             flexGrow: 1,
-                            paddingHorizontal: 8,
-                            paddingTop: 4,
+                            paddingHorizontal: 6,
                           },
                       { pointerEvents: 'box-none' },
                     ]}
@@ -1032,39 +1060,131 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                         remove={(id) => local?.removeFile(id)}
                       />
                       <If when={local?.picking()}>
-                        <Input
-                          accessibilityLabel={tr('Attachment path')}
-                          placeholder={tr('Absolute file path…')}
-                          style={{
-                            ...inputTextStyle,
-                            height: 32,
-                            paddingHorizontal: 8,
-                            borderWidth: lineWidth(),
-                            borderRadius: radius(6),
-                            borderColor: C.line,
-                            color: C.text,
-                            placeholderColor: C.muted,
-                          }}
-                          focusStyle={{ borderColor: C.accent }}
-                          autoFocus={!isTouchIdiom()}
-                          value={path()}
-                          onChange={({ value }) => path.set(value)}
-                          onSubmit={() => {
-                            if (path().trim())
-                              local?.intake({ kind: 'files', paths: [path().trim()] });
-                          }}
-                        />
-                        <Button
-                          accessibilityLabel={tr('Upload selected file')}
-                          disabled={!path().trim()}
-                          onPress={() => {
-                            if (path().trim())
-                              local?.intake({ kind: 'files', paths: [path().trim()] });
-                          }}
-                          style={controlStyle()}
-                        >
-                          <Text style={{ color: C.secondary }}>{tr('Upload selected file')}</Text>
-                        </Button>
+                        {(() => {
+                          const pickerFocused = signal(false);
+                          const isTerminal = platform.idiom === 'terminal';
+                          return (
+                            <View
+                              style={{
+                                flexDirection: 'row',
+                                flexWrap: 'wrap',
+                                alignItems: 'center',
+                                gap: isTerminal ? 8 : 6,
+                                paddingLeft: isTerminal ? 8 : 10,
+                                paddingRight: 4,
+                                paddingVertical: isTerminal ? 0 : 4,
+                                borderRadius: radius(isTerminal ? 4 : 10),
+                                backgroundColor: isTerminal ? C.background : C.card,
+                                borderWidth: lineWidth(),
+                                borderColor: pickerFocused() ? C.accent : C.lineSoft,
+                              }}
+                            >
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: isTerminal ? 8 : 6,
+                                  flexGrow: 1,
+                                  flexShrink: 1,
+                                  flexBasis: isTerminal ? 120 : 140,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <Icon
+                                  name="paperclip"
+                                  size={isTerminal ? 16 : 14}
+                                  color={C.muted}
+                                />
+                                <Input
+                                  accessibilityLabel={tr('Attachment path')}
+                                  placeholder={tr('Absolute file path…')}
+                                  onFocus={() => pickerFocused.set(true)}
+                                  onBlur={() => pickerFocused.set(false)}
+                                  style={{
+                                    ...captionTextStyle,
+                                    ...(isTouchIdiom() ? { fontSize: 16, lineHeight: 22 } : {}),
+                                    flex: 1,
+                                    minWidth: 0,
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
+                                    color: C.text,
+                                    placeholderColor: C.muted,
+                                  }}
+                                  autoFocus={!isTouchIdiom()}
+                                  value={path()}
+                                  onChange={({ value }) => path.set(value)}
+                                  onSubmit={() => {
+                                    if (path().trim())
+                                      local?.intake({ kind: 'files', paths: [path().trim()] });
+                                  }}
+                                />
+                              </View>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  marginLeft: 'auto',
+                                  maxWidth: '100%',
+                                  minWidth: 0,
+                                  flexShrink: 1,
+                                }}
+                              >
+                                <Button
+                                  surface="subtle"
+                                  accessibilityLabel={tr('Upload selected file')}
+                                  tooltip={textTooltip(() => tr('Upload selected file'))}
+                                  disabled={!path().trim()}
+                                  onPress={() => {
+                                    if (path().trim())
+                                      local?.intake({ kind: 'files', paths: [path().trim()] });
+                                  }}
+                                  style={{
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 26,
+                                    paddingHorizontal: isTerminal ? 8 : 10,
+                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    borderWidth: lineWidth(),
+                                    borderColor: path().trim() ? C.line : C.lineSoft,
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    maxWidth: '100%',
+                                    minWidth: 0,
+                                    flexShrink: 1,
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  <Text
+                                    style={[
+                                      {
+                                        fontSize: fontSizes.small,
+                                        lineHeight: 16,
+                                        fontWeight: fontWeights.medium,
+                                        color: path().trim() ? C.text : C.muted,
+                                      },
+                                      { numberOfLines: 1, textOverflow: 'ellipsis' },
+                                    ]}
+                                  >
+                                    {tr('Upload selected file')}
+                                  </Text>
+                                </Button>
+                                <Button
+                                  accessibilityLabel={tr('Close attachment picker')}
+                                  tooltip={textTooltip(() => tr('Close picker'))}
+                                  onPress={() => local?.openPicker(false)}
+                                  style={{
+                                    width: isTerminal ? 24 : isTouchIdiom() ? 32 : 24,
+                                    height: isTerminal ? 16 : isTouchIdiom() ? 32 : 24,
+                                    borderRadius: radius(isTerminal ? 4 : PILL),
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Icon name="close" size={isTerminal ? 16 : 13} color={C.muted} />
+                                </Button>
+                              </View>
+                            </View>
+                          );
+                        })()}
                       </If>
                     </If>
                     <View
@@ -1074,7 +1194,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                             ? hero() && !compact()
                               ? 40
                               : 24
-                            : 2 * bodyTextStyle.lineHeight,
+                            : hero() && !compact()
+                              ? 2 * bodyTextStyle.lineHeight
+                              : bodyTextStyle.lineHeight,
                         maxHeight: compact() ? 64 : 144,
                       }}
                     >
@@ -1123,6 +1245,9 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                           };
                           props.attach({
                             focus: () => node.focus(),
+                            blur: () => {
+                              if (untracked(editorFocused)) node.blur();
+                            },
                             bindKey: (key, action, options) => node.bindKey(key, action, options),
                             insertReference: (token: string) =>
                               applyEditorInsert((text, currentSelection) =>
@@ -1442,6 +1567,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
                   <ContextMenu
                     offset={8}
                     margin={8}
+                    {...dropdownMotionProps('top', 'end')}
                     popupStyle={floatingStyle()}
                     trigger={primaryButton()}
                   >
@@ -1495,9 +1621,7 @@ export function Composer(props: ComposerViewInput<JSX.Element> & { rootId?: stri
               </If>
             </View>
           </ToolbarCompactProvider>
-          <If when={fileDragging()}>
-            <FileDropHint radius={cardRadius()} />
-          </If>
+          <FileDropHint visible={fileDragging()} radius={cardRadius()} />
           <If when={!fileDragging() && Boolean(externalDrop()?.active)}>
             <View
               style={[
@@ -1666,7 +1790,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
           flexWrap: 'wrap',
           alignItems: 'center',
           rowGap: terminal ? 0 : 4,
-          columnGap: 8,
+          columnGap: terminal ? 8 : 6,
           minHeight: inputTextStyle.lineHeight,
           maxHeight: compact() ? 64 : 144,
           overflow: 'hidden',
@@ -1681,6 +1805,7 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
         style={[
           {
             ...inputTextStyle,
+            paddingLeft: terminal ? 0 : 2,
             color: `${C.muted}a6`,
             flexShrink: 1,
           },
@@ -1693,32 +1818,51 @@ function SuggestedMessageRise(props: { text: () => string; onAccept: () => void 
       >
         {props.text()}
       </Text>
-      <View
-        role="button"
+      <Button
         accessibilityLabel={tr('Use suggested message')}
+        tooltip={
+          terminal || isTouchIdiom() ? undefined : textTooltip(() => tr('Press Tab to accept'))
+        }
         onPress={props.onAccept}
-        style={{
-          paddingHorizontal: terminal ? 8 : 6,
-          paddingVertical: terminal ? 0 : 1,
-          borderRadius: radius(4),
-          borderWidth: terminal ? 0 : lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.raised,
-          justifyContent: 'center',
-          alignItems: 'center',
-        }}
+        style={
+          terminal
+            ? {
+                paddingHorizontal: 8,
+                paddingVertical: 0,
+                borderRadius: radius(4),
+                backgroundColor: C.raised,
+                justifyContent: 'center',
+                alignItems: 'center',
+              }
+            : {
+                height: isTouchIdiom() ? 32 : 19,
+                paddingHorizontal: isTouchIdiom() ? 10 : 6,
+                borderRadius: radius(5),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.card,
+                justifyContent: 'center',
+                alignItems: 'center',
+              }
+        }
+        hoverStyle={
+          terminal ? undefined : { backgroundColor: layered(C.card, 'hover'), borderColor: C.line }
+        }
+        activeStyle={terminal ? undefined : { backgroundColor: layered(C.card, 'press') }}
+        focusVisibleStyle={terminal ? { backgroundColor: C.pressed } : undefined}
       >
         <Text
           style={{
             fontSize: terminal ? inputTextStyle.fontSize : fontSizes.caption,
-            lineHeight: terminal ? inputTextStyle.lineHeight : fontSizes.caption + 4,
+            lineHeight: terminal ? inputTextStyle.lineHeight : isTouchIdiom() ? 18 : 14,
             fontWeight: fontWeights.medium,
-            color: C.secondary,
+            ...(terminal ? {} : { letterSpacing: 0.2 }),
+            color: terminal ? C.secondary : C.muted,
           }}
         >
-          {tr('Press Tab to accept')}
+          {terminal || isTouchIdiom() ? tr('Press Tab to accept') : 'Tab'}
         </Text>
-      </View>
+      </Button>
     </View>
   );
 }

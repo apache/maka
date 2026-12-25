@@ -17,8 +17,19 @@
  * under the License.
  */
 
-import { Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import {
+  cleanup,
+  createAnimatedValue,
+  Easing,
+  effect,
+  platform,
+  reduceMotion,
+  signal,
+  Text,
+  untracked,
+  View,
+} from 'nsh';
+import { Input, Presence } from 'nsh/base';
 import { draftFieldFocus } from './SettingsPage';
 import {
   C,
@@ -26,6 +37,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   lineWidth,
+  motion,
   controlShadow,
   fontSizes,
   fontWeights,
@@ -44,15 +56,19 @@ type SettingsInputProps = {
   placeholder?: string;
 };
 
-const inputStyle = (disabled?: boolean) => ({
+export const settingsFieldInputStyle = (disabled?: boolean) => ({
   borderWidth: lineWidth(),
   borderColor: C.line,
   borderRadius: inputBorderRadius(),
   backgroundColor: C.background,
   color: disabled ? C.muted : C.text,
-  paddingHorizontal: 12,
-  paddingVertical: 4,
+  placeholderColor: C.muted,
+  paddingHorizontal: platform.idiom === 'terminal' ? 0 : 10,
+  paddingVertical: platform.idiom === 'terminal' ? 0 : 4,
   ...inputTextStyle,
+  ...(platform.idiom === 'terminal' || platform.idiom === 'phone' || platform.idiom === 'pad'
+    ? {}
+    : { fontSize: fontSizes.secondary, lineHeight: 18 }),
   ...controlShadow(),
 });
 
@@ -74,7 +90,7 @@ export function SettingsEditor(props: SettingsInputProps) {
       autoCapitalize="none"
       autoCorrect={false}
       style={{
-        ...inputStyle(props.disabled),
+        ...settingsFieldInputStyle(props.disabled),
         flex: 1,
         minHeight: inputTextStyle.lineHeight + 2 * (compact() ? 4 : 8) + 2,
       }}
@@ -88,9 +104,30 @@ export function SettingsField(
     hint?: string;
     masked?: boolean;
     error?: string;
+    /** Optional monotonic trigger incremented on failed submit to replay error shake. */
+    errorTick?: number;
   },
 ) {
+  const terminal = platform.idiom === 'terminal';
   const focus = draftFieldFocus(() => !props.readonly && !props.disabled);
+  const shakeX = createAnimatedValue(0);
+  const displayedError = signal(untracked(() => props.error ?? ''));
+  let lastTick = untracked(() => props.errorTick ?? 0);
+  effect(() => {
+    const nextError = props.error ?? '';
+    if (nextError.length > 0) displayedError.set(nextError);
+    const nextTick = props.errorTick ?? 0;
+    const submitFailed = nextError.length > 0 && nextTick > 0 && nextTick !== lastTick;
+    lastTick = nextTick;
+    if (!submitFailed || terminal || reduceMotion()) return;
+    shakeX.stop();
+    shakeX.set(0);
+    void shakeX.keyframes([0, -6, 6, -4, 4, -2, 0], {
+      duration: motion.shake,
+      easing: Easing.bezier(...motion.easeCurve),
+    });
+  });
+  cleanup(() => shakeX.stop());
   return (
     <View style={{ gap: 8 }}>
       <Text
@@ -102,30 +139,50 @@ export function SettingsField(
       >
         {props.label}
       </Text>
-      <Input
-        {...focus}
-        accessibilityLabel={props.label}
-        autoFocus={props.autoFocus}
-        selectedRange={props.selectedRange}
-        value={props.value}
-        placeholder={props.placeholder}
-        onChange={({ value }) => props.change(value)}
-        onCompositionChange={({ composing }) => props.composing?.(composing)}
-        masked={props.masked}
-        readonly={props.readonly || props.disabled}
-        autoCapitalize="none"
-        autoCorrect={false}
-        style={{
-          ...inputStyle(props.disabled),
-          ...(props.error ? { borderColor: C.danger } : {}),
-          placeholderColor: C.muted,
-          height: 32,
+      <View style={terminal ? undefined : { transform: [{ translateX: shakeX }] }}>
+        <Input
+          {...focus}
+          accessibilityLabel={props.label}
+          autoFocus={props.autoFocus}
+          selectedRange={props.selectedRange}
+          value={props.value}
+          placeholder={props.placeholder}
+          onChange={({ value }) => props.change(value)}
+          onCompositionChange={({ composing }) => props.composing?.(composing)}
+          masked={props.masked}
+          readonly={props.readonly || props.disabled}
+          autoCapitalize="none"
+          autoCorrect={false}
+          style={{
+            ...settingsFieldInputStyle(props.disabled),
+            ...(props.error ? { borderColor: C.danger } : {}),
+            height: terminal
+              ? 16
+              : platform.idiom === 'phone' || platform.idiom === 'pad'
+                ? 36
+                : 28,
+            ...(terminal
+              ? {}
+              : { transition: `border-color ${motion.indicatorIn}ms ${motion.easeOut}` }),
+          }}
+          focusStyle={{ borderColor: C.accent }}
+        />
+      </View>
+      <Presence
+        when={Boolean(props.error)}
+        onClose={() => {
+          if (!props.error) displayedError.set('');
         }}
-        focusStyle={{ borderColor: C.accent }}
-      />
-      <If when={props.error}>
-        <Text style={{ color: C.danger, ...menuDetailTextStyle }}>{props.error}</Text>
-      </If>
+        class={
+          terminal
+            ? undefined
+            : `transition-[opacity,transform] duration-${motion.indicatorIn} ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`
+        }
+        startingClass={terminal ? undefined : 'opacity-0 -translate-y-[2px]'}
+        endingClass={terminal ? undefined : `opacity-0 duration-${motion.indicatorOut}`}
+      >
+        <Text style={{ color: C.danger, ...menuDetailTextStyle }}>{displayedError()}</Text>
+      </Presence>
       <If when={props.hint}>
         <Text style={{ color: C.muted, ...menuDetailTextStyle }}>{props.hint}</Text>
       </If>

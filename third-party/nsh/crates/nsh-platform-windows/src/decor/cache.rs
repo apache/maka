@@ -96,7 +96,7 @@ impl Drop for FrameGuard {
 }
 
 /// The pass being drawn, 0 outside one.
-fn frame() -> u64 {
+pub(super) fn frame() -> u64 {
     FRAME.with(Cell::get)
 }
 

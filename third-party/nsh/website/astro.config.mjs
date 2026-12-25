@@ -9,6 +9,7 @@ import { remarkDocLinks } from './src/lib/remark-doc-links.js';
 import { remarkLocaleHeadingIds } from './src/lib/remark-locale-heading-ids.js';
 import { remarkStripTitle } from './src/lib/remark-strip-title.js';
 import { rehypeHeadingAnchors } from './src/lib/rehype-heading-anchors.js';
+import { rehypeCjkPunctuation } from './src/lib/rehype-cjk-punctuation.js';
 import { demoState } from './src/lib/demo.js';
 import { shikiConfig } from './src/lib/markdown.js';
 import { playDev } from './src/lib/play-dev.js';
@@ -49,7 +50,7 @@ export default defineConfig({
         [remarkDocLinks, { base: BASE }],
         [remarkDemo, { base: BASE, state: demoState() }],
       ],
-      rehypePlugins: [rehypeHeadingIds, rehypeHeadingAnchors],
+      rehypePlugins: [rehypeHeadingIds, rehypeHeadingAnchors, rehypeCjkPunctuation],
     }),
     shikiConfig,
     defaultHighlightLang: 'sh',
@@ -59,6 +60,13 @@ export default defineConfig({
     plugins: [galleryUiStyles(), tailwindcss(), playDev(BASE)],
     // The playground's editor (CodeMirror, about 500 kB) is one chunk,
     // loaded by that page only.
-    build: { chunkSizeWarningLimit: 600 },
+    build: {
+      chunkSizeWarningLimit: 600,
+      // Astro builds for `esnext`, so the CSS minifier had no browsers to
+      // prefix for: it kept one of a hand-written `backdrop-filter` pair and
+      // dropped the other, and Chrome and Firefox lost the nav's blur. With
+      // Vite's own baseline it writes the prefixes Safari still needs.
+      cssTarget: ['chrome111', 'edge111', 'firefox114', 'safari16.4'],
+    },
   },
 });

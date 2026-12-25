@@ -20,6 +20,8 @@
 import { roomRootLabel } from '../../../../products/maka/workbench/app/roomMessage';
 import {
   clearSessionReadingPosition,
+  loadConversationReadingPosition,
+  peekConversationReadingPosition,
   whenSessionScrollIdle,
 } from '../../../../products/maka/workbench/app/sessionScrollPosition';
 import { createPendingRecovery } from '../../../../products/maka/workbench/app/pendingRecovery';
@@ -42,6 +44,7 @@ import {
   keymap,
   windowSize,
   platform,
+  reduceMotion,
   Storage,
   type InputRef,
   type ViewRef,
@@ -62,6 +65,8 @@ import {
   SideReactions,
 } from '../../../../products/maka/workbench/app/SideQuestionCard';
 import {
+  decodeFilePath,
+  fileInvocation,
   interleavePeerGroups,
   matchesBotMentionQuery,
   sessionInvocation,
@@ -113,6 +118,7 @@ import {
   workspaceViewContract,
   settingsViewContract,
   type WorkspaceViewHandle,
+  type WorkspaceFileDropTarget,
   type ConversationShell,
   type ConversationNavigationInput,
   type ConversationSessionInput,
@@ -128,6 +134,8 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { InlineCallout } from '../../../../products/maka/workbench/app/Feedback';
 import { toast } from '../../../../products/maka/workbench/app/toastStore';
+import { createFileAccessError } from '../../../../products/maka/workbench/app/fileAccessError';
+import { hasSystemPermissionsPage } from '../../../../products/maka/workbench/app/systemPermissionsCore';
 import {
   createText,
   createTransientText,
@@ -154,12 +162,37 @@ import {
   controlStyle,
   fontWeights,
   Header,
+  inspectorLayoutTransition,
   radius,
   textTooltip,
   type BrowserHeader,
   isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
-import { Conversation, type Control, type ConversationHandle } from './Conversation';
+import {
+  Conversation,
+  type CachedHistoryPage,
+  type Control,
+  type ConversationHandle,
+} from './Conversation';
+import {
+  createSessionHistoryCache,
+  createStableProjectionCache,
+  EMPTY_HOT_POOL,
+  evictHotSession,
+  evictRevealSession,
+  expireRevealGrace,
+  heldPreviousSession,
+  hotSessionPoolLimit,
+  INITIAL_REVEAL_STATE,
+  markRevealReady,
+  REVEAL_GRACE_MS,
+  resolvePresentedHandle,
+  selectRevealSession,
+  sessionSlotPresentation,
+  touchHotSession,
+  type HotSessionPool,
+  type SessionRevealState,
+} from './sessionPoolCore';
 import {
   clipAccessByRole,
   draftCreation,
@@ -167,7 +200,7 @@ import {
   draftPermissionChange,
 } from './draftPermissions';
 import { createSessionSwitchCoordinator } from './sessionSwitchCoordinator';
-import { ImportConversationDialog } from '../../../../products/maka/workbench/app/ImportConversationDialog';
+import { encodeImportSettingsPage } from '../../../../products/maka/workbench/app/importConversationCore';
 import {
   RecallSearch,
   type RecallAnchor,
@@ -242,7 +275,10 @@ import { workspaceSessions } from '../../../../products/maka/workbench/app/sessi
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
 import { ComputerSwitcher } from '../../../../products/maka/workbench/app/ComputerFilterPopover';
-import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
+import {
+  canDockPreview,
+  isCompactViewport,
+} from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -253,7 +289,6 @@ import {
   type ActiveWorker,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
 import { BotWorkerPills } from '../../../../products/maka/workbench/app/BotWorkerPills';
-import { BotChoiceViewportStrip } from '../../../../products/maka/workbench/app/ComposerDetails';
 import {
   botChoiceItemKey,
   createBotChoiceDispatcher,
@@ -268,6 +303,7 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
+  stageShortcut,
   floatingSidebarDialogTop,
   ownTitleBar,
   PANEL_INSET,
@@ -322,12 +358,6 @@ type OverlayTarget = {
     }
   // `within`: the search starts in the open conversation only.
   | { kind: 'search'; within?: boolean }
-  | {
-      kind: 'import';
-      initialCwd?: string;
-      initialWorkspacePath?: string;
-      initialRootId?: string;
-    }
   | { kind: 'models'; focusOnClose?: 'composer' }
   | { kind: 'settings'; model?: ModelSelection; page?: string }
   | {
@@ -414,6 +444,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
   selectionAskMode?(id: string): SelectionAskMode;
@@ -449,17 +480,6 @@ export function createConversationUi(
     if (shell() !== next) shell.set(next);
   };
   const browsing = side?.browsing ?? createBrowsing(host, 'agent', { sessionGroups: true });
-  if (!side) {
-    effect(() => {
-      browsing.setGroupedSessionsActive(
-        platform.idiom !== 'terminal' &&
-          browsing.filter() === 'all' &&
-          browsing.scope().kind === 'all' &&
-          sidebarPreferences.sortMode() === 'group',
-      );
-    });
-    cleanup(() => browsing.setGroupedSessionsActive(false));
-  }
   const foreground = createWindowForeground();
   const selected = () => shell()?.sessionId() ?? null;
   const overlay = signal<Overlay | null>(null);
@@ -502,7 +522,7 @@ export function createConversationUi(
     },
   });
   const browserFocus = signal(false);
-  const error = createText();
+  const error = createFileAccessError();
   const status = createTransientText();
   const switching = signal(false);
   const activeControls = signal<ReadonlySet<string>>(new Set());
@@ -519,21 +539,171 @@ export function createConversationUi(
     source: string;
     title: string;
   } | null>(null);
-  const handle = signal<ConversationHandle | null>(null);
+  const handles = signal<ReadonlyMap<string, ConversationHandle>>(new Map());
+  const handle = computed<ConversationHandle | null>(() => {
+    const id = selected();
+    return id === null ? null : (handles().get(id) ?? null);
+  });
+  const historyCache = createSessionHistoryCache<CachedHistoryPage>();
+  const hotPool = signal<HotSessionPool>(EMPTY_HOT_POOL);
+  const readySessions = new Set<string>();
+  const revealState = signal<SessionRevealState>(INITIAL_REVEAL_STATE);
+  const poolLimit = signal(hotSessionPoolLimit(platform.idiom, side !== undefined));
+  const seenCatalogRevisions = new Map<string, number>();
+  let revealGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearRevealGrace = () => {
+    if (revealGraceTimer !== undefined) {
+      clearTimeout(revealGraceTimer);
+      revealGraceTimer = undefined;
+    }
+  };
+  const evictMountedSession = (sessionId: string) => {
+    readySessions.delete(sessionId);
+    seenCatalogRevisions.delete(sessionId);
+    historyCache.invalidate(sessionId);
+    hotPool.set(evictHotSession(untracked(hotPool), sessionId));
+    const prevReveal = untracked(revealState);
+    const nextReveal = evictRevealSession(prevReveal, sessionId);
+    if (nextReveal !== prevReveal) {
+      clearRevealGrace();
+      revealState.set(nextReveal);
+    }
+  };
+  const markSessionVisualReady = (sessionId: string) => {
+    if (!alive) return;
+    readySessions.add(sessionId);
+    const prev = untracked(revealState);
+    const next = markRevealReady(prev, sessionId);
+    if (next !== prev) {
+      clearRevealGrace();
+      revealState.set(next);
+    }
+  };
+  effect(() => {
+    const nextId = selected();
+    const limit = poolLimit();
+    const prevReveal = untracked(revealState);
+    const currentHandles = untracked(handles);
+    const prevPresentedEmpty =
+      prevReveal.presented !== null
+        ? (currentHandles.get(prevReveal.presented)?.empty() ?? true)
+        : true;
+    const canHoldPrevious =
+      limit > 1 &&
+      nextId !== null &&
+      !prefills.has(nextId) &&
+      pendingReveal?.sessionId !== nextId &&
+      prevReveal.presented !== null &&
+      !prevPresentedEmpty &&
+      untracked(hotPool).mounted.includes(prevReveal.presented);
+    const nextReady = nextId !== null && readySessions.has(nextId);
+    const nextReveal = selectRevealSession(prevReveal, nextId, nextReady, canHoldPrevious);
+    revealState.set(nextReveal);
+    const pinnedIds = new Set<string>();
+    if (nextId !== null) pinnedIds.add(nextId);
+    if (nextReveal.presented !== null) pinnedIds.add(nextReveal.presented);
+    const protectedIds = new Set<string>();
+    for (const [id, owner] of currentHandles) {
+      if (untracked(owner.run) !== null) protectedIds.add(id);
+    }
+    const { pool: nextPool, evicted } = touchHotSession(
+      untracked(hotPool),
+      nextId,
+      limit,
+      protectedIds,
+      pinnedIds,
+    );
+    for (const dropped of evicted) readySessions.delete(dropped);
+    hotPool.set(nextPool);
+    clearRevealGrace();
+    if (nextId !== null && nextReveal.presented !== nextId) {
+      revealGraceTimer = setTimeout(() => {
+        revealGraceTimer = undefined;
+        if (!alive) return;
+        const current = untracked(revealState);
+        const expired = expireRevealGrace(current, nextId);
+        if (expired !== current) revealState.set(expired);
+      }, REVEAL_GRACE_MS);
+    }
+  });
+  effect(() => {
+    if (connectionLost()) historyCache.clear();
+  });
+  effect(() => {
+    const catalog = browsing.sessions();
+    if (catalog.length === 0) return;
+    const live = new Map(catalog.map((session) => [session.id, session]));
+    for (const id of seenCatalogRevisions.keys()) {
+      if (!live.has(id)) seenCatalogRevisions.delete(id);
+    }
+    for (const session of catalog) {
+      const prevRevision = seenCatalogRevisions.get(session.id);
+      if (prevRevision !== undefined && session.revision > prevRevision) {
+        historyCache.invalidate(session.id);
+      }
+      seenCatalogRevisions.set(session.id, session.revision);
+    }
+    const activeId = untracked(selected);
+    const mounted = untracked(hotPool).mounted;
+    if (mounted.length === 0) return;
+    for (const id of mounted) {
+      if (id === activeId) continue;
+      const session = live.get(id);
+      if (session?.archived) evictMountedSession(id);
+    }
+  });
+  cleanup(() => {
+    clearRevealGrace();
+    readySessions.clear();
+    seenCatalogRevisions.clear();
+    historyCache.clear();
+  });
+  const prefetchSession = (sessionId: string) => {
+    if (!alive || connectionLost() || reloading()) return;
+    if (sessionId === untracked(selected)) return;
+    if (untracked(hotPool).mounted.includes(sessionId)) return;
+    void loadConversationReadingPosition(sessionId).catch(() => {});
+    const peeked = peekConversationReadingPosition(sessionId);
+    const view =
+      platform.idiom === 'terminal' || peeked?.reading === 'trajectory' ? 'conversation' : 'chat';
+    void historyCache.prefetch(
+      sessionId,
+      view,
+      async () => {
+        const page = await host.query('agent', 'history', {
+          sessionId,
+          through: null,
+          position: { kind: 'tail' },
+          includeThinking: true,
+          view,
+        });
+        if (page.kind !== 'ready' || page.through === null) return null;
+        return { ...page, through: page.through };
+      },
+      (page) => {
+        let chars = 0;
+        for (const chunk of page.chunks) chars += chunk.text.length;
+        return chars;
+      },
+    );
+  };
   const selectedCatalogRevision = computed(
     () => browsing.sessions().find((session) => session.id === selected())?.revision,
   );
   effect(() => {
     const owner = handle();
     const revision = selectedCatalogRevision();
+    const activeId = selected();
     if (
       owner &&
-      owner.sessionId === selected() &&
+      owner.sessionId === activeId &&
       revision !== undefined &&
       owner.sessionRevision() > 0 &&
       revision > owner.sessionRevision()
-    )
+    ) {
+      if (activeId !== null) historyCache.invalidate(activeId);
       untracked(() => void owner.refresh().catch(report));
+    }
   });
   const pending = signal<PendingDraft | null>(null);
   const updatePending = (patch: Partial<Omit<PendingDraft, 'revision'>>) => {
@@ -757,7 +927,10 @@ export function createConversationUi(
         });
         return;
       }
-      pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      const details = pendingModelDetails();
+      if (details.kind !== 'ready' || !selectionForChoice(backend, details.choice)) {
+        pendingModelDetails.set({ kind: 'loading', label: pendingBackendLabel() });
+      }
       try {
         const result = await host.query('agent', 'model', { backend });
         if (!alive || generation !== pendingModelGeneration) return;
@@ -804,23 +977,68 @@ export function createConversationUi(
   };
   let dropFiles: ((event: { uris: string[] }) => void) | null = null;
   const fileDragging = signal(false);
-  let editor: ComposerFocusHandle | undefined;
+  const composerEditor = signal<ComposerFocusHandle | null>(null);
+  const composerEditorOwner = signal<string | null>(null);
   let focusStageDraft: (() => void) | null = null;
-  const composerSession = computed(() => {
-    const owner = handle();
-    return owner && owner.sessionId === selected()
-      ? projectComposerSession(
-          owner,
-          host,
-          () => shell()?.roomDirectory,
-          () => botSession() ?? null,
-        )
-      : null;
+  const cachedComposerSession = createStableProjectionCache((owner: ConversationHandle) =>
+    projectComposerSession(
+      owner,
+      host,
+      () => shell()?.roomDirectory,
+      () => botSession() ?? null,
+    ),
+  );
+  const composerSession = computed(() => cachedComposerSession(handle()));
+  const presentedComposerSession = computed(() =>
+    cachedComposerSession(
+      resolvePresentedHandle(revealState(), selected(), poolLimit(), handles()),
+    ),
+  );
+  const pendingFocusSessionId = signal<string | null>(null);
+  const focusSelectedSession = (id: string) => {
+    if (
+      (poolLimit() > 1 && untracked(revealState).presented !== id) ||
+      (compactInput === undefined && untracked(composerEditorOwner) !== id)
+    ) {
+      pendingFocusSessionId.set(id);
+      return;
+    }
+    const owner = untracked(handles).get(id);
+    if (owner) {
+      pendingFocusSessionId.set(null);
+      owner.focus();
+    } else {
+      pendingFocusSessionId.set(id);
+    }
+  };
+  effect(() => {
+    const target = pendingFocusSessionId();
+    if (target === null) return;
+    if (selected() !== target || overlay() !== null || automationsOpen() || !paneVisible()) {
+      pendingFocusSessionId.set(null);
+      return;
+    }
+    if (poolLimit() > 1 && revealState().presented !== target) return;
+    const owner = handles().get(target);
+    if (!owner) return;
+    if (compactInput === undefined && composerEditorOwner() !== target) return;
+    pendingFocusSessionId.set(null);
+    untracked(() => owner.focus());
+  });
+  const holdingPrevious = () =>
+    heldPreviousSession(revealState(), selected(), poolLimit()) !== null;
+  // A held editor stays mounted and keeps native keyboard focus after selection moves on.
+  effect(() => {
+    const heldId = heldPreviousSession(revealState(), selected(), poolLimit());
+    if (heldId === null) return;
+    untracked(() => {
+      if (composerEditorOwner() === heldId) composerEditor()?.blur?.();
+    });
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => {
     if (isTouchIdiom()) return;
-    (compactInput ?? editor)?.focus();
+    (compactInput ?? composerEditor())?.focus();
   };
   const browserFocused = signal(false);
   let alive = true;
@@ -839,7 +1057,7 @@ export function createConversationUi(
     pendingReveal = null;
   });
   const report = (reason: unknown) => {
-    if (alive) error.set(errorText(reason, 'Could not update the conversation.'));
+    if (alive) error.fail(reason, 'Could not update the conversation.');
   };
   const checkWorkspace = async () => {
     const workspace = pendingWorkspace();
@@ -877,6 +1095,10 @@ export function createConversationUi(
       untracked(() => {
         void checkWorkspace();
       });
+  });
+  effect(() => {
+    pendingWorkspace();
+    untracked(error.clearDenied);
   });
   let observedSession: string | null = null;
   let wasVisible = false;
@@ -1579,11 +1801,13 @@ export function createConversationUi(
         throw new UiError(
           'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
         );
+      evictMountedSession(sessionId);
       clearSessionReadingPosition(sessionId);
       return;
     }
     const owner = handle();
     if (!alive || selected() !== sessionId || owner?.sessionId !== sessionId) {
+      evictMountedSession(sessionId);
       clearSessionReadingPosition(sessionId);
       return;
     }
@@ -1591,10 +1815,9 @@ export function createConversationUi(
       throw new UiError(
         'The conversation was deleted, but its latest draft is not saved. Return to the draft to check its status.',
       );
+    evictMountedSession(sessionId);
     clearSessionReadingPosition(sessionId);
   };
-  // Text a fork made to edit a message or regenerate a reply puts in its draft (and sends),
-  // taken once by its Conversation.
   const prefills = new Map<
     string,
     {
@@ -1611,9 +1834,30 @@ export function createConversationUi(
     prefills.delete(sessionId);
     submission.set({ kind: 'preparing', attempt });
   };
+  const appendPendingFiles = (files: readonly StagedFile[]) => {
+    updatePending({
+      files: [
+        ...pendingFiles(),
+        ...files.map((file) => {
+          const metadata = file.metadata() as {
+            name: string;
+            bytes: number;
+          };
+          return {
+            id: file.id,
+            name: metadata.name,
+            bytes: metadata.bytes,
+            imageUri: file.imageUri(),
+            file,
+          };
+        }),
+      ],
+    });
+  };
   const stagePending = (input: ComposerIntake, onText?: (text: string) => void) => {
     const workspace = pendingWorkspace();
     if (!workspace || pendingFileBusy() || pendingSending()) return;
+    error.clearDenied();
     const intake = host
       .stageIntake(input)
       .then((staged) => {
@@ -1626,24 +1870,7 @@ export function createConversationUi(
         if (staged.kind === 'text') {
           if (staged.text) onText?.(staged.text);
         } else {
-          updatePending({
-            files: [
-              ...pendingFiles(),
-              ...staged.files.map((file) => {
-                const metadata = file.metadata() as {
-                  name: string;
-                  bytes: number;
-                };
-                return {
-                  id: file.id,
-                  name: metadata.name,
-                  bytes: metadata.bytes,
-                  imageUri: file.imageUri(),
-                  file,
-                };
-              }),
-            ],
-          });
+          appendPendingFiles(staged.files);
         }
         pendingPicker.set(false);
         if (selected() === null && overlay() === null && (shell()?.visible() ?? false))
@@ -1651,7 +1878,44 @@ export function createConversationUi(
       })
       .catch((reason) => {
         if (alive && pendingWorkspace() === workspace)
-          error.set(errorText(reason, 'Could not attach the file.'));
+          error.fail(reason, 'Could not attach the file.');
+      })
+      .finally(() => {
+        if (alive) pendingIntake.set(null);
+      });
+    pendingIntake.set(intake);
+  };
+  const pickPendingFiles = () => {
+    const workspace = pendingWorkspace();
+    const generation = pendingDraftGeneration();
+    if (!workspace || pendingFileBusy() || pendingSending()) return;
+    const stillOwns = () =>
+      alive &&
+      selected() === null &&
+      pendingWorkspace() === workspace &&
+      pendingDraftGeneration() === generation;
+    error.clearDenied();
+    const intake = host
+      .pickStagedAttachments()
+      .then((picked) => {
+        if (!stillOwns()) {
+          if (picked.kind === 'files') {
+            for (const file of picked.files) file.dispose();
+          }
+          return;
+        }
+        if (picked.kind === 'files') {
+          appendPendingFiles(picked.files);
+          pendingPicker.set(false);
+          if (overlay() === null && (shell()?.visible() ?? false)) focusComposer();
+        } else if (picked.kind === 'unsupported') {
+          pendingPicker.set(true);
+        } else if (overlay() === null && (shell()?.visible() ?? false)) {
+          focusComposer();
+        }
+      })
+      .catch((reason) => {
+        if (stillOwns()) error.fail(reason, 'Could not attach the file.');
       })
       .finally(() => {
         if (alive) pendingIntake.set(null);
@@ -1735,7 +1999,20 @@ export function createConversationUi(
       files: pendingFiles,
       picking: pendingPicker,
       openPicker: (open: boolean) => {
-        if (owns()) pendingPicker.set(open);
+        if (!owns()) return;
+        if (!open) {
+          pendingPicker.set(false);
+          return;
+        }
+        if (
+          platform.os === 'web' ||
+          platform.idiom === 'terminal' ||
+          typeof host.pickStagedAttachments !== 'function'
+        ) {
+          pendingPicker.set(true);
+          return;
+        }
+        pickPendingFiles();
       },
       removeFile: (id: string) => {
         if (!owns() || pendingSending()) return;
@@ -2136,7 +2413,9 @@ export function createConversationUi(
   const insertPinnedPrompt = (content: string) => {
     const botId = botSession();
     const owner = handle();
-    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable() || holdingPrevious())
+      return;
+    const editor = composerEditor();
     if (editor?.insertText) {
       void editor
         .insertText(content)
@@ -2177,12 +2456,43 @@ export function createConversationUi(
       },
     });
   };
-  let measureComposerCard: (() => Promise<ComposerDropBounds | null>) | null = null;
-  const draggedWorkerLabel = signal<string | null>(null);
+  const measureComposerCard = signal<(() => Promise<ComposerDropBounds | null>) | null>(null);
+  const draggedReferenceLabel = signal<string | null>(null);
   effect(() => {
     selected();
-    draggedWorkerLabel.set(null);
+    draggedReferenceLabel.set(null);
   });
+  const referenceTarget: WorkspaceFileDropTarget = {
+    async measure() {
+      try {
+        return (await measureComposerCard()?.()) ?? null;
+      } catch (reason) {
+        report(reason);
+        return null;
+      }
+    },
+    highlight: (label) => draggedReferenceLabel.set(label),
+    insert(path) {
+      if (holdingPrevious()) return;
+      const name = decodeFilePath(path);
+      if (name === null) {
+        error.set(tr('This file name cannot be inserted as text.'));
+        return;
+      }
+      void composerEditor()?.insertReference?.(fileInvocation(name)).catch(report);
+    },
+  };
+  const fileDropTarget = () =>
+    paneVisible() &&
+    !hasOpenModalSurface() &&
+    !reloading() &&
+    !automationsOpen() &&
+    !holdingPrevious() &&
+    composerSession()?.editable() &&
+    composerEditor()?.insertReference &&
+    measureComposerCard()
+      ? referenceTarget
+      : null;
   const openBotWorker = (workerId: string) => {
     const beside = shell()?.openBeside;
     if (beside) {
@@ -2194,12 +2504,14 @@ export function createConversationUi(
   const referenceBotWorker = (worker: ActiveWorker) => {
     const botId = botSession();
     const owner = handle();
-    if (!botId || !owner || owner.sessionId !== botId || !owner.editable()) return;
+    if (!botId || !owner || owner.sessionId !== botId || !owner.editable() || holdingPrevious())
+      return;
     if (hasWorkerReferenceInDraft(owner.draft(), worker.id)) {
       owner.focus();
       return;
     }
     const token = workerReferenceToken(worker);
+    const editor = composerEditor();
     if (editor?.insertReference) {
       void editor
         .insertReference(token)
@@ -2279,17 +2591,24 @@ export function createConversationUi(
     }
     return ids;
   });
-  const visibleWorkspaceSessions = computed(() => {
-    const loaded = browsing.sessions();
-    const sortByGroup =
+  const sortByGroup = computed(
+    () =>
       platform.idiom !== 'terminal' &&
       browsing.filter() === 'all' &&
       browsing.scope().kind === 'all' &&
-      sidebarPreferences.sortMode() === 'group';
+      sidebarPreferences.sortMode() === 'group',
+  );
+  if (!side) {
+    effect(() => {
+      if (sortByGroup()) return untracked(browsing.acquireGroupedSessions);
+    });
+  }
+  const visibleWorkspaceSessions = computed(() => {
+    const loaded = browsing.sessions();
     const merged =
       browsing.filter() === 'all' && browsing.scope().kind === 'all'
         ? mergeUnreadSessions(
-            sortByGroup ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
+            sortByGroup() ? mergeGroupedSessions(loaded, browsing.groupedSessions()) : loaded,
             rootUnreadSessions(),
           )
         : loaded;
@@ -2467,9 +2786,11 @@ export function createConversationUi(
     }
     open({ kind: 'models', sessionId: context.sessionId });
   };
-  const commandSettings = (context: ActionContext) => {
-    if (closeCommand(context))
-      open({ kind: 'settings', sessionId: context.sessionId, page: 'connections' });
+  const commandSettings = (
+    context: ActionContext,
+    page: 'connections' | 'memory' | 'skills' | 'mcp' | 'roles',
+  ) => {
+    if (closeCommand(context)) open({ kind: 'settings', sessionId: context.sessionId, page });
   };
   const commandFiles = (context: ActionContext) => {
     if (context.sessionId && context.sessionId === botSession()) return;
@@ -2538,6 +2859,7 @@ export function createConversationUi(
     pending: () => goalCreating() || pendingFileBusy(),
     error: pendingGoalError,
     change: async () => false,
+    edit: async () => false,
     async create(objective, tokenBudget) {
       const workspace = pendingWorkspace();
       if (
@@ -2678,6 +3000,11 @@ export function createConversationUi(
     const goal = handle()?.goal ?? (pendingWorkspace() ? pendingGoal : null);
     if (!goal) return false;
     if (objective?.trim()) {
+      const current = goal.view()?.current;
+      if (current && current.status !== 'cancelled' && current.status !== 'achieved') {
+        open({ kind: 'goal', sessionId: context.sessionId, goal, objective: objective.trim() });
+        return true;
+      }
       const owner = handle();
       const accepted = await goal.create(objective.trim(), null);
       if (!accepted && alive && selected() === context.sessionId && handle() === owner)
@@ -2794,7 +3121,19 @@ export function createConversationUi(
     }
   };
   const paneFocused = signal(false);
-  const transcriptNavActive = signal(false);
+  const turnNavActiveSessions = signal<ReadonlySet<string>>(new Set());
+  const transcriptNavActive = computed(() => {
+    const activeId = selected();
+    return activeId !== null && turnNavActiveSessions().has(activeId);
+  });
+  const setTurnNavActive = (sessionId: string, active: boolean) => {
+    const current = untracked(turnNavActiveSessions);
+    if (current.has(sessionId) === active) return;
+    const next = new Set(current);
+    if (active) next.add(sessionId);
+    else next.delete(sessionId);
+    turnNavActiveSessions.set(next);
+  };
   const requestFocused = signal(false);
   const computerViewport = signal({ width: 0, height: 0 });
   if (!side) {
@@ -2999,7 +3338,7 @@ export function createConversationUi(
     if (!alive || !(shell()?.visible() ?? false) || overlay()) return;
     sidebarExpanded.set(false);
     browserFocus.set(false);
-    handle()?.focus();
+    if (!isCompactViewport()) handle()?.focus();
   };
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' ||
@@ -3015,6 +3354,16 @@ export function createConversationUi(
       return;
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
+    if (!current && platform.idiom !== 'terminal') {
+      if (shell()?.sidebarDocked() || isCompactViewport()) sidebarExpanded.set(!request.expanded);
+      else
+        overlay.set({
+          kind: 'sessions',
+          sessionId: request.sessionId,
+          instance: ++overlayInstance,
+        });
+      return;
+    }
     if (!request.expanded) {
       open({ kind: 'sessions', sessionId: request.sessionId });
       return;
@@ -3139,6 +3488,14 @@ export function createConversationUi(
   const navigationFleet = signal<WorkspaceBrowserProps['fleet']>(undefined);
   const effectiveFleet = () =>
     navigationFleet() ?? (shell()?.fleet as WorkspaceBrowserProps['fleet']);
+  if (!side)
+    effect(() => {
+      const owner = handle();
+      if (!owner) return;
+      const anchor = effectiveFleet()?.recall?.takeAnchor(host.rootId, owner.sessionId);
+      if (anchor)
+        untracked(() => void owner.reveal(anchor, () => alive && handle() === owner).catch(report));
+    });
   const rawBotOpenChoices = computed<readonly BotOpenChoiceLike[]>(() => {
     const fromHead = notificationBotHead()?.openChoices;
     return fromHead ?? effectiveFleet()?.catalog.botStates().get(host.rootId)?.openChoices ?? [];
@@ -3241,7 +3598,8 @@ export function createConversationUi(
     closeAutomations();
     if (instance !== null) closeOverlay(instance);
     browserFocus.set(false);
-    if (side === null || side === 'opened-standalone') handle()?.focus();
+    if (isCompactViewport()) sidebarExpanded.set(false);
+    else if (side === null || side === 'opened-standalone') focusSelectedSession(id);
     return true;
   };
   const selectBrowsed = async (
@@ -3265,12 +3623,12 @@ export function createConversationUi(
     if (!alive || selected() !== origin) return false;
     if (instance !== null && overlay()?.instance !== instance) return false;
     const opened = await switchSession(
-      target.sessionId,
+      target.ref.sessionId,
       { sessionId: origin, instance },
       target.anchor,
       { preempt: true },
     );
-    if (!opened || !alive || selected() !== target.sessionId) return false;
+    if (!opened || !alive || selected() !== target.ref.sessionId) return false;
     closeAutomations();
     if (!target.anchor) handle()?.jumpLatest(null);
     browserFocus.set(false);
@@ -3458,6 +3816,7 @@ export function createConversationUi(
       return shell()?.sidebarHover;
     },
     selectSession: selectBrowsed,
+    prefetchSession,
     changeSession: async (action, origin) => {
       if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
         let deferred: Promise<boolean> | null = null;
@@ -3482,16 +3841,26 @@ export function createConversationUi(
       await create(workspace, expectedSessionId, label);
     },
     newConversation: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'new', sessionId });
     },
     importConversation: (options) => {
-      openLocalOverlay(() => ({
-        kind: 'import',
-        sessionId: selected(),
-        initialCwd: options?.cwd,
-        initialWorkspacePath: options?.workspacePath,
-        initialRootId: options?.rootId,
-      }));
+      if (!shell() || reloading()) return;
+      const page = encodeImportSettingsPage({
+        cwd: options?.cwd,
+        workspacePath: options?.workspacePath,
+      });
+      const targetRootId = options?.rootId;
+      if (targetRootId && targetRootId !== host.rootId) {
+        const fleet = effectiveFleet();
+        const remoteRoot = fleet?.roots().find((root) => root.rootId === targetRootId);
+        if (remoteRoot && fleet?.openSettingsOn) {
+          overlay.set(null);
+          fleet.openSettingsOn(remoteRoot, page);
+          return;
+        }
+      }
+      open({ kind: 'settings', sessionId: selected(), page });
     },
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
@@ -3499,6 +3868,7 @@ export function createConversationUi(
     removeProject: startRemoveProject,
     projectActionBusy,
     openBot: (sessionId) => {
+      if (isCompactViewport()) sidebarExpanded.set(false);
       invokeCommand({ id: 'bot', sessionId });
     },
     automationsActive: automationsOpen,
@@ -3513,13 +3883,19 @@ export function createConversationUi(
       if (shell() && !reloading()) open({ kind: 'settings', sessionId });
     },
     search: () => {
-      void ensureLocalSurface().then((ready) => {
-        if (ready && alive) invokeCommand({ id: 'sessions', sessionId: selected() });
-      });
+      const recall = effectiveFleet()?.recall;
+      if (recall) recall.search();
+      else invokeOwn('sessions');
     },
     canOpenBeside: () => !!shell()?.openBeside,
     beside: () => shell()?.besideSessionIds?.() ?? [],
-    openBeside: (sessionId) => shell()?.openBeside?.(sessionId),
+    openBeside: (sessionId) => {
+      const open = shell()?.openBeside;
+      if (!open) return;
+      const current = overlay();
+      if (current?.kind === 'sessions') closeOverlay(current.instance);
+      open(sessionId);
+    },
     unread: unreadSummary,
     rootUnread: rootUnreadSessions,
     unreadReady,
@@ -3538,9 +3914,9 @@ export function createConversationUi(
     const visible = shell()?.visible() ?? false;
     if (visible && docked && current?.kind === 'sessions') {
       closeOverlay(current.instance);
-      sidebarExpanded.set(true);
       browserFocus.set(true);
     } else if (
+      platform.idiom === 'terminal' &&
       visible &&
       width < previousWidth &&
       !docked &&
@@ -3600,18 +3976,56 @@ export function createConversationUi(
     refreshConnections();
   });
   const composerTarget = context.configuration.composer as UiTarget;
-  const ComposerView = (input: ComposerViewInput<JSX.Element>) => (
-    <View
-      style={{
-        flex: (input.session()?.empty() ?? true) ? 1 : 'initial',
-        flexShrink: 1,
-        minHeight: 0,
-        paddingRight: handle()?.inspectorInset() ?? 0,
-      }}
-    >
-      {runtime.renderView(composerTarget, composerViewContract, input)}
-    </View>
-  );
+  const ComposerView = (input: ComposerViewInput<JSX.Element>) => {
+    const presentedHandle = () =>
+      resolvePresentedHandle(revealState(), selected(), poolLimit(), handles());
+    const composerEmpty = () => presentedHandle()?.empty() ?? true;
+    let container: ViewRef | undefined;
+    let lastInset = untracked(() => {
+      const current = presentedHandle();
+      return {
+        handle: current,
+        inset: current?.inspectorInset() ?? 0,
+        sideBySide: current?.inspectorSideBySide() ?? false,
+      };
+    });
+    effect(() => {
+      const current = presentedHandle();
+      const next = {
+        handle: current,
+        inset: current?.inspectorInset() ?? 0,
+        sideBySide: current?.inspectorSideBySide() ?? false,
+      };
+      const prev = lastInset;
+      lastInset = next;
+      if (
+        prev.handle !== next.handle ||
+        prev.sideBySide !== next.sideBySide ||
+        prev.inset === next.inset ||
+        platform.idiom === 'terminal' ||
+        reduceMotion() ||
+        !(shell()?.visible() ?? false)
+      ) {
+        return;
+      }
+      container?.animateLayout(inspectorLayoutTransition(next.inset > prev.inset));
+    });
+    return (
+      <View
+        ref={(node) => {
+          container = node;
+        }}
+        style={{
+          flex: composerEmpty() ? 1 : 'initial',
+          flexShrink: 1,
+          minHeight: 0,
+          paddingRight: presentedHandle()?.inspectorInset() ?? 0,
+        }}
+      >
+        {runtime.renderView(composerTarget, composerViewContract, input)}
+      </View>
+    );
+  };
   const commandCandidates = computed(() =>
     runtime
       .contributions()
@@ -3690,16 +4104,7 @@ export function createConversationUi(
   effect(() => {
     if (composerSession()?.run() !== null) sideAttached.set(false);
   });
-  const sideSettled = () => {
-    const session = composerSession();
-    return (
-      session !== null &&
-      !session.empty() &&
-      session.run() === null &&
-      !session.recovering() &&
-      session.draft().trim() === ''
-    );
-  };
+  const sideSettled = () => handle()?.sideSettled?.() ?? false;
   const discardSide = async (card: ConversationCompact) => {
     const id = selected();
     if (id === null) return;
@@ -3730,6 +4135,7 @@ export function createConversationUi(
   };
   let leaveGeneration = 0;
   const sessionHandle: ConversationSessionHandle = {
+    searchConversations: () => invokeOwn('sessions'),
     title: () =>
       automationsOpen()
         ? tr('Automations')
@@ -3994,6 +4400,33 @@ export function createConversationUi(
       owner.sendExternalPrompt(quoteList.length > 0 ? { text, quotes: quoteList } : text) === 'sent'
     );
   };
+  if (!side && platform.idiom !== 'terminal') {
+    let restored = false;
+    effect(() => {
+      const sessionId = selected();
+      if (
+        !sessionId ||
+        !workspace() ||
+        !shell()?.visible() ||
+        reloading() ||
+        automationsOpen() ||
+        (isCompactViewport() && sidebarExpanded())
+      )
+        return;
+      if (!restored) {
+        restored = true;
+        untracked(() => {
+          if (canDockPreview() && sidebarPreferences.stage.value().open && !resources.shown())
+            resources.openLaunchpad({ sessionId });
+        });
+      }
+      if (overlay() || hasOpenModalSurface() || workspace()?.modalSuppressed()) return;
+      return keymap.bind(stageShortcut, () => resources.toggleStage({ sessionId }), {
+        when: 'always',
+        overFocused: true,
+      });
+    });
+  }
   const previewHandle = {
     shown: () => !automationsOpen() && resources.shown(),
     confirmLeaveSession: (id: string, current?: () => boolean) =>
@@ -4020,6 +4453,7 @@ export function createConversationUi(
       }
       return 'loading';
     },
+    hide: () => workspace()?.hide(),
     close: () => workspace()?.close(),
     focused: resources.focused,
     modalSuppressed: () => workspace()?.modalSuppressed() ?? false,
@@ -4027,6 +4461,7 @@ export function createConversationUi(
   return {
     sessionId: selected,
     viewing,
+    fileDropTarget,
     selectionAskMode,
     deliverPrompt,
     focused: paneFocused,
@@ -4058,6 +4493,7 @@ export function createConversationUi(
         workspaceViewContract,
         {
           sessions: window.sessions,
+          fileDropTarget: window.fileDropTarget,
           directory: (id) => {
             const found = browsing.sessions().find((session) => session.id === id);
             return found?.workspace.worktree?.directory ?? found?.workspace.path;
@@ -4066,6 +4502,9 @@ export function createConversationUi(
           selectionAskMode: window.selectionAskMode,
           prompt: (id, action) => window.prompt?.(id, action) ?? false,
           blocked: () => reloading() || !(shell()?.visible() ?? false),
+          get sidebarDocked() {
+            return navigationDocked();
+          },
           get docked() {
             return input.docked;
           },
@@ -4086,6 +4525,8 @@ export function createConversationUi(
       return workspaceView;
     },
     session(input: ConversationSessionInput) {
+      const nextLimit = hotSessionPoolLimit(platform.idiom, input.compact !== undefined);
+      if (untracked(poolLimit) !== nextLimit) poolLimit.set(nextLimit);
       if (input.firstMessage !== undefined)
         prefills.set(input.shell.sessionId()!, {
           text: input.firstMessage,
@@ -4199,6 +4640,22 @@ export function createConversationUi(
               onPress: () => current.retryAttachmentMetadata(),
             }
           : undefined;
+        if (
+          !current &&
+          error.permissionDenied() &&
+          hasSystemPermissionsPage(platform) &&
+          shell()?.openSettings
+        ) {
+          return {
+            tone: 'danger',
+            message: tr('permissionSettings.fileDenied'),
+            action: {
+              label: tr('desktopLeases.openSystemPermissions'),
+              onPress: () => shell()?.openSettings(undefined, 'system-permissions'),
+            },
+            onDismiss: () => error.set(''),
+          };
+        }
         if ((current?.connected() ?? true) && error()) {
           return {
             tone: 'danger',
@@ -4486,8 +4943,10 @@ export function createConversationUi(
                   />
                 </View>
               </If>
-              <Each of={selected() ? [selected()!] : []} key={(id: string) => id}>
-                {(id) => (
+              {(() => {
+                const usePool =
+                  hotSessionPoolLimit(platform.idiom, input.compact !== undefined) > 1;
+                const renderConversation = (id: () => string) => (
                   <Conversation
                     chooseModel={() => open({ kind: 'models', sessionId: id() })}
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
@@ -4572,7 +5031,7 @@ export function createConversationUi(
                     }
                     compact={input.compact !== undefined}
                     side={input.compact?.side !== undefined}
-                    onTurnNavActive={(active) => transcriptNavActive.set(active)}
+                    onTurnNavActive={(active) => setTurnNavActive(id(), active)}
                     askBeside={shell()?.askBeside}
                     openSideQuestion={shell()?.openSideQuestion}
                     sideQuestionId={shell()?.sideQuestionId}
@@ -4584,7 +5043,18 @@ export function createConversationUi(
                     onBotChoiceSettled={(sequence, choiceId) =>
                       markBotChoiceSettled(id(), sequence, choiceId)
                     }
-                    visible={() => selected() === id() && paneVisible() && !automationsOpen()}
+                    historyCache={historyCache}
+                    staging={() =>
+                      usePool && sessionSlotPresentation(revealState(), id()) === 'staging'
+                    }
+                    onVisualReady={markSessionVisualReady}
+                    visible={() =>
+                      (usePool
+                        ? revealState().presented === id() && selected() === id()
+                        : selected() === id()) &&
+                      paneVisible() &&
+                      !automationsOpen()
+                    }
                     foreground={foreground}
                     control={control}
                     continuationPending={() =>
@@ -4603,12 +5073,10 @@ export function createConversationUi(
                     sessionActionBusy={() => switching() || isRevisionControlActive(id())}
                     openBeside={shell()?.openBeside}
                     besideSessionIds={() => shell()?.besideSessionIds?.() ?? []}
-                    // A fork made to edit or regenerate opens in the window: a side
-                    // question's card would lose it, so it offers neither.
-                    edit={
+                    regenerate={
                       input.compact?.side !== undefined
                         ? undefined
-                        : (action, text, send) => changeBrowsedSession(action, id(), { text, send })
+                        : (action, text) => changeBrowsedSession(action, id(), { text, send: true })
                     }
                     firstMessage={() => {
                       const prefill = prefills.get(id());
@@ -4737,7 +5205,9 @@ export function createConversationUi(
                     stopAction={stopAction}
                     restartBot={restartBot}
                     attach={(next) => {
-                      handle.set(next);
+                      const updated = new Map(untracked(handles));
+                      updated.set(next.sessionId, next);
+                      handles.set(updated);
                       const request = pendingReveal;
                       if (request !== null && request.sessionId === next.sessionId) {
                         pendingReveal = null;
@@ -4747,20 +5217,87 @@ export function createConversationUi(
                       }
                     }}
                     detach={(previous) => {
-                      if (handle() === previous) {
-                        handle.set(null);
+                      const current = untracked(handles);
+                      if (current.get(previous.sessionId) === previous) {
+                        const updated = new Map(current);
+                        updated.delete(previous.sessionId);
+                        handles.set(updated);
                       }
                     }}
                   />
-                )}
-              </Each>
+                );
+                if (!usePool) {
+                  return (
+                    <Each of={selected() ? [selected()!] : []} key={(id: string) => id}>
+                      {(id) => renderConversation(id)}
+                    </Each>
+                  );
+                }
+                const presentedEmpty = () => {
+                  const presented = revealState().presented;
+                  if (presented === null) return true;
+                  return handles().get(presented)?.empty() ?? false;
+                };
+                return (
+                  <View
+                    style={{
+                      position: 'relative',
+                      flex: selected() !== null && !presentedEmpty() ? 1 : 0,
+                      flexBasis: 'auto',
+                      flexShrink: 0,
+                      minHeight: 0,
+                      display: selected() !== null ? 'flex' : 'none',
+                      flexDirection: 'column',
+                    }}
+                  >
+                    <Each of={hotPool().mounted} key={(id: string) => id}>
+                      {(id) => {
+                        const slot = () => sessionSlotPresentation(revealState(), id());
+                        return (
+                          <View
+                            style={
+                              slot() === 'visible'
+                                ? {
+                                    flex: presentedEmpty() ? 0 : 1,
+                                    flexBasis: 'auto',
+                                    flexShrink: 0,
+                                    minHeight: 0,
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                  }
+                                : slot() === 'staging'
+                                  ? {
+                                      position: 'absolute',
+                                      top: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      left: 0,
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      opacity: 0,
+                                      pointerEvents: 'none',
+                                    }
+                                  : { display: 'none' }
+                            }
+                          >
+                            {renderConversation(id)}
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                );
+              })()}
               <If when={input.compact !== undefined}>{request}</If>
               <If when={input.compact?.side !== undefined}>
                 <If when={sideSettled()}>
                   <SideReactions
                     followUp={(item) => {
-                      const session = composerSession();
-                      if (session && !session.sendBlock()) session.submit({ text: item.message });
+                      const owner = handle();
+                      if (!owner || owner.sendBlock()) return false;
+                      if (owner.submitFollowUp) return owner.submitFollowUp(item.message);
+                      owner.submit({ text: item.message });
+                      return true;
                     }}
                     attached={sideAttached}
                     attach={() => {
@@ -4791,11 +5328,9 @@ export function createConversationUi(
                     dropFiles = drop;
                   }}
                   fileDragging={fileDragging}
-                  measureComposerCard={(measure) => {
-                    measureComposerCard = measure;
-                  }}
+                  measureComposerCard={measureComposerCard.set}
                   dropHighlight={() => {
-                    const label = draggedWorkerLabel();
+                    const label = draggedReferenceLabel();
                     if (!label) return null;
                     return {
                       active: true,
@@ -4803,44 +5338,41 @@ export function createConversationUi(
                     };
                   }}
                   aboveTray={
-                    <View style={{ alignSelf: 'stretch' }}>
-                      <BotWorkerPills
-                        workers={activeBotWorkers}
-                        pinnedTemplates={pinnedBotTemplates}
-                        onActivatePinnedTemplate={activatePinnedPrompt}
-                        canSendPinnedTemplate={canSendPinnedPrompt}
-                        canInsertPinnedTemplate={canInsertPinnedPrompt}
-                        pinnedSendBlockMessage={pinnedSendBlockMessage}
-                        open={openBotWorker}
-                        reference={referenceBotWorker}
-                        canReference={() => Boolean(handle()?.editable())}
-                        measureDropTarget={() =>
-                          measureComposerCard ? measureComposerCard() : Promise.resolve(null)
-                        }
-                        onDragOverTarget={(label) => draggedWorkerLabel.set(label)}
-                      />
-                      <BotChoiceViewportStrip
-                        openChoices={activeBotOpenChoices}
-                        visibility={() =>
-                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null
-                        }
-                        lastFocusedKey={() =>
-                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null
-                        }
-                        onJumpChoice={(choice) => {
+                    <BotWorkerPills
+                      workers={activeBotWorkers}
+                      pinnedTemplates={pinnedBotTemplates}
+                      onActivatePinnedTemplate={activatePinnedPrompt}
+                      canSendPinnedTemplate={canSendPinnedPrompt}
+                      canInsertPinnedTemplate={canInsertPinnedPrompt}
+                      pinnedSendBlockMessage={pinnedSendBlockMessage}
+                      open={openBotWorker}
+                      reference={referenceBotWorker}
+                      canReference={() => Boolean(handle()?.editable())}
+                      measureDropTarget={referenceTarget.measure}
+                      onDragOverTarget={referenceTarget.highlight}
+                      choiceStrip={{
+                        openChoices: activeBotOpenChoices,
+                        visibility: () =>
+                          isBotSession() ? (handle()?.botChoiceVisibility?.() ?? null) : null,
+                        lastFocusedKey: () =>
+                          isBotSession() ? (handle()?.lastFocusedBotChoiceKey?.() ?? null) : null,
+                        onJumpChoice: (choice) => {
                           void handle()?.jumpToBotChoice?.(choice);
-                        }}
-                      />
-                    </View>
+                        },
+                        onDismissAll: () =>
+                          isBotSession() ? handle()?.dismissAllBotChoices?.() : undefined,
+                      }}
+                    />
                   }
                   blocked={reloading}
                   active={() =>
                     !automationsOpen() &&
                     overlay() === null &&
                     !reloading() &&
+                    !holdingPrevious() &&
                     (shell()?.visible() ?? false)
                   }
-                  session={composerSession}
+                  session={presentedComposerSession}
                   pending={() =>
                     selected() === null && pendingWorkspace() ? pendingComposer() : null
                   }
@@ -4850,8 +5382,15 @@ export function createConversationUi(
                   shelfStatus={shelfStatus}
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
-                    editor = node;
+                    composerEditor.set(node);
+                    composerEditorOwner.set(untracked(presentedComposerSession)?.sessionId ?? null);
                     bindKeys(node);
+                    cleanup(() => {
+                      if (composerEditor() !== node) return;
+                      composerEditor.set(null);
+                      composerEditorOwner.set(null);
+                      for (const unbind of unbindEditorKeys.splice(0)) unbind();
+                    });
                   }}
                   commands={composerCommands}
                   role={
@@ -5156,52 +5695,23 @@ export function createConversationUi(
                 if (current.kind === 'search')
                   return (
                     <RecallSearch
+                      fleet={effectiveFleet()}
                       origin={current.sessionId}
                       within={current.within}
-                      open={(origin, target) => openRecalled(current.instance, origin, target)}
+                      open={(origin, target) =>
+                        target.ref.rootId === host.rootId
+                          ? openRecalled(current.instance, origin, target)
+                          : effectiveFleet()!.recall!.open(target.ref, target.anchor)
+                      }
                       onImport={() => {
                         closeOverlay(current.instance);
-                        openLocalOverlay(() => ({
-                          kind: 'import',
+                        open({
+                          kind: 'settings',
                           sessionId: selected(),
-                        }));
-                      }}
-                      close={() => closeOverlay(current.instance)}
-                    />
-                  );
-                if (current.kind === 'import')
-                  return (
-                    <ImportConversationDialog
-                      initialCwd={current.initialCwd}
-                      initialWorkspacePath={current.initialWorkspacePath}
-                      initialRootId={current.initialRootId}
-                      projects={browsing
-                        .projects()
-                        .filter((project) => !project.archived && Boolean(project.path))
-                        .map((project) => ({
-                          id: project.reference.id,
-                          name: project.name,
-                          path: project.path!,
-                        }))}
-                      fleet={effectiveFleet()}
-                      close={() => closeOverlay(current.instance)}
-                      onOpenSession={(sessionId, targetRootId, shouldFocus) => {
-                        const fleet = effectiveFleet();
-                        if (targetRootId && targetRootId !== host.rootId) {
-                          if (fleet) {
-                            void fleet.catalog.refresh();
-                            fleet.openSession({ rootId: targetRootId, sessionId, kind: 'agent' });
-                          }
-                          return;
-                        }
-                        closeAutomations();
-                        void browsing.refresh();
-                        void selectBrowsed(sessionId, selected()).then((opened) => {
-                          if (opened === true && alive && shouldFocus) {
-                            focusComposer();
-                          }
+                          page: encodeImportSettingsPage(),
                         });
                       }}
+                      close={() => closeOverlay(current.instance)}
                     />
                   );
                 if (current.kind === 'sessions')
@@ -5232,7 +5742,10 @@ export function createConversationUi(
                             id: 'commands',
                             sessionId: current.sessionId,
                           })}
-                          browser={browserHeader(current.sessionId, true)}
+                          browser={{
+                            ...browserHeader(current.sessionId, true),
+                            close: () => closeOverlay(current.instance),
+                          }}
                         />
                       </View>
                       <View
@@ -5289,6 +5802,11 @@ export function createConversationUi(
                       }}
                       close={() => closeOverlay(current.instance)}
                       removed={async ({ archivedSessions, archivedProject }) => {
+                        const activeId = selected();
+                        for (const archivedId of archivedSessions) {
+                          if (archivedId === activeId) historyCache.invalidate(archivedId);
+                          else evictMountedSession(archivedId);
+                        }
                         const owner = handle();
                         if (owner && archivedSessions.includes(owner.sessionId))
                           await owner.refresh();
@@ -5359,6 +5877,7 @@ export function createConversationUi(
       }
       if (id === 'bot') return true;
       if (id === 'goal') return handle()?.goal.view()?.enabled ?? pendingWorkspace() !== null;
+      if (id === 'copy') return !!handle()?.connected();
       if (['compact', 'latest', 'history-focus', 'activity-focus'].includes(id))
         return handle() !== null;
       if (id === 'stop') return !!handle()?.connected() && handle()?.run() != null;
@@ -5402,13 +5921,21 @@ export function createConversationUi(
         case 'models':
           return commandModels(source);
         case 'settings':
-          return commandSettings(source);
+          return commandSettings(source, 'connections');
+        case 'memory':
+        case 'skills':
+        case 'mcp':
+        case 'roles':
+          return commandSettings(source, id);
         case 'files':
           return commandFiles(source);
         case 'goal':
           return commandGoal(source, argument);
         case 'compact':
           return commandCompact(source, argument);
+        case 'copy':
+          if (closeCommand(source)) return handle()?.copyReply(argument);
+          return false;
         case 'latest':
           return commandLatest({
             ...source,

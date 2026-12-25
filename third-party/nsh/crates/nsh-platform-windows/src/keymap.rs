@@ -74,14 +74,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if types_secret(surface, window, event, keystroke) {
         return false;
     }
-    let field = crate::text_input::focused_in(surface, window);
-    let editing = field.is_some();
-    // Return and Space press a focused control: a binding of the focus
-    // takes them first, any other leaves them to the control
-    // (`crate::keyboard::activate`).
-    let control = crate::keyboard::focused_control(surface).is_some();
+    let focus = key_focus(surface, window);
     let found = keystroke.map_or(KeyMatch::None, |keystroke| {
-        table.find_at(window, keystroke, editing, control, event.repeat)
+        table.find_with(window, keystroke, focus, event.repeat)
     });
     // Copy and Select All act on the text selected around a focused field
     // (an Editor's sink) rather than by the focus' bindings of their keys:
@@ -90,6 +85,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     // bindings) makes the field's text the newer: the selection around it
     // goes.
     if keystroke.is_some() && crate::text_input::copies_around(surface, window) {
+        let field = crate::text_input::focused_in(surface, window);
         let m = event.modifiers;
         let is_unmatched_shifted_copy =
             found == KeyMatch::None && m.ctrl && m.shift && !m.alt && !m.meta && event.vk == 0x43;
@@ -135,7 +131,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         }
     }
     let found = match found {
-        KeyMatch::None if table.takes_typed() => typed(surface, &table, event, window, editing),
+        KeyMatch::None if table.takes_typed() => typed(surface, &table, event, window, focus),
         found => found,
     };
     if found.consumed() && event.translated {
@@ -146,6 +142,24 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         drop_char(surface, window);
     }
     found.consumed()
+}
+
+/// Where the keyboard focus is in `window` as a key is matched against
+/// the surface's bindings.
+fn key_focus(surface: &Surface, window: NodeId) -> KeyFocus {
+    let editing = crate::text_input::focused_in(surface, window).is_some()
+        || crate::text_input::ime_focused_in(surface, window).is_some()
+        || crate::keyboard::focused_is_hosted(surface, window);
+    // Return and Space press a focused control: a binding of the focus
+    // takes them first, any other leaves them to the control
+    // (`crate::keyboard::activate`).
+    let control = !editing && crate::keyboard::focused_control(surface).is_some();
+    let covered = crate::keyboard::focus_covered(surface, window);
+    let mut focus = KeyFocus::default();
+    focus.editing = editing;
+    focus.control = control;
+    focus.covered = covered;
+    focus
 }
 
 /// Whether key-down `event` (read as `stroke`) types into a secure text
@@ -202,7 +216,7 @@ fn secret_key(
 
 /// Whether `TranslateMessage` queued a typed character (printable `WM_CHAR`,
 /// high UTF-16 surrogate, or dead-key `WM_DEADCHAR`) for `window`.
-fn has_queued_typed_char(surface: &Surface, window: NodeId) -> bool {
+pub(crate) fn has_queued_typed_char(surface: &Surface, window: NodeId) -> bool {
     let Some(hwnd) = keyboard_window(surface, window) else {
         return false;
     };
@@ -243,7 +257,7 @@ fn typed(
     table: &Keymap,
     event: &KeyEvent,
     window: NodeId,
-    editing: bool,
+    focus: KeyFocus,
 ) -> KeyMatch {
     if !event.translated || event.sys || event.vk == VK_PROCESSKEY {
         return KeyMatch::None;
@@ -262,8 +276,6 @@ fn typed(
     else {
         return KeyMatch::None;
     };
-    let mut focus = KeyFocus::default();
-    focus.editing = editing;
     let found = table.find_typed(
         window,
         &text,
@@ -306,17 +318,29 @@ fn typed_modifiers(m: crate::input::Modifiers) -> Modifiers {
     }
 }
 
-/// Removes the characters `TranslateMessage` queued for the consumed key.
+/// Removes the character `TranslateMessage` queued for the consumed key,
+/// including the trailing low surrogate when it produced a UTF-16 surrogate
+/// pair.
 pub(crate) fn drop_char(surface: &Surface, window: NodeId) {
     let Some(hwnd) = keyboard_window(surface, window) else {
         return;
     };
-    let mut msg = MSG::default();
     for kind in [WM_CHAR, WM_SYSCHAR] {
+        let mut msg = MSG::default();
         // SAFETY: a plain call with a local out value, for a window of
         // this thread.
-        unsafe {
-            let _ = PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE);
+        let removed = unsafe { PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE) };
+        if !removed.as_bool() || !matches!(msg.wParam.0 as u16, 0xD800..=0xDBFF) {
+            continue;
+        }
+        let mut next = MSG::default();
+        // SAFETY: a look at this thread's queue (no removal), with a local
+        // out value, for a window of this thread.
+        let queued = unsafe { PeekMessageW(&mut next, Some(hwnd), kind, kind, PM_NOREMOVE) };
+        if queued.as_bool() && matches!(next.wParam.0 as u16, 0xDC00..=0xDFFF) {
+            // SAFETY: removes the low surrogate just inspected for this
+            // window on this thread.
+            let _ = unsafe { PeekMessageW(&mut next, Some(hwnd), kind, kind, PM_REMOVE) };
         }
     }
 }
@@ -325,7 +349,7 @@ pub(crate) fn drop_char(surface: &Surface, window: NodeId) {
 /// elsewhere by dispatch. A null HWND would search the whole thread.
 pub(crate) fn keyboard_window(surface: &Surface, window: NodeId) -> Option<HWND> {
     let hwnd = if window == ROOT_ID {
-        surface.hwnd()
+        surface.display_hwnd()
     } else {
         crate::app_window::hwnd_of(surface, window)?
     };
@@ -524,5 +548,492 @@ mod tests {
                 "shift non-typing vk {vk:#x} should keep its binding"
             );
         }
+    }
+
+    fn apply(surface: &std::rc::Rc<crate::surface::Surface>, items: &[nsh_core::MountItem]) {
+        for item in items {
+            surface.mounter.borrow_mut().apply(surface, item);
+        }
+    }
+
+    fn test_surface() -> std::rc::Rc<crate::surface::Surface> {
+        let surface = crate::surface::Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        surface
+    }
+
+    fn mount_view(
+        surface: &std::rc::Rc<crate::surface::Surface>,
+        id: nsh_core::NodeId,
+        kind: nsh_core::ViewKind,
+        focusable: Option<bool>,
+        pressable: bool,
+    ) -> crate::view::NshView {
+        use nsh_core::{EventKind, EventMask, MountItem, ROOT_ID, ViewProps};
+        apply(
+            surface,
+            &[
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, 100.0, 40.0),
+                },
+            ],
+        );
+        let view = surface.view(id).expect("mounted view");
+        let mut props: ViewProps = (*view.state().props).clone();
+        props.focusable = focusable;
+        apply(
+            surface,
+            &[MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }],
+        );
+        if pressable {
+            let mut events = EventMask::default();
+            events.set(EventKind::Press, true);
+            apply(surface, &[MountItem::Events { id, events }]);
+        }
+        view
+    }
+
+    fn key_down(vk: u16, translated: bool) -> crate::input::KeyEvent {
+        crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated,
+            time: None,
+        }
+    }
+
+    #[test]
+    fn covered_control_behind_modal_yields_return_to_modal() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, ModalAnimation, ModalConfig, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = test_surface();
+        let button = mount_view(&surface, 2, ViewKind::View, None, true);
+        let enter = Keystroke::parse("enter", Os::Windows).unwrap();
+        let modal_binding = KeyBinding::new(1, enter, When::NotEditing, false);
+        let focus_binding = KeyBinding::new(2, enter, When::NotEditing, false).focus_keys(true);
+        super::set(
+            &surface,
+            Arc::new(Keymap::new(vec![modal_binding, focus_binding])),
+        );
+
+        assert!(crate::keyboard::focus_control(&surface, &button));
+        let focus = super::key_focus(&surface, ROOT_ID);
+        assert!(!focus.editing);
+        assert!(focus.control);
+        assert!(!focus.covered);
+        let _ = surface.take_events();
+        assert!(super::key(&surface, &key_down(0x0D, false)));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(2.0)),
+            )]
+        );
+
+        let modal = crate::view::NshView::new(4, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        crate::navigation::modal_config(
+            &surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(&surface, &modal);
+        assert!(crate::keyboard::focused_in(&surface, ROOT_ID).is_none());
+
+        // Simulate focus landing on a control behind the open modal.
+        assert!(crate::keyboard::focus_control(&surface, &button));
+        assert!(crate::keyboard::focus_covered(&surface, ROOT_ID));
+        assert!(crate::keyboard::focused_control(&surface).is_none());
+        let focus = super::key_focus(&surface, ROOT_ID);
+        assert!(!focus.editing);
+        assert!(!focus.control);
+        assert!(focus.covered);
+        let _ = surface.take_events();
+
+        assert!(super::key(&surface, &key_down(0x0D, false)));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(1.0)),
+            )]
+        );
+        assert!(!crate::keyboard::activate(&surface, &key_down(0x0D, false)));
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn hosted_native_views_are_editing() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = test_surface();
+        let web = mount_view(&surface, 2, ViewKind::WebView, None, true);
+        let focusable_native = mount_view(&surface, 3, ViewKind::Native, Some(true), true);
+        let plain_native = mount_view(&surface, 4, ViewKind::Native, None, true);
+
+        let k = Keystroke::parse("k", Os::Windows).unwrap();
+        let m = Keystroke::parse("m", Os::Windows).unwrap();
+        super::set(
+            &surface,
+            Arc::new(Keymap::new(vec![
+                KeyBinding::new(1, k, When::NotEditing, false),
+                KeyBinding::new(2, m, When::Always, false),
+            ])),
+        );
+
+        for hosted in [&web, &focusable_native] {
+            assert!(crate::keyboard::focus_control(&surface, hosted));
+            assert!(crate::keyboard::focused_is_hosted(&surface, ROOT_ID));
+            assert!(crate::keyboard::focused_control(&surface).is_none());
+            let focus = super::key_focus(&surface, ROOT_ID);
+            assert!(focus.editing);
+            assert!(!focus.control);
+            assert!(!focus.covered);
+            let _ = surface.take_events();
+
+            assert!(!super::key(&surface, &key_down(0x4B, false)));
+            assert!(surface.take_events().is_empty());
+            assert!(super::key(&surface, &key_down(0x4D, false)));
+            assert_eq!(
+                surface.take_events(),
+                vec![(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(PayloadValue::Number(2.0)),
+                )]
+            );
+            assert!(!crate::keyboard::activate(&surface, &key_down(0x0D, false)));
+            assert!(surface.take_events().is_empty());
+        }
+
+        // A non-focusable native view that only handles presses stays a plain control.
+        assert!(crate::keyboard::focus_control(&surface, &plain_native));
+        assert!(!crate::keyboard::focused_is_hosted(&surface, ROOT_ID));
+        assert_eq!(
+            crate::keyboard::focused_control(&surface).as_ref(),
+            Some(&plain_native)
+        );
+        let focus = super::key_focus(&surface, ROOT_ID);
+        assert!(!focus.editing);
+        assert!(focus.control);
+        assert!(!focus.covered);
+        let _ = surface.take_events();
+        assert!(super::key(&surface, &key_down(0x4B, false)));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(1.0)),
+            )]
+        );
+    }
+
+    #[test]
+    fn typed_binding_receives_focus() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, ModalAnimation, ModalConfig, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                DestroyWindow, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW, WM_CHAR,
+            },
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let hwnd = app.hwnd();
+
+        let button = mount_view(surface, 2, ViewKind::View, None, true);
+        let web = mount_view(surface, 3, ViewKind::WebView, None, false);
+        let a = Keystroke::parse("a", Os::Windows).unwrap();
+        super::set(
+            surface,
+            Arc::new(Keymap::new(vec![]).with_typed(vec![KeyBinding::new(
+                7,
+                a,
+                When::NotEditing,
+                false,
+            )])),
+        );
+        let typed_a = key_down(0x41, true);
+        let char_queued = |remove| {
+            let mut msg = MSG::default();
+            let flags = if remove { PM_REMOVE } else { PM_NOREMOVE };
+            // SAFETY: inspecting this thread's queue for our own test window.
+            unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, flags).as_bool() }
+        };
+        let post_a = || {
+            // SAFETY: posting WM_CHAR to our own test window on this thread.
+            unsafe {
+                PostMessageW(Some(hwnd), WM_CHAR, WPARAM(usize::from(b'a')), LPARAM(1)).unwrap();
+            }
+        };
+
+        // Plain focused control: typed binding fires and consumes WM_CHAR.
+        assert!(crate::keyboard::focus_control(surface, &button));
+        let _ = surface.take_events();
+        post_a();
+        assert!(super::key(surface, &typed_a));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(7, "a"),
+            )]
+        );
+        assert!(!char_queued(false));
+
+        // Hosted native view: editing == true suppresses typed bindings and keeps WM_CHAR.
+        assert!(crate::keyboard::focus_control(surface, &web));
+        let _ = surface.take_events();
+        post_a();
+        assert!(!super::key(surface, &typed_a));
+        assert!(surface.take_events().is_empty());
+        assert!(char_queued(true));
+
+        // Covered control behind a modal: key_focus exposes covered == true.
+        let modal = crate::view::NshView::new(4, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+        crate::navigation::modal_config(
+            surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(surface, &modal);
+        assert!(crate::keyboard::focus_control(surface, &button));
+        let covered_focus = super::key_focus(surface, ROOT_ID);
+        assert!(!covered_focus.editing);
+        assert!(!covered_focus.control);
+        assert!(covered_focus.covered);
+
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    struct TestWindow {
+        app: std::rc::Rc<crate::app::AppView>,
+    }
+
+    impl TestWindow {
+        fn new() -> Self {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            app.surface().root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
+            app.surface().record_events();
+            Self { app }
+        }
+
+        fn surface(&self) -> &std::rc::Rc<crate::surface::Surface> {
+            self.app.surface()
+        }
+
+        fn hwnd(&self) -> windows::Win32::Foundation::HWND {
+            self.app.hwnd()
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+            // SAFETY: destroys the hidden test app host window on this thread.
+            let _ = unsafe { DestroyWindow(self.app.hwnd()) };
+        }
+    }
+
+    fn post_chars(hwnd: windows::Win32::Foundation::HWND, kind: u32, units: &[u16]) {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::PostMessageW,
+        };
+
+        for &unit in units {
+            // SAFETY: posting a test character message to our own window on
+            // this thread.
+            unsafe {
+                PostMessageW(Some(hwnd), kind, WPARAM(usize::from(unit)), LPARAM(1)).unwrap();
+            }
+        }
+    }
+
+    fn drain_chars(hwnd: windows::Win32::Foundation::HWND, kind: u32) -> Vec<u16> {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+
+        let mut units = Vec::new();
+        let mut msg = MSG::default();
+        // SAFETY: draining test character messages for our own window on this
+        // thread into a local out value.
+        while unsafe { PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE) }.as_bool() {
+            units.push(msg.wParam.0 as u16);
+        }
+        units
+    }
+
+    #[test]
+    fn drop_char_removes_surrogate_pair_and_keeps_following_chars() {
+        use nsh_core::ROOT_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        for kind in [WM_CHAR, WM_SYSCHAR] {
+            // U+1F600 (0xD83D, 0xDE00) followed by an unrelated 'z'.
+            post_chars(win.hwnd(), kind, &[0xD83D, 0xDE00, u16::from(b'z')]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert_eq!(drain_chars(win.hwnd(), kind), vec![u16::from(b'z')]);
+
+            // Two boundary surrogate pairs: only the first pair is removed.
+            post_chars(win.hwnd(), kind, &[0xD800, 0xDC00, 0xDBFF, 0xDFFF]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert_eq!(drain_chars(win.hwnd(), kind), vec![0xDBFF, 0xDFFF]);
+
+            // Surrogate pair with nothing after it.
+            post_chars(win.hwnd(), kind, &[0xDBFF, 0xDFFF]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert!(drain_chars(win.hwnd(), kind).is_empty());
+        }
+    }
+
+    #[test]
+    fn drop_char_keeps_non_low_surrogate_after_high_surrogate() {
+        use nsh_core::ROOT_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        for kind in [WM_CHAR, WM_SYSCHAR] {
+            for trailing in [u16::from(b'x'), 0xDBFF, 0xE000] {
+                post_chars(win.hwnd(), kind, &[0xD83D, trailing]);
+                super::drop_char(win.surface(), ROOT_ID);
+                assert_eq!(drain_chars(win.hwnd(), kind), vec![trailing]);
+            }
+
+            // Lone high surrogate at the end of the queue.
+            post_chars(win.hwnd(), kind, &[0xD83D]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert!(drain_chars(win.hwnd(), kind).is_empty());
+        }
+    }
+
+    #[test]
+    fn drop_char_removes_only_first_bmp_char() {
+        use nsh_core::ROOT_ID;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        for kind in [WM_CHAR, WM_SYSCHAR] {
+            post_chars(win.hwnd(), kind, &[u16::from(b'a'), u16::from(b'b')]);
+            super::drop_char(win.surface(), ROOT_ID);
+            assert_eq!(drain_chars(win.hwnd(), kind), vec![u16::from(b'b')]);
+
+            // Non-high-surrogate boundaries followed by a low surrogate must
+            // still remove only the first message.
+            for (first, second) in [(0xD7FF, 0xDC00), (0xDC00, 0xDFFF)] {
+                post_chars(win.hwnd(), kind, &[first, second]);
+                super::drop_char(win.surface(), ROOT_ID);
+                assert_eq!(drain_chars(win.hwnd(), kind), vec![second]);
+            }
+        }
+    }
+
+    #[test]
+    fn drop_char_consumed_shortcut_removes_surrogate_pair() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_SYSCHAR};
+
+        let win = TestWindow::new();
+        let k = Keystroke::parse("k", Os::Windows).unwrap();
+        let alt_k = Keystroke::parse("alt+k", Os::Windows).unwrap();
+        super::set(
+            win.surface(),
+            Arc::new(Keymap::new(vec![
+                KeyBinding::new(11, k, When::NotEditing, false),
+                KeyBinding::new(12, alt_k, When::NotEditing, false),
+            ])),
+        );
+
+        // Consuming `k` drops both halves of its queued WM_CHAR surrogate pair.
+        post_chars(win.hwnd(), WM_CHAR, &[0xD83D, 0xDE00]);
+        assert!(super::key(win.surface(), &key_down(0x4B, true)));
+        assert_eq!(
+            win.surface().take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(11.0)),
+            )]
+        );
+        assert!(drain_chars(win.hwnd(), WM_CHAR).is_empty());
+
+        // Subsequent unrelated WM_CHAR stays queued after the pair is dropped.
+        post_chars(win.hwnd(), WM_CHAR, &[0xD83D, 0xDE00, u16::from(b'z')]);
+        assert!(super::key(win.surface(), &key_down(0x4B, true)));
+        let _ = win.surface().take_events();
+        assert_eq!(drain_chars(win.hwnd(), WM_CHAR), vec![u16::from(b'z')]);
+
+        // Consuming `alt+k` drops both halves of its queued WM_SYSCHAR surrogate pair.
+        let mut alt_k_down = key_down(0x4B, true);
+        alt_k_down.modifiers.alt = true;
+        alt_k_down.sys = true;
+        post_chars(win.hwnd(), WM_SYSCHAR, &[0xD83D, 0xDE00]);
+        assert!(super::key(win.surface(), &alt_k_down));
+        assert_eq!(
+            win.surface().take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(12.0)),
+            )]
+        );
+        assert!(drain_chars(win.hwnd(), WM_SYSCHAR).is_empty());
     }
 }

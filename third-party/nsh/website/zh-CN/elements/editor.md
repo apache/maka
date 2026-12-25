@@ -51,6 +51,8 @@ fn code() -> impl IntoElement {
 
 编辑器填满应用给它的盒子（`flex-1`、一个高度），在其中滚动文本：纵向总是可以滚动；行比盒子长时可以横向滚动；开启 `softWrap` 后长行在编辑器的宽度处换行，不再横向滚动。代码和拉丁文字在空格处换行，`->` 这样的运算符和路径不会被拆开；中日韩文字按 Unicode 的断行规则换行，与其他文本一致：可以在字与字之间换行，`，`、`）` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
 
+特别长的行（例如压缩后的代码文件只有一行）打开和编辑时与普通行一样快。不开启 `softWrap` 时，这样的行显示前 10,000 个字符，后面跟一个 `⋯`；开启 `softWrap` 后显示整行。文本本身始终完整：选择、复制、查找、编辑和保存都包含行尾，位于行尾的光标或匹配显示在 `⋯` 处。超过 20,000 个字符的行不使用内置语法高亮。
+
 <a id="the-text"></a>
 
 ## 文本
@@ -439,6 +441,50 @@ const folded = new Map<string, EditorFoldRange[]>();
 <Button onPress={() => editor.foldLevel(2)}><Text>折叠方法</Text></Button>
 ```
 
+在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。调用 `revealLineAtTop(line)` 可恢复顶部行。
+
+<a id="line-numbers"></a>
+
+## 行号
+
+`lineNumbers={false}` 隐藏行号。
+
+传入函数可以自定义每一行显示的文字，适合保留原文件行号的代码片段，或者相对行号。函数的参数是从 0 开始的行，与 `onLineNumberPress` 报告的一致，返回值就是要显示的文字：
+
+```tsx tabs
+const caret = signal(0);
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
+
+<Editor
+  value={source()}
+  lineNumbers={relative(caret())}
+  onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
+/>
+```
+
+```rust tabs
+// `caret` 变化时会再次运行。
+let caret = signal(0u32);
+let relative = EditorLineNumbers::from_fn(move |line| match caret.get() {
+    at if at == line => (line + 1).to_string(),
+    at => at.abs_diff(line).to_string(),
+});
+
+editor()
+    .value(move || Some(source.get()))
+    .line_numbers(relative)
+    .on_selection_change(move |all: &Vec<EditorSelection>| {
+        caret.set(all.last().map_or(0, |s| s.head.line));
+    })
+```
+
+- **更新**：在 TSX 中，要显示不同的文字，就传入另一个函数。像 `relative(caret())` 这样，在设置属性的地方读取 signal；在函数内部读取的 signal 变化时，函数不会再次运行。Rust 函数读取的 signal 变化时会自动再次运行，但不能在函数里写入 signal。
+- **调用**：编辑器只为视口内和附近的行、第一行和最后一行调用函数。文本再长，也不会逐行调用。
+- **宽度**：行号栏能容纳显示过的最宽的文字，至少两位数字宽，按编辑器的字体计算。更宽的文字滚动到视口内时，行号栏会变宽；滚出视口后宽度不变。只有文字、函数或行数变化时才会变窄。
+- **首次显示**：Rust 函数的文字从第一帧就有。TSX 函数的文字在编辑器刚显示后才到，行号栏这时可能变宽一次，正文随之右移。
+- **出错**：TSX 函数在某一行抛出错误时，该行不显示文字，错误会写入日志。
+- **自动换行**：一行自动换行成多行显示时，只有第一行有文字。
+
 <a id="breakpoints-and-context-menus"></a>
 
 ## 断点和上下文菜单
@@ -479,10 +525,11 @@ const breakpoints = signal<number[]>([]);
 设置 `completion` 后，编辑器向应用请求建议，并把它们显示为正在输入的单词下方的列表（靠近窗口底部时显示在上方）：
 
 - 在单词末尾输入字母、数字或 `_` 时，以 `onCompletionRequest(event)` 请求，触发方式为 `"typing"`：`event` 包含它的 `id`、光标的 `offset` 和 `position`、`query`（目前输入的单词）以及查询开始处的偏移 `queryStart`。`completionTriggerCharacters` 中的每一项（`["."]`、`["::", "<"]`）在输入后以空查询请求，触发方式为 `"character"`（并带有 `character`）；`showCompletions()` 或 `run("showCompletions")` 在光标处请求，触发方式为 `"invoked"`。
-- 应用以 `presentCompletions(event.id, items)` 回应。每一项是语言服务器 `CompletionItem` 的形状：`label`，以及可选的 `kind`（`"function"`、`"variable"`、`"class"`……）、`detail`、`documentation`、`insertText`、`filterText`、`sortText` 和 `range`。显示的是对最新请求的回应；更早的回应，或光标已离开的单词的回应，会被搁置。
+- 应用以 `presentCompletions(event.id, items)` 回应。每一项是语言服务器 `CompletionItem` 的形状：`label`，以及可选的 `kind`（`"function"`、`"variable"`、`"class"`……）、`detail`、`documentation`、`insertText`、`filterText`、`sortText`、`range` 和 `additionalTextEdits`。显示的是对最新请求的回应；更早的回应，或光标已离开的单词的回应，会被搁置。
 - 继续输入时列表就地过滤：查询按顺序、不区分大小写地匹配每一项的 `filterText`（否则是它的标签），以查询开头的项在前，其次是最紧凑的匹配，再按 `sortText` 排序。匹配的字母会突出显示。传入 `incomplete: true`（`presentCompletions(id, items, true)`）时，编辑器随着继续输入再次请求。
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
-- 接受时，用该项的 `insertText`（否则是它的标签）替换它的 `range`（否则是查询），作为撤销一次撤回的一步，在光标处以及前面文本相同的其他每个光标处进行，并报告 `onCompletionAccept({ item })`。
+- 接受时，用该项的 `insertText`（默认用标签）替换 `range`（默认为查询范围）。编辑器也会替换其他光标前相同的文本，然后报告 `onCompletionAccept({ item })`。
+- 要在补全时一并导入符号，可在补全项的 `additionalTextEdits` 中传入一组与 `edit` 相同的 `{ range, text }`。坐标以发出请求时的文档为准。即使有多个光标，额外编辑也只执行一次。撤销一次即可恢复原文和选区。所有范围都须有效、互不重叠且起点不同。否则编辑器会关闭列表，保留原文，也不会触发 `onCompletionAccept`。继续输入时，列表会就地过滤。编辑器会随输入调整额外编辑的位置。如果输入改动了额外编辑要替换的内容，编辑器会取消整个补全操作。
 - 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
@@ -515,6 +562,7 @@ let editor!: EditorRef;
 - `onHoverEnd()`：鼠标离开了单词或编辑器，或者它下面的文本改变或滚动了。
 - `onTextPress(event)`：一个字符被点击，在编辑器放好光标之后：`{ position, offset, range, pagePosition, modifiers, clicks }`。
 - `caretBounds()` 和 `rangeBounds(range)`：光标和一个范围的位置 `{ bounds, pageBounds }`（在编辑器中和在根视图中）：应用的弹出层在那里打开。
+- `offsetAt(point)`：文本中最接近 `point` 的字符偏移（根视图坐标，同 `onTextPress` 的 `pagePosition`）：不点击也能放好光标——离该点最近的字符边界，文本左侧的空白取所在行行首，行末之后取行尾。它跟随编辑器周围的滚动与移动；编辑器布局之前为 `null`。
 
 ```tsx
 const hover = signal<EditorHoverEvent | null>(null);
@@ -574,6 +622,16 @@ let editor!: EditorRef;
 ## 尺寸与滚动
 
 设置 `minRows` 和 / 或 `maxRows` 时，编辑器随文本增高：它和文本的行一样高，至少 `minRows` 行，到 `maxRows` 行起文本滚动，就像消息输入框或笔记本的单元格。否则由应用决定它的尺寸，`scrollBeyondLastLine` 让文本滚动到最后一行之后：最多一屏（`true`，默认）、完全不（`false`）或若干行。光标移动时，它上下各保留 `cursorSurroundingLines` 行在视野内。拖动选择越过编辑器的边缘时会继续滚动，指针越远滚得越快。
+
+`revealLineAtTop(line)` 将指定行（从 0 开始）放在顶部。若该行被折叠隐藏，则显示折叠的首行。滚动位置受内容范围限制。布局调整期间，该行会保持在顶部，直到文本改变，或读者或应用滚动编辑器。
+
+```tsx
+function openFile(file: { text: string; folds?: EditorFoldRange[]; line?: number }) {
+  value.set(file.text);
+  editor.setFolds(file.folds ?? []);
+  editor.revealLineAtTop(file.line ?? 0);
+}
+```
 
 编辑器放在圆角容器里，或上面浮着栏时，`scrollbarInset` 让滚动条与编辑器各边保持这段距离，和[滚动视图](./scroll.md)的一样；文本仍从下面滚过。竖向滚动条和概览标尺按它的上、下、右边让开，横向滚动条（未开 `softWrap` 时）按它的左、右、下边让开。
 
@@ -638,9 +696,11 @@ const scrolled = signal(false);
 | `folds()` | `Promise<EditorFoldRange[]>`：已折叠的范围，包括嵌套的。 |
 | `setFolds(folds)` | 恰好折叠 `folds`。 |
 | `scrollToLine(line)` | 把第 `line` 行滚动到视野中，并展开隐藏它的折叠。 |
+| `revealLineAtTop(line)` | 把第 `line` 行滚动到顶部。 |
 | `canUndo()`、`canRedo()` | `Promise<boolean>`：是否有可以撤销或重做的编辑。 |
 | `caretBounds()` | `Promise<EditorBounds \| null>`：主光标的框 `{ bounds, pageBounds }`，在编辑器中（已计入它的滚动）和在根视图中；编辑器布局之前为 `null`。 |
 | `rangeBounds(range)` | `Promise<EditorBounds[]>`：`range` 的框，它覆盖的每一行一个。 |
+| `offsetAt(point)` | `Promise<number \| null>`：文本中最接近 `point`（根视图坐标，同 `onTextPress` 的 `pagePosition`）的 UTF-16 偏移：离该点最近的字符边界，文本左侧的空白取所在行行首，行末之后取行尾；编辑器布局之前为 `null`。 |
 | `scrollOffset()`、`setScrollOffset(offset)` | `Promise<Point>`：文本滚动了多远；把它滚动到 `{ x, y }`。 |
 | `visibleRange()` | `Promise<EditorRange>`：视口显示的文本，从第一行的开头到最后一行的结尾。 |
 | `selectedText()` | `Promise<string>`：主选区的文本。 |
@@ -776,7 +836,7 @@ let editor!: EditorRef;
 | `placeholder` | `.placeholder(..)` | `string` | | 文本为空时显示。 |
 | `readOnly` | `.read_only(..)` | `boolean` | `false` | 文本可以选择和复制，不能修改。 |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | 出现时获得焦点。 |
-| `lineNumbers` | `.line_numbers(..)` | `boolean` | `true` | 行号栏中的行号。 |
+| `lineNumbers` | `.line_numbers(..)` | `boolean \| ((line: number) => string)` | `true` | 行号栏中的行号。传入函数时，由它返回每一行的文字，行从 0 开始（[行号](#line-numbers)）。 |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | 长行在编辑器的宽度处换行。 |
 | `tabSize` | `.tab_size(..)` | `number` | 语言的设置 | 一个制表符和一级缩进的列数。 |
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | 语言的设置 | 用制表符缩进。 |

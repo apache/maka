@@ -175,6 +175,13 @@ export function createSessionGoal(
             }
           : null;
       }),
+    edit: (expected, objective) =>
+      change(async () => ({
+        kind: 'edit',
+        goalId: expected.id,
+        revision: expected.revision,
+        objective,
+      })),
     change: (action, budget) =>
       change(async () => {
         const current = view()?.current;

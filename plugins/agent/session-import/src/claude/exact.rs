@@ -69,8 +69,13 @@ pub async fn read(
             && index.keep_id(row.get("uuid").and_then(Value::as_str), raw.number)
         {
             let role = row.get("type").and_then(Value::as_str).unwrap_or("");
-            let id = content::source_id(row.get("uuid"))?;
-            if let Some(message) = row.get("message").filter(|message| message.is_object()) {
+            // Skip auxiliary non-conversation records (e.g. `api-request-blob`,
+            // `progress`, `queue-operation`) that may embed a `message` object;
+            // their raw bytes are still preserved in `ExactRecord`.
+            if matches!(role, "assistant" | "user" | "system")
+                && let Some(message) = row.get("message").filter(|message| message.is_object())
+            {
+                let id = content::source_id(row.get("uuid"))?;
                 let content = message
                     .get("content")
                     .ok_or(Error::Invalid("Claude message content is absent"))?;
@@ -91,11 +96,13 @@ pub async fn read(
                     match role {
                         "assistant" => {
                             let part = if let Some(value) = block.as_str() {
-                                content::text(value, false, content::options(message))
+                                Some(content::text(value, false, content::options(message)))
                             } else {
                                 content::assistant(block, &mut calls, "claude-code")?
                             };
-                            parts.push((HistoricalRole::Assistant, part));
+                            if let Some(part) = part {
+                                parts.push((HistoricalRole::Assistant, part));
+                            }
                         }
                         "user" | "system" => {
                             if block.get("type").and_then(Value::as_str) == Some("tool_result") {
@@ -147,9 +154,7 @@ pub async fn read(
                                 parts.push((role, part));
                             }
                         }
-                        _ => {
-                            return Err(Error::Unsupported(format!("Claude message role {role}")));
-                        }
+                        _ => unreachable!("role filtered above"),
                     }
                 }
                 let mut evidence = content::metadata(row);

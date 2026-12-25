@@ -17,13 +17,23 @@
  * under the License.
  */
 
-import { createText, UiError, errorText, type UiText, message as uiMessage } from './text';
+import {
+  createText,
+  UiError,
+  errorText,
+  renderText,
+  type UiText,
+  message as uiMessage,
+} from './text';
 import { tr } from './locale';
 import { createPendingRecovery } from './pendingRecovery';
-import { cleanup, signal } from 'nsh';
+import { cleanup, platform, signal } from 'nsh';
 import { findUpload, recoverUpload, watchUploads, type ScopedHost } from './host';
 import type { ClientDraftAttachment } from '../../../../packages/plugin-sdk/src/index.js';
-import type { ComposerSendBlock } from '../../../../packages/plugin-sdk/src/composer-view.js';
+import type {
+  ComposerSendBlock,
+  ComposerUploadRow,
+} from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 export type DraftAttachment = ClientDraftAttachment;
 type AttachmentStatus = {
@@ -38,8 +48,16 @@ export type UploadRow = {
   name: string;
   kind: 'reading' | 'uploading' | 'failed' | 'unknown';
   error?: UiText;
+  permissionDenied?: boolean;
   original?: any;
 };
+export const projectUploadRow = (row: UploadRow): ComposerUploadRow => ({
+  id: row.id,
+  name: row.name,
+  kind: row.kind,
+  ...(row.error === undefined ? {} : { error: renderText(row.error) }),
+  ...(row.permissionDenied ? { permissionDenied: true } : {}),
+});
 export type AttachmentEdit = { attachments: DraftAttachment[]; settledUploads: string[] };
 type UploadSubscription = { next(): Promise<any[] | null>; close(): void };
 type UploadIntake = { next(): Promise<unknown>; close(): void };
@@ -80,6 +98,7 @@ export function createAttachmentDraft(options: {
   let subscription: UploadSubscription | null = null;
   const intakes = signal<Set<UploadIntake>>(new Set());
   let reading = false;
+  let pickingDialog = false;
   const watchFailed = signal(false);
   const owns = (target: { owner: string }) => alive && target.owner === options.sessionId;
   const returned = (original: any) =>
@@ -236,7 +255,12 @@ export function createAttachmentDraft(options: {
         selecting.set(
           selecting().map((item) =>
             item.id === target.id
-              ? { ...item, kind: 'unknown', error: errorText(reason, 'Could not attach the file.') }
+              ? {
+                  ...item,
+                  kind: 'unknown',
+                  error: errorText(reason, 'Could not attach the file.'),
+                  permissionDenied: false,
+                }
               : item,
           ),
         );
@@ -261,7 +285,11 @@ export function createAttachmentDraft(options: {
         id: update.operationId,
         name: update.name,
         kind: update.kind === 'failed' || update.kind === 'complete' ? 'unknown' : update.kind,
-        error: update.error,
+        error:
+          update.error === undefined
+            ? undefined
+            : errorText(update.error, 'Could not attach the file.'),
+        permissionDenied: update.error === 'selected_file_permission_denied',
       },
     ]);
     if (update.kind === 'failed' || update.kind === 'complete')
@@ -309,6 +337,48 @@ export function createAttachmentDraft(options: {
       }
     },
   });
+  const observeIntake = (intake: UploadIntake, onText?: (text: string) => void) => {
+    if (!alive) {
+      intake.close();
+      return;
+    }
+    if (!watchFailed()) error.set('');
+    notice.set('');
+    intakes.set(new Set([...intakes(), intake]));
+    void (async () => {
+      try {
+        while (alive && intakes().has(intake)) {
+          const value = await intake.next();
+          if (!alive || !intakes().has(intake) || value === null) break;
+          if (
+            value &&
+            typeof value === 'object' &&
+            'kind' in value &&
+            value.kind === 'text' &&
+            'text' in value &&
+            typeof value.text === 'string'
+          )
+            onText?.(value.text);
+          else if (
+            value &&
+            typeof value === 'object' &&
+            'kind' in value &&
+            value.kind === 'notice' &&
+            'error' in value &&
+            typeof value.error === 'string'
+          )
+            notice.set(errorText(value.error, 'Could not attach the file.'));
+          else status(value, false);
+        }
+      } catch (reason) {
+        if (alive) notice.set(errorText(reason, 'Could not attach the file.'));
+      } finally {
+        const observing = new Set(intakes());
+        if (observing.delete(intake)) intakes.set(observing);
+        intake.close();
+      }
+    })();
+  };
   return {
     sessionId: options.sessionId,
     client: options.client,
@@ -329,53 +399,48 @@ export function createAttachmentDraft(options: {
     clearNotice() {
       if (alive) notice.set('');
     },
-    observeIntake(intake: UploadIntake, onText?: (text: string) => void) {
-      if (!alive) {
-        intake.close();
+    observeIntake,
+    remove,
+    open(target: { owner: string; value: boolean }) {
+      if (!owns(target)) return;
+      if (!target.value) {
+        picker.set(false);
+        options.focus();
         return;
       }
-      if (!watchFailed()) error.set('');
+      if (
+        platform.os === 'web' ||
+        platform.idiom === 'terminal' ||
+        typeof options.client.pickAttachments !== 'function'
+      ) {
+        picker.set(true);
+        return;
+      }
+      if (pickingDialog) return;
+      pickingDialog = true;
       notice.set('');
-      intakes.set(new Set([...intakes(), intake]));
       void (async () => {
         try {
-          while (alive && intakes().has(intake)) {
-            const value = await intake.next();
-            if (!alive || !intakes().has(intake) || value === null) break;
-            if (
-              value &&
-              typeof value === 'object' &&
-              'kind' in value &&
-              value.kind === 'text' &&
-              'text' in value &&
-              typeof value.text === 'string'
-            )
-              onText?.(value.text);
-            else if (
-              value &&
-              typeof value === 'object' &&
-              'kind' in value &&
-              value.kind === 'notice' &&
-              'error' in value &&
-              typeof value.error === 'string'
-            )
-              notice.set(errorText(value.error, 'Could not attach the file.'));
-            else status(value, false);
+          const picked = await options.client.pickAttachments();
+          if (!alive) {
+            if (picked.kind === 'intake') picked.intake.close();
+            return;
+          }
+          if (picked.kind === 'intake') {
+            picker.set(false);
+            observeIntake(picked.intake);
+            options.focus();
+          } else if (picked.kind === 'unsupported') {
+            picker.set(true);
+          } else {
+            options.focus();
           }
         } catch (reason) {
           if (alive) notice.set(errorText(reason, 'Could not attach the file.'));
         } finally {
-          const observing = new Set(intakes());
-          if (observing.delete(intake)) intakes.set(observing);
-          intake.close();
+          pickingDialog = false;
         }
       })();
-    },
-    remove,
-    open(target: { owner: string; value: boolean }) {
-      if (!owns(target)) return;
-      picker.set(target.value);
-      if (!target.value) options.focus();
     },
     restore(attachments: DraftAttachment[]) {
       if (alive) files.set(attachments);

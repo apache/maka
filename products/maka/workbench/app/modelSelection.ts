@@ -48,6 +48,12 @@ export const routeKey = (backend: ModelBackend): string =>
 export const sameRoute = (left: BackendIdentity, right: BackendIdentity): boolean =>
   left === null || right === null ? left === right : routeKey(left) === routeKey(right);
 
+export {
+  groupModelChoices,
+  sourceGroupKey,
+  type ModelSourceGroup,
+} from './modelGroupingCore';
+
 export const availableSpeeds = (choice: ModelChoice | null) =>
   choice?.serviceTiers?.filter((tier) => tier.id !== 'default') ?? [];
 
@@ -137,7 +143,9 @@ export function withThinkingLevel(backend: ModelBackend, level: string | null): 
 export function modelCaption(backend: BackendIdentity, details: ModelDetails): string {
   if (backend === null) return tr('Choose a model');
   if (details.kind === 'ready' && selectionForChoice(backend, details.choice))
-    return `${details.choice.label} · ${details.choice.sourceName}`;
+    return details.choice.hostName
+      ? `${details.choice.label} · ${details.choice.hostName} · ${details.choice.sourceName}`
+      : `${details.choice.label} · ${details.choice.sourceName}`;
   if (details.kind === 'loading' && details.label) return details.label;
   return details.kind === 'unavailable'
     ? tr('{model} · Unavailable', { model: backendName(backend) })

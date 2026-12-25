@@ -79,7 +79,10 @@ impl Object for Target {
 impl Target {
     fn remove(&mut self, kind: &str, callback: Raw, capture: bool) {
         if let Some(i) = self.listeners.iter().position(|l| {
-            l.kind == kind && l.capture == capture && js::same(l.callback.raw(), callback)
+            l.kind == kind
+                && l.capture == capture
+                && !l.callback.is_undefined()
+                && js::same(l.callback.raw(), callback)
         }) {
             let l = self.listeners.remove(i);
             l.removed.set(true);
@@ -403,9 +406,17 @@ native!(
 
 native!(
     fn remove_event_listener(cx, this, args) {
+        drop(target(cx, this)?);
         let kind = js::to_string(cx, args.get(0))?;
+        let callback = args.get(1);
+        if !js::is_nullish(callback) && !js::is_object(callback) {
+            return Err(js::type_error(cx, "the listener is not an object"));
+        }
         let capture = capture_option(cx, args.get(2))?;
-        target(cx, this)?.remove(&kind, args.get(1), capture);
+        if js::is_nullish(callback) {
+            return Ok(V::undefined());
+        }
+        target(cx, this)?.remove(&kind, callback, capture);
         Ok(V::undefined())
     }
 );

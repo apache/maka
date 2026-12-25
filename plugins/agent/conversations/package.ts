@@ -19,6 +19,7 @@
 
 import { contracts } from '../../../packages/plugin-sdk/src/index.js';
 import { one, localizePackage, localizedTitle } from '../../shared/package.js';
+import { managementCommands } from './managementCommands.js';
 import { navigationTriggers } from './navigationTriggers.js';
 
 const target = {
@@ -153,6 +154,7 @@ export default localizePackage({
           order: 50,
           trigger: 'settings',
         },
+        ...managementCommands,
         files: {
           kind: 'command',
           title: localizedTitle('Files'),
@@ -176,6 +178,14 @@ export default localizePackage({
           description: localizedTitle('Summarize context for the next request'),
           order: 70,
           trigger: 'compact',
+          takesArgument: true,
+        },
+        copy: {
+          kind: 'command',
+          title: localizedTitle('Copy reply'),
+          description: localizedTitle('Copy the latest reply or use /copy N to count back'),
+          order: 75,
+          trigger: 'copy',
           takesArgument: true,
         },
         latest: {

@@ -26,7 +26,6 @@ mod clipboard;
 mod composer_input;
 pub mod desktop_permissions;
 pub mod host;
-mod live_image;
 mod locales;
 pub mod reload;
 
@@ -386,6 +385,16 @@ mod tests {
         )
     }
 
+    fn select_export_action(app: &mut nsh_testing::Headless, action: &str) {
+        app.wait_for("role:menuitem[Export]").unwrap();
+        app.press("role:menuitem[Export]").unwrap();
+        let item = format!("role:menuitem[{action}]");
+        app.wait_for(&item).unwrap();
+        app.press(&item).unwrap();
+        app.wait_for_gone("role:menuitem", std::time::Duration::from_secs(3))
+            .unwrap();
+    }
+
     #[test]
     fn context_menu_export_submenu_completes_after_popup_unmount_across_chat_room_and_bot() {
         let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
@@ -397,10 +406,7 @@ mod tests {
         // Standard MessageRow: right-click submenu triggers async readOriginal + exportMessageText
         // even after ContextMenu immediately unmounts on MenuItem select.
         app.right_click("text:/Alpha beta gamma/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Export as Markdown]").unwrap();
-        app.press("role:menuitem[Export as Markdown]").unwrap();
+        select_export_action(&mut app, "Export as Markdown");
         app.wait_for(
             "text:export-state:text:md:assistant|toast:info:Exported Markdown to /tmp/out.md",
         )
@@ -408,10 +414,7 @@ mod tests {
 
         // RoomMessageRow (context-menu only entrypoint): copy as image completes after popup closes.
         app.right_click("text:/Room one two three/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Copy as image]").unwrap();
-        app.press("role:menuitem[Copy as image]").unwrap();
+        select_export_action(&mut app, "Copy as image");
         app.wait_for(
             "text:export-state:image:copy:room:truncated=false|toast:info:Copied message as image.",
         )
@@ -419,20 +422,14 @@ mod tests {
 
         // BotReply: truncated copy & save image exports both surface warning toasts.
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Copy as image]").unwrap();
-        app.press("role:menuitem[Copy as image]").unwrap();
+        select_export_action(&mut app, "Copy as image");
         app.wait_for(
             "text:export-state:image:copy:bot:truncated=true|toast:warning:Copied image, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
         .unwrap();
 
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Save as image]").unwrap();
-        app.press("role:menuitem[Save as image]").unwrap();
+        select_export_action(&mut app, "Save as image");
         app.wait_for(
             "text:export-state:image:save:bot:truncated=true|toast:warning:Saved image to /tmp/out.png, but content was truncated because the message is too long. Export as Markdown for the full content.",
         )
@@ -734,10 +731,7 @@ mod tests {
 
         // Enter multi-select from the 2nd message (userRow), then check the 1st (assistantRow).
         app.right_click("text:/User first second/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
 
         app.wait_for("text:1 message selected").unwrap();
         app.wait_for("role:button[Export as Markdown]").unwrap();
@@ -777,10 +771,7 @@ mod tests {
         // Enter multi-select from Room agent message and trigger a cancelled save dialog:
         // selection mode and selection count must stay preserved.
         app.right_click("text:/mercury venus earth/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
 
         app.press("role:button[Export as plain text]").unwrap();
@@ -803,10 +794,7 @@ mod tests {
 
         // BotReply entrypoint enters multi-select and Cancel exits cleanly.
         app.right_click("text:/Bot apple banana/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Cancel]").unwrap();
         assert!(
@@ -870,10 +858,9 @@ mod tests {
             "successful batch Copy image must exit multi-select mode"
         );
 
-        // Enter via Export button again and run batch Save image with truncated warning toast.
-        app.press("role:button[Export] >> nth=0").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        // Enter via assistant More -> Export submenu and run batch Save image with truncated warning toast.
+        app.press("role:button[More] >> nth=0").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
         app.press("role:button[Select message] >> nth=3").unwrap();
         app.wait_for("text:2 messages selected").unwrap();
@@ -976,10 +963,7 @@ mod tests {
         // pane so pressing Escape immediately exits multi-select and restores hover Export buttons.
         app.press("role:button[Focus sibling pane]").unwrap();
         app.right_click("text:/User first second/").unwrap();
-        app.wait_for("role:menuitem[Export]").unwrap();
-        app.press("role:menuitem[Export]").unwrap();
-        app.wait_for("role:menuitem[Select messages]").unwrap();
-        app.press("role:menuitem[Select messages]").unwrap();
+        select_export_action(&mut app, "Select messages");
         app.wait_for("text:1 message selected").unwrap();
 
         app.press_key("escape").unwrap();
@@ -1119,6 +1103,11 @@ mod tests {
             Some("https://apache.org/licenses/LICENSE-2.0")
         );
 
+        app.wait_for_gone(
+            "role:menuitem[Copy link]",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
         app.right_click("role:link[Blank Source Link]").unwrap();
         assert!(
             !app.screen().matches("role:menuitem[Copy link]").unwrap(),

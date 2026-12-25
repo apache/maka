@@ -33,7 +33,7 @@ const bundle = await build({
     {
       name: 'canvas-boundary',
       setup(build) {
-        build.onResolve({ filter: /^(nsh|nsh\/base|\.\/bodyExport|\.\/replyShare)$/ }, (args) => ({
+        build.onResolve({ filter: /^(nsh|nsh\/base|\.\/bodyExport)$/ }, (args) => ({
           path: args.path,
           namespace: 'fake',
         }));
@@ -44,13 +44,15 @@ const bundle = await build({
               constructor(width, height) { this.width = width; this.height = height; }
               getContext() { return { font: '', measureText: text => ({ width: text.length * 10 }),
                 fillRect() {}, fillText(text, x, y) { globalThis.replyImageDraw.push({ text, y }); } }; }
-              async convertToBlob() { return { size: 1 }; }
+              async convertToBlob({ scale }) {
+                const pixels = n => Math.ceil(Math.fround(n) * Math.fround(scale));
+                return { size: 5 * 1024 * 1024, width: pixels(this.width), height: pixels(this.height) };
+              }
             }`,
             'nsh/base':
               'export const TextView = { parse: text => ({ blocks: JSON.parse(text) }) };',
             './bodyExport':
               "export const projectInlines = nodes => nodes.map(n => n.text).join('');",
-            './replyShare': 'export const withinPreviewBudget = () => true;',
           };
           return { contents: modules[args.path], loader: 'js' };
         });
@@ -97,4 +99,19 @@ test('wrapped alert label reserves every line before its child', async () => {
   const lastLabel = draw.find((op) => op.text === 'ING')!;
   const child = draw.find((op) => op.text === 'Z')!;
   assert.ok(child.y - lastLabel.y >= 24);
+});
+
+test('a long unbroken reply fits one PNG without losing its tail', async () => {
+  const text = 'x'.repeat(40000) + '最後';
+  const { png } = await render([paragraph(text)]);
+  assert.ok(png.height > 8192 && png.height <= 16384);
+  const draw = (globalThis as typeof globalThis & { replyImageDraw: { text: string }[] })
+    .replyImageDraw;
+  assert.equal(draw.map((line) => line.text).join(''), text);
+});
+
+test('medium replies retain extra density within the bitmap budget', async () => {
+  const { png, width, height } = await render([paragraph('x'.repeat(17000))]);
+  assert.ok(png.width > width && png.height > height);
+  assert.ok(png.width * png.height * 4 <= 27 * 1024 * 1024);
 });

@@ -49,10 +49,13 @@ import { compactCopyInset, CompactReplyFooter, LocalMessageCopy } from './Compac
 import { replyDetails, replyMetrics } from './replyDetails';
 import { SkillMessage, userMessagePresentation } from './SkillMessage';
 import { isInvitationOnly } from './RoomInviteCard';
+import { formatGuestAgentName } from './roomMessage';
 import { UserMessageBody } from './UserMessageBody';
+import { useLiveMessageStyle } from './roomMotion';
 import {
-  durations,
-  easeOut,
+  animateDisclosure,
+  dropdownMotionProps,
+  motion,
   chatBodyTextStyle,
   C,
   captionTextStyle,
@@ -65,13 +68,13 @@ import {
   floatingStyle,
   IconButton,
   isTouchIdiom,
+  lineWidth,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
-  sheetStyle,
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
@@ -249,8 +252,12 @@ export function MessageRow({
   conversationTitle,
   multiSelect,
   multiSelectId,
+  isLive,
+  fillingPrefix,
+  testID,
 }: {
   item: () => Row;
+  fillingPrefix?(): boolean;
   compactChat?: boolean;
   /** Drawn in a card beside the conversation, on the sidebar's tone. */
   beside?: boolean;
@@ -283,6 +290,7 @@ export function MessageRow({
     menu?: MessageMenu,
     selection?: MessageSelection,
     exporter?: MessageExporter,
+    trailingIcons?: JSX.Element,
   ): JSX.Element;
   /** What stays under a reply whether or not its actions show. */
   replyNotes?(row: () => Row, marked: () => ReadonlySet<string>): JSX.Element;
@@ -308,6 +316,9 @@ export function MessageRow({
   conversationTitle?: () => string | undefined;
   multiSelect?: MessageMultiSelectHandle;
   multiSelectId?: () => string;
+  /** True only when a message genuinely arrives live after session hydration. */
+  isLive?: () => boolean;
+  testID?: string;
 }) {
   const host = useHost();
   const rowKey = (row: Row) => ownerKey?.() ?? messageKey(row);
@@ -366,6 +377,7 @@ export function MessageRow({
         };
         const setExpanded = (action: MessageRowToggle) => {
           if (!ownsRow(action)) return;
+          animateDisclosure();
           expanded.set(action.value);
         };
         const replyActions = () => isReplyWithActions(row()) && Boolean(row().position);
@@ -409,11 +421,17 @@ export function MessageRow({
                 return tr('From room human', { room: roomName });
               }
               const sender =
-                rawOrigin.author.kind === 'guest_human' || rawOrigin.author.kind === 'guest_agent'
+                rawOrigin.author.kind === 'guest_human'
                   ? rawOrigin.author.displayName
-                  : rawOrigin.author.kind === 'remote'
-                    ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
-                    : sessionTitle(rawOrigin.author.execution.sessionId, senders);
+                  : rawOrigin.author.kind === 'guest_agent'
+                    ? formatGuestAgentName(
+                        rawOrigin.author.displayName,
+                        rawOrigin.author.ownerName,
+                        tr('Guest agent'),
+                      )
+                    : rawOrigin.author.kind === 'remote'
+                      ? remoteLabel(rawOrigin.author.rootId, rawOrigin.author.sessionId)
+                      : sessionTitle(rawOrigin.author.execution.sessionId, senders);
               return tr('From room agent', {
                 room: roomName,
                 sender,
@@ -425,12 +443,14 @@ export function MessageRow({
             if (expanded()) return '';
             const value = row();
             if (value.fragments && value.fragments[0]?.offset !== 0) return '';
-            const start = /\S[\s\S]{0,239}/u.exec(value.text)?.[0];
-            return start
-              ? TextView.plainText(TextView.parse(start, { streaming: true }))
-                  .replace(/\s+/g, ' ')
-                  .trim()
-              : '';
+            const match = /\S[\s\S]{0,239}/u.exec(value.text);
+            const start = match?.[0];
+            if (!start) return '';
+            const truncated = match.index + start.length < value.text.length;
+            const streaming = truncated || value.closedAt === null || Boolean(value.preview);
+            return TextView.plainText(TextView.parse(start, { streaming }))
+              .replace(/\s+/g, ' ')
+              .trim();
           });
           const original = computed<OriginalMessage | null>(() => {
             if (!expanded()) return null;
@@ -580,11 +600,17 @@ export function MessageRow({
         const text = computed(() => row().text);
         const thinking = () => row().field === 'thinking' || row().role === 'thinking';
         const firstLine = computed(() => (thinking() ? /\S[^\r\n]*/.exec(text()) : null));
-        const preview = computed(() =>
-          TextView.plainText(TextView.parse(firstLine()?.[0] ?? '', { streaming: true }))
+        const preview = computed(() => {
+          const line = firstLine();
+          if (!line) return '';
+          const value = row();
+          const streaming =
+            (value.closedAt === null || Boolean(value.preview)) &&
+            line.index + line[0].length >= text().length;
+          return TextView.plainText(TextView.parse(line[0], { streaming }))
             .replace(/\s+/g, ' ')
-            .trim(),
-        );
+            .trim();
+        });
         // A thought still being written passes through a short window under its
         // first line, unless the whole of it is open.
         const streamingThought = () => {
@@ -719,6 +745,7 @@ export function MessageRow({
           <ContextMenu
             offset={4}
             margin={8}
+            {...dropdownMotionProps()}
             popupStyle={floatingStyle()}
             onOpenChange={({ open }) => selection.holdForMenu(open)}
             trigger={trigger}
@@ -755,24 +782,29 @@ export function MessageRow({
             </If>
           </ContextMenu>
         );
+        const enterStyle = useLiveMessageStyle(Boolean(isLive?.()));
         const userTopSpacer = () => user() && !compactChat;
         const message = (
           <View
+            testID={testID}
             class={menu && 'group'}
             // Launcher questions share a line with their hover actions and leave
             // 12 pt before the reply. The full transcript has actions underneath.
-            style={{
-              paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
-              paddingBottom: user()
-                ? compactChat
-                  ? 12
-                  : platform.idiom === 'terminal'
-                    ? 16
-                    : 0
-                : 0,
-              gap: 0,
-              width: '100%',
-            }}
+            style={[
+              {
+                paddingTop: !multiSelect && userTopSpacer() ? 16 : 0,
+                paddingBottom: user()
+                  ? compactChat
+                    ? 12
+                    : platform.idiom === 'terminal'
+                      ? 16
+                      : 0
+                  : 0,
+                gap: 0,
+                width: '100%',
+              },
+              enterStyle,
+            ]}
           >
             <If
               when={user()}
@@ -783,7 +815,7 @@ export function MessageRow({
                     <View
                       class={
                         highlighted && !reduceMotion()
-                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
+                          ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
                           : undefined
                       }
                       style={{
@@ -823,6 +855,7 @@ export function MessageRow({
                               sessionId={sessionId}
                               row={row}
                               sourceId={sourceId()}
+                              fillingPrefix={fillingPrefix}
                               openLink={openLink}
                               userScroll={userScroll}
                               menu={menu ? withMenu : undefined}
@@ -870,16 +903,16 @@ export function MessageRow({
                                 minWidth: 0,
                                 justifyContent: 'flex-start',
                                 alignItems: 'center',
-                                gap: isTouchIdiom() ? 4 : 8,
+                                gap: platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2,
                                 // The first glyph starts where the message does.
                                 marginLeft:
                                   platform.idiom === 'terminal'
                                     ? 0
-                                    : compactChat && replyActions()
-                                      ? compactCopyInset
-                                      : iconActions()
+                                    : replyActions() || iconActions()
+                                      ? isTouchIdiom()
                                         ? -8
-                                        : 0,
+                                        : compactCopyInset
+                                      : 0,
                               }}
                             >
                               <If when={replyActions()}>
@@ -888,6 +921,7 @@ export function MessageRow({
                                   else={
                                     <>
                                       <MessageCopy
+                                        compact
                                         row={row}
                                         ownerKey={() => rowKey(row())}
                                         sessionId={sessionId}
@@ -895,7 +929,7 @@ export function MessageRow({
                                         menu={menu}
                                       />
                                       <If when={showExportButton()}>
-                                        <MessageExportButton exporter={exporter} />
+                                        <MessageExportButton compact exporter={exporter} />
                                       </If>
                                     </>
                                   }
@@ -906,34 +940,67 @@ export function MessageRow({
                                     menu,
                                     selection,
                                     exporter,
+                                    <>
+                                      <If when={hasSources?.() && !compactChat}>
+                                        <IconButton
+                                          compact
+                                          label={tr('Sources')}
+                                          icon="globe"
+                                          onPress={() => openSources?.()}
+                                        />
+                                      </If>
+                                      <If when={iconActions() && !compactChat}>
+                                        <IconButton
+                                          compact
+                                          label={
+                                            sourceMode()
+                                              ? tr('Show formatted message')
+                                              : tr('Show message source')
+                                          }
+                                          icon={sourceMode() ? 'file' : 'code'}
+                                          selected={sourceMode()}
+                                          onPress={toggleSource()}
+                                        />
+                                      </If>
+                                    </>,
                                   )}
                                 </If>
                               </If>
-                              <If when={hasSources?.() && !(compactChat && replyActions())}>
-                                <IconButton
-                                  label={tr('Sources')}
-                                  icon="globe"
-                                  onPress={() => openSources?.()}
-                                />
-                              </If>
-                              <If when={iconActions() && !(compactChat && replyActions())}>
-                                <IconButton
-                                  label={
-                                    sourceMode()
-                                      ? tr('Show formatted message')
-                                      : tr('Show message source')
-                                  }
-                                  icon={sourceMode() ? 'file' : 'markdown'}
-                                  selected={sourceMode()}
-                                  onPress={toggleSource()}
-                                />
+                              <If when={!(replyActions() && finalActions !== undefined)}>
+                                <If when={hasSources?.() && !(compactChat && replyActions())}>
+                                  <IconButton
+                                    compact
+                                    label={tr('Sources')}
+                                    icon="globe"
+                                    onPress={() => openSources?.()}
+                                  />
+                                </If>
+                                <If when={iconActions() && !(compactChat && replyActions())}>
+                                  <IconButton
+                                    compact
+                                    label={
+                                      sourceMode()
+                                        ? tr('Show formatted message')
+                                        : tr('Show message source')
+                                    }
+                                    icon={sourceMode() ? 'file' : 'code'}
+                                    selected={sourceMode()}
+                                    onPress={toggleSource()}
+                                  />
+                                </If>
                               </If>
                               <If when={replyFooterText()}>
                                 <Text
                                   tooltip={textTooltip(() =>
                                     showReplyTimestamp() ? timestampTooltip() : undefined,
                                   )}
-                                  style={{ color: C.muted, ...menuDetailTextStyle, flexShrink: 1 }}
+                                  style={{
+                                    color: C.muted,
+                                    fontSize: fontSizes.caption,
+                                    lineHeight: 16,
+                                    paddingLeft: 2,
+                                    flexShrink: 1,
+                                  }}
                                 >
                                   {replyFooterText()}
                                 </Text>
@@ -1092,67 +1159,111 @@ export function MessageRow({
                     }
                   >
                     <View
-                      class={
-                        highlighted && !reduceMotion()
-                          ? `transition-colors duration-${durations.slow} ease-[cubic-bezier(${easeOut.join(',')})]`
-                          : undefined
-                      }
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
                         width:
-                          userPresentation().kind === 'markdown'
-                            ? isInvitationOnly(row().text)
-                              ? 352
-                              : '78%'
+                          userPresentation().kind === 'markdown' && !isInvitationOnly(row().text)
+                            ? '78%'
                             : undefined,
-                        paddingHorizontal: 16,
-                        paddingVertical: compactChat ? 10 : 16,
-                        gap: 8,
-                        ...(platform.idiom === 'terminal'
-                          ? {
-                              borderRadius: compactChat ? radius(17) : radius(20),
-                              ...raisedShadow(),
-                            }
-                          : sheetStyle(compactChat ? 17 : 20, true)),
-                        backgroundColor: highlighted?.()
-                          ? layered(C.sheet, 'selected')
-                          : beside
-                            ? C.panel
-                            : platform.idiom === 'terminal'
-                              ? C.card
-                              : C.sheet,
+                        alignItems: 'flex-end',
+                        gap: 6,
                       }}
                     >
-                      <MessageQuotes quotes={() => row().quotes ?? []} />
-                      <UserMessageBody
-                        text={() => row().text}
-                        expanded={expanded}
-                        menu={menu ? withMenu : undefined}
-                        onCollapse={selection.clear}
-                      >
-                        <SkillMessage
-                          row={row}
-                          presentation={userPresentation}
-                          sourceId={sourceId()}
-                          sessionId={sessionId}
-                          openSession={openSession}
-                          openLink={openLink}
-                          userScroll={userScroll}
-                          menu={menu ? withMenu : undefined}
-                          selection={selection}
-                        />
-                      </UserMessageBody>
                       <If when={(row().attachments?.length ?? 0) > 0}>
-                        <HistoryAttachments
-                          userScroll={userScroll}
-                          sessionId={sessionId}
-                          through={row().metadataThrough ?? through()}
-                          position={row().position}
-                          attachments={row().attachments!}
-                          preview={previewImage}
-                          openAttachment={openAttachment}
-                        />
+                        <View
+                          class={
+                            highlighted && !reduceMotion()
+                              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                              : undefined
+                          }
+                          style={{
+                            maxWidth: '100%',
+                            ...(row().text.trim().length === 0 &&
+                            (row().quotes?.length ?? 0) === 0 &&
+                            highlighted?.()
+                              ? {
+                                  padding: 4,
+                                  borderRadius: radius(12),
+                                  backgroundColor: layered(C.surface, 'selected'),
+                                }
+                              : {}),
+                          }}
+                        >
+                          <HistoryAttachments
+                            userScroll={userScroll}
+                            sessionId={sessionId}
+                            through={row().metadataThrough ?? through()}
+                            position={row().position}
+                            attachments={row().attachments!}
+                            preview={previewImage}
+                            openAttachment={openAttachment}
+                          />
+                        </View>
+                      </If>
+                      <If
+                        when={
+                          row().text.trim().length > 0 ||
+                          (row().quotes?.length ?? 0) > 0 ||
+                          (row().attachments?.length ?? 0) === 0
+                        }
+                      >
+                        <View
+                          class={
+                            highlighted && !reduceMotion()
+                              ? `transition-colors duration-${motion.release} ease-[cubic-bezier(${motion.easeCurve.join(',')})]`
+                              : undefined
+                          }
+                          style={{
+                            maxWidth: '100%',
+                            width:
+                              userPresentation().kind === 'markdown'
+                                ? isInvitationOnly(row().text)
+                                  ? 352
+                                  : '100%'
+                                : undefined,
+                            paddingHorizontal: 14,
+                            paddingVertical: compactChat ? 7 : 8,
+                            gap: 6,
+                            ...(platform.idiom === 'terminal'
+                              ? {
+                                  borderRadius: compactChat ? radius(12) : radius(14),
+                                }
+                              : {
+                                  borderRadius: radius(12),
+                                  borderWidth: lineWidth(),
+                                  borderColor: C.lineSoft,
+                                  ...raisedShadow(),
+                                }),
+                            backgroundColor: highlighted?.()
+                              ? layered(C.surface, 'selected')
+                              : beside
+                                ? C.panel
+                                : platform.idiom === 'terminal'
+                                  ? C.card
+                                  : C.surface,
+                          }}
+                        >
+                          <MessageQuotes quotes={() => row().quotes ?? []} />
+                          <UserMessageBody
+                            text={() => row().text}
+                            expanded={expanded}
+                            menu={menu ? withMenu : undefined}
+                            onCollapse={selection.clear}
+                          >
+                            <SkillMessage
+                              row={row}
+                              presentation={userPresentation}
+                              sourceId={sourceId()}
+                              sessionId={sessionId}
+                              openSession={openSession}
+                              openLink={openLink}
+                              userScroll={userScroll}
+                              menu={menu ? withMenu : undefined}
+                              selection={selection}
+                            />
+                          </UserMessageBody>
+                        </View>
                       </If>
                     </View>
                     <View
@@ -1164,7 +1275,7 @@ export function MessageRow({
                               flexWrap: 'wrap',
                               alignItems: 'center',
                               justifyContent: 'flex-end',
-                              gap: 5,
+                              gap: isTouchIdiom() ? 4 : 2,
                               flexShrink: 1,
                               minWidth: 0,
                             }
@@ -1176,17 +1287,23 @@ export function MessageRow({
                               flexWrap: 'wrap',
                               alignItems: 'center',
                               justifyContent: 'flex-end',
-                              gap: 8,
-                              paddingTop: 4,
+                              gap: platform.idiom === 'terminal' ? 8 : isTouchIdiom() ? 4 : 2,
+                              paddingTop: 3,
                               // The last glyph ends where the bubble does.
-                              marginRight: platform.idiom === 'terminal' ? 0 : -8,
+                              marginRight:
+                                platform.idiom === 'terminal' ? 0 : isTouchIdiom() ? -8 : -4,
                             }
                       }
                     >
                       <If when={timestamp()}>
                         <Text
                           tooltip={textTooltip(timestampTooltip)}
-                          style={{ color: C.muted, ...menuDetailTextStyle }}
+                          style={{
+                            color: C.muted,
+                            fontSize: fontSizes.caption,
+                            lineHeight: 16,
+                            paddingRight: 4,
+                          }}
                         >
                           {timestamp()}
                         </Text>
@@ -1196,7 +1313,7 @@ export function MessageRow({
                         else={
                           <>
                             <MessageCopy
-                              compact={compactChat}
+                              compact
                               row={row}
                               ownerKey={() => rowKey(row())}
                               sessionId={sessionId}
@@ -1204,11 +1321,11 @@ export function MessageRow({
                               menu={menu}
                             />
                             <If when={showExportButton()}>
-                              <MessageExportButton compact={compactChat} exporter={exporter} />
+                              <MessageExportButton compact exporter={exporter} />
                             </If>
                             <If when={quoteMessage !== undefined}>
                               <MessageQuote
-                                compact={compactChat}
+                                compact
                                 menuOnly={compactChat}
                                 row={row}
                                 ownerKey={() => rowKey(row())}

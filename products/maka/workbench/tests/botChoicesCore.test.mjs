@@ -18,19 +18,23 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  BOT_CHOICE_DISMISS_ALL_CONFIRM_MS,
   BOT_CHOICE_DOUBLE_CLICK_WINDOW_MS,
   botChoiceEntryKey,
   botChoiceItemKey,
   buildChoiceRespondInput,
   canSubmitChoice,
+  classifyChoiceCardViewportPlacement,
   computeChoiceScrollOffset,
   createBotChoiceDispatcher,
   createChoiceDraft,
   createChoicePointerClickState,
   deriveBotActionQueue,
   deriveBotChoiceViewportStrip,
+  dismissAllBotChoices,
   formatBotChoicePlainText,
   formatBotMessagePlainText,
   formatChoiceOptionDisplayLabels,
@@ -44,14 +48,20 @@ import {
   isSingleActionChoice,
   mapBotChoiceErrorKey,
   resolveBotChoiceNavPosition,
-  resolveBotChoiceStripStepTarget,
+  resolveOpenChoiceViewportPlacement,
   resolveChoiceSubmitDraft,
   setChoiceNote,
   stepBotChoiceCyclic,
   stepBotChoiceKeyboard,
   toggleChoiceOption,
 } from '../app/botChoicesCore.ts';
-import { botTurnReply, createBotTranscriptCore } from '../app/botTranscriptCore.ts';
+import {
+  botTurnEnding,
+  botTurnReply,
+  createBotTranscriptCore,
+  reportedImageSession,
+  reportedWorker,
+} from '../app/botTranscriptCore.ts';
 import { exportMessageFromBotMessage } from '../app/messageExport.ts';
 import { isBotMessageExportable } from '../app/messageExportSelectionCore.ts';
 
@@ -321,6 +331,149 @@ function createMockBotHost(initialMessages) {
     emit: () => emitWatch?.({ sessionId: 'bot-1' }),
   };
 }
+
+test('a single outbox update survives a failed page read without duplicating earlier replies', async (t) => {
+  const first = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const second = { ...first, sequence: 2, messageId: 'm2', text: 'B', turnId: 't2' };
+  const mock = createMockBotHost([first]);
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [first]);
+  const query = mock.host.query;
+  mock.host.query = async (endpoint, method, input) => {
+    if (input.limit !== 0) {
+      mock.host.query = query;
+      throw new Error('connection interrupted');
+    }
+    return query(endpoint, method, input);
+  };
+  mock.setStoredMessages([first, second]);
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [first]);
+  assert.deepEqual(core.forTurn('t2'), [second]);
+  assert.equal(
+    botTurnEnding({
+      finished: true,
+      outcome: 'completed',
+      sent: core.forTurn('t2').length > 0,
+      slept: false,
+    }),
+    'replied',
+  );
+});
+
+test('a transport failure on an open stream reconnects and catches up without a wake-up', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([]);
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => ({
+    async next() {
+      mock.setStoredMessages([reply]);
+      throw new Error('connection interrupted');
+    },
+    async close() {
+      mock.host.subscribe = subscribe;
+    },
+  });
+  const delays = [];
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async (ms) => {
+      delays.push(ms);
+    },
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.latest(), reply);
+  assert.deepEqual(delays, [500]);
+});
+
+test('a cancelled outbox read replaces the invalid stream without waiting for read retries', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([reply]);
+  const query = mock.host.query;
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => {
+    mock.host.subscribe = subscribe;
+    mock.host.query = async () => {
+      throw new Error('client subscription cancelled');
+    };
+    return {
+      async next() {
+        return null;
+      },
+      async close() {
+        mock.host.query = query;
+      },
+    };
+  };
+  const delays = [];
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async (ms) => {
+      delays.push(ms);
+    },
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.latest(), reply);
+  assert.deepEqual(delays, []);
+});
+
+test('a failed subscription can recover and load existing replies without a new event', async (t) => {
+  const reply = { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' };
+  const mock = createMockBotHost([reply]);
+  const subscribe = mock.host.subscribe;
+  mock.host.subscribe = async () => {
+    mock.host.subscribe = subscribe;
+    throw new Error('connection interrupted');
+  };
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+  );
+  t.after(() => core.close());
+  await new Promise(setImmediate);
+  assert.deepEqual(core.forTurn('t'), [reply]);
+});
+
+test('closing during read backoff leaves the transcript untouched', async () => {
+  const mock = createMockBotHost([
+    { sequence: 1, messageId: 'm1', index: 0, text: 'A', at: 1, turnId: 't' },
+  ]);
+  const query = mock.host.query;
+  mock.host.query = async () => {
+    mock.host.query = query;
+    throw new Error('connection interrupted');
+  };
+  const pause = Promise.withResolvers();
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    () => pause.promise,
+    () => 'bot-1',
+  );
+  await new Promise(setImmediate);
+  core.close();
+  pause.resolve();
+  await new Promise(setImmediate);
+  assert.equal(core.latest(), null);
+  assert.equal(mock.getPageQueries(), 0);
+});
 
 test('botTranscriptCore applies coalesced multi-card ring buffer updates without full page rescan', async () => {
   const card2 = { ...singlePrompt, id: 'D2', resolution: null };
@@ -1207,6 +1360,7 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
     visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')],
   };
   const partialStrip = deriveBotChoiceViewportStrip([c1, c2, settled], partialSnap);
   assert.equal(partialStrip.visible, true);
@@ -1216,39 +1370,104 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   assert.equal(partialStrip.summary, 'Pick rollout strategy');
   assert.equal(partialStrip.activeIsColdHistory, false);
 
-  // Single off-viewport choice: both ↑ and ↓ jump straight to it.
-  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, -1)?.sequence, 10);
-  assert.equal(resolveBotChoiceStripStepTarget(partialStrip, [c1, c2], null, 1)?.sequence, 10);
+  // Only turn-1 is above viewport and turn-2 is visible at the bottom: ↑ jumps to 10, ↓ is disabled (null).
+  assert.equal(partialStrip.prevTarget?.sequence, 10);
+  assert.equal(partialStrip.nextTarget, null);
 
-  // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardVisibility says card is off-screen.
+  // 3. Tall turn edge case: row is in visibleRowKeys, but measuredCardPlacement says card is below viewport.
   const tallTurnSnap = {
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1')]),
     visibleRowKeys: new Set([botChoiceEntryKey('turn-1')]),
-    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), false]]),
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'below']]),
   };
+  assert.equal(resolveOpenChoiceViewportPlacement(c1, tallTurnSnap), 'below');
   assert.equal(isOpenChoiceVisibleInViewport(c1, tallTurnSnap), false);
   const tallStrip = deriveBotChoiceViewportStrip([c1], tallTurnSnap);
   assert.equal(tallStrip.visible, true);
   assert.equal(tallStrip.activeChoice?.sequence, 10);
+  assert.equal(tallStrip.prevTarget, null);
+  assert.equal(tallStrip.nextTarget?.sequence, 10);
 
   // Once the card itself scrolls into view, strip hides.
   const tallVisibleSnap = {
     ...tallTurnSnap,
-    measuredCardVisibility: new Map([[botChoiceItemKey(10, 'D10'), true]]),
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
   };
   assert.equal(deriveBotChoiceViewportStrip([c1], tallVisibleSnap).visible, false);
 
-  // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as off-viewport even when loaded cards are visible.
+  // After a row leaves visibleRowKeys, rowRange takes precedence over any stale measuredCardPlacement ('visible', 'above', or 'below').
+  const staleVisibleSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-2')]),
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'visible']]),
+  };
+  assert.equal(resolveOpenChoiceViewportPlacement(c1, staleVisibleSnap), 'above');
+  const staleBelowSnap = {
+    ...staleVisibleSnap,
+    measuredCardPlacement: new Map([[botChoiceItemKey(10, 'D10'), 'below']]),
+  };
+  assert.equal(resolveOpenChoiceViewportPlacement(c1, staleBelowSnap), 'above');
+
+  // 4. Cold history unloaded card (not in loadedEntryKeys) is treated as above viewport even when loaded cards are visible.
   const coldStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allVisibleSnap);
   assert.equal(coldStrip.visible, true);
   assert.equal(coldStrip.openCount, 3);
   assert.equal(coldStrip.offViewportCount, 1);
+  assert.equal(coldStrip.aboveChoices.map((item) => item.sequence).join(','), '2');
   assert.equal(coldStrip.activeChoice?.sequence, 2);
   assert.equal(coldStrip.summary, 'Older page rollout approval second line');
   assert.equal(coldStrip.activeIsColdHistory, true);
+  assert.equal(coldStrip.prevTarget?.sequence, 2);
+  assert.equal(coldStrip.nextTarget, null);
+  // When user focused visible D12, ↑ steps to D10 (its predecessor) and ↓ hits bottom boundary (null).
+  const coldFocusedStrip = deriveBotChoiceViewportStrip(
+    [cold, c1, c2],
+    allVisibleSnap,
+    botChoiceItemKey(12, 'D12'),
+  );
+  assert.equal(coldFocusedStrip.prevTarget?.sequence, 10);
+  assert.equal(coldFocusedStrip.nextTarget, null);
 
-  // 5. All open choices off-viewport (e.g. user scrolled far down or switched to Trajectory view).
+  // 5. Empty viewport positioned strictly between D10 (above) and D12 (below): both ↑ and ↓ work from anywhere.
+  const middleViewportSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([
+      botChoiceEntryKey('turn-1'),
+      botChoiceEntryKey('turn-mid'),
+      botChoiceEntryKey('turn-2'),
+    ]),
+    orderedEntryKeys: [
+      botChoiceEntryKey('turn-1'),
+      botChoiceEntryKey('turn-mid'),
+      botChoiceEntryKey('turn-2'),
+    ],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-mid')]),
+  };
+  const middleStrip = deriveBotChoiceViewportStrip([cold, c1, c2], middleViewportSnap);
+  assert.equal(middleStrip.visible, true);
+  assert.deepEqual(
+    middleStrip.aboveChoices.map((item) => item.sequence),
+    [2, 10],
+  );
+  assert.deepEqual(
+    middleStrip.belowChoices.map((item) => item.sequence),
+    [12],
+  );
+  assert.equal(middleStrip.prevTarget?.sequence, 10);
+  assert.equal(middleStrip.nextTarget?.sequence, 12);
+  // Stale lastFocusedKey (off-viewport cold card) is ignored in favor of current viewport position.
+  const middleStaleFocusStrip = deriveBotChoiceViewportStrip(
+    [cold, c1, c2],
+    middleViewportSnap,
+    botChoiceItemKey(2, 'D2'),
+  );
+  assert.equal(middleStaleFocusStrip.prevTarget?.sequence, 10);
+  assert.equal(middleStaleFocusStrip.nextTarget?.sequence, 12);
+
+  // 6. All open choices above viewport (scrolled to bottom): ↑ jumps to nearest above (12), ↓ is disabled.
   const allOffSnap = {
     inChatView: true,
     loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-2')]),
@@ -1257,36 +1476,261 @@ test('viewport-aware strip hides when all open choices are visible, shows when s
   const allOffStrip = deriveBotChoiceViewportStrip([cold, c1, c2], allOffSnap);
   assert.equal(allOffStrip.visible, true);
   assert.equal(allOffStrip.offViewportCount, 3);
-  assert.equal(allOffStrip.activeChoice?.sequence, 2);
-  // Without prior focus: ↑ jumps to latest off-viewport (12), ↓ jumps to earliest (2).
-  assert.equal(
-    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, -1)?.sequence,
-    12,
-  );
-  assert.equal(resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], null, 1)?.sequence, 2);
-  // With prior focus on D10: ↑ steps to D2, ↓ steps to D12.
-  assert.equal(
-    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), -1)
-      ?.sequence,
-    2,
-  );
-  assert.equal(
-    resolveBotChoiceStripStepTarget(allOffStrip, [cold, c1, c2], botChoiceItemKey(10, 'D10'), 1)
-      ?.sequence,
-    12,
-  );
+  assert.equal(allOffStrip.activeChoice?.sequence, 12);
+  assert.equal(allOffStrip.prevTarget?.sequence, 12);
+  assert.equal(allOffStrip.nextTarget, null);
 
-  // Trajectory view treats all open choices as off-viewport.
+  // 7. Single open choice off-viewport: directional arrow toward card is enabled, opposite is disabled.
+  const singleAboveStrip = deriveBotChoiceViewportStrip([c1], {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-tail')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-1'), botChoiceEntryKey('turn-tail')],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-tail')]),
+  });
+  assert.equal(singleAboveStrip.visible, true);
+  assert.equal(singleAboveStrip.prevTarget?.sequence, 10);
+  assert.equal(singleAboveStrip.nextTarget, null);
+
+  const singleBelowStrip = deriveBotChoiceViewportStrip([c1], {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-head'), botChoiceEntryKey('turn-1')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-head'), botChoiceEntryKey('turn-1')],
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-head')]),
+  });
+  assert.equal(singleBelowStrip.visible, true);
+  assert.equal(singleBelowStrip.prevTarget, null);
+  assert.equal(singleBelowStrip.nextTarget?.sequence, 10);
+
+  // Trajectory view treats all open choices as above/off-viewport.
   const trajectoryStrip = deriveBotChoiceViewportStrip([c1], {
     ...allVisibleSnap,
     inChatView: false,
   });
   assert.equal(trajectoryStrip.visible, true);
+  assert.equal(trajectoryStrip.prevTarget?.sequence, 10);
+  assert.equal(trajectoryStrip.nextTarget, null);
 
-  // 6. All decided / dismissed -> strip hidden with openCount 0.
+  // 8. All decided / dismissed -> strip hidden with openCount 0.
   const emptyStrip = deriveBotChoiceViewportStrip([settled, dismissed], allOffSnap);
   assert.equal(emptyStrip.visible, false);
   assert.equal(emptyStrip.openCount, 0);
+});
+
+test('classifyChoiceCardViewportPlacement distinguishes above, visible, and below including edge overlaps', () => {
+  const viewport = { top: 200, height: 400 };
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 40, height: 100 }, viewport), 'above');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 110, height: 100 }, viewport), 'above');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 240, height: 120 }, viewport), 'visible');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 590, height: 100 }, viewport), 'below');
+  assert.equal(classifyChoiceCardViewportPlacement({ top: 680, height: 100 }, viewport), 'below');
+});
+
+test('dismissAllBotChoices settles open choices concurrently and isolates partial failures', async () => {
+  assert.equal(BOT_CHOICE_DISMISS_ALL_CONFIRM_MS, 4000);
+  const openA = {
+    sequence: 2,
+    turnId: 'turn-cold',
+    at: 100,
+    choices: { ...singlePrompt, id: 'D2' },
+  };
+  const openB = {
+    sequence: 10,
+    turnId: 'turn-1',
+    at: 200,
+    choices: { ...singlePrompt, id: 'D10' },
+  };
+  const openC = {
+    sequence: 12,
+    turnId: 'turn-2',
+    at: 300,
+    choices: { ...singlePrompt, id: 'D12' },
+  };
+  const alreadySettled = {
+    sequence: 14,
+    turnId: 'turn-3',
+    at: 400,
+    choices: {
+      ...singlePrompt,
+      id: 'D14',
+      resolution: { selectedOptionIds: ['a'], selectedLabels: ['A'], resolvedAt: 450 },
+    },
+  };
+  const called = [];
+  const settledCallbacks = [];
+  const dispatcher = {
+    async dismiss(input) {
+      called.push(input);
+      if (input.sequence === 2) {
+        return {
+          kind: 'dismissed',
+          sequence: 2,
+          choiceId: 'D2',
+          choiceResolutionRevision: 1,
+          resolution: {
+            selectedOptionIds: [],
+            selectedLabels: [],
+            resolvedAt: 900,
+            dismissedBy: 'user',
+          },
+        };
+      }
+      if (input.sequence === 10) {
+        return {
+          kind: 'already_resolved',
+          sequence: 10,
+          choiceId: 'D10',
+          resolution: {
+            selectedOptionIds: [],
+            selectedLabels: [],
+            resolvedAt: 850,
+            dismissedBy: 'bot',
+          },
+        };
+      }
+      throw new Error('network_timeout');
+    },
+  };
+
+  const result = await dismissAllBotChoices({
+    sessionId: 'bot-session-1',
+    openChoices: [openA, openB, openC, alreadySettled],
+    dispatcher,
+    concurrency: 2,
+    onSettled: (item, resolution) =>
+      settledCallbacks.push(`${item.sequence}:${resolution.dismissedBy}`),
+  });
+
+  assert.equal(called.length, 3);
+  assert.equal(result.total, 3);
+  assert.equal(result.dismissed, 1);
+  assert.equal(result.alreadyResolved, 1);
+  assert.equal(result.failed, 1);
+  assert.match(String(result.firstError), /network_timeout/);
+  assert.deepEqual(settledCallbacks.sort(), ['10:bot', '2:user']);
+
+  const empty = await dismissAllBotChoices({
+    sessionId: 'bot-session-1',
+    openChoices: [alreadySettled],
+    dispatcher,
+  });
+  assert.equal(empty.total, 0);
+  assert.equal(empty.failed, 0);
+});
+
+test('bidirectional history windows classify unloaded newer choices as below and older choices as above', () => {
+  const older = {
+    sequence: 10,
+    turnId: 'turn-10',
+    at: 1000,
+    choices: { ...singlePrompt, id: 'D10', prompt: 'Older choice' },
+  };
+  const mid = {
+    sequence: 50,
+    turnId: 'turn-50',
+    at: 5000,
+    choices: { ...singlePrompt, id: 'D50', prompt: 'Middle loaded choice' },
+  };
+  const newer1 = {
+    sequence: 90,
+    turnId: 'turn-90',
+    at: 9000,
+    choices: { ...singlePrompt, id: 'D90', prompt: 'Newer choice 1' },
+  };
+  const newer2 = {
+    sequence: 95,
+    turnId: 'turn-95',
+    at: 9500,
+    choices: { ...singlePrompt, id: 'D95', prompt: 'Newer choice 2' },
+  };
+
+  // Case A: Home jump to oldest page (before === null, after !== null) with no Bot turns loaded.
+  const homeSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set(['row/r-1']),
+    visibleRowKeys: new Set(['row/r-1']),
+    orderedEntryKeys: ['row/r-1'],
+    hasNewerHistory: true,
+    hasOlderHistory: false,
+    orderedTurnKeys: ['turn-1', 'turn-50', 'turn-90', 'turn-95'],
+    loadedTurnKeys: new Set(['turn-1']),
+    loadedSequenceRange: null,
+    loadedTimeRange: [100, 200],
+  };
+  const homeStrip = deriveBotChoiceViewportStrip([newer1, newer2], homeSnap);
+  assert.equal(homeStrip.visible, true);
+  assert.deepEqual(homeStrip.aboveChoices, []);
+  assert.deepEqual(
+    homeStrip.belowChoices.map((c) => c.sequence),
+    [90, 95],
+  );
+  assert.equal(homeStrip.prevTarget, null);
+  assert.equal(homeStrip.nextTarget?.sequence, 90);
+
+  // Case B: Recall/turn jump to middle page (before !== null, after !== null) containing only non-choice user turns.
+  const middlePageSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set(['row/r-40', 'row/r-45']),
+    visibleRowKeys: new Set(['row/r-40']),
+    orderedEntryKeys: ['row/r-40', 'row/r-45'],
+    hasNewerHistory: true,
+    hasOlderHistory: true,
+    orderedTurnKeys: ['turn-10', 'turn-40', 'turn-45', 'turn-90', 'turn-95'],
+    loadedTurnKeys: new Set(['turn-40', 'turn-45']),
+    loadedSequenceRange: null,
+    loadedTimeRange: [4000, 4500],
+  };
+  const middlePageStrip = deriveBotChoiceViewportStrip([older, newer1, newer2], middlePageSnap);
+  assert.deepEqual(
+    middlePageStrip.aboveChoices.map((c) => c.sequence),
+    [10],
+  );
+  assert.deepEqual(
+    middlePageStrip.belowChoices.map((c) => c.sequence),
+    [90, 95],
+  );
+  assert.equal(middlePageStrip.prevTarget?.sequence, 10);
+  assert.equal(middlePageStrip.nextTarget?.sequence, 90);
+
+  // Case C: Middle page containing loaded Bot sequence range [40, 60] (including visible D50) with unloaded D10 above and D95 below.
+  const middleBotSnap = {
+    inChatView: true,
+    loadedEntryKeys: new Set([botChoiceEntryKey('turn-50')]),
+    visibleRowKeys: new Set([botChoiceEntryKey('turn-50')]),
+    orderedEntryKeys: [botChoiceEntryKey('turn-50')],
+    hasNewerHistory: true,
+    hasOlderHistory: true,
+    loadedSequenceRange: [40, 60],
+    loadedTimeRange: [4000, 6000],
+  };
+  const middleBotStrip = deriveBotChoiceViewportStrip([older, mid, newer2], middleBotSnap);
+  assert.deepEqual(
+    middleBotStrip.aboveChoices.map((c) => c.sequence),
+    [10],
+  );
+  assert.deepEqual(
+    middleBotStrip.belowChoices.map((c) => c.sequence),
+    [95],
+  );
+  assert.equal(middleBotStrip.prevTarget?.sequence, 10);
+  assert.equal(middleBotStrip.nextTarget?.sequence, 95);
+});
+
+test('choice pill dismiss-all locale keys exist across all 11 core locales', () => {
+  const locales = ['de', 'en', 'es', 'fr', 'it', 'ja', 'ko', 'pt-BR', 'ru', 'zh-CN', 'zh-TW'];
+  const keys = [
+    'Dismiss all pending choices',
+    'Confirm dismiss all pending choices',
+    'botChoice.confirmDismissAll',
+  ];
+  for (const locale of locales) {
+    const catalog = JSON.parse(
+      readFileSync(new URL(`../locales/${locale}.json`, import.meta.url), 'utf8'),
+    );
+    for (const key of keys) {
+      assert.equal(typeof catalog[key], 'string', `Missing locale key ${key} in ${locale}.json`);
+      assert.ok(catalog[key].trim().length > 0, `Empty locale key ${key} in ${locale}.json`);
+    }
+  }
 });
 
 test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewport height and clamps within scroll bounds', () => {
@@ -1370,4 +1814,313 @@ test('computeChoiceScrollOffset positions tall-turn choice cards at ~25% viewpor
     }),
     null,
   );
+});
+
+function createPagedMockBotHost(initialMessages, pageSize = 100) {
+  let stored = initialMessages.map((m) => structuredClone(m));
+  const queries = [];
+  let emitWatch = null;
+
+  const host = {
+    async query(_ep, _method, input) {
+      queries.push(structuredClone(input));
+      const through = stored.at(-1)?.sequence ?? 0;
+      if (input.limit === 0) {
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through,
+          messages: [],
+        };
+      }
+      if (input.tail || input.before != null) {
+        const upper = input.before ?? through + 1;
+        const eligible = stored.filter((m) => m.sequence < upper);
+        const start = Math.max(0, eligible.length - pageSize);
+        const slice = eligible.slice(start).map((m) => structuredClone(m));
+        const nextBefore = start > 0 && slice.length > 0 ? slice[0].sequence : null;
+        return {
+          sessionId: 'bot-1',
+          isBot: true,
+          through,
+          nextAfter: null,
+          nextBefore,
+          messages: slice,
+        };
+      }
+      const after = input.after ?? 0;
+      const eligible = stored.filter((m) => m.sequence > after);
+      const slice = eligible.slice(0, pageSize).map((m) => structuredClone(m));
+      const nextAfter = eligible.length > pageSize ? slice.at(-1).sequence : null;
+      return {
+        sessionId: 'bot-1',
+        isBot: true,
+        through,
+        nextAfter,
+        messages: slice,
+      };
+    },
+    async subscribe() {
+      return {
+        async next() {
+          return await new Promise((resolve) => {
+            emitWatch = resolve;
+          });
+        },
+        async close() {},
+      };
+    },
+  };
+
+  return {
+    host,
+    queries,
+    append: (msg) => {
+      stored = [...stored, structuredClone(msg)];
+    },
+    emit: () => emitWatch?.({ sessionId: 'bot-1' }),
+  };
+}
+
+test('botTranscriptCore loads the latest tail page in 1 RPC on large outboxes and backfills older pages on demand', async (t) => {
+  const all = Array.from({ length: 851 }, (_, idx) => {
+    const seq = idx + 1;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Reply #' + seq,
+      at: 100_000 + seq * 1000,
+      turnId: 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  let changes = 0;
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {
+      changes += 1;
+    },
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  await core.started;
+  await new Promise(setImmediate);
+
+  // Initial mount must do a single tail RPC (zero after=0 full scans) and expose the latest reply immediately.
+  assert.equal(mock.queries.length, 1);
+  assert.deepEqual(mock.queries[0], { tail: true, sessionId: 'bot-1' });
+  assert.equal(core.latest()?.sequence, 851);
+  assert.equal(core.forTurn('turn-851')[0]?.text, 'Reply #851');
+  assert.equal(core.forTurn('turn-752')[0]?.text, 'Reply #752');
+  assert.equal(core.forTurn('turn-5').length, 0);
+  assert.equal(core.hasMoreBefore(), true);
+  assert.ok(changes >= 1);
+
+  // Scrolling up to turn-680 pulls only the single preceding page (652..751), never scanning back to seq 1.
+  await core.ensureCoveredBefore(100_000 + 680 * 1000);
+  assert.equal(mock.queries.length, 2);
+  assert.deepEqual(mock.queries[1], { before: 752, sessionId: 'bot-1' });
+  assert.equal(core.forTurn('turn-680')[0]?.text, 'Reply #680');
+  assert.equal(core.latest()?.sequence, 851);
+
+  // Clicking an old Prompt Anchor (turn-5) backfills on demand without overwriting latest().
+  const found = await core.ensureTurnLoaded('turn-5');
+  assert.equal(found, true);
+  assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
+  assert.equal(core.hasMoreBefore(), false);
+  assert.equal(core.latest()?.sequence, 851);
+
+  // Live watch updates continue catching up incrementally from cursor=851 without rescanning older pages.
+  mock.append({
+    sequence: 852,
+    messageId: 'm-852',
+    index: 0,
+    text: 'Reply #852',
+    at: 100_000 + 852 * 1000,
+    turnId: 'turn-852',
+  });
+  const countBeforeLive = mock.queries.length;
+  mock.emit();
+  await new Promise(setImmediate);
+  assert.equal(core.latest()?.sequence, 852);
+  assert.equal(core.forTurn('turn-852')[0]?.text, 'Reply #852');
+  assert.equal(core.forTurn('turn-5')[0]?.text, 'Reply #5');
+  const liveAfterQuery = mock.queries.slice(countBeforeLive).find((q) => q.after != null);
+  assert.deepEqual(liveAfterQuery, { after: 851, sessionId: 'bot-1' });
+});
+
+test('botTranscriptCore falls back cleanly to legacy after=0 paging on real jsonschema and agent_input_invalid rejections', async (t) => {
+  for (const rejection of [
+    "Additional properties are not allowed ('tail' was unexpected)",
+    'agent_input_invalid',
+  ]) {
+    const all = Array.from({ length: 120 }, (_, idx) => {
+      const seq = idx + 1;
+      return {
+        sequence: seq,
+        messageId: 'm-' + seq,
+        index: 0,
+        text: 'Legacy #' + seq,
+        at: 1000 + seq,
+        turnId: 'turn-' + seq,
+      };
+    });
+    const mock = createPagedMockBotHost(all, 100);
+    const rawQuery = mock.host.query;
+    mock.host.query = async (ep, method, input) => {
+      if (input.tail || input.before != null) {
+        throw new Error(rejection);
+      }
+      return rawQuery(ep, method, input);
+    };
+    const core = createBotTranscriptCore(
+      mock.host,
+      'bot-1',
+      () => {},
+      async () => {},
+      () => 'bot-1',
+    );
+    t.after(() => core.close());
+
+    await core.started;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(core.latest()?.sequence, 120, rejection);
+    assert.equal(core.forTurn('turn-1')[0]?.text, 'Legacy #1', rejection);
+    assert.equal(core.forTurn('turn-120')[0]?.text, 'Legacy #120', rejection);
+    assert.equal(core.hasMoreBefore(), false, rejection);
+    core.close();
+  }
+});
+
+test('reportedWorker resolves worker attribution from raw origin, WorkGroup, and FoldedWork', () => {
+  assert.equal(
+    reportedWorker([{ turnId: 't1', origin: { kind: 'bot_worker', sessionId: 'w-raw' } }], 't1'),
+    'w-raw',
+  );
+  assert.equal(
+    reportedWorker([{ turnId: 't2', work: { reportedWorker: 'w-group' } }], 't2'),
+    'w-group',
+  );
+  assert.equal(
+    reportedWorker([{ turnId: 't3', foldedWork: { reportedWorker: 'w-folded' } }], 't3'),
+    'w-folded',
+  );
+  assert.equal(reportedWorker([{ turnId: 't4', foldedWork: {} }], 't4'), undefined);
+});
+
+test('reportedImageSession resolves folded WorkGroup and FoldedWork multi-worker attachments and rejects ambiguous ids', () => {
+  const foldedRow = {
+    role: 'assistant',
+    field: 'body',
+    text: '',
+    foldedWork: {
+      reportedAttachments: [
+        { attachmentId: 'img_z', sessionId: 'worker-z' },
+        { attachmentId: 'img_a', sessionId: 'worker-a' },
+        { attachmentId: 'img_shared', sessionId: 'worker-z' },
+        { attachmentId: 'img_shared', sessionId: 'worker-a' },
+      ],
+    },
+  };
+  assert.equal(reportedImageSession([foldedRow], 'attachment:img_z'), 'worker-z');
+  assert.equal(reportedImageSession([foldedRow], 'maka://runtime/attachments/img_a'), 'worker-a');
+  assert.equal(reportedImageSession([foldedRow], 'attachment:img_shared'), undefined);
+
+  const workRow = {
+    role: 'tool_call',
+    field: 'body',
+    text: '',
+    work: {
+      reportedAttachments: [{ attachmentId: 'img_w', sessionId: 'worker-w' }],
+    },
+  };
+  assert.equal(reportedImageSession([workRow], 'attachment:img_w'), 'worker-w');
+});
+
+test('ensureCoveredBefore uses strict < boundary, ensureTurnLoaded honors cancellation, and concurrent catchUp never regresses earliestAt', async (t) => {
+  // 250 messages where seq 150 and seq 151 share the exact same timestamp (boundary turn split across pages).
+  const boundaryAt = 100_000 + 151 * 1000;
+  const all = Array.from({ length: 250 }, (_, idx) => {
+    const seq = idx + 1;
+    const at = seq === 150 ? boundaryAt : 100_000 + seq * 1000;
+    return {
+      sequence: seq,
+      messageId: 'm-' + seq,
+      index: 0,
+      text: 'Msg #' + seq,
+      at,
+      turnId: seq === 150 || seq === 151 ? 'turn-split' : 'turn-' + seq,
+    };
+  });
+  const mock = createPagedMockBotHost(all, 100);
+  const core = createBotTranscriptCore(
+    mock.host,
+    'bot-1',
+    () => {},
+    async () => {},
+    () => 'bot-1',
+  );
+  t.after(() => core.close());
+
+  await core.started;
+  await new Promise(setImmediate);
+  // Tail page loaded 151..250; earliestAt === boundaryAt (seq 151).
+  assert.equal(core.forTurn('turn-split').length, 1);
+
+  // B6: strict < ensures boundary timestamp boundaryAt pulls the preceding page so seq 150 is not missed.
+  await core.ensureCoveredBefore(boundaryAt);
+  assert.equal(core.forTurn('turn-split').length, 2);
+  assert.equal(core.forTurn('turn-split')[0]?.sequence, 150);
+  assert.equal(core.forTurn('turn-split')[1]?.sequence, 151);
+
+  // B7: cancellation stops ensureTurnLoaded before issuing any additional before RPC.
+  const queriesBeforeCancel = mock.queries.length;
+  let active = false;
+  const cancelledFound = await core.ensureTurnLoaded('turn-1', { isActive: () => active });
+  assert.equal(cancelledFound, false);
+  assert.equal(mock.queries.length, queriesBeforeCancel);
+
+  // B8: concurrent incremental catchUp resolving after loadOlderPage must never regress earliestAt.
+  const rawQuery = mock.host.query;
+  const holdCatchUp = Promise.withResolvers();
+  let catchUpStarted = false;
+  mock.host.query = async (ep, method, input) => {
+    if (input.after === 250) {
+      catchUpStarted = true;
+      await holdCatchUp.promise;
+    }
+    return rawQuery(ep, method, input);
+  };
+  mock.append({
+    sequence: 251,
+    messageId: 'm-251',
+    index: 0,
+    text: 'Msg #251',
+    at: 999_000,
+    turnId: 'turn-251',
+  });
+  mock.emit();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(catchUpStarted, true);
+
+  // While catchUp(after=250) is suspended, loadOlderPage pulls page 1..50 (earliestAt -> 101_000).
+  const loadedFinal = await core.loadOlder();
+  assert.equal(loadedFinal, true);
+  assert.equal(core.forTurn('turn-1')[0]?.sequence, 1);
+
+  // Release catchUp(after=250); it must not regress earliestAt back to the pre-loadOlder snapshot.
+  holdCatchUp.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(core.latest()?.sequence, 251);
+  assert.equal(core.forTurn('turn-1')[0]?.sequence, 1);
+
+  // Calling ensureCoveredBefore(200_000) after catchUp must issue ZERO extra queries.
+  const queriesAfter = mock.queries.length;
+  await core.ensureCoveredBefore(200_000);
+  assert.equal(mock.queries.length, queriesAfter);
 });

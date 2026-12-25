@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, Text, untracked, View } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, untracked, View } from 'nsh';
 import { tr } from '../locale';
 import { hasOpenModalSurface } from '../ModalDialog';
 import { buildPdfQuote } from '../stageFileQuote';
@@ -146,9 +146,9 @@ export function createPdfAsk(
     <View tooltip={textTooltip(label)}>
       <ActionButton
         accessibilityLabel={floating ? label() : tr('Ask about selection') + ' · ' + source()}
-        label={tr('Ask')}
-        icon={floating || available() < 80 ? 'conversation' : undefined}
-        iconOnly={!floating && available() < 80}
+        label={floating ? tr('Ask') : tr('Ask about selection')}
+        icon={floating || available() < 150 ? 'conversation' : undefined}
+        iconOnly={!floating && available() < 150}
         tone="primary"
         onPressDown={() => {
           clearTimeout(webReleaseTimer);
@@ -166,7 +166,7 @@ export function createPdfAsk(
       />
     </View>
   );
-  const floatingPosition = () => {
+  const floatingPosition = computed(() => {
     const a = selected()?.anchor;
     // Native Press can still target the released button in a later engine turn.
     if (docked && !a) return { display: 'none' as const };
@@ -178,6 +178,10 @@ export function createPdfAsk(
       top: top >= 0 ? top : below,
       left: Math.max(0, Math.min(width() - 96, ((a.left + a.right) * width()) / 2 - 48)),
     };
+  });
+  const showToolbar = () => {
+    const position = floatingPosition();
+    return canOpen() && !!selected() && (!position || position.display === 'none');
   };
 
   return {
@@ -235,7 +239,7 @@ export function createPdfAsk(
         style={{ flex: 1, minWidth: ask.delivery ? 32 : 8, minHeight: 28, alignItems: 'flex-end' }}
         onLayout={({ bounds }) => available.set(bounds.size.width)}
       >
-        <If when={canOpen() && !!selected()}>{button(false)}</If>
+        <If when={showToolbar()}>{button(false)}</If>
       </View>
     ),
     message: () => (

@@ -54,9 +54,6 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
       'screenshot image export picture theme light dark 截图 截屏 消息截图 导出 图片 浅色 深色 主题',
     ],
     ['language', 'Language', '语言 中文 英文'],
-    ['dictation', 'Dictation', '听写 语音'],
-    ['enable-dictation', 'Enable dictation', '开启听写 voice'],
-    ['microphone', 'Microphone', '麦克风'],
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],
@@ -111,12 +108,20 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   ],
   storage: [
     ['storage', 'Storage', '存储 磁盘 空间 清理 cleanup disk space'],
-    ['conversations-media', 'Conversations & media', '会话 媒体 附件 归档'],
+    ['conversations-media', 'Conversations & media', '对话 会话 媒体 附件 归档'],
     ['isolated-workspaces', 'Isolated workspaces', '工作区 worktree subagent'],
     ['history-checkpoints', 'History checkpoints', '检查点 checkpoint 快照'],
     ['search-memory', 'Search & memory', '搜索索引 记忆 recall memory'],
     ['plugins-data', 'Plugins & data', '插件 数据 残留'],
     ['system-cache', 'System & cache', '系统 缓存 数据库 compact vacuum 更新'],
+  ],
+  imports: [
+    ['imports', 'Import', '导入 对话 会话 历史 迁移 claude codex opencode antigravity import'],
+    [
+      'sources',
+      'Conversation sources',
+      '来源 目录 文件夹 claude codex opencode antigravity sources',
+    ],
   ],
   'remote-access': [
     ['connected-relays', 'Connected relays', '已连接的中继'],
@@ -152,9 +157,12 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['search-folders', 'Search folders', '文件搜索 目录'],
   ],
   dictation: [
+    ['enable-dictation', 'Enable dictation', '语音 听写 voice speech'],
     ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
-    ['enable-dictation', 'Enable dictation', '语音 听写'],
     ['microphone', 'Microphone', '麦克风'],
+    ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
+    ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],
+    ['dictation-model', 'Model', '语音转写 模型 whisper'],
   ],
   screenshot: [
     ['color', 'Color', '颜色'],

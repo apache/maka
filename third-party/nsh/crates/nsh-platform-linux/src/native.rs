@@ -336,6 +336,8 @@ enum Host {
     /// A web view's placeholder (kept by the view).
     #[cfg(not(feature = "webview"))]
     Web,
+    /// An isolated `<PluginSurface>` sub-surface.
+    PluginSurface(crate::plugin_surface::PluginSurfaceHost),
     /// A registered component; `None` until named, or when unknown.
     Component(Option<Box<dyn NativeComponent>>),
 }
@@ -370,6 +372,9 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             label.set_can_target(false);
             fill(view, label.upcast_ref());
             Host::Web
+        }
+        ViewKind::PluginSurface => {
+            Host::PluginSurface(crate::plugin_surface::PluginSurfaceHost::new(surface, view))
         }
         _ => Host::Component(None),
     };
@@ -423,6 +428,9 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         // Nothing to configure on the placeholder.
         #[cfg(not(feature = "webview"))]
         (Some(Host::Web), NativeProps::WebView(_)) => {}
+        (Some(Host::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
+            plugin.set(p, view.state().frame.size);
+        }
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -474,6 +482,26 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         Command::CaptureFrame { request, time } => {
             if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
                 video.capture_frame(request, *time);
+            }
+        }
+        Command::PluginMessage(data) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_message(data.clone());
+            }
+        }
+        Command::PluginBinary(bytes) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_binary(bytes.clone());
             }
         }
         Command::Native { name, args } => {
@@ -541,11 +569,11 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         _ => {
             // Outside the hosts' borrow: WebKit may call back at once.
             let web = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(Some(web))) => Some(web.web()),
+                Some(Host::Web(Some(web))) => Some(web.request_target()),
                 _ => None,
             };
-            if let Some(web) = web {
-                web::command(&web, command);
+            if let Some((web, shared)) = web {
+                web::command(&web, &shared, command);
             }
         }
         // Web view commands: the placeholder has no page.
@@ -842,8 +870,83 @@ fn put_component(surface: &Surface, id: NodeId, component: Box<dyn NativeCompone
     }
 }
 
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_environment(env);
+        }
+    }
+}
+
+pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_tokens(tokens.clone());
+        }
+    }
+}
+
+fn is_plugin_attached(view: &NshView) -> bool {
+    let mut at: Option<gtk::Widget> = Some(view.clone().upcast());
+    while let Some(w) = at {
+        if let Ok(v) = w.clone().downcast::<NshView>() {
+            if v.state().live.as_ref().is_some_and(|l| l.dying()) {
+                return false;
+            }
+            if v.id() == nsh_core::ROOT_ID {
+                return true;
+            }
+            if v.kind() == ViewKind::Modal {
+                return v.root().is_some() || v.parent().is_some();
+            }
+        }
+        at = w.parent();
+    }
+    false
+}
+
+pub(crate) fn removing_with_views(
+    surface: &Surface,
+    view: &NshView,
+    views: &rustc_hash::FxHashMap<NodeId, NshView>,
+) {
+    let ancestor: &gtk::Widget = view.upcast_ref();
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let in_subtree = id == view.id()
+                || views
+                    .get(&id)
+                    .is_some_and(|child| child.is_ancestor(ancestor))
+                || plugin.widget().is_ancestor(ancestor);
+            if in_subtree {
+                plugin.detach();
+            }
+        }
+    }
+}
+
+pub(crate) fn end_batch(surface: &Surface, views: &rustc_hash::FxHashMap<NodeId, NshView>) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let view = views.get(&id);
+            let attached = view.is_some_and(is_plugin_attached);
+            let size = view.map(|v| v.state().frame.size).unwrap_or_default();
+            plugin.reconcile(attached, size);
+        }
+    }
+}
+
+pub(crate) fn plugin_resized(surface: &Surface, view: &NshView) {
+    if let Some(Host::PluginSurface(plugin)) = surface.native.hosts.borrow_mut().get_mut(&view.id())
+    {
+        plugin.resized(view.state().frame.size);
+    }
+}
+
 /// Hosts `widget` in `view`, filling it at every frame.
-fn fill(view: &NshView, widget: &gtk::Widget) {
+pub(crate) fn fill(view: &NshView, widget: &gtk::Widget) {
     host(view, widget, false);
 }
 
@@ -976,6 +1079,8 @@ struct Status {
     buffering: Cell<bool>,
     /// Playing was asked for (applied again once the stream is prepared).
     playing: Cell<bool>,
+    /// Where the app last sought before the load (seconds): it is done then.
+    seek_to: Cell<Option<f64>>,
     /// The poster, hidden when the first frame is ready.
     poster: std::cell::RefCell<Option<gtk::Picture>>,
 }
@@ -1281,10 +1386,12 @@ impl VideoHost {
     }
 
     fn seek(&self, seconds: f64) {
-        if let Some(stream) = &self.stream
-            && stream.is_seekable()
-        {
-            stream.seek((seconds.max(0.0) * 1e6) as i64);
+        let Some(stream) = &self.stream else { return };
+        if !self.status.loaded.get() {
+            // It can seek only once it is prepared (`loaded`).
+            self.status.seek_to.set(Some(seconds));
+        } else if stream.is_seekable() {
+            stream.seek(micros(seconds));
             // A stream that ended stopped playing: a seek on one the app
             // has not paused plays it on from there, as the other
             // platforms do.
@@ -1397,7 +1504,12 @@ fn loaded(stream: &gtk::MediaFile, emitter: &Emitter, status: &Status) {
     if let Some(poster) = status.poster.take() {
         poster.set_visible(false);
     }
-    // Playing asked for before the pipeline was ready.
+    // A seek and playing asked for before the pipeline was ready.
+    if let Some(seconds) = status.seek_to.take()
+        && stream.is_seekable()
+    {
+        stream.seek(micros(seconds));
+    }
     if status.playing.get() && !stream.is_playing() {
         stream.set_playing(true);
     }
@@ -1409,6 +1521,11 @@ fn loaded(stream: &gtk::MediaFile, emitter: &Emitter, status: &Status) {
             ("height", PayloadValue::Number(height as f64)),
         ])
     });
+}
+
+/// A time to seek to, in GTK's microseconds.
+fn micros(seconds: f64) -> i64 {
+    (seconds.max(0.0) * 1e6) as i64
 }
 
 /// GTK's microseconds as seconds.
@@ -1578,6 +1695,109 @@ mod tests {
             );
             assert!(moved, "the other view did not take the focus");
             assert!(left, "the hosting view kept the focus it lost");
+        });
+    }
+
+    /// Five seconds of silence as a WAV file (GTK plays one without a
+    /// codec's plug-in), named for the test that writes it.
+    fn silence(test: &str) -> std::path::PathBuf {
+        let (rate, seconds) = (8000u32, 5);
+        let data = rate * seconds;
+        let mut wav = Vec::from(*b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        // PCM, mono.
+        wav.extend_from_slice(&[1, 0, 1, 0]);
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        // One byte a frame, eight bits a sample: 128 is silence.
+        wav.extend_from_slice(&[1, 0, 8, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 128);
+        let path = std::env::temp_dir().join(format!("nsh-{test}-{}.wav", std::process::id()));
+        std::fs::write(&path, wav).expect("the clip is written");
+        path
+    }
+
+    /// A paused video of `source` as node 2, and `seeks` in the same batch.
+    fn video(source: &std::path::Path, seeks: &[f64]) -> Vec<MountItem> {
+        let props = VideoProps {
+            source: Some(source.to_string_lossy().into()),
+            paused: true,
+            ..Default::default()
+        };
+        let mut items = vec![MountItem::NativeProps {
+            id: 2,
+            props: NativeProps::Video(Box::new(props)),
+        }];
+        items.extend(seeks.iter().map(|seconds| MountItem::Command {
+            id: 2,
+            command: Command::Seek(*seconds),
+        }));
+        items
+    }
+
+    /// The time node 2's video stands at once it is loaded and done seeking,
+    /// in seconds.
+    fn stands_at(surface: &Surface) -> f64 {
+        let (stream, status) = match surface.native.hosts.borrow().get(&2) {
+            Some(Host::Video(video)) => (
+                video.stream.clone().expect("a stream"),
+                video.status.clone(),
+            ),
+            _ => panic!("node 2 is no video"),
+        };
+        assert!(
+            wait_until(|| status.loaded.get() && !stream.is_seeking()),
+            "the clip did not load: {:?}",
+            stream.error()
+        );
+        stream.timestamp() as f64 / 1e6
+    }
+
+    /// `src` and `seek()` in one turn: the video is not prepared yet, and
+    /// starts at the last time sought once it is.
+    #[test]
+    fn a_seek_before_the_load_is_done_with_it() {
+        run(|| {
+            let clip = silence("early-seek");
+            let surface = surface();
+            apply(
+                &surface,
+                &[MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Video,
+                }],
+            );
+            apply(&surface, &video(&clip, &[4.0, 3.0]));
+            let at = stands_at(&surface);
+            let _ = std::fs::remove_file(clip);
+            assert!((at - 3.0).abs() < 0.1, "the video stands at {at} s");
+        });
+    }
+
+    /// A seek is for the source it was asked of, loaded or not.
+    #[test]
+    fn a_seek_before_the_load_goes_with_its_source() {
+        run(|| {
+            let (first, second) = (silence("early-seek-a"), silence("early-seek-b"));
+            let surface = surface();
+            apply(
+                &surface,
+                &[MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Video,
+                }],
+            );
+            apply(&surface, &video(&first, &[3.0]));
+            apply(&surface, &video(&second, &[]));
+            let at = stands_at(&surface);
+            for clip in [first, second] {
+                let _ = std::fs::remove_file(clip);
+            }
+            assert!(at < 0.1, "the second video stands at {at} s");
         });
     }
 

@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  computed,
   effect,
   fontScale,
   inputAction,
@@ -30,12 +31,23 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
+import { Tab, Tabs } from 'nsh/base';
+import type {
+  WorkspaceFileDropTarget,
+  WorkspaceViewInput,
+} from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import { ChangesStudio } from '../ChangesStudio';
 import { hasOpenModalSurface } from '../ModalDialog';
-import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
+import type { FileDrag } from '../NativeFileTree';
+import { headerInsets, inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
 import { CurrentDiff } from '../CurrentDiff';
 import { CurrentFile } from '../CurrentFile';
-import { createReorderSession, DragGhostOverlay } from '../dragDrop';
+import {
+  createDropSession,
+  createReorderSession,
+  DragGhostOverlay,
+  dragSupported,
+} from '../dragDrop';
 import { RegionEmptyError } from '../Feedback';
 import { useHost } from '../host';
 import { Icon } from '../Icon';
@@ -44,7 +56,7 @@ import { toast } from '../toastStore';
 import type { ImagePreview } from '../ImageThumbnail';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
 import { MediaViewer } from '../viewers/MediaViewer';
-import { tr } from '../locale';
+import { tr, isRtlLayout } from '../locale';
 import { PullRequestTab } from '../PullRequestTab';
 import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
 import { basenameLabel } from '../reviewState';
@@ -60,19 +72,21 @@ import {
   controlHoverStyle,
   controlStyle,
   layered,
+  lineWidth,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   shortcut,
+  stateLayer,
   textTooltip,
   fontWeights,
 } from '../ui';
 import { WorkspaceFiles } from '../WorkspaceFiles';
-import type { WorkspaceFileTarget } from '../workspaceFileState';
+import { isWorkspacePath, type WorkspaceFileTarget } from '../workspaceFileState';
 import { isLaunchpadWorkspaceAllowed } from './launchpadCore';
-import type { Resources, StageSectionTab } from './resources';
+import type { Resources, ResourceTab, StageSectionTab } from './resources';
 
 /** Bind Stage plugin shortcuts once for any host surface (Conversations or Rooms). */
 export function bindStageShortcuts(
@@ -130,7 +144,12 @@ export function StageOverlays(props: { resources: Resources; visible?(): boolean
   );
 }
 
-export function ResourcePane(props: { resources: Resources; docked: boolean }) {
+export function ResourcePane(props: {
+  resources: Resources;
+  docked: boolean;
+  sidebarDocked?: boolean;
+  fileDropTarget?: WorkspaceViewInput['fileDropTarget'];
+}) {
   const resources = props.resources;
   const sessionId = resources.sessionId();
   const paneScope =
@@ -141,15 +160,12 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
 
   const showTerminals = (kind: 'terminals' | 'agent-terminals') =>
     inputAction(resources.inventory, {
-      sessionId: closeTarget.sessionId,
+      sessionId,
       kind,
     });
 
   const tabs = resources.tabs;
-  const closeTarget = {
-    sessionId,
-    instance: resources.instance(),
-  };
+  const closeTarget = () => ({ sessionId, instance: resources.instance() });
   const symbolBatch = () =>
     sessionId !== null ? resources.reviewStore.symbolBatch(sessionId) : null;
 
@@ -159,7 +175,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     resources.setFocused(false);
   });
   effect(() => {
-    if (!focused() || hasOpenModalSurface()) return;
+    if (!focused() || !resources.shown() || hasOpenModalSurface()) return;
     cleanup(
       keymap.bind(
         'escape',
@@ -172,7 +188,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             resources.setFullscreen(false);
             return;
           }
-          resources.close(closeTarget);
+          resources.close(closeTarget());
         },
         { when: 'notEditing' },
       ),
@@ -194,20 +210,20 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       !canCloseActiveWithShortcut ||
       !resources.shown() ||
       resources.blocked() ||
-      hasOpenModalSurface(!props.docked) ||
+      hasOpenModalSurface() ||
       resources.imageViewer() !== null ||
       resources.overlays().length > 0
     )
       return;
     // Keep default `overFocused: false` so a focused Terminal on Windows/Linux retains `Ctrl+W`
     // via its own `for_focus` binding instead of closing the tab.
-    return keymap.bind('mod+w', () => resources.closeActive(closeTarget), { when: 'always' });
+    return keymap.bind('mod+w', () => resources.closeActive(closeTarget()), { when: 'always' });
   });
 
   effect(() => {
     if (resources.focusRequest() && firstControl) {
       resources.focusHandled();
-      if (props.docked) firstControl.focus();
+      if (props.docked || platform.idiom !== 'terminal') firstControl.focus();
     }
   });
 
@@ -289,11 +305,80 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       resources.reorderSection({ sessionId, section, targetIndex }),
   });
 
+  const fileDropTarget = computed(() =>
+    sessionId && props.docked && !resources.fullscreen() && !resources.blocked()
+      ? (props.fileDropTarget?.(sessionId) ?? null)
+      : null,
+  );
+  const measureComposer = async (target: WorkspaceFileDropTarget) => {
+    const box = await target.measure();
+    return box ? { left: box.x, top: box.y, width: box.width, height: box.height } : null;
+  };
+  const treeDrag = createDropSession<string, WorkspaceFileDropTarget>({
+    async measureTargets() {
+      const target = fileDropTarget();
+      if (!target) return [];
+      const rect = await measureComposer(target);
+      return rect ? [{ id: 'composer', data: target, rect }] : [];
+    },
+    canDrop: (_, target) => target.data === fileDropTarget(),
+    onDrop(id, target) {
+      const file = resources.files.resolveFile(id);
+      if (file?.sessionId === sessionId) target.data.insert(file.path);
+    },
+  });
+  const dragFile: FileDrag | undefined =
+    dragSupported() && props.fileDropTarget
+      ? {
+          enabled: () => fileDropTarget() !== null,
+          handlers: (entry) =>
+            treeDrag.draggableProps(
+              () => entry.id,
+              () => ({ label: entry.label, icon: 'file', disabled: !fileDropTarget() }),
+            ),
+        }
+      : undefined;
+  const fileDrop = (tab: ResourceTab | undefined) => {
+    if (!tab) return null;
+    const file =
+      tab.kind === 'file'
+        ? tab.model.target
+        : tab.kind === 'stage'
+          ? tab.meta().workspaceFile
+          : null;
+    if (!file || file.sessionId !== sessionId || !isWorkspacePath(file.path)) return null;
+    const target = fileDropTarget();
+    return target ? { target, path: file.path } : null;
+  };
+  const draggedFile = (id: string) => fileDrop(tabs().find((tab) => tab.instance === Number(id)));
   const tabReorder = createReorderSession<string>({
     axis: 'horizontal',
     getOrder: () => tabs().map((t) => String(t.instance)),
-    onCommit: (id, targetIndex) =>
-      resources.reorderTab({ sessionId, instance: Number(id), targetIndex }),
+    onCommit(id, targetIndex) {
+      if (tabs().length > 1) resources.reorderTab({ sessionId, instance: Number(id), targetIndex });
+    },
+    async measureDropTarget(id) {
+      const file = draggedFile(id);
+      return file ? measureComposer(file.target) : null;
+    },
+    onDrop(id) {
+      const file = draggedFile(id);
+      if (file) file.target.insert(file.path);
+    },
+  });
+  const hoveredLabel = computed(() => {
+    const tree = treeDrag.state();
+    if (tree?.target) return tree.label;
+    const tab = tabReorder.state();
+    return tab?.overDropTarget ? tab.label : null;
+  });
+  effect(() => {
+    const label = hoveredLabel();
+    if (!label) return;
+    const target = fileDropTarget();
+    if (!target) return;
+    target.highlight(label);
+    cleanup(() => target.highlight(null));
   });
 
   return (
@@ -337,6 +422,12 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           height: PANEL_HEADER_HEIGHT,
           paddingLeft: 8,
           paddingRight: paddingRight(),
+          ...headerInsets(
+            !props.sidebarDocked && (!props.docked || resources.fullscreen()),
+            true,
+            8,
+            paddingRight(),
+          ),
           borderBottomWidth: 1,
           borderBottomColor: C.lineSoft,
           flexDirection: 'row',
@@ -396,6 +487,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             if (tab) {
               return { label: tab.label, point: tab.point, icon: tabReorder.icon() };
             }
+            const file = treeDrag.state();
+            if (file) return { label: file.label, point: file.point, icon: treeDrag.icon() };
             return null;
           }}
         />
@@ -408,7 +501,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           }}
           style={{ flex: 1, minWidth: 0 }}
         >
-          <View
+          <Tabs
+            orientation="horizontal"
+            accessibilityLabel={tr('Workspace')}
             style={{
               flexDirection: 'row',
               alignItems: 'center',
@@ -449,22 +544,28 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Button
+                          <Tab
                             ref={
                               idx() === 0
                                 ? (node) => {
                                     firstControl = node;
                                     if (resources.focusRequest()) {
                                       resources.focusHandled();
-                                      if (props.docked) node.focus();
+                                      if (props.docked || platform.idiom !== 'terminal')
+                                        node.focus();
                                     }
                                   }
                                 : undefined
@@ -476,11 +577,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                               kind: sec(),
                             })}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
@@ -493,9 +594,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                                     : 'grab'
                                   : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={meta().icon}
@@ -539,7 +639,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                                 }}
                               />
                             </If>
-                          </Button>
+                          </Tab>
                         </View>
                         <Button
                           accessibilityLabel={tr('Close {name}', { name: meta().label })}
@@ -556,6 +656,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon name="close" size={12} color={C.muted} />
@@ -600,10 +702,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                     const shortTitle = () => tabDisplayTitle(tab());
                     const tabId = () => String(tab().instance);
                     const dragging = () => tabReorder.state()?.id === tabId();
+                    const draggable = () => tabs().length > 1 || fileDrop(tab()) !== null;
                     const dragHandlers = tabReorder.draggableProps(tabId, () => ({
                       label: shortTitle(),
                       icon: tabIcon(tab()),
-                      disabled: tabs().length <= 1,
+                      disabled: !draggable(),
                     }));
                     return (
                       <View
@@ -613,22 +716,28 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(8),
-                          backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
+                          backgroundColor: selected() ? C.card : 'transparent',
+                          borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
+                          borderColor: selected() ? C.lineSoft : 'transparent',
                           opacity: dragging() ? 0.35 : 1,
                         }}
+                        hoverStyle={
+                          selected() ? undefined : { backgroundColor: stateLayer('hover') }
+                        }
                       >
                         <View
                           {...dragHandlers}
                           style={{ flexDirection: 'row', alignItems: 'center' }}
                         >
-                          <Button
+                          <Tab
                             ref={
                               resources.openSections().length === 0 && idx() === 0
                                 ? (node) => {
                                     firstControl = node;
                                     if (resources.focusRequest()) {
                                       resources.focusHandled();
-                                      if (props.docked) node.focus();
+                                      if (props.docked || platform.idiom !== 'terminal')
+                                        node.focus();
                                     }
                                   }
                                 : undefined
@@ -643,22 +752,20 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             })}
                             tooltip={textTooltip(() => tab().title, 'bottom')}
                             style={{
-                              minHeight: 26,
-                              height: 26,
+                              minHeight: platform.idiom === 'terminal' ? 26 : 24,
+                              height: platform.idiom === 'terminal' ? 26 : 24,
                               paddingLeft: 8,
                               paddingRight: 4,
-                              borderRadius: radius(8),
+                              borderRadius: radius(7),
                               flexDirection: 'row',
                               alignItems: 'center',
                               justifyContent: 'flex-start',
                               gap: 6,
                               maxWidth: 192,
-                              cursor:
-                                tabs().length > 1 ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
+                              cursor: draggable() ? (dragging() ? 'grabbing' : 'grab') : 'pointer',
                             }}
-                            hoverStyle={{ opacity: 0.9 }}
-                            activeStyle={{ opacity: 0.78 }}
-                            focusStyle={{ backgroundColor: C.pressed }}
+                            activeStyle={quietActiveStyle()}
+                            focusVisibleStyle={quietFocusStyle()}
                           >
                             <Icon
                               name={tabIcon(tab())}
@@ -685,7 +792,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             >
                               {shortTitle()}
                             </Text>
-                          </Button>
+                          </Tab>
                         </View>
                         <Button
                           onPress={inputAction(resources.closeTab, {
@@ -704,6 +811,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                             alignItems: 'center',
                             justifyContent: 'center',
                           }}
+                          hoverStyle={quietHoverStyle()}
+                          activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
                           <Icon name="close" size={12} color={C.muted} />
@@ -712,7 +821,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                     );
                   }}
                 </Each>
-                <If when={tabReorder.state()?.insideTrack}>
+                <If when={tabs().length > 1 && tabReorder.state()?.insideTrack}>
                   <View
                     style={[
                       {
@@ -749,7 +858,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             >
               <Icon name="plus" size={14} color={C.muted} />
             </Button>
-          </View>
+          </Tabs>
         </Scroll>
 
         {/* Right Stage Controls: Fullscreen / Exit Fullscreen + Close */}
@@ -781,7 +890,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               </If>
               <Button
                 accessibilityLabel={tr('Close workspace preview')}
-                onPress={inputAction(resources.close, closeTarget)}
+                onPress={inputAction(resources.close, closeTarget())}
                 tooltip={textTooltip(() => tr('Close workspace preview · Esc'), 'bottom')}
                 style={{
                   width: 28,
@@ -794,7 +903,13 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="close" size={14} color={C.muted} />
+                <Icon
+                  name={
+                    props.docked ? (isRtlLayout() ? 'sidebarCollapse' : 'panelRightClose') : 'close'
+                  }
+                  size={props.docked ? 15 : 14}
+                  color={C.secondary}
+                />
               </Button>
             </View>
           }
@@ -873,7 +988,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
       {/* Workspace Files Browser */}
       <If when={resources.active() === 'files'}>
         <View style={{ flex: 1, minHeight: 0, padding: 8 }}>
-          <WorkspaceFiles model={resources.files} />
+          <WorkspaceFiles model={resources.files} dragFile={dragFile} />
         </View>
       </If>
 
@@ -1066,7 +1181,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                   navigation={resources.fileNavigation(current.model.target, current.sessionId)}
                   canAsk={resources.canPrompt}
                   selectionAsk={{
-                    insideDialog: !props.docked,
+                    insideDialog: platform.idiom === 'terminal' && !props.docked,
                     mode: () => resources.selectionAskMode(current.sessionId, current.instance),
                     get viewChat() {
                       return resources.fullscreen()

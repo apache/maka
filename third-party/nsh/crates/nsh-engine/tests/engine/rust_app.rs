@@ -489,6 +489,7 @@ fn a_rust_back_listener_goes_with_its_owner() {
         ChannelSink(tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut switch = None;
     // Whether the root listens to the back button after what came.
     let listens = |rx: &Receiver<MountBatch>, switch: &mut Option<u32>| {
@@ -740,6 +741,7 @@ fn content_a_component_does_not_place_is_not_shown() {
         data_dir: None,
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut parents: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut texts = Vec::new();
     let mut collect = |wait: Duration| {

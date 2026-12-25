@@ -816,7 +816,7 @@ pub(super) struct ListState {
     pub(super) horizontal: bool,
     /// Shown mirrored (a horizontal list right to left): laid out left to
     /// right, so the content's left padding is its main axis' end.
-    mirrored: bool,
+    pub(super) mirrored: bool,
     pub(super) inverted: bool,
     /// `maintainVisibleContentPosition`'s `autoscrollToBottomThreshold`:
     /// a list that is not inverted follows the end of its content while
@@ -885,6 +885,12 @@ pub(super) struct ListState {
     pub(super) offset: f32,
     /// Main-axis size of the list viewport (from layout).
     pub(super) viewport: f32,
+    /// The border before the content of a list that scrolls itself, along
+    /// the main axis ([`Core::list_border`]): its lengths and offsets here
+    /// are inside its borders, its cells' frames count from their outside.
+    ///
+    /// [`Core::list_border`]: super::Core::list_border
+    pub(super) border_start: f32,
     /// The list's `contentInset` along the main axis (leading, trailing):
     /// its offsets run from `-leading` to the content's end plus
     /// `trailing`, as the platforms scroll it.
@@ -1027,6 +1033,7 @@ impl ListState {
             prefetched: None,
             offset: 0.0,
             viewport: 0.0,
+            border_start: 0.0,
             inset: (0.0, 0.0),
             dirty: true,
             cells_cross: f32::NAN,
@@ -1651,6 +1658,30 @@ impl ListState {
     /// The scroll a splice asked for, once.
     pub(super) fn take_splice_anchor(&mut self) -> f32 {
         std::mem::take(&mut self.splice_anchor)
+    }
+
+    /// A platform clamps the offset as the viewport grows or the content
+    /// shrinks, and reports where it went only later (Android at its next
+    /// layout, and step by step while the resize animates). A list that
+    /// follows its end is no further than the end it last anchored to:
+    /// scrolling on from the offset before the clamp would count it twice.
+    /// Bottom-aligned lists scroll to the nearer end themselves, and a list
+    /// without a height does not anchor its end.
+    pub(super) fn clamp_to_anchored_end(&mut self) {
+        if self.follow_end.is_none()
+            || self.parent
+            || self.inverted
+            || self.bottom()
+            || self.viewport <= 0.0
+            || self.user_owns_scroll()
+        {
+            return;
+        }
+        // A splice moved the offset already, not yet the platform.
+        let past = self.offset - self.splice_anchor - self.anchored_end;
+        if past > 0.0 {
+            self.offset -= past;
+        }
     }
 
     /// Records a `ScrollBy` sent to the platform.

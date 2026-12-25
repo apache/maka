@@ -20,7 +20,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  adjacentChat,
+  adjacentChatKey,
   beginBatch,
+  botReadTarget,
   planBatch,
   reconcile,
   selectableChats,
@@ -285,4 +288,59 @@ test('a delete confirmation binds the exact selection, revision and connection, 
   );
   epoch++;
   assert.equal(next.canConfirm(selection), false);
+});
+
+test('keyboard switching follows displayed order across hosts and wraps only within the list', () => {
+  const a = row('home', '1');
+  const b = row('work', '1');
+  const c = row('work', '2');
+  const rows = [b, c, a];
+  assert.equal(adjacentChat(rows.values(), b.key, 1), c);
+  assert.equal(adjacentChat(rows.values(), a.key, -1), c);
+  assert.equal(adjacentChat(rows, b.key, -1), a);
+  assert.equal(adjacentChat(rows, a.key, 1), b);
+  assert.equal(adjacentChat([a], a.key, 1), undefined);
+  assert.equal(adjacentChat([b, c], a.key, -1), undefined);
+});
+
+test('keyboard navigation follows visible chat identities and stops at either edge', () => {
+  const rows = [{ key: 'b' }, { key: 'a' }, { key: 'c' }];
+  assert.equal(adjacentChatKey([], undefined, 1), undefined);
+  assert.equal(adjacentChatKey(rows, undefined, 1), 'b');
+  assert.equal(adjacentChatKey(rows, undefined, -1), 'c');
+  assert.equal(adjacentChatKey(rows, 'b', -1), 'b');
+  assert.equal(adjacentChatKey(rows, 'c', 1), 'c');
+  assert.equal(adjacentChatKey(rows, 'a', -1), 'b');
+  assert.equal(adjacentChatKey(rows, 'a', 1), 'c');
+  assert.equal(adjacentChatKey(rows, 'removed', 1), undefined);
+});
+
+test('Baka marks only unread cursors, including an outbox outside the loaded catalog', () => {
+  const host = { rootId: 'mac' };
+  const outbox = { sessionId: 'baka', through: 7, readThrough: 5 };
+  const bot = { host, generation: 2, outbox };
+  const session = { session: { hasUnread: true, tailMessageId: 'tail' } };
+  const caughtUp = { ...bot, outbox: { ...outbox, readThrough: 7 } };
+  assert.equal(botReadTarget(caughtUp), undefined);
+  assert.deepEqual(botReadTarget(bot), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: 7,
+    messageId: undefined,
+  });
+  assert.deepEqual(botReadTarget({ ...caughtUp, session }), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: undefined,
+    messageId: 'tail',
+  });
+  assert.deepEqual(botReadTarget({ ...bot, session }), {
+    rootId: 'mac',
+    generation: 2,
+    sessionId: 'baka',
+    through: 7,
+    messageId: 'tail',
+  });
 });

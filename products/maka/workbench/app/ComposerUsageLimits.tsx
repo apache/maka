@@ -29,6 +29,7 @@ import {
   C,
   captionTextStyle,
   composerToolbarControlStyle,
+  dropdownMotionProps,
   floatingStyle,
   menuDetailTextStyle,
   stateLayer,
@@ -110,6 +111,7 @@ function ComposerUsagePopover(props: {
       placement="top"
       align="end"
       offset={8}
+      {...dropdownMotionProps('top', 'end')}
       margin={8}
       popupStyle={{
         ...floatingStyle(),
@@ -135,7 +137,7 @@ function ComposerUsagePopover(props: {
           <If when={balanceSummary() !== null}>
             <Text
               style={[
-                { ...captionTextStyle, color: C.secondary },
+                { ...captionTextStyle, color: C.secondary, fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -165,7 +167,7 @@ function ComposerUsagePopover(props: {
             />
             <Text
               style={[
-                { ...menuDetailTextStyle, color: toneColor() },
+                { ...menuDetailTextStyle, color: toneColor(), fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >
@@ -194,7 +196,7 @@ function ComposerUsagePopover(props: {
             </View>
             <Text
               style={[
-                { ...menuDetailTextStyle, color: toneColor() },
+                { ...menuDetailTextStyle, color: toneColor(), fontVariant: ['tabular-nums'] },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}
             >

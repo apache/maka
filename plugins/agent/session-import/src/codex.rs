@@ -40,8 +40,8 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
     file.with_reader(move |reader| {
         Ok((|| {
             let mut converter = Converter::new(expected);
-            let fingerprint = jsonl::scan(reader, length, |line| converter.accept(line))?;
-            if !converter.has_meta {
+            let fingerprint = jsonl::scan_zstd(reader, length, |line| converter.accept(line))?;
+            if !converter.meta.matched() {
                 return Err(Error::Invalid("Codex session metadata is missing"));
             }
             let records = converter.records.finish()?;
@@ -67,6 +67,49 @@ pub async fn read(file: &PinnedFile, expected_session_id: &str) -> Result<Transc
     .await?
 }
 
+pub(super) struct MetaTracker {
+    expected: String,
+    matched: bool,
+    allowed_ancestors: BTreeSet<String>,
+}
+impl MetaTracker {
+    pub(super) fn new(expected: String) -> Self {
+        Self {
+            expected,
+            matched: false,
+            allowed_ancestors: BTreeSet::new(),
+        }
+    }
+    pub(super) fn matched(&self) -> bool {
+        self.matched
+    }
+    pub(super) fn observe(
+        &mut self,
+        id: Option<&str>,
+        session_id: Option<&str>,
+        forked_from_id: Option<&str>,
+    ) -> Result<(), Error> {
+        let observed = id.or(session_id);
+        let accepted = if !self.matched {
+            observed == Some(self.expected.as_str())
+        } else {
+            observed == Some(self.expected.as_str())
+                || observed.is_some_and(|oid| self.allowed_ancestors.contains(oid))
+        };
+        if !accepted {
+            return Err(Error::Invalid(
+                "Codex session metadata differs from selected session",
+            ));
+        }
+        self.matched = true;
+        if let Some(parent) = forked_from_id.filter(|value| !value.is_empty()) {
+            identity(parent)?;
+            self.allowed_ancestors.insert(parent.to_owned());
+        }
+        Ok(())
+    }
+}
+
 struct Call {
     key: String,
     turn: String,
@@ -74,7 +117,7 @@ struct Call {
 }
 struct Converter {
     expected: String,
-    has_meta: bool,
+    meta: MetaTracker,
     cwd: Option<String>,
     model: Option<String>,
     turn: Option<String>,
@@ -86,8 +129,8 @@ struct Converter {
 impl Converter {
     fn new(expected: String) -> Self {
         Self {
+            meta: MetaTracker::new(expected.clone()),
             expected,
-            has_meta: false,
             cwd: None,
             model: None,
             turn: None,
@@ -113,15 +156,15 @@ impl Converter {
         let content = match envelope.kind {
             Kind::SessionMeta => {
                 let meta: Meta = decode(payload, line.number)?;
-                if meta.session_id.as_ref().or(meta.id.as_ref()) != Some(&self.expected) {
-                    return Err(Error::Invalid(
-                        "Codex session metadata does not match the selected session",
-                    ));
+                let first = !self.meta.matched();
+                self.meta.observe(
+                    meta.id.as_deref(),
+                    meta.session_id.as_deref(),
+                    meta.forked_from_id.as_deref(),
+                )?;
+                if first || self.cwd.is_none() {
+                    self.cwd = source_cwd(meta.cwd).or(self.cwd.take());
                 }
-                if !self.has_meta {
-                    self.cwd = source_cwd(meta.cwd);
-                }
-                self.has_meta = true;
                 None
             }
             Kind::TurnContext => {
@@ -243,10 +286,16 @@ impl Converter {
                         namespace,
                         input,
                     } => Some(self.call(line.number, call_id, name, namespace, input)?),
-                    Response::Output {
+                    Response::CustomOutput {
                         call_id,
                         output,
                         id,
+                    }
+                    | Response::FunctionOutput {
+                        call_id: Some(call_id),
+                        output,
+                        id,
+                        ..
                     } => {
                         identity(&call_id)?;
                         source_id = id;
@@ -274,6 +323,43 @@ impl Converter {
                         self.track_turn(&record.source_turn_id)?;
                         self.records.push(record)?;
                         return Ok(());
+                    }
+                    Response::FunctionOutput {
+                        call_id: None,
+                        output,
+                        id: Some(id),
+                        name: Some(name),
+                    } => {
+                        identity(&id)?;
+                        identity(&name)?;
+                        if output.is_null() {
+                            return Err(Error::Invalid("Codex tool output is absent"));
+                        }
+                        source_id = Some(id);
+                        let text = match output {
+                            serde_json::Value::String(text) => text,
+                            serde_json::Value::Array(items) => {
+                                let extracted = items
+                                    .iter()
+                                    .filter_map(|item| {
+                                        item.as_str().or_else(|| {
+                                            item.get("text").and_then(serde_json::Value::as_str)
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                if extracted.is_empty() {
+                                    serde_json::to_string(&items)?
+                                } else {
+                                    extracted
+                                }
+                            }
+                            other => serde_json::to_string(&other)?,
+                        };
+                        Some(Content::Note { text })
+                    }
+                    Response::FunctionOutput { call_id: None, .. } => {
+                        return Err(Error::Invalid("missing Codex tool call_id"));
                     }
                     Response::Other => None,
                 }

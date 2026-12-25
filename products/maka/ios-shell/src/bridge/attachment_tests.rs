@@ -363,7 +363,7 @@ async fn known_non_execution_is_retryable_after_confirm() {
             )
             .await;
             let reply = events.recv().await.unwrap();
-            assert!(reply["reply"]["notSubmitted"].is_string(), "{reply}");
+            assert!(reply["reply"]["rejected"].is_string(), "{reply}");
             assert!(reply.get("error").is_none(), "{reply}");
         }
     })
@@ -440,7 +440,7 @@ async fn progress_fixture(
             const {rootId} = data;
             try {
                 const reply = await host.call('ios.hostMutate', { ...data, operationId: randomUUID() }, {timeout: 0});
-                host.post('test.event', reply.rejected ? {rootId, error: reply.rejected} : {rootId, reply});
+                host.post('test.event', {rootId, reply});
             } catch (error) {
                 host.post('test.event', {rootId, error: String(error)});
             }
@@ -768,6 +768,77 @@ async fn attachment_cancel_before_prepare_closes_without_confirm() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_picker_streams_large_snapshot_until_cancelled() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large.bin");
+    let size = 16 * 1024 * 1024 + 1;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    let channel = HostChannel::new();
+    let attached = HostBridge::attach(channel.clone(), dir.path().into(), Handle::current())
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (generation, session, _anchor) = progress_host(&attached.bridge, &listener, "root").await;
+    let (mut app, mut events) = attachment_driver(&attached, &channel);
+    app.on_open_dialog(vec![path.clone()]).unwrap();
+    channel
+        .send("test.pickUpload", json!({"generation": generation}))
+        .unwrap();
+    app.wait_until("file dialog", Duration::from_secs(5), |screen| {
+        !screen.file_requests().is_empty()
+    })
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"name":"large.bin","size":size,"mime":"application/octet-stream"})
+    );
+    std::fs::remove_file(path).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(socket).await.unwrap();
+        assert_eq!(
+            read_frame(&mut ws).await["request"]["session"],
+            session.to_string()
+        );
+        send_frame(&mut ws, json!({"kind":"accepted"})).await;
+        let call = read_frame(&mut ws).await;
+        assert_eq!(call["method"], "uploadAttachment");
+        assert_eq!(call["input"]["bytes"], size);
+        let resource = read_frame(&mut ws).await;
+        assert_eq!(resource["file"]["length"], size);
+        send_frame(&mut ws, json!({"kind":"ready"})).await;
+        let mut digest = Sha256::new();
+        let mut remaining = size;
+        while remaining > 0 {
+            let prefix = ws.next().await.unwrap().unwrap().into_data();
+            let len = u32::from_be_bytes(prefix.as_ref().try_into().unwrap()) as u64;
+            assert!((1..=remaining.min(64 * 1024)).contains(&len));
+            let part = ws.next().await.unwrap().unwrap().into_data();
+            assert_eq!(part.len() as u64, len);
+            assert!(part.iter().all(|byte| *byte == 0));
+            digest.update(part);
+            remaining -= len;
+        }
+        assert_eq!(
+            call["input"]["digest"],
+            format!("sha256:{}", hex::encode(digest.finalize()))
+        );
+        channel.send("test.cancelUpload", Value::Null).unwrap();
+        assert_eq!(events.recv().await.unwrap()["kind"], "cancelled");
+        assert!(matches!(
+            ws.next().await,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_recovers_confirmed_upload_ahead_of_stalled_journal_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let channel = HostChannel::new();
@@ -995,29 +1066,8 @@ async fn document_preview_rejects_paths_and_revoked_blobs_before_presentation() 
         .unwrap();
     assert_eq!(
         event,
-        json!({"unsupported":true,"path":"TypeError","revoked":"TypeError"})
+        json!({"unsupported":true,"path":"TypeError","revoked":"TypeError","uploadPath":"TypeError","forged":"TypeError"})
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn playback_requires_live_blob_and_dispose_removes_the_staged_movie() {
-    let dir = tempfile::tempdir().unwrap();
-    let channel = HostChannel::new();
-    let attached = HostBridge::attach(channel.clone(), dir.path().into(), Handle::current())
-        .await
-        .unwrap();
-    let (_app, mut events) = attachment_driver(&attached, &channel);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        channel.send("test.playback", Value::Null).unwrap();
-        let event = events.recv().await.unwrap();
-        let path = event["path"].as_str().expect("playback file");
-        assert_eq!(std::fs::read(path).unwrap(), [0, 255]);
-        channel.send("test.disposePlayback", Value::Null).unwrap();
-        assert_eq!(events.recv().await.unwrap(), json!({"revoked":true}));
-        assert!(!std::path::Path::new(path).exists());
-    })
-    .await
-    .unwrap();
 }
 
 fn attachment_driver(
@@ -1042,9 +1092,9 @@ fn attachment_driver(
         host.on('test.document', async () => {
             const preview = iosAttachments.documentPreview('application/pdf', 'Report.pdf');
             const present = preview.present.bind(preview);
-            const rejected = async value => {
+            const rejected = async (value, use = present) => {
                 try {
-                    await present(value);
+                    await use(value);
                     return null;
                 } catch (err) {
                     return err.name;
@@ -1054,26 +1104,26 @@ fn attachment_driver(
             URL.revokeObjectURL(url);
             const path = await rejected('file:///synthetic.pdf');
             const revoked = await rejected(url);
+            const upload = source => iosAttachments.upload('root', 1, 'conversation', 'bad', 'file', source);
+            const uploadPath = await rejected('file:///synthetic.pdf', upload);
+            const forged = await rejected({ path: '/synthetic.pdf', size: 1 }, upload);
             preview.dispose();
             host.post('test.uploadEvent', {
                 unsupported: iosAttachments.documentPreview('text/html', 'Report.pdf') === null,
-                path, revoked,
+                path, revoked, uploadPath, forged,
             });
         });
-        host.on('test.playback', async () => {
-            const url = URL.createObjectURL(new Blob([new Uint8Array([0, 255])]));
-            const file = await iosAttachments.playback(url, 'video/mp4');
-            URL.revokeObjectURL(url);
-            host.on('test.disposePlayback', async () => {
+        host.on('test.pickUpload', async ({generation}) => {
+            try {
+                const [file] = await iosAttachments.pickFiles(1, 64 * 1024 * 1024);
+                host.post('test.uploadEvent', {name: file.name, size: file.size, mime: file.mime});
+                const result = iosAttachments.upload('root', generation, 'conversation',
+                    'attempt', file.name, file);
                 file.dispose();
-                try {
-                    await iosAttachments.playback(url, 'video/mp4');
-                    host.post('test.uploadEvent', {revoked:false});
-                } catch {
-                    host.post('test.uploadEvent', {revoked:true});
-                }
-            });
-            host.post('test.uploadEvent', {path:file.path});
+                host.post('test.uploadEvent', await result);
+            } catch (err) {
+                host.post('test.uploadEvent', {error: String(err)});
+            }
         });
         host.on('test.upload', async ({generation, attempt = 'attempt'}) => {
             const url = URL.createObjectURL(new File([new Uint8Array([0, 255])], 'raw.bin'));
@@ -1095,7 +1145,7 @@ fn attachment_driver(
     "#
         .into(),
     )
-    .with_capabilities_json(Some(r#"{"host":true}"#))
+    .with_capabilities_json(Some(r#"{"host":true,"picker":true}"#))
     .unwrap()
     .into();
     (nsh_testing::Headless::start(config).unwrap(), receive)

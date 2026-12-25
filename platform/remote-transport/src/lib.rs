@@ -17,6 +17,7 @@
  * under the License.
  */
 
+mod dns;
 mod peer;
 mod room;
 #[cfg(feature = "server-api-client")]
@@ -24,6 +25,7 @@ mod server_api;
 #[cfg(feature = "server-api-client")]
 pub use server_api::{
     SERVER_API_ALPN, ServerApiRelayTransport, ServerInvitation, ServerProfile, ServerRelayTarget,
+    is_authenticated_https_fallback, lookup_relay_grant,
 };
 mod tls;
 pub mod websocket;
@@ -39,10 +41,12 @@ pub mod server;
 
 pub use peer::{
     HOST_ALPN, LocalAccessBlocked, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint,
-    PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
+    PeerStream, Relay, RelayAuthRejected, SLEEP_WATCH_TICK, StreamBudgetExhausted,
+    sleep_resume_detected,
 };
 pub use room::{
-    ROOM_ALPN, RoomConnection, RoomLinkMetrics, room_link_metrics, room_recv, room_recv_limited,
+    MODEL_SHARE_ALPN_V1, ROOM_ALPN, ROOM_ALPN_V2, ROOM_ALPN_V3, RoomConnection, RoomLinkMetrics,
+    RoomRecvStream, RoomSendStream, mux, room_link_metrics, room_recv, room_recv_limited,
     room_send,
 };
 pub use tls::TlsTrust;

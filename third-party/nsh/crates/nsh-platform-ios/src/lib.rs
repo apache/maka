@@ -70,6 +70,7 @@ mod decor;
 pub mod dev;
 #[cfg(feature = "embed")]
 pub mod embed;
+pub mod file_budget;
 mod file_drop;
 mod fps;
 mod gpu;
@@ -85,6 +86,7 @@ mod native_view;
 mod navigation;
 mod net;
 mod picker;
+mod plugin_surface;
 mod presenting;
 mod press;
 mod scroll_edge;
@@ -94,6 +96,7 @@ mod selectable_view;
 mod shader;
 mod sight;
 mod split;
+mod spring;
 mod state_words;
 // Sound (`Sound`, `AudioPlayer`), system media controls and the notification
 // center, shared with macOS.

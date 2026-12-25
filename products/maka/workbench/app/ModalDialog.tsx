@@ -19,10 +19,12 @@
 
 import {
   cleanup,
+  effect,
   keyboardFrame,
   platform,
   safeArea,
   signal,
+  split,
   Text,
   untracked,
   View,
@@ -31,9 +33,38 @@ import {
   type Signal,
   type ViewStyle,
 } from 'nsh';
-import { Dialog } from 'nsh/base';
+import { Dialog, Presence, type DialogProps, type DialogChangeReason } from 'nsh/base';
 import { dialogTop } from './chrome';
-import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
+import { Icon } from './Icon';
+import { tr } from './locale';
+import {
+  Button,
+  C,
+  controlStyle,
+  dialogElevation,
+  fontSizes,
+  prettyTextClass,
+  fontWeights,
+  lineWidth,
+  motion,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  textTooltip,
+} from './ui';
+
+/**
+ * Shared enter/exit classes for modal dialogs and full-screen overlays.
+ * Card scales 0.96 -> 1 with opacity (250ms in / 150ms out); empty on terminal.
+ */
+export function dialogMotionProps(): { startingClass?: string; endingClass?: string } {
+  if (platform.idiom === 'terminal') return {};
+  return {
+    startingClass: `opacity-0 scale-[${motion.scaleModal}]`,
+    endingClass: `opacity-0 scale-[${motion.scaleModal}] duration-${motion.overlayExit}`,
+  };
+}
 
 const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
 type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
@@ -49,7 +80,102 @@ export const hasOpenModalSurface = (insideDialog = false) =>
  * Main-window modal `<Dialog>` wrapper: tracks mounted modal dialogs so page-level
  * `Escape` bindings (such as Settings) yield while any main-window dialog is open.
  */
-export function WindowDialog(props: Parameters<typeof Dialog>[0]) {
+export function WindowDialog(
+  props: DialogProps & { startingClass?: string; endingClass?: string },
+) {
+  const [anim, dialog] = split(props, ['startingClass', 'endingClass']);
+  if (anim.startingClass == null && anim.endingClass == null) {
+    return (
+      <If when={props.open !== false}>
+        <MountedDialog {...dialog} />
+      </If>
+    );
+  }
+
+  const [body, host] = split(dialog, [
+    'open',
+    'children',
+    'class',
+    'style',
+    'backdropClass',
+    'backdropStyle',
+    'backdropTestID',
+    'onOpenChange',
+    'onClose',
+  ]);
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const close = () => {
+    if (untracked(phase) === 'open') phase.set('closing');
+  };
+  effect(() => {
+    if (body.open !== false) phase.set('open');
+    else close();
+  });
+  const cancel = ({ reason }: { reason: DialogChangeReason }) => {
+    if (phase() !== 'open') return;
+    host.onCancel?.({ reason });
+    const allowed =
+      reason === 'swipe'
+        ? host.closeOnSwipe
+        : reason === 'cancel'
+          ? host.closeOnEscape
+          : host.closeOnBackdropPress;
+    if (allowed !== false) {
+      close();
+      body.onOpenChange?.({ open: false, reason });
+    }
+  };
+  return (
+    <If when={phase() !== 'closed'}>
+      <MountedDialog
+        {...host}
+        animation="none"
+        closeOnEscape={false}
+        closeOnBackdropPress={false}
+        closeOnSwipe={false}
+        onCancel={cancel}
+        style={{ flex: 1, pointerEvents: 'box-none' }}
+      >
+        <If when={body.backdropClass != null || body.backdropStyle != null}>
+          <Presence
+            when={phase() === 'open'}
+            class={`absolute inset-0 transition-opacity duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)]`}
+            startingClass={anim.startingClass == null ? undefined : 'opacity-0'}
+            endingClass={
+              anim.endingClass == null ? undefined : `opacity-0 duration-${motion.overlayExit}`
+            }
+          >
+            <View
+              testID={body.backdropTestID}
+              class={`absolute inset-0 ${body.backdropClass ?? ''}`}
+              style={body.backdropStyle}
+              focusable={false}
+              accessibilityElementsHidden
+              onPress={() => cancel({ reason: 'backdropPress' })}
+            />
+          </Presence>
+        </If>
+        <Presence
+          when={phase() === 'open'}
+          class={`transition-[opacity,transform] duration-${motion.overlayEnter} ease-[cubic-bezier(0.22,1,0.36,1)] ${body.class ?? ''}`}
+          style={body.style}
+          startingClass={anim.startingClass}
+          endingClass={anim.endingClass}
+          onClose={() => {
+            if (phase() === 'closing') {
+              phase.set('closed');
+              body.onClose?.();
+            }
+          }}
+        >
+          {body.children}
+        </Presence>
+      </MountedDialog>
+    </If>
+  );
+}
+
+function MountedDialog(props: DialogProps) {
   const modals = openModalSurfaces();
   modals.set(untracked(modals) + 1);
   cleanup(() => {
@@ -70,14 +196,17 @@ const WIDTHS = { alert: 400, form: 520, editor: 720 } as const;
  */
 export function ModalDialog(props: {
   size: keyof typeof WIDTHS;
+  open?: boolean;
   role?: 'dialog' | 'alertdialog';
   accessibilityLabel?: string;
   accessibilityDescription?: string;
   height?: number;
   launcher?: boolean;
-  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. */
+  /** Whether clicking the backdrop scrim triggers `onCancel`. Defaults to `Boolean(props.launcher)`; opt in explicitly for read-only/browse modals so form and alert dialogs stay protected. Opting in also leaves the first control unfocused on opening: it is `DialogClose`, and `Enter` would press it. */
   dismissOnBackdrop?: boolean;
+  backdropTestID?: string;
   onOpen?(): void;
+  onClose?(): void;
   onCancel(): void;
   style?: ViewStyle;
   /** In the modal's scope but outside the card: menus its rows open. */
@@ -86,19 +215,28 @@ export function ModalDialog(props: {
 }) {
   const insets = () => safeArea();
   const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
-  const dismissOnBackdrop = props.dismissOnBackdrop ?? Boolean(props.launcher);
+  const dismissOnBackdrop = () => props.dismissOnBackdrop ?? Boolean(props.launcher);
+  const terminal = platform.idiom === 'terminal';
   return (
     <WindowDialog
-      animation="none"
+      open={props.open}
+      {...dialogMotionProps()}
+      class={props.launcher ? 'origin-top' : undefined}
       role={props.role}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityDescription={props.accessibilityDescription}
+      autoFocus={!props.dismissOnBackdrop}
       closeOnEscape={false}
       closeOnBackdropPress={false}
       closeOnSwipe={false}
       onOpen={props.onOpen}
-      onCancel={props.onCancel}
-      backdropStyle={dismissOnBackdrop ? { backgroundColor: C.scrim } : undefined}
+      onClose={props.onClose}
+      onCancel={({ reason }) => {
+        if (!dismissOnBackdrop() && reason === 'backdropPress') return;
+        props.onCancel();
+      }}
+      backdropTestID={props.backdropTestID}
+      backdropStyle={!terminal || dismissOnBackdrop() ? { backgroundColor: C.scrim } : undefined}
       style={{
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
@@ -110,7 +248,9 @@ export function ModalDialog(props: {
           (props.launcher && windowSize().height >= 480
             ? Math.round(windowSize().height / 8)
             : dialogTop(16)) + insets().top,
-        ...(dismissOnBackdrop ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
+        ...(!terminal || dismissOnBackdrop()
+          ? { pointerEvents: 'box-none' }
+          : { backgroundColor: C.scrim }),
       }}
     >
       <View
@@ -150,32 +290,61 @@ export const dialogCardStyle = () => ({
 export function DialogHeader(props: {
   title: string;
   icon?: JSX.Element;
+  trailing?: JSX.Element;
   detail?: string;
   wrapTitle?: boolean;
 }) {
-  const title = (
-    <Text
-      role="header"
-      style={[
-        { ...textStyle, fontWeight: fontWeights.semibold, color: C.text, flexShrink: 1 },
-        props.wrapTitle ? undefined : { numberOfLines: 2 },
-      ]}
-    >
-      {props.title}
-    </Text>
-  );
   return (
     <View style={{ gap: 8 }}>
-      <If when={props.icon} else={title}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          {props.icon}
-          {title}
-        </View>
-      </If>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        {props.icon}
+        <Text
+          role="header"
+          style={[
+            {
+              ...textStyle,
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+              flexGrow: 1,
+              flexShrink: 1,
+            },
+            props.wrapTitle ? undefined : { numberOfLines: 2 },
+          ]}
+        >
+          {props.title}
+        </Text>
+        {props.trailing}
+      </View>
       <If when={props.detail}>
-        <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
+        <Text class={prettyTextClass} style={{ ...textStyle, color: C.secondary }}>
+          {props.detail}
+        </Text>
       </If>
     </View>
+  );
+}
+
+/** Ends the title row of a dialog with nothing to submit, in place of a footer. */
+export function DialogClose(props: { disabled?: boolean; onPress(): void }) {
+  return (
+    <Button
+      accessibilityLabel={tr('Close')}
+      tooltip={textTooltip(() => tr('Close · Esc'))}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      style={{
+        ...controlStyle(),
+        width: 32,
+        paddingHorizontal: 0,
+        alignItems: 'center',
+        flexShrink: 0,
+      }}
+      hoverStyle={quietHoverStyle()}
+      activeStyle={quietActiveStyle()}
+      focusStyle={quietFocusStyle()}
+    >
+      <Icon name="close" color={C.secondary} />
+    </Button>
   );
 }
 

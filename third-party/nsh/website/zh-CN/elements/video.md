@@ -10,6 +10,11 @@ demo: el-video
 
 视频视图用平台自带的播放器播放视频文件或视频流：iOS 和 Mac Catalyst 上是 AVPlayer，Android 上是 MediaPlayer。播放通过属性控制（`paused`、`muted`、`rate` 等），因此播放器会像其他视图一样跟随你的状态。Rust 用 `video(url)` 创建，TSX 用从 `nsh` 导入的 `<Video>`。
 
+在 iOS 和 Mac Catalyst 上，`src` 也接受同一 JS 运行时里 `URL.createObjectURL(blob)` 生成的 URL。
+请指定 Blob 的视频类型（如 `video/mp4` 或 `video/quicktime`）。NSH 为 AVPlayer 准备临时文件，
+不需要应用申请文件权限，切换视频或卸载播放器时会删除文件。设置 `src` 后撤销 URL 不影响当前播放器播放和跳转，
+但再次加载该 URL 会触发 `onError`。
+
 ```tsx tabs
 import { signal, Text, Video, type VideoRef, View } from "nsh";
 
@@ -136,4 +141,5 @@ video(url)
 - iOS 在 `AVPlayerLayer` 中绘制视频，设置 `controls` 时使用系统播放器视图；AVFoundation 在第一次创建视频时才加载。
 - 在 iOS 上，`audioSession="playback"` 或 `"mixWithOthers"` 允许视频在后台继续播放，应用的 `Info.plist` 还需包含
   `UIBackgroundModes: ["audio"]`（打包应用可通过 `nsh.json` 的 `ios.infoPlist` 设置）。切回 `"default"` 后恢复系统的自动后台播放策略。
-- Android 用 MediaPlayer 在 TextureView 上播放，`controls` 使用 MediaController。
+- Android 用 MediaPlayer 在 TextureView 上播放，`controls` 使用 MediaController。视频播放时屏幕保持常亮。拔下耳机或蓝牙耳机断开时，
+  正在出声的视频会暂停；`paused` 再变为 `false` 时继续播放。

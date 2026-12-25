@@ -33,6 +33,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::LazyLock;
 
 fn body_digest(body: &str) -> [u8; 32] {
     Sha256::digest(body.as_bytes()).into()
@@ -266,6 +267,19 @@ pub(crate) struct Postings {
     grams: Option<String>,
 }
 
+pub(crate) const INSERT_META_SQL: &str = r#"
+    INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags,block_id,block_slot)
+    SELECT d.id,d.namespace_id,first.sequence,d.at,
+           CASE d.role WHEN '"tool_call"' THEN 1 WHEN '"tool_result"' THEN 2 ELSE 0 END
+           + 4*(1-d.transcript_visible) + ?2,d.block_id,d.block_slot
+    FROM agent_recall_messages d
+    JOIN agent_recall_messages first INDEXED BY agent_recall_turn
+      ON first.namespace_id=d.namespace_id AND first.turn=d.turn
+    WHERE d.id=?1 AND d.body_bytes>0 AND d.internal=0
+      AND d.body_ref_sequence IS NULL AND d.role<>'"compaction"'
+    ORDER BY first.sequence,first.ordinal LIMIT 1
+    ON CONFLICT(id) DO NOTHING"#;
+
 impl Postings {
     pub(super) fn new(
         id: i64,
@@ -287,17 +301,7 @@ impl Postings {
 
     pub(super) fn insert_meta(&self, c: &Connection) -> Result<bool, StoreError> {
         let inserted = c
-            .prepare_cached(
-                r#"INSERT INTO agent_recall_meta(id,ns_id,turn_seq,at,flags,block_id,block_slot)
-               SELECT id,namespace_id,(SELECT sequence FROM agent_recall_messages first
-                       WHERE first.namespace_id=d.namespace_id AND first.turn=d.turn
-                       ORDER BY sequence,ordinal LIMIT 1),at,
-                      CASE role WHEN '"tool_call"' THEN 1 WHEN '"tool_result"' THEN 2 ELSE 0 END
-                      + 4*(1-transcript_visible) + ?2,block_id,block_slot
-               FROM agent_recall_messages d WHERE id=?1 AND body_bytes>0 AND internal=0
-                 AND body_ref_sequence IS NULL AND role<>'"compaction"'
-               ON CONFLICT(id) DO NOTHING"#,
-            )?
+            .prepare_cached(INSERT_META_SQL)?
             .execute(params![self.id, self.flags])?;
         Ok(inserted != 0)
     }
@@ -4670,6 +4674,78 @@ fn rebuild_session_rows_filtered(
 pub(crate) const NEEDS_CATCH_UP_LATEST_SQL: &str =
     "SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?";
 
+fn session_has_recall_state(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    ns_id: crate::namespace::NamespaceId,
+) -> Result<bool, StoreError> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_recall_heads WHERE owner=?1 AND session=?2)
+            OR EXISTS(SELECT 1 FROM agent_recall_messages WHERE namespace_id=?3)
+            OR EXISTS(SELECT 1 FROM agent_recall_gaps WHERE owner=?1 AND session=?2)
+            OR EXISTS(SELECT 1 FROM agent_recall_blocks WHERE namespace_id=?3)
+            OR EXISTS(SELECT 1 FROM agent_recall_external_segments WHERE namespace_id=?3)",
+    )?
+    .query_row(params![owner, session, ns_id], |r| r.get(0))?)
+}
+
+fn stale_empty_history_needs_repair(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+    ns_id: crate::namespace::NamespaceId,
+) -> Result<bool, StoreError> {
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(false);
+    }
+    if session_has_recall_state(c, owner, session, ns_id)? {
+        return Ok(true);
+    }
+    crate::session_history::session_has_facts(c, owner, session)
+}
+
+pub(crate) fn rebuild_owner_session(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<(), StoreError> {
+    let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
+        return Ok(());
+    };
+    rebuild_deferred_session(c, ns_id.as_i64(), owner, session, false)
+}
+
+fn resolve_stale_empty_history(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<bool, CatchUpError> {
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(false);
+    }
+    let ns_id = crate::namespace::find_id(c, owner, session)?.ok_or(StoreError::SessionNotFound)?;
+    if crate::session_history::session_has_facts(c, owner, session)? {
+        return Err(CatchUpDivergence::HistoryIncomplete.into());
+    }
+    if !session_has_recall_state(c, owner, session, ns_id)? {
+        return Ok(false);
+    }
+    rebuild_owner_session(c, owner, session)?;
+    Ok(true)
+}
+
+static NEEDS_CATCH_UP_HEAD_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT rh.sequence, rh.digest,
+                (SELECT {} FROM agent_session_history h
+                 WHERE h.namespace_id=?1 AND h.sequence=rh.sequence)
+         FROM agent_recall_heads rh
+         WHERE rh.owner=?2 AND rh.session=?3",
+        super::HISTORY_PREFIX_DIGEST_SQL
+    )
+});
+
 pub(crate) fn needs_catch_up_session(
     c: &Connection,
     owner: &str,
@@ -4679,43 +4755,100 @@ pub(crate) fn needs_catch_up_session(
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
         return Ok(false);
     };
+    if !crate::cold_archive::is_archived_sync(c, owner, session)?
+        && crate::session_history::history_missing_tail(c, owner, session)?
+    {
+        return Ok(true);
+    }
     let latest: Option<i64> = c
         .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
         .query_row([ns_id], |r| r.get(0))?;
     let Some(latest) = latest else {
-        return Ok(false);
+        return stale_empty_history_needs_repair(c, owner, session, ns_id);
     };
     let target = match through {
         Some(0) => 0,
         Some(t) => number(t)?.min(latest),
         None => latest,
     };
-    let indexed: Option<i64> = c
-        .prepare_cached("SELECT sequence FROM agent_recall_heads WHERE owner=? AND session=?")?
-        .query_row(params![owner, session], |r| r.get(0))
+    let indexed: Option<(i64, String, Option<String>)> = c
+        .prepare_cached(NEEDS_CATCH_UP_HEAD_SQL.as_str())?
+        .query_row(params![ns_id, owner, session], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()?;
     Ok(match indexed {
-        None => target > 0,
-        Some(seq) => seq < 0 || seq > latest || seq < target,
+        None => target > 0 || session_has_recall_state(c, owner, session, ns_id)?,
+        Some((seq, digest, expected)) => {
+            seq < 0 || seq > latest || seq < target || expected.as_deref() != Some(digest.as_str())
+        }
     })
 }
 
-/// Fast read-only check: returns true when any session under `owner` has
-/// authoritative history facts past its durable `agent_recall_heads` watermark.
+pub(crate) fn owner_lagging_predicate() -> String {
+    format!(
+        "NOT EXISTS(SELECT 1 FROM agent_session_archives a WHERE a.namespace_id=ns.id)
+         AND (
+           COALESCE(rh.sequence, 0) <> COALESCE(
+             (SELECT MAX(sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
+             0
+           )
+           OR (
+             rh.sequence IS NOT NULL
+             AND rh.digest IS NOT COALESCE(
+               (SELECT {} FROM agent_session_history h
+                WHERE h.namespace_id=ns.id AND h.sequence=rh.sequence),
+               ''
+             )
+           )
+           OR (
+             NOT EXISTS(SELECT 1 FROM agent_session_history h WHERE h.namespace_id=ns.id)
+             AND (
+               rh.sequence IS NOT NULL
+               OR EXISTS(SELECT 1 FROM agent_recall_messages m WHERE m.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_gaps g WHERE g.owner=ns.owner AND g.session=ns.session)
+               OR EXISTS(SELECT 1 FROM agent_recall_blocks b WHERE b.namespace_id=ns.id)
+               OR EXISTS(SELECT 1 FROM agent_recall_external_segments e WHERE e.namespace_id=ns.id)
+               OR EXISTS(
+                 SELECT 1 FROM agent_run_specs sp JOIN agent_facts f ON f.run=sp.run
+                 WHERE sp.owner=ns.owner AND sp.session=ns.session
+               )
+             )
+           )
+         )",
+        super::HISTORY_PREFIX_DIGEST_SQL
+    )
+}
+
+static OWNER_LAGGING_PREDICATE: LazyLock<String> = LazyLock::new(owner_lagging_predicate);
+
+static NEEDS_CATCH_UP_OWNER_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM agent_namespaces ns
+            LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+            WHERE ns.owner=?1 AND {}
+        )",
+        OWNER_LAGGING_PREDICATE.as_str()
+    )
+});
+
+static OWNER_LAGGING_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT ns.session
+         FROM agent_namespaces ns
+         LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
+         WHERE ns.owner=?1 AND {}
+         ORDER BY ns.id
+         LIMIT 2",
+        OWNER_LAGGING_PREDICATE.as_str()
+    )
+});
+
 pub(crate) fn needs_catch_up_owner(c: &Connection, owner: &str) -> Result<bool, StoreError> {
     let lagging: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM agent_namespaces ns
-                LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
-                WHERE ns.owner=?1
-                  AND COALESCE(rh.sequence, 0) != COALESCE(
-                    (SELECT MAX(sequence) FROM agent_session_history h WHERE h.namespace_id=ns.id),
-                    0
-                  )
-            )",
-        )?
+        .prepare_cached(NEEDS_CATCH_UP_OWNER_SQL.as_str())?
         .query_row([owner], |r| r.get(0))?;
     Ok(lagging)
 }
@@ -4729,6 +4862,143 @@ pub(crate) const CATCH_UP_BATCH_LIMIT: usize = 64;
 pub(crate) struct CatchUpStep {
     pub changed: bool,
     pub has_more: bool,
+    pub history_repaired: bool,
+    pub changed_session: Option<String>,
+}
+
+/// Why a durable Recall watermark can no longer be trusted against canonical history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchUpDivergence {
+    HeadOutOfRange,
+    DigestMismatch,
+    OrphanMessages,
+    HistoryIncomplete,
+}
+
+impl CatchUpDivergence {
+    fn message(self) -> &'static str {
+        match self {
+            Self::HeadOutOfRange => "Recall head is outside canonical history; rebuild required",
+            Self::DigestMismatch => "Recall head digest mismatch; rebuild required",
+            Self::OrphanMessages => "Recall state exists without head; rebuild required",
+            Self::HistoryIncomplete => {
+                "canonical session history is incomplete; history repair required"
+            }
+        }
+    }
+
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::HeadOutOfRange => "head out of range",
+            Self::DigestMismatch => "digest mismatch",
+            Self::OrphanMessages => "orphan messages",
+            Self::HistoryIncomplete => "history incomplete",
+        }
+    }
+}
+
+pub(crate) enum SessionState {
+    Healthy,
+    Lagging,
+    Diverged,
+}
+
+pub(crate) fn session_state(
+    c: &Connection,
+    owner: &str,
+    session: &str,
+) -> Result<SessionState, StoreError> {
+    let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
+        return Ok(SessionState::Healthy);
+    };
+    let archived = crate::cold_archive::is_archived_sync(c, owner, session)?;
+    let latest: Option<i64> = c
+        .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
+        .query_row([ns_id], |r| r.get(0))?;
+    let Some(latest) = latest else {
+        if archived {
+            return Ok(SessionState::Healthy);
+        }
+        return Ok(
+            if stale_empty_history_needs_repair(c, owner, session, ns_id)? {
+                SessionState::Diverged
+            } else {
+                SessionState::Healthy
+            },
+        );
+    };
+    let head_row: Option<(i64, String)> = c
+        .prepare_cached(
+            "SELECT sequence, digest FROM agent_recall_heads WHERE owner=?1 AND session=?2",
+        )?
+        .query_row(params![owner, session], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((seq, digest)) = head_row else {
+        return Ok(if session_has_recall_state(c, owner, session, ns_id)? {
+            SessionState::Diverged
+        } else if latest > 0 {
+            SessionState::Lagging
+        } else {
+            SessionState::Healthy
+        });
+    };
+    if seq < 0 || seq > latest {
+        return Ok(SessionState::Diverged);
+    }
+    let expected: Option<String> = c
+        .prepare_cached(
+            "SELECT prefix_digest FROM agent_session_history WHERE namespace_id=?1 AND sequence=?2",
+        )?
+        .query_row(params![ns_id, seq], |r| {
+            crate::session_history::read_prefix_digest(r, 0)
+        })
+        .optional()?;
+    if expected.as_deref() != Some(digest.as_str()) {
+        return Ok(SessionState::Diverged);
+    }
+    Ok(if seq < latest {
+        SessionState::Lagging
+    } else {
+        SessionState::Healthy
+    })
+}
+
+pub(crate) enum CatchUpError {
+    Store(StoreError),
+    Diverged(CatchUpDivergence),
+}
+
+impl CatchUpError {
+    pub(crate) fn into_store(self) -> StoreError {
+        match self {
+            Self::Store(error) => error,
+            Self::Diverged(divergence) => invalid(divergence.message()),
+        }
+    }
+}
+
+impl From<StoreError> for CatchUpError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<rusqlite::Error> for CatchUpError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<serde_json::Error> for CatchUpError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+impl From<CatchUpDivergence> for CatchUpError {
+    fn from(divergence: CatchUpDivergence) -> Self {
+        Self::Diverged(divergence)
+    }
 }
 
 fn catch_up_session_inner(
@@ -4738,19 +5008,30 @@ fn catch_up_session_inner(
     session: &str,
     through: Option<u64>,
     batch_limit: Option<usize>,
-) -> Result<CatchUpStep, StoreError> {
+) -> Result<CatchUpStep, CatchUpError> {
     let empty = || CatchUpStep {
         changed: false,
         has_more: false,
+        history_repaired: false,
+        changed_session: None,
     };
     let Some(ns_id) = crate::namespace::find_id(c, owner, session)? else {
         return Ok(empty());
     };
     let latest: Option<i64> = c
-        .prepare_cached("SELECT MAX(sequence) FROM agent_session_history WHERE namespace_id=?")?
+        .prepare_cached(NEEDS_CATCH_UP_LATEST_SQL)?
         .query_row([ns_id], |r| r.get(0))?;
-    let Some(latest) = latest else {
-        return Ok(empty());
+    let latest = match latest {
+        Some(latest) => latest,
+        None => {
+            let changed = resolve_stale_empty_history(c, owner, session)?;
+            return Ok(CatchUpStep {
+                changed,
+                has_more: false,
+                history_repaired: false,
+                changed_session: changed.then(|| session.to_owned()),
+            });
+        }
     };
     let stop_at = match through {
         Some(t) => number(t)?.min(latest),
@@ -4765,9 +5046,7 @@ fn catch_up_session_inner(
     let mut after = match head_row {
         Some((seq, digest)) => {
             if seq > latest || seq < 0 {
-                return Err(invalid(
-                    "Recall head exceeds canonical history; rebuild required",
-                ));
+                return Err(CatchUpDivergence::HeadOutOfRange.into());
             }
             let expected_digest: Option<String> = c
                 .prepare_cached(
@@ -4778,7 +5057,7 @@ fn catch_up_session_inner(
                 })
                 .optional()?;
             if expected_digest.as_deref() != Some(digest.as_str()) {
-                return Err(invalid("Recall head digest mismatch; rebuild required"));
+                return Err(CatchUpDivergence::DigestMismatch.into());
             }
             if seq >= stop_at {
                 return Ok(empty());
@@ -4786,15 +5065,8 @@ fn catch_up_session_inner(
             seq
         }
         None => {
-            let orphaned: bool = c
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM agent_recall_messages WHERE namespace_id=? LIMIT 1)",
-                )?
-                .query_row([ns_id], |r| r.get(0))?;
-            if orphaned {
-                return Err(invalid(
-                    "Recall messages exist without head; rebuild required",
-                ));
+            if session_has_recall_state(c, owner, session, ns_id)? {
+                return Err(CatchUpDivergence::OrphanMessages.into());
             }
             if stop_at == 0 {
                 return Ok(empty());
@@ -4829,6 +5101,7 @@ fn catch_up_session_inner(
             break;
         }
         for (sequence, spec_id, digest, bytes) in headers {
+            let seq_u64 = unsigned(sequence)?;
             if cached_spec.as_ref().is_none_or(|(id, _)| *id != spec_id) {
                 let spec_bytes: Vec<u8> = c
                     .prepare_cached(
@@ -4837,7 +5110,7 @@ fn catch_up_session_inner(
                     .query_row([spec_id], |r| r.get(0))?;
                 let spec: RunSpec = serde_json::from_slice(&spec_bytes)?;
                 if &spec.owner != expected_owner || spec.session_id != session {
-                    return Err(StoreError::EventConflict);
+                    return Err(StoreError::EventConflict.into());
                 }
                 cached_spec = Some((spec_id, spec));
             }
@@ -4848,7 +5121,6 @@ fn catch_up_session_inner(
                     .map_err(|_| invalid("Recall fact payload exceeds u64"))?,
             };
             let fact: RecordedFact = serde_json::from_slice(&bytes)?;
-            let seq_u64 = unsigned(sequence)?;
             index_fact_in_batch(c, spec, &fact, seq_u64, Some(body_ref), &mut pending_fts)?;
             let index_step_sources = matches!(fact.fact, Fact::StepPrepared { .. })
                 && c.prepare_cached(
@@ -4876,6 +5148,8 @@ fn catch_up_session_inner(
     Ok(CatchUpStep {
         changed: any,
         has_more: !exhausted && after < stop_at,
+        history_repaired: false,
+        changed_session: None,
     })
 }
 
@@ -4887,7 +5161,32 @@ pub(crate) fn catch_up_session(
     owner: &str,
     session: &str,
 ) -> Result<bool, StoreError> {
-    Ok(catch_up_session_inner(c, expected_owner, owner, session, None, None)?.changed)
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(false);
+    }
+    if crate::session_history::repair_history(c, expected_owner, session)? {
+        rebuild_owner_session(c, owner, session)?;
+        return Ok(true);
+    }
+    match catch_up_session_inner(c, expected_owner, owner, session, None, None) {
+        Ok(step) => Ok(step.changed),
+        Err(CatchUpError::Diverged(CatchUpDivergence::HistoryIncomplete)) => {
+            if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                return Ok(false);
+            }
+            crate::session_history::rebuild_history_owner(c, owner, session)?;
+            rebuild_owner_session(c, owner, session)?;
+            Ok(true)
+        }
+        Err(CatchUpError::Diverged(_)) => {
+            if crate::cold_archive::is_archived_sync(c, owner, session)? {
+                return Ok(false);
+            }
+            rebuild_owner_session(c, owner, session)?;
+            Ok(true)
+        }
+        Err(error) => Err(error.into_store()),
+    }
 }
 
 /// Project at most one bounded batch of lagging facts for one session, optionally
@@ -4898,50 +5197,97 @@ pub(crate) fn catch_up_session_step(
     owner: &str,
     session: &str,
     through: Option<u64>,
-) -> Result<CatchUpStep, StoreError> {
-    catch_up_session_inner(
+) -> Result<CatchUpStep, CatchUpError> {
+    if crate::cold_archive::is_archived_sync(c, owner, session)? {
+        return Ok(CatchUpStep {
+            changed: false,
+            has_more: false,
+            history_repaired: false,
+            changed_session: None,
+        });
+    }
+    if crate::session_history::history_missing_tail(c, owner, session)? {
+        let changed = crate::session_history::repair_history(c, expected_owner, session)?;
+        return Ok(CatchUpStep {
+            changed,
+            has_more: changed,
+            history_repaired: changed,
+            changed_session: changed.then(|| session.to_owned()),
+        });
+    }
+    match catch_up_session_inner(
         c,
         expected_owner,
         owner,
         session,
         through,
         Some(CATCH_UP_BATCH_LIMIT),
-    )
+    ) {
+        Ok(step) => Ok(step),
+        Err(CatchUpError::Diverged(CatchUpDivergence::HistoryIncomplete)) => {
+            crate::session_history::rebuild_history_owner(c, owner, session)?;
+            rebuild_owner_session(c, owner, session)?;
+            Ok(CatchUpStep {
+                changed: true,
+                has_more: false,
+                history_repaired: true,
+                changed_session: Some(session.to_owned()),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
-/// Project at most one bounded batch for the first lagging session under `expected_owner`.
+/// Project at most one bounded batch for the first lagging or diverged session under `expected_owner`.
 pub(crate) fn catch_up_owner_step(
     c: &Connection,
     expected_owner: &RunOwner,
 ) -> Result<CatchUpStep, StoreError> {
     let owner = serde_json::to_string(expected_owner)?;
     let sessions: Vec<String> = c
-        .prepare_cached(
-            "SELECT ns.session
-             FROM agent_namespaces ns
-             LEFT JOIN agent_recall_heads rh ON rh.owner=ns.owner AND rh.session=ns.session
-             WHERE ns.owner=?1
-               AND EXISTS(
-                 SELECT 1 FROM agent_session_history h
-                 WHERE h.namespace_id=ns.id
-                   AND h.sequence > COALESCE(rh.sequence, 0)
-               )
-             ORDER BY ns.id
-             LIMIT 2",
-        )?
+        .prepare_cached(OWNER_LAGGING_SESSION_SQL.as_str())?
         .query_map([&owner], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let Some(first) = sessions.first() else {
         return Ok(CatchUpStep {
             changed: false,
             has_more: false,
+            history_repaired: false,
+            changed_session: None,
         });
     };
-    let step = catch_up_session_step(c, expected_owner, &owner, first, None)?;
-    Ok(CatchUpStep {
-        changed: step.changed,
-        has_more: step.has_more || sessions.len() > 1,
-    })
+    let step_for = |session: &str| -> Result<CatchUpStep, StoreError> {
+        match catch_up_session_step(c, expected_owner, &owner, session, None) {
+            Ok(step) => Ok(step),
+            Err(CatchUpError::Diverged(_)) => {
+                rebuild_owner_session(c, &owner, session)?;
+                Ok(CatchUpStep {
+                    changed: true,
+                    has_more: false,
+                    history_repaired: false,
+                    changed_session: Some(session.to_owned()),
+                })
+            }
+            Err(error) => Err(error.into_store()),
+        }
+    };
+    let mut step = step_for(first)?;
+    if sessions.len() > 1 {
+        if step.changed {
+            step.has_more = true;
+        } else {
+            let second = step_for(&sessions[1])?;
+            let progressed = second.changed || second.has_more || second.history_repaired;
+            step = second;
+            step.has_more |= progressed;
+        }
+    }
+    if !step.changed && !step.has_more && !step.history_repaired {
+        return Err(invalid(
+            "owner Recall catch-up made no progress on lagging sessions",
+        ));
+    }
+    Ok(step)
 }
 
 #[cfg(test)]

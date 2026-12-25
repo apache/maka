@@ -21,7 +21,7 @@ import { viewRuntimeContext } from './plugins/viewContext';
 import { activityTitle, type ToolRendererLookup } from './toolActivityPresentation';
 import { Canvas, computed, effect, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
 import type { CanvasRenderingContext2D, JSX } from 'nsh';
-import { Input } from 'nsh/base';
+import { Input, Tab, Tabs } from 'nsh/base';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
 import type { Row } from './history';
@@ -30,6 +30,7 @@ import type { ImagePreview } from './ImageThumbnail';
 import { currentLocale, tr } from './locale';
 import { mix, readable } from './look';
 import { MessageRow, type MessageViewState } from './MessageRow';
+import type { MessageSenders } from './messageSenders';
 import { formatCompactCount, formatCount, formatDecimal } from './numberFormat';
 import { turnOutcome, type ToolRowTiming, type TurnPresentation } from './processGroups';
 import type { ToolActivity } from './toolActivity';
@@ -63,6 +64,7 @@ import {
   inputTextStyle,
   isDark,
   lineWidth,
+  interactiveTransition,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -1374,8 +1376,15 @@ function Inspector(props: {
         <IconButton icon="close" label={tr('Close record details')} onPress={props.close} />
       </View>
       <If when={Boolean(props.tabs && props.tabs().length > 0)}>
-        <View
-          role="tablist"
+        <Tabs
+          orientation="horizontal"
+          indicatorStyle={{
+            bottom: 0,
+            height: 2,
+            marginHorizontal: 8,
+            borderRadius: 1,
+            backgroundColor: C.accent,
+          }}
           style={{
             flexDirection: 'row',
             alignItems: 'stretch',
@@ -1390,22 +1399,21 @@ function Inspector(props: {
             {(tab) => {
               const active = () => props.activeTab?.() === tab().id;
               return (
-                <Button
-                  role="tab"
+                <Tab
                   selected={active()}
                   accessibilityLabel={tab().label}
                   onPress={() => props.onSelectTab?.(tab().id)}
                   style={{
-                    position: 'relative',
                     paddingHorizontal: 9,
                     justifyContent: 'center',
                     alignItems: 'center',
                     borderRadius: 0,
+                    ...interactiveTransition(),
                     backgroundColor: 'transparent',
                   }}
                   hoverStyle={quietHoverStyle()}
                   activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
+                  focusVisibleStyle={quietFocusStyle()}
                 >
                   <Text
                     style={{
@@ -1417,24 +1425,11 @@ function Inspector(props: {
                   >
                     {tab().label}
                   </Text>
-                  <If when={active()}>
-                    <View
-                      style={{
-                        position: 'absolute',
-                        left: 8,
-                        right: 8,
-                        bottom: 0,
-                        height: 2,
-                        borderRadius: 1,
-                        backgroundColor: C.accent,
-                      }}
-                    />
-                  </If>
-                </Button>
+                </Tab>
               );
             }}
           </Each>
-        </View>
+        </Tabs>
       </If>
       <Scroll style={{ flex: 1, minHeight: 0 }}>
         <View style={{ padding: 12, gap: 10 }}>{props.children}</View>
@@ -2073,6 +2068,7 @@ export function TrajectoryRecord(props: {
 }
 
 export function TrajectoryInspector(props: {
+  senders: MessageSenders;
   row(): Row;
   rowId: string;
   timing?: () => ToolRowTiming | undefined;
@@ -2185,6 +2181,7 @@ export function TrajectoryInspector(props: {
             sessionId={props.sessionId}
             through={props.through}
             viewState={viewState}
+            senders={props.senders}
             previewImage={props.previewImage}
             previewTerminal={props.previewTerminal}
             openLink={props.openLink}

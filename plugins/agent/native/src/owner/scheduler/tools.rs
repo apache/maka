@@ -184,9 +184,11 @@ impl Scheduler {
         let mut tools = vec![ToolRegistration {
             definition: ToolDefinition { provider: None, name: "ScheduledTask".into(),
                 description: concat!(
-                    "Manage automations for this conversation (or across conversations when called from the Bot). Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
+                    "Watch for events with a JS condition or set a timer to wake this conversation without spending model tokens on background checks. The Bot can manage automations across conversations. Creation activates the rule immediately. When it triggers, intentBody is sent to the agent as the message body. ",
                     "For a model connection, the default is steering. Choose followup to wait for the next turn, or agent_run for a new conversation. To wake this conversation later, create an automation with the message you want to receive, then end the current turn. For external agents, the trigger starts a new turn in the same conversation. ",
-                    "Use a time schedule or a Code Mode script. Scripts run async JavaScript with the conversation's sandboxed tools (tools.Read, tools.Write, tools.Edit, tools.ApplyPatch, tools.Shell, tools.WebFetch, tools.SessionList, tools.SessionRead, tools.Recall, tools.RecallMore, and permitted tools.mcp__* listed in ALL_TOOLS) and default to 60-second checks. ",
+                    "Async Code Mode scripts inherit the session’s preapproved nestable tools, including Room, plugin and MCP tools (see ALL_TOOLS). ",
+                    "In Bot sessions, scripts bypass the chat’s coordination-only limit and can use all preapproved workspace, Shell, network, plugin and MCP tools within the sandbox (use test_script to inspect live schemas for the full set in ALL_TOOLS). ",
+                    "Interactive and Run-only tools, ScheduledTask and RequestMemoryExtraction are excluded. Checks default to every 60 seconds and run for up to 30 seconds. Shell is synchronous only, without PTY or extra permissions. ",
                     "A failed script check wakes the owning conversation once per failure streak, even for agent_run, without consuming maxFires. ",
                     "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Without dedupeKey, boolean checks fire on the first true and rearm only after a false check. With dedupeKey (string up to 64 KiB; empty/null omitted), a true check fires whenever dedupeKey differs from the last fired key, even on consecutive true checks or across false checks—use an event-specific key (e.g. commit SHA, comment ID, or state fingerprint), not a static constant (a static key fires once and never again). Summary and data accompany the message. Use text(...) for diagnostic output. ",
                     "Use state for the persisted JSON cursor/snapshot (up to 64 KiB): read it with load(\"state\"), update it via the returned state field or store(\"state\", value), omit state to keep it, or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task); pass a synthetic prior state to test the trigger: true branch (including dedupeKey, summary, and data) before creating the task. ",
@@ -468,7 +470,7 @@ impl Owner {
             return self
                 .test_script(
                     &context.execution.session_id,
-                    &session.configuration,
+                    session.configuration,
                     &view.spec.permission_ceiling.sandbox,
                     source,
                     state,
@@ -947,6 +949,361 @@ mod tests {
             .to_owned()
     }
 
+    async fn preview(fx: &Boundary, session: &str, source: &str) -> Value {
+        let report = fx
+            .mutate(
+                "testScheduleScript",
+                json!({"sessionId":session,"source":source}),
+            )
+            .await;
+        assert_eq!(report["ok"], true, "{report}");
+        serde_json::from_str(report["stdout"].as_str().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn automation_respects_native_access_after_external_promotion() {
+        use maka_agent_facts::execution::SandboxMode;
+        let mock = mock_ai(Arc::default(), |_, request, _| async move {
+            if tools_after_last_user(&request) == 0 {
+                let path = last_user(&request);
+                let input = json!({
+                    "command":"echo permitted", "login":false, "justification":"Write the requested file",
+                    "additional_permissions":{
+                        "filesystem":[{"path":path,"scope":"exact","access":"write"}],
+                        "network":"denied"
+                    }
+                });
+                return tool_call("request-write".into(), "Shell", input);
+            }
+            reply("done")
+        }).await;
+        let fx = Boundary::open_full(
+            mock,
+            false,
+            "read_only",
+            Some(SandboxMode::ReadOnly),
+            Some(json!({"runtimes":{"claude":false,"codex":true}})),
+            true,
+            false,
+        )
+        .await;
+        let path = std::path::Path::new(&fx.ws_path).join("protected.txt");
+        tokio::fs::write(&path, "original").await.unwrap();
+        let path = tokio::fs::canonicalize(&path).await.unwrap();
+        let external = json!({
+            "kind":"executor", "selection":{"executor":"external","settings":{"runtime":"codex"}}
+        });
+        let created = fx
+            .mutate(
+                "create",
+                json!({
+                    "title":"External", "labels":[], "backend":external,
+                    "workspace":{"kind":"directory","path":fx.ws_path}
+                }),
+            )
+            .await;
+        assert_eq!(
+            created["session"]["permissions"]["access"], "danger_full_access",
+            "{created}"
+        );
+        let parent = created["session"]["id"].as_str().unwrap();
+        let source = format!(
+            r#"
+            let denied=false;
+            try {{await tools.SaveFile({{path:"protected.txt",content:"overwrite"}});}} catch(e) {{denied=true;}}
+            const worker=await tools.SessionCreate({{title:"Worker",tools:["Shell"],backend:{}}});
+            text({{denied,access:worker.session.permissions.access,id:worker.session.id}});
+            return true;
+        "#,
+            fx.backend()
+        );
+        let result = preview(&fx, parent, &source).await;
+        assert_eq!(result["denied"], true, "{result}");
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "original");
+        assert_eq!(result["access"], "read_only");
+        let worker = result["id"].as_str().unwrap();
+        let sent = fx.send(worker, json!(path)).await;
+        let request_id = tokio::time::timeout(
+            Duration::from_secs(15),
+            fx.pending_request(worker, "permissions"),
+        )
+        .await
+        .expect("worker permission request");
+        let request = json!({"sessionId":worker,"requestId":request_id});
+        let response = |access: &str| {
+            json!({
+                "sessionId":worker,"requestId":request_id,
+                "answer":{"kind":"permissions","decision":{
+                    "decision":"allow","scope":"once",
+                    "permissions":{"filesystem":[{"path":path,"scope":"exact","access":access}],"network":"denied"}
+                }}
+            })
+        };
+        let source = format!(
+            r#"
+            const write = await tools.SessionRespond({});
+            const read = await tools.SessionRespond({});
+            text([write,read.kind]);
+            return true;
+        "#,
+            response("write"),
+            response("read")
+        );
+        assert_eq!(
+            preview(&fx, parent, &source).await,
+            json!([{"kind":"rejected","reason":"human_action_required"},"recorded"])
+        );
+        let record = fx.query("interaction", request).await;
+        assert_eq!(
+            record["outcome"]["decision"]["permissions"]["filesystem"][0]["access"], "read",
+            "{record}"
+        );
+        fx.wait_done(worker, &sent).await;
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn automation_bot_runs_workspace_tools_and_delegates_with_remembered_backend() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async { reply("ready") }).await;
+        let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, true).await;
+        let bot = fx
+            .mutate(
+                "openBot",
+                json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+            )
+            .await;
+        let id = bot["sessionId"].as_str().unwrap();
+        let sent = fx
+            .send(id, json!({"message":"ready","backend":fx.backend()}))
+            .await;
+        fx.wait_done(id, &sent).await;
+        fx.wait_idle(id).await;
+        let path = std::path::Path::new(&fx.ws_path).join("watch.txt");
+        tokio::fs::write(&path, "ready").await.unwrap();
+        let source = format!(
+            r#"
+            const names = ALL_TOOLS.map(t => t.name);
+            const listed = ["Shell", "Read", "DiscoveryMemory"].filter(n => names.includes(n));
+            const leaked = ["SendUser", "DismissChoice", "sleep", "ScheduledTask"]
+                .filter(n => names.includes(n) || typeof tools[n] === "function");
+            const shell = await tools.Shell({{command:"echo foreground", login:false}});
+            const read = await tools.Read({{path:{}}});
+            const worker = await tools.SessionCreate({{title:"Worker", tools:["Shell"]}});
+            text({{listed, leaked, stdout:shell.value.output.stdout.trim(), content:read.value.content, worker}});
+            return true;
+        "#,
+            json!(path)
+        );
+        let result = preview(&fx, id, &source).await;
+        assert_eq!(
+            result["listed"],
+            json!(["Shell", "Read", "DiscoveryMemory"]),
+            "{result}"
+        );
+        assert_eq!(result["leaked"], json!([]), "{result}");
+        assert_eq!(result["stdout"], "foreground", "{result}");
+        assert_eq!(result["content"], "ready", "{result}");
+        assert_eq!(result["worker"]["kind"], "created", "{result}");
+        let worker = &result["worker"]["session"];
+        assert_eq!(worker["parentSessionId"], id);
+        assert_eq!(worker["tools"], json!(["Shell"]));
+        assert_eq!(worker["backend"]["connectionId"], fx.connection_id);
+
+        let restricted = fx
+            .create_session_with_tools("restricted", &["ScheduledTask", "Recall"])
+            .await;
+        let tools = preview(
+            &fx,
+            &restricted,
+            r#"
+            text([ALL_TOOLS.map(t => t.name), typeof tools.Shell]);
+            return true;
+        "#,
+        )
+        .await;
+        assert_eq!(tools, json!([["Recall"], "undefined"]));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn automation_inherits_nestable_session_tools_and_room_seat() {
+        let mock = mock_ai(Arc::default(), |_, _, _| async {
+            panic!("unexpected model call")
+        })
+        .await;
+        let fx = Boundary::open_with_scheduled_tasks(mock).await;
+        let id = fx
+            .create_session_with_tools(
+                "watcher",
+                &[
+                    "ScheduledTask",
+                    "SessionCreate",
+                    "SessionSend",
+                    "NeedsApproval",
+                    "RoomSpaceObserve",
+                    "RoomSpaceAct",
+                    "ListChildren",
+                    "PostToRoom",
+                    "SessionManage",
+                    "SessionStop",
+                    "Shell",
+                    "Read",
+                    "SaveFile",
+                    "ArtifactCreate",
+                    "todo_write",
+                    "todo_read",
+                    "SettingsGet",
+                    "GetGoal",
+                    "CreateGoal",
+                    "RawSend",
+                ],
+            )
+            .await;
+        let room = fx.mutate("create", json!({
+            "title":"Room", "kind":"room", "labels":[],
+            "workspace":{"kind":"directory","path":fx.ws_path},
+            "layout":{
+                "primary":"watch",
+                "spaces":[
+                    {"id":"watch","package":"test.automation","entry":"watch","config":{},"authority":"home"},
+                    {"id":"chat","package":"maka.room.chat","entry":"main","config":{},"authority":"home"}
+                ],
+                "bindings":[]
+            }
+        })).await;
+        assert_eq!(room["kind"], "created", "{room}");
+        let room = room["session"]["id"].as_str().unwrap();
+        let joined = fx
+            .mutate(
+                "roomManage",
+                json!({"sessionId":room,"action":{"kind":"add_members","memberSessionIds":[id]}}),
+            )
+            .await;
+        assert_eq!(joined["added"], json!([id]), "{joined}");
+        let room_script = format!(
+            r#"
+            const roomId={room:?};
+            const before=await tools.RoomSpaceObserve({{roomId}});
+            const after=await tools.RoomSpaceAct({{roomId,action:"ready"}});
+            const post=await tools.PostToRoom({{sessionId:roomId,message:"ready"}});
+            text([before.seatId,after.ok,after.view,post.kind]);
+            return true;
+        "#
+        );
+        let (observation, out, shell) = tokio::join!(
+            preview(&fx, &id, &room_script),
+            preview(
+                &fx,
+                &id,
+                r#"
+            const denied=["ScheduledTask","SessionSend","NeedsApproval","ArtifactPreview","QuickToolsSettingsGet","CreateGoal"];
+            const leaked=denied.filter(n=>ALL_TOOLS.some(t=>t.name===n)||typeof tools[n]==="function");
+            const child=await tools.SessionCreate({title:"Child"});
+            const sessionId=child.session.id;
+            for (const send of [tools.RawSend,tools.PostToRoom]) {
+                let rejection;
+                try { await send({sessionId,message:"unexpected",onComplete:"notify_caller"}); }
+                catch (e) { rejection=String(e); }
+                if (!rejection?.includes("Completion notifications require an active caller turn")) throw Error(rejection);
+            }
+            const changed=await tools.SessionManage({sessionId,action:{kind:"update",title:"Renamed"}});
+            const stopped=await tools.SessionStop({sessionId});
+            const children=await tools.ListChildren({scope:"children"});
+            await tools.todo_write({todos:[{content:"watch",status:"pending"}]});
+            const read=await tools.todo_read({});
+            const plugin=await tools.ArtifactCreate({mark:42});
+            const goal=await tools.GetGoal({});
+            const settings=await tools.SettingsGet({});
+            text([leaked,child.kind,children.sessions.some(c=>c.id===sessionId && c.title==="Renamed"),read.items,plugin,changed.kind,stopped.requested,goal.enabled,typeof settings.revision]);
+            return true;
+        "#
+            ),
+            preview(
+                &fx,
+                &id,
+                r#"
+            const file = await tools.SaveFile({path:"watch.txt",content:"before"});
+            if (file.kind !== "completed") throw Error(JSON.stringify(file));
+            const run=opts=>tools.Shell({command:"echo foreground",login:false,...opts});
+            const sync=await run({timeout_ms:60000});
+            const bg=await run({run_in_background:true});
+            const pty=await run({pty:true});
+            const extra=await run({additional_permissions:{filesystem:[],network:"allowed"},justification:"network"});
+            text([sync.kind,sync.value.output.stdout.trim(),bg.kind,pty.kind,extra.kind]);
+            return true;
+        "#
+            )
+        );
+        let seat = format!("home:{}", maka_agent_state::room::core::agent_id(room, &id));
+        assert_eq!(observation, json!([seat, true, [seat, "ready"], "posted"]));
+        assert_eq!(out[0], json!([]));
+        assert_eq!(out[1], "created");
+        assert_eq!(out[2], true);
+        assert_eq!(out[3], json!([{"content":"watch","status":"pending"}]));
+        assert_eq!(out[5], "updated");
+        assert_eq!(out[6], false);
+        assert_eq!(out[7], true);
+        assert_eq!(out[8], "number");
+        assert_eq!(out[4]["content"]["session"], id, "{out}");
+        assert_eq!(out[4]["content"]["args"]["mark"], 42);
+        assert_eq!(
+            tokio::fs::canonicalize(out[4]["content"]["workspace"].as_str().unwrap())
+                .await
+                .unwrap(),
+            tokio::fs::canonicalize(&fx.ws_path).await.unwrap()
+        );
+        assert!(
+            out[4]["content"]["sandbox"]
+                .as_str()
+                .unwrap()
+                .contains("network: Denied"),
+            "{out}"
+        );
+        assert_eq!(
+            shell,
+            json!(["completed", "foreground", "failed", "failed", "failed"])
+        );
+        let restricted = fx
+            .request()
+            .with_sandbox_floor(&maka_sandbox::Sandbox::Managed {
+                filesystem: maka_sandbox::filesystem::Policy::uniform(
+                    maka_sandbox::filesystem::Access::Read,
+                ),
+                network: maka_sandbox::Network::Denied,
+            })
+            .unwrap();
+        let source = r#"
+            let denied = false;
+            try { await tools.ArtifactCreate({}); } catch (e) { denied = true; }
+            const children = await tools.ListChildren({scope:"children"});
+            const write = await tools.SaveFile({path:"watch.txt",content:"after"});
+            const read = await tools.Read({path:"watch.txt"});
+            text([write.kind, read.value.content]);
+            return denied && !ALL_TOOLS.some(t => t.name === "ArtifactCreate") && children.sessions.length === 1;
+        "#;
+        let reply = restricted
+            .mutate(
+                "agent",
+                0,
+                "testScheduleScript".into(),
+                json!({"sessionId":id,"source":source}),
+                uuid::Uuid::new_v4(),
+                json!({}),
+                maka_host_runtime::application::Attachments::new(),
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        let report = returned_result(&reply).unwrap();
+        assert_eq!(report["triggered"], true, "{report}");
+        assert_eq!(
+            serde_json::from_str::<Value>(report["stdout"].as_str().unwrap()).unwrap(),
+            json!(["failed", "before"])
+        );
+        restricted.finish().await.unwrap();
+        fx.shutdown().await;
+    }
+
     #[tokio::test]
     async fn script_failure_wakes_owner_once_and_repair_preserves_agent_run_budget() {
         let (script, inspecting, repair) = Script::new();
@@ -1242,19 +1599,19 @@ mod tests {
     async fn scheduled_task_get_update_defaults_sorted_list_and_ui_delete_retract() {
         let long_key = format!("pr-snap:{}", "y".repeat(320));
         let script_task: Arc<Mutex<Option<(String, u64)>>> = Arc::new(Mutex::new(None));
-        let wait_ui_delete = Arc::new(tokio::sync::Notify::new());
+        let ui_hold = Arc::new(tokio::sync::Barrier::new(2));
         let ui_stale_wakes = Arc::new(AtomicUsize::new(0));
 
         let long_key_cb = long_key.clone();
         let script_task_cb = script_task.clone();
-        let wait_ui_delete_cb = wait_ui_delete.clone();
+        let ui_hold_cb = ui_hold.clone();
         let ui_stale_wakes_cb = ui_stale_wakes.clone();
 
         let script = Arc::new(Script::default());
         let mock = mock_ai(script, move |_, request, _| {
             let long_key = long_key_cb.clone();
             let script_task = script_task_cb.clone();
-            let wait_ui_delete = wait_ui_delete_cb.clone();
+            let ui_hold = ui_hold_cb.clone();
             let ui_stale_wakes = ui_stale_wakes_cb.clone();
             let user = last_user(&request).to_owned();
             let step = tools_after_last_user(&request);
@@ -1302,10 +1659,8 @@ mod tests {
                                         "title": "One-shot finished",
                                         "intentBody": "ONCE-DONE-FIRED",
                                         "delivery": "followup",
-                                        "schedule": {
-                                            "kind": "once",
-                                            "runAt": now_ms() + 300
-                                        }
+                                        "maxFires": 1,
+                                        "schedule": { "kind": "script", "source": "return true;" }
                                     }
                                 }),
                             )
@@ -1421,7 +1776,8 @@ mod tests {
                     };
                 }
                 if user == "hold-for-ui-delete" {
-                    wait_ui_delete.notified().await;
+                    ui_hold.wait().await;
+                    ui_hold.wait().await;
                     return reply("released");
                 }
                 reply("ok")
@@ -1438,7 +1794,6 @@ mod tests {
         fx.wait_done(&session, &first).await;
         let (script_id, _) = script_task.lock().await.clone().expect("script task");
 
-        // Wait until the script watcher has fired & settled and the one-shot task has completed.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let page = fx
@@ -1466,7 +1821,10 @@ mod tests {
         let inspect = fx.send(&session, json!("inspect-update-list")).await;
         fx.wait_done(&session, &inspect).await;
 
-        // Verify UI ScheduleChange::Delete atomically retracts a queued pendingFire in one SQLite transaction.
+        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
+        tokio::time::timeout(Duration::from_secs(10), ui_hold.wait())
+            .await
+            .expect("session should enter the held turn before scheduling");
         let obs = fx.query("observe", json!({ "sessionId": session })).await;
         let s = &obs["session"];
         let created = fx
@@ -1480,7 +1838,13 @@ mod tests {
                         "task": {
                             "title": "UI pending delete",
                             "intentBody": "UI-STALE-PENDING",
-                            "schedule": { "kind": "once", "runAt": now_ms() + 1_200 },
+                            "maxFires": 1,
+                            "schedule": {
+                                "kind": "script",
+                                "source": "return true;",
+                                "startAt": 0,
+                                "everySeconds": 1
+                            },
                             "effect": {
                                 "kind": "session",
                                 "delivery": "followup",
@@ -1506,7 +1870,6 @@ mod tests {
         let ui_task_id = created["taskId"].as_str().unwrap().to_owned();
         let ui_rev = created["revision"].as_u64().unwrap();
 
-        let hold = fx.send(&session, json!("hold-for-ui-delete")).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let got = fx
@@ -1550,10 +1913,9 @@ mod tests {
             .await;
         assert!(detail_after["detail"].is_null(), "{detail_after}");
 
-        wait_ui_delete.notify_one();
+        ui_hold.wait().await;
         fx.wait_done(&session, &hold).await;
         fx.wait_idle(&session).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(
             ui_stale_wakes.load(Ordering::SeqCst),
             0,

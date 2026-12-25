@@ -94,8 +94,14 @@ impl Handler for Agent {
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 match context.native_context::<crate::owner::joined_rooms::Ingress>() {
-                    Some(ingress) => owner.room_ingress(input, &context, &ingress).await,
-                    None => owner.send(input, operation, context.scope()).await,
+                    Some(ingress) => {
+                        crate::owner::box_future(|| owner.room_ingress(input, &context, &ingress))
+                            .await
+                    }
+                    None => {
+                        crate::owner::box_future(|| owner.send(input, operation, context.scope()))
+                            .await
+                    }
                 }
                 .map_err(HandlerError::from)?
                 .complete(&context)
@@ -321,6 +327,7 @@ impl Handler for Agent {
                         SessionManageAction::JoinRoom { .. }
                             | SessionManageAction::CreateRoomInvite { .. }
                             | SessionManageAction::RevokeRoomInvite { .. }
+                            | SessionManageAction::RoomDetachGuestAgent { .. }
                             | SessionManageAction::LeaveRoom
                     )
                 {
@@ -664,6 +671,19 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "roomSpaceObserve" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_space_observe(decode(input)?, &context).await?)
+            }),
+            "roomSpaceAct" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.room_space_act(decode(input)?, &context).await?)
+            }),
+            "roomSpaceConnect" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.room_space_connect(decode(input)?, context).await?;
+                Ok(Value::Null)
+            }),
+            "roomSpaceSend" => json_rpc(&mut args, |owner, input, _context| async move {
+                encode(owner.room_space_send(decode(input)?)?)
+            }),
             "list" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(catalog_page(&owner, &decode(input)?, &context.scope().cancellation).await?)
             }),
@@ -861,6 +881,10 @@ impl Handler for Agent {
                         .await?,
                 )
             }),
+            "externalAcpCandidates" => json_rpc(&mut args, |owner, input, context| async move {
+                let _: maka_agent_api::external::ExternalAcpCandidatesRead = decode(input)?;
+                encode(owner.external_acp_candidates(context.scope()).await?)
+            }),
             "externalUsageLimits" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::external::ExternalUsageLimitsRead = decode(input)?;
                 owner
@@ -884,6 +908,7 @@ impl Handler for Agent {
                 let input: maka_agent_api::contract::ModelsWatch = decode(input)?;
                 let mut changes = owner.executors.external_catalog_changes();
                 let mut remote = owner.remote_inference.catalog_changes();
+                let mut online = owner.remote_inference.subscribe_online();
                 let mut read = CatalogRead::Refresh;
                 let root = owner
                     .store
@@ -901,6 +926,7 @@ impl Handler for Agent {
                             owner
                                 .models_page(
                                     input.query.clone(),
+                                    input.limit,
                                     None,
                                     read,
                                     &context.scope().cancellation,
@@ -917,6 +943,22 @@ impl Handler for Agent {
                         result = remote.changed() => {
                             result.map_err(|_| "agent_model_observation_closed")?;
                             CatalogRead::Snapshot
+                        }
+                        result = async {
+                            match online.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match result {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    CatalogRead::Refresh
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    online = None;
+                                    CatalogRead::Snapshot
+                                }
+                            }
                         }
                         result = async {
                             match changes.as_mut() {
@@ -1711,7 +1753,7 @@ where
     let args = args.take().expect("RPC args consumed once");
     Box::pin(async move {
         execution_admission(&args).await.map_err(handler_error)?;
-        make(args.owner, args.input, args.context).await
+        crate::owner::box_future(|| make(args.owner, args.input, args.context)).await
     })
 }
 #[inline(never)]
@@ -1722,8 +1764,12 @@ fn handler_rpc<Fut>(
 where
     Fut: Future<Output = Result<HandlerValue, String>> + std::marker::Send + 'static,
 {
-    box_rpc(args, |owner, input, context| async move {
-        make(owner, input, context).await.map_err(handler_error)
+    let args = args.take().expect("RPC args consumed once");
+    Box::pin(async move {
+        execution_admission(&args).await.map_err(handler_error)?;
+        crate::owner::box_future(|| make(args.owner, args.input, args.context))
+            .await
+            .map_err(handler_error)
     })
 }
 #[inline(never)]
@@ -1734,8 +1780,10 @@ fn json_rpc<Fut>(
 where
     Fut: Future<Output = Result<Value, String>> + std::marker::Send + 'static,
 {
-    box_rpc(args, |owner, input, context| async move {
-        make(owner, input, context)
+    let args = args.take().expect("RPC args consumed once");
+    Box::pin(async move {
+        execution_admission(&args).await.map_err(handler_error)?;
+        crate::owner::box_future(|| make(args.owner, args.input, args.context))
             .await
             .map(HandlerValue::Json)
             .map_err(handler_error)

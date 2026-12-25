@@ -77,7 +77,7 @@ static AT_EXIT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
         windows
     )
 ))]
-pub(crate) fn set_at_exit(work: Option<Box<dyn FnOnce() + Send>>) {
+pub fn set_at_exit(work: Option<Box<dyn FnOnce() + Send>>) {
     let previous = std::mem::replace(
         &mut *AT_EXIT.lock().unwrap_or_else(|e| e.into_inner()),
         work,

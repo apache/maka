@@ -725,3 +725,163 @@ async fn catalog_entry_preserves_imported_session_id_after_cold_archive() {
 
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn antigravity_source_catalog_preview_and_copy_imports_media_end_to_end() {
+    let fixture = ImportFixture::open().await;
+    let anti_dir = fixture.source_root.join(".gemini").join("antigravity");
+    let conv_id = "1ef7fd32-b97d-4601-b3ec-9491774ee8d6";
+    let conv_dir = anti_dir.join("brain").join(conv_id);
+    let logs_dir = conv_dir.join(".system_generated").join("logs");
+    let upload_dir = conv_dir.join(".user_uploaded");
+    std::fs::create_dir_all(&logs_dir).expect("logs dir");
+    std::fs::create_dir_all(&upload_dir).expect("upload dir");
+
+    let shot = upload_dir.join("shot.png");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").expect("write png");
+    let shot_abs = shot.canonicalize().expect("canonical png");
+    let transcript = [
+        json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-21T02:06:43Z",
+            "content": "<USER_REQUEST>\nAudit Antigravity import\n</USER_REQUEST>",
+            "media": [{"mime_type": "image/png", "uri": shot_abs.to_string_lossy()}]
+        }),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-21T02:06:44Z",
+            "content": "Looks good."
+        }),
+    ]
+    .into_iter()
+    .map(|line| serde_json::to_string(&line).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(logs_dir.join("transcript_full.jsonl"), transcript).expect("write transcript");
+
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind": "save_source",
+                "revision": 0,
+                "id": null,
+                "name": "Antigravity",
+                "location": { "kind": "antigravity", "path": anti_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+    assert_eq!(saved["kind"], "sources");
+    let revision = saved["revision"].as_u64().unwrap();
+    let source_id = saved["sources"][0]["id"].as_str().unwrap().to_owned();
+
+    let catalog = fixture
+        .query(json!({
+            "kind": "catalog",
+            "source": { "id": source_id, "revision": revision },
+            "query": {
+                "text": "",
+                "cwd": null,
+                "includeArchived": false,
+                "cursor": null
+            }
+        }))
+        .await;
+    let entry = entry_by_id(&catalog, conv_id);
+    assert_eq!(entry["title"], "Audit Antigravity import");
+    let entry_path = entry["path"].as_str().unwrap().to_owned();
+
+    let (session_id, _) = fixture
+        .copy_entry(
+            &source_id,
+            revision,
+            conv_id,
+            &entry_path,
+            "Imported Antigravity",
+        )
+        .await;
+    let after_copy = fixture
+        .query(json!({
+            "kind": "catalog",
+            "source": { "id": source_id, "revision": revision },
+            "query": {
+                "text": "",
+                "cwd": null,
+                "includeArchived": false,
+                "cursor": null
+            }
+        }))
+        .await;
+    assert_eq!(
+        entry_by_id(&after_copy, conv_id)["importedSessionId"],
+        session_id
+    );
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn preview_surfaces_safe_detail_for_invalid_source() {
+    let fixture = ImportFixture::open().await;
+    let codex_dir = fixture.source_root.join(".codex-invalid");
+    let session_dir = codex_dir.join("sessions/2026/08");
+    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let session_id = "bad-codex-session";
+    let rollout_path = session_dir.join(format!("rollout-2026-08-19-{session_id}.jsonl"));
+    let sensitive_payload_type = "/Users/secret/private/notes.txt";
+    let body = format!(
+        "{}\n{}\n",
+        json!({"type":"session_meta","payload":{"id":session_id,"cwd":"/work/repo"}}),
+        json!({"type":"response_item","payload":{"type":sensitive_payload_type}}),
+    );
+    std::fs::write(&rollout_path, body).expect("write rollout");
+
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind": "save_source",
+                "revision": 0,
+                "id": null,
+                "name": "Codex invalid",
+                "location": { "kind": "codex", "path": codex_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+    assert_eq!(saved["kind"], "sources");
+    let revision = saved["revision"].as_u64().unwrap();
+    let source_id = saved["sources"][0]["id"].as_str().unwrap().to_owned();
+
+    let preview = fixture
+        .query(json!({
+            "kind": "preview",
+            "source": { "id": source_id, "revision": revision },
+            "entry": {
+                "sessionId": session_id,
+                "path": format!("sessions/2026/08/rollout-2026-08-19-{session_id}.jsonl")
+            },
+            "digest": null,
+            "after": 0
+        }))
+        .await;
+    assert_eq!(preview["kind"], "invalid");
+    let detail = preview["detail"].as_str().expect("safe diagnostic detail");
+    assert_eq!(detail, "Unsupported source record or content block");
+    assert!(
+        !detail.contains(sensitive_payload_type),
+        "detail must not echo untrusted JSON values: {detail}"
+    );
+    assert!(
+        !detail.contains(&codex_dir.to_string_lossy().to_string()),
+        "detail must not leak host paths: {detail}"
+    );
+
+    fixture.shutdown().await;
+}

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, signal, Text, View, type InputRef, type JSX } from 'nsh';
+import { platform, signal, Text, View, type InputRef, type JSX, type Signal } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import {
   parseServerInviteLink,
@@ -67,6 +67,7 @@ export function ServerEnrollmentForm(props: {
   scan?(): void;
   formatError?(cause: unknown): string;
   enroll(input: ServerEnrollment): Promise<void>;
+  renderLinkPaste?(link: Signal<string>, busy: () => boolean): JSX.Element;
   renderActions(action: EnrollmentPrimaryAction): JSX.Element;
 }) {
   const touch = platform.os === 'ios' || platform.os === 'android';
@@ -149,7 +150,13 @@ export function ServerEnrollmentForm(props: {
     }
     busy.set(true);
     try {
-      await props.enroll({ ...invitation, deviceName: props.deviceName });
+      await props.enroll({
+        serverUrl: invitation.serverUrl,
+        ...(invitation.serverUrls ? { serverUrls: invitation.serverUrls } : {}),
+        inviteToken: invitation.inviteToken,
+        ...(invitation.certSha256 ? { certSha256: invitation.certSha256 } : {}),
+        deviceName: props.deviceName,
+      });
       link.set('');
       invite.set('');
     } catch (cause) {
@@ -185,7 +192,7 @@ export function ServerEnrollmentForm(props: {
                   color: props.theme().colors.text,
                 }}
               >
-                {serverHostLabel(props.invitation!.serverUrl)}
+                {serverHostLabel(props.invitation!.displayUrl ?? props.invitation!.serverUrl)}
               </Text>
               <Text
                 style={{
@@ -194,7 +201,7 @@ export function ServerEnrollmentForm(props: {
                   userSelect: 'text',
                 }}
               >
-                {props.invitation!.serverUrl}
+                {props.invitation!.displayUrl ?? props.invitation!.serverUrl}
               </Text>
             </View>
             <If when={props.invitation?.certSha256}>
@@ -240,7 +247,7 @@ export function ServerEnrollmentForm(props: {
                 if (openingManual && link().trim()) {
                   try {
                     const parsed = parseServerInviteLink(link());
-                    url.set(parsed.serverUrl);
+                    url.set(parsed.displayUrl ?? parsed.serverUrl);
                     invite.set(parsed.inviteToken);
                     pin.set(parsed.certSha256 ?? '');
                   } catch {
@@ -320,6 +327,7 @@ export function ServerEnrollmentForm(props: {
                 style={inputStyle()}
                 focusStyle={inputFocusStyle()}
               />
+              {props.renderLinkPaste?.(link, busy)}
             </View>
           </If>
           <If when={manual()}>

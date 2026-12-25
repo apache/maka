@@ -167,7 +167,7 @@ fn switching_stage_tabs_keeps_terminal_alive_without_unmounting() {
     app.wait_for("text:Loading files…").unwrap();
     assert_eq!(closed.try_iter().count(), 0);
     // Switching back restores Terminal immediately with zero second start.
-    press(&mut app, "Terminal");
+    app.press("role:tab[Terminal]").unwrap();
     app.wait_for("id:terminal-cursor").unwrap();
     app.wait_for("text:Starts: 1").unwrap();
 }
@@ -219,7 +219,7 @@ fn closing_the_terminal_section_stops_only_personal_ptys_and_falls_back() {
     app.wait_for("text:cargo test").unwrap();
     absent(&app, &button("Close Terminal"));
     app.wait_for("text:Starts: 3").unwrap();
-    assert!(app.screen().selected(&button("Agent commands")).unwrap());
+    assert!(app.screen().selected("role:tab[Agent commands]").unwrap());
     press(&mut app, "Close Agent commands");
     gone(&mut app, "id:agent-terminal-page");
 }
@@ -352,6 +352,7 @@ fn tool_card_opens_read_only_output_and_commands_stop_only_on_request() {
     press(&mut app, "Confirm stop terminal process");
     app.wait_for("text:Stopped: print log").unwrap();
     gone(&mut app, &button("Stop command…"));
+    gone(&mut app, &button("Confirm stop terminal process"));
     press(&mut app, "Back to Agent commands");
     press(&mut app, "Open terminal cargo test");
     app.wait_for("id:terminal-canvas").unwrap();
@@ -373,6 +374,53 @@ fn hidden_shell_cleanup_does_not_unmount_the_command_inspector() {
     app.wait_for("text:Stopped: shell-1,shell-2").unwrap();
     gone(&mut app, &button("Close Terminal"));
     app.wait_for(&button("Stop command…")).unwrap();
+}
+
+#[test]
+fn dragging_in_a_focused_terminal_keeps_keyboard_control() {
+    use nsh_core::prelude::point;
+
+    let mut app = start(1.0);
+    let controls = calls(&mut app, "control");
+    shells(&mut app, 1);
+    app.wait_for("id:terminal-cursor").unwrap();
+    app.type_text("id:composer-input", "draft").unwrap();
+    click_canvas(&mut app);
+    app.press_key("enter").unwrap();
+    app.wait_for("text:1: Enter reached shell-1").unwrap();
+    let first = controls.try_recv().unwrap();
+
+    app.drag(
+        "id:terminal-canvas",
+        point(px(48.), px(0.)),
+        Default::default(),
+    )
+    .unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("text:2: Enter reached shell-1").unwrap();
+    let second = controls.try_recv().unwrap();
+    assert_eq!(first["controller"], second["controller"]);
+}
+
+#[test]
+fn refocusing_waits_for_the_previous_controller_and_preserves_new_input() {
+    for phase in ["release", "close", "acquire", "failed-release"] {
+        let mut app = start(1.0);
+        app.send_host_event("controller-delay", phase.into())
+            .unwrap();
+        shells(&mut app, 1);
+        app.wait_for("id:terminal-cursor").unwrap();
+        for _ in 0..2 {
+            app.type_text("id:composer-input", "draft").unwrap();
+            click_canvas(&mut app);
+        }
+        app.press_key("enter").unwrap();
+        absent(&app, "text:/already has a connected controller/");
+        absent(&app, "text:1: Enter reached shell-1");
+        app.send_host_event("controller-delay", serde_json::Value::Null)
+            .unwrap();
+        app.wait_for("text:1: Enter reached shell-1").unwrap();
+    }
 }
 
 #[test]
@@ -408,7 +456,7 @@ fn a_shell_that_exited_while_browsing_files_never_requests_a_stale_lease() {
     app.press("id:files").unwrap();
     app.wait_for("text:Loading files…").unwrap();
     app.press("id:natural").unwrap();
-    press(&mut app, "Terminal");
+    app.press("role:tab[Terminal]").unwrap();
     app.wait_for("id:terminal-exit-bar").unwrap();
     app.wait_for("text:Exit 7").unwrap();
     assert_eq!(leases.try_iter().count(), 0);
@@ -429,7 +477,7 @@ fn a_new_lease_restores_the_view_size_only_if_the_remote_pty_changed() {
         app.press("id:commands").unwrap();
         app.wait_for("text:cargo test").unwrap();
         app.send_host_event("resize", remote.clone()).unwrap();
-        press(&mut app, "Terminal");
+        app.press("role:tab[Terminal]").unwrap();
         app.wait_for("id:terminal-cursor").unwrap();
         let sizes: Vec<_> = resizes.try_iter().collect();
         if remote == &other {
@@ -487,7 +535,7 @@ fn paste_is_filtered_and_an_interrupted_transfer_never_replays_on_a_new_lease() 
     app.press("id:commands").unwrap();
     app.wait_for("text:cargo test").unwrap();
     app.press("id:resume").unwrap();
-    press(&mut app, "Terminal");
+    app.press("role:tab[Terminal]").unwrap();
     app.wait_for("id:terminal-cursor").unwrap();
     click_canvas(&mut app);
     app.press_key("ctrl+c").unwrap();

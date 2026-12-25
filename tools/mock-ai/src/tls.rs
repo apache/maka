@@ -18,14 +18,15 @@
  */
 
 use rustls_platform_verifier::BuilderVerifierExt;
-use std::io::{self, Cursor};
+use std::io;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::{TlsAcceptor, TlsConnector, rustls};
 use tokio_tungstenite::WebSocketStream;
 
@@ -44,18 +45,15 @@ impl std::fmt::Debug for TlsServerConfig {
 impl TlsServerConfig {
     /// Load a PEM-encoded certificate chain and private key from memory.
     pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, String> {
-        let mut cert_reader = Cursor::new(cert_pem);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to parse TLS certificate PEM: {e}"))?;
         if certs.is_empty() {
             return Err("TLS certificate PEM contained no certificates".into());
         }
 
-        let mut key_reader = Cursor::new(key_pem);
-        let key = rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| format!("failed to parse TLS private key PEM: {e}"))?
-            .ok_or_else(|| "TLS private key PEM contained no private key".to_string())?;
+        let key = PrivateKeyDer::from_pem_slice(key_pem)
+            .map_err(|e| format!("failed to parse TLS private key PEM: {e}"))?;
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
@@ -94,8 +92,7 @@ pub fn build_tls_connector(custom_ca_pem: Option<&[u8]>) -> Result<TlsConnector,
 
     let mut cfg = if let Some(pem) = custom_ca_pem {
         let mut roots = rustls::RootCertStore::empty();
-        let mut reader = Cursor::new(pem);
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to parse upstream CA PEM: {e}"))?;
         if certs.is_empty() {

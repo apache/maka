@@ -83,6 +83,7 @@ use std::{
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{
     Command, EventKind, EventPayload, JsonValue, PayloadValue, WebProps, WebSource,
+    web_resource::{AppPage, WebUrlScheme},
     webview::{
         self, DownloadEnd, DownloadOffer, DownloadOutcome, WebDownloadSource, WebViewOperation,
         WebViewRequest,
@@ -132,6 +133,11 @@ pub(super) struct Shared {
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
     /// The web view's `allowNavigation`, from its latest props.
     allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The URL schemes it serves, from the props it was made with.
+    url_schemes: Vec<WebUrlScheme>,
+    /// The page of one of them the app itself opened last, if it did: its
+    /// pages may link to each other.
+    app_page: RefCell<AppPage>,
     /// Downloads WebKit started for this page, by their id.
     downloads: RefCell<HashMap<String, Rc<DownloadState>>>,
     /// The id the next download is reported with.
@@ -284,6 +290,8 @@ impl WebHost {
             defer_downloads: Cell::new(p.defer_downloads),
             allow_origin: RefCell::new(p.allow_origin.clone()),
             allow_navigation: RefCell::new(p.allow_navigation.clone()),
+            url_schemes: p.url_schemes.clone(),
+            app_page: RefCell::default(),
             downloads: RefCell::default(),
             next_download: Cell::new(0),
             evaluations: std::cell::OnceCell::new(),
@@ -301,7 +309,8 @@ impl WebHost {
         if let Some(settings) = web.settings() {
             settings.set_enable_developer_extras(cfg!(feature = "dev"));
         }
-        let schemes = super::web_scheme::serve(&web, &p.url_schemes);
+        let merged_schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
+        let schemes = super::web_scheme::serve(&web, &merged_schemes);
         let _ = shared
             .evaluations
             .set(super::web_evaluation::Evaluations::new(&web, {
@@ -369,10 +378,11 @@ impl WebHost {
         let pending: Rc<RefCell<Option<WebSource>>> = Rc::default();
         handlers.push(web.connect_map({
             let pending = pending.clone();
+            let shared = shared.clone();
             move |web| {
                 let source = pending.borrow_mut().take();
                 if let Some(source) = source {
-                    load(web, &source);
+                    load(web, &shared, &source);
                 }
             }
         }));
@@ -394,13 +404,8 @@ impl WebHost {
         })
     }
 
-    /// The page (to call outside the hosts' borrow).
-    pub(super) fn web(&self) -> WebView {
-        self.web.clone()
-    }
-
-    /// The page and what its requests share: a request is answered with
-    /// these, outside the hosts' borrow (WebKit may call back at once).
+    /// The page and what its requests share: a command is carried out and a
+    /// request answered with these, outside the hosts' borrow (WebKit may call back at once).
     pub(super) fn request_target(&self) -> (WebView, Rc<Shared>) {
         (self.web.clone(), self.shared.clone())
     }
@@ -475,14 +480,18 @@ impl WebHost {
     fn load(&self, source: &WebSource) {
         if self.web.is_mapped() {
             self.pending.borrow_mut().take();
-            load(&self.web, source);
+            load(&self.web, &self.shared, source);
         } else {
             *self.pending.borrow_mut() = Some(source.clone());
         }
     }
 }
 
-fn load(web: &WebView, source: &WebSource) {
+fn load(web: &WebView, shared: &Shared, source: &WebSource) {
+    // Without a source the page, which `load()` may have opened, stays.
+    if *source != WebSource::None {
+        *shared.app_page.borrow_mut() = AppPage::shown(source, &shared.url_schemes);
+    }
     match source {
         WebSource::Uri(uri) => web.load_uri(uri),
         WebSource::Html { html, base_url } => web.load_html(html, base_url.as_deref()),
@@ -523,7 +532,7 @@ impl Drop for WebHost {
 
 /// `reload()`, `goBack()`, `goForward()`, `stopLoading()`,
 /// `injectJavaScript()`, `postMessage()` and `load()`.
-pub(super) fn command(web: &WebView, command: &Command) {
+pub(super) fn command(web: &WebView, shared: &Shared, command: &Command) {
     let script = match command {
         Command::InjectJavaScript(js) => Some(js.clone()),
         Command::PostMessage(data) => Some(post_message(data)),
@@ -553,14 +562,15 @@ pub(super) fn command(web: &WebView, command: &Command) {
                     headers.append(name, value);
                 }
             }
+            *shared.app_page.borrow_mut() = AppPage::opened(&load.src, &shared.url_schemes);
             web.load_request(&request);
         }
         _ => {}
     }
 }
 
-/// Navigations stay within the app's `webview` capability; responses
-/// WebKit cannot show are not downloaded.
+/// Navigations stay within the app's `webview` capability and the app's own
+/// pages ([`AppPage`]); responses WebKit cannot show are not downloaded.
 fn decide_policy(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
     let shared = shared.clone();
     web.connect_decide_policy(move |decision, kind| match kind {
@@ -570,12 +580,17 @@ fn decide_policy(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
                 .and_then(|d| d.request())
                 .and_then(|r| r.uri())
                 .unwrap_or_default();
-            if allows(
-                shared.access.as_deref(),
-                shared.allow_origin.borrow().as_ref(),
-                shared.allow_navigation.borrow().as_ref(),
-                &url,
-            ) {
+            if shared
+                .app_page
+                .borrow()
+                .allows(shared.access.as_deref(), &url)
+                || allows(
+                    shared.access.as_deref(),
+                    shared.allow_origin.borrow().as_ref(),
+                    shared.allow_navigation.borrow().as_ref(),
+                    &url,
+                )
+            {
                 // WebKit's own handling: it loads (a new window opens
                 // nothing, as there is no `create` handler).
                 return false;

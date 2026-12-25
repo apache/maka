@@ -20,7 +20,7 @@ import { colors, TERMINAL_COLUMN, TERMINAL_GAP, terminal } from "./theme";
  */
 export const treeItemClass =
   "group rounded-md transition-colors duration-150 motion-reduce:transition-none hover:bg-hover active:opacity-70 " +
-  "selected:bg-brand-tint focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-50";
+  "selected:bg-foreground/10 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-50";
 
 /** How far each level is indented, in points. */
 export const treeIndent = 14;
@@ -90,7 +90,7 @@ function TerminalTreeRow(props: { entry: TreeEntry; detail?: string }) {
       <Text class="flex-1 text-muted-foreground group-selected:text-foreground" style={{ numberOfLines: 1 }}>
         {props.entry.label}
       </Text>
-      {props.detail ? <Text style={{ marginLeft: TERMINAL_GAP, color: colors.faint }}>{props.detail}</Text> : null}
+      {props.detail ? <Text style={{ marginStart: TERMINAL_GAP, color: colors.faint }}>{props.detail}</Text> : null}
     </View>
   );
 }

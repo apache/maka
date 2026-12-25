@@ -22,8 +22,9 @@ import java.util.function.BooleanSupplier;
  * opened it). The menu lines up with the trigger's end (a row's, at the
  * screen's end), below its bottom, or below the held point when the bottom
  * is out of sight (a long message). JS hears {@code open}, then a chosen
- * action's {@code select} with the app's id, then {@code close};
- * {@code open} set false closes it. Asked for a menu it cannot show (gone
+ * action's {@code select} with the app's id, then {@code close}; an action
+ * that keeps the menu open is a {@code selectOpen}, with no {@code close}.
+ * New items change an open menu at once. {@code open} set false closes it. Asked for a menu it cannot show (gone
  * from the window, disabled, no items), it tells {@code close} at once, so
  * {@code open} does not stay set.
  */
@@ -70,9 +71,11 @@ final class ContextMenuComponent implements NshComponent {
         switch (name) {
             case "items":
                 items = SystemMenus.parse(value);
+                if (shown != null) shown.update(title, items);
                 break;
             case "title":
                 title = value instanceof String ? (String) value : null;
+                if (shown != null) shown.update(title, items);
                 break;
             case "disabled":
                 disabled = Boolean.TRUE.equals(value);
@@ -110,7 +113,7 @@ final class ContextMenuComponent implements NshComponent {
         boolean held = at != null;
         anchor.setTranslationY(dropLine());
         SystemMenus.Popup popup = SystemMenus.popup(context, night.getAsBoolean(), anchor, Gravity.END, title,
-                items, id -> events.emit("select", id));
+                items, e -> events.emit(e.closeOnSelect ? "select" : "selectOpen", e.id));
         popup.setOnDismissListener(() -> {
             if (shown != popup) return;
             shown = null;

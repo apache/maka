@@ -173,7 +173,8 @@ pub struct TabsProps {
 #[component]
 pub fn Tabs(props: TabsProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let orientation = props.orientation.get_untracked();
-    let list = Roving::new(Pattern::Tabs(orientation));
+    let root = (orientation != Some(Axis::Vertical)).then(element_ref);
+    let list = Roving::new(Pattern::Tabs(orientation), root);
     provide_context(TabsContext(list.clone()));
     let (class, style) = (props.indicator_class, props.indicator_style);
     // A terminal marks the selected tab itself: no indicator there.
@@ -182,6 +183,7 @@ pub fn Tabs(props: TabsProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         !terminal && (class.with(Option::is_some) || style.with(|s| *s != Style::default()))
     };
     view()
+        .when_some(root, |v, r| v.element_ref(&r))
         .role(AccessibilityRole::Tablist)
         .optional_label(props.accessibility_label)
         .accessibility_orientation(orientation)

@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use super::{IntoReactive, Reactive, SharedString};
+use super::{IntoReactive, Memo, Prop, Reactive, ReadSignal, SharedString, Signal};
 use crate::{
     BlendMode, BoxShadow, ClipInset, Cursor, FontVariant, ObjectPosition, TransformOrigin,
     TransitionProps,
@@ -866,6 +866,54 @@ crate::static_reactive!(Percentage: Percentage);
 crate::static_reactive!(u16: u16);
 crate::static_reactive!(i16: i16);
 crate::static_reactive!(ClipInset: ClipInset);
+crate::static_reactive!(ClipPathValue: SharedString, String, &'static str, ClipInset);
+
+/// What [`Styled::clip_path`] takes: CSS's text, or an inset built in Rust.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipPathValue {
+    Css(SharedString),
+    Inset(ClipInset),
+}
+
+impl From<SharedString> for ClipPathValue {
+    fn from(css: SharedString) -> Self {
+        Self::Css(css)
+    }
+}
+
+impl From<String> for ClipPathValue {
+    fn from(css: String) -> Self {
+        Self::Css(css.into())
+    }
+}
+
+impl From<&'static str> for ClipPathValue {
+    fn from(css: &'static str) -> Self {
+        Self::Css(css.into())
+    }
+}
+
+impl From<ClipInset> for ClipPathValue {
+    fn from(inset: ClipInset) -> Self {
+        Self::Inset(inset)
+    }
+}
+
+// A signal of any of them, as of the value itself.
+macro_rules! clip_path_handles {
+    ($source:ty: $($handle:ident),*) => {$(
+        impl IntoReactive<ClipPathValue> for $handle<$source> {
+            fn into_reactive(self) -> Reactive<ClipPathValue> {
+                IntoReactive::<$source>::into_reactive(self).map(ClipPathValue::from)
+            }
+        }
+    )*};
+}
+
+clip_path_handles!(SharedString: Reactive, Signal, Memo, ReadSignal, Prop);
+clip_path_handles!(String: Reactive, Signal, Memo, ReadSignal, Prop);
+clip_path_handles!(ClipInset: Reactive, Signal, Memo, ReadSignal, Prop);
 
 /// A bound part of a style: it adds its declarations to a style, reading
 /// the signals it binds (run again when they change).
@@ -1076,7 +1124,7 @@ impl StyleRefinement {
         }
     }
 
-    /// A value written in CSS's syntax (a grid's tracks), parsed when the
+    /// A value written in CSS's syntax (a grid's tracks, a clip path), parsed when the
     /// style is made: an invalid one is logged and sets nothing.
     fn css(&mut self, key: StyleKey, value: &str) {
         match key.parse_value(crate::StyleValue::Str(value)) {
@@ -3067,15 +3115,36 @@ pub trait Styled: Sized {
     }
 
     /// Clips everything it draws, the elements in it included, to `clip`
-    /// (CSS's `clip-path: inset(..)`): a rectangle inset from its box with
-    /// rounded corners, outside which presses reach neither it nor what is
-    /// in it. Its changes animate with [`Styled::transition_clip_path`]
-    /// (or [`Styled::transition_all`]), so a panel opens out of a corner:
-    /// `.clip_path(ClipInset::new().bottom(percentage(1.0)).left(percentage(1.0)).rounded(px(12.0)))`
-    /// while closed, `.clip_path(ClipInset::new().rounded(px(12.0)))` open.
-    fn clip_path(mut self, clip: impl IntoReactive<ClipInset>) -> Self {
-        self.style().bind_value(clip, |s, clip| {
-            s.value(StyleKey::ClipPath, PropertyValue::ClipPath(Some(clip)));
+    /// (CSS's `clip-path`), outside which presses reach neither it nor what
+    /// is in it. `clip` is written as in CSS:
+    ///
+    /// ```
+    /// use nsh_core::prelude::*;
+    ///
+    /// // A card whose top right corner is cut off, at any size.
+    /// view().clip_path("polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)");
+    ///
+    /// // By as much as `cut` says.
+    /// fn card(cut: Signal<f32>) -> impl IntoElement {
+    ///     view().clip_path(move || {
+    ///         let cut = cut.get();
+    ///         format!("polygon(0 0, calc(100% - {cut}px) 0, 100% {cut}px, 100% 100%, 0 100%)")
+    ///     })
+    /// }
+    /// ```
+    ///
+    /// or is a [`ClipInset`], the same `inset()` built in Rust. Its changes
+    /// animate with [`Styled::transition_clip_path`] (or
+    /// [`Styled::transition_all`]), so a panel opens out of a corner:
+    /// `"inset(0 0 100% 100% round 12px)"` while closed, `"inset(0 round 12px)"`
+    /// open.
+    fn clip_path(mut self, clip: impl IntoReactive<ClipPathValue>) -> Self {
+        self.style().bind_value(clip, |s, clip| match clip {
+            ClipPathValue::Css(css) => s.css(StyleKey::ClipPath, &css),
+            ClipPathValue::Inset(inset) => s.value(
+                StyleKey::ClipPath,
+                PropertyValue::ClipPath(Some(inset.into())),
+            ),
         });
         self
     }
@@ -3186,6 +3255,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Draws the background (color and gradients) only inside the glyphs of
+    /// its text (`backgroundClip: "text"`); with a transparent text color,
+    /// `.bg_linear(..)` becomes the text's gradient.
+    fn bg_clip_text(mut self) -> Self {
+        self.style()
+            .value(StyleKey::BackgroundClip, PropertyValue::Bool(true));
+        self
+    }
+
     /// How it blends with what is behind it.
     fn mix_blend_mode(mut self, mode: BlendMode) -> Self {
         self.style()
@@ -3280,6 +3358,14 @@ pub trait Styled: Sized {
     /// Changes of everything that can animate do.
     fn transition_all(self) -> Self {
         transition(self, TransitionProps::ALL)
+    }
+
+    /// CSS transition shorthand, including independent property timings.
+    fn transitions(mut self, tracks: impl IntoReactive<SharedString>) -> Self {
+        self.style().bind_value(tracks, |s, tracks: SharedString| {
+            s.css(StyleKey::Transition, &tracks);
+        });
+        self
     }
 
     /// Changes of colors animate.
@@ -3501,14 +3587,14 @@ pub trait Styled: Sized {
         })
     }
 
-    /// Slants vertical edges by `angle` (iOS; Android has no skew).
+    /// Slants vertical edges by `angle` (on Android, from Android 10).
     fn skew_x(self, angle: impl IntoReactive<Radians>) -> Self {
         transform_with(self, angle, |a: Radians| {
             (TransformKind::SkewX, a.to_degrees())
         })
     }
 
-    /// Slants horizontal edges by `angle` (iOS).
+    /// Slants horizontal edges by `angle` (on Android, from Android 10).
     fn skew_y(self, angle: impl IntoReactive<Radians>) -> Self {
         transform_with(self, angle, |a: Radians| {
             (TransformKind::SkewY, a.to_degrees())
@@ -4014,12 +4100,40 @@ pub trait Styled: Sized {
         self
     }
 
-    /// Explicit OpenType feature settings (an empty list resets inheritance).
-    fn font_feature_settings(mut self, settings: crate::FontFeatureSettings) -> Self {
-        self.style().value(
-            StyleKey::FontFeatureSettings,
-            PropertyValue::FontFeatureSettings(Some(settings)),
-        );
+    /// Turns OpenType features on and off (CSS's `font-feature-settings`),
+    /// written as in CSS, or `normal` to reset inherited ones:
+    ///
+    /// ```
+    /// use nsh_core::prelude::*;
+    ///
+    /// text("Office").font_feature_settings("'liga' off, 'ss01' 2");
+    /// ```
+    ///
+    /// Also takes a [`FontFeatureSettings`](crate::FontFeatureSettings).
+    fn font_feature_settings(mut self, settings: impl IntoReactive<SharedString>) -> Self {
+        self.style()
+            .bind_value(settings, |s, settings: SharedString| {
+                s.css(StyleKey::FontFeatureSettings, &settings);
+            });
+        self
+    }
+
+    /// Sets the axes of a variable font (CSS's `font-variation-settings`),
+    /// written as in CSS, or `normal` to reset inherited ones:
+    ///
+    /// ```
+    /// use nsh_core::prelude::*;
+    ///
+    /// text("Selected").font_variation_settings("'GRAD' 150, 'wdth' 75");
+    /// ```
+    ///
+    /// A `wght` in it wins over [`font_weight`](Styled::font_weight), and an
+    /// axis the font does not have does nothing.
+    fn font_variation_settings(mut self, settings: impl IntoReactive<SharedString>) -> Self {
+        self.style()
+            .bind_value(settings, |s, settings: SharedString| {
+                s.css(StyleKey::FontVariationSettings, &settings);
+            });
         self
     }
 
@@ -4805,6 +4919,68 @@ mod tests {
 
     fn s() -> StyleRefinement {
         StyleRefinement::default()
+    }
+
+    #[test]
+    fn font_settings_take_css() {
+        let new = StyleRefinement::default;
+        let features = crate::FontFeatureSettings::new(&[(*b"liga", 0), (*b"ss01", 2)]).unwrap();
+        let classes = "font-features-['liga'_off,'ss01'_2]";
+        same(new().font_feature_settings("'liga' off, 'ss01' 2"), classes);
+        same(new().font_feature_settings(features), classes);
+        same(
+            new().font_feature_settings(crate::FontFeatureSettings::default()),
+            "font-features-[normal]",
+        );
+        same(
+            new().font_variation_settings("'GRAD' 150, 'wdth' 75"),
+            "[font-variation-settings:'GRAD'_150,'wdth'_75]",
+        );
+        same(
+            new().font_variation_settings(format!("'wdth' {}", 60)),
+            "[font-variation-settings:'wdth'_60]",
+        );
+    }
+
+    #[test]
+    fn a_clip_path_takes_css_or_an_inset() {
+        // The clip path a style ends up with, set after another.
+        fn clip(value: impl IntoReactive<ClipPathValue>) -> Option<crate::ClipPath> {
+            let mut refinement = StyleRefinement::default()
+                .clip_path(ClipInset::new().inset(px(1.0)))
+                .clip_path(value);
+            let mut resolved = StyleRefinement {
+                entries: std::mem::take(&mut refinement.entries),
+                ..Default::default()
+            };
+            for part in &refinement.bound {
+                part(&mut resolved);
+            }
+            let (_, last) = resolved.entries.into_vec().pop()?;
+            match last {
+                Declaration::Value(StyleKey::ClipPath, PropertyValue::ClipPath(clip)) => clip,
+                other => panic!("{other:?}"),
+            }
+        }
+        let css = |text: &str| crate::css::clip_path(text);
+        let bevel = "polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)";
+        let inset = ClipInset::new().top(px(8.0)).rounded(px(12.0));
+        assert_eq!(clip(bevel), css(bevel));
+        assert_eq!(clip(bevel.to_owned()), css(bevel));
+        assert_eq!(clip(inset), css("inset(8px 0 0 round 12px)"));
+        assert_eq!(
+            clip(|| format!("inset({}px 0 0 round 12px)", 8)),
+            Some(inset.into())
+        );
+        assert_eq!(clip(move || inset), Some(inset.into()));
+        assert_eq!(clip("none"), None);
+        // Signals, as of any other style's value.
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        assert_eq!(clip(crate::element::signal(inset)), Some(inset.into()));
+        assert_eq!(clip(crate::element::signal(bevel.to_owned())), css(bevel));
+        // What is no shape sets nothing.
+        assert_eq!(clip("polygon(0)"), css("inset(1px)"));
     }
 
     #[test]

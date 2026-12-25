@@ -30,6 +30,7 @@ import {
   documentTargets,
   extractArtifactAttachmentMentions,
   extractDocumentAssetMentions,
+  extractFoldedWorkerReportSummaries,
   extractHistoryAttachmentMentions,
   extractWorkerReportSummary,
   filterSessionAssets,
@@ -2578,4 +2579,26 @@ test('normalizeAssetTarget preserves Windows UNC paths and deduplicates Windows 
   const posixDifferentCase = normalizeAssetTarget('/Users/Alice/proj/src/app.ts', posixOpts);
   assert.ok(posixDifferentCase);
   assert.equal(posixDifferentCase.canonicalPath, '/Users/Alice/proj/src/app.ts');
+});
+
+test('extractFoldedWorkerReportSummaries preserves multi-worker attachment attribution and ambiguity rejection', () => {
+  const summaries = extractFoldedWorkerReportSummaries({
+    key: 'row-folded-1',
+    metadataThrough: 42,
+    foldedWork: {
+      reportedAttachments: [
+        { attachmentId: 'img_z', sessionId: 'worker-z' },
+        { attachmentId: 'img_a', sessionId: 'worker-a' },
+        { attachmentId: 'img_shared', sessionId: 'worker-z' },
+        { attachmentId: 'img_shared', sessionId: 'worker-a' },
+      ],
+    },
+  });
+  assert.equal(summaries.length, 2);
+  assert.equal(reportedImageSessionFromSummaries(summaries, 'attachment:img_z'), 'worker-z');
+  assert.equal(
+    reportedImageSessionFromSummaries(summaries, 'maka://runtime/attachments/img_a'),
+    'worker-a',
+  );
+  assert.equal(reportedImageSessionFromSummaries(summaries, 'attachment:img_shared'), undefined);
 });

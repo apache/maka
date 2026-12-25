@@ -244,6 +244,9 @@ pub(crate) struct TextViewIvars {
     /// The part a selectable view selected (UTF-16 offsets) and its
     /// highlight (`selectable_view.rs`).
     area_highlight: std::cell::Cell<Option<((usize, usize), nsh_core::Color)>>,
+    /// `backgroundClip: "text"`: the view's background color and gradients
+    /// (top first), painted inside the glyphs instead of the box.
+    clipped_background: RefCell<Option<(nsh_core::Color, Vec<nsh_core::Gradient>)>>,
     /// The parts VoiceOver reads one by one, made when it asks
     /// (`text_access.rs`).
     pub(crate) access: RefCell<Option<std::rc::Rc<crate::text_access::Snapshot>>>,
@@ -379,6 +382,16 @@ define_class!(
             if len > 0 {
                 self.change_selection(Some((0, len)));
             }
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let became: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+            if became {
+                self.start_selection();
+            }
+            became
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -668,6 +681,26 @@ impl TextView {
         }
     }
 
+    /// Sets the background `backgroundClip: "text"` paints inside its
+    /// glyphs (color and gradients, top first), or none.
+    pub(crate) fn set_clipped_background(
+        &self,
+        background: Option<(nsh_core::Color, &[nsh_core::Gradient])>,
+    ) {
+        let mut current = self.ivars().clipped_background.borrow_mut();
+        let same = match (&*current, background) {
+            (None, None) => true,
+            (Some((c, g)), Some((nc, ng))) => *c == nc && g[..] == *ng,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        *current = background.map(|(c, g)| (c, g.to_vec()));
+        drop(current);
+        self.setNeedsDisplay();
+    }
+
     /// The content shown.
     pub(crate) fn text(&self) -> Option<Arc<AttributedText>> {
         self.ivars().text.borrow().clone()
@@ -735,11 +768,7 @@ impl TextView {
         let reach = {
             let text = self.ivars().text.borrow();
             let layout = self.ivars().layout.borrow();
-            let highlighted = self
-                .ivars()
-                .area_highlight
-                .get()
-                .is_some_and(|((a, b), _)| a < b);
+            let highlighted = self.has_area_highlight();
             match (text.as_ref(), layout.as_ref()) {
                 (Some(t), Some((_, content))) if t.no_wrap => Some((
                     (content.origin.x.0 + content.size.width.0) as CGFloat,
@@ -853,6 +882,13 @@ impl TextView {
         }
     }
 
+    pub(crate) fn has_area_highlight(&self) -> bool {
+        self.ivars()
+            .area_highlight
+            .get()
+            .is_some_and(|((a, b), _)| a < b)
+    }
+
     /// Highlights a UTF-16 range in a color (the text's part of a
     /// selectable view's selection), or nothing.
     pub(crate) fn set_area_highlight(&self, highlight: Option<((usize, usize), nsh_core::Color)>) {
@@ -944,6 +980,19 @@ impl TextView {
         {
             crate::text::draw_backgrounds(cx, t, text, *content);
         }
+        if let Some((background, gradients)) = &*self.ivars().clipped_background.borrow()
+            && let Some(attributed) = &*self.ivars().text.borrow()
+        {
+            paint_clipped_background(
+                cx,
+                attributed,
+                text,
+                *content,
+                *background,
+                gradients,
+                self.bounds().size,
+            );
+        }
         if let Some(((a, b), color)) = self.ivars().area_highlight.get() {
             CGContext::set_fill_color_with_color(c, crate::decor::cg_color(color).as_deref());
             for (rect, ..) in self.range_rects(a, b) {
@@ -1022,4 +1071,30 @@ impl TextView {
         }
         CGContext::restore_g_state(c);
     }
+}
+
+/// `backgroundClip: "text"`: paints the view's background (a box of
+/// `size`) inside the glyphs of `text`, laid out in `content`, under them.
+fn paint_clipped_background(
+    cx: &CGContext,
+    attributed: &AttributedText,
+    text: &CoreTextLayout,
+    content: Bounds<Points>,
+    background: nsh_core::Color,
+    gradients: &[nsh_core::Gradient],
+    size: CGSize,
+) {
+    use nsh_platform_apple::background_clip;
+    let space = background_clip::text_to_view(CGRect::new(
+        CGPoint::new(content.origin.x.0 as CGFloat, content.origin.y.0 as CGFloat),
+        CGSize::new(
+            content.size.width.0 as CGFloat,
+            content.size.height.0 as CGFloat,
+        ),
+    ));
+    let glyphs = objc2_core_graphics::CGMutablePath::new();
+    for line in &text.lines {
+        background_clip::add_line_glyphs(&glyphs, attributed, &line.line, line.origin, space);
+    }
+    background_clip::paint(cx, &glyphs, background, gradients, size);
 }

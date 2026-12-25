@@ -32,6 +32,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 export type ImportToolKind = AgentImportLocation['kind'];
 
+export type ImportProbeId = ImportToolKind | 'claude_desktop';
+
 export type ImportToolFilter = 'all' | ImportToolKind;
 
 export type ImportTimeBucket = 'today' | 'yesterday' | 'this_week' | 'earlier';
@@ -40,6 +42,17 @@ export interface ImportToolSpec {
   readonly kind: ImportToolKind;
   readonly label: string;
   readonly defaultSegments: readonly string[];
+  readonly defaultDatabase?: string;
+}
+
+export interface ImportDefaultProbe {
+  readonly id: ImportProbeId;
+  readonly kind: ImportToolKind;
+  readonly label: string;
+  readonly candidates: {
+    readonly windows: readonly (readonly string[])[];
+    readonly posix: readonly (readonly string[])[];
+  };
   readonly defaultDatabase?: string;
 }
 
@@ -60,10 +73,161 @@ export const IMPORT_TOOLS: readonly ImportToolSpec[] = [
     defaultSegments: ['.local', 'share', 'opencode'],
     defaultDatabase: 'opencode.db',
   },
+  {
+    kind: 'antigravity',
+    label: 'Antigravity',
+    defaultSegments: ['.gemini', 'antigravity'],
+  },
 ];
+
+export const IMPORT_DEFAULT_PROBES: readonly ImportDefaultProbe[] = [
+  {
+    id: 'claude_code',
+    kind: 'claude_code',
+    label: 'Claude Code',
+    candidates: {
+      windows: [['.claude']],
+      posix: [['.claude']],
+    },
+  },
+  {
+    id: 'claude_desktop',
+    kind: 'claude_code',
+    label: 'Claude Desktop',
+    candidates: {
+      windows: [
+        ['AppData', 'Roaming', 'Claude', 'local-agent-mode-sessions'],
+        [
+          'AppData',
+          'Local',
+          'Packages',
+          'Claude_pzs8sxrjxfjjc',
+          'LocalCache',
+          'Roaming',
+          'Claude',
+          'local-agent-mode-sessions',
+        ],
+        ['AppData', 'Local', 'Claude-3p', 'local-agent-mode-sessions'],
+        ['AppData', 'Local', 'Claude', 'local-agent-mode-sessions'],
+      ],
+      posix: [
+        ['Library', 'Application Support', 'Claude', 'local-agent-mode-sessions'],
+        ['Library', 'Application Support', 'Claude-3p', 'local-agent-mode-sessions'],
+        ['.config', 'Claude', 'local-agent-mode-sessions'],
+        ['.config', 'Claude-3p', 'local-agent-mode-sessions'],
+      ],
+    },
+  },
+  {
+    id: 'codex',
+    kind: 'codex',
+    label: 'Codex',
+    candidates: {
+      windows: [['.codex']],
+      posix: [['.codex']],
+    },
+  },
+  {
+    id: 'open_code',
+    kind: 'open_code',
+    label: 'OpenCode',
+    candidates: {
+      windows: [['.local', 'share', 'opencode']],
+      posix: [['.local', 'share', 'opencode']],
+    },
+    defaultDatabase: 'opencode.db',
+  },
+  {
+    id: 'antigravity',
+    kind: 'antigravity',
+    label: 'Antigravity',
+    candidates: {
+      windows: [['.gemini', 'antigravity']],
+      posix: [['.gemini', 'antigravity']],
+    },
+  },
+];
+
+function isWindowsImportPath(path: string): boolean {
+  return path.includes('\\') || /^[a-zA-Z]:/.test(path);
+}
+
+export function inferImportProbeId(
+  source: Pick<AgentImportSource, 'name' | 'location'>,
+): ImportProbeId {
+  if (source.location.kind !== 'claude_code') {
+    return source.location.kind;
+  }
+  const normalized = source.location.path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  if (
+    normalized.endsWith('/local-agent-mode-sessions') ||
+    normalized.includes('/local-agent-mode-sessions/') ||
+    normalized.endsWith('/application support/claude') ||
+    normalized.endsWith('/application support/claude-3p') ||
+    normalized.endsWith('/appdata/roaming/claude') ||
+    normalized.endsWith('/appdata/local/claude') ||
+    normalized.endsWith('/appdata/local/claude-3p') ||
+    normalized.endsWith('/localcache/roaming/claude') ||
+    normalized.endsWith('/localcache/roaming/claude-3p') ||
+    normalized.endsWith('/.config/claude') ||
+    normalized.endsWith('/.config/claude-3p') ||
+    source.name === 'Claude Desktop'
+  ) {
+    return 'claude_desktop';
+  }
+  return 'claude_code';
+}
 
 export function importToolSpec(kind: ImportToolKind): ImportToolSpec {
   return IMPORT_TOOLS.find((tool) => tool.kind === kind) ?? IMPORT_TOOLS[0]!;
+}
+
+export function importToolDefaultPathHint(spec: ImportToolSpec): string {
+  return `~/${spec.defaultSegments.join('/')}`;
+}
+
+export interface ImportSettingsPageTarget {
+  readonly section?: 'sources';
+  readonly cwd?: string;
+  readonly workspacePath?: string;
+}
+
+export function encodeImportSettingsPage(target?: ImportSettingsPageTarget): string {
+  if (!target) return 'imports';
+  if (target.section === 'sources') return 'imports#sources';
+  const cwd = target.cwd?.trim();
+  const workspacePath = target.workspacePath?.trim();
+  if (!cwd && !workspacePath) return 'imports';
+  const payload: { cwd?: string; workspacePath?: string } = {};
+  if (cwd) payload.cwd = cwd;
+  if (workspacePath) payload.workspacePath = workspacePath;
+  return `imports#${encodeURIComponent(JSON.stringify(payload))}`;
+}
+
+export function parseImportSettingsPage(page: string | undefined): ImportSettingsPageTarget | null {
+  if (!page) return null;
+  const hashIndex = page.indexOf('#');
+  const routeId = hashIndex < 0 ? page : page.slice(0, hashIndex);
+  if (routeId !== 'imports') return null;
+  if (hashIndex < 0) return {};
+  const fragment = page.slice(hashIndex + 1).trim();
+  if (!fragment) return {};
+  if (fragment === 'sources') return { section: 'sources' };
+  try {
+    const parsed = JSON.parse(decodeURIComponent(fragment)) as {
+      cwd?: unknown;
+      workspacePath?: unknown;
+    };
+    const cwd =
+      typeof parsed?.cwd === 'string' && parsed.cwd.trim() ? parsed.cwd.trim() : undefined;
+    const workspacePath =
+      typeof parsed?.workspacePath === 'string' && parsed.workspacePath.trim()
+        ? parsed.workspacePath.trim()
+        : undefined;
+    return { ...(cwd ? { cwd } : {}), ...(workspacePath ? { workspacePath } : {}) };
+  } catch {
+    return {};
+  }
 }
 
 export function buildImportLocation(
@@ -78,7 +242,7 @@ export function buildImportLocation(
 }
 
 export function joinImportPath(rootPath: string, segments: readonly string[]): string {
-  const isWindows = rootPath.includes('\\') || /^[a-zA-Z]:/.test(rootPath);
+  const isWindows = isWindowsImportPath(rootPath);
   const sep = isWindows ? '\\' : '/';
   let base = rootPath;
   while (base.length > 1 && (base.endsWith('/') || base.endsWith('\\'))) {
@@ -288,6 +452,36 @@ export interface ImportBackendClient {
 export interface ImportSourcesSnapshot {
   readonly revision: number;
   readonly sources: readonly AgentImportSource[];
+  readonly probed?: boolean;
+}
+
+const VALID_IMPORT_PROBE_IDS = new Set<string>(IMPORT_DEFAULT_PROBES.map((probe) => probe.id));
+
+export function parseProbedImportTools(raw: string | null): Set<ImportProbeId> {
+  const result = new Set<ImportProbeId>();
+  if (!raw) return result;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return result;
+    for (const item of parsed) {
+      if (typeof item === 'string' && VALID_IMPORT_PROBE_IDS.has(item)) {
+        result.add(item as ImportProbeId);
+      }
+    }
+  } catch {
+    // Ignore malformed persisted probe state.
+  }
+  return result;
+}
+
+export function serializeProbedImportTools(tools: Iterable<ImportProbeId>): string {
+  const unique = new Set<ImportProbeId>();
+  for (const tool of tools) {
+    if (VALID_IMPORT_PROBE_IDS.has(tool)) {
+      unique.add(tool);
+    }
+  }
+  return JSON.stringify([...unique]);
 }
 
 function sameSourceLocation(source: AgentImportSource, location: AgentImportLocation): boolean {
@@ -341,40 +535,71 @@ export async function probeDefaultImportSources(
   client: ImportBackendClient,
   initialRevision: number,
   isCurrent: () => boolean,
+  options?: {
+    readonly existingSources?: readonly AgentImportSource[];
+    readonly skipTools?: ReadonlySet<ImportProbeId>;
+  },
 ): Promise<ImportSourcesSnapshot> {
   let revision = initialRevision;
-  let sources: AgentImportSource[] = [];
+  let sources: AgentImportSource[] = [...(options?.existingSources ?? [])];
+
+  const foundProbes = new Set<ImportProbeId>(options?.skipTools ?? []);
+  for (const source of sources) {
+    foundProbes.add(inferImportProbeId(source));
+  }
+  if (IMPORT_DEFAULT_PROBES.every((probe) => foundProbes.has(probe.id))) {
+    return { revision, sources, probed: true };
+  }
 
   let rootsPage: AgentDirectoryPage;
   try {
     rootsPage = await client.importDirectories({ kind: 'roots' });
   } catch {
-    return { revision, sources };
+    return { revision, sources, probed: false };
   }
   if (!isCurrent() || rootsPage.kind !== 'roots' || rootsPage.roots.length === 0) {
-    return { revision, sources };
+    return { revision, sources, probed: false };
   }
 
-  const foundTools = new Set<ImportToolKind>();
   for (const root of rootsPage.roots) {
-    for (const tool of IMPORT_TOOLS) {
-      if (!isCurrent()) return { revision, sources };
-      if (foundTools.has(tool.kind)) continue;
-      const candidatePath = joinImportPath(root.path, tool.defaultSegments);
-      let dirPage: AgentDirectoryPage;
-      try {
-        dirPage = await client.importDirectories({
-          kind: 'children',
-          path: candidatePath,
-          after: null,
-        });
-      } catch {
+    const isWindows = isWindowsImportPath(root.path);
+    for (const probe of IMPORT_DEFAULT_PROBES) {
+      if (!isCurrent()) return { revision, sources, probed: false };
+      if (foundProbes.has(probe.id)) continue;
+
+      const candidateList = isWindows ? probe.candidates.windows : probe.candidates.posix;
+      let resolvedPath: string | null = null;
+      for (const segments of candidateList) {
+        if (!isCurrent()) return { revision, sources, probed: false };
+        const candidatePath = joinImportPath(root.path, segments);
+        let dirPage: AgentDirectoryPage;
+        try {
+          dirPage = await client.importDirectories({
+            kind: 'children',
+            path: candidatePath,
+            after: null,
+          });
+        } catch {
+          continue;
+        }
+        if (!isCurrent()) return { revision, sources, probed: false };
+        if (dirPage.kind !== 'children') continue;
+        if (resolvedPath === null) {
+          resolvedPath = dirPage.directory.path;
+        }
+        if (dirPage.children.length > 0 || candidateList.length === 1) {
+          resolvedPath = dirPage.directory.path;
+          break;
+        }
+      }
+
+      if (resolvedPath === null) continue;
+
+      const location = buildImportLocation(probe.kind, resolvedPath, probe.defaultDatabase);
+      if (sources.some((source) => sameSourceLocation(source, location))) {
+        foundProbes.add(probe.id);
         continue;
       }
-      if (!isCurrent() || dirPage.kind !== 'children') continue;
-
-      const resolvedPath = dirPage.directory.path;
-      const location = buildImportLocation(tool.kind, resolvedPath, tool.defaultDatabase);
 
       let added: AgentImportSource | undefined;
       let alreadyPresent = false;
@@ -386,7 +611,7 @@ export async function probeDefaultImportSources(
             kind: 'save_source',
             revision,
             id: null,
-            name: tool.label,
+            name: probe.label,
             location,
           });
         } catch {
@@ -412,25 +637,30 @@ export async function probeDefaultImportSources(
         }
         revision = latest.revision;
         sources = [...latest.sources];
-        if (sources.some((source) => sameSourceLocation(source, location))) {
+        if (
+          sources.some(
+            (source) =>
+              sameSourceLocation(source, location) || inferImportProbeId(source) === probe.id,
+          )
+        ) {
           alreadyPresent = true;
           break;
         }
         if (!isCurrent()) {
-          return { revision, sources };
+          return { revision, sources, probed: false };
         }
       }
 
       if (alreadyPresent) {
-        foundTools.add(tool.kind);
+        foundProbes.add(probe.id);
         continue;
       }
       if (!added) {
-        if (!isCurrent()) return { revision, sources };
+        if (!isCurrent()) return { revision, sources, probed: false };
         continue;
       }
 
-      if (tool.kind === 'open_code') {
+      if (probe.kind === 'open_code') {
         // Always verify and roll back an unreadable auto-registered OpenCode source
         // even if the caller closed the dialog or switched computers mid-probe.
         let verified = false;
@@ -448,15 +678,43 @@ export async function probeDefaultImportSources(
           const rolledBack = await rollbackAddedSource(client, added.id, revision, sources);
           revision = rolledBack.revision;
           sources = [...rolledBack.sources];
-          if (!isCurrent()) return { revision, sources };
+          if (!isCurrent()) return { revision, sources, probed: false };
           continue;
         }
       }
 
-      if (!isCurrent()) return { revision, sources };
-      foundTools.add(tool.kind);
+      if (!isCurrent()) return { revision, sources, probed: false };
+      foundProbes.add(probe.id);
     }
   }
 
-  return { revision, sources };
+  return { revision, sources, probed: true };
+}
+
+export type ImportPreviewFailureKey =
+  | 'This conversation format is not supported or the file is damaged.'
+  | 'This conversation source is currently unavailable.'
+  | 'Could not load conversation preview.';
+
+export function describeImportPreviewFailure(page: {
+  readonly kind: string;
+  readonly detail?: string | null;
+}): { readonly key: ImportPreviewFailureKey; readonly detail: string } {
+  const detail = typeof page.detail === 'string' ? page.detail.trim() : '';
+  if (page.kind === 'invalid') {
+    return {
+      key: 'This conversation format is not supported or the file is damaged.',
+      detail,
+    };
+  }
+  if (page.kind === 'unavailable') {
+    return {
+      key: 'This conversation source is currently unavailable.',
+      detail,
+    };
+  }
+  return {
+    key: 'Could not load conversation preview.',
+    detail,
+  };
 }

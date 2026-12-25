@@ -84,7 +84,9 @@ const starts = signal(0);
 let failStart = false;
 let failedStartReceipt = false;
 const phases = ['list', 'pending', 'recovery', 'start', 'receipt', 'ready'] as const;
-let delayed: (typeof phases)[number] | null = null;
+type ControllerDelay = 'acquire' | 'release' | 'close' | 'failed-release';
+let delayed: (typeof phases)[number] | ControllerDelay | null = null;
+const controlled = new Set<string>();
 let failStop = false;
 let cleanupFailure = false;
 let gate: Promise<void> | null = null;
@@ -250,7 +252,10 @@ const host = {
       if (shell.initiator === 'agent') throw new Error('Agent terminal must remain read-only');
       if (shell.result.status === 'starting') throw new Error('Terminal is not ready');
       if (shell.result.status !== 'running') throw new Error('Active PTY is not available');
-      if (occupied) throw new Error('Terminal already has a connected controller');
+      if (occupied || controlled.has(input.ref))
+        throw new Error('Terminal already has a connected controller');
+      controlled.add(input.ref);
+      if (delayed === 'acquire') await gate;
       const output = {
         mode: 'pty' as const,
         ...ptySize,
@@ -263,7 +268,15 @@ const host = {
       };
       const resource: ResourceUpdate = { ...shell, result: { ...shell.result, output } };
       const controllerId = `controller-${++nextController}`;
-      return stream({ held: true, controllerId, nextSequence: 1, resource });
+      const lease = stream({ held: true, controllerId, nextSequence: 1, resource });
+      return {
+        ...lease,
+        async close() {
+          if (delayed === 'close') await gate;
+          controlled.delete(input.ref);
+          await lease.close();
+        },
+      };
     }
     if (method === 'watchOutput') {
       const events: TerminalOutputEvent[] = [];
@@ -325,7 +338,7 @@ const host = {
             if (failedStartReceipt) {
               failedStartReceipt = false;
               const startingShell = makeShell(
-                'exec "$SHELL" -l',
+                '"/bin/zsh" -l',
                 'user',
                 'starting',
                 shells.length + 1,
@@ -349,7 +362,7 @@ const host = {
               value = failedShell;
               break;
             }
-            const shell = makeShell('exec "$SHELL" -l', 'user', 'running', shells.length + 1);
+            const shell = makeShell('"/bin/zsh" -l', 'user', 'running', shells.length + 1);
             shell.result.ref = 'shell-' + ++nextShell;
             if (delayed === 'ready') {
               const index = shells.length;
@@ -403,6 +416,11 @@ const host = {
             break;
           }
           case 'release':
+            if (delayed === 'release' || delayed === 'failed-release') {
+              const fail = delayed === 'failed-release';
+              await gate;
+              if (fail) throw new Error('Release failed');
+            }
             value = {};
             break;
           default:
@@ -425,6 +443,14 @@ const host = {
 function Fixture() {
   fixture.on('output', (dataBase64: string) => emitOutput(dataBase64));
   fixture.on('end-output', () => endOutput());
+  fixture.on('controller-delay', (phase: ControllerDelay | null) => {
+    if (phase) pause(phase);
+    else {
+      delayed = null;
+      resume?.();
+      gate = null;
+    }
+  });
   fixture.on('occupied', (value: boolean) => {
     occupied = value;
   });

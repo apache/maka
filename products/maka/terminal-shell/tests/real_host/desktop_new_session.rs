@@ -247,7 +247,7 @@ impl Desktop {
             }
         })
         .await
-        .unwrap_or_else(|_| self.timed_out(stage))
+        .unwrap_or_else(|_| self.failure(stage))
     }
 
     /// Acts until `done`, slowly enough that a repeat does not undo what the
@@ -279,10 +279,10 @@ impl Desktop {
             }
         })
         .await
-        .unwrap_or_else(|_| self.timed_out(stage))
+        .unwrap_or_else(|_| self.failure(stage))
     }
 
-    fn timed_out(&self, stage: &str) -> ! {
+    fn failure(&self, stage: &str) -> ! {
         self.artifact("failure");
         let mut rendered: Vec<(&str, Vec<Bounds<nsh_terminal::Pixels>>)> = [
             "Focus message composer",
@@ -293,6 +293,9 @@ impl Desktop {
             "Retry message",
             "Continue response",
             "Messages",
+            "Return to latest",
+            "Resume following",
+            "Copy user message",
         ]
         .into_iter()
         .map(|label| (label, self.controls(label)))
@@ -556,7 +559,6 @@ impl Desktop {
         self.control(step).await
     }
 
-    /// Presses `label` until `shown` appears. The Room test may press while its work summary is settling.
     async fn press_until(&self, label: &str, shown: &str) {
         self.retry(
             &format!("pressing {label} did not show {shown}"),
@@ -1287,33 +1289,55 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
         desktop.submit().await;
         let mut reply = desktop.request(&mut fixture).await;
         reply
-            .delta(&format!("History reply {turn}\n\n{body}"))
+            .delta(&format!(
+                "<details><summary>History reply {turn}</summary>Details</details>\n\n{body}"
+            ))
             .await;
-        desktop
-            .wait("the reply did not finish", reply.finish())
-            .await;
-        desktop
-            .until(
-                "the active response did not finish in the workbench",
-                || desktop.controls("Stop response").is_empty().then_some(()),
-            )
-            .await;
+        desktop.finish_turn(reply).await;
     }
-    desktop.control("Jump to turn: History prompt 6").await;
-    desktop.press("Jump to turn: History prompt 2").await;
-    desktop.control("Return to latest").await;
-    let copy = desktop.control("Copy user message").await;
-    desktop.hover_at(copy.center());
     desktop
-        .until("the copy action did not appear on hover", || {
-            desktop.draws_in(copy).then_some(())
+        .until("the latest reply action bar did not appear", || {
+            let [reply] = desktop.controls("▸ History reply 6")[..] else {
+                return None;
+            };
+            desktop
+                .controls("Copy message")
+                .into_iter()
+                .any(|bounds| bounds.top() >= reply.bottom())
+                .then_some(())
         })
         .await;
-    let copy = desktop.control("Copy user message").await;
+    desktop.control("Jump to turn: History prompt 6").await;
+    desktop.press("Jump to turn: History prompt 2").await;
+    let prompt_copy = || {
+        let [reply] = desktop.controls("▸ History reply 2")[..] else {
+            return None;
+        };
+        desktop
+            .controls("Copy user message")
+            .into_iter()
+            .filter(|bounds| bounds.bottom() <= reply.top())
+            .max_by(|a, b| a.bottom().partial_cmp(&b.bottom()).unwrap())
+    };
+    desktop.control("Return to latest").await;
+    let copy = desktop
+        .until("History prompt 2 did not land above its reply", prompt_copy)
+        .await;
+    desktop.hover_at(copy.center());
+    let copy = desktop
+        .until("the copy action did not appear on History prompt 2", || {
+            prompt_copy().filter(|bounds| desktop.draws_in(*bounds))
+        })
+        .await;
     let copied = desktop
         .copy_at("the selected user message was not copied", copy.center())
         .await;
-    assert_eq!(copied, "History prompt 2");
+    if copied != "History prompt 2" {
+        desktop.failure(&format!(
+            "expected History prompt 2, copied {copied:?} at {copy:?}; reply bounds: {:?}",
+            desktop.controls("▸ History reply 2")
+        ));
+    }
     desktop.artifact("history-anchor");
     desktop.press("Return to latest").await;
     desktop
@@ -1479,7 +1503,7 @@ async fn desktop_resumes_live_activity_when_scrolling_back_to_latest() {
     fixture.finish().await;
 }
 
-async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
+async fn desktop_sends_a_quoted_correction_in_the_same_conversation() {
     let mut fixture = Fixture::open().await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
     desktop.new_draft().await;
@@ -1501,9 +1525,8 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
         .to_owned();
     fixture.idle(&desktop.client, &session).await;
 
-    // Editing stays in this conversation until the user sends the fork.
     let composer = desktop.platform.text_input_target();
-    desktop.press("Edit and resend in a fork").await;
+    desktop.press("Edit message").await;
     // Don't let copy_input refocus the composer while the inline editor loads.
     desktop.target_after(composer).await;
     desktop.expect_text("ORIGINAL_EDIT_MESSAGE").await;
@@ -1511,22 +1534,29 @@ async fn desktop_edits_a_message_in_place_and_forks_only_when_sent() {
     assert_eq!(desktop.sessions().await.len(), 2);
     desktop.type_text("EDITED_IN_PLACE_MESSAGE").await;
     assert_eq!(desktop.sessions().await.len(), 2);
-    desktop.press("Send edited message in a fork").await;
+    desktop.press("Send correction").await;
     let edited = desktop.request(&mut fixture).await;
-    let body = edited.body.to_string();
-    assert!(body.contains("EDITED_IN_PLACE_MESSAGE"), "{body}");
-    assert!(!body.contains("ORIGINAL_EDIT_MESSAGE"), "{body}");
+    let messages = edited.body["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let content = last["content"].as_str().unwrap();
+    assert!(content.contains("EDITED_IN_PLACE_MESSAGE"), "{content}");
+    assert!(
+        content.contains("<quoted_excerpt label=\"Correction to my earlier message\">\nORIGINAL_EDIT_MESSAGE\n</quoted_excerpt>"),
+        "{content}"
+    );
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("ORIGINAL_EDIT_REPLY"))
+    }));
     edited.finish().await;
+    fixture.idle(&desktop.client, &session).await;
     let sessions = desktop.sessions().await;
-    assert_eq!(sessions.len(), 3);
-    let fork = sessions
-        .iter()
-        .find(|item| item["id"] != fixture.session && item["id"] != session.as_str())
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    fixture.idle(&desktop.client, &fork).await;
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().any(|item| item["id"] == session.as_str()));
+    desktop.artifact("message-correction");
     assert_eq!(fixture.request_count(), 2);
     desktop.close().await;
     fixture.finish().await;
@@ -1997,7 +2027,9 @@ async fn desktop_quotes_a_message_into_the_current_session() {
             desktop.controls("Remove quote").is_empty().then_some(())
         })
         .await;
-    follow_up.delta("Here is a concrete example.").await;
+    follow_up
+        .delta("<details><summary>Concrete example</summary>Here is a concrete example.</details>")
+        .await;
     desktop.finish_turn(follow_up).await;
 
     // A single-line user message with a session-reference token renders via read-only
@@ -2007,20 +2039,21 @@ async fn desktop_quotes_a_message_into_the_current_session() {
     desktop.type_text(token_msg).await;
     desktop.press("Send message").await;
     let mut token_reply = desktop.request(&mut fixture).await;
-    token_reply.delta("Checked.").await;
+    token_reply
+        .delta("<details><summary>Token checked</summary>Checked.</details>")
+        .await;
     desktop.finish_turn(token_reply).await;
-    // Native traversal order need not match transcript order. Re-locate the
-    // token row between the last two replies after the draft changes height.
     let token_action = |label: &str| {
-        let mut replies = desktop.controls("Copy message");
-        replies.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-        let [.., _, previous, last] = replies.as_slice() else {
+        let [previous] = desktop.controls("▸ Concrete example")[..] else {
+            return None;
+        };
+        let [last] = desktop.controls("▸ Token checked")[..] else {
             return None;
         };
         desktop
             .controls(label)
             .into_iter()
-            .find(|bounds| bounds.top() > previous.bottom() && bounds.bottom() < last.top())
+            .find(|bounds| bounds.top() >= previous.bottom() && bounds.bottom() <= last.top())
     };
     desktop
         .until("the token user message action row did not appear", || {
@@ -2850,9 +2883,7 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
     reply
         .delta("已经核对过 `src/engine.rs` 和 `src/stage.rs` 的改动：\n\n- `Cargo.lock` 默认自动折叠，不会挡住正文代码浏览。\n- 右侧 Stage 支持可搜索、带滚动条的 Git worktree 选择器与严格受限高度的详情面板。")
         .await;
-    desktop
-        .wait("the model response did not finish", reply.finish())
-        .await;
+    desktop.finish_turn(reply).await;
 
     let ws_btn = desktop.control("Browse workspace files").await;
     let add_btn = desktop.control("Add to message").await;
@@ -4346,7 +4377,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_resumes_live_activity_when_scrolling_back_to_latest",
     #[cfg(target_os = "macos")]
     "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom",
-    "desktop_edits_a_message_in_place_and_forks_only_when_sent",
+    "desktop_sends_a_quoted_correction_in_the_same_conversation",
     "desktop_asks_a_side_question_beside_a_reply",
     "desktop_asks_a_side_question_beside_a_bot_reply",
     "desktop_quotes_a_message_into_the_current_session",
@@ -4411,8 +4442,8 @@ pub(crate) fn run(name: &str) {
         #[cfg(target_os = "macos")]
         "desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom" => runtime
             .block_on(desktop_scrolling_up_past_tall_markdown_reply_does_not_jump_to_bottom()),
-        "desktop_edits_a_message_in_place_and_forks_only_when_sent" => {
-            runtime.block_on(desktop_edits_a_message_in_place_and_forks_only_when_sent())
+        "desktop_sends_a_quoted_correction_in_the_same_conversation" => {
+            runtime.block_on(desktop_sends_a_quoted_correction_in_the_same_conversation())
         }
         "desktop_asks_a_side_question_beside_a_reply" => {
             runtime.block_on(desktop_asks_a_side_question_beside_a_reply())

@@ -222,7 +222,7 @@ impl Protocol<'_> {
                 prompt_id,
             })
             .await?;
-        let mut turn = Turn::new(session.clone(), prompt_id, true, true);
+        let mut turn = Turn::new(session.clone(), prompt_id, true, true, true);
         turn.clock = Some(clock);
         turn.model = model;
         if let Some(event) = io
@@ -230,7 +230,7 @@ impl Protocol<'_> {
             .take()
             .filter(|e| e["params"]["sessionId"] == session)
         {
-            turn.event(event, self.output.as_ref()).await?;
+            turn.emit_setup_usage(&event, self.output.as_ref()).await?;
         }
         if let Some(title) = setup_title {
             turn.emit_setup_title(title, self.output.as_ref()).await?;
@@ -602,18 +602,28 @@ struct Turn {
     projection: AcpV1Projection,
     context: bool,
     session_title: bool,
+    live_turn_usage: bool,
     model: Option<String>,
     clock: Option<crate::model_time::ModelTime>,
+    last_turn_usage: Option<TurnUsage>,
     host_calls: std::collections::BTreeSet<String>,
 }
 
 impl Turn {
-    fn new(session: String, prompt_id: u64, context: bool, session_title: bool) -> Self {
+    fn new(
+        session: String,
+        prompt_id: u64,
+        context: bool,
+        session_title: bool,
+        live_turn_usage: bool,
+    ) -> Self {
         Self {
             context,
             session_title,
+            live_turn_usage,
             model: None,
             clock: None,
+            last_turn_usage: None,
             projection: AcpV1Projection::new(session.clone(), format!("agy:{prompt_id}")),
             session,
             prompt_id,
@@ -630,6 +640,54 @@ impl Turn {
             self.projection.emit_normalized_title(title, output).await?;
         }
         Ok(())
+    }
+
+    async fn emit_context_usage(
+        &self,
+        update: &Value,
+        output: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if self.context
+            && let (Some(used), Some(window)) = (
+                update["used"].as_u64(),
+                update["size"].as_u64().and_then(std::num::NonZeroU64::new),
+            )
+        {
+            output
+                .emit(Output::ContextUsage(
+                    maka_agent_facts::executor::ContextUsage {
+                        used,
+                        window,
+                        model: self.model.clone(),
+                    },
+                ))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn emit_setup_usage(&self, event: &Value, output: &dyn OutputSink) -> Result<(), Error> {
+        if event["method"] == "session/update"
+            && event["params"]["sessionId"] == self.session
+            && event["params"]["update"]["sessionUpdate"] == "usage_update"
+        {
+            self.emit_context_usage(&event["params"]["update"], output)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn emit_turn_usage(
+        &mut self,
+        usage: TurnUsage,
+        model_time_ms: Option<u64>,
+        output: &dyn OutputSink,
+    ) -> Result<(), Error> {
+        if self.last_turn_usage.as_ref() == Some(&usage) {
+            return Ok(());
+        }
+        self.last_turn_usage = Some(usage.clone());
+        output.turn_usage(usage, model_time_ms).await
     }
 
     async fn observe(
@@ -695,14 +753,11 @@ impl Turn {
             };
             self.projection.finish(output, completed).await?;
             if let Some(usage) = usage(result) {
-                output
-                    .turn_usage(
-                        usage,
-                        self.clock
-                            .as_ref()
-                            .and_then(crate::model_time::ModelTime::millis),
-                    )
-                    .await?;
+                let model_time_ms = self
+                    .clock
+                    .as_ref()
+                    .and_then(crate::model_time::ModelTime::millis);
+                self.emit_turn_usage(usage, model_time_ms, output).await?;
             }
             return Ok(Some(match (reason, failure) {
                 (Some("end_turn"), _) => Outcome::Completed {
@@ -736,20 +791,17 @@ impl Turn {
                 );
             }
             if update["sessionUpdate"] == "usage_update" {
-                if self.context
-                    && let (Some(used), Some(window)) = (
-                        update["used"].as_u64(),
-                        update["size"].as_u64().and_then(std::num::NonZeroU64::new),
-                    )
+                self.emit_context_usage(update, output).await?;
+                if self.live_turn_usage
+                    && let Some(turn_usage) = update
+                        .pointer("/_meta/antigravity/turnUsage")
+                        .and_then(parse_usage)
                 {
-                    output
-                        .emit(Output::ContextUsage(
-                            maka_agent_facts::executor::ContextUsage {
-                                used,
-                                window,
-                                model: self.model.clone(),
-                            },
-                        ))
+                    let model_time_ms = self
+                        .clock
+                        .as_ref()
+                        .and_then(crate::model_time::ModelTime::snapshot_millis);
+                    self.emit_turn_usage(turn_usage, model_time_ms, output)
                         .await?;
                 }
                 return Ok(None);
@@ -763,14 +815,13 @@ impl Turn {
             ) {
                 let id = string(update, "/toolCallId")?;
                 if let Some(clock) = &mut self.clock {
-                    if matches!(
-                        update["status"].as_str(),
-                        Some("completed" | "failed" | "cancelled")
-                    ) {
-                        clock.tool_finished(id);
-                    } else if update["sessionUpdate"] == "tool_call" {
-                        clock.tool_started(id);
-                    }
+                    clock.observe_tool(
+                        id,
+                        matches!(
+                            update["status"].as_str(),
+                            Some("completed" | "failed" | "cancelled")
+                        ),
+                    );
                 }
                 // The Host bridge already emits the canonical Maka tool card.
                 if update["name"]
@@ -866,14 +917,24 @@ fn is_response(row: &Value, id: u64) -> bool {
 }
 
 fn usage(result: &Value) -> Option<TurnUsage> {
-    let usage = result["usage"].as_object()?;
+    parse_usage(&result["usage"])
+}
+
+fn parse_usage(value: &Value) -> Option<TurnUsage> {
+    let usage = value.as_object()?;
     let counter = |key| usage.get(key).and_then(Value::as_u64);
+    let cache_read_tokens = counter("cachedReadTokens");
+    let cache_write_tokens = counter("cachedWriteTokens");
     Some(TurnUsage {
         tokens: ModelUsage {
-            input_tokens: counter("inputTokens"),
+            input_tokens: counter("inputTokens").map(|uncached| {
+                uncached
+                    .saturating_add(cache_read_tokens.unwrap_or(0))
+                    .saturating_add(cache_write_tokens.unwrap_or(0))
+            }),
             output_tokens: counter("outputTokens"),
-            cache_read_tokens: counter("cachedReadTokens"),
-            cache_write_tokens: counter("cachedWriteTokens"),
+            cache_read_tokens,
+            cache_write_tokens,
             reasoning_tokens: counter("thoughtTokens"),
         },
         total_tokens: counter("totalTokens"),
@@ -909,9 +970,14 @@ fn capture_setup_title(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "replay mirrors the versioned Antigravity ACP task binding"
+)]
 pub(super) async fn replay(
     context: bool,
     session_title: bool,
+    live_turn_usage: bool,
     session: &str,
     prompt_id: u64,
     input: &mut replay::Stream,
@@ -972,10 +1038,16 @@ pub(super) async fn replay(
             break;
         }
     }
-    let mut turn = Turn::new(session.into(), prompt_id, context, session_title);
+    let mut turn = Turn::new(
+        session.into(),
+        prompt_id,
+        context,
+        session_title,
+        live_turn_usage,
+    );
     turn.model = model;
     if let Some(event) = setup_usage {
-        turn.event(event, output).await?;
+        turn.emit_setup_usage(&event, output).await?;
     }
     if let Some((_, title)) = setup_title {
         turn.emit_setup_title(title, output).await?;
@@ -991,6 +1063,17 @@ pub(super) async fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_usage_includes_cache_in_input_once() {
+        let report = usage(&json!({"usage": {
+            "inputTokens": 10, "cachedReadTokens": 50, "cachedWriteTokens": 20,
+            "outputTokens": 30, "thoughtTokens": 12
+        }}))
+        .unwrap();
+        assert_eq!(report.tokens.input_tokens, Some(80));
+        assert_eq!(report.tokens.total_tokens(), 110);
+    }
 
     #[tokio::test]
     async fn captionless_video_and_image_reach_agy_prompt_as_bytes_or_path() {
@@ -1039,5 +1122,573 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         let summary = blocks[0]["text"].as_str().unwrap();
         assert!(summary.contains(&serde_json::to_string(&path).unwrap()));
+    }
+
+    #[derive(Default)]
+    struct UsageSink {
+        events: tokio::sync::Mutex<Vec<(Output, Option<u64>)>>,
+    }
+
+    impl OutputSink for UsageSink {
+        fn turn_usage(
+            &self,
+            usage: TurnUsage,
+            model_time_ms: Option<u64>,
+        ) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async move {
+                self.events
+                    .lock()
+                    .await
+                    .push((Output::TurnUsage { usage }, model_time_ms));
+                Ok(())
+            })
+        }
+
+        fn emit(&self, output: Output) -> BoxFuture<'_, Result<(), Error>> {
+            Box::pin(async move {
+                self.events.lock().await.push((output, None));
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn single_frame_terminal_tool_call_and_duplicate_updates_preserve_model_time() {
+        let mut turn = Turn::new("s1".into(), 3, true, true, true);
+        let turn_started = std::time::Instant::now();
+        turn.clock = Some(crate::model_time::ModelTime::new());
+        let sink = UsageSink::default();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc_instant_fail",
+                        "name": "read_file",
+                        "title": "Read file",
+                        "status": "failed"
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+        let tool_started = std::time::Instant::now();
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc_wait",
+                        "name": "mcp_maka_exec",
+                        "title": "Run mcp_maka_exec",
+                        "status": "in_progress"
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let tool_wait_ms = tool_started.elapsed().as_millis() as u64;
+        for _ in 0..2 {
+            turn.event(
+                json!({
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "s1",
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc_wait",
+                            "name": "mcp_maka_exec",
+                            "status": "completed"
+                        }
+                    }
+                }),
+                &sink,
+            )
+            .await
+            .unwrap();
+        }
+        let outcome = turn
+            .event(
+                json!({
+                    "id": 3,
+                    "result": {
+                        "stopReason": "end_turn",
+                        "usage": {
+                            "inputTokens": 100,
+                            "outputTokens": 42,
+                            "totalTokens": 142
+                        }
+                    }
+                }),
+                &sink,
+            )
+            .await
+            .unwrap();
+        let total_ms = turn_started.elapsed().as_millis() as u64;
+        assert!(matches!(outcome, Some(Outcome::Completed { .. })));
+
+        let events = sink.events.lock().await;
+        let turn_usages: Vec<_> = events
+            .iter()
+            .filter_map(|(output, ms)| match output {
+                Output::TurnUsage { usage } => Some((usage, *ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turn_usages.len(), 1);
+        assert_eq!(turn_usages[0].0.tokens.output_tokens, Some(42));
+        let model_ms = turn_usages[0]
+            .1
+            .expect("model_time_ms must survive single-frame and duplicate terminal tools");
+        assert!(
+            model_ms > 0 && total_ms.saturating_sub(model_ms) >= tool_wait_ms.saturating_sub(15),
+            "expected paired tool wait ({tool_wait_ms}ms) deducted from total ({total_ms}ms), got model_ms={model_ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_update_during_active_tool_keeps_snapshot_model_time_when_prompt_usage_matches() {
+        let mut turn = Turn::new("s1".into(), 3, true, true, true);
+        let turn_started = std::time::Instant::now();
+        turn.clock = Some(crate::model_time::ModelTime::new());
+        let sink = UsageSink::default();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let tool_started = std::time::Instant::now();
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc_running",
+                        "name": "mcp_maka_exec",
+                        "title": "Run mcp_maka_exec",
+                        "status": "in_progress"
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let tool_so_far_ms = tool_started.elapsed().as_millis() as u64;
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 1600,
+                        "size": 1048576,
+                        "_meta": {
+                            "antigravity": {
+                                "turnUsage": {
+                                    "inputTokens": 1500,
+                                    "outputTokens": 100,
+                                    "totalTokens": 1600
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+        let snapshot_total_ms = turn_started.elapsed().as_millis() as u64;
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc_running",
+                        "name": "mcp_maka_exec",
+                        "status": "completed"
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+        turn.event(
+            json!({
+                "id": 3,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 1500,
+                        "outputTokens": 100,
+                        "totalTokens": 1600
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        let events = sink.events.lock().await;
+        let turn_usages: Vec<_> = events
+            .iter()
+            .filter_map(|(output, ms)| match output {
+                Output::TurnUsage { usage } => Some((usage.tokens.output_tokens, *ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turn_usages.len(), 1);
+        assert_eq!(turn_usages[0].0, Some(100));
+        let model_ms = turn_usages[0]
+            .1
+            .expect("mid-tool usage_update must capture snapshot model_time_ms");
+        assert!(
+            model_ms > 0
+                && snapshot_total_ms.saturating_sub(model_ms) >= tool_so_far_ms.saturating_sub(15),
+            "expected active tool wait ({tool_so_far_ms}ms) deducted at snapshot ({snapshot_total_ms}ms), got model_ms={model_ms}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_turn_usage_binding_version_and_v7_v8_replay_parity() {
+        use sha2::{Digest, Sha256};
+
+        let binding = NativeBinding {
+            adapter_version: LIVE_TURN_USAGE_VERSION,
+            command_basis: "agy".into(),
+            resource: maka_process::isolated::Descriptor {
+                resource_ref: std::path::PathBuf::from("."),
+            },
+            snapshot: None,
+            task: NativeTask::AntigravityAcp {
+                session: "s1".into(),
+                prompt_id: 3,
+            },
+        };
+        assert!(binding.supported());
+
+        let input_rows = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/"}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"hi"}]}}),
+        ];
+        let step1_usage = json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 1200,
+                    "size": 1048576,
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 1130,
+                                "outputTokens": 70,
+                                "totalTokens": 1200
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let step2_usage = json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 1320,
+                    "size": 1048576,
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 1200,
+                                "outputTokens": 120,
+                                "totalTokens": 1320
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let prompt_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "stopReason": "end_turn",
+                "usage": {
+                    "inputTokens": 1200,
+                    "outputTokens": 120,
+                    "totalTokens": 1320
+                }
+            }
+        });
+        let stream_rows = [
+            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}),
+            json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}),
+            step1_usage.clone(),
+            step2_usage.clone(),
+            prompt_resp.clone(),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_streams = |name: &str| {
+            let in_path = dir.path().join(format!("{name}.in"));
+            let out_path = dir.path().join(format!("{name}.out"));
+            std::fs::write(
+                &in_path,
+                input_rows
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    )
+                    + "
+",
+            )
+            .unwrap();
+            std::fs::write(
+                &out_path,
+                stream_rows
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    )
+                    + "
+",
+            )
+            .unwrap();
+            (
+                replay::Stream::new(
+                    std::fs::File::open(&in_path).unwrap(),
+                    CancellationToken::new(),
+                    CancellationToken::new(),
+                ),
+                replay::Stream::new(
+                    std::fs::File::open(&out_path).unwrap(),
+                    CancellationToken::new(),
+                    CancellationToken::new(),
+                ),
+            )
+        };
+
+        let prefix_hash = |outputs: &[Output]| -> [u8; 32] {
+            let mut acc = [0u8; 32];
+            for item in outputs {
+                let hash = Sha256::digest(serde_json::to_vec(item).unwrap());
+                let mut next = Sha256::new();
+                next.update(acc);
+                next.update(hash);
+                acc = next.finalize().into();
+            }
+            acc
+        };
+
+        let (mut in_v7, mut out_v7) = make_streams("v7");
+        let sink_v7 = UsageSink::default();
+        replay(
+            true,
+            true,
+            false,
+            "s1",
+            3,
+            &mut in_v7,
+            &mut out_v7,
+            &sink_v7,
+        )
+        .await
+        .unwrap();
+        let v7_usages: Vec<_> = sink_v7
+            .events
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(output, _)| match output {
+                Output::TurnUsage { usage } => Some(usage.tokens.output_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(v7_usages, vec![Some(120)]);
+
+        let (mut in_v8, mut out_v8) = make_streams("v8");
+        let sink_v8 = UsageSink::default();
+        replay(true, true, true, "s1", 3, &mut in_v8, &mut out_v8, &sink_v8)
+            .await
+            .unwrap();
+        let v8_outputs: Vec<Output> = sink_v8
+            .events
+            .lock()
+            .await
+            .iter()
+            .map(|(output, _)| output.clone())
+            .collect();
+
+        let mut live_turn = Turn::new("s1".into(), 3, true, true, true);
+        live_turn.clock = Some(crate::model_time::ModelTime::new());
+        let live_sink = UsageSink::default();
+        live_turn.event(step1_usage, &live_sink).await.unwrap();
+        live_turn.event(step2_usage, &live_sink).await.unwrap();
+        live_turn.event(prompt_resp, &live_sink).await.unwrap();
+        let live_outputs: Vec<Output> = live_sink
+            .events
+            .lock()
+            .await
+            .iter()
+            .map(|(output, _)| output.clone())
+            .collect();
+
+        assert_eq!(v8_outputs, live_outputs);
+        assert_eq!(prefix_hash(&v8_outputs), prefix_hash(&live_outputs));
+    }
+
+    #[tokio::test]
+    async fn live_usage_update_emits_step_turn_usage_without_duplicating_final_prompt_usage() {
+        let mut turn = Turn::new("s1".into(), 3, true, true, true);
+        turn.clock = Some(crate::model_time::ModelTime::new());
+        let sink = UsageSink::default();
+
+        turn.emit_setup_usage(
+            &json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 500,
+                        "size": 1048576,
+                        "_meta": {
+                            "antigravity": {
+                                "turnUsage": {
+                                    "inputTokens": 450,
+                                    "outputTokens": 50,
+                                    "totalTokens": 500
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 1500,
+                        "size": 1048576,
+                        "_meta": {
+                            "antigravity": {
+                                "turnUsage": {
+                                    "inputTokens": 1000,
+                                    "cachedReadTokens": 430,
+                                    "outputTokens": 70,
+                                    "thoughtTokens": 40,
+                                    "totalTokens": 1500
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        turn.event(
+            json!({
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 1620,
+                        "size": 1048576,
+                        "_meta": {
+                            "antigravity": {
+                                "turnUsage": {
+                                    "inputTokens": 1100,
+                                    "cachedReadTokens": 400,
+                                    "outputTokens": 120,
+                                    "thoughtTokens": 60,
+                                    "totalTokens": 1620
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        turn.event(
+            json!({
+                "id": 3,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 1100,
+                        "cachedReadTokens": 400,
+                        "outputTokens": 120,
+                        "thoughtTokens": 60,
+                        "totalTokens": 1620
+                    }
+                }
+            }),
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        let events = sink.events.lock().await;
+        let turn_usages: Vec<_> = events
+            .iter()
+            .filter_map(|(output, ms)| match output {
+                Output::TurnUsage { usage } => Some((usage.tokens.output_tokens, *ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turn_usages.len(), 2);
+        assert_eq!(turn_usages[0].0, Some(70));
+        assert!(turn_usages[0].1.is_some_and(|ms| ms > 0));
+        assert_eq!(turn_usages[1].0, Some(120));
+        assert!(
+            turn_usages[1]
+                .1
+                .is_some_and(|ms| ms >= turn_usages[0].1.unwrap())
+        );
     }
 }

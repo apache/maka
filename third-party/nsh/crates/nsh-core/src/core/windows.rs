@@ -90,8 +90,16 @@ impl<M: TextEngine> Core<M> {
                 // `"window"` launch defaults and the host's size: the host is
                 // invisible, so those defaults describe the window the app
                 // shows first. A later window after every one closed opens
-                // as it asked, not as the launch defaults say.
-                if !self.launch_defaults_applied {
+                // as it asked, not as the launch defaults say. A window
+                // taking that window's id in the commit that closes it (a
+                // hot update of the entry) replaces it, so it inherits them
+                // again. The closing one may still be in the tree here; the
+                // end of the commit takes its id back (`flush_windows`).
+                let replaces_launch_window = self.launch_window.is_some()
+                    && self.window_ids.get(&options.id).map(|(node, _)| *node)
+                        == self.launch_window;
+                let launch = !self.launch_defaults_applied || replaces_launch_window;
+                if launch {
                     if let Some(defaults) = self.main_window_options.clone() {
                         if options.default_size.is_none() {
                             options.default_size = defaults.default_size;
@@ -143,6 +151,9 @@ impl<M: TextEngine> Core<M> {
                 // A refused first window does not consume the launch
                 // defaults: the next admitted window still gets them.
                 self.launch_defaults_applied = true;
+                if launch {
+                    self.launch_window = Some(id);
+                }
                 options.attributes.sanitize();
                 options.attributes =
                     crate::desktop::WindowAttributes::resolve(options.kind, &options.attributes);
@@ -235,6 +246,9 @@ impl<M: TextEngine> Core<M> {
                 closed_implicit |= record.implicit;
             }
             self.window_ids.retain(|_, (node, _)| *node != id);
+            if self.launch_window == Some(id) {
+                self.launch_window = None;
+            }
             // Its overlays' room goes with it: a node that takes its id
             // later is no window the platform told of.
             self.overlay_bounds.retain(|(root, _)| *root != id);

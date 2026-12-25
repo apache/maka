@@ -26,7 +26,7 @@ import {
   STAGE_BROWSER_OPEN_TOOL_NAME,
   STAGE_BROWSER_TOOL_PROVIDER_CONTRACT,
 } from '../contract.ts';
-import { activate, close } from '../host.ts';
+import { activate, close, controlService, deactivate, toolsService } from '../host.ts';
 
 test('STAGE_BROWSER_TOOL_PROVIDER_CONTRACT matches sdk.contracts.toolProvider exactly', () => {
   assert.deepEqual(STAGE_BROWSER_TOOL_PROVIDER_CONTRACT, contracts.toolProvider);
@@ -36,23 +36,23 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
   const exports = await activate();
   try {
     assert.equal(exports.tools.contract.name, 'maka.agent.ToolProvider');
+    assert.deepEqual(exports.tools.service, ['toolsService']);
     assert.equal(exports.control.contract.name, STAGE_BROWSER_CONTROL_CONTRACT_NAME);
+    assert.deepEqual(exports.control.service, ['controlService']);
 
-    const listed = await exports.tools.service.listTools();
+    const listed = await toolsService.listTools();
     assert.equal(listed.tools.length, 1);
     assert.equal(listed.tools[0].name, STAGE_BROWSER_OPEN_TOOL_NAME);
     assert.equal(listed.tools[0].presentation, STAGE_BROWSER_OPEN_PRESENTATION);
 
-    // Reject unknown tool
-    const unknown = await exports.tools.service.callTool({
+    const unknown = await toolsService.callTool({
       name: 'OtherTool',
       arguments: {},
       sessionId: 'sess-1',
     });
     assert.equal(unknown.isError, true);
 
-    // Reject dangerous javascript: URL
-    const blocked = await exports.tools.service.callTool({
+    const blocked = await toolsService.callTool({
       name: STAGE_BROWSER_OPEN_TOOL_NAME,
       arguments: { url: 'javascript:alert(1)' },
       sessionId: 'sess-1',
@@ -60,8 +60,7 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(blocked.isError, true);
     assert.equal(blocked.content.reason, 'unsupported_scheme');
 
-    // Reject file: URL
-    const blockedFile = await exports.tools.service.callTool({
+    const blockedFile = await toolsService.callTool({
       name: STAGE_BROWSER_OPEN_TOOL_NAME,
       arguments: { url: 'file:///etc/passwd' },
       sessionId: 'sess-1',
@@ -69,9 +68,8 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(blockedFile.isError, true);
     assert.equal(blockedFile.content.reason, 'unsupported_scheme');
 
-    // Long-poll receives valid BrowserOpen request immediately
-    const pollPromise = exports.control.service.pollOpenRequests({ afterSeq: 0, timeoutMs: 5000 });
-    const opened = await exports.tools.service.callTool({
+    const pollPromise = controlService.pollOpenRequests({ afterSeq: 0, timeoutMs: 5000 });
+    const opened = await toolsService.callTool({
       name: STAGE_BROWSER_OPEN_TOOL_NAME,
       arguments: {
         url: 'http://localhost:3000/docs',
@@ -92,16 +90,13 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(polled.requests[0].newTab, true);
     assert.equal(polled.requests[0].sessionId, 'sess-42');
 
-    // Delivered to active waiter => drained from snapshot so workbench reload will not replay it
-    const snap = await exports.control.service.snapshot();
+    const snap = await controlService.snapshot();
     assert.equal(typeof snap.bootId, 'string');
     assert.ok(snap.bootId.length > 0);
     assert.equal(snap.seq, 1);
     assert.equal(snap.requests.length, 0);
 
-    // Without any active UI waiter (waiterCount === 0), openedInStage must be false (queued: true)
-    // and the request stays in snapshot() until a UI client activates and consumes it
-    const queuedOnly = await exports.tools.service.callTool({
+    const queuedOnly = await toolsService.callTool({
       name: STAGE_BROWSER_OPEN_TOOL_NAME,
       arguments: { url: 'https://example.com/queued' },
       sessionId: 'sess-42',
@@ -111,10 +106,39 @@ test('stage-browser JS host exposes BrowserOpen toolProvider and control bridge'
     assert.equal(queuedOnly.content.openedInStage, false);
     assert.equal(queuedOnly.content.queued, true);
 
-    const queuedSnap = await exports.control.service.snapshot();
+    const queuedSnap = await controlService.snapshot();
     assert.equal(queuedSnap.seq, 2);
     assert.equal(queuedSnap.requests.length, 1);
     assert.equal(queuedSnap.requests[0].url, 'https://example.com/queued');
+  } finally {
+    await close();
+  }
+});
+
+test('stage-browser JS host cleans up waiters on deactivate and resets cleanly on re-activation', async () => {
+  await activate();
+  try {
+    const firstSnap = await controlService.snapshot();
+    await toolsService.callTool({
+      name: STAGE_BROWSER_OPEN_TOOL_NAME,
+      arguments: { url: 'https://example.com/before-deactivate' },
+      sessionId: 'sess-1',
+    });
+
+    const pendingPoll = controlService.pollOpenRequests({ afterSeq: 1, timeoutMs: 25_000 });
+    await deactivate();
+    const resolvedPoll = await pendingPoll;
+    assert.equal(resolvedPoll.bootId, firstSnap.bootId);
+    assert.equal(resolvedPoll.requests.length, 0);
+
+    assert.throws(() => toolsService.listTools(), /stage_browser_not_active/);
+    assert.throws(() => controlService.snapshot(), /stage_browser_not_active/);
+
+    await activate();
+    const secondSnap = await controlService.snapshot();
+    assert.notEqual(secondSnap.bootId, firstSnap.bootId);
+    assert.equal(secondSnap.seq, 0);
+    assert.deepEqual(secondSnap.requests, []);
   } finally {
     await close();
   }

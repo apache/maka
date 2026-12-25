@@ -17,6 +17,14 @@ pub(crate) struct UiAnimation {
     translating: Vec<u32>,
     /// Views that received `PureTranslation` during the current `write`.
     just_translated: Vec<u32>,
+    /// True after a running driver changed any view's transform, so
+    /// `Surface::write_animations` schedules one coalesced hover/cursor repick
+    /// once a driver finishes.
+    moved: bool,
+    /// True after a non-driver write changed any view's transform (e.g. an
+    /// immediate `AnimatedValue::set`), so `Surface::write_animations`
+    /// schedules one coalesced hover/cursor repick.
+    instant_moved: bool,
 }
 
 impl Deref for UiAnimation {
@@ -63,8 +71,21 @@ impl UiAnimation {
         );
     }
 
-    /// Writes every dirty bound property's current value into its view.
-    pub(crate) fn write(&mut self, mounter: &Mounter) {
+    /// Consumes whether any running driver moved a view's transform since the
+    /// last settled repick.
+    pub(crate) fn take_moved(&mut self) -> bool {
+        std::mem::replace(&mut self.moved, false)
+    }
+
+    /// Consumes whether an instantaneous (non-driver) write moved a view's
+    /// transform.
+    pub(crate) fn take_instant_moved(&mut self) -> bool {
+        std::mem::replace(&mut self.instant_moved, false)
+    }
+
+    /// Writes every dirty bound property's current value into its view;
+    /// returns true when any view's transform changed.
+    pub(crate) fn write(&mut self, mounter: &Mounter) -> bool {
         enum AnimChange {
             None,
             PureTranslation,
@@ -74,11 +95,12 @@ impl UiAnimation {
 
         self.just_translated.clear();
         let just_translated = &mut self.just_translated;
+        let mut geom_changed = false;
         self.inner.write_dirty(
             |id| mounter.views.get(id),
             |view, values, canvas| {
                 let view = &view;
-                let change = {
+                let (change, transform_changed) = {
                     let mut s = view.state_mut();
                     let transform_changed = s.anim.transform != values.transform;
                     let other_changed = s.anim.opacity != values.opacity
@@ -89,7 +111,7 @@ impl UiAnimation {
                         && transform_changed
                         && s.transform().is_none_or(|m| m.is_pure_translation());
                     s.anim = values;
-                    if !transform_changed && !other_changed {
+                    let change = if !transform_changed && !other_changed {
                         AnimChange::None
                     } else if other_changed {
                         AnimChange::Changed
@@ -97,8 +119,12 @@ impl UiAnimation {
                         AnimChange::PureTranslation
                     } else {
                         AnimChange::Moved
-                    }
+                    };
+                    (change, transform_changed)
                 };
+                if transform_changed {
+                    geom_changed = true;
+                }
                 let any_changed = match change {
                     AnimChange::PureTranslation => {
                         view.set_anim_translating(2);
@@ -166,5 +192,13 @@ impl UiAnimation {
                 self.translating.push(id);
             }
         }
+        if geom_changed {
+            if self.inner.animating() || !self.inner.finished.is_empty() {
+                self.moved = true;
+            } else {
+                self.instant_moved = true;
+            }
+        }
+        geom_changed
     }
 }

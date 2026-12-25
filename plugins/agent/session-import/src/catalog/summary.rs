@@ -39,11 +39,18 @@ pub(super) fn read(
 ) -> Result<Option<Entry>, Error> {
     let budget = match format {
         Format::Codex => 512 * 1024,
-        Format::ClaudeCode => 256 * 1024,
+        Format::ClaudeCode | Format::Antigravity => 256 * 1024,
     };
-    let head = window(reader, &path, 0, budget)?;
+    let (raw, raw_complete) = window(reader, &path, 0, budget)?;
+    let (head, complete) = if format == Format::Codex && path.ends_with(".jsonl.zst") {
+        let Some(decompressed) = decompress_head(&raw, budget, raw_complete) else {
+            return Ok(None);
+        };
+        decompressed
+    } else {
+        (raw, raw_complete)
+    };
     let mut scan = Scan::default();
-    let complete = info.length <= head.len() as u64;
     observe(&head, complete, format, &mut scan);
     if format == Format::ClaudeCode {
         if scan.cwd.is_none() {
@@ -54,7 +61,7 @@ pub(super) fn read(
         }
         if info.length > head.len() as u64 {
             let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
-            let tail = window(reader, &path, offset, budget)?;
+            let (tail, _) = window(reader, &path, offset, budget)?;
             // Discard the first partial row unless the two windows touch at a newline.
             let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
                 0
@@ -66,15 +73,39 @@ pub(super) fn read(
             observe(&tail[start..], true, format, &mut scan);
         }
     }
+    if format == Format::Antigravity {
+        if !scan.has_user_input && antigravity_has_user_input(&head, complete) {
+            scan.has_user_input = true;
+        }
+        if !scan.has_user_input && info.length > head.len() as u64 {
+            let offset = (info.length.saturating_sub(budget as u64)).max(head.len() as u64);
+            let (tail, _) = window(reader, &path, offset, budget)?;
+            let start = if offset == head.len() as u64 && head.last() == Some(&b'\n') {
+                0
+            } else {
+                tail.iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(tail.len(), |at| at + 1)
+            };
+            observe(&tail[start..], true, format, &mut scan);
+            if !scan.has_user_input && antigravity_has_user_input(&tail[start..], true) {
+                scan.has_user_input = true;
+            }
+        }
+    }
     if scan.sidechain {
         return Ok(None);
     }
     let filename = path.rsplit('/').next().unwrap_or(&path);
     let id = match format {
         Format::Codex => {
+            let stem = filename
+                .strip_suffix(".jsonl.zst")
+                .or_else(|| filename.strip_suffix(".jsonl"))
+                .unwrap_or("");
             let Some(id) = scan
                 .id
-                .filter(|id| safe_id(id, false) && filename.ends_with(&format!("-{id}.jsonl")))
+                .filter(|id| safe_id(id, false) && stem.ends_with(&format!("-{id}")))
             else {
                 return Ok(None);
             };
@@ -88,6 +119,15 @@ pub(super) fn read(
             if scan.records == 0 && info.length < budget as u64 {
                 return Ok(None);
             }
+            id.into()
+        }
+        Format::Antigravity => {
+            if !scan.has_user_input {
+                return Ok(None);
+            }
+            let Some(id) = antigravity_conversation_id(&path).filter(|id| safe_id(id, true)) else {
+                return Ok(None);
+            };
             id.into()
         }
     };
@@ -111,25 +151,68 @@ pub(super) fn safe_id(id: &str, claude: bool) -> bool {
                 }
         })
 }
-fn window(reader: &Reader<'_>, path: &str, offset: u64, limit: usize) -> Result<Vec<u8>, Error> {
-    Ok(reader
-        .read(ReadViewInput {
-            file: ReadFile {
-                path: path.into(),
-                offset,
-                limit,
-            },
-            symlinks: Symlinks::Reject,
-        })?
-        .bytes)
+fn window(
+    reader: &Reader<'_>,
+    path: &str,
+    offset: u64,
+    limit: usize,
+) -> Result<(Vec<u8>, bool), Error> {
+    let page = reader.read(ReadViewInput {
+        file: ReadFile {
+            path: path.into(),
+            offset,
+            limit,
+        },
+        symlinks: Symlinks::Reject,
+    })?;
+    Ok((page.bytes, page.next_offset.is_none()))
 }
+
+fn decompress_head(raw: &[u8], budget: usize, file_fully_read: bool) -> Option<(Vec<u8>, bool)> {
+    use std::io::{ErrorKind, Read};
+    if !raw.starts_with(&jsonl::ZSTD_MAGIC) {
+        return None;
+    }
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(raw).ok()?;
+    decoder.window_log_max(jsonl::ZSTD_WINDOW_LOG_MAX).ok()?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    while out.len() < budget {
+        let remaining = budget - out.len();
+        let target = remaining.min(chunk.len());
+        match decoder.read(&mut chunk[..target]) {
+            Ok(0) => return Some((out, file_fully_read)),
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error)
+                if !file_fully_read
+                    && !out.is_empty()
+                    && error.kind() == ErrorKind::UnexpectedEof =>
+            {
+                return Some((out, false));
+            }
+            Err(_) => return None,
+        }
+    }
+    Some((out, false))
+}
+fn antigravity_conversation_id(path: &str) -> Option<&str> {
+    let prefix = path
+        .strip_suffix("/.system_generated/logs/transcript_full.jsonl")
+        .or_else(|| path.strip_suffix("/.system_generated/logs/transcript.jsonl"))?;
+    prefix.rsplit('/').next().filter(|id| !id.is_empty())
+}
+
 #[derive(Default)]
 struct Scan {
     id: Option<String>,
+    allowed_ancestors: std::collections::BTreeSet<String>,
     cwd: Option<String>,
     title: Option<String>,
     title_priority: u8,
+    title_step: Option<u64>,
     sidechain: bool,
+    has_user_input: bool,
     records: usize,
 }
 impl Scan {
@@ -165,13 +248,22 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
                         scan.sidechain = true;
                         continue;
                     }
-                    if let Some(id) = meta.session_id.or(meta.id) {
-                        if scan.id.as_ref().is_some_and(|previous| previous != &id) {
+                    if let Some(id) = meta.id.or(meta.session_id) {
+                        let is_ancestor = scan.allowed_ancestors.contains(&id);
+                        if scan.id.as_ref().is_some_and(|previous| previous != &id) && !is_ancestor
+                        {
                             scan.sidechain = true;
                         }
-                        scan.id = Some(id);
+                        if scan.id.is_none() {
+                            scan.id = Some(id);
+                        }
                     }
-                    scan.cwd = meta.cwd.or(scan.cwd.take());
+                    if let Some(parent) = meta.forked_from_id.filter(|value| !value.is_empty()) {
+                        scan.allowed_ancestors.insert(parent);
+                    }
+                    if scan.cwd.is_none() {
+                        scan.cwd = meta.cwd;
+                    }
                 } else if head.kind == Kind::Event && scan.title.is_none() {
                     let Ok(event) = jsonl::decode::<UserEvent>(payload, 0) else {
                         continue;
@@ -192,12 +284,8 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
                 if scan.cwd.is_none() {
                     scan.cwd = head.cwd;
                 }
-                if let Some(id) = head.session_id {
-                    if scan.id.as_ref().is_some_and(|previous| previous != &id) {
-                        scan.sidechain = true;
-                    }
-                    scan.id = Some(id);
-                }
+                // A forked session starts with its parent's ID; the last one is its own.
+                scan.id = head.session_id.or(scan.id.take());
                 scan.title(5, head.custom_title);
                 scan.title(
                     4,
@@ -224,6 +312,26 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
                     scan.title(1, text.filter(|text| !crate::claude::synthetic(text)));
                 }
             }
+            Format::Antigravity => {
+                if head.kind == Kind::AntigravityUserInput
+                    && head.source.as_deref() != Some("SYSTEM")
+                {
+                    scan.has_user_input = true;
+                    let same_first_step =
+                        scan.title_step.is_some() && scan.title_step == head.step_index;
+                    if (scan.title_priority < 1 || same_first_step)
+                        && let Some(content) = head.content
+                    {
+                        let request = crate::antigravity::extract_user_request(&content);
+                        if !request.trim().is_empty() && !crate::synthetic::instructions(&request) {
+                            if scan.title_priority < 1 {
+                                scan.title_step = head.step_index;
+                            }
+                            scan.title(1, Some(request));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -235,6 +343,8 @@ enum Kind {
     Event,
     #[serde(rename = "user")]
     User,
+    #[serde(rename = "USER_INPUT")]
+    AntigravityUserInput,
     #[serde(rename = "ai-title")]
     AiTitle,
     #[serde(rename = "last-prompt")]
@@ -251,6 +361,10 @@ struct Head<'a> {
     payload: Option<&'a RawValue>,
     #[serde(borrow)]
     message: Option<&'a RawValue>,
+    #[serde(rename = "step_index")]
+    step_index: Option<u64>,
+    source: Option<String>,
+    content: Option<String>,
     session_id: Option<String>,
     cwd: Option<String>,
     #[serde(default)]
@@ -270,6 +384,7 @@ struct Head<'a> {
 struct Meta {
     id: Option<String>,
     session_id: Option<String>,
+    forked_from_id: Option<String>,
     cwd: Option<String>,
     source: Option<Origin>,
 }
@@ -416,4 +531,106 @@ fn string_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Checks individual Antigravity JSONL rows for a non-system `USER_INPUT` without
+/// decoding oversized payloads. A truncated row only matches when `"type"` is
+/// `"USER_INPUT"` and `"source"` has already been observed on that same row as a
+/// non-`"SYSTEM"` string (or `null`).
+fn antigravity_has_user_input(bytes: &[u8], last_complete: bool) -> bool {
+    for raw_line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let complete = raw_line.last() == Some(&b'\n') || last_complete;
+        let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        let mut index = 0;
+        let mut depth = 0usize;
+        let mut key = false;
+        let mut kind: Option<String> = None;
+        let mut source_known_user = false;
+        let mut source_known_system = false;
+        while index < line.len() {
+            match line[index] {
+                b'{' | b'[' => {
+                    depth += 1;
+                    key = depth == 1 && line[index] == b'{';
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    key = false;
+                }
+                b',' if depth == 1 => key = true,
+                b'"' => {
+                    let Some(end) = string_end(line, index) else {
+                        break;
+                    };
+                    if depth == 1 && key {
+                        let Ok(name) = serde_json::from_slice::<String>(&line[index..end]) else {
+                            break;
+                        };
+                        let mut value = end;
+                        while line.get(value).is_some_and(u8::is_ascii_whitespace) {
+                            value += 1;
+                        }
+                        if line.get(value) != Some(&b':') {
+                            break;
+                        }
+                        value += 1;
+                        while line.get(value).is_some_and(u8::is_ascii_whitespace) {
+                            value += 1;
+                        }
+                        if name == "type" && line.get(value) == Some(&b'"') {
+                            let Some(val_end) = string_end(line, value) else {
+                                break;
+                            };
+                            if let Ok(parsed) =
+                                serde_json::from_slice::<String>(&line[value..val_end])
+                            {
+                                kind = Some(parsed);
+                            }
+                            index = val_end;
+                            key = false;
+                            continue;
+                        } else if name == "source" {
+                            if line.get(value) == Some(&b'"') {
+                                let Some(val_end) = string_end(line, value) else {
+                                    break;
+                                };
+                                if let Ok(parsed) =
+                                    serde_json::from_slice::<String>(&line[value..val_end])
+                                {
+                                    if parsed == "SYSTEM" {
+                                        source_known_system = true;
+                                    } else {
+                                        source_known_user = true;
+                                    }
+                                }
+                                index = val_end;
+                                key = false;
+                                continue;
+                            } else if line[value..].starts_with(b"null") {
+                                source_known_user = true;
+                                index = value + 4;
+                                key = false;
+                                continue;
+                            }
+                        }
+                        key = false;
+                    }
+                    index = end;
+                    continue;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        if kind.as_deref() == Some("USER_INPUT")
+            && !source_known_system
+            && (source_known_user || complete)
+        {
+            return true;
+        }
+    }
+    false
 }

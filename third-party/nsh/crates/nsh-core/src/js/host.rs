@@ -139,6 +139,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::Modal => on::MODAL,
             Tag::WebView => on::WEBVIEW,
             Tag::Video => on::VIDEO,
+            Tag::PluginSurface => on::PLUGIN_SURFACE,
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
             Tag::Shader => on::VIEW | on::SHADER | on::FILL,
@@ -296,6 +297,8 @@ pub mod on {
     pub const FILL: u32 = 1 << 17;
     /// `<ShaderEffect>` only (not `ScreenEffect`).
     pub const SHADER_EFFECT: u32 = 1 << 18;
+    /// `<PluginSurface>`.
+    pub const PLUGIN_SURFACE: u32 = 1 << 19;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -532,7 +535,17 @@ pub fn field<T: HostValue, I: HostInput>(input: &I, key: &str, cx: &mut HostCx) 
 /// The payloads of the host elements' events, and the shapes they are made
 /// of: `nsh_core::geometry`'s `Point`, `Size`, `Bounds` and `Edges` (in
 /// points) and `keymap::Modifiers`, with GPUI's field names.
-const EVENT_TYPES: &str = r#"/** A position, in points (`nsh_core::geometry::Point`). */
+const EVENT_TYPES: &str = r#"/** Per-VM resource limits for a `<PluginSurface>` sandbox. */
+export interface PluginSurfaceLimits {
+  /** QuickJS heap limit, in MiB (default 64, clamped 4..=256). */
+  heapMb?: number;
+  /** QuickJS stack limit, in KiB (default 512, clamped 64..=2048). */
+  stackKb?: number;
+  /** Per-call and load CPU budget, in milliseconds (clamped 10..=5000). */
+  cpuBudgetMs?: number;
+}
+
+/** A position, in points (`nsh_core::geometry::Point`). */
 export interface Point {
   x: number;
   y: number;
@@ -843,7 +856,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Wheel,
         on::ALL,
         "(e: WheelEvent) => void",
-        "A mouse wheel or touchpad scrolled over the view (or a view inside it); desktops and the web. The nearest listener hears it. A listener nearer than any scroll view under the pointer takes the wheel: nothing scrolls or zooms natively (a canvas zooms on `e.modifiers.control` and pans otherwise); a scroll view listening, or a view around one, only observes it.",
+        "A mouse wheel or touchpad scrolled over the view (or a view inside it); desktops, the web and Android (a mouse's wheel). The nearest listener hears it. A listener nearer than any scroll view under the pointer takes the wheel: nothing scrolls or zooms natively (a canvas zooms on `e.modifiers.control` and pans otherwise); a scroll view listening, or a view around one, only observes it.",
     ),
     (
         EventKind::Pinch,
@@ -1015,10 +1028,16 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The device refused this fill's pipeline. Fires once for the current source.",
     ),
     (
+        EventKind::Error,
+        on::PLUGIN_SURFACE,
+        "(e: { message: string }) => void",
+        "The plugin surface failed to compile, verify, or execute (including memory or CPU budget exhaustion).",
+    ),
+    (
         EventKind::Ready,
-        on::FILL | on::SHADER_EFFECT,
+        on::FILL | on::SHADER_EFFECT | on::PLUGIN_SURFACE,
         "() => void",
-        "The first frame for the current source was drawn. Fires once for each source; not after a refusal (`onError`).",
+        "The first frame for the current source was drawn, or the plugin surface finished loading its source.",
     ),
     (
         EventKind::LoadEnd,
@@ -1167,6 +1186,18 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "An input method's composition started, changed or ended: `text` is what is being composed (pinyin before a character is chosen), empty once it ends. The committed text reaches `onChange` before the composition's end; while composing, the platform holds the `value` the app sets and shows it once the composition ends.",
     ),
     (
+        EventKind::CompositionChange,
+        on::VIEW,
+        "(e: { composing: boolean; text: string }) => void",
+        "An input method's composition in a view that listens with `onTextInput` started, changed or ended (including a cancel): `text` is what is being composed, empty once it ends. The committed text reaches `onTextInput` before the end.",
+    ),
+    (
+        EventKind::TextInput,
+        on::VIEW,
+        "(e: { text: string }) => void",
+        "Text committed into a focused view that listens with `onTextInput`: an input method's result string, and the characters a key types directly. Text inputs report edits as `onChange`. Only while the view holds the focus; nothing while it composes.",
+    ),
+    (
         EventKind::ContentSizeChange,
         on::INPUT,
         "(e: { size: Size }) => void",
@@ -1183,6 +1214,30 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         on::WEBVIEW,
         "(e: { data: string }) => void",
         "The page called `window.nsh.postMessage(data)`.",
+    ),
+    (
+        EventKind::Message,
+        on::PLUGIN_SURFACE,
+        "(data: unknown) => void",
+        "The plugin surface called `SpaceBridge.postMessage(data)`.",
+    ),
+    (
+        EventKind::Binary,
+        on::PLUGIN_SURFACE,
+        "(bytes: Uint8Array) => void",
+        "The plugin surface called `SpaceBridge.postBinary(bytes)`.",
+    ),
+    (
+        EventKind::PointerLockChange,
+        on::VIEW,
+        "(e: { locked: boolean }) => void",
+        "Pointer lock was acquired or released on this view. Pressing Escape always releases pointer lock immediately.",
+    ),
+    (
+        EventKind::PointerDelta,
+        on::VIEW,
+        "(e: { deltaX: number; deltaY: number }) => void",
+        "Relative mouse delta reported while pointer lock is active on this view.",
     ),
     (
         EventKind::NavigationStateChange,
@@ -1330,6 +1385,7 @@ const GROUPS: &[(u32, &str, &str)] = &[
     (on::FILL, "ShaderFill", "`<Shader>`"),
     (on::INPUT_ACCESSORY, "InputAccessory", "input accessories"),
     (on::OVERLAY, "Overlay", "`<Overlay>`"),
+    (on::PLUGIN_SURFACE, "PluginSurface", "`<PluginSurface>`"),
 ];
 
 /// The declarations of the host elements' props: the named types they use

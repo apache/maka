@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, Op,
+    EventKind, EventPayload, NodeId,
     element::{JsEvent, JsHost, ThemeTokens, Tokens},
 };
 use nsh_engine::{
@@ -58,11 +58,32 @@ impl Host for Runtime {
         self.set_environment(&services.environment);
         Ok(())
     }
-    fn take_ops(&self, out: &mut Vec<Op>) {
+    fn take_ops(&self) -> nsh_core::TakenOps {
         self.dom.flush_releases();
-        out.append(&mut self.bindings.ops.borrow_mut());
+        if let Err(error) = self.dom.rewrite_texts(&self.modules) {
+            invoke(42, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
+        }
+        let mut taken = nsh_core::TakenOps::default();
+        self.bindings
+            .prop_runs
+            .borrow_mut()
+            .take(0, &mut taken.runs);
+        taken.ops = std::mem::take(&mut *self.bindings.ops.borrow_mut());
+        taken
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
+        if matches!(
+            event,
+            EventKind::Message | EventKind::Binary | EventKind::Ready | EventKind::Error
+        ) && self.dom.is_detached_plugin_surface(id)
+        {
+            return;
+        }
+        // Before its handler, whose writes answer this edit, and without one:
+        // any write after the edit counts.
+        if event == EventKind::ChangeText {
+            self.dom.edited(id);
+        }
         self.event(
             "event",
             (|| {
@@ -159,6 +180,7 @@ impl Host for Runtime {
                 value,
                 inline,
                 func,
+                call,
             } => self.event(
                 "render",
                 (|| {
@@ -177,6 +199,9 @@ impl Host for Runtime {
                     // (JS calls the prop's).
                     if let Some(f) = func.and_then(|f| f.value(&*self.bindings)) {
                         args.push(Value(f.0[0] as u32));
+                        // Whether JS calls it again for each value, as a
+                        // prop's (one given in data).
+                        args.push(Value(if call { 3 } else { 2 }));
                     }
                     Ok(args)
                 })(),
@@ -184,6 +209,10 @@ impl Host for Runtime {
             // Only for a lazy `<Each>`, which the web's renderer never is
             // (it culls no content).
             JsEvent::Rows(_) => {}
+            JsEvent::Typed { host } => {
+                self.notify("typed", [Value::number(host.into())]);
+                self.dom.edited(host);
+            }
             JsEvent::Unrender { host, prop, key } => self.event(
                 "unrender",
                 (|| {
@@ -227,7 +256,7 @@ impl Host for Runtime {
         self.bindings.posts.borrow().has_calls()
     }
     fn has_pending_ops(&self) -> bool {
-        !self.bindings.ops.borrow().is_empty()
+        !self.bindings.ops.borrow().is_empty() || self.reactive.has_rewritten()
     }
     fn set_environment(&self, e: &Environment) {
         super::set_apple_keyboard(e.apple_keyboard);
@@ -272,6 +301,14 @@ impl Host for Runtime {
             nsh_core::platform::InputModality::Pointer => "pointer",
         };
         self.event("inputModality", Value::string(name).map(|v| vec![v]));
+    }
+    fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        let name = match appearance {
+            nsh_core::platform::Appearance::System => "system",
+            nsh_core::platform::Appearance::Light => "light",
+            nsh_core::platform::Appearance::Dark => "dark",
+        };
+        self.event("appearance", Value::string(name).map(|v| vec![v]));
     }
     fn set_tokens(&self, tokens: Arc<Tokens>) {
         *self.tokens.borrow_mut() = Some(tokens);

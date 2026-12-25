@@ -42,8 +42,7 @@ import {
   type TextViewImage,
   type TextViewImageContext,
 } from 'nsh/base';
-import { hasLiquidGlass } from 'nsh/mobile';
-import { Markdown } from '../../CodeBlockModal';
+import { ChatMarkdown } from '../../CodeBlockModal';
 import type { AgentHistoryChunk } from '../../bridge';
 import type { AttachmentPreview } from '../../state/attachmentPreview';
 import { formatCount, tr } from '../../locale';
@@ -54,10 +53,21 @@ import {
   type HistoryRow,
   type SideAnchor,
 } from '../../state/chat';
-import { openChatLink, showToast } from '../../state/hostPool';
+import { showToast } from '../../state/hostPool';
 import { createTextCopy } from '../../copyText';
 import { motion, spacing, type } from '../../theme/tokens';
-import { Button, glassContentPressStyle, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import {
+  Button,
+  glassContentPressStyle,
+  glassSurfaceStyle,
+  useLiquidGlass,
+  ActionButton,
+  Icon,
+} from '../../ui';
+import { AttachmentMenu } from './AttachmentStrip';
+import { canLocateSentQuote, type SentQuote } from './quoteSelection';
+import { chatDrag } from './chatDrag';
+import { messageActions } from './messageActions';
 import { isFinalBody, type ReplyShare } from './replyShare';
 
 function isQuotable(row: HistoryRow) {
@@ -65,6 +75,10 @@ function isQuotable(row: HistoryRow) {
 }
 
 type ReplyImages = {
+  imageActions?: (
+    id: string,
+    url: string,
+  ) => { name: string; draft?: { issue?: string; add(): void } } | undefined;
   inlineImage: AttachmentPreview['inlineImage'];
   onPreviewImage: (request: Parameters<AttachmentPreview['open']>[0]) => void;
 };
@@ -88,11 +102,27 @@ function ReplyImage(
     height: thumbnail(),
     maxWidth: '100%' as const,
   });
+  const displayed = signal<string>();
+  const imageDrag = chatDrag(() => {
+    const url = displayed();
+    if (url && url === loaded()?.url && !linked()) return { image: url };
+  });
   const failed = signal<string | undefined>(undefined);
   const zoomSource = () =>
     loaded()?.url && loaded()?.url !== failed() && !linked()
       ? 'reply-image-' + instance + ':' + props.id
       : undefined;
+  const open = () =>
+    props.onPreviewImage({
+      zoomSource: zoomSource(),
+      location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
+    });
+  const file = () => {
+    const url = loaded()?.url;
+    if (!url || failed() === url) return;
+    const actions = props.imageActions?.(props.id, url);
+    if (actions) return { url, ...actions };
+  };
   const content = () => (
     <If
       when={loaded()?.url !== failed() ? loaded()?.url : undefined}
@@ -113,7 +143,9 @@ function ReplyImage(
           sharedElement={zoomSource()}
           src={url()}
           accessibilityLabel={props.name}
+          onLoad={() => displayed.set(url())}
           onError={({ message }) => {
+            displayed.set(undefined);
             console.warn('Could not display reply image', message);
             failed.set(url());
           }}
@@ -131,6 +163,7 @@ function ReplyImage(
   );
   return (
     <View
+      ref={imageDrag}
       style={{
         maxWidth: '100%',
         alignItems: 'flex-start',
@@ -138,22 +171,15 @@ function ReplyImage(
       }}
     >
       <If when={!linked()} else={<View style={frame()}>{content()}</View>}>
-        <Button
-          accessibilityLabel={tr('Preview {name}', { name: props.name })}
-          style={{
-            ...frame(),
-            minHeight: spacing.rowMinHeight,
-            alignItems: 'flex-start',
-          }}
-          onPress={() =>
-            props.onPreviewImage({
-              zoomSource: zoomSource(),
-              location: { kind: 'remote', source: { kind: 'artifact', id: props.id } },
-            })
-          }
-        >
-          {content()}
-        </Button>
+        <AttachmentMenu name={props.name} image={file()?.url} file={file()} open={open}>
+          <Button
+            accessibilityLabel={tr('Preview {name}', { name: props.name })}
+            style={{ ...frame(), minHeight: spacing.rowMinHeight, alignItems: 'flex-start' }}
+            onPress={open}
+          >
+            {content()}
+          </Button>
+        </AttachmentMenu>
       </If>
     </View>
   );
@@ -180,6 +206,7 @@ function replyImage(
       id={id}
       name={image.alt?.trim() || tr('Original image')}
       context={context}
+      imageActions={props.imageActions}
       inlineImage={props.inlineImage}
       onPreviewImage={props.onPreviewImage}
     />
@@ -192,14 +219,18 @@ export type ReplyOutline = {
   headings: readonly TextViewHeading[];
 };
 
+export type MessageDetailsAction = { label: string; onSelect: () => void };
+
 export function MessageBody(props: {
   publishOutline?: (outline: ReplyOutline) => () => void;
-  rootId: string;
+  onLink: (url: string) => void;
   row: HistoryRow;
+  imageActions?: ReplyImages['imageActions'];
   inlineImage?: ReplyImages['inlineImage'];
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
+  details: MessageDetailsAction;
   onSelectMessages?: () => void;
   limitReached: boolean;
   onQuote: (row: HistoryRow, text: string) => boolean;
@@ -250,15 +281,19 @@ export function MessageBody(props: {
           const excerpt = trimHostWhitespace(text);
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
-        selectionMenu={
+        contextMenu={
           !props.selecting && isQuotable(props.row)
             ? [
+                { role: 'copy' },
+                { role: 'selectAll' },
+                { type: 'separator' },
                 {
                   label: tr('Add to quotes'),
                   symbol: 'quote.bubble',
                   disabled: props.limitReached,
                   onSelect: quoteSelection,
                 },
+                { ...props.details, symbol: 'info.circle' },
                 ...(props.onSelectMessages
                   ? [
                       {
@@ -292,13 +327,13 @@ export function MessageBody(props: {
                     ]
                   : []),
               ]
-            : []
+            : undefined
         }
       >
         <If
           when={props.row.first.role === 'user'}
           else={
-            <Markdown
+            <ChatMarkdown
               codeBlockActions={props.selecting ? [] : undefined}
               ref={(view) => document.set(view)}
               onHeadingsChange={({ headings }) =>
@@ -317,7 +352,7 @@ export function MessageBody(props: {
               styles={{
                 paragraph: { color: token('foreground'), fontSize: 16, lineHeight: 24 },
               }}
-              onLinkPress={({ url }) => openChatLink(url, props.rootId)}
+              onLinkPress={({ url }) => props.onLink(url)}
             />
           }
         >
@@ -363,35 +398,33 @@ const replyActionStyle = {
   alignItems: 'center',
 } as const;
 
-export function ReplyActions(props: {
-  bodies: readonly HistoryRow[];
-  share?: ReplyShare;
-  onSelectMessages?: () => void;
-  loadBodies?: () => Promise<HistoryRow[] | undefined>;
-  limitReached: boolean;
-  onQuote: (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
-  onAskSide?: () => void;
-  fork?: { disabled: boolean; onPress: () => void };
-}) {
-  const sources = computed(() => props.bodies.filter(isQuotable));
+type QuoteMessage = (row: HistoryRow, text: string, combined?: readonly HistoryRow[]) => boolean;
+
+export function createReplyActions(
+  turn: () => { bodies: readonly HistoryRow[]; folded?: AgentHistoryChunk },
+  load: (
+    anchor: AgentHistoryChunk,
+    bodies: readonly HistoryRow[],
+  ) => Promise<HistoryRow[] | undefined>,
+  limitReached: () => boolean,
+  canLoad: () => boolean,
+) {
+  const sources = computed(() => turn().bodies.filter(isQuotable));
   const canQuote = () =>
     sources().length > 0 &&
-    !props.limitReached &&
-    (props.loadBodies !== undefined || sources().every(isCompleteHistoryRow));
+    !limitReached() &&
+    (turn().folded !== undefined ? canLoad() : sources().every(isCompleteHistoryRow));
   const withReply = async (action: (bodies: readonly HistoryRow[]) => void | Promise<void>) => {
     try {
-      const bodies = props.loadBodies ? await props.loadBodies() : props.bodies;
-      if (bodies?.length && bodies.every(isCompleteHistoryRow)) await action(bodies);
+      const { bodies, folded } = turn();
+      const rows = folded ? await load(folded, bodies) : bodies;
+      if (rows?.length && rows.every(isCompleteHistoryRow)) await action(rows);
     } catch (cause) {
       showToast(cause instanceof Error ? cause.message : String(cause));
     }
   };
-  const copy = createTextCopy();
-  const copyReply = () =>
-    void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
-  const quoteReply = () => {
+  const quoteReply = (onQuote: QuoteMessage) => {
     if (!canQuote()) return;
-    const onQuote = props.onQuote;
     void withReply((bodies) => {
       const rows = bodies.filter(isQuotable);
       if (rows.length)
@@ -402,6 +435,24 @@ export function ReplyActions(props: {
         );
     });
   };
+  return { sources, canQuote, withReply, quoteReply };
+}
+
+export function ReplyActions(props: {
+  drag: (view: ViewRef) => void;
+  details: MessageDetailsAction;
+  bodies: readonly HistoryRow[];
+  share?: ReplyShare;
+  onSelectMessages?: () => void;
+  actions: ReturnType<typeof createReplyActions>;
+  onQuote: QuoteMessage;
+  onAskSide?: () => void;
+  fork?: { disabled: boolean; onPress: () => void };
+}) {
+  const { sources, canQuote, withReply, quoteReply } = props.actions;
+  const copy = createTextCopy();
+  const copyReply = () =>
+    void withReply((bodies) => copy(bodies.map((row) => row.text).join('\n\n'), tr('Copied')));
   const items = computed(() => {
     const menu: MenuButtonItem[] = [];
     if (sources().length)
@@ -412,6 +463,7 @@ export function ReplyActions(props: {
         disabled: !canQuote(),
       });
     menu.push({ id: 'copy', label: tr('Copy reply'), icon: 'doc.on.doc' });
+    menu.push({ id: 'details', label: props.details.label, icon: 'info.circle' });
     if (props.share)
       menu.push({
         id: props.share.id,
@@ -432,20 +484,27 @@ export function ReplyActions(props: {
     return menu;
   });
   const select = ({ id }: { id: string }) => {
-    if (id === 'quote') quoteReply();
+    if (id === 'quote') quoteReply(props.onQuote);
     else if (id === props.share?.id) void props.share.onSelect();
     else if (id === 'copy') copyReply();
+    else if (id === 'details') props.details.onSelect();
     else if (id === 'ask-side') props.onAskSide?.();
     else if (id === 'fork' && props.fork && !props.fork.disabled) props.fork.onPress();
     else if (id === 'select-multiple') props.onSelectMessages?.();
   };
+  const voiceOver = messageActions(items, select);
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center' }}>
       {/* Keep UIKit's context recognizer off the selectable text. */}
-      <View style={{ flex: 1 }}>
+      <View ref={props.drag} style={{ flex: 1 }}>
         <ContextMenu
           trigger={
-            <View style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}>
+            <View
+              accessible
+              accessibilityActions={voiceOver.actions()}
+              onAccessibilityAction={voiceOver.perform}
+              style={{ minHeight: spacing.rowMinHeight, justifyContent: 'center' }}
+            >
               <Text style={{ ...type.caption, color: token('muted-foreground') }}>Maka</Text>
             </View>
           }
@@ -501,12 +560,27 @@ export function ReplyActions(props: {
   );
 }
 
-export function HistoryQuotes(props: { quotes: NonNullable<AgentHistoryChunk['quotes']> }) {
+export function HistoryQuotes(props: {
+  sessionId: string;
+  quotes: SentQuote[];
+  onLocate?: (quote: SentQuote) => void;
+}) {
+  const canLocate = (entry: SentQuote) =>
+    !!props.onLocate && canLocateSentQuote(entry, props.sessionId);
   return (
     <Each of={props.quotes}>
       {(entry) => (
         <View
+          role={canLocate(entry()) ? 'button' : undefined}
+          accessibilityLabel={
+            canLocate(entry())
+              ? tr('Show original: {text}', { text: entry().text.slice(0, 80) })
+              : undefined
+          }
+          onPress={canLocate(entry()) ? () => props.onLocate?.(entry()) : undefined}
+          class={canLocate(entry()) ? 'active:opacity-70' : ''}
           style={{
+            minHeight: canLocate(entry()) ? 44 : undefined,
             paddingLeft: 8,
             paddingVertical: 2,
             gap: 2,
@@ -569,7 +643,7 @@ export function QuoteReturnButton(props: {
       accessibilityLabel={props.seeking ? tr('Cancel') : tr('Back to reading position')}
       onPress={props.onPress}
       activeStyle={
-        hasLiquidGlass ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
+        useLiquidGlass() ? undefined : { backgroundColor: token('glass-action-pressed-bg') }
       }
       style={{
         ...glassSurfaceStyle(22, { interactive: true }),

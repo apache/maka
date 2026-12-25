@@ -93,7 +93,10 @@
   "title.Clipboard History": "クリップボード履歴",
   "title.Commands": "コマンド",
   "title.Compact conversation": "会話を圧縮",
+  "title.Configure MCP servers": "MCP サーバーを設定",
   "title.Connections & models": "接続とモデル",
+  "title.Copy reply": "返信をコピー",
+  "title.Copy the latest reply or use /copy N to count back": "最新の返信をコピーします。/copy N で新しい順に N 番目の返信をコピーします",
   "title.Current diff": "現在の差分",
   "title.Dictation": "音声入力",
   "title.Discord": "Discord",
@@ -109,6 +112,8 @@
   "title.List notes": "ノート一覧",
   "title.Manage a Goal, or start one with /goal followed by an objective": "ゴールを管理するか、/goal に続けて目標を入力して開始",
   "title.MCP servers": "MCP サーバー",
+  "title.Manage agent roles": "エージェントのロールを管理",
+  "title.Manage installed skills": "インストール済みのスキルを管理",
   "title.Memory": "メモリ",
   "title.Models": "モデル",
   "title.Network": "ネットワーク",
@@ -126,6 +131,7 @@
   "title.Reset interface scale to 100%": "表示倍率を 100% にリセット",
   "title.Resume a conversation": "会話を再開",
   "title.Return to the newest messages": "最新のメッセージに戻る",
+  "title.Review and manage saved memories": "保存したメモリを確認・管理",
   "title.Roles": "ロール",
   "title.Screenshot": "スクリーンショット",
   "title.Scroll the whole conversation": "会話全体をスクロール",
@@ -155,5 +161,6 @@
   "title.Browser": "ブラウザ",
   "title.Open Browser": "ブラウザを開く",
   "title.Open the built-in Stage web browser": "Stage の内蔵 Web ブラウザを開く",
-  "title.Open in Browser": "ブラウザで開く"
+  "title.Open in Browser": "ブラウザで開く",
+  "title.Import": "インポート"
 }

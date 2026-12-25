@@ -536,6 +536,12 @@ pub struct HistoryNote {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryQuote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
     pub text: String,
     pub label: Option<String>,
     pub truncated: bool,
@@ -637,6 +643,20 @@ pub struct FoldedWork {
     pub messages: u64,
     pub image_count: u64,
     pub images: Vec<WorkImage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reported_attachments: Vec<ReportedAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "HistoryReportedAttachment")]
+pub struct ReportedAttachment {
+    pub attachment_id: String,
+    pub session_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -666,6 +686,12 @@ pub struct WorkGroup {
     pub messages: u64,
     pub image_count: u64,
     pub images: Vec<WorkImage>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slept: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reported_attachments: Vec<ReportedAttachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -21,6 +21,7 @@ import { UiError, errorText, message as uiMessage, renderText, type UiText } fro
 import { tr } from './locale';
 import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, untracked, View } from 'nsh';
+import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Signal } from 'nsh';
 import { Input } from 'nsh/base';
 import { useHost } from './host';
@@ -60,29 +61,15 @@ const sameTarget = (left: Target | null, right: Target | null) =>
     left.turnId === right.turnId &&
     sameHistoryRow(left.position, right.position));
 
-/**
- * An edit open in place of a user message. It lives with the conversation's
- * row state, so it outlasts the row scrolling out of view. `text` is null
- * while the original loads.
- */
-export type InlineEdit = { text: string | null; sending: boolean; notice: UiText };
+export type InlineEdit =
+  | { text: null; notice: UiText }
+  | { text: string; original: string; notice: UiText };
 
 type EditProps = {
-  /** The user message; for a regenerated reply, the one that opened its turn. */
   row(): Row | null;
-  /** Defaults to the row's own key. */
   ownerKey?(): string;
-  regenerate?: boolean;
   sessionId: string;
   through(): number;
-  /** Whether the row is the message that opened its turn; a steering message is not. */
-  opensTurn(): boolean;
-  /** Resolves whether the fork was opened; `send` sends the text there. */
-  edit(
-    action: Extract<SessionAction, { kind: 'fork' }>,
-    text: string,
-    send: boolean,
-  ): Promise<boolean>;
 };
 
 function editTarget(props: EditProps) {
@@ -92,10 +79,6 @@ function editTarget(props: EditProps) {
       if (!row || row.role !== 'user' || row.field !== 'body' || !row.position) return null;
       // A message the Host generated is not the user's to edit and resend as their own.
       if (!userAuthored(row)) return null;
-      // Text replay must not drop attachments or structured references.
-      if (props.regenerate && !canRegenerateFromText(row)) return null;
-      // A fork before the turn of a steering message would also drop the message that opened it.
-      if (!props.opensTurn()) return null;
       return {
         sessionId: props.sessionId,
         key: props.ownerKey?.() ?? messageKey(row),
@@ -109,46 +92,42 @@ function editTarget(props: EditProps) {
   );
 }
 
-/** Fork before the message's turn with `text`; null when the message changed meanwhile. */
-async function forkBefore(
-  host: ReturnType<typeof useHost>,
-  props: EditProps,
-  original: Target,
-  text: string,
-  send: boolean,
-  owns: () => boolean,
-): Promise<boolean | null> {
-  const observed = await host.query('agent', 'observe', { sessionId: original.sessionId });
-  if (!owns()) return null;
-  if (observed.session.id !== original.sessionId)
-    throw new UiError('The Host observed a different conversation.');
-  return props.edit(
-    {
-      kind: 'fork',
-      session: observed.session,
-      title: forkTitle(observed.session.title),
-      position: { kind: 'before_source_turn', position: original.position },
-    },
-    text,
-    send,
+type ActionProps = EditProps & {
+  menu?: MessageMenu;
+  menuOnly?: boolean;
+};
+
+export function MessageEdit(
+  props: ActionProps & { inline: Signal<InlineEdit | null>; archived(): boolean },
+) {
+  const originalTarget = editTarget(props);
+  const target = () =>
+    props.archived() || props.row()?.totalBytes === 0 ? null : originalTarget();
+  const edit = (original: Target | null) => {
+    if (original && sameTarget(target(), original) && !props.inline())
+      props.inline.set({ text: null, notice: '' });
+  };
+  props.menu?.add({
+    kind: 'edit',
+    label: () => tr('Edit message'),
+    busy: () => props.inline() !== null,
+    action: () => (target() === null ? null : inputAction(edit, target())),
+  });
+  return (
+    <If when={!props.menuOnly && target() !== null}>
+      <IconButton
+        compact
+        label={tr('Edit message')}
+        icon="edit"
+        onPress={inputAction(edit, target())}
+      />
+    </If>
   );
 }
 
-/**
- * Edit and resend a user message. With `inline`, a message of plain text opens
- * an editor in its place and nothing is created until it is sent; sending
- * forks the conversation before the message's turn and sends the edited text
- * there. A message with attachments or references forks at once and puts its
- * text in the fork's composer, where they can be added again. The original
- * stays as it is. To regenerate a reply, the fork sends the turn's opening
- * message again.
- */
-export function MessageEdit(
-  props: EditProps & {
-    menu?: MessageMenu;
-    menuOnly?: boolean;
-    /** Where an in-place edit of this message is kept. */
-    inline?: Signal<InlineEdit | null>;
+export function RegenerateInFork(
+  props: ActionProps & {
+    regenerate(action: Extract<SessionAction, { kind: 'fork' }>, text: string): Promise<boolean>;
   },
 ) {
   const host = useHost();
@@ -157,28 +136,35 @@ export function MessageEdit(
   cleanup(() => {
     alive = false;
   });
-  const target = editTarget(props);
-  const owns = (original: Target) => alive && sameTarget(target(), original);
-  const editing = () => (props.inline?.() ?? null) !== null;
-  const inPlace = () => {
+  const originalTarget = editTarget(props);
+  const target = () => {
     const row = props.row();
-    return !!props.inline && !props.regenerate && row !== null && canRegenerateFromText(row);
+    return row && canRegenerateFromText(row) ? originalTarget() : null;
   };
-  const edit = async (original: Target | null) => {
-    if (!original || !owns(original) || pending() || editing()) return;
-    // The editor replaces this row of actions and reads the original itself.
-    if (inPlace()) return props.inline!.set({ text: null, sending: false, notice: '' });
+  const owns = (original: Target) => alive && sameTarget(target(), original);
+  const regenerate = async (original: Target | null) => {
+    if (!original || !owns(original) || pending()) return;
     pending.set(true);
     try {
       const text = await readOriginal(host, original, () => owns(original));
       if (text === null) return;
-      if (text === '') throw new UiError('This message has no text to edit.');
-      const opened = await forkBefore(host, props, original, text, props.regenerate ?? false, () =>
-        owns(original),
+      if (!text.trim()) throw new UiError('This message has no text to edit.');
+      const observed = await host.query('agent', 'observe', { sessionId: original.sessionId });
+      if (!owns(original)) return;
+      if (observed.session.id !== original.sessionId)
+        throw new UiError('The Host observed a different conversation.');
+      const opened = await props.regenerate(
+        {
+          kind: 'fork',
+          session: observed.session,
+          title: forkTitle(observed.session.title),
+          position: { kind: 'before_source_turn', position: original.position },
+        },
+        text,
       );
       if (opened === false && owns(original)) {
         toast.show({
-          id: 'message.edit-fork',
+          id: 'message.regenerate',
           tone: 'info',
           message: renderText(uiMessage('Fork created. Open it in Sessions.')),
         });
@@ -186,7 +172,7 @@ export function MessageEdit(
     } catch (reason) {
       if (owns(original)) {
         toast.show({
-          id: 'message.edit-fork',
+          id: 'message.regenerate',
           tone: 'danger',
           message: renderText(errorText(reason, 'Could not fork the conversation.')),
         });
@@ -195,33 +181,32 @@ export function MessageEdit(
       if (alive) pending.set(false);
     }
   };
-  const label = () =>
-    props.regenerate ? tr('Regenerate in a fork') : tr('Edit and resend in a fork');
   props.menu?.add({
-    kind: props.regenerate ? 'regenerate' : 'edit',
-    label,
-    busy: () => pending() || editing(),
-    action: () => (target() === null ? null : inputAction(edit, target())),
+    kind: 'regenerate',
+    label: () => tr('Regenerate in a fork'),
+    busy: pending,
+    action: () => (target() === null ? null : inputAction(regenerate, target())),
   });
-  // Render nothing when hidden, so the row of actions keeps its spacing.
   return (
     <If when={!props.menuOnly && target() !== null}>
       <IconButton
-        label={label()}
+        compact
+        label={tr('Regenerate in a fork')}
         tooltip={pending() ? tr('Creating fork…') : undefined}
-        icon={props.regenerate ? 'refresh' : 'edit'}
-        disabled={pending() || editing()}
-        onPress={inputAction(edit, target())}
+        icon="refresh"
+        disabled={pending()}
+        onPress={inputAction(regenerate, target())}
       />
     </If>
   );
 }
 
-/**
- * The editor that takes a user message's place while it is edited. Sending
- * creates the fork; cancelling leaves no trace. A failed fork keeps the text.
- */
-export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | null> }) {
+export function MessageEditor(
+  props: EditProps & {
+    state: Signal<InlineEdit | null>;
+    correct(text: string, quote: QuoteRef): UiText | null;
+  },
+) {
   const host = useHost();
   const composing = signal(false);
   let alive = true;
@@ -241,8 +226,8 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
         () => alive && sameTarget(target(), original),
       );
       if (text === null || props.state() !== current) return;
-      if (text === '') throw new UiError('This message has no text to edit.');
-      props.state.set({ ...current, text });
+      if (!text.trim()) throw new UiError('This message has no text to edit.');
+      props.state.set({ ...current, text, original: text });
     } catch (reason) {
       if (props.state() === current)
         props.state.set({
@@ -265,46 +250,34 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
       current !== null &&
       current.text !== null &&
       current.text.trim() !== '' &&
-      !current.sending &&
+      current.text.trim() !== current.original.trim() &&
       !composing() &&
       target() !== null
     );
   };
-  const cancel = () => {
-    if (!edit()?.sending) props.state.set(null);
-  };
-  const send = async (original: Target | null) => {
+  const cancel = () => props.state.set(null);
+  const send = (original: Target | null) => {
     const current = edit();
-    if (!original || !sendable() || !sameTarget(target(), original) || current?.text == null)
+    const row = props.row();
+    if (
+      !alive ||
+      !row ||
+      !original ||
+      !sendable() ||
+      !sameTarget(target(), original) ||
+      current?.text == null
+    )
       return;
-    const sending = { ...current, sending: true, notice: '' };
-    props.state.set(sending);
-    try {
-      const opened = await forkBefore(
-        host,
-        props,
-        original,
-        current.text,
-        true,
-        () => alive && sameTarget(target(), original),
-      );
-      if (opened === true) props.state.set(null);
-      else if (opened === false && props.state() === sending)
-        props.state.set({
-          ...sending,
-          sending: false,
-          notice: uiMessage('Fork created. Open it in Sessions.'),
-        });
-    } catch (reason) {
-      if (props.state() === sending)
-        props.state.set({
-          ...sending,
-          sending: false,
-          notice: errorText(reason, 'Could not send the message.'),
-        });
-    } finally {
-      if (props.state() === sending) props.state.set({ ...sending, sending: false });
-    }
+    const excerpt = current.original.trim().match(/^.{1,160}/su)?.[0];
+    if (!excerpt) return;
+    const failure = props.correct(current.text, {
+      text: excerpt,
+      label: tr('Correction to my earlier message'),
+      sourceMessageId: row.messageId,
+      sourceTurnId: row.turnId,
+    });
+    if (failure === null) props.state.set(null);
+    else props.state.set({ ...current, notice: failure });
   };
   const focused = signal(false);
   effect(() => {
@@ -349,18 +322,17 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
                 multiline
                 submitBehavior="submit"
                 value={current().text ?? ''}
-                readonly={current().sending}
                 onChange={({ value: text }) => {
                   const latest = edit();
-                  if (latest && !latest.sending) props.state.set({ ...latest, text });
+                  if (latest?.text != null) props.state.set({ ...latest, text, notice: '' });
                 }}
                 onCompositionChange={(event) => composing.set(event.composing)}
                 onSubmit={({ text }) => {
                   if (composing()) return;
                   const latest = edit();
-                  if (!latest || latest.sending) return;
+                  if (latest?.text == null) return;
                   props.state.set({ ...latest, text });
-                  void send(target());
+                  send(target());
                 }}
                 style={{ ...bodyTextStyle, color: C.text, minHeight: 24 }}
               />
@@ -386,13 +358,14 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
             >
               {current().notice !== ''
                 ? renderText(current().notice)
-                : current().sending
-                  ? tr('Creating fork…')
-                  : tr('Sending continues in a new conversation. This one stays as it is.')}
+                : props.row()?.attachments?.length || props.row()?.hasReferences
+                  ? tr(
+                      'Only the text is corrected. Attachments and references stay on the original.',
+                    )
+                  : tr('Sends a correction here. The original stays in the conversation.')}
             </Text>
             <Button
               accessibilityLabel={tr('Cancel')}
-              disabled={current().sending}
               onPress={inputAction(cancel, null)}
               style={controlStyle()}
               focusStyle={controlFocusStyle()}
@@ -401,7 +374,7 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
             </Button>
             <Button
-              accessibilityLabel={tr('Send edited message in a fork')}
+              accessibilityLabel={tr('Send correction')}
               disabled={!sendable()}
               onPress={inputAction(send, target())}
               style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
@@ -409,7 +382,9 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               disabledStyle={controlDisabledStyle}
             >
               <Icon name="send" color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Send')}</Text>
+              <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                {tr('Send correction')}
+              </Text>
             </Button>
           </View>
         </View>
@@ -418,11 +393,6 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
   );
 }
 
-/**
- * Send the opening message of a failed turn again in the same conversation.
- * It only sends from an empty composer, so a draft is never replaced; the
- * fork actions remain for changing the message first.
- */
 export function TurnRetry(props: {
   /** The user message that opened the failed turn. */
   row(): Row | null;
@@ -467,7 +437,7 @@ export function TurnRetry(props: {
     try {
       const text = await readOriginal(host, original, () => owns(original));
       if (text === null) return;
-      if (text === '') throw new UiError('This message has no text to edit.');
+      if (!text.trim()) throw new UiError('This message has no text to edit.');
       // The draft may have changed while the text was read.
       const blocked = props.blocked();
       if (blocked) {

@@ -18,6 +18,7 @@
  */
 use super::*;
 use crate::{Admission, Change, store::Mode};
+use maka_agent_facts::{history_snapshot::Continuation, input::RunInput};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -110,6 +111,12 @@ impl Statement for AdoptSnapshot {
                 return Err(StoreError::EventConflict);
             }
             let view = crate::sql::load(c, adoption.run, &[], false)?;
+            if view.spec.origin != self.spec.origin
+                || view.spec.input != self.spec.input
+                || view.spec.allowed_tools != self.spec.allowed_tools
+            {
+                return Err(StoreError::EventConflict);
+            }
             if view.terminal != Some(Terminal::Completed)
                 || view.spec.origin == RunOrigin::Local
                 || !matches!(view.spec.backend, BackendSpec::Historical {})
@@ -152,6 +159,13 @@ impl Statement for AdoptSnapshot {
                 self.source.id.to_string(),
                 adoption.admitted.to_string()
             ],
+        )?;
+        project_discovery(
+            c,
+            &self.spec,
+            adoption.run,
+            adoption.admitted,
+            self.source.id,
         )?;
         crate::session_catalog::refresh_activity_at(
             c,
@@ -198,6 +212,42 @@ impl Statement for AdoptSnapshot {
         )
     }
 }
+
+pub(crate) fn project_discovery(
+    c: &Connection,
+    spec: &RunSpec,
+    run: RunId,
+    fact: FactId,
+    snapshot: SnapshotId,
+) -> Result<(), StoreError> {
+    if !matches!(spec.trigger, Trigger::HistorySource) {
+        return Ok(());
+    }
+    let input: RunInput = serde_json::from_slice(&crate::sql::owned_content(c, run, &spec.input)?)?;
+    let RunInput::HistorySource {
+        source,
+        resume_discovery,
+    } = input
+    else {
+        return Err(invalid("invalid history source input"));
+    };
+    if !resume_discovery {
+        return Ok(());
+    }
+    let (RunOrigin::Imported { .. }, Some(allowed)) = (&spec.origin, &spec.allowed_tools) else {
+        return Err(invalid(
+            "checkpoint discovery requires an imported source and explicit tools",
+        ));
+    };
+    let mut manifest: Manifest = read::decode_registered(c, snapshot, &source, None)?;
+    manifest.validate().map_err(invalid)?;
+    if manifest.id != snapshot || manifest.continuation != Some(Continuation::OrdinaryNativeV1) {
+        return Err(invalid("checkpoint discovery requires a certified source"));
+    }
+    manifest.loaded_tools.retain(|name| allowed.contains(name));
+    crate::cells::seed_loaded(c, &spec.session_id, fact, &manifest.loaded_tools)
+}
+
 fn fact_id(operation: Uuid, kind: &str) -> Result<FactId, StoreError> {
     let hash = Sha256::digest(serde_json::to_vec(&(
         "maka.history-source.install.v1",

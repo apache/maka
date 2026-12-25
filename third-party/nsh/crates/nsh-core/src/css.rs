@@ -5,7 +5,12 @@
 //! and the lists of `box-shadow`, `filter` and gradients. Lengths are
 //! points: `px` and bare numbers are points, `rem` is 16 points.
 
-use crate::style::Color;
+use crate::{
+    canvas::FillRule,
+    effects::{ClipInset, ClipPath},
+    geometry::{Points, REM_SIZE, point},
+    style::Color,
+};
 
 /// Points per `rem` in style strings.
 pub(crate) const REM: f32 = 16.0;
@@ -333,18 +338,21 @@ fn hsl(args: &str) -> Option<Color> {
 }
 
 /// `oklch(L C H)` (`polar`) or `oklab(L a b)`, to sRGB with clamped
-/// channels.
+/// channels. CSS Color 4 clamps `L` to `[0, 1]` and negative `oklch`
+/// chroma to `0` at parse time.
 fn oklab(args: &str, polar: bool) -> Option<Color> {
     let (c, alpha) = channels(args)?;
     let l = match c[0].strip_suffix('%') {
         Some(p) => number(p)? / 100.0,
         None => number(c[0])?,
-    };
+    }
+    .clamp(0.0, 1.0);
     let (a, b) = if polar {
         let chroma = match c[1].strip_suffix('%') {
             Some(p) => number(p)? / 100.0 * 0.4,
             None => number(c[1])?,
-        };
+        }
+        .max(0.0);
         let h = angle(c[2]).or_else(|| number(c[2]))?.to_radians();
         (chroma * h.cos(), chroma * h.sin())
     } else {
@@ -777,7 +785,8 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
     if stops.is_empty() {
         return None;
     }
-    if stops.len() == 1 {
+    let single_stop = stops.len() == 1;
+    if single_stop {
         let only = stops[0];
         stops.push(only);
     }
@@ -788,7 +797,11 @@ pub(crate) fn gradient(s: &str) -> Option<Gradient> {
     }
     Some(Gradient {
         kind,
-        stops: interpolate_stops(stops, interpolation),
+        stops: if single_stop {
+            stops
+        } else {
+            interpolate_stops(stops, interpolation)
+        },
         repeating,
     })
 }
@@ -893,7 +906,15 @@ pub(crate) fn interpolate_stops(
     mut stops: Vec<ColorStop>,
     method: Interpolation,
 ) -> Vec<ColorStop> {
-    if method == Interpolation::SRGB || stops.windows(2).all(|w| w[0].color == w[1].color) {
+    if method == Interpolation::SRGB {
+        return stops;
+    }
+    // Equal chromatic stops with `longer hue` sweep 360° around the hue wheel
+    // (CSS Color 4), whereas achromatic stops keep the same color at the midpoint.
+    let needs_mix = |a: Color, b: Color| {
+        a != b || (method.hue == Some(HueMethod::Longer) && method.mix(a, b, 0.5) != a)
+    };
+    if stops.windows(2).all(|w| !needs_mix(w[0].color, w[1].color)) {
         return stops;
     }
     spread_positions(&mut stops);
@@ -903,18 +924,32 @@ pub(crate) fn interpolate_stops(
         let Some(&next) = stops.get(i + 1) else {
             break;
         };
+        let rem = crate::geometry::REM_SIZE;
         let place = match (stop.position, next.position) {
             (Some(DefiniteLength::Fraction(a)), Some(DefiniteLength::Fraction(b))) if b.0 > a.0 => {
                 Some((a.0, b.0, true))
             }
             (Some(DefiniteLength::Absolute(a)), Some(DefiniteLength::Absolute(b))) => {
-                let rem = crate::geometry::REM_SIZE;
                 let (a, b) = (a.to_points(rem).0, b.to_points(rem).0);
                 (b > a).then_some((a, b, false))
             }
+            // `stop_position` normalizes `0` / `0px` to `Fraction(0.0)`, which
+            // is also `0px` when paired with an absolute length stop.
+            (Some(DefiniteLength::Fraction(a)), Some(DefiniteLength::Absolute(b)))
+                if a.0 == 0.0 =>
+            {
+                let b = b.to_points(rem).0;
+                (b > 0.0).then_some((0.0, b, false))
+            }
+            (Some(DefiniteLength::Absolute(a)), Some(DefiniteLength::Fraction(b)))
+                if b.0 == 0.0 =>
+            {
+                let a = a.to_points(rem).0;
+                (0.0 > a).then_some((a, 0.0, false))
+            }
             _ => None,
         };
-        let Some((from, to, fraction)) = place.filter(|_| stop.color != next.color) else {
+        let Some((from, to, fraction)) = place.filter(|_| needs_mix(stop.color, next.color)) else {
             continue;
         };
         let at = |t: f32| -> DefiniteLength {
@@ -1201,12 +1236,21 @@ pub(crate) fn position(w: &[&str]) -> Option<(f32, f32)> {
     }
 }
 
-/// A `clip-path` `inset()` shape (CSS Shapes'): one to four lengths or
-/// percentages for the edges, as `margin` takes them, then optionally
-/// `round` and one to four radii, as `border-radius` takes them (in
-/// points: no percentages, no `/` for elliptical corners).
-pub(crate) fn clip_inset(s: &str) -> Option<crate::effects::ClipInset> {
-    let args = s.trim().strip_prefix("inset(")?.strip_suffix(')')?.trim();
+/// A `clip-path` shape (CSS Shapes'): `inset()` or `polygon()`.
+pub(crate) fn clip_path(s: &str) -> Option<ClipPath> {
+    let s = s.trim();
+    let args = |name: &str| s.strip_prefix(name)?.strip_suffix(')');
+    if let Some(args) = args("inset(") {
+        return clip_inset(args).map(ClipPath::Inset);
+    }
+    clip_polygon(args("polygon(")?)
+}
+
+/// `inset()`'s arguments: one to four lengths or percentages for the edges,
+/// as `margin` takes them, then optionally `round` and one to four radii, as
+/// `border-radius` takes them (in points: no percentages, no `/` for
+/// elliptical corners).
+fn clip_inset(args: &str) -> Option<ClipInset> {
     let words = words(args);
     let round = words.iter().position(|w| *w == "round");
     let (edges, radii) = match round {
@@ -1215,14 +1259,12 @@ pub(crate) fn clip_inset(s: &str) -> Option<crate::effects::ClipInset> {
     };
     let edges = edges
         .iter()
-        .map(|w| length_or_percent(w))
+        .map(|w| linear_length(w))
         .collect::<Option<Vec<_>>>()?;
-    let [top, right, bottom, left] = sides(&edges)?;
-    let mut clip = crate::effects::ClipInset::new()
-        .top(top)
-        .right(right)
-        .bottom(bottom)
-        .left(left);
+    let edges = crate::geometry::Edges::from(sides(&edges)?);
+    let mut clip = ClipInset::new();
+    clip.offsets = edges.map(|e| e.0);
+    clip.fractions = edges.map(|e| e.1);
     if let Some(radii) = radii {
         let radii = radii
             .iter()
@@ -1239,6 +1281,148 @@ pub(crate) fn clip_inset(s: &str) -> Option<crate::effects::ClipInset> {
         });
     }
     Some(clip)
+}
+
+/// `polygon()`'s arguments: optionally a fill rule, then the points, each
+/// two lengths or percentages.
+fn clip_polygon(args: &str) -> Option<ClipPath> {
+    let mut parts = split_top(args, ',');
+    let fill_rule = match parts[0] {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    };
+    if fill_rule.is_some() {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let points = parts
+        .into_iter()
+        .map(|part| match *words(part) {
+            [x, y] => {
+                let (x, y) = (linear_length(x)?, linear_length(y)?);
+                Some((point(x.1, y.1), point(x.0, y.0)))
+            }
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(ClipPath::Polygon {
+        fill_rule: fill_rule.unwrap_or_default(),
+        points: points.into(),
+    })
+}
+
+/// A length or a percentage, or a `calc()` that adds the two up: the length
+/// and the fraction it comes to.
+fn linear_length(s: &str) -> Option<(Points, Percentage)> {
+    if s.starts_with("calc(") {
+        let mut calc = Calc { rest: s, depth: 0 };
+        return match calc.value()? {
+            CalcValue::Length(length, fraction)
+                if calc.rest.is_empty() && length.is_finite() && fraction.is_finite() =>
+            {
+                Some((px(length), percentage(fraction)))
+            }
+            _ => None,
+        };
+    }
+    match length_or_percent(s)? {
+        DefiniteLength::Absolute(l) => Some((l.to_points(REM_SIZE), percentage(0.0))),
+        DefiniteLength::Fraction(f) => Some((Points::ZERO, f)),
+    }
+}
+
+/// What a part of a `calc()` comes to.
+#[derive(Clone, Copy)]
+enum CalcValue {
+    Number(f32),
+    /// Points, and a fraction of what percentages are of.
+    Length(f32, f32),
+}
+
+/// Reads a `calc()` of lengths and percentages, as CSS does: `+` and `-` have
+/// whitespace around them and take two of a kind, `*` and `/` need a number.
+struct Calc<'a> {
+    rest: &'a str,
+    /// The parentheses open.
+    depth: usize,
+}
+
+impl Calc<'_> {
+    const MAX_DEPTH: usize = 32;
+
+    fn sum(&mut self) -> Option<CalcValue> {
+        use CalcValue::{Length, Number};
+        let mut sum = self.product()?;
+        loop {
+            let at = self.rest.trim_start();
+            let sign = match at.as_bytes().first() {
+                Some(b'+') => 1.0,
+                Some(b'-') => -1.0,
+                _ => return Some(sum),
+            };
+            let after = &at[1..];
+            if at.len() == self.rest.len() || !after.starts_with(char::is_whitespace) {
+                return None;
+            }
+            self.rest = after;
+            sum = match (sum, self.product()?) {
+                (Number(a), Number(b)) => Number(a + sign * b),
+                (Length(a, b), Length(c, d)) => Length(a + sign * c, b + sign * d),
+                _ => return None,
+            };
+        }
+    }
+
+    fn product(&mut self) -> Option<CalcValue> {
+        use CalcValue::{Length, Number};
+        let mut product = self.value()?;
+        loop {
+            let at = self.rest.trim_start();
+            let divides = match at.as_bytes().first() {
+                Some(b'*') => false,
+                Some(b'/') => true,
+                _ => return Some(product),
+            };
+            self.rest = &at[1..];
+            product = match (product, self.value()?) {
+                (_, Number(0.0)) if divides => return None,
+                (Number(a), Number(b)) if divides => Number(a / b),
+                (Length(a, b), Number(n)) if divides => Length(a / n, b / n),
+                _ if divides => return None,
+                (Number(a), Number(b)) => Number(a * b),
+                (Length(a, b), Number(n)) | (Number(n), Length(a, b)) => Length(a * n, b * n),
+                (Length(..), Length(..)) => return None,
+            };
+        }
+    }
+
+    fn value(&mut self) -> Option<CalcValue> {
+        let at = self.rest.trim_start();
+        if let Some(inner) = at.strip_prefix("calc(").or_else(|| at.strip_prefix('(')) {
+            if self.depth == Self::MAX_DEPTH {
+                return None;
+            }
+            self.depth += 1;
+            self.rest = inner;
+            let sum = self.sum()?;
+            self.rest = self.rest.trim_start().strip_prefix(')')?;
+            self.depth -= 1;
+            return Some(sum);
+        }
+        let end = at
+            .find(|c: char| c.is_whitespace() || matches!(c, '*' | '/' | '(' | ')'))
+            .unwrap_or(at.len());
+        let (word, rest) = at.split_at(end);
+        self.rest = rest;
+        if let Some(n) = number(word) {
+            return Some(CalcValue::Number(n));
+        }
+        let (length, fraction) = linear_length(word)?;
+        Some(CalcValue::Length(length.0, fraction.0))
+    }
 }
 
 /// One to four values as CSS's box shorthands spread them: top, right,
@@ -1558,6 +1742,38 @@ mod tests {
         assert!(color("oklch(0.7 0.1 none)").is_some());
     }
 
+    /// CSS Color 4 §9.2–9.3: lightness `L` clamps to `[0, 1]` (`0%..=100%`)
+    /// in both `oklab()` and `oklch()`, and chroma `C` in `oklch()` clamps
+    /// negative values to `0` without capping positive chroma above `0.4`.
+    #[test]
+    fn oklab_and_oklch_clamp_lightness_and_negative_chroma() {
+        // Negative chroma in oklch() must clamp to 0 (achromatic grey), not
+        // flip to the complementary hue 180deg away.
+        let grey = color("oklch(0.7 0 30)").unwrap();
+        assert_eq!(color("oklch(0.7 -0.2 30)"), Some(grey));
+        assert_eq!(color("oklch(0.7 -50% 30)"), Some(grey));
+        assert_ne!(color("oklch(0.7 -0.2 30)"), color("oklch(0.7 0.2 210)"));
+
+        // Positive chroma in oklch() is unbounded above 0.4 / 100%.
+        assert_eq!(color("oklch(0.7 125% 150)"), color("oklch(0.7 0.5 150)"));
+        assert_ne!(color("oklch(0.7 0.5 150)"), color("oklch(0.7 0.4 150)"));
+
+        // Lightness > 1 / 100% clamps to 1 in both oklab() and oklch().
+        assert_eq!(color("oklab(2 0 0.4)"), color("oklab(1 0 0.4)"));
+        assert_eq!(color("oklab(150% 0 0.4)"), color("oklab(100% 0 0.4)"));
+        assert_eq!(color("oklch(1.5 0.3 90)"), color("oklch(1 0.3 90)"));
+        assert_eq!(color("oklch(200% 0.3 90)"), color("oklch(100% 0.3 90)"));
+
+        // Lightness < 0 / 0% clamps to 0 in both oklab() and oklch().
+        assert_eq!(color("oklab(-0.5 0 0.4)"), color("oklab(0 0 0.4)"));
+        assert_eq!(color("oklab(-20% 0 0.4)"), color("oklab(0% 0 0.4)"));
+        assert_eq!(color("oklch(-0.5 0.3 90)"), color("oklch(0 0.3 90)"));
+        assert_eq!(color("oklch(-50% 0.3 90)"), color("oklch(0% 0.3 90)"));
+
+        // Negative a/b axes in oklab() stay signed (blue-green quadrant).
+        assert_ne!(color("oklab(0.6 -0.15 -0.1)"), color("oklab(0.6 0 0)"));
+    }
+
     /// CSS Color 4: `none` is a missing component, read as 0, in the
     /// space-separated syntax of every color function and its alpha; the
     /// comma-separated legacy syntax does not take it.
@@ -1806,6 +2022,69 @@ mod tests {
     }
 
     #[test]
+    fn longer_hue_gradient_with_equal_stops_sweeps_full_circle() {
+        // Equal chromatic stops with `longer hue` sweep 360° around the hue
+        // wheel, passing through the opposite hue at the midpoint.
+        let hsl = gradient("linear-gradient(in hsl longer hue, red, red)").unwrap();
+        assert!(hsl.stops.len() >= 5, "expected sampled hue sweep: {hsl:?}");
+        let mid = hsl
+            .stops
+            .iter()
+            .find(|s| s.position == Some(percentage(0.5).into()))
+            .expect("midpoint stop");
+        assert_eq!(mid.color, color("cyan").unwrap());
+
+        let oklch = gradient("conic-gradient(in oklch longer hue, red, red)").unwrap();
+        assert!(
+            oklch.stops.len() >= 5,
+            "expected sampled oklch sweep: {oklch:?}"
+        );
+        let oklch_mid = oklch
+            .stops
+            .iter()
+            .find(|s| s.position == Some(percentage(0.5).into()))
+            .expect("oklch midpoint stop");
+        assert_eq!(
+            oklch_mid.color,
+            color("color-mix(in oklch longer hue, red, red)").unwrap()
+        );
+
+        // An equal chromatic pair inside a multi-stop gradient also sweeps 360°.
+        let multi =
+            gradient("linear-gradient(in hsl longer hue, red 0%, red 50%, blue 100%)").unwrap();
+        let quarter = multi
+            .stops
+            .iter()
+            .find(|s| s.position == Some(percentage(0.25).into()))
+            .expect("quarter stop inside equal-color span");
+        assert_eq!(quarter.color, color("cyan").unwrap());
+
+        // Equal stops with `shorter hue`, achromatic stops, and single-stop
+        // solid gradients stay unsubdivided.
+        assert_eq!(
+            gradient("linear-gradient(in hsl shorter hue, red, red)")
+                .unwrap()
+                .stops
+                .len(),
+            2
+        );
+        assert_eq!(
+            gradient("linear-gradient(in hsl longer hue, gray, gray)")
+                .unwrap()
+                .stops
+                .len(),
+            2
+        );
+        assert_eq!(
+            gradient("linear-gradient(in hsl longer hue, red)")
+                .unwrap()
+                .stops
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn gradient_non_ascii() {
         // A character that ends the three bytes read for `in ` is no
         // keyword: the value is rejected, not a panic.
@@ -1938,6 +2217,47 @@ mod tests {
 
         // Direct empty-slice guard on `spread_positions`.
         spread_positions(&mut []);
+    }
+
+    #[test]
+    fn gradient_interpolates_between_zero_and_absolute_length_stops() {
+        let mid_oklab = color("color-mix(in oklab, red, blue)").unwrap();
+
+        // `0px` (normalized to `Fraction(0.0)`) paired with a positive length stop.
+        let g = gradient("linear-gradient(in oklab, red 0px, blue 100px)").unwrap();
+        assert!(
+            g.stops.len() > 2,
+            "expected oklab samples, got {:?}",
+            g.stops
+        );
+        let half = g
+            .stops
+            .iter()
+            .find(|s| s.position == Some(DefiniteLength::from(px(50.0))))
+            .expect("midpoint at 50px");
+        assert_eq!(half.color, mid_oklab);
+
+        // Negative length stop paired with `0px`.
+        let g = gradient("linear-gradient(in oklab, red -50px, blue 0px)").unwrap();
+        assert!(
+            g.stops.len() > 2,
+            "expected oklab samples, got {:?}",
+            g.stops
+        );
+        let half = g
+            .stops
+            .iter()
+            .find(|s| s.position == Some(DefiniteLength::from(px(-25.0))))
+            .expect("midpoint at -25px");
+        assert_eq!(half.color, mid_oklab);
+
+        // Decreasing pair (`0px` then `-20px`) must not emit out-of-order samples.
+        let g = gradient("linear-gradient(in oklab, red 0px, blue -20px)").unwrap();
+        assert_eq!(g.stops.len(), 2);
+
+        // Non-zero fraction paired with an absolute length still cannot be resolved statically.
+        let g = gradient("linear-gradient(in oklab, red 50%, blue 100px)").unwrap();
+        assert_eq!(g.stops.len(), 2);
     }
 
     #[test]

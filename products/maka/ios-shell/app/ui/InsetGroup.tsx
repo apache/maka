@@ -18,7 +18,7 @@
  */
 
 import { Text, View, token, type JSX } from 'nsh';
-import { spacing, type } from '../theme/tokens';
+import { motion, spacing, type } from '../theme/tokens';
 import { Icon } from './Icon';
 
 export function GroupHeader(props: { title: string; trailing?: JSX.Element; variant?: 'glass' }) {
@@ -120,6 +120,8 @@ export function InsetGroup(props: {
 }
 
 export function GroupRow(props: {
+  sharedElement?: string;
+  first?: boolean;
   leading?: JSX.Element;
   title: string;
   subtitle?: string;
@@ -221,7 +223,22 @@ export function GroupRow(props: {
   );
 
   return (
-    <View>
+    <View
+      sharedElement={props.sharedElement}
+      style={
+        props.sharedElement
+          ? {
+              backgroundColor: token('surface'),
+              overflow: 'hidden',
+              borderCurve: 'continuous',
+              borderTopLeftRadius: props.first ? spacing.groupRadius : 0,
+              borderTopRightRadius: props.first ? spacing.groupRadius : 0,
+              borderBottomLeftRadius: props.divider ? 0 : spacing.groupRadius,
+              borderBottomRightRadius: props.divider ? 0 : spacing.groupRadius,
+            }
+          : undefined
+      }
+    >
       <If
         when={props.onPress && !props.disabled}
         else={
@@ -245,7 +262,7 @@ export function GroupRow(props: {
           accessibilityState={{ selected: props.selected }}
           accessibilityValue={value()}
           onPress={props.onPress}
-          class="active:bg-row-pressed transition-colors duration-150"
+          class={`active:bg-row-pressed transition-colors duration-${motion.release} motion-reduce:transition-none`}
           activeStyle={
             props.variant === 'glass' ? { backgroundColor: token('glass-action-bg') } : undefined
           }

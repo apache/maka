@@ -323,7 +323,18 @@ impl HostPeerTransport {
         self.host.stop_remote_path(self.source());
         self.peer.close().await;
         pending.shutdown().await;
-        protocols.shutdown().await;
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(outcome) = protocols.join_next().await {
+                if let Err(error) = outcome {
+                    tracing::debug!(%error, "peer protocol handler panicked during drain");
+                }
+            }
+        })
+        .await
+        .is_err()
+        {
+            protocols.shutdown().await;
+        }
         let drained: Result<()> = async {
             while let Some(outcome) = streams.join_next().await {
                 outcome?;

@@ -84,6 +84,9 @@ impl Recall {
             if !super::owns_session(&self.prefix, &execution.session_id) {
                 return Err(failed("Recall Session unavailable"));
             }
+            if execution.is_automation() {
+                return Ok(());
+            }
             RecallStore::new(data, self.owner.clone(), self.prefix.clone())
                 .map_err(failed)?
                 .validate_execution(execution.clone(), &call.cancellation)
@@ -117,7 +120,8 @@ impl Recall {
     ) -> Result<indexed::Batch, ToolError> {
         self.check(call).await?;
         let index = self.index(call)?;
-        let exclude = if let Some(execution) = call.identity.agent() {
+        let exclude = if let Some(execution) = call.identity.agent().filter(|e| !e.is_automation())
+        {
             Some(index.exclusion(execution.run_id).await.map_err(failed)?)
         } else {
             None
@@ -415,6 +419,7 @@ impl Recall {
             })
             .await?;
         let facts = self.facts(call, query, source_session).await;
+        let searched_every_session = found.gaps.is_empty() && found.next_tool_before.is_none();
         let mut gaps = found.gaps;
         gaps.extend(facts.gaps);
         Ok(search::ResultSet {
@@ -422,7 +427,7 @@ impl Recall {
             next_facts_after: facts.next,
             next_tool_before: found.next_tool_before,
             passages,
-            searched_every_session: gaps.is_empty() && found.next_tool_before.is_none(),
+            searched_every_session,
             gaps,
         })
     }
@@ -433,7 +438,8 @@ impl Recall {
     ) -> Result<search::ResultSet, ToolError> {
         self.check(call).await?;
         let index = self.index(call)?;
-        let exclude = if let Some(execution) = call.identity.agent() {
+        let exclude = if let Some(execution) = call.identity.agent().filter(|e| !e.is_automation())
+        {
             Some(index.exclusion(execution.run_id).await.map_err(failed)?)
         } else {
             None
@@ -515,73 +521,6 @@ enum Input {
     More(search::More),
 }
 impl Recall {
-    pub(super) async fn invoke_background(
-        self: &Arc<Self>,
-        session_id: &str,
-        name: &str,
-        input: Value,
-        cancellation: CancellationToken,
-    ) -> Result<Value, ToolError> {
-        if !self.enabled {
-            return Err(failed("Recall access is disabled"));
-        }
-        if cancellation.is_cancelled() || self.stop.is_cancelled() {
-            return Err(failed("Recall cancelled"));
-        }
-        let parsed = match name {
-            "Recall" => {
-                let value: search::ToolQuery =
-                    serde_json::from_value(input).map_err(|e| failed(e.to_string()))?;
-                let (query, before, after) =
-                    value.into_parts().map_err(|e| failed(e.to_string()))?;
-                Input::Search {
-                    query,
-                    before,
-                    after,
-                }
-            }
-            "RecallMore" => {
-                let value: search::More =
-                    serde_json::from_value(input).map_err(|e| failed(e.to_string()))?;
-                value.validate().map_err(|e| failed(e.to_string()))?;
-                Input::More(value)
-            }
-            _ => return Err(failed(format!("unsupported Recall tool: {name}"))),
-        };
-        let request = self
-            .services
-            .request(maka_capabilities::call::Identity::Native, cancellation)
-            .map_err(failed)?;
-        let call = request.scope();
-        let result = async {
-            self.check(call).await?;
-            let found = match parsed {
-                Input::Search {
-                    query,
-                    before,
-                    after,
-                } => {
-                    self.search_result(call, &query, before, after, Some(session_id))
-                        .await?
-                }
-                Input::More(more) => self.more_result(call, more).await?,
-            };
-            self.check(call).await?;
-            self.worker(call, async move {
-                tokio::task::spawn_blocking(move || serde_json::to_value(found).map_err(failed))
-                    .await
-                    .map_err(failed)?
-            })
-            .await
-        }
-        .await;
-        request
-            .finish()
-            .await
-            .map_err(ToolError::CleanupUnconfirmed)?;
-        result
-    }
-
     pub(super) async fn prepare_native(
         self: &Arc<Self>,
         name: String,
@@ -605,7 +544,7 @@ impl Recall {
         }
         let input: search::Material = serde_json::from_value(input).map_err(invalid)?;
         input.validate().map_err(invalid)?;
-        self.prepare_material(input, context, cancellation, access, semantics)
+        self.prepare_material(input, context, cancellation, Some(access), semantics)
             .await
     }
 }
@@ -648,6 +587,20 @@ impl ToolPreparer for Recall {
                     value.validate().map_err(invalid)?;
                     let offset = value.output_offset;
                     (Input::More(value), offset)
+                }
+                "RecallMaterial" if context.execution.is_automation() => {
+                    let input: search::Material = serde_json::from_value(input).map_err(invalid)?;
+                    input.validate().map_err(invalid)?;
+                    return Ok(recall
+                        .prepare_material(
+                            input,
+                            context,
+                            cancellation,
+                            None,
+                            ToolSemantics::Parallel,
+                        )
+                        .await?
+                        .effect);
                 }
                 "RecallMaterial" => {
                     return Err(ToolRejection::PreparationFailed {
@@ -695,7 +648,16 @@ impl ToolPreparer for Recall {
                                 after,
                             } => {
                                 recall
-                                    .search_result(call, &query, before, after, None)
+                                    .search_result(
+                                        call,
+                                        &query,
+                                        before,
+                                        after,
+                                        call.identity
+                                            .agent()
+                                            .filter(|e| e.is_automation())
+                                            .map(|e| e.session_id.as_str()),
+                                    )
                                     .await?
                             }
                             Input::More(more) => recall.more_result(call, more).await?,
@@ -862,3 +824,5 @@ fn passage(
 }
 mod material;
 mod preview;
+#[cfg(test)]
+mod tests;

@@ -71,6 +71,7 @@ pub(super) enum RootObservation {
 pub(super) enum RetainedSource {
     Resources(Settlement),
     Cleanup(Arc<ExternalCleanupPublication>),
+    Observations(ExternalWitness),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -246,7 +247,13 @@ impl Publications {
                 UnixMillis(super::now().try_into().expect("Unix milliseconds")),
             )
             .await
-            .map_err(|error| Error::Persistence(error.to_string()))?;
+            .map_err(|error| {
+                if matches!(error, RunError::PublicationUncertain { .. }) {
+                    tracing::error!(%error, "Original external observation publication remains uncertain; exact publication retained in witness");
+                    return Error::Unknown;
+                }
+                Error::Persistence(error.to_string())
+            })?;
         publication.cursor = next;
         if let Some((run, event)) = progress
             && let Some(run) = run.upgrade()
@@ -558,6 +565,50 @@ impl DriverExecutor {
         Ok(())
     }
 
+    pub(super) fn has_pending_publication(&self) -> bool {
+        let prepared_pending = match self.prepared_private.try_lock() {
+            Ok(slot) => matches!(slot.as_ref(), Some(PrivateLaunch::Sealed(_))),
+            Err(_) => true,
+        };
+        if prepared_pending {
+            return true;
+        }
+        let retained_pending = match self.retained.try_lock() {
+            Ok(retained) => retained.iter().any(|source| match source {
+                RetainedSource::Resources(_) => false,
+                RetainedSource::Cleanup(_) => true,
+                RetainedSource::Observations(witness) => witness.has_unsettled(),
+            }),
+            Err(_) => true,
+        };
+        retained_pending
+            || self
+                .publication
+                .get()
+                .is_some_and(|publication| publication.has_pending_publication())
+    }
+    pub(super) async fn holds_publication(
+        &self,
+        publication: &maka_agent_engine::PendingPublication,
+    ) -> bool {
+        if self
+            .publication
+            .get()
+            .is_some_and(|live| live.holds_publication(publication))
+        {
+            return true;
+        }
+        self.retained
+            .lock()
+            .await
+            .iter()
+            .any(|source| match source {
+                RetainedSource::Cleanup(cleanup) => cleanup.holds(publication),
+                RetainedSource::Observations(witness) => witness.holds(publication),
+                RetainedSource::Resources(_) => false,
+            })
+    }
+
     pub(super) async fn original_cleanup_confirmed(&self) -> Result<bool, RunError> {
         if !self.root_observation.is_cancelled() || !self.workers.is_empty() {
             return Ok(false);
@@ -573,7 +624,7 @@ impl DriverExecutor {
             tracing::error!(%error, "Original prelaunch no-launch seal remains unconfirmed");
             return Ok(false);
         }
-        let cleanups = {
+        let (cleanups, observations) = {
             let mut retained = self.retained.lock().await;
             retained.retain_mut(|source| match source {
                 RetainedSource::Resources(settlement) => {
@@ -581,25 +632,57 @@ impl DriverExecutor {
                     settlement.root_cleanup != OperationCleanup::Confirmed
                 }
                 RetainedSource::Cleanup(_) => true,
+                RetainedSource::Observations(witness) => witness.has_unsettled(),
             });
-            retained
+            let cleanups = retained
                 .iter()
                 .filter_map(|source| match source {
                     RetainedSource::Cleanup(publication) => Some(publication.clone()),
-                    RetainedSource::Resources(_) => None,
+                    _ => None,
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            let observations = retained
+                .iter()
+                .filter_map(|source| match source {
+                    RetainedSource::Observations(witness) => Some(witness.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (cleanups, observations)
         };
         for publication in cleanups {
-            publication.reconcile().await?;
-            self.retained.lock().await.retain(|source| {
-                !matches!(source, RetainedSource::Cleanup(original) if Arc::ptr_eq(original, &publication))
+            match publication.reconcile().await {
+                Ok(_) => {
+                    self.retained.lock().await.retain(|source| {
+                        !matches!(source, RetainedSource::Cleanup(original) if Arc::ptr_eq(original, &publication))
+                    });
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Original task cleanup proof remains unresolved");
+                    return Ok(false);
+                }
+            }
+        }
+        for witness in observations {
+            if let Err(error) = witness.reconcile_unsettled().await {
+                tracing::error!(%error, "Original external observation remains unresolved");
+                return Ok(false);
+            }
+            self.retained.lock().await.retain(|source| match source {
+                RetainedSource::Observations(retained) => retained.has_unsettled(),
+                _ => true,
             });
         }
-        let publication_confirmed = self
-            .publication
-            .get()
-            .is_none_or(|publication| publication.original_cleanup_confirmed());
+        let publication_confirmed = match self.publication.get() {
+            Some(publication) => match publication.original_cleanup_confirmed().await {
+                Ok(confirmed) => confirmed,
+                Err(error) => {
+                    tracing::error!(%error, "Original publication cleanup remains unresolved");
+                    return Ok(false);
+                }
+            },
+            None => true,
+        };
         Ok(self.retained.lock().await.is_empty()
             && self.workers.is_empty()
             && self.prepared_private.lock().await.is_none()
@@ -892,6 +975,10 @@ impl DriverExecutor {
                 (floor, None, None)
             }
         };
+        self.retained
+            .lock()
+            .await
+            .push(RetainedSource::Observations(witness.clone()));
         let publications = Arc::new(Publications {
             progress: self.access.progress.get().cloned(),
             owner_stop,
@@ -1046,12 +1133,12 @@ impl ExternalPorts for DriverExecutor {
             } else {
                 content
             };
-            let unresolved = self.access.missing_tool_returns(&self.state).await?;
+            let unresolved = self.access.recent_missing_tool_returns(&self.state).await?;
             if !unresolved.is_empty() {
                 let note = super::external_recovery::context(
                     &self.state,
                     &view.spec.session_id,
-                    unresolved,
+                    &unresolved,
                 )
                 .await?;
                 content.text.push_str("\n\n");

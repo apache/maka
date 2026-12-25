@@ -21,7 +21,8 @@ import { iosAttachments } from 'maka/host';
 import { AlertDialog, TextView } from 'nsh/base';
 import { Share } from 'nsh-extra';
 import { tr } from '../../locale';
-import { historyTurnKey, isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
+import { historyTurnKey } from '../../state/historyTurns';
+import { isCompleteHistoryRow, type HistoryRow } from '../../state/chat';
 import { showToast } from '../../state/hostPool';
 import { literalText, projectBody, type BodyFormat } from './bodyExport';
 
@@ -88,15 +89,6 @@ export function finalReply(bodies: readonly HistoryRow[]): ExportMessage | undef
     return;
   if (!rows.some((row) => /\S/.test(row.text))) return;
   return { id: turn, rows };
-}
-
-export function withinPreviewBudget(rows: readonly HistoryRow[]) {
-  let remaining = 16 * 1024;
-  for (const row of rows) {
-    remaining -= row.text.length;
-    if (remaining < 0) return false;
-  }
-  return true;
 }
 
 export function projectReply(rows: readonly HistoryRow[], format: BodyFormat) {

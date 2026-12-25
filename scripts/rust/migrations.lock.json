@@ -70,6 +70,10 @@
         "version": 99,
         "sha384": "d0804cb7b9185adeac44f006bee5d806fa79b5679171806131a44640b7e17891c3af8c878430b360cd016bdf7657c839"
       },
+      "platform/event-log/migrations/0113_archive_child_only_projects.sql": {
+        "version": 113,
+        "sha384": "6c9eb14245f9af0298a1a784d9f86c29d9d5bfc655a811cc74d535aebe59fd23108287954a15378fd8c1f987c1f871f1"
+      },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
         "sha384": "cc1d058e9b871d3ecdb844b7cd525dfa695cadbf0a70c2133def97d2f527089a198d3d433b0daa78bf214cf682a7f0c2"
@@ -429,6 +433,22 @@
       "plugins/agent/state/migrations/0108_recall_repack_zombie_blocks.sql": {
         "version": 108,
         "sha384": "63e3017053e1c4d67ee064bcbd14ea2987843c424a6dbe44b1edd290d210b78ec988feeda659adf16672645001335aaf"
+      },
+      "plugins/agent/state/migrations/0109_room_member_display_name.sql": {
+        "version": 109,
+        "sha384": "a567d17f885765e4caa83c26f7dc39058fe7a265324a21a5274e1b93a9d3ae8e28d22e033bb70069f4e76e11a2f88f32"
+      },
+      "plugins/agent/state/migrations/0110_room_member_avatars.sql": {
+        "version": 110,
+        "sha384": "76b80d5505b3bd07690bbfeee41dd8b4c1765800876ad271f95a39be4af8a7345896c7b2334aa33a9a711aab828a1175"
+      },
+      "plugins/agent/state/migrations/0111_room_spaces.sql": {
+        "version": 111,
+        "sha384": "ba277ca516cb1c01955c9fc6d23bb148bcd97bdc3bc5f859ec480dcb3e0c2e450a037870ca381bd08719a870ff59ef41"
+      },
+      "plugins/agent/state/migrations/0112_recall_user_origin.sql": {
+        "version": 112,
+        "sha384": "503d82683b17b7053f17c2995f4205325f949e6c23a6dcbe085f3c96b8c6f0c579ce8b584dfd5c11f267e0924c556f62"
       }
     },
     "checkpoint-repository": {
@@ -509,6 +529,18 @@
       "plugins/settings/store/migrations/0015_computer_risk.sql": {
         "version": 15,
         "sha384": "a7db84ac1fcc5ff4928703a03f3e854d68d2f5de9d3ed2cb77067e5cc7823ca9b90d4d0e8d9b2b3830fca76d283f4519"
+      },
+      "plugins/settings/store/migrations/0016_model_shares.sql": {
+        "version": 16,
+        "sha384": "e6137f5f88803f7a969e750e4a03b2ef37fb918d26529c6989e3c8c395124fcf139447afd379bdcd91dbb904f3f8ef12"
+      },
+      "plugins/settings/store/migrations/0017_model_share_token_limits.sql": {
+        "version": 17,
+        "sha384": "a9df7f5adb1c096395ecf2a174c4ff8ce122c5d5515dccb6e3abcf047329e1742f00efae785804aabbb815d3cc9de946"
+      },
+      "plugins/settings/store/migrations/0018_host_admin.sql": {
+        "version": 18,
+        "sha384": "d55b4341323beae1c126720348c08594cd1fedc4f3c50ffe700bf8606a88cb67b7bd052c47d5fa473a6af1d4d0e54bd3"
       }
     },
     "deployment": {

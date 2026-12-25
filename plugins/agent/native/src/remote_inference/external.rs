@@ -18,9 +18,9 @@
  */
 
 use super::{
-    EXTERNAL_CHANNEL, FrameReader,
+    EXTERNAL_CHANNEL, FrameReader, admit_peer_execution,
     protocol::{ExternalClientFrame, ExternalServerFrame, RemoteAttachmentManifest},
-    spawn_policy_cancel_guard, write_chunked_file, write_frame,
+    write_chunked_file, write_frame, write_frame_cancellable,
 };
 use crate::{
     executor::{
@@ -37,7 +37,7 @@ use maka_agent_facts::attachment::{native_image_extension, sanitize_attachment_f
 use maka_agent_ports::executor::{
     Admitted, Error, Execution, Outcome, OutputSink, Request, RootSettlementOwner, Settlement,
 };
-use maka_host_runtime::application::{RootRouter, RootStream, RootStreamPeer};
+use maka_host_runtime::application::{RootRouter, RootStream, RootStreamPeer, ShareTarget};
 use maka_plugin_core::operation::OperationCleanup;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -46,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 use tokio::{
@@ -334,6 +334,7 @@ impl RemoteExternalCall {
                 workspace_path: self.request.cwd.clone(),
                 tool_definitions: tools.definitions(),
                 attachments: attachments_meta,
+                supports_turn_usage_timing: true,
             },
             attachment_paths,
             _materials: Some(materials),
@@ -465,6 +466,14 @@ impl RemoteExternalCall {
                                 break Err(error);
                             }
                         }
+                        Ok(Some(ExternalServerFrame::TurnUsage {
+                            usage,
+                            model_time_ms,
+                        })) => {
+                            if let Err(error) = output.turn_usage(usage, model_time_ms).await {
+                                break Err(error);
+                            }
+                        }
                         Ok(Some(ExternalServerFrame::ToolCall { call_id, name, arguments })) => {
                             let call_cancel = cancellation.child_token();
                             active_calls.lock().unwrap().insert(call_id, call_cancel.clone());
@@ -549,18 +558,257 @@ impl RemoteExternalCall {
 }
 
 struct RemoteOutputSink {
+    tokens: AtomicU64,
+    cumulative_usage: bool,
+    supports_turn_usage_timing: bool,
     tx: mpsc::Sender<ExternalServerFrame>,
 }
 
+impl RemoteOutputSink {
+    fn record_turn_usage(&self, usage: &maka_agent_facts::executor::TurnUsage) {
+        let delta = usage
+            .tokens
+            .total_tokens()
+            .max(usage.total_tokens.unwrap_or(0));
+        self.tokens
+            .update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                if self.cumulative_usage {
+                    used.max(delta)
+                } else {
+                    used.saturating_add(delta)
+                }
+            });
+    }
+}
+
 impl OutputSink for RemoteOutputSink {
+    fn turn_usage(
+        &self,
+        usage: maka_agent_facts::executor::TurnUsage,
+        model_time_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<(), Error>> {
+        Box::pin(async move {
+            self.record_turn_usage(&usage);
+            let frame = if self.supports_turn_usage_timing {
+                ExternalServerFrame::TurnUsage {
+                    usage,
+                    model_time_ms,
+                }
+            } else {
+                ExternalServerFrame::Output(maka_agent_facts::executor::Output::TurnUsage { usage })
+            };
+            self.tx
+                .send(frame)
+                .await
+                .map_err(|_| Error::ObservationRetired)
+        })
+    }
+
     fn emit(&self, output: maka_agent_facts::executor::Output) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move {
+            if let maka_agent_facts::executor::Output::TurnUsage { usage } = &output {
+                self.record_turn_usage(usage);
+            }
             self.tx
                 .send(ExternalServerFrame::Output(output))
                 .await
                 .map_err(|_| Error::ObservationRetired)
         })
     }
+}
+
+#[tokio::test]
+async fn remote_turn_usage_adds_steered_turns_and_total_only_reports() {
+    use maka_agent_facts::{executor::TurnUsage, model::ModelUsage};
+
+    let (tx, mut rx) = mpsc::channel(1);
+    let sink = RemoteOutputSink {
+        tx,
+        cumulative_usage: false,
+        supports_turn_usage_timing: true,
+        tokens: AtomicU64::new(0),
+    };
+    let tokens = ModelUsage {
+        input_tokens: Some(70),
+        output_tokens: Some(30),
+        cache_read_tokens: Some(40),
+        ..Default::default()
+    };
+    for (tokens, total_tokens, expected) in [
+        (tokens, Some(100), 100),
+        (ModelUsage::default(), Some(25), 125),
+        (
+            ModelUsage {
+                output_tokens: Some(15),
+                ..Default::default()
+            },
+            None,
+            140,
+        ),
+        (ModelUsage::default(), Some(u64::MAX), u64::MAX),
+    ] {
+        let usage = TurnUsage {
+            tokens,
+            total_tokens,
+            duration_ms: None,
+        };
+        sink.turn_usage(usage.clone(), Some(420)).await.unwrap();
+        let Some(ExternalServerFrame::TurnUsage {
+            usage: forwarded,
+            model_time_ms,
+        }) = rx.recv().await
+        else {
+            panic!("missing remote usage frame");
+        };
+        assert_eq!(forwarded, usage);
+        assert_eq!(model_time_ms, Some(420));
+        assert_eq!(sink.tokens.load(Ordering::Relaxed), expected);
+    }
+}
+
+#[tokio::test]
+async fn remote_turn_usage_preserves_model_time_and_avoids_double_counting_cumulative_updates() {
+    use maka_agent_facts::{executor::TurnUsage, model::ModelUsage};
+
+    let (tx, mut rx) = mpsc::channel(4);
+    let sink = RemoteOutputSink {
+        tx,
+        cumulative_usage: true,
+        supports_turn_usage_timing: true,
+        tokens: AtomicU64::new(0),
+    };
+    for (output_tokens, total_tokens, model_time_ms, expected_budget) in [
+        (70, 15_000, Some(350), 15_000),
+        (120, 30_000, Some(680), 30_000),
+        (120, 30_000, Some(700), 30_000),
+    ] {
+        let usage = TurnUsage {
+            tokens: ModelUsage {
+                input_tokens: Some(total_tokens - output_tokens),
+                output_tokens: Some(output_tokens),
+                ..Default::default()
+            },
+            total_tokens: Some(total_tokens),
+            duration_ms: None,
+        };
+        sink.turn_usage(usage.clone(), model_time_ms).await.unwrap();
+        let Some(ExternalServerFrame::TurnUsage {
+            usage: forwarded,
+            model_time_ms: forwarded_ms,
+        }) = rx.recv().await
+        else {
+            panic!("missing remote TurnUsage frame");
+        };
+        assert_eq!(forwarded, usage);
+        assert_eq!(forwarded_ms, model_time_ms);
+        assert_eq!(sink.tokens.load(Ordering::Relaxed), expected_budget);
+    }
+}
+
+#[tokio::test]
+async fn remote_external_start_and_turn_usage_frame_remain_compatible_with_older_work_hosts() {
+    use maka_agent_facts::{executor::TurnUsage, model::ModelUsage};
+
+    let legacy_start = serde_json::json!({
+        "kind": "start",
+        "payload": {
+            "session_id": "s1",
+            "runtime": "antigravity",
+            "model": null,
+            "effort": null,
+            "message": "hi",
+            "instructions": null,
+            "workspace_path": "/tmp",
+            "tool_definitions": [],
+            "attachments": []
+        }
+    });
+    let parsed: ExternalClientFrame = serde_json::from_value(legacy_start).unwrap();
+    let ExternalClientFrame::Start {
+        supports_turn_usage_timing,
+        ..
+    } = parsed
+    else {
+        panic!("expected Start frame");
+    };
+    assert!(!supports_turn_usage_timing);
+
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
+    enum LegacyClientFrame {
+        Start {
+            session_id: String,
+            runtime: String,
+            model: Option<String>,
+            effort: Option<String>,
+            message: String,
+            instructions: Option<String>,
+            workspace_path: String,
+            tool_definitions: Vec<Value>,
+            attachments: Vec<RemoteAttachmentManifest>,
+        },
+    }
+    let modern_start = ExternalClientFrame::Start {
+        session_id: "s1".into(),
+        runtime: "antigravity".into(),
+        model: None,
+        effort: None,
+        message: "hi".into(),
+        instructions: None,
+        workspace_path: "/tmp".into(),
+        tool_definitions: Vec::new(),
+        attachments: Vec::new(),
+        supports_turn_usage_timing: true,
+    };
+    let wire = serde_json::to_vec(&modern_start).unwrap();
+    let LegacyClientFrame::Start {
+        session_id,
+        runtime,
+        model,
+        effort,
+        message,
+        instructions,
+        workspace_path,
+        tool_definitions,
+        attachments,
+    } = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(session_id, "s1");
+    assert_eq!(runtime, "antigravity");
+    assert_eq!(model, None);
+    assert_eq!(effort, None);
+    assert_eq!(message, "hi");
+    assert_eq!(instructions, None);
+    assert_eq!(workspace_path, "/tmp");
+    assert!(tool_definitions.is_empty());
+    assert!(attachments.is_empty());
+
+    let (tx, mut rx) = mpsc::channel(2);
+    let legacy_sink = RemoteOutputSink {
+        tx,
+        cumulative_usage: false,
+        supports_turn_usage_timing: false,
+        tokens: AtomicU64::new(0),
+    };
+    let usage = TurnUsage {
+        tokens: ModelUsage {
+            input_tokens: Some(40),
+            output_tokens: Some(10),
+            ..Default::default()
+        },
+        total_tokens: Some(50),
+        duration_ms: None,
+    };
+    legacy_sink
+        .turn_usage(usage.clone(), Some(250))
+        .await
+        .unwrap();
+    let Some(ExternalServerFrame::Output(maka_agent_facts::executor::Output::TurnUsage {
+        usage: forwarded,
+    })) = rx.recv().await
+    else {
+        panic!("older Work Host must receive legacy Output(TurnUsage) frame");
+    };
+    assert_eq!(forwarded, usage);
 }
 
 fn local_runtime_path(resolved: &Path) -> PathBuf {
@@ -658,27 +906,10 @@ pub(crate) async fn handle_external_stream(
 ) {
     let (reader, writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(reader);
-    let (tx, mut rx) = mpsc::channel::<ExternalServerFrame>(128);
-    let turn_cancel = cancel.child_token();
-    let writer_cancel = turn_cancel.clone();
-    let writer_task = tokio::spawn(async move {
-        let mut writer = writer;
-        while let Some(frame) = rx.recv().await {
-            if write_frame(&mut writer, &frame).await.is_err() {
-                writer_cancel.cancel();
-                break;
-            }
-        }
-        let _ = writer.shutdown().await;
-    });
-
+    let mut writer = writer;
     let start = tokio::select! {
         biased;
-        () = turn_cancel.cancelled() => {
-            drop(tx);
-            let _ = writer_task.await;
-            return;
-        }
+        () = cancel.cancelled() => return,
         frame = reader.read_frame::<ExternalClientFrame>() => match frame {
             Ok(Some(ExternalClientFrame::Start {
                 session_id,
@@ -690,6 +921,7 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
+                supports_turn_usage_timing,
             })) => (
                 session_id,
                 runtime,
@@ -700,53 +932,10 @@ pub(crate) async fn handle_external_stream(
                 workspace_path,
                 tool_definitions,
                 attachments,
+                supports_turn_usage_timing,
             ),
-            _ => {
-                drop(tx);
-                let _ = writer_task.await;
-                return;
-            }
+            _ => return,
         }
-    };
-
-    let policy_rx = owner.configuration.subscribe_runtime_policy();
-    let policy = match owner.configuration.runtime_policy().await {
-        Ok(snapshot) => snapshot.policy.remote_model_sharing,
-        Err(error) => {
-            tracing::warn!(%error, "Remote external stream configuration unavailable");
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: "configuration unavailable on provider Host".into(),
-                    cancelled: false,
-                })
-                .await;
-            drop(tx);
-            let _ = writer_task.await;
-            return;
-        }
-    };
-    if !policy.allows_external(peer.co_located) {
-        let _ = tx
-            .send(ExternalServerFrame::Failed {
-                message: "remote external agent sharing is disabled on this Host".into(),
-                cancelled: false,
-            })
-            .await;
-        drop(tx);
-        let _ = writer_task.await;
-        return;
-    }
-
-    let Some(external_owner) = owner.local_external_owner() else {
-        let _ = tx
-            .send(ExternalServerFrame::Failed {
-                message: "external agents are not enabled on this Host".into(),
-                cancelled: false,
-            })
-            .await;
-        drop(tx);
-        let _ = writer_task.await;
-        return;
     };
 
     let (
@@ -759,44 +948,93 @@ pub(crate) async fn handle_external_stream(
         workspace_path,
         tool_definitions,
         attachments,
+        supports_turn_usage_timing,
     ) = start;
 
-    let policy_guard = spawn_policy_cancel_guard(
-        owner.configuration.clone(),
-        policy_rx,
-        peer.co_located,
-        true,
-        turn_cancel.clone(),
-    );
+    let exec_guard = match admit_peer_execution(
+        &owner.configuration,
+        &peer,
+        ShareTarget::External {
+            runtime: runtime.clone(),
+        },
+        &cancel,
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(message) => {
+            let _ = write_frame_cancellable(
+                &mut writer,
+                &ExternalServerFrame::Failed {
+                    message,
+                    cancelled: false,
+                },
+                &cancel,
+            )
+            .await;
+            return;
+        }
+    };
+    let turn_cancel = exec_guard.token();
+
+    // Startup errors write and flush directly before writer_task exists so biased cancel on
+    // turn_cancel cannot race and drop the error frame.
+    async fn send_startup_failure<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        message: String,
+        cancelled: bool,
+        cancel: &CancellationToken,
+    ) {
+        let _ = write_frame_cancellable(
+            writer,
+            &ExternalServerFrame::Failed { message, cancelled },
+            cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), writer.shutdown()).await;
+        }
+    }
+
+    let Some(external_owner) = owner.local_external_owner() else {
+        send_startup_failure(
+            &mut writer,
+            "external agents are not enabled on this Host".into(),
+            false,
+            &turn_cancel,
+        )
+        .await;
+        exec_guard.finish().await;
+        return;
+    };
+
+    let isolation_key = peer.isolation_key();
 
     let state_root = match owner.store.owned_root() {
         Ok(root) => local_runtime_path(root.canonical_path()),
         Err(error) => {
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: format!("state root unavailable: {error}"),
-                    cancelled: false,
-                })
-                .await;
-            turn_cancel.cancel();
-            drop(tx);
-            let _ = writer_task.await;
-            let _ = policy_guard.await;
+            send_startup_failure(
+                &mut writer,
+                format!("state root unavailable: {error}"),
+                false,
+                &turn_cancel,
+            )
+            .await;
+            exec_guard.finish().await;
             return;
         }
     };
-    let scratch_cwd = remote_scratch_cwd(&state_root, &peer.root_id, &session_id, &runtime);
+    let scratch_cwd = remote_scratch_cwd(&state_root, &isolation_key, &session_id, &runtime);
     if let Err(error) = tokio::fs::create_dir_all(&scratch_cwd).await {
-        let _ = tx
-            .send(ExternalServerFrame::Failed {
-                message: format!("failed to prepare remote scratch directory: {error}"),
-                cancelled: false,
-            })
-            .await;
-        turn_cancel.cancel();
-        drop(tx);
-        let _ = writer_task.await;
-        let _ = policy_guard.await;
+        send_startup_failure(
+            &mut writer,
+            format!("failed to prepare remote scratch directory: {error}"),
+            false,
+            &turn_cancel,
+        )
+        .await;
+        exec_guard.finish().await;
         return;
     }
 
@@ -814,21 +1052,19 @@ pub(crate) async fn handle_external_stream(
         Ok(result) => result,
         Err(error) => {
             let cancelled = turn_cancel.is_cancelled();
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: if cancelled {
-                        "remote external turn cancelled".into()
-                    } else {
-                        format!("failed to receive remote attachments: {error}")
-                    },
-                    cancelled,
-                })
-                .await;
+            send_startup_failure(
+                &mut writer,
+                if cancelled {
+                    "remote external turn cancelled".into()
+                } else {
+                    format!("failed to receive remote attachments: {error}")
+                },
+                cancelled,
+                &turn_cancel,
+            )
+            .await;
             let _ = remove_materialized_dir(&turn_attachments_dir);
-            turn_cancel.cancel();
-            drop(tx);
-            let _ = writer_task.await;
-            let _ = policy_guard.await;
+            exec_guard.finish().await;
             return;
         }
     };
@@ -844,20 +1080,44 @@ pub(crate) async fn handle_external_stream(
     {
         Ok(isolated) => isolated,
         Err(error) => {
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: format!("failed to prepare isolated runner: {error}"),
-                    cancelled: false,
-                })
-                .await;
+            send_startup_failure(
+                &mut writer,
+                format!("failed to prepare isolated runner: {error}"),
+                false,
+                &turn_cancel,
+            )
+            .await;
             let _ = remove_materialized_dir(&turn_attachments_dir);
-            turn_cancel.cancel();
-            drop(tx);
-            let _ = writer_task.await;
-            let _ = policy_guard.await;
+            exec_guard.finish().await;
             return;
         }
     };
+
+    let (tx, mut rx) = mpsc::channel::<ExternalServerFrame>(128);
+    let writer_cancel = turn_cancel.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                () = writer_cancel.cancelled() => break,
+                next = rx.recv() => match next {
+                    Some(frame) => frame,
+                    None => break,
+                }
+            };
+            if write_frame_cancellable(&mut writer, &frame, &writer_cancel)
+                .await
+                .is_err()
+            {
+                writer_cancel.cancel();
+                break;
+            }
+        }
+        if !writer_cancel.is_cancelled() {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), writer.shutdown()).await;
+        }
+    });
 
     let finish_signal = CancellationToken::new();
     let steering_notify = Arc::new(Notify::new());
@@ -1010,20 +1270,36 @@ pub(crate) async fn handle_external_stream(
         }),
     };
 
-    let work_host_name = owner
-        .remote_inference
-        .peer_name(&peer.root_id)
-        .unwrap_or_else(|| peer.root_id.chars().take(8).collect());
+    let work_host_name = match &peer {
+        RootStreamPeer::Server { root_id, .. } => owner
+            .remote_inference
+            .peer_name(root_id)
+            .unwrap_or_else(|| root_id.chars().take(8).collect()),
+        RootStreamPeer::ModelShare { share_id, .. } => {
+            format!("share:{}", share_id.chars().take(8).collect::<String>())
+        }
+    };
     let guidance = remote_workspace_guidance(&work_host_name, &workspace_path);
     let combined_instructions = match instructions.filter(|s| !s.trim().is_empty()) {
         Some(existing) => Some(format!("{guidance}\n\n{existing}")),
         None => Some(guidance),
     };
-    let output_sink: Arc<dyn OutputSink> = Arc::new(RemoteOutputSink { tx: tx.clone() });
+    let cumulative_usage = matches!(
+        maka_agent_api::executor::ExternalRuntime::parse(&runtime),
+        Ok(maka_agent_api::executor::ExternalRuntime::Native(
+            maka_agent_api::executor::NativeRuntime::Antigravity
+        ))
+    );
+    let output_sink = Arc::new(RemoteOutputSink {
+        tx: tx.clone(),
+        cumulative_usage,
+        supports_turn_usage_timing,
+        tokens: AtomicU64::new(0),
+    });
     let launch_cwd_str = scratch_cwd.to_string_lossy().into_owned();
     let result = external_owner
         .execute_remote(
-            &peer.root_id,
+            &isolation_key,
             &session_id,
             &runtime,
             model,
@@ -1034,7 +1310,7 @@ pub(crate) async fn handle_external_stream(
             images,
             files,
             proxy,
-            output_sink,
+            output_sink.clone(),
             steering_notify,
             steering_queue,
             isolated,
@@ -1042,26 +1318,37 @@ pub(crate) async fn handle_external_stream(
         )
         .await;
 
-    match result {
-        Ok(outcome) => {
-            let _ = tx.send(ExternalServerFrame::Completed(outcome)).await;
-        }
+    let tokens = output_sink.tokens.load(Ordering::Relaxed);
+    drop(output_sink);
+    let result = if let RootStreamPeer::ModelShare { lease, .. } = &peer
+        && let Err(message) = lease.record_tokens(tokens).await
+    {
+        tracing::error!(%message, "Remote external agent usage accounting failed");
+        Err(Error::Unknown)
+    } else {
+        result
+    };
+    let final_frame = match result {
+        Ok(outcome) => ExternalServerFrame::Completed(outcome),
         Err(error) => {
             let cancelled = matches!(error, Error::Cancelled | Error::ObservationRetired);
-            let _ = tx
-                .send(ExternalServerFrame::Failed {
-                    message: error.to_string(),
-                    cancelled,
-                })
-                .await;
+            ExternalServerFrame::Failed {
+                message: error.to_string(),
+                cancelled,
+            }
         }
+    };
+    tokio::select! {
+        biased;
+        () = turn_cancel.cancelled() => {},
+        _ = tx.send(final_frame) => {},
     }
 
-    turn_cancel.cancel();
     drop(tx);
-    let _ = reader_task.await;
     let _ = writer_task.await;
-    let _ = policy_guard.await;
+    turn_cancel.cancel();
+    let _ = reader_task.await;
+    exec_guard.finish().await;
     let _ = remove_materialized_dir(&turn_attachments_dir);
 }
 

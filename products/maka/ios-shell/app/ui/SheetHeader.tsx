@@ -50,6 +50,7 @@ export function SheetHeader(props: {
   action: string;
   onPress: () => void;
   disabled?: boolean;
+  onLoadMore?: () => void;
 }) {
   return (
     <View
@@ -64,6 +65,12 @@ export function SheetHeader(props: {
     >
       <Text
         role="header"
+        accessibilityActions={
+          props.onLoadMore ? [{ name: 'nextPage', label: tr('Load more') }] : []
+        }
+        onAccessibilityAction={({ actionName }) => {
+          if (actionName === 'nextPage') props.onLoadMore?.();
+        }}
         style={{ ...type.headline, color: token('foreground'), flex: 1, minWidth: 0 }}
       >
         {props.title}

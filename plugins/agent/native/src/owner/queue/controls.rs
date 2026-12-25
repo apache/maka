@@ -196,7 +196,13 @@ impl Owner {
                 .queued_source(&input.session_id, &entry.request)
                 .await?;
             match &parent.identity {
-                maka_capabilities::call::Identity::Remote { .. } => {}
+                maka_capabilities::call::Identity::Remote { .. } => {
+                    if !matches!(&input.edit, QueueAction::Reorder { .. })
+                        && source.message.origin.is_some()
+                    {
+                        return rejected(QueueRejection::NotYourMessage);
+                    }
+                }
                 maka_capabilities::call::Identity::Agent { execution, .. } => {
                     if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author, .. }) if author.session_id == execution.session_id)
                     {
@@ -210,7 +216,10 @@ impl Owner {
                 QueueAction::Update { .. } | QueueAction::Promote { .. }
             ) && (!matches!(&entry.request.spec.trigger, Trigger::Message { .. })
                 || entry.request.spec.budget_basis.is_some()
-                || matches!(&source.message.origin, Some(MessageOrigin::Goal { .. })))
+                || !matches!(
+                    &source.message.origin,
+                    None | Some(MessageOrigin::Session { .. })
+                ))
             {
                 return rejected(QueueRejection::InvalidEdit);
             }

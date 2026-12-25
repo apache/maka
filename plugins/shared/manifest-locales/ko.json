@@ -93,7 +93,10 @@
   "title.Clipboard History": "클립보드 기록",
   "title.Commands": "명령",
   "title.Compact conversation": "대화 압축",
+  "title.Configure MCP servers": "MCP 서버 구성",
   "title.Connections & models": "연결 및 모델",
+  "title.Copy reply": "답변 복사",
+  "title.Copy the latest reply or use /copy N to count back": "최근 답변을 복사합니다. /copy N을 입력하면 최신순으로 N번째 답변을 복사합니다",
   "title.Current diff": "현재 Diff",
   "title.Dictation": "받아쓰기",
   "title.Discord": "Discord",
@@ -109,6 +112,8 @@
   "title.List notes": "노트 목록",
   "title.Manage a Goal, or start one with /goal followed by an objective": "목표를 관리하거나 /goal 뒤에 목표 내용을 입력해 바로 시작하세요",
   "title.MCP servers": "MCP 서버",
+  "title.Manage agent roles": "에이전트 역할 관리",
+  "title.Manage installed skills": "설치된 스킬 관리",
   "title.Memory": "메모리",
   "title.Models": "모델",
   "title.Network": "네트워크",
@@ -126,6 +131,7 @@
   "title.Reset interface scale to 100%": "인터페이스 배율을 100%로 재설정",
   "title.Resume a conversation": "대화 이어가기",
   "title.Return to the newest messages": "최신 메시지로 돌아가기",
+  "title.Review and manage saved memories": "저장된 메모리 확인 및 관리",
   "title.Roles": "역할",
   "title.Screenshot": "스크린샷",
   "title.Scroll the whole conversation": "전체 대화 스크롤",
@@ -155,5 +161,6 @@
   "title.Browser": "브라우저",
   "title.Open Browser": "브라우저 열기",
   "title.Open the built-in Stage web browser": "Stage 내장 웹 브라우저 열기",
-  "title.Open in Browser": "브라우저에서 열기"
+  "title.Open in Browser": "브라우저에서 열기",
+  "title.Import": "가져오기"
 }

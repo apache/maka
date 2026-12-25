@@ -6,7 +6,7 @@ import Toc, { type Heading } from '../components/Toc.astro';
 import SiteFooter from '../components/SiteFooter.astro';
 import { EDIT_BASE, type Lang } from '../lib/site';
 import { chromeLang, direction, isMachine, label, machineLocales, ui } from '../lib/locales';
-import { SECTIONS, pages, type Page } from '../lib/sections';
+import { GROUPS, SECTIONS, pages, type Page } from '../lib/sections';
 
 export interface Props {
   page: Page;
@@ -49,6 +49,8 @@ const t = isZh
   : { prev: 'Previous', next: 'Next', edit: 'Edit this page on GitHub', markdown: 'View as Markdown', pager: 'Pagination' };
 const prevLabel = machine ? ui(locale, 'prev') : t.prev;
 const nextLabel = machine ? ui(locale, 'next') : t.next;
+// Where the page is within its section, as the sidebar groups it.
+const kicker = page.group && GROUPS[page.group] && label(GROUPS[page.group], locale);
 const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.label, locale);
 ---
 
@@ -66,24 +68,13 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
       )}
       <article class="doc-content" data-pagefind-body>
         <header class="doc-header">
-          <p class="doc-header__kicker" data-pagefind-ignore>{label(section.label, locale)}</p>
+          {kicker && <p class="doc-header__kicker" data-pagefind-ignore>{kicker}</p>}
           <h1 data-pagefind-meta="title">{page.title}</h1>
         </header>
         <div class="doc-body">
           <slot />
         </div>
       </article>
-
-      <div class="doc-meta">
-        <a href={editUrl} target="_blank" rel="noopener noreferrer">
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.38 3.62a2.12 2.12 0 1 1 3 3L7.37 18.64a2 2 0 0 1-.86.5l-2.87.84.84-2.87a2 2 0 0 1 .5-.86z"/></svg>
-          {t.edit}
-        </a>
-        <a href={`${page.href}.md`}>
-          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3v4a1 1 0 0 0 1 1h4"/><path d="M17 21H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7l5 5v11a2 2 0 0 1-2 2Z"/></svg>
-          {t.markdown}
-        </a>
-      </div>
 
       {(prev || next) && (
         <nav class="doc-pager" aria-label={t.pager}>
@@ -101,6 +92,11 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
           )}
         </nav>
       )}
+
+      <div class="doc-meta">
+        <a href={editUrl} target="_blank" rel="noopener noreferrer">{t.edit}</a>
+        <a href={`${page.href}.md`}>{t.markdown}</a>
+      </div>
     </main>
 
     <Toc headings={headings} lang={lang} title={machine ? ui(locale, 'toc') : undefined} />
@@ -144,7 +140,8 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
         }, 1600);
       } catch {}
     });
-    pre.append(button);
+    // A demo's code fades at its edges, and that mask would hide a button in the bar above it.
+    (pre.closest('.demo--source-only') ?? pre).append(button);
   }
 
   initCodeTabs();

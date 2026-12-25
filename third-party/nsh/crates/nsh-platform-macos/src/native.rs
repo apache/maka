@@ -60,6 +60,7 @@ use nsh_core::{
     WebSource,
     access::WebMedia,
     geometry::Point,
+    web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl, Policy};
@@ -73,7 +74,7 @@ use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow
 use objc2_core_foundation::CGSize;
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSString, NSURL,
+    NSPoint, NSRect, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -352,6 +353,8 @@ impl NativeState {
 enum Host {
     Video(VideoHost),
     Web(WebHost),
+    /// An isolated `<PluginSurface>` sub-surface.
+    PluginSurface(crate::plugin_surface::PluginSurfaceHost),
     /// A registered component; `None` until named, or when unknown.
     Component(Option<Box<dyn NativeComponent>>),
 }
@@ -370,7 +373,7 @@ impl Host {
                 Some((holder, Retained::from(unsafe { as_view(web) })))
             }
             Host::Video(host) => Some((host.view.clone(), host.shown.clone()?)),
-            Host::Component(_) => None,
+            Host::PluginSurface(_) | Host::Component(_) => None,
         }
     }
 
@@ -379,6 +382,7 @@ impl Host {
         match self {
             Host::Web(host) => host.is(view),
             Host::Video(host) => host.shown.as_deref().is_some_and(|v| std::ptr::eq(v, view)),
+            Host::PluginSurface(host) => host.is(view),
             Host::Component(_) => false,
         }
     }
@@ -397,6 +401,9 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             start_later(surface, view);
             let access = surface.native.access.borrow().clone();
             Host::Web(WebHost::new(surface, view, access))
+        }
+        ViewKind::PluginSurface => {
+            Host::PluginSurface(crate::plugin_surface::PluginSurfaceHost::new(surface, view))
         }
         _ => Host::Component(None),
     };
@@ -785,6 +792,30 @@ fn set_inspectable(web: &AnyObject) {
     }
 }
 
+/// Keeps the page of `web` visible while other windows or the lock screen
+/// cover its window, when a test drives the surface of `key`: a test's
+/// window opens behind the one the user works in. WebKit hides the page of
+/// a covered window (`document.visibilityState`), stops its frames and
+/// drops what it painted, so a picture of the window shows it blank. The
+/// window's own `occlusionState` stays true: the surface reads from it
+/// whether display links fire.
+#[cfg(feature = "dev")]
+fn show_covered_in_tests(web: &AnyObject, key: u64) {
+    if !crate::surface::Surface::with_key(key).is_some_and(|s| s.testing()) {
+        return;
+    }
+    // SAFETY: WebKit's own switch for its test runner, which takes a `BOOL`;
+    // private, so only development hosts name it, and sent only where it
+    // exists.
+    unsafe {
+        let detect = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+        let responds: bool = msg_send![web, respondsToSelector: detect];
+        if responds {
+            let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+        }
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -816,7 +847,11 @@ pub(crate) fn resized(view: &NshView) {
     if !matches!(
         s.kind,
         // An input's one hosted view is its pad (`crate::text_input`).
-        ViewKind::Video | ViewKind::WebView | ViewKind::Native | ViewKind::Input
+        ViewKind::Video
+            | ViewKind::WebView
+            | ViewKind::Native
+            | ViewKind::Input
+            | ViewKind::PluginSurface
     ) {
         return;
     }
@@ -846,6 +881,9 @@ fn apply_props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) {
             video.set(surface, p, base.as_ref());
         }
         (Some(Host::Web(web)), NativeProps::WebView(p)) => web.set(p),
+        (Some(Host::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
+            plugin.set(p, view.state().frame.size);
+        }
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -922,6 +960,26 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
                 video.capture_frame(surface, request, *time);
             }
         }
+        Command::PluginMessage(data) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_message(data.clone());
+            }
+        }
+        Command::PluginBinary(bytes) => {
+            if let Some(Host::PluginSurface(plugin)) =
+                surface.native.hosts.borrow_mut().get_mut(&view.id())
+            {
+                if is_plugin_attached(view) {
+                    plugin.reconcile(true, view.state().frame.size);
+                }
+                plugin.send_binary(bytes.clone());
+            }
+        }
         Command::Native { name, args } => {
             if let Some(mut component) = take_component(surface, view.id()) {
                 component.command(name, args);
@@ -986,10 +1044,12 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
             // WebKit may call the handler back synchronously (`stopLoading`
             // fails the navigation): the hosts are not borrowed meanwhile.
             let found = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(web)) => web
-                    .web
-                    .clone()
-                    .map(|w| (w, web.handler.ivars().evaluations.clone())),
+                Some(Host::Web(web)) => web.web.clone().map(|w| {
+                    if let Command::Load(load) = command {
+                        web.opened(&load.src);
+                    }
+                    (w, web.handler.ivars().evaluations.clone())
+                }),
                 _ => None,
             };
             if let Some((web, evaluations)) = found {
@@ -1439,7 +1499,98 @@ fn put_component(surface: &Surface, id: NodeId, component: Box<dyn NativeCompone
 }
 
 /// Hosts `native` in `view`, filling it ([`resized`] keeps it so).
-fn fill(view: &NshView, native: &NSView) {
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_environment(env);
+        }
+    }
+}
+
+pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
+    for host in surface.native.hosts.borrow().values() {
+        if let Host::PluginSurface(plugin) = host {
+            plugin.sync_tokens(tokens.clone());
+        }
+    }
+}
+
+fn is_plugin_attached(view: &NshView) -> bool {
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if v.try_state()
+            .is_some_and(|s| s.modal_exiting || s.live.as_ref().is_some_and(|l| l.dying()))
+        {
+            return false;
+        }
+        if v.id() == nsh_core::ROOT_ID {
+            return true;
+        }
+        if v.kind() == ViewKind::Modal {
+            return v.ns().window().is_some() || v.has_parent();
+        }
+        at = v.parent_view();
+    }
+    false
+}
+
+/// Immediately stops any `<PluginSurface>` hosted inside `ancestor`'s AppKit
+/// view hierarchy (used when a modal starts or finishes a live fade-out).
+pub(crate) fn detach_plugins_in_subtree(surface: &Surface, ancestor: &NshView) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host
+            && (id == ancestor.id()
+                || crate::view::is_descendant(&plugin.container(), ancestor.ns()))
+        {
+            plugin.detach();
+        }
+    }
+}
+
+/// Immediately stops any `<PluginSurface>` on `view` or inside its subtree
+/// when `MountItem::Remove` fires (before any removal animation or JS GC).
+pub(crate) fn removing_with_views(
+    surface: &Surface,
+    view: &NshView,
+    views: &rustc_hash::FxHashMap<NodeId, NshView>,
+) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let in_subtree = id == view.id()
+                || views
+                    .get(&id)
+                    .is_some_and(|child| child.is_within(view.ns()));
+            if in_subtree {
+                plugin.detach();
+            }
+        }
+    }
+}
+
+/// Reconciles all `<PluginSurface>` hosts against tree attachment, laid-out
+/// frames, and props at the end of a mount batch.
+pub(crate) fn end_batch(surface: &Surface, views: &rustc_hash::FxHashMap<NodeId, NshView>) {
+    let mut hosts = surface.native.hosts.borrow_mut();
+    for (&id, host) in hosts.iter_mut() {
+        if let Host::PluginSurface(plugin) = host {
+            let view = views.get(&id);
+            let attached = view.is_some_and(is_plugin_attached);
+            let size = view.map(|v| v.state().frame.size).unwrap_or_default();
+            plugin.reconcile(attached, size);
+        }
+    }
+}
+
+pub(crate) fn plugin_resized(surface: &Surface, view: &NshView) {
+    if let Some(Host::PluginSurface(plugin)) = surface.native.hosts.borrow_mut().get_mut(&view.id())
+    {
+        plugin.resized(view.state().frame.size);
+    }
+}
+
+pub(crate) fn fill(view: &NshView, native: &NSView) {
     let frame = view.state().frame;
     view.set_native(native, bounds(frame.size.width.0, frame.size.height.0));
 }
@@ -2317,6 +2468,9 @@ struct WebIvars {
     /// here: the only files this web view may open (its pages can link to
     /// each other, never to a file outside it).
     file: RefCell<Option<String>>,
+    /// The page of a URL scheme the web view serves that the app itself
+    /// opened last, if it did: its pages may link to each other.
+    app_page: RefCell<AppPage>,
     /// The web view's `allowOrigin`, from its latest props.
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
     /// The web view's `allowNavigation`, from its latest props.
@@ -2348,7 +2502,8 @@ define_class!(
             });
         }
 
-        /// Top-level navigations stay within the app's `webview` capability.
+        /// Top-level navigations stay within the app's `webview` capability
+        /// and the app's own pages ([`AppPage`]).
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(
             &self,
@@ -2369,18 +2524,22 @@ define_class!(
                 (main, url.unwrap_or_default())
             };
             let ivars = self.ivars();
-            let allowed = navigation_allowed(
-                ivars.access.as_deref(),
-                ivars.allow_origin.borrow().as_ref(),
-                ivars.file.borrow().as_deref(),
-                main,
-                &url,
-            ) && (!main
-                || ivars
-                    .allow_navigation
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|h| h.allows(&url)));
+            let allowed = ivars
+                .app_page
+                .borrow()
+                .allows(ivars.access.as_deref(), &url)
+                || navigation_allowed(
+                    ivars.access.as_deref(),
+                    ivars.allow_origin.borrow().as_ref(),
+                    ivars.file.borrow().as_deref(),
+                    main,
+                    &url,
+                ) && (!main
+                    || ivars
+                        .allow_navigation
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|h| h.allows(&url)));
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
                 let message = format!("navigation to {url} is not granted");
@@ -2566,6 +2725,7 @@ impl WebHandler {
             navigation: Cell::default(),
             downloading: RefCell::default(),
             file: RefCell::new(None),
+            app_page: RefCell::default(),
             allow_origin: RefCell::default(),
             allow_navigation: RefCell::default(),
             evaluations,
@@ -2617,7 +2777,12 @@ impl WebHandler {
         // for the navigation we deliberately converted into a download.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![err, domain], msg_send![err, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        if (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+            || (downloading
+                && code == 102
+                && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+        {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -2884,7 +3049,11 @@ impl WebHost {
     /// else its first props configure applies to a made web view: the
     /// message handler here, scripts and preferences in [`Self::set`].
     fn adopt(&mut self, p: &WebProps) -> bool {
-        if self.config.is_some() || p.incognito || !p.url_schemes.is_empty() {
+        if self.config.is_some()
+            || p.incognito
+            || !p.url_schemes.is_empty()
+            || nsh_core::web_resource::has_global_url_schemes()
+        {
             return false;
         }
         let Some(view) = self.holder.load().and_then(|v| NshView::from_ns(&v)) else {
@@ -2912,6 +3081,8 @@ impl WebHost {
         }
         self.config = Some(spare.config);
         set_inspectable(&spare.web);
+        #[cfg(feature = "dev")]
+        show_covered_in_tests(&spare.web, self.surface);
         self.web = Some(spare.web);
         self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -2952,8 +3123,9 @@ impl WebHost {
                 // Made on first use; the `WKWebView` would otherwise.
                 let _: Option<Retained<AnyObject>> = msg_send![&config, websiteDataStore];
                 let _: Option<Retained<AnyObject>> = msg_send![&config, processPool];
+                let schemes = nsh_core::web_resource::merged_url_schemes(&p.url_schemes);
                 self.schemes =
-                    nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+                    nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &schemes);
                 let content: Retained<AnyObject> = msg_send![&config, userContentController];
                 let _: () = msg_send![
                     &content,
@@ -3005,6 +3177,8 @@ impl WebHost {
         });
         if let Some(web) = &web {
             set_inspectable(web);
+            #[cfg(feature = "dev")]
+            show_covered_in_tests(web, self.surface);
         }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -3152,6 +3326,13 @@ impl WebHost {
         self.props = Some(p.clone());
     }
 
+    /// The app itself opens `url` (`load()`): the next navigations are
+    /// checked with its page.
+    fn opened(&self, url: &str) {
+        let schemes = self.props.as_ref().map_or(&[][..], |p| &p.url_schemes);
+        *self.handler.ivars().app_page.borrow_mut() = AppPage::opened(url, schemes);
+    }
+
     /// Loads what `p` shows.
     fn load(&self, p: &WebProps) {
         let Some(web) = &self.web else { return };
@@ -3161,6 +3342,10 @@ impl WebHost {
             // any other source.
             *self.handler.ivars().file.borrow_mut() = None;
             if p.source != WebSource::None {
+                // So is only the scheme of the page it opens; without a
+                // source the page, which `load()` may have opened, stays.
+                *self.handler.ivars().app_page.borrow_mut() =
+                    AppPage::shown(&p.source, &p.url_schemes);
                 self.handler.ivars().evaluations.navigated();
                 self.handler.ivars().loading.set(true);
             }
@@ -3212,16 +3397,19 @@ impl Drop for WebHost {
         // and stops the page.
         unsafe {
             if let Some(web) = &self.web {
-                let _: () = msg_send![web, stopLoading];
                 let _: () = msg_send![web, setNavigationDelegate: std::ptr::null::<AnyObject>()];
                 let _: () = msg_send![web, setUIDelegate: std::ptr::null::<AnyObject>()];
             }
-            let Some(config) = &self.config else { return };
-            let content: Retained<AnyObject> = msg_send![config, userContentController];
-            let _: () = msg_send![
-                &content,
-                removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
-            ];
+            if let Some(config) = &self.config {
+                let content: Retained<AnyObject> = msg_send![config, userContentController];
+                let _: () = msg_send![
+                    &content,
+                    removeScriptMessageHandlerForName: &*NSString::from_str("nsh")
+                ];
+            }
+            if let Some(web) = &self.web {
+                let _: () = msg_send![web, stopLoading];
+            }
         }
     }
 }

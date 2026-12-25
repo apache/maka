@@ -298,6 +298,60 @@ mod tests {
     }
 
     #[test]
+    fn script_notice_retries_before_admission_but_not_after_delivery_or_cancellation() {
+        let check = |plan: &mut TaskPlan<DummyEffect, ()>, at| {
+            plan.record_condition(at, Err("offline".into()), |_| {
+                Some((DummyEffect, "check failed".into()))
+            })
+            .unwrap();
+        };
+        let mut plan = script_plan();
+        check(&mut plan, 1_000);
+        let first = plan.pending.as_ref().unwrap().id.clone();
+        plan.settle(Run {
+            id: first.clone(),
+            at: 1_000,
+            outcome: Outcome::Blocked,
+            message: "agent_executor_unavailable".into(),
+            session_id: None,
+            run_id: None,
+        })
+        .unwrap();
+        let mut restored: TaskPlan<DummyEffect, ()> =
+            serde_json::from_value(serde_json::to_value(plan).unwrap()).unwrap();
+        check(&mut restored, 60_999);
+        assert!(restored.pending.is_none());
+        check(&mut restored, 61_000);
+        let retry = &restored
+            .pending
+            .as_ref()
+            .expect("retry undelivered notice")
+            .id;
+        assert_ne!(retry, &first);
+        for (outcome, message) in [
+            (Outcome::Ok, "Message admitted"),
+            (Outcome::Blocked, "Message cancelled"),
+        ] {
+            let mut plan = restored.clone();
+            plan.settle(Run {
+                id: retry.clone(),
+                at: 61_000,
+                outcome,
+                message: message.into(),
+                session_id: Some("owner".into()),
+                run_id: None,
+            })
+            .unwrap();
+            assert_eq!(plan.task.next_fire_at, Some(181_000));
+            check(&mut plan, 181_000);
+            assert!(plan.pending.is_none());
+            assert_eq!(plan.task.fire_count, 0);
+            assert_eq!(plan.task.last_fire_at, None);
+            assert_eq!(plan.task.last_error.as_deref(), Some("offline"));
+        }
+    }
+
+    #[test]
     fn resume_and_reschedule_rearm_script_notices_but_renaming_does_not() {
         let check = |plan: &mut TaskPlan<DummyEffect, ()>, at| {
             plan.record_condition(at, Err("offline".into()), |_| {

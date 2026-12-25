@@ -17,7 +17,10 @@
 //!   clipped and faded like its view by every frame, between what nsh draws
 //!   before it and what it draws after it, so nsh content over a page (a
 //!   dialog, a sheet, a menu) covers it. The window takes the input and
-//!   forwards to the page what nsh's hit testing gives it.
+//!   forwards to the page what nsh's hit testing gives it. In builds without
+//!   the `webview` feature, a web view logs a one-time warning and draws a
+//!   neutral placeholder (the core handles `onError`, `evaluate`, and web
+//!   view requests via `Environment::web_views: false`).
 //! - **Registered components**: [`crate::AppView::register_component`]
 //!   names a factory; the core creates a [`nsh_core::ViewKind::Native`] container,
 //!   names the component ([`MountItem::Component`]) and sends its props as
@@ -45,9 +48,19 @@
 #[cfg(feature = "media")]
 mod video;
 
+/// Drops what native components keep on this UI thread between uses, once
+/// its last surface closes ([`crate::gfx::release_thread_resources`]).
 pub(crate) fn clear_thread_cache() {
     #[cfg(feature = "media")]
     video::clear_thread_cache();
+    #[cfg(feature = "webview")]
+    web::clear_thread_cache();
+    let _ = PLACEHOLDER_FORMAT.try_with(|format| format.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    PLACEHOLDER_FORMAT.with_borrow(Option::is_some)
 }
 #[cfg(feature = "webview")]
 mod web;
@@ -65,7 +78,7 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Command, Cursor, EventKind, EventPayload, FocusDirection, NativeProps, NodeId,
+    Bounds, Color, Command, Cursor, EventKind, EventPayload, FocusDirection, NativeProps, NodeId,
     PayloadValue, Points, Size, geometry::Point,
 };
 use nsh_engine::{Access, EngineControl};
@@ -75,7 +88,13 @@ use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
         Graphics::{
+            Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
             DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2},
+            DirectWrite::{
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
+            },
             Gdi::{
                 CombineRgn, CreateEllipticRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
                 HRGN, RGN_AND, RGN_DIFF, SetWindowRgn,
@@ -91,13 +110,14 @@ use windows::{
             },
         },
     },
-    core::Interface,
+    core::{HSTRING, Interface},
 };
 
 use crate::{
     compose::Composition,
+    gfx,
     image::AssetBase,
-    render::DrawCx,
+    render::{DrawCx, rect_f},
     surface::Surface,
     view::{Hosted, NshView},
 };
@@ -465,15 +485,25 @@ impl ComponentContext {
         });
     }
 
-    /// What the component draws changed: the window draws again (from any
-    /// thread).
+    /// What the component draws changed: its view draws again, only where
+    /// it is (from any thread).
     pub fn redraw(&self) {
-        let key = self.surface;
+        let (key, id) = (self.surface, self.id);
         self.ui.invoke(move || {
             if let Some(surface) = Surface::by_key(key) {
-                surface.invalidate();
+                redraw_view(&surface, id);
             }
         });
+    }
+}
+
+/// Draws again what the view of component `id` draws: its area alone in
+/// whichever window hosts it ([`NshView::redraw`]). Does nothing once the
+/// view has been unmounted (`MountItem::Delete` already damaged its old
+/// area).
+pub(crate) fn redraw_view(surface: &Surface, id: NodeId) {
+    if let Some(view) = surface.view(id) {
+        view.redraw();
     }
 }
 
@@ -551,6 +581,7 @@ impl NativeState {
         self.hosts.borrow().values().any(|host| match host {
             #[cfg(feature = "webview")]
             Host::Web(_) => true,
+            Host::PluginSurface(_) => true,
             Host::Component(item) => item.window.get().is_some(),
             #[cfg(feature = "media")]
             Host::Video(_) => false,
@@ -610,6 +641,9 @@ enum Host {
     Video(Rc<video::VideoItem>),
     #[cfg(feature = "webview")]
     Web(Rc<web::WebItem>),
+    PluginSurface(Rc<crate::plugin_surface::PluginSurfaceHost>),
+    #[cfg(not(feature = "webview"))]
+    Web(Rc<WebUnavailable>),
     Component(Rc<ComponentItem>),
 }
 
@@ -618,8 +652,8 @@ impl Host {
         match self {
             #[cfg(feature = "media")]
             Host::Video(v) => v.clone(),
-            #[cfg(feature = "webview")]
             Host::Web(w) => w.clone(),
+            Host::PluginSurface(p) => p.clone(),
             Host::Component(c) => c.clone(),
         }
     }
@@ -627,7 +661,6 @@ impl Host {
     fn component(&self) -> Option<Rc<ComponentItem>> {
         match self {
             Host::Component(c) => Some(c.clone()),
-            #[cfg(any(feature = "webview", feature = "media"))]
             _ => None,
         }
     }
@@ -644,6 +677,9 @@ impl Drop for Host {
             Host::Video(v) => v.close(),
             #[cfg(feature = "webview")]
             Host::Web(w) => w.retire(),
+            Host::PluginSurface(p) => p.close(),
+            #[cfg(not(feature = "webview"))]
+            Host::Web(_) => {}
             Host::Component(c) => c.close(),
         }
     }
@@ -664,6 +700,11 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         nsh_core::ViewKind::Video => Host::Video(video::VideoItem::new(surface, id)),
         #[cfg(feature = "webview")]
         nsh_core::ViewKind::WebView => Host::Web(web::WebItem::new(surface, view)),
+        nsh_core::ViewKind::PluginSurface => {
+            Host::PluginSurface(crate::plugin_surface::PluginSurfaceHost::new(surface, view))
+        }
+        #[cfg(not(feature = "webview"))]
+        nsh_core::ViewKind::WebView => Host::Web(WebUnavailable::new()),
         _ => Host::Component(Rc::new(ComponentItem {
             surface: Rc::downgrade(surface),
             id,
@@ -715,6 +756,54 @@ pub(crate) fn appearance_changed(surface: &Surface) {
     let _ = surface;
 }
 
+/// The native window `hwnd` moved on screen (`WM_WINDOWPOSCHANGED` without
+/// `SWP_NOMOVE`, or an embedded surface's host root window moved): every live
+/// web view hosted in `hwnd` notifies its WebView2 controller so pop-ups
+/// (select menus, tooltips) and IME candidates follow the window.
+pub(crate) fn window_moved(surface: &Surface, hwnd: HWND) {
+    #[cfg(feature = "webview")]
+    {
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let webs: Vec<_> = hosts
+            .values()
+            .filter_map(|host| match host {
+                Host::Web(w) if w.hwnd() == Some(hwnd) => Some(w.clone()),
+                _ => None,
+            })
+            .collect();
+        drop(hosts);
+        for web in webs {
+            web.notify_parent_window_position_changed(hwnd);
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, hwnd);
+}
+
+/// The node of `view` changed its background color: a web view updates its
+/// default background (`WebItem::set_background`).
+pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    {
+        if view.kind() != nsh_core::ViewKind::WebView {
+            return;
+        }
+        let Ok(hosts) = surface.native.hosts.try_borrow() else {
+            return;
+        };
+        let Some(Host::Web(web)) = hosts.get(&view.id()) else {
+            return;
+        };
+        let web = web.clone();
+        drop(hosts);
+        web.set_background(view.state().style.background_color);
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
+}
+
 /// The view's frame changed: its item fills it again.
 pub(crate) fn resized(view: &NshView) {
     let mut s = view.state_mut();
@@ -722,6 +811,19 @@ pub(crate) fn resized(view: &NshView) {
     for native in &mut s.natives {
         native.rect = rect;
     }
+}
+
+/// `Events`: notifies a web view when its event mask changes so its
+/// download-unavailable guard follows `onDownload` / `onDownloadPending`.
+pub(crate) fn events_changed(surface: &Surface, view: &NshView) {
+    #[cfg(feature = "webview")]
+    if view.kind() == nsh_core::ViewKind::WebView
+        && let Some(web) = web_item(surface, view.id())
+    {
+        web.events_changed();
+    }
+    #[cfg(not(feature = "webview"))]
+    let _ = (surface, view);
 }
 
 /// `NativeProps`.
@@ -740,6 +842,12 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         }
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), NativeProps::WebView(p)) => web.set(surface, view, p),
+        (Some(HostRef::PluginSurface(plugin)), NativeProps::PluginSurface(p)) => {
+            plugin.set(p);
+        }
+        // Nothing to configure on the placeholder.
+        #[cfg(not(feature = "webview"))]
+        (Some(HostRef::Web), NativeProps::WebView(_)) => {}
         _ => log::debug!("native: props for a view of another kind"),
     }
 }
@@ -820,6 +928,20 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         }
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), _) => web.command(command),
+        (Some(HostRef::PluginSurface(plugin)), Command::PluginMessage(data)) => {
+            if is_plugin_attached(view) {
+                plugin.reconcile(true, view.state().frame.size);
+            }
+            plugin.send_message(data.clone());
+        }
+        (Some(HostRef::PluginSurface(plugin)), Command::PluginBinary(bytes)) => {
+            if is_plugin_attached(view) {
+                plugin.reconcile(true, view.state().frame.size);
+            }
+            plugin.send_binary(bytes.clone());
+        }
+        #[cfg(not(feature = "webview"))]
+        (Some(HostRef::Web), _) => {}
         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
             item.with_component(|component| component.command(name, args));
         }
@@ -834,6 +956,9 @@ enum HostRef {
     Video(Rc<video::VideoItem>),
     #[cfg(feature = "webview")]
     Web(Rc<web::WebItem>),
+    PluginSurface(Rc<crate::plugin_surface::PluginSurfaceHost>),
+    #[cfg(not(feature = "webview"))]
+    Web,
     Component(Rc<ComponentItem>),
 }
 
@@ -844,8 +969,79 @@ impl Host {
             Host::Video(v) => HostRef::Video(v.clone()),
             #[cfg(feature = "webview")]
             Host::Web(w) => HostRef::Web(w.clone()),
+            Host::PluginSurface(p) => HostRef::PluginSurface(p.clone()),
+            #[cfg(not(feature = "webview"))]
+            Host::Web(_) => HostRef::Web,
             Host::Component(c) => HostRef::Component(c.clone()),
         }
+    }
+}
+
+pub(crate) fn plugins(surface: &Surface) -> Vec<Rc<crate::plugin_surface::PluginSurfaceHost>> {
+    surface
+        .native
+        .hosts
+        .borrow()
+        .values()
+        .filter_map(|h| match h {
+            Host::PluginSurface(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn sync_plugin_environment(surface: &Surface, env: nsh_core::platform::Environment) {
+    for plugin in plugins(surface) {
+        plugin.sync_environment(env);
+    }
+}
+
+pub(crate) fn sync_plugin_tokens(surface: &Surface, tokens: Option<nsh_engine::Tokens>) {
+    for plugin in plugins(surface) {
+        plugin.sync_tokens(tokens.clone());
+    }
+}
+
+fn is_plugin_attached(view: &NshView) -> bool {
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if v.state().live.as_ref().is_some_and(|l| l.dying()) {
+            return false;
+        }
+        if v.id() == nsh_core::ROOT_ID {
+            return true;
+        }
+        if v.kind() == nsh_core::ViewKind::Modal {
+            return v.attached();
+        }
+        at = v.parent_view();
+    }
+    false
+}
+
+pub(crate) fn removing(surface: &Surface, ancestor: &NshView) {
+    for plugin in plugins(surface) {
+        let in_subtree =
+            plugin.id() == ancestor.id() || plugin.view().is_some_and(|v| v.is_under(ancestor));
+        if in_subtree {
+            plugin.detach();
+        }
+    }
+}
+
+pub(crate) fn end_batch(surface: &Surface) {
+    for plugin in plugins(surface) {
+        let view = plugin.view();
+        let attached = view.as_ref().is_some_and(is_plugin_attached);
+        let size = view.map(|v| v.state().frame.size).unwrap_or_default();
+        plugin.reconcile(attached, size);
+    }
+}
+
+pub(crate) fn plugin_child(surface: &Surface, view: &NshView) -> Option<Rc<Surface>> {
+    match surface.native.hosts.borrow().get(&view.id()) {
+        Some(Host::PluginSurface(plugin)) => plugin.child(),
+        _ => None,
     }
 }
 
@@ -879,7 +1075,10 @@ pub(crate) fn component_at(surface: &Surface, owner: HWND, at: POINT) -> Option<
 /// child (including an out-of-process WebView2) of its own window has it.
 pub(crate) fn take_keyboard(surface: &Surface, window: NodeId) {
     let hwnd = if window == nsh_core::ROOT_ID {
-        surface.hwnd()
+        if surface.portal.get().is_some() && !crate::text_input::window_active_in(surface, window) {
+            return;
+        }
+        surface.display_hwnd()
     } else if let Some(hwnd) = crate::app_window::hwnd_of(surface, window) {
         hwnd
     } else {
@@ -1226,6 +1425,14 @@ impl Hosted for ComponentItem {
         });
     }
 
+    fn clips_to_bounds(&self) -> bool {
+        // A Direct2D-only component draws clipped to its rectangle
+        // (`push_clip_rect` in `draw`); one with a child HWND or a
+        // DirectComposition visual (`composes`) needs placement updates
+        // (`window_placed` / `placed`) even when clipped or off-screen.
+        self.window.get().is_none() && !self.composes.get()
+    }
+
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
         // By default touches go to the view (presses, gestures, the
         // responder system); a component's own window gets its input from
@@ -1364,24 +1571,25 @@ impl Hosted for ComponentItem {
     fn wheel(&self, x: f32, y: f32, event: &crate::input::WheelEvent) -> bool {
         // Not while its own code runs (it asked for something that scrolls).
         self.with_component(|component| {
-            let notch = crate::window::lines_per_notch() * 16.0;
-            component.wheel(&Wheel::new(x, y, event, notch))
+            let notch_x = crate::window::chars_per_notch() * 16.0;
+            let notch_y = crate::window::lines_per_notch() * 16.0;
+            component.wheel(&Wheel::new(x, y, event, notch_x, notch_y))
         })
         .unwrap_or(false)
     }
 }
 
 impl Wheel {
-    /// `event` at `(x, y)` (component coordinates), `notch` points to a
-    /// notch.
-    fn new(x: f32, y: f32, event: &crate::input::WheelEvent, notch: f32) -> Self {
+    /// `event` at `(x, y)` (component coordinates), `notch_x` points to a
+    /// horizontal notch and `notch_y` points to a vertical notch.
+    fn new(x: f32, y: f32, event: &crate::input::WheelEvent, notch_x: f32, notch_y: f32) -> Self {
         Wheel {
             x,
             y,
             dx: event.dx,
             dy: event.dy,
-            notches_x: event.dx / notch,
-            notches_y: event.dy / notch,
+            notches_x: event.dx / notch_x,
+            notches_y: event.dy / notch_y,
             precise: event.precise,
             shift: event.modifiers.shift,
             ctrl: event.modifiers.ctrl,
@@ -1451,11 +1659,19 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
         item.parent.set(reparented.then_some(main));
         item.hide_placement();
     }
+    for plugin in plugins(surface) {
+        if plugin
+            .child()
+            .is_some_and(|child| child.display_hwnd() == hwnd)
+        {
+            plugin.detach();
+        }
+    }
 }
 
 /// Makes `child` (a window a component brought) a child of `parent`.
 /// Returns true when `SetParent` succeeded.
-fn adopt(parent: HWND, child: HWND) -> bool {
+pub(crate) fn adopt(parent: HWND, child: HWND) -> bool {
     // SAFETY: plain calls on live windows; the style change makes it a
     // child before it is reparented, as `SetParent` requires.
     unsafe {
@@ -1823,6 +2039,100 @@ fn error(message: String) -> EventPayload {
     EventPayload::Map(vec![("message", PayloadValue::Str(message))])
 }
 
+thread_local! {
+    /// [`placeholder_format`], kept from its first use.
+    static PLACEHOLDER_FORMAT: RefCell<Option<Option<IDWriteTextFormat>>> =
+        const { RefCell::new(None) };
+}
+
+/// The placeholder's text format, made once per thread.
+pub(crate) fn placeholder_format() -> Option<IDWriteTextFormat> {
+    PLACEHOLDER_FORMAT.with_borrow_mut(|format| {
+        format
+            // SAFETY: plain DirectWrite calls with valid strings.
+            .get_or_insert_with(|| unsafe {
+                let format = gfx::dwrite()
+                    .CreateTextFormat(
+                        &HSTRING::from("Segoe UI"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        14.0,
+                        &HSTRING::new(),
+                    )
+                    .ok()?;
+                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                Some(format)
+            })
+            .clone()
+    })
+}
+
+/// Draws a centered neutral gray placeholder message inside `size`.
+fn draw_placeholder(cx: &mut DrawCx<'_>, size: (f32, f32), text: &str) {
+    let Some(format) = placeholder_format() else {
+        return;
+    };
+    let text: Vec<u16> = text.encode_utf16().collect();
+    cx.push_clip_rect(0.0, 0.0, size.0, size.1);
+    // SAFETY: a Direct2D call between BeginDraw and EndDraw.
+    unsafe {
+        cx.dc.DrawText(
+            &text,
+            &format,
+            &rect_f(8.0, 0.0, (size.0 - 16.0).max(0.0), size.1),
+            cx.solid(Color::rgba(140, 140, 140, 255)),
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    cx.pop();
+}
+
+/// A web view in a runtime built without the `webview` feature: logs a
+/// one-time warning and draws a neutral placeholder. The core reports
+/// `onError` (`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`) and rejects evaluations
+/// and requests via `Environment::web_views: false`.
+#[cfg(not(feature = "webview"))]
+struct WebUnavailable;
+
+#[cfg(not(feature = "webview"))]
+impl WebUnavailable {
+    fn new() -> Rc<Self> {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                target: "js",
+                "WebView is not available: this runtime was built without the feature `webview`; it shows a placeholder"
+            );
+        });
+        Rc::new(Self)
+    }
+}
+
+#[cfg(not(feature = "webview"))]
+impl Hosted for WebUnavailable {
+    fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+        draw_placeholder(cx, size, "WebView is not available in this build");
+    }
+
+    fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
+        false
+    }
+
+    fn clips_to_bounds(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn component_item_for_test(component: Box<dyn NativeComponent>) -> Rc<dyn Hosted> {
+    Rc::new(tests::item(Some(component)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2026,7 +2336,7 @@ mod tests {
             },
             time: 0.0,
         };
-        let wheel = Wheel::new(12.0, 34.0, &event, 48.0);
+        let wheel = Wheel::new(12.0, 34.0, &event, 48.0, 48.0);
         assert_eq!((wheel.x, wheel.y), (12.0, 34.0));
         assert_eq!((wheel.dx, wheel.dy), (0.0, -48.0));
         assert_eq!((wheel.notches_x, wheel.notches_y), (0.0, -1.0));
@@ -2039,9 +2349,74 @@ mod tests {
             modifiers: Modifiers::default(),
             ..event
         };
-        let wheel = Wheel::new(0.0, 0.0, &event, 48.0);
+        let wheel = Wheel::new(0.0, 0.0, &event, 48.0, 48.0);
         assert_eq!((wheel.notches_x, wheel.notches_y), (0.25, 0.0));
         assert!(wheel.precise && !wheel.ctrl);
+        // Distinct horizontal (`SPI_GETWHEELSCROLLCHARS`) and vertical
+        // (`SPI_GETWHEELSCROLLLINES`) notch sizes round-trip independently.
+        let event = WheelEvent {
+            dx: 32.0,
+            dy: -80.0,
+            precise: false,
+            modifiers: Modifiers::default(),
+            ..event
+        };
+        let wheel = Wheel::new(0.0, 0.0, &event, 32.0, 80.0);
+        assert_eq!((wheel.notches_x, wheel.notches_y), (1.0, -1.0));
+    }
+
+    #[test]
+    fn hosted_wheel_round_trips_distinct_horizontal_and_vertical_notches() {
+        use crate::input::{Modifiers, WheelEvent};
+
+        struct ResetWheelSettings;
+        impl Drop for ResetWheelSettings {
+            fn drop(&mut self) {
+                crate::window::clear_wheel_settings();
+            }
+        }
+
+        #[derive(Default)]
+        struct Recorder(Rc<RefCell<Vec<Wheel>>>);
+
+        impl NativeComponent for Recorder {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+
+            fn wheel(&mut self, event: &Wheel) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
+        }
+
+        let _reset = ResetWheelSettings;
+        crate::window::set_wheel_settings_for_test(Some(5.0), Some(2.0));
+
+        let recorder = Recorder::default();
+        let seen = recorder.0.clone();
+        let component = item(Some(Box::new(recorder)));
+
+        let vertical = WheelEvent {
+            x: 10.0,
+            y: 20.0,
+            dx: 0.0,
+            dy: -80.0,
+            precise: false,
+            modifiers: Modifiers::default(),
+            time: 0.0,
+        };
+        let horizontal = WheelEvent {
+            dx: 32.0,
+            dy: 0.0,
+            ..vertical
+        };
+
+        assert!(Hosted::wheel(&component, 10.0, 20.0, &vertical));
+        assert!(Hosted::wheel(&component, 10.0, 20.0, &horizontal));
+
+        let events = seen.borrow();
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].notches_x, events[0].notches_y), (0.0, -1.0));
+        assert_eq!((events[1].notches_x, events[1].notches_y), (1.0, 0.0));
     }
 
     #[test]
@@ -2106,7 +2481,7 @@ mod tests {
         }
     }
 
-    fn item(component: Option<Box<dyn NativeComponent>>) -> ComponentItem {
+    pub(super) fn item(component: Option<Box<dyn NativeComponent>>) -> ComponentItem {
         ComponentItem {
             surface: Weak::new(),
             id: 1,
@@ -2174,10 +2549,9 @@ mod tests {
 
     #[test]
     fn components_can_take_middle_drags_and_distinguish_cancel() {
-        use crate::input::PointerKind as K;
         use crate::{
             geom::rect,
-            input::{Modifiers, PointerEvent, pointer},
+            input::{Modifiers, PointerEvent, PointerKind as K, pointer},
         };
         struct Viewport(Rc<RefCell<Vec<Pointer>>>);
         impl NativeComponent for Viewport {
@@ -3038,5 +3412,255 @@ mod tests {
 
         // SAFETY: destroying the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn component_clips_to_bounds_and_redraws_in_its_own_window() {
+        struct Plain;
+        impl NativeComponent for Plain {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        }
+
+        struct Composed;
+        impl NativeComponent for Composed {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        // Plain Direct2D components clip to bounds; composed visuals and child
+        // HWNDs do not so culling never skips their placement updates.
+        let plain = item(Some(Box::new(Plain)));
+        assert!(plain.clips_to_bounds());
+
+        let composed_component = Composed;
+        let composed = item(Some(Box::new(composed_component)));
+        composed.composes.set(Composed.composed());
+        assert!(!composed.clips_to_bounds());
+
+        let windowed = item(Some(Box::new(Plain)));
+        windowed.window.set(Some(HWND(1 as _)));
+        assert!(!windowed.clips_to_bounds());
+
+        // `redraw_view` on a component inside a secondary `<Window>` root
+        // damages only that view's area in its hosting window and leaves the
+        // main window clean.
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 300), 1.0);
+        surface.apply(&nsh_core::MountBatch {
+            items: vec![
+                nsh_core::MountItem::Create {
+                    id: 10,
+                    kind: nsh_core::ViewKind::Modal,
+                },
+                nsh_core::MountItem::Create {
+                    id: 20,
+                    kind: nsh_core::ViewKind::Native,
+                },
+                nsh_core::MountItem::Insert {
+                    parent: 10,
+                    child: 20,
+                    before: None,
+                },
+                nsh_core::MountItem::Frame {
+                    id: 10,
+                    frame: crate::geom::rect(0.0, 0.0, 300.0, 200.0),
+                },
+                nsh_core::MountItem::Frame {
+                    id: 20,
+                    frame: crate::geom::rect(15.0, 25.0, 80.0, 40.0),
+                },
+            ],
+        });
+        let win_root = surface.view(10).expect("secondary window root");
+        let secondary_damage = Rc::new(crate::surface::Damage::new_full(10));
+        {
+            let d = secondary_damage.clone();
+            win_root.set_invalidate(Rc::new(move |target| match target {
+                crate::view::InvalidateTarget::All => d.whole(),
+                crate::view::InvalidateTarget::View(v) => d.view(v),
+                crate::view::InvalidateTarget::ViewRect(v, r) => d.view_rect(v, r),
+                crate::view::InvalidateTarget::DetachedRect(r) => d.invalidate_detached_rect(r),
+            }));
+        }
+        let _ = surface.take_damage();
+        let _ = secondary_damage.take_for(&win_root);
+        let sentinel = crate::view::WindowRect {
+            left: 1.0,
+            top: 2.0,
+            right: 3.0,
+            bottom: 4.0,
+        };
+        let whole_before = surface.whole_change();
+
+        // Plain component in the secondary window damages only its area there
+        // and leaves the main window's damage untouched.
+        surface.invalidate_area(sentinel);
+        redraw_view(&surface, 20);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(
+            surface.take_damage(),
+            Some(vec![sentinel]),
+            "main window must stay clean when a secondary-window component redraws"
+        );
+        let damage = secondary_damage
+            .take_for(&win_root)
+            .expect("secondary window must get bounded view damage, not whole-window");
+        assert!(!damage.is_empty());
+        for d in &damage {
+            assert!(
+                d.left >= 13.0 && d.top >= 23.0 && d.right <= 97.0 && d.bottom <= 67.0,
+                "{damage:?}"
+            );
+        }
+
+        // A composed component in the secondary window falls back to whole
+        // secondary-window damage while keeping the main window untouched.
+        let comp = component_item(&surface, 20).expect("hosted component item");
+        comp.composes.set(true);
+        assert!(!comp.clips_to_bounds());
+        surface.invalidate_area(sentinel);
+        redraw_view(&surface, 20);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(
+            surface.take_damage(),
+            Some(vec![sentinel]),
+            "main window must stay clean for composed secondary-window component"
+        );
+        assert!(
+            secondary_damage.take_for(&win_root).is_none(),
+            "composed component must not report a bounded drawn_area"
+        );
+
+        // An unmounted node id is a no-op on both windows (neither invalidates
+        // whole nor adds any damage rect).
+        surface.invalidate_area(sentinel);
+        secondary_damage.area(sentinel);
+        redraw_view(&surface, 999);
+        assert_eq!(surface.whole_change(), whole_before);
+        assert_eq!(surface.take_damage(), Some(vec![sentinel]));
+        assert_eq!(secondary_damage.take_for(&win_root), Some(vec![sentinel]));
+    }
+
+    #[test]
+    fn draw_placeholder_paints_centered_text_without_panicking() {
+        struct Placeholder(&'static str);
+
+        impl Hosted for Placeholder {
+            fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+                draw_placeholder(cx, size, self.0);
+            }
+        }
+
+        assert!(placeholder_format().is_some());
+        let Ok(mut harness) = crate::render::TestFrameHarness::new((240, 80), 1.0) else {
+            return;
+        };
+        let empty = Surface::new(Default::default());
+        empty.resized((240, 80), 1.0);
+        harness.draw_whole(&empty).unwrap();
+        let blank = harness.read_all().unwrap();
+
+        let surface = Surface::new(Default::default());
+        surface.resized((240, 80), 1.0);
+        let view = NshView::new(2, nsh_core::ViewKind::View);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 240.0, 80.0);
+        let item: Rc<dyn Hosted> = Rc::new(Placeholder("WebView is not available in this build"));
+        view.set_native(&item, bounds(240.0, 80.0));
+        view.insert_before(&surface.root, None);
+        harness.draw_whole(&surface).unwrap();
+        let drawn = harness.read_all().unwrap();
+        assert_ne!(drawn, blank, "placeholder text must paint visible pixels");
+
+        // Narrow and empty boxes clamp the text layout rectangle without panicking.
+        for (w, h) in [(10.0, 10.0), (0.0, 0.0)] {
+            view.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+            view.set_native(&item, bounds(w, h));
+            harness.draw_whole(&surface).unwrap();
+        }
+    }
+
+    #[cfg(not(feature = "webview"))]
+    #[test]
+    fn webview_without_feature_hosts_placeholder_without_duplicate_error() {
+        use nsh_core::{EventMask, MountBatch, MountItem, ROOT_ID, ViewKind};
+
+        let surface = Surface::new(Default::default());
+        surface.resized((240, 80), 1.0);
+        surface.record_events();
+
+        let mut events = EventMask::default();
+        events.set(EventKind::Error, true);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::geom::rect(0.0, 0.0, 240.0, 80.0),
+                },
+                MountItem::Events { id: 2, events },
+                MountItem::NativeProps {
+                    id: 2,
+                    props: NativeProps::WebView(Box::default()),
+                },
+            ],
+        });
+
+        {
+            let hosts = surface.native.hosts.borrow();
+            assert!(matches!(hosts.get(&2), Some(Host::Web(_))));
+            let item = hosts.get(&2).unwrap().item();
+            assert!(!item.hit(10.0, 10.0, (240.0, 80.0)));
+            assert!(item.clips_to_bounds());
+        }
+        assert!(component_item(&surface, 2).is_none());
+
+        // The core emits the unavailable Error event via `Environment::web_views: false`;
+        // the platform placeholder must not emit a duplicate Error.
+        assert!(surface.take_events().is_empty());
+
+        // Rendering draws the placeholder without panicking.
+        if let Ok(mut harness) = crate::render::TestFrameHarness::new((240, 80), 1.0) {
+            let empty = Surface::new(Default::default());
+            empty.resized((240, 80), 1.0);
+            harness.draw_whole(&empty).unwrap();
+            let blank = harness.read_all().unwrap();
+            harness.draw_whole(&surface).unwrap();
+            let drawn = harness.read_all().unwrap();
+            assert_ne!(
+                drawn, blank,
+                "WebView placeholder must paint visible pixels"
+            );
+        }
+
+        // Subsequent props and commands are safe no-ops on the placeholder.
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::NativeProps {
+                    id: 2,
+                    props: NativeProps::WebView(Box::default()),
+                },
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Reload,
+                },
+            ],
+        });
+        assert!(surface.take_events().is_empty());
+
+        // Deleting removes the placeholder host cleanly.
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 2 }],
+        });
+        assert!(!surface.native.hosts.borrow().contains_key(&2));
     }
 }

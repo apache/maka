@@ -13,7 +13,7 @@ use taffy::{
 use crate::{
     css,
     effects::{
-        BackdropMaterial, BlendMode, BoxShadow, ClipInset, Cursor, Effects, Filter, GlassEffect,
+        BackdropMaterial, BlendMode, BoxShadow, ClipPath, Cursor, Effects, Filter, GlassEffect,
         Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
         TransitionProps,
     },
@@ -776,22 +776,58 @@ impl TextTransform {
             TextTransform::None => s.into(),
             TextTransform::Uppercase => s.to_uppercase().into(),
             TextTransform::Lowercase => s.to_lowercase().into(),
-            TextTransform::Capitalize => {
-                let mut out = String::with_capacity(s.len());
-                let mut start = true;
-                for c in s.chars() {
-                    if start && c.is_alphanumeric() {
-                        out.extend(c.to_uppercase());
-                        start = false;
-                    } else {
-                        out.push(c);
-                        start |= c.is_whitespace();
-                    }
-                }
-                out.into()
-            }
+            TextTransform::Capitalize => capitalize(s).into(),
         }
     }
+}
+
+/// `text-transform: capitalize`: the first letter of each word in upper
+/// case. Words are the browsers': any punctuation, symbol or space ends one
+/// (`big-world`, `and/or`, `e.g.`), except an apostrophe or a middle dot
+/// right after a letter (`it's`), `_` and the characters that show nothing
+/// inside a word (a soft hyphen, a joiner). A Chinese character or kana is a word
+/// of its own.
+fn capitalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    // The last character was in a word, and was a letter or digit of it.
+    let (mut inside, mut letter) = (false, false);
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if inside {
+                out.push(c);
+            } else {
+                // `\u{DF}` is `Ss` at the start of a word, not `SS`.
+                let mut upper = c.to_uppercase();
+                out.extend(upper.next());
+                out.extend(upper.flat_map(char::to_lowercase));
+            }
+            inside = !is_cjk(c);
+            letter = inside;
+        } else {
+            out.push(c);
+            match c {
+                '\'' | '\u{2019}' | '\u{B7}' => inside = letter,
+                // Neither ends a word nor starts one: `e_f`, `_foo`.
+                '_' => {}
+                _ if is_joined(c) => continue,
+                _ => inside = false,
+            }
+            letter = false;
+        }
+    }
+    out
+}
+
+/// A character of a script written without spaces and case, a word by itself.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// A combining mark or an invisible character that does not end a word.
+fn is_joined(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{300}'..='\u{36F}' | '\u{200C}' | '\u{200D}' | '\u{2060}'
+        | '\u{FE00}'..='\u{FE0F}')
 }
 
 /// Where text that does not fit `numberOfLines` is cut (`textOverflow`).
@@ -1078,6 +1114,8 @@ pub struct ViewStyle {
     pub cursor: Cursor,
     /// `transition*`: style changes animate.
     pub transition: Option<Transition>,
+    /// Further disjoint property groups. Use [`Self::transitions`] to read all groups.
+    pub additional_transitions: Option<Arc<[Transition]>>,
     /// `animation*`: a keyframe animation runs.
     pub animation: Option<KeyframeAnimation>,
     /// In a terminal, the layout gave the view one row of its
@@ -1344,6 +1382,160 @@ struct FeatureTable {
 static FEATURES: LazyLock<Mutex<FeatureTable>> =
     LazyLock::new(|| Mutex::new(FeatureTable::default()));
 
+/// Splits CSS's quoted four-byte tags with their values: the grammar of
+/// `font-feature-settings` and `font-variation-settings`. `value` reads what
+/// follows a tag (`""` when nothing does).
+fn tagged_settings(input: &str, value: impl Fn(&str) -> Option<u32>) -> Option<Vec<Feature>> {
+    let whitespace = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c');
+    let mut rest = input.trim_matches(whitespace);
+    let mut features = Vec::new();
+    loop {
+        let quote = *rest.as_bytes().first()?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        let mut bytes = rest.bytes().skip(1).peekable();
+        let mut tag = [0; 4];
+        let mut len = 0;
+        loop {
+            let mut b = bytes.next()?;
+            if b == quote {
+                break;
+            }
+            if b == b'\\' {
+                b = bytes.next()?;
+                // Escaped CSS newlines contribute no character to the tag.
+                if matches!(b, b'\n' | b'\r' | 12) {
+                    if b == b'\r' && bytes.peek() == Some(&b'\n') {
+                        bytes.next();
+                    }
+                    continue;
+                }
+                if b.is_ascii_hexdigit() {
+                    let mut code = (b as char).to_digit(16)?;
+                    for _ in 1..6 {
+                        if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
+                            break;
+                        }
+                        code = code * 16 + (bytes.next()? as char).to_digit(16)?;
+                    }
+                    if bytes
+                        .peek()
+                        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
+                        && bytes.next() == Some(b'\r')
+                        && bytes.peek() == Some(&b'\n')
+                    {
+                        bytes.next();
+                    }
+                    b = u8::try_from(code).ok()?;
+                }
+            }
+            if !b.is_ascii_alphanumeric() && b != b'_' {
+                return None;
+            }
+            *tag.get_mut(len)? = b;
+            len += 1;
+        }
+        if len != tag.len() {
+            return None;
+        }
+        rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
+        let end = rest.find(',').unwrap_or(rest.len());
+        let value = value(rest[..end].trim_matches(whitespace))?;
+        features.push((tag, value));
+        if end == rest.len() {
+            break;
+        }
+        rest = rest[end + 1..].trim_start_matches(whitespace);
+    }
+    Some(features)
+}
+
+/// CSS's `font-variation-settings`: a variable font's axes and their values,
+/// interned as [`FontFeatureSettings`] are. The empty list (`normal`) resets
+/// inherited settings.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FontVariationSettings(u32);
+
+#[derive(Default)]
+struct VariationTable {
+    /// By the axes and their values' bits.
+    ids: HashMap<&'static [Feature], FontVariationSettings>,
+    values: Vec<InternedVariations>,
+}
+
+struct InternedVariations {
+    axes: &'static [([u8; 4], f32)],
+    css: &'static str,
+}
+
+static VARIATIONS: LazyLock<Mutex<VariationTable>> =
+    LazyLock::new(|| Mutex::new(VariationTable::default()));
+
+impl FontVariationSettings {
+    /// Parses CSS: quoted axis tags (four ASCII letters, digits or
+    /// underscores), each followed by a number, separated by commas; or
+    /// `normal`. A repeated axis takes its last value.
+    pub fn parse(input: &str) -> Option<Self> {
+        if input.len() > FontFeatureSettings::MAX_INPUT_BYTES {
+            return None;
+        }
+        if input.trim().eq_ignore_ascii_case("normal") {
+            return Some(Self::default());
+        }
+        let axes = tagged_settings(input, |value| {
+            // `-0` is `0`; no `inf`, `nan` or missing number.
+            let value: f32 = value.parse().ok()?;
+            value.is_finite().then_some((value + 0.0).to_bits())
+        })?;
+        let axes: BTreeMap<_, _> = axes.into_iter().collect();
+        let entries: Vec<Feature> = axes.into_iter().collect();
+        let mut table = VARIATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = table.ids.get(entries.as_slice()) {
+            return Some(id);
+        }
+        let id = Self(u32::try_from(table.values.len()).ok()?.checked_add(1)?);
+        let axes: Vec<_> = entries
+            .iter()
+            .map(|&(tag, value)| (tag, f32::from_bits(value)))
+            .collect();
+        let css: Vec<_> = axes
+            .iter()
+            .map(|(tag, value)| format!("\"{}\" {value}", tag.escape_ascii()))
+            .collect();
+        // For the process's lifetime, as `FontFeatureSettings::intern`.
+        table.values.push(InternedVariations {
+            axes: Box::leak(axes.into_boxed_slice()),
+            css: Box::leak(css.join(", ").into_boxed_str()),
+        });
+        table.ids.insert(Box::leak(entries.into_boxed_slice()), id);
+        Some(id)
+    }
+
+    /// The axes and their values, by tag.
+    pub fn axes(self) -> &'static [([u8; 4], f32)] {
+        if self.0 == 0 {
+            return &[];
+        }
+        VARIATIONS.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].axes
+    }
+
+    /// The canonical CSS.
+    pub fn css(self) -> &'static str {
+        if self.0 == 0 {
+            return "normal";
+        }
+        VARIATIONS.lock().unwrap_or_else(|e| e.into_inner()).values[self.0 as usize - 1].css
+    }
+}
+
+impl std::fmt::Debug for FontVariationSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FontVariationSettings({:?})", self.css())
+    }
+}
+
 impl FontFeatureSettings {
     const MAX_INPUT_BYTES: usize = 1024;
     // Each canonical entry takes at least 10 bytes including the separator,
@@ -1421,73 +1613,12 @@ impl FontFeatureSettings {
         {
             return Some(Self::default());
         }
-        let mut rest = input.trim_matches(whitespace);
-        let mut features = Vec::new();
-        loop {
-            let quote = *rest.as_bytes().first()?;
-            if !matches!(quote, b'\'' | b'"') {
-                return None;
-            }
-            let mut bytes = rest.bytes().skip(1).peekable();
-            let mut tag = [0; 4];
-            let mut len = 0;
-            loop {
-                let mut b = bytes.next()?;
-                if b == quote {
-                    break;
-                }
-                if b == b'\\' {
-                    b = bytes.next()?;
-                    // Escaped CSS newlines contribute no character to the tag.
-                    if matches!(b, b'\n' | b'\r' | 12) {
-                        if b == b'\r' && bytes.peek() == Some(&b'\n') {
-                            bytes.next();
-                        }
-                        continue;
-                    }
-                    if b.is_ascii_hexdigit() {
-                        let mut code = (b as char).to_digit(16)?;
-                        for _ in 1..6 {
-                            if !bytes.peek().is_some_and(u8::is_ascii_hexdigit) {
-                                break;
-                            }
-                            code = code * 16 + (bytes.next()? as char).to_digit(16)?;
-                        }
-                        if bytes
-                            .peek()
-                            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 12))
-                            && bytes.next() == Some(b'\r')
-                            && bytes.peek() == Some(&b'\n')
-                        {
-                            bytes.next();
-                        }
-                        b = u8::try_from(code).ok()?;
-                    }
-                }
-                if !b.is_ascii_alphanumeric() && b != b'_' {
-                    return None;
-                }
-                *tag.get_mut(len)? = b;
-                len += 1;
-            }
-            if len != tag.len() {
-                return None;
-            }
-            rest = rest[rest.len() - bytes.count()..].trim_start_matches(whitespace);
-            let end = rest.find(',').unwrap_or(rest.len());
-            let value = match rest[..end].trim_matches(whitespace) {
-                "" => 1,
-                n if n.eq_ignore_ascii_case("on") => 1,
-                n if n.eq_ignore_ascii_case("off") => 0,
-                n => u32::try_from(n.parse::<i32>().ok()?).ok()?,
-            };
-            features.push((tag, value));
-            if end == rest.len() {
-                break;
-            }
-            rest = rest[end + 1..].trim_start_matches(whitespace);
-        }
-        Self::new(&features)
+        Self::new(&tagged_settings(input, |value| match value {
+            "" => Some(1),
+            n if n.eq_ignore_ascii_case("on") => Some(1),
+            n if n.eq_ignore_ascii_case("off") => Some(0),
+            n => u32::try_from(n.parse::<i32>().ok()?).ok(),
+        })?)
     }
 
     fn entries(self) -> &'static [Feature] {
@@ -1593,6 +1724,28 @@ impl FontVariant {
 }
 
 impl ViewStyle {
+    /// Property groups with independent timing. The first stays inline.
+    pub fn transitions(&self) -> impl Iterator<Item = &Transition> + Clone {
+        self.transition
+            .iter()
+            .chain(self.additional_transitions.as_deref().unwrap_or_default())
+            .filter(|t| t.properties.0 != 0)
+    }
+
+    pub(crate) fn set_transition(&mut self, transition: Option<Transition>) {
+        self.transition = transition;
+        self.additional_transitions = None;
+    }
+
+    pub(crate) fn edit_transitions(&mut self, edit: impl Fn(&mut Transition)) {
+        edit(self.transition.get_or_insert_default());
+        if let Some(more) = &mut self.additional_transitions {
+            for t in Arc::make_mut(more) {
+                edit(t);
+            }
+        }
+    }
+
     /// Drops the gradient backgrounds, so the background color shows: what
     /// press feedback and animated background colors do (a gradient is
     /// drawn over the color and would hide them).
@@ -1610,7 +1763,7 @@ impl ViewStyle {
 
     /// `clipPath`: the shape everything the view draws is clipped to.
     #[inline]
-    pub fn clip_path(&self) -> Option<&ClipInset> {
+    pub fn clip_path(&self) -> Option<&ClipPath> {
         self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
     }
 
@@ -1669,6 +1822,7 @@ impl ViewStyle {
         hidden: false,
         cursor: Cursor::Auto,
         transition: None,
+        additional_transitions: None,
         animation: None,
         shows_label: false,
         label_arrow_only: false,
@@ -1754,6 +1908,8 @@ pub struct TextStyle {
     pub font_variant: Option<FontVariant>,
     /// Explicit OpenType feature settings; None inherits.
     pub font_feature_settings: Option<FontFeatureSettings>,
+    /// `fontVariationSettings`; None inherits.
+    pub font_variation_settings: Option<FontVariationSettings>,
     /// `fontSmoothing`.
     pub font_smoothing: Option<FontSmoothing>,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
@@ -1800,6 +1956,7 @@ impl TextStyle {
         shadow_radius: None,
         font_variant: None,
         font_feature_settings: None,
+        font_variation_settings: None,
         font_smoothing: None,
         writing_direction: None,
         align_vertical: None,
@@ -2522,10 +2679,11 @@ style_keys! {
     ZIndex = "zIndex": Layout "number" "Order among siblings (stable); also the native stacking order.",
     BoxShadow = "boxShadow": View "string | BoxShadowLayer[]" "CSS `box-shadow`: offsets, blur, spread and color, several separated by commas, `inset` for inner shadows; or its layers (`[{ x: 0, y: 6, blur: 18, color: \"#0000004d\" }]`), which take numbers, not strings. A layer without a color is the text color (CSS's `currentColor`).",
     BackgroundImage = "backgroundImage": View "string" "CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas.",
+    BackgroundClip = "backgroundClip": View "\"border-box\" | \"text\"" "Where `backgroundImage` and `backgroundColor` are drawn: `\"border-box\"` (the default) fills the view, `\"text\"` fills only the glyphs of its text, so with `color: \"transparent\"` a gradient becomes the text's color.",
     Filter = "filter": View "string" "CSS filters of the view and its content: `brightness()`, `contrast()`, `grayscale()`, `hue-rotate()`, `invert()`, `saturate()`, `sepia()`, `opacity()`, `blur()`, `drop-shadow()`. With `transitionProperty: \"filter\"` (or `all`), the native transition engine animates a lone `blur()` radius, including to or from `none`, and applies other filter lists at once; Web forwards CSS `transition-property: filter` to the browser.",
     BackdropFilter = "backdropFilter": View "string" "CSS filters of what is behind the view (`blur(10px)`).",
     MaskImage = "maskImage": View "string" "A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. It transitions (`transitionProperty: \"mask-image\"`, or `all`) between gradients of the same kind and number of stops, each stop's color and position on its own, so a fade can grow in from an edge; any other change, and to or from `none`, applies at once, as in CSS. Not drawn on GPUI.",
-    ClipPath = "clipPath": View "string" "CSS's `clip-path` with an `inset()` shape: `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four lengths or percentages of the width or height, as `margin`) and rounds the corners (`round`, one to four radii in points), or `\"none\"`. Everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. It transitions (`transitionProperty: \"clip-path\"`, or `all`), each edge and radius on its own, so a panel can open out of a corner; to or from `none` it changes at once, as in CSS.",
+    ClipPath = "clipPath": View "string" "CSS's `clip-path`: everything the view draws, the views in it included, shows only inside the shape, and only there does a press reach the view or the views in it. `\"inset(8px 0 0 50% round 12px)\"` moves each edge in (one to four values, as `margin`) and rounds the corners (`round`, one to four radii in points). `\"polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)\"` joins points, each a horizontal and a vertical value, after an optional `nonzero,` or `evenodd,` fill rule. A value is a length, a percentage of the width or height, or a `calc()` of the two. `\"none\"` clips nothing. It transitions (`transitionProperty: \"clip-path\"`, or `all`) between two `inset()`s, or between two polygons with the same fill rule and number of points; any other change applies at once, as in CSS.",
     GlassEffect = "glassEffect": View "\"none\" | \"regular\" | \"clear\" | \"regular interactive\" | \"clear interactive\"" "A glass material behind the view's content (Apple's Liquid Glass). Drawn on iOS 26 and macOS 26 and later, and as a matching glass material on Android 13 and later; elsewhere the view's `backdropFilter` is drawn as before, so give a glass view a blur to fall back to. `interactive` after the material lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later (it swells and highlights under the finger or pointer, and clips its content to the glass shape regardless of `overflow`); elsewhere it is the plain material.",
     GlassContainerSpacing = "glassContainerSpacing": View "number" "Positive distance in points at which descendant glass merges on iOS 26+. Zero disables grouping. Takes precedence over glassEffect.",
     GlassTintColor = "glassTintColor": View "ColorValue" "A tint of the glass material (`glassEffect`; iOS 26, macOS 26 and Android 13 and later): the color the glass takes on, or `null` for the system default. A transparent color is an explicit tint, not a reset. Has no effect without glass; the blur fallback on earlier systems stays unchanged.",
@@ -2536,6 +2694,7 @@ style_keys! {
     OutlineOffset = "outlineOffset": View "number" "Distance from the border edge (negative: inside).",
     Visibility = "visibility": View "\"visible\" | \"hidden\" | \"collapse\"" "Hidden views keep their space. On a nested text (a span), its characters keep their place, are not drawn, and are left out of copies and screen readers.",
     Cursor = "cursor": View "\"auto\" | \"default\" | \"context-menu\" | \"alias\" | \"copy\" | \"cell\" | \"pointer\" | \"text\" | \"vertical-text\" | \"wait\" | \"progress\" | \"help\" | \"crosshair\" | \"move\" | \"all-scroll\" | \"grab\" | \"grabbing\" | \"not-allowed\" | \"no-drop\" | \"zoom-in\" | \"zoom-out\" | \"col-resize\" | \"e-resize\" | \"w-resize\" | \"ew-resize\" | \"row-resize\" | \"n-resize\" | \"s-resize\" | \"ns-resize\" | \"ne-resize\" | \"nw-resize\" | \"se-resize\" | \"sw-resize\" | \"nesw-resize\" | \"nwse-resize\" | \"none\"" "The pointer over the view (pointers and desktops).",
+    Transition = "transition": View "string" "Comma-separated CSS transitions by property group, e.g. `opacity 150ms ease-out, transform 250ms cubic-bezier(0.22, 1, 0.36, 1) 20ms`. Last matching group wins.",
     TransitionProperty = "transitionProperty": View "string" "The properties that animate when they change (`\"opacity, transform\"`, `\"all\"`, `\"colors\"`, `\"filter\"`, `\"clip-path\"`, `\"mask-image\"`).",
     TransitionDuration = "transitionDuration": View "number | `${number}ms` | `${number}s`" "Milliseconds as a number, or `\"150ms\"` / `\"0.2s\"`.",
     TransitionDelay = "transitionDelay": View "number | `${number}ms` | `${number}s`",
@@ -2616,6 +2775,7 @@ style_keys! {
     WritingDirection = "writingDirection": Text "\"auto\" | \"ltr\" | \"rtl\"" "Base direction of the text; `auto` takes it from the content.",
     TextAlignVertical = "textAlignVertical": Text "\"auto\" | \"top\" | \"center\" | \"bottom\"" "Where text shorter than its box sits (`<Text>` with a height).",
     FontFeatureSettings = "fontFeatureSettings": Text "string" "CSS OpenType feature settings, or normal to reset.",
+    FontVariationSettings = "fontVariationSettings": Text "string" "The values of a variable font's axes, as CSS writes them (`\"'GRAD' 150, 'wdth' 75\"`), or `normal` to reset.",
     FontVariant = "fontVariant": Text "FontVariantName[] | (string & {})" "OpenType number and letter forms: a list (`[\"tabular-nums\"]`), or CSS's names separated by spaces (`\"tabular-nums small-caps\"`).",
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
@@ -2769,6 +2929,8 @@ pub enum PropertyValue {
     FontVariant(Option<FontVariant>),
     /// Explicit OpenType feature settings.
     FontFeatureSettings(Option<FontFeatureSettings>),
+    /// `fontVariationSettings`.
+    FontVariationSettings(Option<FontVariationSettings>),
     /// `textShadow`: the widest layer and whether it names its color.
     TextShadow(Option<(TextShadow, bool)>),
     /// `textTransform`.
@@ -2780,7 +2942,7 @@ pub enum PropertyValue {
     /// `backgroundImage`, `maskImage`.
     Gradients(Rc<[Gradient]>),
     /// `clipPath` (`None`: `none`).
-    ClipPath(Option<ClipInset>),
+    ClipPath(Option<ClipPath>),
     /// `filter`, `backdropFilter`, each with whether a `drop-shadow()`
     /// names its color.
     Filters(Rc<[(Filter, bool)]>),
@@ -2790,6 +2952,8 @@ pub enum PropertyValue {
     BlendMode(BlendMode),
     /// `cursor`.
     Cursor(Cursor),
+    /// Parsed CSS `transition` shorthand.
+    Transitions(Rc<TransitionList>),
     /// `transitionProperty`.
     TransitionProps(TransitionProps),
     /// Milliseconds (durations, delays).
@@ -2907,6 +3071,7 @@ impl std::hash::Hash for PropertyValue {
             V::TextDecoration(d) => d.hash(state),
             V::FontVariant(v) => v.hash(state),
             V::FontFeatureSettings(v) => v.hash(state),
+            V::FontVariationSettings(v) => v.hash(state),
             V::TextShadow(s) => s
                 .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
                 .hash(state),
@@ -2914,11 +3079,34 @@ impl std::hash::Hash for PropertyValue {
             V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
             V::Shadows(l) => l.len().hash(state),
             V::Gradients(l) => l.len().hash(state),
-            V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
+            V::ClipPath(c) => match c {
+                None => {}
+                Some(ClipPath::Inset(c)) => (c.offsets, c.fractions, c.radii).hash(state),
+                Some(ClipPath::Polygon { fill_rule, points }) => {
+                    (discriminant(fill_rule), points).hash(state)
+                }
+            },
             V::Filters(l) => l.len().hash(state),
             V::GlassEffect(g) => (discriminant(&g.effect), g.interactive).hash(state),
             V::BlendMode(m) => discriminant(m).hash(state),
             V::Cursor(c) => discriminant(c).hash(state),
+            V::Transitions(tracks) => {
+                for t in tracks
+                    .first
+                    .iter()
+                    .chain(tracks.more.as_deref().unwrap_or_default())
+                {
+                    t.properties.0.hash(state);
+                    (
+                        OrderedFloat(t.duration),
+                        OrderedFloat(t.delay),
+                        t.easing.map(OrderedFloat),
+                        t.spring
+                            .map(|s| [s.stiffness, s.damping, s.mass].map(OrderedFloat)),
+                    )
+                        .hash(state);
+                }
+            }
             V::TransitionProps(p) => p.0.hash(state),
             V::Easing(e) => e.hash(state),
             V::Spring(s) => [s.stiffness, s.damping, s.mass]
@@ -3275,6 +3463,12 @@ impl StyleKey {
                 K::BorderStartColor,
                 K::BorderEndColor,
             ],
+            K::Transition => &[
+                K::TransitionProperty,
+                K::TransitionDuration,
+                K::TransitionDelay,
+                K::TransitionTimingFunction,
+            ],
             K::Gap => &[K::RowGap, K::ColumnGap],
             K::Flex => &[K::FlexGrow, K::FlexShrink, K::FlexBasis],
             K::GridColumn => &[K::GridColumnStart, K::GridColumnEnd],
@@ -3622,17 +3816,19 @@ fn duration(v: StyleValue<'_>) -> Result<f32, StyleError> {
     match v {
         StyleValue::Number(n) => Ok(n.max(0.0)),
         StyleValue::Null => Ok(0.0),
-        StyleValue::Str(s) => {
-            let s = s.trim();
-            let ms = if let Some(n) = css::strip_unit(s, "ms") {
-                css::number(n)
-            } else if let Some(n) = css::strip_unit(s, "s") {
-                css::number(n).map(|n| n * 1000.0)
-            } else {
-                css::number(s)
-            };
-            ms.map(|n| n.max(0.0)).ok_or(StyleError::InvalidValue)
-        }
+        StyleValue::Str(s) => milliseconds(s.trim())
+            .map(|n| n.max(0.0))
+            .ok_or(StyleError::InvalidValue),
+    }
+}
+
+fn milliseconds(s: &str) -> Option<f32> {
+    if let Some(n) = css::strip_unit(s, "ms") {
+        css::number(n)
+    } else if let Some(n) = css::strip_unit(s, "s") {
+        css::number(n).map(|n| n * 1000.0)
+    } else {
+        css::number(s)
     }
 }
 
@@ -3700,6 +3896,74 @@ pub(crate) fn spring_of(
         })
 }
 
+/// Disjoint groups compiled once when the class or inline style is parsed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TransitionList {
+    first: Option<Transition>,
+    more: Option<Arc<[Transition]>>,
+}
+
+fn transitions(value: &str) -> Result<TransitionList, StyleError> {
+    if value.trim() == "none" {
+        return Ok(TransitionList {
+            first: Some(Transition {
+                properties: TransitionProps(0),
+                ..Default::default()
+            }),
+            more: None,
+        });
+    }
+    let mut tracks = Vec::new();
+    for item in css::split_top(value, ',') {
+        let mut t = Transition::default();
+        let mut property = false;
+        let mut easing = false;
+        let mut times = 0;
+        if item.is_empty() {
+            return Err(StyleError::InvalidValue);
+        }
+        for word in css::words(item) {
+            if let Some(props) = transition_properties(word) {
+                if property || word == "none" {
+                    return Err(StyleError::InvalidValue);
+                }
+                property = true;
+                t.properties = props;
+            } else if let Some(ms) = milliseconds(word) {
+                if ms < 0.0 || !ms.is_finite() {
+                    return Err(StyleError::InvalidValue);
+                }
+                match times {
+                    0 => t.duration = ms,
+                    1 => t.delay = ms,
+                    _ => return Err(StyleError::InvalidValue),
+                }
+                times += 1;
+            } else if !easing {
+                easing = true;
+                if let Some(spring) = spring_function(word) {
+                    t.spring = Some(spring?);
+                } else {
+                    t.easing = timing_function(StyleValue::Str(word))?;
+                }
+            } else {
+                return Err(StyleError::InvalidValue);
+            }
+        }
+        tracks.push(t);
+    }
+    let mut covered = 0;
+    for t in tracks.iter_mut().rev() {
+        t.properties.0 &= !covered;
+        covered |= t.properties.0;
+    }
+    tracks.retain(|t| t.properties.0 != 0);
+    Ok(TransitionList {
+        first: tracks.first().copied(),
+        more: (tracks.len() > 1).then(|| Arc::from(&tracks[1..])),
+    })
+}
+
 /// `transitionProperty`: CSS property names, mapped to the groups that
 /// transition natively.
 pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
@@ -3714,7 +3978,6 @@ pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
             | "backgroundColor"
             | "border-color"
             | "borderColor"
-            | "outline-color"
             | "text-decoration-color"
             | "fill"
             | "stroke"
@@ -3731,7 +3994,8 @@ pub(crate) fn transition_properties(s: &str) -> Option<TransitionProps> {
             "clip-path" | "clipPath" => TransitionProps::CLIP_PATH,
             "mask-image" | "maskImage" | "-webkit-mask-image" | "mask" => TransitionProps::MASK,
             // Properties that do not animate natively.
-            "backdrop-filter" | "display" | "visibility" | "content-visibility" | "overlay"
+            "outline" | "outline-color" | "outline-width" | "outline-offset"
+            | "backdrop-filter" | "display" | "visibility" | "content-visibility" | "overlay"
             | "pointer-events" => 0,
             _ => return None,
         };
@@ -4097,6 +4361,11 @@ impl StyleKey {
                 Some("hidden") => true,
                 Some(_) => return Err(StyleError::InvalidValue),
             }),
+            K::BackgroundClip => PropertyValue::Bool(match keyword(value)? {
+                None | Some("border-box") => false,
+                Some("text") => true,
+                Some(_) => return Err(StyleError::InvalidValue),
+            }),
             K::Visibility => PropertyValue::Bool(match keyword(value)? {
                 None | Some("visible") => false,
                 Some("hidden") | Some("collapse") => true,
@@ -4217,6 +4486,14 @@ impl StyleKey {
                 None => None,
                 Some(s) => Some(FontFeatureSettings::parse(s).ok_or(StyleError::InvalidValue)?),
             }),
+            K::FontVariationSettings => {
+                PropertyValue::FontVariationSettings(match keyword(value)? {
+                    None => None,
+                    Some(s) => {
+                        Some(FontVariationSettings::parse(s).ok_or(StyleError::InvalidValue)?)
+                    }
+                })
+            }
             K::FontVariant => PropertyValue::FontVariant(match keyword(value)? {
                 None => None,
                 Some(s) => Some(FontVariant::parse(s).ok_or(StyleError::InvalidValue)?),
@@ -4313,7 +4590,7 @@ impl StyleKey {
             }),
             K::ClipPath => PropertyValue::ClipPath(match keyword(value)? {
                 None | Some("none") => None,
-                Some(s) => Some(css::clip_inset(s).ok_or(StyleError::InvalidValue)?),
+                Some(s) => Some(css::clip_path(s).ok_or(StyleError::InvalidValue)?),
             }),
             K::Filter => PropertyValue::Filters(match keyword(value)? {
                 None => Rc::from([]),
@@ -4342,6 +4619,10 @@ impl StyleKey {
                 None => Cursor::Auto,
                 Some(s) => Cursor::parse(s).ok_or(StyleError::InvalidValue)?,
             }),
+            K::Transition => PropertyValue::Transitions(Rc::new(match keyword(value)? {
+                Some(value) => transitions(value)?,
+                None => TransitionList::default(),
+            })),
             K::TransitionProperty => PropertyValue::TransitionProps(match keyword(value)? {
                 None => TransitionProps(TransitionProps::ALL),
                 Some(s) => transition_properties(s).ok_or(StyleError::InvalidValue)?,
@@ -4634,16 +4915,6 @@ impl Style {
                 e.filters = filters;
             }
         });
-    }
-
-    fn transition_mut(&mut self) -> &mut Transition {
-        self.view.transition.get_or_insert(Transition {
-            properties: TransitionProps(TransitionProps::ALL),
-            duration: 0.0,
-            delay: 0.0,
-            easing: Transition::EASE,
-            spring: None,
-        })
     }
 
     fn set_border_width(&mut self, sides: &[usize], w: Points) {
@@ -5105,6 +5376,9 @@ impl Style {
             (K::FontFeatureSettings, V::FontFeatureSettings(v)) => {
                 self.text.font_feature_settings = *v
             }
+            (K::FontVariationSettings, V::FontVariationSettings(v)) => {
+                self.text.font_variation_settings = *v
+            }
             (K::TextShadow, V::TextShadow(v)) => {
                 self.pending.current_text_shadow = v.is_some_and(|(_, colored)| !colored);
                 let widest = v.map(|(s, _)| s);
@@ -5136,12 +5410,16 @@ impl Style {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.background_images = list);
             }
+            (K::BackgroundClip, V::Bool(v)) => {
+                let v = *v;
+                self.edit_effects(|e| e.background_clip_text = v);
+            }
             (K::MaskImage, V::Gradients(list)) => {
                 let list = list.to_vec();
                 self.edit_effects(|e| e.mask_images = list);
             }
             (K::ClipPath, V::ClipPath(clip)) => {
-                let clip = *clip;
+                let clip = clip.clone();
                 self.edit_effects(|e| e.clip_path = clip);
             }
             (K::Filter, V::Filters(list)) => {
@@ -5188,16 +5466,22 @@ impl Style {
             }
             (K::Visibility, V::Bool(v)) => self.view.hidden = *v,
             (K::Cursor, V::Cursor(v)) => self.view.cursor = *v,
-            (K::TransitionProperty, V::TransitionProps(v)) => self.transition_mut().properties = *v,
-            (K::TransitionDuration, V::Ms(ms)) => self.transition_mut().duration = ms.0,
-            (K::TransitionDelay, V::Ms(ms)) => self.transition_mut().delay = ms.0,
-            (K::TransitionTimingFunction, V::Easing(e)) => {
-                let t = self.transition_mut();
+            (K::Transition, V::Transitions(tracks)) => {
+                self.view.transition = tracks.first;
+                self.view.additional_transitions.clone_from(&tracks.more);
+            }
+            (K::TransitionProperty, V::TransitionProps(v)) => {
+                self.view.additional_transitions = None;
+                self.view.transition.get_or_insert_default().properties = *v;
+            }
+            (K::TransitionDuration, V::Ms(ms)) => self.view.edit_transitions(|t| t.duration = ms.0),
+            (K::TransitionDelay, V::Ms(ms)) => self.view.edit_transitions(|t| t.delay = ms.0),
+            (K::TransitionTimingFunction, V::Easing(e)) => self.view.edit_transitions(|t| {
                 t.easing = e.map(|n| n.0);
                 t.spring = None;
-            }
+            }),
             (K::TransitionTimingFunction, V::Spring(spring)) => {
-                self.transition_mut().spring = Some(*spring)
+                self.view.edit_transitions(|t| t.spring = Some(*spring))
             }
             (K::AnimationName, V::Keyframes(keyframes)) => {
                 // An animation already running (a class's) keeps its
@@ -6114,6 +6398,29 @@ mod tests {
     }
 
     #[test]
+    fn font_variation_settings_parse_css() {
+        let parse = FontVariationSettings::parse;
+        let settings = parse("'wdth' 75, \"GRAD\" -12.5, 'wdth' 60").unwrap();
+        assert_eq!(settings.axes(), [(*b"GRAD", -12.5), (*b"wdth", 60.0)]);
+        assert_eq!(settings.css(), "\"GRAD\" -12.5, \"wdth\" 60");
+        assert_eq!(parse(settings.css()), Some(settings));
+        assert_eq!(parse("'GRAD' -0"), parse("'GRAD' 0"));
+        assert_eq!(parse(" NORMAL "), Some(Default::default()));
+        for invalid in [
+            "",
+            "GRAD 1",
+            "'GRAD'",
+            "'GRAD' on",
+            "'GRA' 1",
+            "'GRAD' inf",
+            "'GRAD' nan",
+            "'GRAD' 1,",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn explicit_font_features_override_variants() {
         let settings =
             FontFeatureSettings::parse("'tnum' on, \"liga\" off, 'ss01' 3, 'tnum' 0").unwrap();
@@ -6566,6 +6873,43 @@ mod tests {
     }
 
     #[test]
+    fn transition_shorthand_rejects_partial_lists_and_longhands_override_all_tracks() {
+        use StyleValue::Str;
+        let mut style = Style::default();
+        for invalid in [
+            "opacity 1s,",
+            "opacity 1s, invalid 30ms",
+            "opacity 1s 2s 3s",
+            "opacity transform 2s",
+            "opacity ease linear",
+            "opacity -1ms",
+            "opacity 150ms linear -0.05s",
+            "opacity 150ms, transform -2s",
+        ] {
+            assert!(style.set("transition", Str(invalid)).is_err(), "{invalid}");
+        }
+        style
+            .set("transition", Str("opacity .1s, transform spring(620,36)"))
+            .unwrap();
+        style.set("transitionDelay", Str("25ms")).unwrap();
+        style
+            .set("transitionTimingFunction", Str("ease-out"))
+            .unwrap();
+        assert_eq!(style.view.transitions().count(), 2);
+        for t in style.view.transitions() {
+            assert_eq!(t.delay, 25.0);
+            assert_eq!(t.easing, [0.0, 0.0, 0.58, 1.0]);
+            assert!(t.spring.is_none());
+        }
+        style.set("transition", Str("none")).unwrap();
+        assert_eq!(style.view.transitions().count(), 0);
+        style.set("transitionDuration", Str("200ms")).unwrap();
+        assert_eq!(style.view.transitions().count(), 0);
+        style.set("transitionProperty", Str("opacity")).unwrap();
+        assert_eq!(style.view.transitions().next().unwrap().duration, 200.0);
+    }
+
+    #[test]
     fn transition_keys_apply_in_any_order() {
         use StyleValue::{Number, Str};
         in_any_order(
@@ -6978,12 +7322,73 @@ mod tests {
         );
         assert_eq!(
             TextTransform::Capitalize.apply("hello wörld-x  ünd"),
-            "Hello Wörld-x  Ünd"
+            "Hello Wörld-X  Ünd"
         );
         assert_eq!(
             s.set("fontStyle", StyleValue::Str("oblique")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    /// The results are Chrome's.
+    #[test]
+    fn capitalize_starts_words_where_browsers_do() {
+        for (text, shown) in [
+            ("hello big-world it's 3rd", "Hello Big-World It's 3rd"),
+            (
+                "o'neil o\u{2019}neil co-op's",
+                "O'neil O\u{2019}neil Co-Op's",
+            ),
+            ("a/b c.d e_f g:h", "A/B C.D E_f G:H"),
+            ("_foo __foo -_x 1_a", "_Foo __Foo -_X 1_a"),
+            (
+                "(paren) \"quote\" \u{2018}single\u{2019}",
+                "(Paren) \"Quote\" \u{2018}Single\u{2019}",
+            ),
+            ("1st x3y 24/7a 3d-print", "1st X3y 24/7a 3d-Print"),
+            (
+                "foo\u{2013}bar foo\u{2014}bar a\u{2026}b",
+                "Foo\u{2013}Bar Foo\u{2014}Bar A\u{2026}B",
+            ),
+            ("école ßtraße ﬁn", "École Sstraße Fin"),
+            ("e\u{301}cole cafe\u{301}s", "E\u{301}cole Cafe\u{301}s"),
+            (
+                "a\u{A0}b a\u{200B}b a\u{AD}b",
+                "A\u{A0}B A\u{200B}B A\u{AD}b",
+            ),
+            ("@name #tag $x &y +z -x --y", "@Name #Tag $X &Y +Z -X --Y"),
+            ("你好world 中a", "你好World 中A"),
+            (
+                "a🙂b x\u{B7}y x\u{2022}y ab''cd",
+                "A🙂B X\u{B7}y X\u{2022}Y Ab''Cd",
+            ),
+        ] {
+            assert_eq!(TextTransform::Capitalize.apply(text), shown);
+        }
+    }
+
+    #[test]
+    fn background_clip_text_parses() {
+        let mut s = Style::default();
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        assert!(s.view.effects.as_ref().unwrap().background_clip_text);
+        s.set("backgroundClip", StyleValue::Str("border-box"))
+            .unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        s.set("backgroundClip", StyleValue::Str("text")).unwrap();
+        s.set("backgroundClip", StyleValue::Null).unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
+        assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
     }
 
     #[test]
@@ -7029,9 +7434,13 @@ mod tests {
         let clip = |v: &str| {
             let mut s = Style::default();
             s.set("clipPath", StyleValue::Str(v))
-                .map(|()| s.view.clip_path().copied())
+                .map(|()| match s.view.clip_path() {
+                    Some(ClipPath::Inset(inset)) => Some(*inset),
+                    None => None,
+                    other => panic!("not an inset: {other:?}"),
+                })
         };
-        let insets = |c: ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
+        let insets = |c: crate::ClipInset| (c.offsets, c.fractions.map(|f| f.0), c.radii);
         // One to four edges as `margin` takes them, lengths and percentages.
         assert_eq!(
             insets(clip("inset(10px)").unwrap().unwrap()),
@@ -7100,8 +7509,94 @@ mod tests {
             "inset(1px",
             "inset(red)",
             "circle(10px)",
-            "polygon(0 0, 10px 0, 0 10px)",
+            "inset(calc(1px + ))",
+            "inset(calc(100% -8px))",
+            "inset(1px round calc(1px + 1px))",
             "url(#clip)",
+        ] {
+            assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
+        }
+    }
+
+    #[test]
+    fn clip_path_parses_css_polygons_and_calc() {
+        use crate::{canvas::FillRule, geometry::px};
+        let clip = |v: &str| {
+            let mut s = Style::default();
+            s.set("clipPath", StyleValue::Str(v))
+                .map(|()| s.view.clip_path().cloned().unwrap())
+        };
+        // Each point as (x points, x fraction, y points, y fraction).
+        let polygon = |v: &str| match clip(v).unwrap_or_else(|e| panic!("{v}: {e:?}")) {
+            ClipPath::Polygon { fill_rule, points } => {
+                let points: Vec<_> = points
+                    .iter()
+                    .map(|(f, o)| (o.x.0, f.x.0, o.y.0, f.y.0))
+                    .collect();
+                (fill_rule, points)
+            }
+            other => panic!("not a polygon: {other:?}"),
+        };
+        assert_eq!(
+            polygon("polygon(0 0, calc(100% - 16px) 0, 100% 1rem, 50% 8px)"),
+            (
+                FillRule::NonZero,
+                vec![
+                    (0.0, 0.0, 0.0, 0.0),
+                    (-16.0, 1.0, 0.0, 0.0),
+                    (0.0, 1.0, 16.0, 0.0),
+                    (0.0, 0.5, 8.0, 0.0),
+                ]
+            )
+        );
+        assert_eq!(polygon("polygon(nonzero, 1px 2px)").0, FillRule::NonZero);
+        assert_eq!(
+            polygon("polygon( evenodd , 1px 2px )"),
+            (FillRule::EvenOdd, vec![(1.0, 0.0, 2.0, 0.0)])
+        );
+        // `calc()` as CSS computes it.
+        for (calc, points, fraction) in [
+            ("calc(100% - 16px)", -16.0, 1.0),
+            ("calc( 16px + 50% )", 16.0, 0.5),
+            ("calc((100% - 2rem) / 2)", -16.0, 0.5),
+            ("calc(2 * 8px + 100%/4)", 16.0, 0.25),
+            ("calc(8px * (1 + 2))", 24.0, 0.0),
+            ("calc(100% - calc(4px + 4px) - -2px)", -6.0, 1.0),
+            ("calc(8px)", 8.0, 0.0),
+        ] {
+            let (_, p) = polygon(&format!("polygon({calc} 0)"));
+            assert_eq!(p, [(points, fraction, 0.0, 0.0)], "{calc}");
+        }
+        // `inset()` takes the same lengths.
+        let Ok(ClipPath::Inset(inset)) = clip("inset(calc(50% - 8px) 0 round 4px)") else {
+            panic!("no inset");
+        };
+        assert_eq!(inset.offsets.top, px(-8.0));
+        assert_eq!(inset.fractions.top.0, 0.5);
+        assert_eq!(inset.radii.top_left, px(4.0));
+        let deep = format!("polygon(calc({}1px{}) 0)", "(".repeat(99), ")".repeat(99));
+        for bad in [
+            "polygon()",
+            "polygon(evenodd)",
+            "polygon(evenodd 0 0, 1px 1px)",
+            "polygon(oddeven, 0 0)",
+            "polygon(0 0, 1px)",
+            "polygon(0 0 0)",
+            "polygon(0 0,)",
+            "polygon(0 0",
+            "polygon(0 0) extra",
+            "polygon(calc(100%-16px) 0)",
+            "polygon(calc(100% -16px) 0)",
+            "polygon(calc(100% - 16) 0)",
+            "polygon(calc(8px * 2px) 0)",
+            "polygon(calc(2 / 8px) 0)",
+            "polygon(calc(8px / 0) 0)",
+            "polygon(calc(8px +) 0)",
+            "polygon(calc(2) 0)",
+            "polygon(calc() 0)",
+            "polygon(calc(8px)) 0)",
+            "polygon(calc(8vw) 0)",
+            deep.as_str(),
         ] {
             assert_eq!(clip(bad), Err(StyleError::InvalidValue), "{bad}");
         }

@@ -88,6 +88,16 @@ export function isBotMessageExportable(message: ExportableBotMessageLike): boole
   return message.text.trim().length > 0 || Boolean(message.choices);
 }
 
+export function recentBotReply(ordinal: number) {
+  return <T extends ExportableBotMessageLike>(messages: readonly T[]): T | null => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i]!;
+      if (isBotMessageExportable(message) && --ordinal === 0) return message;
+    }
+    return null;
+  };
+}
+
 export function isRoomMessageExportable(
   message: ExportableRoomMessageLike,
   options: { sending?: boolean } = {},

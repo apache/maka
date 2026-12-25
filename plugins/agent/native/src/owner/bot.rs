@@ -65,6 +65,8 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "SessionSend",
     "SessionRespond",
     "SessionStop",
+    "RoomSpaceObserve",
+    "RoomSpaceAct",
     "SessionManage",
     "Read",
     super::video_view::NAME,
@@ -644,7 +646,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -674,7 +676,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SLEEP.into(),
-                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action, after any SendUser, once nothing is left to do now. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
+                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action once nothing is left to do now: either after any SendUser, or with `reply` to publish your final messages and end the Turn in this step. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SleepInput))
                         .expect("sleep schema"),
                     output_schema: None,
@@ -917,6 +919,81 @@ impl Bot {
         Ok((head, messages, more))
     }
 
+    async fn page_before(
+        &self,
+        session: &str,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<(Head, Vec<BotMessage>, Option<u64>), StoreError> {
+        let head = self
+            .read::<Head>(&head_key(session))
+            .await?
+            .1
+            .unwrap_or_default();
+        if limit == 0 || head.through == 0 {
+            return Ok((head, vec![], None));
+        }
+        let upper = match before {
+            Some(cursor) => cursor.min(head.through.saturating_add(1)),
+            None => head.through.saturating_add(1),
+        };
+        if upper <= 1 {
+            return Ok((head, vec![], None));
+        }
+        let prefix = messages_prefix(session);
+        let mut collected = Vec::<BotMessage>::new();
+        let mut window_end = upper;
+        let mut span = (limit as u64).saturating_add(1);
+        while collected.len() <= limit && window_end > 1 {
+            let scan_after = window_end.saturating_sub(span.saturating_add(1));
+            let end_key = message_key(session, window_end);
+            let mut cursor = (scan_after > 0).then(|| message_key(session, scan_after));
+            let mut chunk = Vec::new();
+            loop {
+                let page = self
+                    .storage
+                    .scan(Scan {
+                        prefix: prefix.clone(),
+                        after: cursor.clone(),
+                    })
+                    .await?;
+                let mut reached_end = false;
+                for entry in page.entries {
+                    if entry.key >= end_key {
+                        reached_end = true;
+                        break;
+                    }
+                    if let Some(value) = entry.record.data.value() {
+                        let msg = serde_json::from_value::<BotMessage>(value.clone())
+                            .map_err(|error| StoreError::Unavailable(error.to_string()))?;
+                        if msg.sequence < window_end {
+                            chunk.push(msg);
+                        }
+                    }
+                }
+                if reached_end || page.next_after.is_none() {
+                    break;
+                }
+                cursor = page.next_after;
+            }
+            if !chunk.is_empty() {
+                chunk.extend(collected);
+                collected = chunk;
+            }
+            window_end = scan_after.saturating_add(1);
+            span = span.saturating_mul(2);
+        }
+        let has_more_before = collected.len() > limit;
+        if collected.len() > limit {
+            let drop = collected.len() - limit;
+            collected.drain(..drop);
+        }
+        let next_before = has_more_before
+            .then(|| collected.first().map(|message| message.sequence))
+            .flatten();
+        Ok((head, collected, next_before))
+    }
+
     /// Fold outbox pages directly into `turn_id -> <=96B preview` without buffering
     /// full `BotMessage` payloads across pages, honoring request cancellation.
     /// For the active Bot, reuses an in-memory incremental cache keyed by `Head.through`
@@ -1102,12 +1179,88 @@ struct DiscoveryDecision {
     reason: String,
 }
 
-/// `sleep` has no duration; an optional discovery decision settles with the Turn.
+/// `sleep` has no duration; an optional reply or discovery decision settles with the Turn.
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SleepInput {
-    /// Optionally record why a discovery was withheld while ending this Turn.
+    /// Optionally record why a discovery was withheld while ending this Turn, or
+    /// notify about it together with `reply`.
     discovery: Option<DiscoveryDecision>,
+    /// Optionally publish your final messages through the same durable outbox as
+    /// `SendUser`, then end the Turn in this step.
+    reply: Option<SleepReply>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SleepReply {
+    /// Idempotency key you choose for this reply; reuse it only to retry the same content.
+    #[schemars(length(min = 1))]
+    message_id: String,
+    /// One or more messages, shown to the user in order.
+    #[schemars(length(min = 1))]
+    messages: Vec<SendUserMessage>,
+}
+
+struct PreparedBotReply {
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    normalized_choices: Vec<Option<choices::NormalizedChoiceInput>>,
+    discovery: Option<DiscoveryDecision>,
+    fingerprint: String,
+}
+
+struct PublishedBotReply {
+    message_id: String,
+    count: u64,
+    duplicate: bool,
+}
+
+fn prepare_bot_reply(
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    discovery: Option<DiscoveryDecision>,
+    automation: bool,
+) -> Result<PreparedBotReply, ToolRejection> {
+    let message_id = message_id.trim().to_owned();
+    if message_id.is_empty() {
+        return Err(invalid("messageId must not be empty"));
+    }
+    if messages.is_empty() {
+        return Err(invalid("messages must not be empty"));
+    }
+    if messages.iter().any(|message| {
+        message.text.trim().is_empty()
+            && message.attachments.is_empty()
+            && message.choices.is_none()
+    }) {
+        return Err(invalid(
+            "every message needs non-empty text, at least one attachment, or choices",
+        ));
+    }
+    let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = messages
+        .iter()
+        .map(|message| {
+            message
+                .choices
+                .as_ref()
+                .map(choices::validate_and_normalize_choice)
+                .transpose()
+        })
+        .collect::<Result<_, _>>()
+        .map_err(invalid)?;
+    if automation && discovery.is_some() {
+        return Err(invalid("Discovery decisions require a live Bot turn"));
+    }
+    let fingerprint =
+        send_user_fingerprint(&messages, &normalized_choices, &discovery).map_err(invalid)?;
+    Ok(PreparedBotReply {
+        message_id,
+        messages,
+        normalized_choices,
+        discovery,
+        fingerprint,
+    })
 }
 
 impl ToolPreparer for Bot {
@@ -1212,6 +1365,19 @@ impl ToolPreparer for Bot {
             }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
+                let SleepInput { discovery, reply } = input;
+                let (reply, discovery) = match reply {
+                    Some(reply) => (
+                        Some(prepare_bot_reply(
+                            reply.message_id,
+                            reply.messages,
+                            discovery,
+                            context.execution.is_automation(),
+                        )?),
+                        None,
+                    ),
+                    None => (None, discovery),
+                };
                 owner
                     .check_bot_invocation(&context)
                     .await
@@ -1234,7 +1400,32 @@ impl ToolPreparer for Bot {
                                 "A message is about to reach you in this Turn. Read it and handle it before you sleep.".into(),
                             ));
                         }
-                        if let Some(decision) = input.discovery {
+                        if let Some(prepared) = reply {
+                            let published = owner
+                                .publish_bot_reply(context, prepared, SLEEP)
+                                .await?;
+                            let text = if published.duplicate {
+                                format!(
+                                    "Already sent: {} message(s) with messageId {}. Nothing was sent again. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count, published.message_id
+                                )
+                            } else {
+                                format!(
+                                    "Sent {} message(s) to the user. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count
+                                )
+                            };
+                            return Ok(ToolSuccess::projected(
+                                ToolOutput::Json(serde_json::json!({
+                                    "sleeping": true,
+                                    "messageId": published.message_id,
+                                    "count": published.count,
+                                    "duplicate": published.duplicate,
+                                })),
+                                DurableToolProjection::Text { text },
+                            ));
+                        }
+                        if let Some(decision) = discovery {
                             owner
                                 .record_discovery_decision(
                                     &context,
@@ -1255,39 +1446,12 @@ impl ToolPreparer for Bot {
                 .presented("maka.agent.Builtin@1/sleep".into()));
             }
             let input: SendUserInput = serde_json::from_value(input).map_err(invalid)?;
-            let message_id = input.message_id.trim().to_owned();
-            if message_id.is_empty() {
-                return Err(invalid("messageId must not be empty"));
-            }
-            if input.messages.is_empty() {
-                return Err(invalid("messages must not be empty"));
-            }
-            if input.messages.iter().any(|message| {
-                message.text.trim().is_empty()
-                    && message.attachments.is_empty()
-                    && message.choices.is_none()
-            }) {
-                return Err(invalid(
-                    "every message needs non-empty text, at least one attachment, or choices",
-                ));
-            }
-            let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = input
-                .messages
-                .iter()
-                .map(|message| {
-                    message
-                        .choices
-                        .as_ref()
-                        .map(choices::validate_and_normalize_choice)
-                        .transpose()
-                })
-                .collect::<Result<_, _>>()
-                .map_err(invalid)?;
-            let discovery = input.discovery;
-            let fingerprint =
-                send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
-                    .map_err(invalid)?;
-            let raw_messages = input.messages;
+            let prepared = prepare_bot_reply(
+                input.message_id,
+                input.messages,
+                input.discovery,
+                context.execution.is_automation(),
+            )?;
             // Checked here and again at execution: state can change in between.
             owner
                 .check_bot_invocation(&context)
@@ -1298,107 +1462,25 @@ impl ToolPreparer for Bot {
                     if cancellation.is_cancelled() {
                         return Err(ToolError::Failed("SendUser call cancelled".into()));
                     }
-                    let runs = owner.runs.lock().await;
-                    if runs.closing {
-                        return Err(ToolError::Failed("SendUser unavailable".into()));
-                    }
-                    let captured = owner.clone();
-                    let job = owner.workers.spawn(async move {
-                        captured
-                            .check_bot_invocation(&context)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let publication = if let Some(decision) = &discovery {
-                            if captured.bot.has_message(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)? {
-                                captured.bot.published_discovery(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)?
-                            } else {
-                                Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
-                            }
-                        } else { None };
-                        let proactive = captured
-                            .is_proactive_bot_run(context.execution.run_id)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let appended = if let Some(count) = captured
-                            .bot
-                            .existing_call(&context.execution.session_id, &message_id, &fingerprint)
-                            .await?
-                        {
-                            Appended::Duplicate(count)
-                        } else {
-                            let at = now();
-                            let call_digest =
-                                call_key(&context.execution.session_id, &message_id);
-                            let mut recorded = Vec::with_capacity(raw_messages.len());
-                            let mut pending_copies = Vec::new();
-                            for (msg_index, (msg, choice)) in raw_messages
-                                .iter()
-                                .zip(normalized_choices.iter())
-                                .enumerate()
-                            {
-                                let (attachments, copies) = captured
-                                    .prepare_bot_outbox_attachments(
-                                        &context.execution.session_id,
-                                        &msg.attachments,
-                                        &call_digest,
-                                        msg_index,
-                                        at,
-                                    )
-                                    .await
-                                    .map_err(ToolError::Failed)?;
-                                pending_copies.extend(copies);
-                                recorded.push(RecordedBotMessage {
-                                    text: msg.text.clone(),
-                                    attachments,
-                                    choices: choice.clone(),
-                                });
-                            }
-                            let writer = captured
-                                .store
-                                .data_writer()
-                                .map_err(|e| ToolError::Failed(e.to_string()))?;
-                            captured
-                                .bot
-                                .append(
-                                    writer,
-                                    captured.durable.artifacts(),
-                                    pending_copies,
-                                    &context.execution.session_id,
-                                    &context.execution.turn_id,
-                                    proactive,
-                                    &message_id,
-                                    &fingerprint,
-                                    recorded,
-                                    at as i64,
-                                    publication,
-                                )
-                                .await?
-                        };
-                        let (count, duplicate) = match appended {
-                            Appended::Recorded(count) => (count, false),
-                            Appended::Duplicate(count) => (count, true),
-                        };
-                        if let Some(decision) = discovery {
-                            captured.record_discovery_decision(&context, &decision.record, &decision.reason, Some(&message_id)).await
-                                .map_err(|error| ToolError::OutcomeUnknown(format!("SendUser was recorded; discovery decision acknowledgement failed: {error}")))?;
-                        }
-                        let text = if duplicate {
-                            format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again.")
-                        } else {
-                            format!("Sent {count} message(s) to the user.")
-                        };
-                        Ok(ToolSuccess::projected(
-                            ToolOutput::Json(serde_json::json!({
-                                "messageId": message_id,
-                                "count": count,
-                                "duplicate": duplicate,
-                            })),
-                            DurableToolProjection::Text { text },
-                        ))
-                    });
-                    drop(runs);
-                    job.await
-                        .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+                    let published = owner
+                        .publish_bot_reply(context, prepared, SEND_USER)
+                        .await?;
+                    let text = if published.duplicate {
+                        format!(
+                            "Already sent: {} message(s) with messageId {}. Nothing was sent again.",
+                            published.count, published.message_id
+                        )
+                    } else {
+                        format!("Sent {} message(s) to the user.", published.count)
+                    };
+                    Ok(ToolSuccess::projected(
+                        ToolOutput::Json(serde_json::json!({
+                            "messageId": published.message_id,
+                            "count": published.count,
+                            "duplicate": published.duplicate,
+                        })),
+                        DurableToolProjection::Text { text },
+                    ))
                 })
             })
             .presented("maka.agent.Builtin@1/SendUser".into()))
@@ -1407,6 +1489,144 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
+    async fn publish_bot_reply(
+        self: &Arc<Self>,
+        context: ToolCallContext,
+        reply: PreparedBotReply,
+        tool: &'static str,
+    ) -> Result<PublishedBotReply, ToolError> {
+        let runs = self.runs.lock().await;
+        if runs.closing {
+            return Err(ToolError::Failed(format!("{tool} unavailable")));
+        }
+        let captured = self.clone();
+        let job = self.workers.spawn(async move {
+            let PreparedBotReply {
+                message_id,
+                messages: raw_messages,
+                normalized_choices,
+                discovery,
+                fingerprint,
+            } = reply;
+            captured
+                .check_bot_invocation(&context)
+                .await
+                .map_err(ToolError::Failed)?;
+            let publication = if let Some(decision) = &discovery {
+                if captured
+                    .bot
+                    .has_message(&context.execution.session_id, &message_id)
+                    .await
+                    .map_err(ToolError::Failed)?
+                {
+                    captured
+                        .bot
+                        .published_discovery(&context.execution.session_id, &message_id)
+                        .await
+                        .map_err(ToolError::Failed)?
+                } else {
+                    Some(
+                        captured
+                            .validate_discovery_decision(
+                                &context,
+                                &decision.record,
+                                &decision.reason,
+                            )
+                            .await?,
+                    )
+                }
+            } else {
+                None
+            };
+            let proactive = context.execution.is_automation()
+                || captured
+                    .is_proactive_bot_run(context.execution.run_id)
+                    .await
+                    .map_err(ToolError::Failed)?;
+            let appended = if let Some(count) = captured
+                .bot
+                .existing_call(&context.execution.session_id, &message_id, &fingerprint)
+                .await?
+            {
+                Appended::Duplicate(count)
+            } else {
+                let at = now();
+                let call_digest = call_key(&context.execution.session_id, &message_id);
+                let mut recorded = Vec::with_capacity(raw_messages.len());
+                let mut pending_copies = Vec::new();
+                for (msg_index, (msg, choice)) in raw_messages
+                    .iter()
+                    .zip(normalized_choices.iter())
+                    .enumerate()
+                {
+                    let (attachments, copies) = captured
+                        .prepare_bot_outbox_attachments(
+                            &context.execution.session_id,
+                            &msg.attachments,
+                            &call_digest,
+                            msg_index,
+                            at,
+                        )
+                        .await
+                        .map_err(ToolError::Failed)?;
+                    pending_copies.extend(copies);
+                    recorded.push(RecordedBotMessage {
+                        text: msg.text.clone(),
+                        attachments,
+                        choices: choice.clone(),
+                    });
+                }
+                let writer = captured
+                    .store
+                    .data_writer()
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
+                captured
+                    .bot
+                    .append(
+                        writer,
+                        captured.durable.artifacts(),
+                        pending_copies,
+                        &context.execution.session_id,
+                        &context.execution.turn_id,
+                        proactive,
+                        &message_id,
+                        &fingerprint,
+                        recorded,
+                        at as i64,
+                        publication,
+                    )
+                    .await?
+            };
+            let (count, duplicate) = match appended {
+                Appended::Recorded(count) => (count, false),
+                Appended::Duplicate(count) => (count, true),
+            };
+            if let Some(decision) = discovery {
+                captured
+                    .record_discovery_decision(
+                        &context,
+                        &decision.record,
+                        &decision.reason,
+                        Some(&message_id),
+                    )
+                    .await
+                    .map_err(|error| {
+                        ToolError::OutcomeUnknown(format!(
+                            "{tool} was recorded; discovery decision acknowledgement failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(PublishedBotReply {
+                message_id,
+                count,
+                duplicate,
+            })
+        });
+        drop(runs);
+        job.await
+            .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+    }
+
     pub(super) async fn is_proactive_bot_run(
         &self,
         run: maka_agent_facts::durable::RunId,
@@ -1548,6 +1768,10 @@ impl Owner {
         {
             return Err("bot_unavailable".into());
         }
+        if execution.is_automation() {
+            self.tool_store(context)?;
+            return Ok(());
+        }
         let view = self
             .durable
             .frontier(execution.run_id)
@@ -1627,6 +1851,7 @@ impl Owner {
             },
         ];
         let create = Create {
+            layout: None,
             host_capabilities: Default::default(),
             incognito: false,
             kind: SessionKind::Agent,
@@ -1712,7 +1937,7 @@ impl Owner {
     /// Whether a non-Bot session carries inherited Bot history (`SendUser` / `sleep`):
     /// either it is a restored former Bot itself, or any ancestor along its bounded
     /// lineage chain (fork-of-fork / revision) is or was a Bot.
-    async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
+    pub(super) async fn inherits_bot_history(&self, session: &str) -> Result<bool, String> {
         const MAX_LINEAGE_HOPS: usize = 32;
         if self.has_bot_history(session).await? {
             return Ok(true);
@@ -1750,46 +1975,6 @@ impl Owner {
         Ok(false)
     }
 
-    /// Append the Bot's standing instructions to the behavior frozen for a message
-    /// admitted to the Bot Session, or clarify direct-reply behavior for sessions
-    /// that inherited Bot history (`SendUser` / `sleep`), including restored former
-    /// Bots and nested forks.
-    pub(super) async fn bot_behavior(
-        &self,
-        session: &str,
-        behavior: Option<maka_agent_facts::execution::SystemPrompt>,
-        snapshot: &RuntimePolicySnapshot,
-        language: Language,
-        held: Option<&[String]>,
-        modalities: Option<maka_agent_facts::configuration::InputModalities>,
-    ) -> Result<Option<maka_agent_facts::execution::SystemPrompt>, String> {
-        if !self.settings.bot {
-            return Ok(behavior);
-        }
-        let text = if self.bot.is(session) {
-            // The instructions name only what the Session really holds.
-            bot_prompt(language, held.unwrap_or_default(), modalities)
-        } else if self.inherits_bot_history(session).await? {
-            "Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.".to_owned()
-        } else {
-            return Ok(behavior);
-        };
-        Ok(Some(match behavior {
-            Some(mut prompt) => {
-                prompt.text = format!("{}\n\n{text}", prompt.text);
-                prompt
-            }
-            None => {
-                let mut source = self.revision.clone();
-                source.kind = maka_agent_facts::composition::SourceKind::PromptSection;
-                maka_agent_facts::execution::SystemPrompt {
-                    text,
-                    policy_revision: snapshot.revision,
-                    sources: vec![source],
-                }
-            }
-        }))
-    }
     pub fn bot_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.bot.changed.subscribe()
     }
@@ -1815,6 +2000,8 @@ impl Owner {
         self.bot_outbox(&BotOutboxRead {
             session_id: Some(input.session_id),
             after: 0,
+            before: None,
+            tail: false,
             limit: 0,
         })
         .await
@@ -1828,6 +2015,27 @@ impl Owner {
     }
     pub(crate) async fn has_bot_history(&self, session: &str) -> Result<bool, String> {
         self.bot.is_or_was(session).await
+    }
+    /// Returns `Some(send_user_turns)` when `session` reads as Bot Chat (active Bot or
+    /// archived former Bot), or `None` for ordinary sessions and restored former Bots.
+    pub(crate) async fn bot_chat_send_user_turns(
+        &self,
+        session: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Option<Arc<[String]>>, String> {
+        self.bot.load().await.map_err(|error| error.to_string())?;
+        if !self.bot.is(session) {
+            if !self.bot.is_or_was(session).await? {
+                return Ok(None);
+            }
+            if !self.session(session).await?.archived {
+                return Ok(None);
+            }
+        }
+        let labels = self.bot.landmark_labels(session, stop).await?;
+        let mut turns: Vec<String> = labels.into_keys().collect();
+        turns.sort();
+        Ok(Some(turns.into()))
     }
 
     /// Sanitized `SendUser` previews (<= 96 bytes) keyed by `turn_id` for sessions that
@@ -1853,6 +2061,11 @@ impl Owner {
     }
 
     pub async fn bot_outbox(&self, input: &BotOutboxRead) -> Result<BotOutbox, String> {
+        if (input.after > 0 && (input.before.is_some() || input.tail))
+            || (input.tail && input.before.is_some())
+        {
+            return Err("botOutbox accepts only one of after, before, or tail".into());
+        }
         self.bot.load().await.map_err(|error| error.to_string())?;
         let session_id = self.bot.session();
         let target = input.session_id.clone().or_else(|| session_id.clone());
@@ -1860,18 +2073,30 @@ impl Owner {
             Some(session) => self.bot.is_or_was(session).await?,
             None => false,
         };
-        let (head, messages, more) = match target.as_ref().filter(|_| is_bot) {
-            Some(session) => self
-                .bot
-                .page(session, input.after, (input.limit as usize).min(PAGE))
-                .await
-                .map_err(|error| error.to_string())?,
-            None => (Head::default(), vec![], false),
+        let limit = (input.limit as usize).min(PAGE);
+        let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_bot) {
+            Some(session) if input.tail || input.before.is_some() => {
+                let (head, messages, next_before) = self
+                    .bot
+                    .page_before(session, input.before, limit)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                (head, messages, None, next_before)
+            }
+            Some(session) => {
+                let (head, messages, more) = self
+                    .bot
+                    .page(session, input.after, limit)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let next_after = more
+                    .then(|| messages.last().map(|message| message.sequence))
+                    .flatten();
+                (head, messages, next_after, None)
+            }
+            None => (Head::default(), vec![], None, None),
         };
         let through = head.through;
-        let next_after = more
-            .then(|| messages.last().map(|message| message.sequence))
-            .flatten();
         let (read_through, preview) = match target.as_ref().filter(|_| is_bot) {
             Some(session) => {
                 let read = self
@@ -1928,6 +2153,7 @@ impl Owner {
             open_choices,
             messages,
             next_after,
+            next_before,
         })
     }
 }
@@ -2044,9 +2270,33 @@ fn bot_modality_fact(
     }
 }
 
-/// The Bot's standing instructions: identity, runtime visibility/turn boundary,
-/// execution boundary, and (only when missing native inputs) a single modality fact.
-/// Per-tool contracts live in each tool's own description (Single Source of Truth).
+pub(super) fn ordinary_prompt(
+    language: Language,
+    settings: &Configuration,
+    allowed_tools: Option<&[String]>,
+    inherited_bot_history: bool,
+) -> String {
+    use maka_agent_facts::i18n::assistant;
+
+    let mut text = String::new();
+    if settings.assistant.is_some() {
+        text.push_str(assistant::main_prompt(language));
+        if settings.scheduled_tasks
+            && allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "ScheduledTask"))
+        {
+            text.push('\n');
+            text.push_str(assistant::scheduled_task(language));
+        }
+    }
+    if inherited_bot_history {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("Earlier turns in this conversation came from a Bot session that used SendUser and sleep. This session is an ordinary conversation: reply directly to the user in plain text and do not call SendUser or sleep.");
+    }
+    text
+}
+
 pub(super) fn bot_prompt(
     language: Language,
     held: &[String],
@@ -2055,26 +2305,41 @@ pub(super) fn bot_prompt(
     use maka_agent_facts::i18n::bot as bot_i18n;
 
     let has = |name: &str| held.iter().any(|held| held == name);
-    let can_delegate = has("SessionCreate") && has("SessionSend");
-
-    let mut paragraphs = vec![
-        bot_i18n::prompt_identity(language).to_owned(),
-        bot_i18n::prompt_runtime(language).to_owned(),
-        if can_delegate {
-            bot_i18n::prompt_delegation(language)
-        } else {
-            bot_i18n::prompt_no_delegation(language)
-        }
-        .to_owned(),
-    ];
-    if has("SessionSend") {
-        paragraphs.push(bot_i18n::room_reply(language).to_owned());
-    }
+    let can_send = has("SessionSend");
+    let room = if can_send {
+        bot_i18n::room_reply(language)
+    } else {
+        ""
+    };
+    let mut text = bot_i18n::prompt_identity(language).to_owned();
+    text.push_str("\n\n");
+    text.push_str(&bot_i18n::prompt_runtime(language, room));
+    text.push('\n');
+    text.push_str(if can_send && has("SessionCreate") {
+        bot_i18n::prompt_delegation(language)
+    } else {
+        bot_i18n::prompt_no_delegation(language)
+    });
     if let Some(fact) = bot_modality_fact(language, modalities) {
-        paragraphs.push(fact);
+        text.push('\n');
+        text.push_str(&fact);
     }
 
-    paragraphs.join("\n\n")
+    let notes = ["NoteSearch", "NoteRead", "NotePatch"].into_iter().all(has);
+    if notes {
+        let recall = if has("Recall") {
+            bot_i18n::prompt_recall(language)
+        } else {
+            ""
+        };
+        text.push_str("\n\n");
+        text.push_str(&bot_i18n::prompt_notes(language, recall));
+    }
+    if has("ScheduledTask") {
+        text.push_str(if notes { "\n" } else { "\n\n" });
+        text.push_str(bot_i18n::prompt_scheduled_task(language));
+    }
+    text
 }
 
 fn send_user_fingerprint(
@@ -2118,128 +2383,204 @@ fn storage(error: StoreError) -> ToolError {
 }
 
 #[cfg(test)]
+pub(super) fn prompt_settings() -> Configuration {
+    serde_json::from_value(serde_json::json!({
+        "assistant": {},
+        "scheduledTasks": true,
+        "permissions": {"access": "read_only", "requestPermissions": false},
+        "tools": []
+    }))
+    .unwrap()
+}
+
+#[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
     #[test]
-    fn bot_prompt_stays_minimal_localized_and_switches_on_delegation_and_modalities() {
-        use maka_agent_facts::configuration::InputModalities;
-
-        let delegating = held(&[
-            SEND_USER,
-            DISMISS_CHOICE,
-            SLEEP,
-            "Read",
-            "VideoView",
-            "ModelList",
+    fn bot_prompt_matches_held_tools_in_every_language() {
+        let settings = prompt_settings();
+        let full = held(&[
             "SessionCreate",
             "SessionSend",
+            "NoteSearch",
+            "NoteRead",
+            "NotePatch",
+            "Recall",
             "ScheduledTask",
+            "ModelList",
+            "VideoView",
+            DISMISS_CHOICE,
             "DiscoveryMemory",
             settings_tools::GET,
-            settings_tools::UPDATE,
             super::super::quick_tools_tools::GET,
-            super::super::quick_tools_tools::UPDATE,
         ]);
-        let all_modalities = InputModalities {
+        for language in Language::all() {
+            let prompt = bot_prompt(language, &full, None);
+            let minimal = bot_prompt(language, &[], None);
+            for name in ["Baka", "Maka", SEND_USER, SLEEP, "reply"] {
+                assert!(
+                    prompt.contains(name) && minimal.contains(name),
+                    "{language:?}: {name}"
+                );
+            }
+            for name in [
+                "SessionSend",
+                "NoteSearch",
+                "NoteRead",
+                "NotePatch",
+                "Recall",
+                "ScheduledTask",
+                "Shell",
+            ] {
+                assert_eq!(prompt.matches(name).count(), 1, "{prompt}");
+                assert!(!minimal.contains(name), "{minimal}");
+            }
+            for name in [
+                "ModelList",
+                "VideoView",
+                "DismissChoice",
+                "SettingsGet",
+                "QuickToolsSettingsGet",
+                "DiscoveryMemory",
+                "Settings → Channels",
+            ] {
+                assert!(!prompt.contains(name), "{prompt}");
+            }
+            let ordinary = ordinary_prompt(language, &settings, None, false);
+            assert_eq!(
+                ordinary_prompt(language, &settings, Some(&full), false),
+                ordinary
+            );
+            let restricted = ordinary_prompt(language, &settings, Some(&held(&["Read"])), false);
+            let (base, task) = ordinary.rsplit_once('\n').unwrap();
+            assert_eq!(restricted, base);
+            assert!(base.contains("Maka") && !base.contains("ScheduledTask"));
+            assert!(task.contains("ScheduledTask"));
+            for name in [
+                "Baka",
+                "SendUser",
+                "github.com",
+                "maka://",
+                "tool_search",
+                "ALL_TOOLS",
+                "token",
+            ] {
+                assert!(!ordinary.contains(name), "{ordinary}");
+            }
+        }
+    }
+
+    #[test]
+    fn room_replies_and_delegation_require_different_grants() {
+        let create = bot_prompt(Language::ZH_CN, &held(&["SessionCreate"]), None);
+        assert!(create.contains("其余输出都是内部过程。当前无事可做时"));
+        assert!(!create.contains("SessionSend"));
+        let send = bot_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
+        assert!(
+            send.contains(
+                "；房间里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
+            )
+        );
+        for prompt in [create, send] {
+            assert!(prompt.contains("当前也无法委派"));
+            assert!(!prompt.contains("worker"));
+        }
+        let both = bot_prompt(
+            Language::ZH_CN,
+            &held(&["SessionCreate", "SessionSend"]),
+            None,
+        );
+        assert!(both.contains("委派给 worker 会话并行推进"));
+        assert!(!both.contains("当前也无法委派"));
+    }
+
+    #[test]
+    fn notes_need_the_full_tool_set_and_recall_is_optional() {
+        let mut tools = held(&["NoteSearch", "NoteRead", "NotePatch"]);
+        let notes = bot_prompt(Language::ZH_CN, &tools, None);
+        assert!(notes.contains("先查笔记；"));
+        assert!(!notes.contains("Recall"));
+        assert!(!notes.contains("ScheduledTask"));
+        tools.extend(held(&["Recall", "ScheduledTask"]));
+        let full = bot_prompt(Language::ZH_CN, &tools, None);
+        assert!(full.contains("先查笔记（需要翻历史对话原话再用 Recall）；"));
+        assert!(full.contains("制造噪音。\n需要定时提醒"));
+        for index in 0..3 {
+            let mut partial = tools.clone();
+            partial.remove(index);
+            let prompt = bot_prompt(Language::ZH_CN, &partial, None);
+            assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
+            assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
+        }
+    }
+
+    #[test]
+    fn modality_limits_follow_delegation_before_notes() {
+        use maka_agent_facts::configuration::InputModalities;
+
+        let tools = held(&[
+            "SessionCreate",
+            "SessionSend",
+            "NoteSearch",
+            "NoteRead",
+            "NotePatch",
+        ]);
+        let all = InputModalities {
             image: true,
             audio: true,
             video: true,
             pdf: true,
         };
-        let image_only = InputModalities {
-            image: true,
-            audio: false,
-            video: false,
-            pdf: false,
-        };
-        let text_only = InputModalities {
+        let text = InputModalities {
             image: false,
             audio: false,
             video: false,
             pdf: false,
         };
+        let image = InputModalities {
+            image: true,
+            ..text
+        };
+        let full = bot_prompt(Language::ZH_CN, &tools, Some(all));
+        assert!(full.starts_with("你是 Baka，生活在 Maka 中的常驻个人 Agent。"));
+        assert!(full.contains("不授予这些能力）。\n\n个人笔记"));
+        assert!(!full.contains("当前模型"));
+        let partial = bot_prompt(Language::ZH_CN, &tools, Some(image));
+        assert!(partial.contains(
+            "不授予这些能力）。\n当前模型原生支持图片，不支持音频、视频、PDF。\n\n个人笔记"
+        ));
+        let text_only = bot_prompt(Language::EN, &[], Some(text));
+        assert!(text_only.contains("cannot delegate"));
+        assert!(text_only.contains("Your current model accepts text only"));
+    }
 
-        let en_full = bot_prompt(Language::EN, &delegating, Some(all_modalities));
-        assert!(
-            en_full.starts_with(
-                "You are the user's persistent personal Agent in Maka. Here, you can have a soul of your own."
-            ),
-            "{en_full}"
-        );
-        assert!(en_full.contains("SendUser"), "{en_full}");
-        assert!(en_full.contains("sleep"), "{en_full}");
-        assert!(en_full.contains("delegate hands-on work"), "{en_full}");
-        for forbidden in [
-            "ModelList",
-            "VideoView",
-            "DismissChoice",
-            "SettingsGet",
-            "QuickToolsSettingsGet",
-            "DiscoveryMemory",
-            "ScheduledTask",
-            "Settings → Channels",
-            "natively accepts",
-        ] {
-            assert!(
-                !en_full.contains(forbidden),
-                "bot_prompt must not duplicate per-tool instructions ({forbidden}): {en_full}"
-            );
-        }
-
-        let en_no_del = bot_prompt(Language::EN, &held(&["ScheduledTask"]), None);
-        assert!(en_no_del.contains("cannot delegate"), "{en_no_del}");
-        assert!(!en_no_del.contains("worker sessions"), "{en_no_del}");
-
-        let en_partial = bot_prompt(Language::EN, &delegating, Some(image_only));
-        assert!(
-            en_partial
-                .contains("Your current model natively accepts images, not audio, video, PDF."),
-            "{en_partial}"
-        );
-        assert!(!en_partial.contains("VideoView"), "{en_partial}");
-        assert!(!en_partial.contains("ModelList"), "{en_partial}");
-
-        let en_text_only = bot_prompt(Language::EN, &delegating, Some(text_only));
-        assert!(
-            en_text_only.contains("Your current model accepts text only"),
-            "{en_text_only}"
-        );
-
-        let zh_partial = bot_prompt(Language::ZH_CN, &delegating, Some(image_only));
-        assert!(
-            zh_partial
-                .starts_with("你是用户在 Maka 里的常驻个人 Agent。在这里，你可以有自己的灵魂。"),
-            "{zh_partial}"
-        );
-        assert!(
-            zh_partial.contains("当前模型原生支持图片，不支持音频、视频、PDF。"),
-            "{zh_partial}"
-        );
-        assert!(
-            !zh_partial.contains("Your current model")
-                && !zh_partial.contains("User action queue")
-                && !zh_partial.contains("Worker completion notices"),
-            "zh-CN prompt must not contain hardcoded English patches: {zh_partial}"
-        );
-
-        let zh_no_del = bot_prompt(Language::ZH_CN, &[], None);
-        assert!(zh_no_del.contains("当前也无法委派"), "{zh_no_del}");
-
-        let ordinary = maka_assistant::prompt::compose(
-            maka_agent_ports::preferences::Snapshot {
-                revision: 0,
-                personalization: Default::default(),
-                workspace_instructions: false,
-            },
-            Language::EN,
-            "",
-        );
-        assert!(!ordinary.text.contains("SendUser"), "{}", ordinary.text);
+    #[test]
+    fn ordinary_forks_clarify_direct_replies_without_becoming_baka() {
+        let mut settings = prompt_settings();
+        let ordinary = ordinary_prompt(Language::ZH_CN, &settings, None, false);
+        assert!(ordinary.starts_with("你是 Maka，一个 AI Agent。\n在多步骤任务中"));
+        assert_eq!(ordinary.lines().count(), 3);
+        let fork = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(fork.starts_with(&ordinary));
+        assert!(!fork.contains("Baka"));
+        settings.scheduled_tasks = false;
+        let managed = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(managed.starts_with("你是 Maka"));
+        assert!(!managed.contains("ScheduledTask"));
+        settings.assistant = None;
+        let clarification = ordinary_prompt(Language::ZH_CN, &settings, None, true);
+        assert!(clarification.contains(
+            "reply directly to the user in plain text and do not call SendUser or sleep"
+        ));
+        assert!(fork.ends_with(&clarification));
+        assert!(managed.ends_with(&clarification));
+        assert!(ordinary_prompt(Language::ZH_CN, &settings, None, false).is_empty());
     }
 
     #[test]
@@ -2902,6 +3243,54 @@ mod prompt_tests {
             .collect();
         assert_eq!(active_turns, vec!["t-human", "t-async"]);
         assert_eq!(active_items[1]["label"], "Async report ready");
+
+        // End-to-end RPC check: active Bot Chat history folds activity rows instead of downgrading to Conversation.
+        let bot_chat_page = query(
+            "history",
+            json!({
+                "sessionId": bot_a,
+                "through": through,
+                "position": { "kind": "tail" },
+                "view": "chat",
+                "includeThinking": true
+            }),
+        )
+        .await;
+        let bot_chat_chunks = bot_chat_page["chunks"].as_array().expect("chat chunks");
+        let async_chunk = bot_chat_chunks
+            .iter()
+            .find(|c| c["turnId"].as_str() == Some("t-async"))
+            .expect("folded t-async chunk");
+        assert_eq!(
+            async_chunk["work"]["reportedWorker"].as_str(),
+            Some("s_worker")
+        );
+
+        // End-to-end RPC check: botOutbox tail paging returns latest messages and rejects conflicting cursors.
+        let tail_outbox = query("botOutbox", json!({ "sessionId": bot_a, "tail": true })).await;
+        assert_eq!(tail_outbox["messages"][0]["sequence"], 1);
+        assert!(tail_outbox.get("nextBefore").is_none());
+        let conflict = services
+            .request(
+                Identity::Remote {
+                    request_id: Uuid::new_v4(),
+                },
+                CancellationToken::new(),
+            )
+            .expect("request")
+            .call(
+                "agent",
+                0,
+                "botOutbox".to_string(),
+                json!({ "sessionId": bot_a, "after": 1, "tail": true }),
+                Attachments::new(),
+            )
+            .expect("conflict call")
+            .await;
+        assert!(
+            conflict.is_err(),
+            "conflicting after + tail must be rejected"
+        );
 
         // 2. Archive Bot A and open replacement Bot B.
         let read_a = query("sessionRead", json!({ "sessionId": bot_a })).await;
@@ -3570,6 +3959,43 @@ mod prompt_tests {
         );
     }
 
+    #[test]
+    fn sleep_reply_validates_like_send_user_and_keeps_the_same_fingerprint() {
+        let text = |value: &str| SendUserMessage {
+            text: value.into(),
+            attachments: Vec::new(),
+            choices: None,
+        };
+        let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
+            .expect("valid sleep reply");
+        assert_eq!(prepared.message_id, "result-1");
+        assert_eq!(
+            prepared.fingerprint,
+            send_user_fingerprint(&[text("Hello")], &[None], &None).expect("SendUser fp")
+        );
+        assert!(prepare_bot_reply("  ".into(), vec![text("Hello")], None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), Vec::new(), None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), vec![text("  ")], None, false).is_err());
+        let discovery = Some(DiscoveryDecision {
+            record: "record-1".into(),
+            reason: "test".into(),
+        });
+        assert!(
+            prepare_bot_reply("result-1".into(), vec![text("Hello")], discovery, true).is_err()
+        );
+        let input: SleepInput = serde_json::from_value(serde_json::json!({
+            "reply": {"messageId": "final", "messages": [{"text": "Hello."}]}
+        }))
+        .expect("sleep reply input");
+        assert!(input.reply.is_some() && input.discovery.is_none());
+        assert!(
+            serde_json::from_value::<SleepInput>(serde_json::json!({
+                "reply": {"messageId": "final", "messages": [{"text": "Hello."}], "extra": true}
+            }))
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn bot_and_settings_tool_descriptions_own_their_contracts() {
         let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
@@ -3592,6 +4018,26 @@ mod prompt_tests {
             dismiss.definition.description.contains("SendUser"),
             "{}",
             dismiss.definition.description
+        );
+        let sleep = defs
+            .iter()
+            .find(|t| t.definition.name == SLEEP)
+            .expect("sleep registered");
+        assert!(
+            sleep.definition.description.contains("`reply`"),
+            "{}",
+            sleep.definition.description
+        );
+        assert_eq!(sleep.nesting, ToolNesting::DirectOnly);
+        assert_eq!(sleep.semantics, ToolSemantics::FinishTurn);
+        assert!(
+            sleep.definition.input_schema["properties"]["reply"].is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messageId"]
+                    .is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messages"]
+                    .is_object(),
+            "{}",
+            sleep.definition.input_schema
         );
 
         let settings_defs = settings_tools::declarations();
@@ -3826,5 +4272,138 @@ mod prompt_tests {
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].sequence, 2);
         assert_eq!(open[0].choices.prompt, "Cut over to 10.0.0.9");
+    }
+
+    #[tokio::test]
+    async fn bot_outbox_tail_and_before_paging_and_after_compat() {
+        let (_dir, root, bot) = temp_bot_store("bot-tail-paging-").await;
+        let writer = root.data_writer().unwrap();
+        let storage = bot.storage.clone();
+        let session = "s_outbox_tail";
+
+        let mut mutations = Vec::with_capacity(251);
+        for seq in 1..=250u64 {
+            let msg = BotMessage {
+                sequence: seq,
+                message_id: format!("m-{seq}"),
+                index: 0,
+                text: format!("Reply #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at: 10_000 + seq as i64,
+                turn_id: Some(format!("turn-{seq}")),
+                discovery: None,
+            };
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 250,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let (head1, page1, next_before1) = bot.page_before(session, None, 100).await.unwrap();
+        assert_eq!(head1.through, 250);
+        assert_eq!(page1.len(), 100);
+        assert_eq!(page1.first().unwrap().sequence, 151);
+        assert_eq!(page1.last().unwrap().sequence, 250);
+        assert_eq!(next_before1, Some(151));
+
+        let (_, page2, next_before2) = bot.page_before(session, next_before1, 100).await.unwrap();
+        assert_eq!(page2.len(), 100);
+        assert_eq!(page2.first().unwrap().sequence, 51);
+        assert_eq!(page2.last().unwrap().sequence, 150);
+        assert_eq!(next_before2, Some(51));
+
+        let (_, page3, next_before3) = bot.page_before(session, next_before2, 100).await.unwrap();
+        assert_eq!(page3.len(), 50);
+        assert_eq!(page3.first().unwrap().sequence, 1);
+        assert_eq!(page3.last().unwrap().sequence, 50);
+        assert_eq!(next_before3, None);
+
+        let (_, empty0, nb0) = bot.page_before(session, Some(0), 100).await.unwrap();
+        assert!(empty0.is_empty());
+        assert_eq!(nb0, None);
+        let (_, empty1, nb1) = bot.page_before(session, Some(1), 100).await.unwrap();
+        assert!(empty1.is_empty());
+        assert_eq!(nb1, None);
+
+        // Legacy forward paging stays identical.
+        let (_, fwd1, more1) = bot.page(session, 0, 100).await.unwrap();
+        assert_eq!(fwd1.first().unwrap().sequence, 1);
+        assert_eq!(fwd1.last().unwrap().sequence, 100);
+        assert!(more1);
+        let (_, fwd2, more2) = bot.page(session, 100, 100).await.unwrap();
+        assert_eq!(fwd2.first().unwrap().sequence, 101);
+        assert_eq!(fwd2.last().unwrap().sequence, 200);
+        assert!(more2);
+        let (_, fwd3, more3) = bot.page(session, 200, 100).await.unwrap();
+        assert_eq!(fwd3.first().unwrap().sequence, 201);
+        assert_eq!(fwd3.last().unwrap().sequence, 250);
+        assert!(!more3);
+
+        // Sparse sequence gaps are walked back cleanly without dropping messages.
+        let sparse = "s_outbox_sparse";
+        let mut sparse_mutations = Vec::new();
+        for seq in [1u64, 50, 200] {
+            let msg = BotMessage {
+                sequence: seq,
+                message_id: format!("sm-{seq}"),
+                index: 0,
+                text: format!("Sparse #{seq}"),
+                attachments: Vec::new(),
+                choices: None,
+                at: 20_000 + seq as i64,
+                turn_id: Some(format!("st-{seq}")),
+                discovery: None,
+            };
+            sparse_mutations.push(Mutation {
+                key: message_key(sparse, seq),
+                expected_revision: None,
+                data: Data::Present(serde_json::to_value(msg).unwrap()),
+            });
+        }
+        sparse_mutations.push(Mutation {
+            key: head_key(sparse),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 200,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        writer
+            .write(
+                storage
+                    .prepare_statement(sparse_mutations, &writer)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (_, sp1, sp_nb1) = bot.page_before(sparse, None, 2).await.unwrap();
+        assert_eq!(
+            sp1.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![50, 200]
+        );
+        assert_eq!(sp_nb1, Some(50));
+        let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
+        assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(sp_nb2, None);
     }
 }

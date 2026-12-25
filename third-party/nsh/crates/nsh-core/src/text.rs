@@ -13,8 +13,8 @@ use crate::{
     ops::{EventMask, NodeId},
     style::{
         Color, DecorationStyle, EllipsizeMode, FontFamily, FontFeatureSettings, FontSmoothing,
-        FontVariant, TextAlign, TextDecoration, TextShadow, TextStyle, TextTransform,
-        VerticalAlign,
+        FontVariant, FontVariationSettings, TextAlign, TextDecoration, TextShadow, TextStyle,
+        TextTransform, VerticalAlign,
     },
 };
 
@@ -58,6 +58,8 @@ pub struct ResolvedTextStyle {
     pub font_variant: FontVariant,
     /// Explicit OpenType features, overriding variant tags.
     pub font_feature_settings: FontFeatureSettings,
+    /// The variable font axes set (`fontVariationSettings`), `wght` over `fontWeight`.
+    pub font_variation_settings: FontVariationSettings,
     /// How glyph edges are smoothed. `None` leaves the rendering context's default in place.
     pub font_smoothing: Option<FontSmoothing>,
     /// The background of the nested text this run is in (drawing only).
@@ -215,6 +217,7 @@ impl Default for ResolvedTextStyle {
             transform: TextTransform::None,
             font_variant: FontVariant(0),
             font_feature_settings: FontFeatureSettings::default(),
+            font_variation_settings: FontVariationSettings::default(),
             font_smoothing: None,
             background: None,
             hidden: false,
@@ -271,6 +274,9 @@ impl ResolvedTextStyle {
             font_feature_settings: style
                 .font_feature_settings
                 .unwrap_or(self.font_feature_settings),
+            font_variation_settings: style
+                .font_variation_settings
+                .unwrap_or(self.font_variation_settings),
             font_smoothing: style.font_smoothing.or(self.font_smoothing),
             background: self.background,
             hidden: self.hidden,
@@ -320,6 +326,7 @@ impl ResolvedTextStyle {
             && self.letter_spacing == other.letter_spacing
             && self.font_variant == other.font_variant
             && self.font_feature_settings == other.font_feature_settings
+            && self.font_variation_settings == other.font_variation_settings
             && self.baseline_shift == other.baseline_shift
     }
 }
@@ -864,6 +871,7 @@ impl AttributedText {
             && a.italic == b.italic
             && a.font_variant == b.font_variant
             && a.font_feature_settings == b.font_feature_settings
+            && a.font_variation_settings == b.font_variation_settings
     }
 
     /// The largest clamped font size across spans (`14 pt` when empty) and
@@ -1528,6 +1536,7 @@ impl AttributedText {
             strut.italic,
             strut.font_variant,
             strut.font_feature_settings,
+            strut.font_variation_settings,
         )
             .hash(&mut h);
         (
@@ -1545,6 +1554,7 @@ impl AttributedText {
                 s.style.italic,
                 s.style.font_variant,
                 s.style.font_feature_settings,
+                s.style.font_variation_settings,
             )
                 .hash(&mut h);
             s.style.font_size.0.to_bits().hash(&mut h);
@@ -1707,7 +1717,7 @@ pub trait TextEngine {
     }
 
     /// Whether the editable input's native text honors explicit OpenType
-    /// feature settings. If not, the core measures its value and field
+    /// features and variable font axes. If not, the core measures its value and field
     /// sample without them, while still allowing them on the placeholder.
     #[doc(hidden)]
     fn supports_input_font_features(&self) -> bool {
@@ -1799,6 +1809,27 @@ pub trait TextEngine {
         let _ = data;
         Err("this text engine does not support custom fonts".to_owned())
     }
+
+    /// Registers a font directly from its file on disk, avoiding an in-memory
+    /// read when the text engine supports file-backed loading.
+    ///
+    /// Engines that support file-backed loading invoke `resolve` to locate the
+    /// font file on disk; byte-only engines inherit the default implementation
+    /// and never call `resolve`.
+    ///
+    /// Returns `Ok(true)` if the font was registered from the resolved path (or
+    /// was already registered), `Ok(false)` if the caller should fall back to
+    /// reading the bytes and calling [`TextEngine::register_font`] (including
+    /// when `resolve` returns `None`), or `Err` if file-backed registration
+    /// failed.
+    #[doc(hidden)]
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        let _ = resolve;
+        Ok(false)
+    }
 }
 
 /// A shared engine, e.g. one the core lays text out with and canvas
@@ -1889,6 +1920,13 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         (**self).register_font(data)
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        (**self).register_font_file(resolve)
     }
 }
 
@@ -3342,6 +3380,24 @@ mod tests {
         assert_ne!(a.layout_hash(), b.layout_hash());
         b = a.clone();
         b.paragraph_strut.as_mut().unwrap().font_feature_settings = FontFeatureSettings::default();
+        assert!(!a.layout_eq(&b));
+        assert_ne!(a.layout_hash(), b.layout_hash());
+    }
+
+    #[test]
+    fn font_axes_are_part_of_text_measurement_identity() {
+        let style = ResolvedTextStyle {
+            font_variation_settings: FontVariationSettings::parse("'wdth' 75, 'GRAD' 150").unwrap(),
+            ..Default::default()
+        };
+        let mut a = AttributedText::default();
+        a.push("123", style);
+        let mut b = a.clone();
+        b.spans[0].style.font_variation_settings =
+            FontVariationSettings::parse("'GRAD' 150.0, 'wdth' 75").unwrap();
+        assert!(a.layout_eq(&b));
+        assert_eq!(a.layout_hash(), b.layout_hash());
+        b.spans[0].style.font_variation_settings = Default::default();
         assert!(!a.layout_eq(&b));
         assert_ne!(a.layout_hash(), b.layout_hash());
     }

@@ -678,7 +678,12 @@ impl Surface {
     }
 
     /// Starts `config`'s app, replacing what ran.
-    pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
+    pub(crate) fn start(self: &Rc<Self>, config: EngineConfig) {
+        let _ = self.try_start(config);
+    }
+
+    /// Starts `config`'s app, replacing what ran, returning any engine startup error.
+    pub(crate) fn try_start(self: &Rc<Self>, mut config: EngineConfig) -> Result<(), String> {
         self.stop();
         *self.access.borrow_mut() = Arc::new(match &config.app {
             nsh_engine::App::Js(bundle) => bundle.policy.access(),
@@ -740,8 +745,13 @@ impl Surface {
                 // Makes the widgets of the first frame while the engine
                 // builds it.
                 crate::view::warm_spares();
+                Ok(())
             }
-            Err(err) => log::error!("cannot start the engine: {err}"),
+            Err(err) => {
+                let message = format!("cannot start the engine: {err}");
+                log::error!("{message}");
+                Err(message)
+            }
         }
     }
 
@@ -992,8 +1002,7 @@ impl Surface {
         self.event(ROOT_ID, EventKind::UrlScheme, url_payload(url.to_owned()));
     }
 
-    /// Shows fatal app errors with `f` (development hosts).
-    #[cfg(feature = "dev")]
+    /// Shows fatal app errors with `f` (development and `<PluginSurface>` hosts).
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -1014,6 +1023,7 @@ impl Surface {
                 self.nav.borrow().refresh_background(self);
             }
             self.control(|c| c.set_environment(environment));
+            crate::native::sync_plugin_environment(self, environment);
             crate::system::environment_applied(self);
         }
     }
@@ -2191,6 +2201,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(2),
+                    MountItem::Frame {
+                        id: 2,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Command {
                         id: 2,
                         command: Command::Focus,
@@ -2218,6 +2232,10 @@ mod tests {
                         before: None,
                     },
                     focusable_props(3),
+                    MountItem::Frame {
+                        id: 3,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
+                    },
                     MountItem::Delete { id: 2 },
                 ],
             });
@@ -2734,6 +2752,10 @@ mod tests {
                     MountItem::ViewProps {
                         id,
                         props: Box::new(props.clone()),
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: gtk_test::frame(0.0, 0.0, 100.0, 40.0),
                     },
                 ],
             };

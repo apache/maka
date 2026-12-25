@@ -2209,6 +2209,58 @@ fn font_feature_settings_are_available_on_mounted_text() {
 }
 
 #[test]
+fn font_variation_settings_inherit_as_a_whole_and_reset() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "[font-variation-settings:'GRAD'_150,'wdth'_75]");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "Selected".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let mounted = |c: &mut Core<_>| {
+        let batch = c.commit().unwrap();
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id: 3, text, .. } => {
+                    Some(text.spans[0].style.font_variation_settings.css())
+                }
+                _ => None,
+            })
+            .expect("the text is mounted again")
+    };
+    assert_eq!(mounted(&mut c), "\"GRAD\" 150, \"wdth\" 75");
+    for (own, css) in [
+        (StyleValue::Str("'wdth' 60"), "\"wdth\" 60"),
+        (StyleValue::Str("normal"), "normal"),
+        (StyleValue::Null, "\"GRAD\" 150, \"wdth\" 75"),
+    ] {
+        c.apply(style_op(3, &[("fontVariationSettings", own)]))
+            .unwrap();
+        assert_eq!(mounted(&mut c), css);
+    }
+}
+
+#[test]
 fn font_smoothing_defaults_to_platform_rendering_and_a_span_can_use_auto() {
     assert_eq!(crate::FontSmoothing::default(), crate::FontSmoothing::Auto);
     // Only `auto` and `antialiased`: CSS's `subpixel-antialiased` draws as
@@ -3216,6 +3268,272 @@ fn attachments_are_laid_out_in_their_texts_width() {
     );
 }
 
+/// A label in an attachment as wide as a share of the paragraph around it
+/// takes its new box each time the paragraph's width changes: the attachment
+/// is laid out again while the texts of the commit make their final layouts,
+/// and the texts that queues are not lost.
+#[test]
+fn a_label_in_an_attachment_follows_the_paragraphs_width() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let raw = |id, text: &str| Op::CreateText {
+        id,
+        text: text.into(),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            class_op(2, "w-80"),
+            raw(3, "ab"),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(4, "w-[50%]"),
+            Op::Create {
+                id: 5,
+                tag: Tag::Text,
+            },
+            raw(6, "label"),
+            insert(5, 6),
+            insert(4, 5),
+            insert(2, 3),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    // The width the label's text is last mounted in, by a commit that leaves
+    // nothing for the next one.
+    let label = |c: &mut Core<FakeEngine>| {
+        let width = c.commit().and_then(|batch| {
+            batch.items.iter().rev().find_map(|i| match i {
+                MountItem::Text { id: 5, content, .. } => Some(content.size.width.0),
+                _ => None,
+            })
+        });
+        assert!(c.commit().is_none(), "nothing is left to lay out");
+        width
+    };
+    let mut widths = vec![label(&mut c)];
+    for class in ["w-60", "w-40", "w-80"] {
+        apply(&mut c, vec![class_op(2, class)]);
+        widths.push(label(&mut c));
+    }
+    // Its own characters change, in the same box.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 6,
+            text: "other".into(),
+        }],
+    );
+    widths.push(label(&mut c));
+    assert_eq!(
+        widths,
+        [160.0, 120.0, 80.0, 160.0, 160.0].map(Some),
+        "half the paragraph's width"
+    );
+}
+
+#[test]
+fn max_width_inline_attachment_constrains_percentage_capped_descendants() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let push_capped = |ops: &mut Vec<Op>,
+                       outer: u32,
+                       mid: u32,
+                       inner: u32,
+                       outer_style: &[(&str, StyleValue)],
+                       mid_width: f32| {
+        ops.extend([
+            Op::Create {
+                id: outer,
+                tag: Tag::View,
+            },
+            style_op(outer, outer_style),
+            Op::Create {
+                id: mid,
+                tag: Tag::View,
+            },
+            style_op(
+                mid,
+                &[
+                    ("width", StyleValue::Number(mid_width)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: inner,
+                tag: Tag::View,
+            },
+            style_op(
+                inner,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("aspectRatio", StyleValue::Number(2.0)),
+                ],
+            ),
+            insert(mid, inner),
+            insert(outer, mid),
+            insert(2, outer),
+        ]);
+    };
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Text,
+        },
+        Op::CreateText {
+            id: 3,
+            text: "x".into(),
+        },
+        insert(2, 3),
+        style_op(2, &[("padding", StyleValue::Number(10.0))]),
+    ];
+    // Wide 100%-capped, narrow 100%-capped (shrink-to-fit), fixed 150px-capped,
+    // and padded 150px-capped (130px content box with 135px child).
+    push_capped(
+        &mut ops,
+        4,
+        5,
+        10,
+        &[("maxWidth", StyleValue::Str("100%"))],
+        1200.0,
+    );
+    push_capped(
+        &mut ops,
+        6,
+        7,
+        11,
+        &[("maxWidth", StyleValue::Str("100%"))],
+        80.0,
+    );
+    push_capped(
+        &mut ops,
+        8,
+        9,
+        12,
+        &[("maxWidth", StyleValue::Number(150.0))],
+        600.0,
+    );
+    push_capped(
+        &mut ops,
+        13,
+        14,
+        15,
+        &[
+            ("maxWidth", StyleValue::Number(150.0)),
+            ("padding", StyleValue::Number(10.0)),
+        ],
+        135.0,
+    );
+    ops.push(insert(ROOT_ID, 2));
+    apply(&mut c, ops);
+
+    let commit_sizes = |c: &mut Core<FakeEngine>| {
+        let batch = c.commit().unwrap();
+        let text = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id: 2, text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("text built");
+        let sizes: Vec<_> = text
+            .attachments
+            .iter()
+            .map(|a| (a.width.0, a.height.0))
+            .collect();
+        (batch, sizes)
+    };
+    let frame_size =
+        |batch: &MountBatch, id| frame_of(batch, id).map(|f| (f.size.width.0, f.size.height.0));
+
+    // 320pt wide, 300pt content width.
+    let (batch, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(300.0, 150.0), (80.0, 40.0), (150.0, 75.0), (150.0, 85.0)]
+    );
+    assert_eq!(frame_size(&batch, 5), Some((300.0, 150.0)));
+    assert_eq!(frame_size(&batch, 7), Some((80.0, 40.0)));
+    assert_eq!(frame_size(&batch, 9), Some((150.0, 75.0)));
+    assert_eq!(frame_size(&batch, 14), Some((130.0, 65.0)));
+
+    // 200pt wide, 180pt content width: re-caps the wide attachment only.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (_, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(180.0, 90.0), (80.0, 40.0), (150.0, 75.0), (150.0, 85.0)]
+    );
+
+    // 120pt wide, 100pt content width: narrows fixed max-width attachments to
+    // the text's content width without hitting a stale synthetic-width cache.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(120.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (batch, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(100.0, 50.0), (80.0, 40.0), (100.0, 50.0), (100.0, 60.0)]
+    );
+    assert_eq!(frame_size(&batch, 9), Some((100.0, 50.0)));
+    assert_eq!(frame_size(&batch, 14), Some((80.0, 40.0)));
+
+    // Widening back restores the 150pt cap and leaves no dirty attachments.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(320.0)),
+                ("padding", StyleValue::Number(10.0)),
+            ],
+        )],
+    );
+    let (batch, sizes) = commit_sizes(&mut c);
+    assert_eq!(
+        sizes,
+        vec![(300.0, 150.0), (80.0, 40.0), (150.0, 75.0), (150.0, 85.0)]
+    );
+    assert_eq!(frame_size(&batch, 9), Some((150.0, 75.0)));
+    assert_eq!(frame_size(&batch, 14), Some((130.0, 65.0)));
+    assert!(
+        c.commit().is_none(),
+        "capped attachments must not stay dirty across idle commits"
+    );
+}
+
 #[test]
 fn revealing_an_inline_attachment_first_lays_out_its_culled_text() {
     for nested in [false, true] {
@@ -3917,5 +4235,97 @@ fn nested_spans_do_not_redefine_the_root_line_height() {
             px(23.0),
             "{first_small}"
         );
+    }
+}
+
+/// A view 2 of `parent` classes holding a text 3 of `text` classes (the
+/// characters "label"), committed.
+fn label_in_a_view(parent: &str, text: &str) -> Core<FakeEngine> {
+    let mut c = Core::new(FakeEngine::default(), size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        class_op(2, parent),
+        Op::Create {
+            id: 3,
+            tag: Tag::Text,
+        },
+        class_op(3, text),
+        Op::CreateText {
+            id: 4,
+            text: "label".into(),
+        },
+        insert(3, 4),
+        insert(2, 3),
+        insert(ROOT_ID, 2),
+    ];
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    c
+}
+
+/// The content box text 3 was mounted in by the next commit, if it was.
+fn label_content(c: &mut Core<FakeEngine>) -> Option<Bounds<Points>> {
+    c.commit()?.items.iter().rev().find_map(|i| match i {
+        MountItem::Text { id: 3, content, .. } => Some(*content),
+        _ => None,
+    })
+}
+
+/// A box of a fixed size keeps its frame when its padding or border
+/// changes, but its text goes elsewhere in it: it is placed again.
+#[test]
+fn text_moves_in_a_box_whose_frame_stays() {
+    for (before, after, content) in [
+        ("w-20", "w-20 px-2", rect(8.0, 0.0, 64.0, 16.0)),
+        ("w-20 px-2", "w-20", rect(0.0, 0.0, 80.0, 16.0)),
+        ("w-20 pl-2", "w-20 pr-2", rect(0.0, 0.0, 72.0, 16.0)),
+        ("w-20", "w-20 border-x-2", rect(2.0, 0.0, 76.0, 16.0)),
+        ("w-20 h-10", "w-20 h-10 py-2", rect(0.0, 8.0, 80.0, 24.0)),
+    ] {
+        let mut c = label_in_a_view("w-40", before);
+        let frame = c.measure(3).unwrap().frame;
+        apply(&mut c, vec![class_op(3, after)]);
+        assert_eq!(label_content(&mut c), Some(content), "{before} to {after}");
+        assert_eq!(c.measure(3).unwrap().frame, frame, "{before} to {after}");
+        assert!(c.commit().is_none(), "{before} to {after}: placed once");
+    }
+    // A share of the width of the view around it, which alone changes.
+    let mut c = label_in_a_view("w-40", "w-20 pl-[10%]");
+    apply(&mut c, vec![class_op(2, "w-60")]);
+    assert_eq!(label_content(&mut c), Some(rect(24.0, 0.0, 56.0, 16.0)));
+}
+
+/// A text laid out again in the content box it has is not even looked at
+/// for its final layout, also when its lines are placed in less than that
+/// box (`align-middle`, `text-pretty`, `text-nowrap`).
+#[test]
+fn text_whose_content_box_stays_is_not_queued() {
+    for class in ["", "align-middle", "text-pretty", "text-nowrap"] {
+        let mut c = label_in_a_view("w-40", &format!("w-20 h-10 px-2 {class}"));
+        let made = |c: &Core<FakeEngine>| {
+            let engine = &c.text_engine;
+            (engine.prepares.get(), engine.layouts.get())
+        };
+        let before = made(&c);
+        // Its frame is looked at again, as after a layout of its box.
+        let key = c.key(3).unwrap();
+        c.nodes[key as usize].emitted = None;
+        c.emit_frames(key);
+        assert!(c.pending_text.is_empty(), "{class}: queued");
+        // Laid out again: a margin that nothing gives way to.
+        apply(
+            &mut c,
+            vec![class_op(3, &format!("w-20 h-10 px-2 mb-1 {class}"))],
+        );
+        assert_eq!(label_content(&mut c), None, "{class}: mounted");
+        assert_eq!(made(&c), before, "{class}: typeset");
     }
 }

@@ -2,7 +2,93 @@
 
 use super::*;
 
+/// The declared widths stay on the view. Use the same CSS border widths
+/// for Taffy and painting, including the Android and Windows painters'
+/// tolerance for a whole pixel expressed as `n / ratio` points.
+fn used_widths(widths: crate::Edges<Points>, ratio: Option<f32>) -> crate::Edges<Points> {
+    let Some(ratio) = ratio else { return widths };
+    widths.map(|w| {
+        if w.0 > 0.0 {
+            Points((w.0 * ratio + 1e-3).floor().max(1.0) / ratio)
+        } else {
+            *w
+        }
+    })
+}
+
+fn layout_border(widths: crate::Edges<Points>) -> taffy::Rect<taffy::LengthPercentage> {
+    let [top, right, bottom, left] = widths
+        .to_array()
+        .map(|w| taffy::LengthPercentage::length(w.0));
+    taffy::Rect {
+        top,
+        right,
+        bottom,
+        left,
+    }
+}
+
 impl<M: TextEngine> Core<M> {
+    /// Terminal borders occupy Cells and are resolved by terminal_layout.
+    pub(super) fn border_ratio(&self) -> Option<f32> {
+        self.layout.grid().is_none().then_some(self.pixel_ratio())
+    }
+
+    pub(super) fn used_borders(&self, widths: crate::Edges<Points>) -> crate::Edges<Points> {
+        used_widths(widths, self.border_ratio())
+    }
+
+    /// Resolve once before sharing a style, never during leaf measurement.
+    pub(super) fn prepare_borders(&self, layout: &mut taffy::Style, view: &ViewStyle) {
+        let widths = view.borders.widths;
+        if widths != crate::Edges::default() {
+            layout.border = layout_border(self.used_borders(widths));
+        }
+    }
+
+    /// Rebuild from the declared widths, not from the last screen's pixels.
+    /// Include unmounted nodes and saved span styles for when they reappear.
+    pub(super) fn resnap_borders(&mut self, old: Option<f32>) {
+        let new = self.border_ratio();
+        if old == new {
+            return;
+        }
+        self.resolved_styles.retain(|_, s| {
+            s.view
+                .as_ref()
+                .is_none_or(|v| v.borders.widths == crate::Edges::default())
+        });
+        let changed: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                let widths = node.view_style.borders.widths;
+                if widths == crate::Edges::default() {
+                    return None;
+                }
+                let used = used_widths(widths, new);
+                (used != used_widths(widths, old)).then_some((key as Key, layout_border(used)))
+            })
+            .collect();
+        for (key, border) in changed {
+            let node = &mut self.nodes[key as usize];
+            if let Some(base) = node
+                .rare
+                .as_deref_mut()
+                .and_then(|r| r.base_layout.as_mut())
+            {
+                base.border = border;
+                self.sync_layout_style(key);
+            } else if let Some(id) = node.layout {
+                let mut style = self.layout.style(id).clone();
+                style.border = border;
+                self.layout.set_style(id, style);
+            }
+            self.mark(key, dirty::VIEW);
+            self.mark_parent_corners(key);
+        }
+    }
+
     /// Where the layout of the node around `layout` is in its layout root
     /// (the sum of the unrounded locations above it), as Taffy's rounding
     /// carries it down: added from the root down, in Taffy's order, so the
@@ -285,7 +371,7 @@ impl<M: TextEngine> Core<M> {
     /// Android); without one ([`crate::NO_NATIVE_HEADER`]) a screen's
     /// `header` slot is placed at its top.
     pub(super) fn native_header(&self) -> bool {
-        self.header_heights != crate::NO_NATIVE_HEADER
+        self.header_heights.get() != crate::NO_NATIVE_HEADER
     }
 
     /// Whether the screen's native header draws a large title: only UIKit
@@ -365,7 +451,7 @@ impl<M: TextEngine> Core<M> {
         if parent == NO_KEY {
             return crate::Edges::default();
         }
-        self.nodes[parent as usize].view_style.borders.widths
+        self.used_borders(self.nodes[parent as usize].view_style.borders.widths)
     }
 
     /// Without a native header: the height of screen `key`'s `header` slot,
@@ -426,9 +512,9 @@ impl<M: TextEngine> Core<M> {
                     measured
                 } else {
                     let bar = if large_title {
-                        self.header_heights.1
+                        self.header_heights().1
                     } else {
-                        self.header_heights.0
+                        self.header_heights().0
                     };
                     bar.0 + self.top_overlap(parent)
                 };
@@ -731,11 +817,10 @@ impl<M: TextEngine> Core<M> {
             };
             *target = Some(child.id);
         }
-        if let Some(style) = self.part_resolved(key, classes::Part::Header) {
-            let background = style.view.background_color;
-            config.background_color = (background.0 & 0xff != 0).then_some(background);
-            config.title_color = style.text.color;
-            config.tint_color = style.view.tint_color;
+        if let Some(colors) = self.header_colors(key) {
+            config.background_color = colors.background;
+            config.title_color = colors.title;
+            config.tint_color = colors.tint;
         }
         Some(config)
     }
@@ -754,7 +839,8 @@ impl<M: TextEngine> Core<M> {
             let l = self.rounded_layout(list_layout);
             let size = l.size;
             let cross = if !state.parent {
-                if horizontal { size.height } else { size.width }
+                let size = if horizontal { size.height } else { size.width };
+                (size - self.list_border(key, &l).1.1).max(0.0)
             } else if horizontal {
                 // In its parent's viewport: the cells fill its content box.
                 (size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom)
@@ -862,17 +948,12 @@ impl<M: TextEngine> Core<M> {
     /// Prepares the texts under `roots` that are about to be measured for
     /// the first time, together ([`TextEngine::prepare_batch`]): a page of
     /// new texts is prepared on several threads where the engine can, not
-    /// one by one as the layout reaches each. Texts with a layout already
-    /// or far from the screen (estimated, `cull.rs`) are left to the
-    /// layout, which may not need to prepare them.
-    ///
-    /// A text takes the typesetting state an equal text of this commit
-    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
-    /// still to be prepared make one request, and share the state the
-    /// batch returns for it.
+    /// one by one as the layout reaches each. Texts with a layout already,
+    /// those whose size is kept for the width their style gives them (the
+    /// cells of a page shown again) or far from the screen (estimated,
+    /// `cull.rs`) are left to the layout, which may not need to prepare
+    /// them.
     pub(super) fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
-        /// Below this many, the batch costs more than it saves.
-        const MIN_BATCH: usize = 8;
         let mut found = Vec::new();
         for &root in roots {
             self.layout.each_dirty_context(root, |node, cx| {
@@ -882,6 +963,11 @@ impl<M: TextEngine> Core<M> {
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
+                    && !styled_content_width(self.layout.style(node)).is_some_and(|width| {
+                        self.measure_cache
+                            .get(t.layout_hash, Some(Points(width)))
+                            .is_some()
+                    })
                 {
                     found.push(node);
                 }
@@ -890,6 +976,19 @@ impl<M: TextEngine> Core<M> {
         // Nested boundaries reach a text twice.
         found.sort_unstable_by_key(|&node| u64::from(node));
         found.dedup();
+        self.prepare_texts(found);
+    }
+
+    /// Prepares `found`, distinct text blocks about to be measured, as one
+    /// batch, unless they are few: those are prepared as they are measured.
+    ///
+    /// A text takes the typesetting state an equal text of this commit
+    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
+    /// still to be prepared make one request, and share the state the
+    /// batch returns for it.
+    pub(super) fn prepare_texts(&mut self, found: Vec<LayoutId>) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
         if found.len() < MIN_BATCH {
             return;
         }
@@ -998,6 +1097,21 @@ impl<M: TextEngine> Core<M> {
             .compute_layout_with_measure(root, available, measure);
     }
 
+    /// Lays out the tree under `root` within `available` at definite `width`.
+    pub(super) fn layout_root_with_width(
+        &mut self,
+        root: LayoutId,
+        width: f32,
+        available: taffy::Size<AvailableSpace>,
+    ) {
+        if self.text_engine.prepares_in_batches() {
+            self.prepare_new_texts(&[root]);
+        }
+        let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
+        self.layout
+            .compute_layout_with_width(root, width, available, measure);
+    }
+
     /// Lays out the relayout boundaries a change inside made dirty
     /// (`LayoutTree::relayout_boundaries`), returning those laid out on
     /// their own: their subtrees' frames are new.
@@ -1049,7 +1163,11 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn flush_text(&mut self) {
         let mut pending = std::mem::take(&mut self.pending_text);
         self.flush_texts(&pending, true);
+        // The texts in attachments that took another size above
+        // (`fit_attachments`) were queued meanwhile: they make their final
+        // layouts in the next round, with the blocks around them.
         pending.clear();
+        pending.append(&mut self.pending_text);
         self.pending_text = pending;
     }
 
@@ -1115,6 +1233,7 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
+            cx.content_box = content;
             // The width its text was last laid out at. Out of the layout
             // (`display: none`, below) it was laid out at none: shown again,
             // it takes a width, which continues no burst of widths.

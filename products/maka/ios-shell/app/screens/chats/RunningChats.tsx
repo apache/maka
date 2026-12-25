@@ -27,6 +27,7 @@ import {
   Button,
   glassContentPressStyle,
   glassSurfaceStyle,
+  useLiquidGlass,
   GroupDivider,
   Icon,
   IconBadge,
@@ -247,7 +248,7 @@ function RunningChatList(props: { close: () => void; choose: (item: ScopedSessio
           bare
           accessibilityLabel={tr('Close')}
           onPress={props.close}
-          activeStyle={hasLiquidGlass ? undefined : glassContentPressStyle()}
+          activeStyle={useLiquidGlass() ? undefined : glassContentPressStyle()}
           style={{
             ...glassSurfaceStyle(22, { interactive: true }),
             width: spacing.rowMinHeight,

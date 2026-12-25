@@ -18,12 +18,13 @@
  */
 
 use super::{
-    FrameReader, MODEL_CHANNEL, PeerCatalog,
+    FrameReader, MODEL_CATALOG_CHANNEL, MODEL_CHANNEL, PeerCatalog, admit_peer_execution,
     protocol::{
         Discovery, ModelClientFrame, ModelServerFrame, RemoteGeneratedImageMeta,
         RemoteGeneratedImageResponse, RemotePreparedModel,
     },
-    sanitize_remote_error_message, spawn_policy_cancel_guard, write_blob, write_frame,
+    resolve_peer_scope, sanitize_remote_error_message, write_blob_cancellable, write_frame,
+    write_frame_cancellable,
 };
 use crate::owner::Owner;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -35,7 +36,7 @@ use maka_agent_facts::{
     execution::ThinkingLevel,
     executor::BackendPreference,
     model::{
-        ToolInput,
+        ModelEvent, ToolInput,
         error::ModelError,
         prompt::{AssistantPart, ContentPart, FileData, Message, Prompt, ToolOutput},
         prompt_source::source::{
@@ -46,7 +47,9 @@ use maka_agent_facts::{
     },
 };
 use maka_agent_ports::model::Emission;
-use maka_host_runtime::application::{PeerRootSummary, RootRouter, RootStream, RootStreamPeer};
+use maka_host_runtime::application::{
+    PeerRootSummary, RootRouter, RootStream, RootStreamPeer, ShareTarget,
+};
 use maka_model::{
     ModelRequest, RemoteModelDispatch, RemoteModelDispatcher,
     image_generation::{
@@ -110,8 +113,13 @@ pub(super) async fn watch_peer_catalog(
 ) -> Result<(), String> {
     loop {
         let open = async {
+            let channel = if peer.root_id.starts_with("share:") {
+                MODEL_CATALOG_CHANNEL
+            } else {
+                MODEL_CHANNEL
+            };
             let mut stream = router
-                .open_stream(&peer.root_id, MODEL_CHANNEL)
+                .open_stream(&peer.root_id, channel)
                 .await
                 .map_err(|e| e.to_string())?;
             write_frame(&mut stream, &ModelClientFrame::WatchCatalog)
@@ -251,19 +259,23 @@ pub(crate) async fn generate_remote_image(
     .await
     .map_err(|e| e.to_string())?;
     for img in &reference_images {
-        write_blob(&mut writer, &img.bytes)
+        write_blob_cancellable(&mut writer, &img.bytes, &cancellation)
             .await
             .map_err(|e| e.to_string())?;
     }
     if let Some(mask) = &mask {
-        write_blob(&mut writer, &mask.bytes)
+        write_blob_cancellable(&mut writer, &mask.bytes, &cancellation)
             .await
             .map_err(|e| e.to_string())?;
     }
     let response = tokio::select! {
         biased;
         () = cancellation.cancelled() => {
-            let _ = write_frame(&mut writer, &ModelClientFrame::Cancel).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                write_frame(&mut writer, &ModelClientFrame::Cancel),
+            )
+            .await;
             return Err("cancelled".into());
         }
         frame = reader.read_frame::<ModelServerFrame>() => {
@@ -274,11 +286,20 @@ pub(crate) async fn generate_remote_image(
         Some(ModelServerFrame::GeneratedImages(Ok(meta))) => {
             let mut images = Vec::with_capacity(meta.images.len());
             for item in &meta.images {
-                let bytes = reader
-                    .read_blob()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "remote image stream truncated".to_owned())?;
+                let bytes = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            write_frame(&mut writer, &ModelClientFrame::Cancel),
+                        )
+                        .await;
+                        return Err("cancelled".into());
+                    }
+                    blob = reader.read_blob() => blob
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "remote image stream truncated".to_owned())?,
+                };
                 images.push(GeneratedImage {
                     bytes,
                     mime_type: item.mime_type.clone(),
@@ -339,9 +360,15 @@ async fn execute_remote_model(
         .await
         .map_err(|error| ModelError::Adapter(format!("remote model send failed: {error}")))?;
     for blob in &media_blobs {
-        write_blob(&mut writer, blob)
+        write_blob_cancellable(&mut writer, blob, &cancellation)
             .await
-            .map_err(|error| ModelError::Adapter(format!("remote media send failed: {error}")))?;
+            .map_err(|error| {
+                if cancellation.is_cancelled() {
+                    ModelError::Cancelled
+                } else {
+                    ModelError::Adapter(format!("remote media send failed: {error}"))
+                }
+            })?;
     }
     let cancel_done = CancellationToken::new();
     let cancel_signal = cancellation.clone();
@@ -450,9 +477,55 @@ fn sanitize_model_error(error: ModelError) -> ModelError {
     }
 }
 
+async fn collect_scoped_external_choices(
+    owner: &Owner,
+    scope: &maka_agent_facts::configuration::policy::ShareScope,
+    read: crate::executor::CatalogRead,
+    cancel: &CancellationToken,
+) -> (Vec<ModelChoice>, Discovery) {
+    if !scope.allows_any_external() {
+        return (Vec::new(), Discovery::Ready);
+    }
+    if let Some(selected) = scope.selected_external_runtimes() {
+        let mut all_choices = Vec::new();
+        let mut any_refreshing = false;
+        let mut any_failed = false;
+        for runtime in selected {
+            match owner.external_choices(Some(runtime), read, cancel).await {
+                Ok((choices, refreshing, failed)) => {
+                    all_choices.extend(choices);
+                    any_refreshing |= refreshing;
+                    any_failed |= failed;
+                }
+                Err(error) => {
+                    tracing::warn!(runtime = %runtime, %error, "Scoped remote external catalog unavailable");
+                    any_failed = true;
+                }
+            }
+        }
+        let discovery = if any_refreshing {
+            Discovery::Refreshing
+        } else if any_failed {
+            Discovery::Failed
+        } else {
+            Discovery::Ready
+        };
+        return (all_choices, discovery);
+    }
+    match owner.external_choices(None, read, cancel).await {
+        Ok((choices, true, _)) => (choices, Discovery::Refreshing),
+        Ok((choices, false, true)) => (choices, Discovery::Failed),
+        Ok((choices, false, false)) => (choices, Discovery::Ready),
+        Err(error) => {
+            tracing::warn!(%error, "Remote external catalog unavailable");
+            (Vec::new(), Discovery::Failed)
+        }
+    }
+}
+
 async fn publish_catalog(
     owner: Arc<Owner>,
-    co_located: bool,
+    peer: RootStreamPeer,
     writer: &mut tokio::io::WriteHalf<RootStream>,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
@@ -462,6 +535,10 @@ async fn publish_catalog(
         .configuration
         .subscribe_changes()
         .ok_or("configuration closed")?;
+    let mut lease_changes = match &peer {
+        RootStreamPeer::ModelShare { lease, .. } => Some(lease.subscribe_changes()),
+        RootStreamPeer::Server { .. } => None,
+    };
     let mut probes = owner.executors.external_catalog_changes();
     let replacement = owner
         .remote_inference
@@ -474,35 +551,33 @@ async fn publish_catalog(
     let mut read = CatalogRead::Refresh;
     loop {
         settings.borrow_and_update();
+        if let Some(lease_rx) = &mut lease_changes {
+            lease_rx.borrow_and_update();
+        }
         if let Some(probes) = &mut probes {
             probes.borrow_and_update();
         }
         let snapshot = async {
-            let policy = owner
-                .configuration
-                .runtime_policy()
-                .await
-                .map_err(|e| e.to_string())?
-                .policy
-                .remote_model_sharing;
-            let native = if policy.allows_models(co_located) {
-                owner.native_choices().await?
+            let scope = resolve_peer_scope(&owner.configuration, &peer).await?;
+            let native = if scope.allows_any_models() {
+                owner
+                    .native_choices()
+                    .await?
+                    .into_iter()
+                    .filter(|choice| match &choice.selection {
+                        BackendPreference::Model {
+                            connection_id,
+                            model_id,
+                            ..
+                        } => scope.allows_model(connection_id, model_id),
+                        BackendPreference::Executor { .. } => false,
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
-            let (external, discovery) = if policy.allows_external(co_located) {
-                match owner.external_choices(None, read, cancel).await {
-                    Ok((choices, true, _)) => (choices, Discovery::Refreshing),
-                    Ok((choices, false, true)) => (choices, Discovery::Failed),
-                    Ok((choices, false, false)) => (choices, Discovery::Ready),
-                    Err(error) => {
-                        tracing::warn!(%error, "Remote external catalog unavailable");
-                        (Vec::new(), Discovery::Failed)
-                    }
-                }
-            } else {
-                (Vec::new(), Discovery::Ready)
-            };
+            let (external, discovery) =
+                collect_scoped_external_choices(&owner, &scope, read, cancel).await;
             Ok::<_, String>(ModelServerFrame::Catalog {
                 native,
                 external,
@@ -511,20 +586,34 @@ async fn publish_catalog(
         };
         let frame = tokio::select! {
             biased;
+            () = cancel.cancelled() => return Ok(()),
             () = owner.retiring.cancelled() => break,
             frame = snapshot => frame?,
         };
-        if settings.has_changed().map_err(|e| e.to_string())? {
+        let lease_dirty = lease_changes
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false));
+        if lease_dirty || settings.has_changed().map_err(|e| e.to_string())? {
             read = CatalogRead::Refresh;
             continue;
         }
-        write_frame(writer, &frame)
+        write_frame_cancellable(writer, &frame, cancel)
             .await
             .map_err(|e| e.to_string())?;
         read = tokio::select! {
             biased;
+            () = cancel.cancelled() => return Ok(()),
             () = owner.retiring.cancelled() => break,
             changed = settings.changed() => {
+                changed.map_err(|e| e.to_string())?;
+                CatalogRead::Refresh
+            }
+            changed = async {
+                match &mut lease_changes {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 changed.map_err(|e| e.to_string())?;
                 CatalogRead::Refresh
             }
@@ -540,11 +629,11 @@ async fn publish_catalog(
         };
     }
     drop(owner);
-    write_frame(writer, &ModelServerFrame::CatalogRetired)
+    write_frame_cancellable(writer, &ModelServerFrame::CatalogRetired, cancel)
         .await
         .map_err(|e| e.to_string())?;
     if let Ok(true) = tokio::time::timeout(CATALOG_REPLACEMENT_TIMEOUT, replacement).await {
-        write_frame(writer, &ModelServerFrame::CatalogReplaced)
+        write_frame_cancellable(writer, &ModelServerFrame::CatalogReplaced, cancel)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -568,33 +657,25 @@ pub(crate) async fn handle_model_stream(
         }
     };
     if matches!(request, ModelClientFrame::WatchCatalog) {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {},
-            _ = reader.read_frame::<ModelClientFrame>() => {},
-            result = publish_catalog(owner, peer.co_located, &mut writer, &cancel) => {
-                if let Err(error) = result {
-                    tracing::debug!(%error, "Peer catalog publication ended");
+        let catalog_cancel = cancel.child_token();
+        let read_cancel = catalog_cancel.clone();
+        let reader_task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = read_cancel.cancelled() => {},
+                _ = reader.read_frame::<ModelClientFrame>() => {
+                    read_cancel.cancel();
                 }
             }
+        });
+        if let Err(error) = publish_catalog(owner, peer, &mut writer, &catalog_cancel).await {
+            tracing::debug!(%error, "Peer catalog publication ended");
         }
+        catalog_cancel.cancel();
+        let _ = reader_task.await;
         return;
     }
-    let policy_rx = owner.configuration.subscribe_runtime_policy();
-    let policy = match owner.configuration.runtime_policy().await {
-        Ok(snapshot) => snapshot.policy.remote_model_sharing,
-        Err(error) => {
-            tracing::warn!(%error, "Remote model stream configuration unavailable");
-            let _ = write_frame(
-                &mut writer,
-                &ModelServerFrame::Error(ModelError::Adapter(
-                    "configuration unavailable on provider Host".into(),
-                )),
-            )
-            .await;
-            return;
-        }
-    };
+    let isolation_key = peer.isolation_key();
     match request {
         ModelClientFrame::PrepareModel {
             connection_id,
@@ -603,12 +684,25 @@ pub(crate) async fn handle_model_stream(
             thinking_level,
             session_id,
         } => {
-            if !policy.allows_models(peer.co_located) {
-                let _ = write_frame(
+            let scope = match resolve_peer_scope(&owner.configuration, &peer).await {
+                Ok(scope) => scope,
+                Err(message) => {
+                    let _ = write_frame_cancellable(
+                        &mut writer,
+                        &ModelServerFrame::PreparedModel(Err(message)),
+                        &cancel,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if !scope.allows_model(&connection_id, &model_id) {
+                let _ = write_frame_cancellable(
                     &mut writer,
                     &ModelServerFrame::PreparedModel(Err(
-                        "remote model sharing is disabled on this Host".into(),
+                        "remote model is not authorized for this peer".into(),
                     )),
+                    &cancel,
                 )
                 .await;
                 return;
@@ -622,9 +716,10 @@ pub(crate) async fn handle_model_stream(
                 session_id,
             )
             .await;
-            let _ = write_frame(
+            let _ = write_frame_cancellable(
                 &mut writer,
                 &ModelServerFrame::PreparedModel(result.map(Box::new)),
+                &cancel,
             )
             .await;
         }
@@ -643,42 +738,49 @@ pub(crate) async fn handle_model_stream(
             provider_options,
             max_output_tokens,
         } => {
-            if !policy.allows_models(peer.co_located) {
-                let _ = write_frame(
-                    &mut writer,
-                    &ModelServerFrame::Error(ModelError::Adapter(
-                        "remote model sharing is disabled on this Host".into(),
-                    )),
-                )
-                .await;
-                return;
-            }
-            let exec_cancel = cancel.child_token();
-            let policy_guard = spawn_policy_cancel_guard(
-                owner.configuration.clone(),
-                policy_rx,
-                peer.co_located,
-                false,
-                exec_cancel.clone(),
-            );
+            let exec_guard = match admit_peer_execution(
+                &owner.configuration,
+                &peer,
+                ShareTarget::Model {
+                    connection_id: connection_id.clone(),
+                    model_id: model_id.clone(),
+                },
+                &cancel,
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(message) => {
+                    let _ = write_frame_cancellable(
+                        &mut writer,
+                        &ModelServerFrame::Error(ModelError::Adapter(message)),
+                        &cancel,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let exec_cancel = exec_guard.token();
             let mut blobs = Vec::with_capacity(media_count as usize);
             for _ in 0..media_count {
                 let blob = tokio::select! {
                     biased;
                     () = exec_cancel.cancelled() => {
-                        let _ = write_frame(
-                            &mut writer,
-                            &ModelServerFrame::Error(ModelError::Cancelled),
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            write_frame(
+                                &mut writer,
+                                &ModelServerFrame::Error(ModelError::Cancelled),
+                            ),
                         )
                         .await;
-                        let _ = policy_guard.await;
+                        exec_guard.finish().await;
                         return;
                     }
                     res = reader.read_blob() => match res {
                         Ok(Some(blob)) => blob,
                         _ => {
-                            exec_cancel.cancel();
-                            let _ = policy_guard.await;
+                            exec_guard.finish().await;
                             return;
                         }
                     }
@@ -714,7 +816,7 @@ pub(crate) async fn handle_model_stream(
                 owner.credentials_clone(),
                 selection,
                 None,
-                format!("remote:{}", peer.root_id),
+                format!("remote:{isolation_key}"),
                 owner.source_revision_clone(),
             )
             .await
@@ -722,16 +824,17 @@ pub(crate) async fn handle_model_stream(
                 Ok(source) => source,
                 Err(error) => {
                     tracing::warn!(%error, "Remote model selection failed");
-                    let _ = write_frame(
+                    let _ = write_frame_cancellable(
                         &mut writer,
                         &ModelServerFrame::Error(ModelError::Adapter(
                             sanitize_remote_error_message(&error.to_string()),
                         )),
+                        &exec_cancel,
                     )
                     .await;
                     exec_cancel.cancel();
                     let _ = reader_task.await;
-                    let _ = policy_guard.await;
+                    exec_guard.finish().await;
                     return;
                 }
             };
@@ -742,16 +845,17 @@ pub(crate) async fn handle_model_stream(
                     &source.accepted.route.base_url,
                 );
                 if actual_fp != expected_fp {
-                    let _ = write_frame(
+                    let _ = write_frame_cancellable(
                         &mut writer,
                         &ModelServerFrame::Error(ModelError::Adapter(
                             "remote model route changed since preparation".into(),
                         )),
+                        &exec_cancel,
                     )
                     .await;
                     exec_cancel.cancel();
                     let _ = reader_task.await;
-                    let _ = policy_guard.await;
+                    exec_guard.finish().await;
                     return;
                 }
             }
@@ -759,16 +863,17 @@ pub(crate) async fn handle_model_stream(
                 Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::warn!(%error, "Remote model capture failed");
-                    let _ = write_frame(
+                    let _ = write_frame_cancellable(
                         &mut writer,
                         &ModelServerFrame::Error(ModelError::Adapter(
                             sanitize_remote_error_message(&error.to_string()),
                         )),
+                        &exec_cancel,
                     )
                     .await;
                     exec_cancel.cancel();
                     let _ = reader_task.await;
-                    let _ = policy_guard.await;
+                    exec_guard.finish().await;
                     return;
                 }
             };
@@ -786,7 +891,7 @@ pub(crate) async fn handle_model_stream(
             let conversation = conversation_id.map(|id| {
                 owner
                     .remote_inference
-                    .get_or_create_conversation(&peer.root_id, id)
+                    .get_or_create_conversation(&isolation_key, id)
             });
             let stream_result = owner
                 .model_executor()
@@ -798,9 +903,27 @@ pub(crate) async fn handle_model_stream(
                     while let Some(item) = model_stream.next().await {
                         match item {
                             Ok(emission) => {
-                                if write_frame(
+                                if let ModelEvent::Finished { usage, .. } = &emission.event
+                                    && let RootStreamPeer::ModelShare { lease, .. } = &peer
+                                    && let Err(message) =
+                                        lease.record_tokens(usage.total_tokens()).await
+                                {
+                                    tracing::error!(%message, "Remote model usage accounting failed");
+                                    let _ = write_frame_cancellable(
+                                        &mut writer,
+                                        &ModelServerFrame::Error(ModelError::Adapter(
+                                            "model share usage accounting failed".into(),
+                                        )),
+                                        &exec_cancel,
+                                    )
+                                    .await;
+                                    failed = true;
+                                    break;
+                                }
+                                if write_frame_cancellable(
                                     &mut writer,
                                     &ModelServerFrame::Event(Box::new(emission.event)),
+                                    &exec_cancel,
                                 )
                                 .await
                                 .is_err()
@@ -811,9 +934,12 @@ pub(crate) async fn handle_model_stream(
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "Remote model stream failed");
-                                let _ = write_frame(
-                                    &mut writer,
-                                    &ModelServerFrame::Error(sanitize_model_error(error)),
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    write_frame(
+                                        &mut writer,
+                                        &ModelServerFrame::Error(sanitize_model_error(error)),
+                                    ),
                                 )
                                 .await;
                                 failed = true;
@@ -822,22 +948,30 @@ pub(crate) async fn handle_model_stream(
                         }
                     }
                     if !failed {
-                        let _ = write_frame(&mut writer, &ModelServerFrame::Done).await;
+                        let _ = write_frame_cancellable(
+                            &mut writer,
+                            &ModelServerFrame::Done,
+                            &exec_cancel,
+                        )
+                        .await;
                     }
                     let _ = model_stream.cancel_and_wait().await;
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Remote model stream startup failed");
-                    let _ = write_frame(
-                        &mut writer,
-                        &ModelServerFrame::Error(sanitize_model_error(error)),
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        write_frame(
+                            &mut writer,
+                            &ModelServerFrame::Error(sanitize_model_error(error)),
+                        ),
                     )
                     .await;
                 }
             }
             exec_cancel.cancel();
             let _ = reader_task.await;
-            let _ = policy_guard.await;
+            exec_guard.finish().await;
         }
         ModelClientFrame::GenerateImage {
             connection_id,
@@ -850,44 +984,51 @@ pub(crate) async fn handle_model_stream(
             quality,
             background,
         } => {
-            if !policy.allows_models(peer.co_located) {
-                let _ = write_frame(
-                    &mut writer,
-                    &ModelServerFrame::GeneratedImages(Err(
-                        "remote model sharing is disabled on this Host".into(),
-                    )),
-                )
-                .await;
-                return;
-            }
-            let exec_cancel = cancel.child_token();
-            let policy_guard = spawn_policy_cancel_guard(
-                owner.configuration.clone(),
-                policy_rx,
-                peer.co_located,
-                false,
-                exec_cancel.clone(),
-            );
+            let exec_guard = match admit_peer_execution(
+                &owner.configuration,
+                &peer,
+                ShareTarget::Model {
+                    connection_id: connection_id.clone(),
+                    model_id: model_id.clone(),
+                },
+                &cancel,
+            )
+            .await
+            {
+                Ok(guard) => guard,
+                Err(message) => {
+                    let _ = write_frame_cancellable(
+                        &mut writer,
+                        &ModelServerFrame::GeneratedImages(Err(message)),
+                        &cancel,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let exec_cancel = exec_guard.token();
             let mut reference_images = Vec::with_capacity(reference_mimes.len());
             for mime_type in reference_mimes {
                 let bytes = tokio::select! {
                     biased;
                     () = exec_cancel.cancelled() => {
-                        let _ = write_frame(
-                            &mut writer,
-                            &ModelServerFrame::GeneratedImages(Err(
-                                "remote image generation cancelled".into(),
-                            )),
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            write_frame(
+                                &mut writer,
+                                &ModelServerFrame::GeneratedImages(Err(
+                                    "remote image generation cancelled".into(),
+                                )),
+                            ),
                         )
                         .await;
-                        let _ = policy_guard.await;
+                        exec_guard.finish().await;
                         return;
                     }
                     res = reader.read_blob() => match res {
                         Ok(Some(bytes)) => bytes,
                         _ => {
-                            exec_cancel.cancel();
-                            let _ = policy_guard.await;
+                            exec_guard.finish().await;
                             return;
                         }
                     }
@@ -898,21 +1039,23 @@ pub(crate) async fn handle_model_stream(
                 let bytes = tokio::select! {
                     biased;
                     () = exec_cancel.cancelled() => {
-                        let _ = write_frame(
-                            &mut writer,
-                            &ModelServerFrame::GeneratedImages(Err(
-                                "remote image generation cancelled".into(),
-                            )),
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(200),
+                            write_frame(
+                                &mut writer,
+                                &ModelServerFrame::GeneratedImages(Err(
+                                    "remote image generation cancelled".into(),
+                                )),
+                            ),
                         )
                         .await;
-                        let _ = policy_guard.await;
+                        exec_guard.finish().await;
                         return;
                     }
                     res = reader.read_blob() => match res {
                         Ok(Some(bytes)) => bytes,
                         _ => {
-                            exec_cancel.cancel();
-                            let _ = policy_guard.await;
+                            exec_guard.finish().await;
                             return;
                         }
                     }
@@ -944,7 +1087,7 @@ pub(crate) async fn handle_model_stream(
                 .execute_local_image_generation(
                     &connection_id,
                     &model_id,
-                    &format!("remote:{}", peer.root_id),
+                    &format!("remote:{isolation_key}"),
                     &prompt,
                     reference_images,
                     mask,
@@ -972,12 +1115,19 @@ pub(crate) async fn handle_model_stream(
                             })
                             .collect(),
                     };
-                    if write_frame(&mut writer, &ModelServerFrame::GeneratedImages(Ok(meta)))
-                        .await
-                        .is_ok()
+                    if write_frame_cancellable(
+                        &mut writer,
+                        &ModelServerFrame::GeneratedImages(Ok(meta)),
+                        &exec_cancel,
+                    )
+                    .await
+                    .is_ok()
                     {
                         for img in &response.images {
-                            if write_blob(&mut writer, &img.bytes).await.is_err() {
+                            if write_blob_cancellable(&mut writer, &img.bytes, &exec_cancel)
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -985,18 +1135,21 @@ pub(crate) async fn handle_model_stream(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Remote image generation failed");
-                    let _ = write_frame(
-                        &mut writer,
-                        &ModelServerFrame::GeneratedImages(Err(sanitize_remote_error_message(
-                            &error,
-                        ))),
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        write_frame(
+                            &mut writer,
+                            &ModelServerFrame::GeneratedImages(Err(sanitize_remote_error_message(
+                                &error,
+                            ))),
+                        ),
                     )
                     .await;
                 }
             }
             exec_cancel.cancel();
             let _ = reader_task.await;
-            let _ = policy_guard.await;
+            exec_guard.finish().await;
         }
         ModelClientFrame::WatchCatalog => unreachable!(),
         ModelClientFrame::Cancel => {}

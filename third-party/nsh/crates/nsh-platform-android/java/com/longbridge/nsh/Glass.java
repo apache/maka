@@ -379,22 +379,29 @@ final class Glass implements View.OnAttachStateChangeListener {
 
     /** Sets the swell and the shader's state from the springs. */
     private void apply() {
-        float s = scale.value;
-        if (Math.abs(s - 1) < 1e-4) {
-            view.setAnimationMatrix(null);
-        } else {
-            // Around the view's center as its transform places it: the animation matrix applies
-            // before the transform properties.
-            pivot[0] = view.getWidth() / 2f;
-            pivot[1] = view.getHeight() / 2f;
-            view.getMatrix().mapPoints(pivot);
-            swell.setScale(s, s, pivot[0], pivot[1]);
-            view.setAnimationMatrix(swell);
-        }
+        place();
         shader.setFloatUniform("press", Math.max(0, press.value));
         shader.setFloatUniform("glow", glowX.value, glowY.value);
         effectStale = true;
         view.invalidate();
+    }
+
+    /** Sets the view's animation matrix: the swell around its skew. */
+    void place() {
+        float s = scale.value;
+        android.graphics.Matrix skew = Skew.outside(view);
+        if (Math.abs(s - 1) < 1e-4) {
+            view.setAnimationMatrix(skew);
+            return;
+        }
+        // Around the view's center as its transform places it: the animation matrix applies
+        // before the transform properties.
+        pivot[0] = view.getWidth() / 2f;
+        pivot[1] = view.getHeight() / 2f;
+        Skew.matrix(view).mapPoints(pivot);
+        swell.setScale(s, s, pivot[0], pivot[1]);
+        if (skew != null) swell.preConcat(skew);
+        view.setAnimationMatrix(swell);
     }
 
     /** Back at rest at once: not held, not swollen. */

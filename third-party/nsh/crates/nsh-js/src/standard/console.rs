@@ -42,7 +42,7 @@ mod tests {
     fn run(host: &Host, source: &str) -> String {
         host.eval_source(source).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .rev()
             .find_map(|op| match op {

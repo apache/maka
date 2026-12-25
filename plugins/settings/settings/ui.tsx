@@ -44,8 +44,10 @@ import {
   dictationPreferences,
   supportsDictation,
 } from '../../../products/maka/workbench/app/dictationPreferences';
-import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
-import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
+import {
+  createDictationDraft,
+  DictationSettings,
+} from '../../../products/maka/workbench/app/DictationSettings';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
 import { GeneralSettings } from '../../../products/maka/workbench/app/GeneralSettings';
 import { MemorySettings } from '../../../products/maka/workbench/app/MemorySettings';
@@ -53,10 +55,14 @@ import { createMemorySettings } from '../../../products/maka/workbench/app/memor
 import { SystemPermissionSettings } from '../../../products/maka/workbench/app/SystemPermissionSettings';
 import { createPermissionSettings } from '../../../products/maka/workbench/app/permissionSettingsState';
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
+import type { ApplicationHost } from 'maka/host';
 import { createRemoteAccessSettings } from '../../../products/maka/workbench/app/remoteAccessSettingsState';
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
 import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
 import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
+import { ImportSettings } from '../../../products/maka/workbench/app/ImportSettings';
+import { createImportSettings } from '../../../products/maka/workbench/app/importSettingsState';
+import { parseImportSettingsPage } from '../../../products/maka/workbench/app/importConversationCore';
 import {
   ChannelsSettings,
   channelsSettingsSearch,
@@ -72,6 +78,7 @@ import { McpSettings } from '../../../products/maka/workbench/app/McpSettings';
 import { createSkillSettings } from '../../../products/maka/workbench/app/skillSettingsState';
 import { createMcpSettings } from '../../../products/maka/workbench/app/mcpSettingsState';
 import { createConfigurationWorkspace } from '../../../products/maka/workbench/app/ConfigurationScope';
+import { createModelShareSettings } from '../../../products/maka/workbench/app/modelShareState';
 import {
   createModelSettings,
   type ModelSettingsSnapshot,
@@ -106,7 +113,7 @@ import {
   type UiScaleSnapshot,
 } from '../../../products/maka/workbench/app/uiScale';
 import { sameValue } from '../../shared/value';
-import { createHost, HostProvider } from '../../../products/maka/workbench/app/host';
+import { createHost, HostProvider, uiHost } from '../../../products/maka/workbench/app/host';
 
 import { RoleSettings } from '../../../products/maka/workbench/app/RoleSettings';
 import {
@@ -137,21 +144,31 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const restored = context.restored as Snapshot | null;
   const runtime = context.runtime;
   const host = createHost(context.application);
+  const localRootId = (uiHost as { rootId?: string } | undefined)?.rootId;
+  const isLocalHost =
+    platform.os !== 'web' &&
+    (context.application === uiHost || !host.rootId || !localRootId || host.rootId === localRootId);
+  const localDictation = () => isLocalHost && supportsDictation();
   const operations = createSettingsOperations(host);
   const defaultRoute: SettingsRoute = { instance: context.instance, id: 'general' };
   const connectionsRoute: SettingsRoute = { instance: context.instance, id: 'connections' };
+  const dictationRoute: SettingsRoute = { instance: context.instance, id: 'dictation' };
   const pluginsRoute: SettingsRoute = { instance: context.instance, id: 'plugins' };
   const isOwnExternalAgents = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'external-agents' && sameValue(candidate.instance, context.instance);
   const isOwnMarketplace = (candidate: SettingsRoute | null | undefined) =>
     candidate?.id === 'marketplace' && sameValue(candidate.instance, context.instance);
+  const isOwnDictation = (candidate: SettingsRoute | null | undefined) =>
+    candidate?.id === 'dictation' && sameValue(candidate.instance, context.instance);
   const route = signal<SettingsRoute | null>(
     restored?.route
       ? isOwnExternalAgents(restored.route)
         ? connectionsRoute
         : isOwnMarketplace(restored.route)
           ? pluginsRoute
-          : restored.route
+          : !localDictation() && isOwnDictation(restored.route)
+            ? defaultRoute
+            : restored.route
       : defaultRoute,
   );
   const selectedChannelKey = signal<string | null>(
@@ -187,18 +204,40 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     : restored?.plugins;
   let closeSettings: (() => void) | null = null;
   let openStageFromSettings: ((uri: string) => boolean) | null = null;
+  let openSessionFromSettings: ((sessionId: string) => Promise<boolean>) | null = null;
   const mounted = new Map<string, number>();
   const mountedOwners = new Map<PageOwner, number>();
   const active = (id: string) => () => (mounted.get(id) ?? 0) > 0;
+  const openTrayMenu = signal(false);
+  const openNewConnection = signal(false);
+  const returnToDictation = signal(false);
   const connections = createModelSettings(
     host,
     operations,
     active('connections'),
     undefined,
     restoredConnections,
-    undefined,
-    supportsDictation() ? dictationPreferences.enableForConnection : undefined,
+    localDictation()
+      ? (id) => {
+          if (!returnToDictation()) return false;
+          returnToDictation.set(false);
+          route.set(dictationRoute);
+          void (async () => {
+            try {
+              await dictationPreferences.refresh({ force: true });
+              await dictationPreferences.selectConnection(id);
+            } catch {
+              // dictationPreferences records error state internally.
+            }
+          })();
+          return true;
+        }
+      : undefined,
+    localDictation() ? dictationPreferences.enableForConnection : undefined,
   );
+  const modelShares = createModelShareSettings(host, operations, active('connections'), () => {
+    if (connections.page() === 'providers') connections.reset();
+  });
   const decisionModel = createDecisionModelSettings(
     host,
     operations,
@@ -206,25 +245,33 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (revision) => {
       imageGeneration.syncRevision(revision);
       storage.syncPreferencesRevision(revision);
+      if (localDictation()) dictationPreferences.syncRevision(revision);
     },
   );
-  const openTrayMenu = signal(false);
   const general = createGeneralSettings(
     host,
     operations,
     active('general'),
     restored?.general,
     (locale) => runtime.setLocale(locale),
-    (observed) => decisionModel.observePreferences(observed),
+    (observed) => {
+      decisionModel.observePreferences(observed);
+      if (localDictation()) dictationPreferences.syncRevision(observed.revision);
+    },
   );
   const memory = createMemorySettings(host, operations, active('memory'));
   const webSearch = createWebSearchSettings(host, operations, active('web-search'));
   const permissions = createPermissionSettings(host);
-  const remoteAccess = createRemoteAccessSettings();
+  const target = context.host as unknown as ApplicationHost;
+  const remoteAccess = createRemoteAccessSettings(target);
   const network = createNetworkSettings(host, operations, active('network'), restored?.network);
   const storage = createStorageSettings(host, operations, active('storage'), (revision) => {
     decisionModel.syncPreferencesRevision(revision);
     imageGeneration.syncRevision(revision);
+    if (localDictation()) dictationPreferences.syncRevision(revision);
+  });
+  const imports = createImportSettings(host, active('imports'), {
+    openSession: () => openSessionFromSettings,
   });
   const plugins = createPluginSettings(
     host,
@@ -250,8 +297,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     (revision) => {
       decisionModel.syncPreferencesRevision(revision);
       storage.syncPreferencesRevision(revision);
+      if (localDictation()) dictationPreferences.syncRevision(revision);
     },
   );
+  if (localDictation()) {
+    cleanup(
+      dictationPreferences.subscribeCommittedRevision((revision) => {
+        decisionModel.syncPreferencesRevision(revision);
+        imageGeneration.syncRevision(revision);
+        storage.syncPreferencesRevision(revision);
+      }),
+    );
+  }
   let lastCatalogSignature: string | null = null;
   effect(() => {
     const signature = JSON.stringify([
@@ -275,12 +332,16 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       externalAgents.activate();
       decisionModel.activate();
       imageGeneration.activate();
+      modelShares.activate();
     },
     deactivate() {
+      openNewConnection.set(false);
+      returnToDictation.set(false);
       connections.deactivate();
       externalAgents.deactivate();
       decisionModel.deactivate();
       imageGeneration.deactivate();
+      modelShares.deactivate();
     },
     navigation: () =>
       JSON.stringify([
@@ -299,6 +360,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       externalAgents.refresh();
       decisionModel.refresh();
       imageGeneration.refresh();
+      modelShares.refresh();
     },
   };
   const configurationWorkspace = createConfigurationWorkspace(operations);
@@ -319,9 +381,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     mounted.set(id, (mounted.get(id) ?? 0) + 1);
     const nextOwners = (mountedOwners.get(owner) ?? 0) + 1;
     mountedOwners.set(owner, nextOwners);
-    if (nextOwners === 1) owner.activate();
+    if (nextOwners === 1) untracked(() => owner.activate());
     const parent = (props.input as SettingsPageInput | undefined)?.settings;
-    if (parent) cleanup(parent.attach(navigation));
+    if (parent) cleanup(untracked(() => parent.attach(navigation)));
     let foreground = untracked(lifecycle) === 'active';
     effect(() => {
       const now = lifecycle() === 'active';
@@ -384,11 +446,17 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       await memory.refresh();
       await decisionModel.loadPreferences();
       await imageGeneration.load();
+      if (localDictation() && dictationPreferences.status() !== null) {
+        await dictationPreferences.refresh({ force: true }).catch(() => {});
+      }
     } else if (original.method === 'updateNetwork') network.reset();
     else if (original.method === 'storageCleanup') storage.reload();
     else {
       connections.reset();
       await imageGeneration.load();
+      if (localDictation() && dictationPreferences.status() !== null) {
+        await dictationPreferences.refresh({ force: true }).catch(() => {});
+      }
     }
   });
   operations.startPendingRecovery();
@@ -444,13 +512,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           const input = props.input as SettingsViewInput;
           closeSettings = input.close;
           openStageFromSettings = input.openStageUri ?? null;
+          openSessionFromSettings = input.openSession ?? null;
           effect(() => {
             if (!input.opened()) {
               openTrayMenu.set(false);
               return;
             }
             untracked(() => {
-              if (input.page === 'external-agents') {
+              const importTarget = parseImportSettingsPage(input.page);
+              if (importTarget) {
+                route.set({ instance: context.instance, id: 'imports' });
+                imports.applyPageTarget(importTarget);
+              } else if (input.page === 'external-agents') {
                 route.set(connectionsRoute);
                 decisionModel.close();
                 if (externalAgents.confirmation()) externalAgents.cancel(externalAgents.action());
@@ -474,6 +547,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             <HostProvider value={host}>
               <If when={input.opened()}>
                 <ModelSettings
+                  canManageHost={() => target.canManageHost()}
                   context={context}
                   input={input}
                   route={route}
@@ -496,12 +570,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               if (item.id === 'interface-scale')
                 return uiScale.supported || platform.idiom === 'terminal';
               if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-              if (
-                item.id === 'dictation' ||
-                item.id === 'enable-dictation' ||
-                item.id === 'microphone'
-              )
-                return supportsDictation();
+
               if (
                 ['appearance', 'theme', 'text-size', 'text-weight', 'export-image-theme'].includes(
                   item.id,
@@ -535,17 +604,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           })),
         ],
         render: (props) => {
-          const adding = signal(false);
-          const openDictation = signal(false);
           const openPromptTemplates = signal(false);
           const createPromptTemplate = signal(0);
-          effect(() => {
-            if (!openDictation() || general.disabled()) return;
-            untracked(() => {
-              openDictation.set(false);
-              general.open({ request: general.action(), kind: 'dictation' });
-            });
-          });
           effect(() => {
             if (!openPromptTemplates() || !active('general')()) return;
             const request = general.action();
@@ -561,7 +621,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             });
           });
           effect(() => {
-            if (!openTrayMenu() || adding() || !active('general')()) return;
+            if (!openTrayMenu() || !active('general')()) return;
             const request = general.action();
             untracked(() => {
               if (request.kind === 'trayMenu') {
@@ -574,76 +634,28 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               }
             });
           });
-          const finish = () => {
-            adding.set(false);
-            form.deactivate();
-          };
-          const form = createModelSettings(host, operations, adding, undefined, undefined, (id) => {
-            finish();
-            void dictationPreferences.save('connection', id);
-          });
-          const open = async () => {
-            adding.set(false);
-            form.reset();
-            adding.set(true);
-            // Creation needs the current catalog revision before the editor opens.
-            await form.loadConnections();
-            if (!adding() || form.revision() === null) return;
-            form.newConnection();
-            await form.chooseProvider({
-              packageId: 'maka.providers',
-              entryId: 'maka.providers',
-              scope: 'profile',
-              name: 'deepseek',
-            });
-          };
-          const back = () => {
-            if (!adding()) return general.back();
-            if (
-              form.discardTarget() ||
-              form.confirmation() ||
-              form.page() === 'advanced' ||
-              form.page() === 'model'
-            )
-              return form.back();
-            form.leave(finish);
-            return false;
-          };
           return mountPage(
             'general',
             general,
             props,
             {
-              title: () =>
-                adding()
-                  ? form.page() === 'advanced'
-                    ? tr('Advanced')
-                    : tr('Add a DeepSeek connection')
-                  : general.title(),
-              titleIcon: () => (
-                <If when={adding()}>
-                  <BrandIcon id="deepseek" />
-                </If>
-              ),
+              title: () => general.title(),
               action: () =>
-                !adding() &&
-                general.editor()?.kind === 'promptTemplates' &&
-                general.facts() !== null
+                general.editor()?.kind === 'promptTemplates' && general.facts() !== null
                   ? {
                       label: tr('New template'),
                       run: () => createPromptTemplate.set(createPromptTemplate() + 1),
                     }
                   : null,
-              nested: () => adding() || general.editor() !== null,
-              navigation: () => (adding() ? form.navigation() : general.navigation()),
-              back,
+              nested: () => general.editor() !== null,
+              navigation: () => general.navigation(),
+              back: () => general.back(),
               leave: (next) => {
                 openPromptTemplates.set(false);
                 openTrayMenu.set(false);
-                return adding() ? form.leave(next) : general.leave(next);
+                return general.leave(next);
               },
               revealTarget(id) {
-                openDictation.set(id === 'enable-dictation' || id === 'microphone');
                 openPromptTemplates.set(
                   id === 'prompt-templates' || id.startsWith('prompt-template:'),
                 );
@@ -653,40 +665,63 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               returnToRoot: () => {
                 openPromptTemplates.set(false);
                 openTrayMenu.set(false);
-                if (adding()) finish();
                 if (general.editor() !== null) general.back();
               },
               backLabel: () => tr('Back from general settings'),
               busy: operations.navigationBusy,
             },
             () => (
-              <If
-                when={adding()}
-                else={
-                  <GeneralSettings
-                    owner={general}
-                    addConnection={() => void open()}
-                    reservedSlashTriggers={reservedSlashTriggers}
-                    createPromptTemplate={() => createPromptTemplate()}
-                  />
-                }
-              >
-                <If
-                  when={form.editor() !== null}
-                  else={
-                    <SettingsBody>
-                      <If
-                        when={!!operations.error()}
-                        else={<SettingsSkeleton padded={false} rows={3} />}
-                      >
-                        <SettingsProblem retry={() => void open()} />
-                      </If>
-                    </SettingsBody>
-                  }
-                >
-                  <ConnectionSettings owner={form} />
-                </If>
-              </If>
+              <GeneralSettings
+                owner={general}
+                reservedSlashTriggers={reservedSlashTriggers}
+                createPromptTemplate={() => createPromptTemplate()}
+              />
+            ),
+          );
+        },
+      },
+      dictation: {
+        kind: 'settings',
+        search: () => (localDictation() ? settingsItems('dictation') : []),
+        render: (props) => {
+          const draft = createDictationDraft();
+          const dictationOwner: PageOwner = {
+            activate() {
+              void dictationPreferences.refresh().catch(() => {});
+            },
+            deactivate() {
+              draft.confirm.clear();
+            },
+            navigation: () => (draft.confirm.asking() ? 'discard' : 'dictation'),
+            back: () => !draft.confirm.back(),
+            refresh() {
+              if (!draft.dirty()) {
+                void dictationPreferences.refresh({ force: true }).catch(() => {});
+              }
+            },
+          };
+          return mountPage(
+            'dictation',
+            dictationOwner,
+            props,
+            {
+              title: () => tr('Dictation'),
+              nested: () => false,
+              navigation: dictationOwner.navigation,
+              back: dictationOwner.back,
+              leave: (next) => draft.confirm.leave(next),
+              busy: () => operations.navigationBusy() || dictationPreferences.busy(),
+            },
+            () => (
+              <DictationSettings
+                draft={draft}
+                managedLifecycle
+                addConnection={() => {
+                  openNewConnection.set(true);
+                  returnToDictation.set(true);
+                  route.set(connectionsRoute);
+                }}
+              />
             ),
           );
         },
@@ -709,7 +744,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 connections.newConnection();
             });
           });
-          return mountPage(
+          const view = mountPage(
             'connections',
             modelsOwner,
             props,
@@ -752,6 +787,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                       : model?.label.trim() || model?.originalId || '';
                 }
               },
+              secondaryAction: () =>
+                !decisionModel.editing() &&
+                !externalAgents.editor() &&
+                connections.page() === 'connections' &&
+                (connections.connections().length > 0 ||
+                  externalAgents.runtimes().some((item) => item.enabled))
+                  ? {
+                      label: tr('Share models'),
+                      run: () => modelShares.openCreate(null, connections.connections().length > 0),
+                      disabled: connections.loading() || connections.openingProvider() !== null,
+                    }
+                  : null,
               action: () =>
                 !decisionModel.editing() &&
                 !externalAgents.editor() &&
@@ -790,9 +837,28 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 externalAgents={externalAgents}
                 decisionModel={decisionModel}
                 imageGeneration={imageGeneration}
+                modelShares={modelShares}
               />
             ),
           );
+          effect(() => {
+            if (!openNewConnection() || connections.loading()) return;
+            untracked(() => {
+              if (connections.revision() === null) {
+                if (connections.connectionsFailed()) {
+                  openNewConnection.set(false);
+                  return;
+                }
+                void connections.loadConnections();
+                return;
+              }
+              openNewConnection.set(false);
+              if (sameValue(route(), connectionsRoute)) {
+                connections.newConnection();
+              }
+            });
+          });
+          return view;
         },
       },
       memory: {
@@ -1006,6 +1072,40 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 onOpenStageUri={openStageFromSettings ?? undefined}
               />
             ),
+          ),
+      },
+      imports: {
+        kind: 'settings',
+        search: () => settingsItems('imports'),
+        render: (props) =>
+          mountPage(
+            'imports',
+            imports,
+            props,
+            {
+              title: imports.title,
+              nested: imports.nested,
+              navigation: imports.navigation,
+              back: imports.back,
+              returnToRoot: imports.returnToRoot,
+              revealTarget: (id) => {
+                if (id === 'sources') {
+                  imports.openSources();
+                  return null;
+                }
+                const importTarget = parseImportSettingsPage(id);
+                if (importTarget) {
+                  imports.applyPageTarget(importTarget);
+                  return null;
+                }
+                return id === 'imports' ? null : id;
+              },
+              backLabel: imports.backLabel,
+              busy: imports.busy,
+              ownsError: () => true,
+              action: imports.headerAction,
+            },
+            () => <ImportSettings owner={imports} />,
           ),
       },
       'system-permissions': {

@@ -133,8 +133,15 @@ fn line_breaks() {
 
 #[test]
 fn links_and_images() {
+    let html = "<p><a href=\"https://x.dev\" title=\"t\">x</a> <img src=\"i.png\" alt=\"pic\"></p>";
     assert_eq!(
-        parse("<p><a href=\"https://x.dev\" title=\"t\">x</a> <img src=\"i.png\" alt=\"pic\"></p>"),
+        parse(html),
+        r#"doc(paragraph(<link>"x"), image{alt="pic",src="i.png"})"#
+    );
+    let inline = DomParser::from_schema(&starter::inline_image_schema())
+        .parse(html, &ParseOptions::default());
+    assert_eq!(
+        show(&inline),
         r#"doc(paragraph(<link>"x", " ", image{alt="pic",src="i.png"}))"#
     );
     // An anchor without href is no link.

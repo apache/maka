@@ -23,6 +23,7 @@ import type {
   AgentFileCandidates,
   AgentQueue,
   AgentExecution,
+  AgentGoalDetail,
   AgentGoalView,
   GoalControl,
   RunId,
@@ -47,6 +48,7 @@ export type ComposerReferenceInsertResult = 'applied' | 'composing' | 'rejected'
 
 export interface ComposerFocusHandle {
   focus(): void;
+  blur?(): void;
   bindKey(key: string, action: () => void, options?: { fallback?: boolean }): () => void;
   insertReference?(token: string): Promise<ComposerReferenceInsertResult>;
   insertText?(content: string): Promise<ComposerReferenceInsertResult>;
@@ -113,6 +115,7 @@ export interface ComposerUploadRow {
   name: string;
   kind: 'reading' | 'uploading' | 'failed' | 'unknown';
   error?: string;
+  permissionDenied?: boolean;
 }
 
 export interface ComposerAttachmentTarget {
@@ -199,6 +202,7 @@ export interface ComposerGoal {
   pending(): boolean;
   error(): string;
   create(objective: string, tokenBudget: number | null): Promise<boolean>;
+  edit(expected: AgentGoalDetail, objective: string): Promise<boolean>;
   change(action: GoalControl, budget?: { tokenBudget: number | null }): Promise<boolean>;
 }
 

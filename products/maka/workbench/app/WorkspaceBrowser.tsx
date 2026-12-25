@@ -23,7 +23,6 @@ import { AgentLoader, LOADING_DELAY_MS, LoadingIndicator, SidebarListSkeleton } 
 import {
   Button,
   radius,
-  SidebarTitleRow,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -35,7 +34,7 @@ import { InlineCallout, RegionEmptyError } from './Feedback';
 import { appUpdater } from './appUpdater';
 import { errorText, message, renderText } from './text';
 import { toast } from './toastStore';
-import { tr } from './locale';
+import { tr, isRtlLayout } from './locale';
 import {
   batch,
   cleanup,
@@ -67,6 +66,7 @@ import {
   controlDisabledStyle,
   floatingStyle,
   ink,
+  controlWellRadius,
   lineWidth,
   PILL,
   quietFocusStyle,
@@ -74,7 +74,10 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   raisedControlStyle,
-  selectedRowStyle,
+  segmentedThumbStyle,
+  sidebarLabelStyle,
+  sidebarSelectedRowStyle,
+  sidebarSelectedUsesSheet,
   stateLayer,
 } from './ui';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
@@ -91,7 +94,9 @@ import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { ComputerFilterPopover, type WorkspaceBrowserFleet } from './ComputerFilterPopover';
 import { scopeRoot } from './rootClient';
 import {
+  buildLogicalSessionGroups,
   buildSessionSubtitle,
+  collectLogicalGroupUnreadTargets,
   collectMultiComputerBotWorkers,
   countBotOpenChoices,
   collectMultiComputerUnreadTargets,
@@ -118,7 +123,18 @@ import {
   SessionGroupRenameDialog,
   SessionMoveToGroupDialog,
 } from './SessionGroupActions';
-import { assignSessionToGroup } from './sessionGroups';
+import {
+  assignSessionToLogicalGroup,
+  createSessionGroup,
+  createSessionGroupCreationCache,
+  deleteLogicalSessionGroup,
+  renameLogicalSessionGroup,
+  resolveCreateGroupTargetRoot,
+  type GroupControlHost,
+  type LogicalSessionGroup,
+  type MultiHostGroupMutationSummary,
+  type SessionGroup,
+} from './sessionGroups';
 import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
@@ -154,10 +170,25 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
-import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
+import {
+  ownTitleBar,
+  PANEL_INSET,
+  sidebarIconSize,
+  sidebarRowHeight,
+  TITLE_BAR_HEIGHT,
+  windowDrag,
+} from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { WhatsNewSidebarCard } from './WhatsNew';
-import { ContextMenu, Menu, Popover, holdSidebarHover } from './Workbench';
+import {
+  ContextMenu,
+  Menu,
+  Popover,
+  holdSidebarHover,
+  inlineSidebarTitle,
+  sidebarTopInset,
+} from './Workbench';
 
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
@@ -184,6 +215,8 @@ export type WorkspaceBrowserProps = {
   collapse(expectedSessionId: string | null): void;
   /** Resolves whether it opened; a side question opens as its card beside its conversation. */
   selectSession(id: string, expectedSessionId: string | null): Promise<boolean | 'superseded'>;
+  /** Warms a hovered or pressed local session ahead of selection. */
+  prefetchSession?(id: string): void;
   create(
     workspace: BrowserWorkspace,
     expectedSessionId: string | null,
@@ -255,7 +288,7 @@ const guideInset = 10;
 const nestInset = 16;
 // 16pt folderOpen icon + 8pt gap inside a project group row.
 const projectIndent = 24;
-const sidebarPadding = 12;
+const sidebarPadding = platform.idiom === 'terminal' ? 12 : 16;
 // The line runs on past a row, or bends into the last one of its family.
 function GuideLine(props: { last(): boolean; height(): number; offset?: () => number }) {
   return (
@@ -264,18 +297,18 @@ function GuideLine(props: { last(): boolean; height(): number; offset?: () => nu
         props.last()
           ? {
               position: 'absolute',
-              left: guideInset + (props.offset?.() ?? 0),
+              start: guideInset + (props.offset?.() ?? 0),
               top: 0,
               width: nestInset - guideInset,
               height: props.height() / 2,
-              borderLeftWidth: 1,
+              borderStartWidth: 1,
               borderBottomWidth: 1,
-              borderBottomLeftRadius: radius(6),
+              borderBottomStartRadius: radius(6),
               borderColor: C.muted,
             }
           : {
               position: 'absolute',
-              left: guideInset + (props.offset?.() ?? 0),
+              start: guideInset + (props.offset?.() ?? 0),
               top: 0,
               bottom: 0,
               width: 1,
@@ -310,13 +343,13 @@ function ConversationSortSwitch(props: {
         minHeight: 24,
         padding: 2,
         gap: 2,
-        borderRadius: radius(PILL),
+        borderRadius: controlWellRadius(radius(PILL), 2),
         backgroundColor: ink(0.055),
       }}
       indicatorStyle={{
         top: 2,
         bottom: 2,
-        ...raisedControlStyle(),
+        ...segmentedThumbStyle(),
         borderRadius: radius(PILL),
       }}
     >
@@ -374,10 +407,9 @@ function branchCaption(session: { title: string; branch?: AgentSession['branch']
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () => inlineTitleBar && (props.docked() || Boolean(props.pinSidebar));
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
-    fontSize: fontSizes.body,
+    ...sidebarLabelStyle,
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
     fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
@@ -395,8 +427,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     });
   };
   // Desktop rows hold one line; the terminal's also name the workspace.
-  const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
-  const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
+  const rowHeight = () =>
+    platform.idiom === 'terminal' ? (compact() ? 32 : 48) : sidebarRowHeight();
+  const navigationRowHeight = () =>
+    platform.idiom === 'terminal' ? (compact() ? 32 : 40) : sidebarRowHeight();
   const browser = props.browsing;
   const host = useHost();
   const listDockHeight = signal<number | null>(null);
@@ -601,10 +635,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const addingProject = () => Boolean(props.addingProject?.());
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
   const groupDialog = signal<
-    | { kind: 'create' }
-    | { kind: 'rename'; group: BrowserSessionGroup }
-    | { kind: 'delete'; group: BrowserSessionGroup }
-    | { kind: 'move'; sessionId: string; currentGroupId: string | null }
+    | { kind: 'create'; targetRootId: string | null }
+    | { kind: 'rename'; group: LogicalSessionGroup }
+    | { kind: 'delete'; group: LogicalSessionGroup }
+    | {
+        kind: 'move';
+        targetRootId: string | null;
+        sessionId: string;
+        currentGroupId: string | null;
+      }
     | null
   >(null);
   const groupBusyCount = signal(0);
@@ -765,13 +804,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   type SessionDropTarget =
     | { kind: 'pin' }
     | { kind: 'unpin' }
-    | { kind: 'group'; groupId: string }
+    | { kind: 'group'; groupKey: string }
     | { kind: 'ungroup' }
     | { kind: 'row'; sessionId: string };
   type ResolvedDropTarget =
     | { kind: 'pin'; label: string }
     | { kind: 'unpin'; label: string }
-    | { kind: 'group'; groupId: string; label: string }
+    | { kind: 'group'; groupKey: string; logicalGroup: LogicalSessionGroup; label: string }
     | { kind: 'ungroup'; label: string };
   const draggingGroupedSession = signal(false);
   const hasMultipleComputers = () => {
@@ -806,6 +845,95 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       return { ...group, name };
     });
   });
+  const remoteSessionGroupsMap = computed<ReadonlyMap<string, readonly SessionGroup[]>>(() => {
+    const fleet = props.fleet;
+    if (!fleet) return new Map();
+    const map = new Map<string, readonly SessionGroup[]>();
+    for (const [rId, state] of fleet.catalog.sessionGroups()) {
+      map.set(rId, state.groups);
+    }
+    return map;
+  });
+  const groupsByRootMap = computed<ReadonlyMap<string, readonly SessionGroup[]>>(() => {
+    const map = new Map<string, readonly SessionGroup[]>();
+    const fleet = props.fleet;
+    if (!fleet) {
+      map.set('', browser.sessionGroups());
+      return map;
+    }
+    if (fleet.localRootId !== null) {
+      map.set(fleet.localRootId, browser.sessionGroups());
+    }
+    for (const [rId, list] of remoteSessionGroupsMap()) {
+      map.set(rId, list);
+    }
+    if (fleet.localRootId === null) {
+      const activeId = fleet.activeRootId();
+      if (activeId && !map.has(activeId)) {
+        map.set(activeId, browser.sessionGroups());
+      }
+    }
+    return map;
+  });
+  const availableLogicalGroups = computed<LogicalSessionGroup[]>(() => {
+    const fleet = props.fleet;
+    if (!fleet) {
+      return browser.sessionGroups().map((cg) => {
+        const backing = { rootId: '', groupId: cg.id, name: cg.name };
+        return { key: `root::${cg.id}`, name: cg.name, backing: [backing], primary: backing };
+      });
+    }
+    return buildLogicalSessionGroups({
+      localRootId: fleet.localRootId,
+      activeRootId: fleet.activeRootId(),
+      roots: fleet.roots(),
+      localGroups: browser.sessionGroups(),
+      remoteSessionGroups: remoteSessionGroupsMap(),
+      computerFilter: fleet.computerFilter(),
+    });
+  });
+  const allSessionGroupsLoaded = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) return browser.sessionGroupsLoaded();
+    const filterRoot = fleet.computerFilter();
+    if (filterRoot !== null) {
+      if (fleet.localRootId !== null && filterRoot === fleet.localRootId) {
+        return browser.sessionGroupsLoaded();
+      }
+      if (!isFleetRootConnected(filterRoot)) return true;
+      const state = fleet.catalog.sessionGroups().get(filterRoot);
+      return state ? state.loaded || state.error !== undefined : false;
+    }
+    if (fleet.localRootId !== null && !browser.sessionGroupsLoaded()) return false;
+    for (const r of fleet.roots()) {
+      if (fleet.localRootId !== null && r.rootId === fleet.localRootId) continue;
+      if (!r.connected || !r.endpoints.includes('agent')) continue;
+      const state = fleet.catalog.sessionGroups().get(r.rootId);
+      if (state && !state.loaded && state.error === undefined) return false;
+    }
+    return true;
+  });
+  const activeSessionGroupsError = computed(() => {
+    const fleet = props.fleet;
+    if (!fleet) return browser.sessionGroupsError();
+    const filterRoot = fleet.computerFilter();
+    if (filterRoot !== null) {
+      if (fleet.localRootId !== null && filterRoot === fleet.localRootId) {
+        return browser.sessionGroupsError();
+      }
+      const err = fleet.catalog.sessionGroups().get(filterRoot)?.error;
+      return err ? renderText(errorText(err, 'Could not load conversations.')) : '';
+    }
+    if (fleet.localRootId !== null && browser.sessionGroupsError()) {
+      return browser.sessionGroupsError();
+    }
+    for (const state of fleet.catalog.sessionGroups().values()) {
+      if (state.error !== undefined) {
+        return renderText(errorText(state.error, 'Could not load conversations.'));
+      }
+    }
+    return browser.sessionGroupsError();
+  });
   const unifiedSidebar = computed(() => {
     const fleet = props.fleet;
     if (!fleet) {
@@ -825,19 +953,40 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         ...g,
         checkouts: [],
         headerComputer: null,
+        logicalGroup: g.customGroup
+          ? {
+              key: `root::${g.customGroup.id}`,
+              name: g.customGroup.name,
+              backing: [{ rootId: '', groupId: g.customGroup.id, name: g.customGroup.name }],
+              primary: { rootId: '', groupId: g.customGroup.id, name: g.customGroup.name },
+            }
+          : null,
         remoteOnly: false,
       }));
       return { groups, entriesByKey: entries };
     }
     const useFleetData = hasMultipleComputers() || fleet.localRootId === null;
+    const combinedRemoteRows = (() => {
+      if (!useFleetData) return [];
+      const baseRows = fleet.catalog.merged().rows;
+      if (!sortByGroup()) return baseRows;
+      const extraGrouped = fleet.catalog.groupedRows();
+      if (extraGrouped.length === 0) return baseRows;
+      const seen = new Set(baseRows.map((row) => remoteRowKey(row.ref)));
+      const missing = extraGrouped.filter((row) => !seen.has(remoteRowKey(row.ref)));
+      return missing.length > 0 ? [...baseRows, ...missing] : baseRows;
+    })();
     const merged = mergeMultiComputerSidebar({
       localRootId: fleet.localRootId,
       activeRootId: fleet.activeRootId(),
       roots: fleet.roots(),
       localGroups: localGroups(),
+      localCustomGroups: browser.sessionGroups(),
+      remoteSessionGroups: useFleetData ? remoteSessionGroupsMap() : undefined,
+      showEmptyUngrouped: sortByGroup() && draggingGroupedSession(),
       localSessionsById: sessionsById(),
       localWorkspaceLabel,
-      remoteRows: useFleetData ? fleet.catalog.merged().rows : [],
+      remoteRows: combinedRemoteRows,
       remoteProjectGroups: useFleetData ? fleet.catalog.groups() : [],
       repoIdentity: (rId, p) => fleet.catalog.repoIdentity(rId, p),
       computerFilter: fleet.computerFilter(),
@@ -907,46 +1056,146 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     }
     return map;
   });
+  const groupCreationCache = createSessionGroupCreationCache();
+  cleanup(() => groupCreationCache.clear());
+  const hostForRoot = async (targetRootId: string | null): Promise<Host> => {
+    const fleet = props.fleet;
+    if (
+      !fleet ||
+      targetRootId === null ||
+      targetRootId === '' ||
+      targetRootId === fleet.localRootId
+    ) {
+      return host;
+    }
+    const scopedApplication = await scopeRoot(targetRootId);
+    return createHost(scopedApplication as unknown as UiHost);
+  };
+  const isGroupTargetRootOnline = (targetRootId: string | null): boolean => {
+    const fleet = props.fleet;
+    if (!fleet || targetRootId === null || targetRootId === '') return !props.connectionLost();
+    if (fleet.localRootId !== null && targetRootId === fleet.localRootId) {
+      return !props.connectionLost();
+    }
+    return isFleetRootConnected(targetRootId);
+  };
+  const createTargetRootId = (): string | null => {
+    const fleet = props.fleet;
+    if (!fleet) return null;
+    return resolveCreateGroupTargetRoot({
+      computerFilter: fleet.computerFilter(),
+      localRootId: fleet.localRootId,
+      activeRootId: fleet.activeRootId(),
+      roots: fleet.roots(),
+    });
+  };
+  const canCreateGroup = () => {
+    const fleet = props.fleet;
+    if (!fleet) return !props.connectionLost();
+    const targetId = createTargetRootId();
+    return targetId !== null && isGroupTargetRootOnline(targetId);
+  };
+  const reportMultiHostGroupSummary = (
+    kind: 'rename' | 'delete',
+    summary: MultiHostGroupMutationSummary,
+  ) => {
+    if (summary.offlineRootNames.length > 0) {
+      toast.show({
+        id: 'workbench.session-group-offline-skipped',
+        tone: 'warning',
+        message: tr(
+          kind === 'rename'
+            ? 'Renamed on online computers. Skipped offline: {computers}.'
+            : 'Deleted on online computers. Skipped offline: {computers}.',
+          { computers: summary.offlineRootNames.join(', ') },
+        ),
+      });
+    }
+    if (summary.failed.length > 0) {
+      toast.show({
+        id: 'workbench.session-group-partial-error',
+        tone: 'danger',
+        message: tr('Updated some computers, but failed on: {computers}.', {
+          computers: summary.failed.map((item) => item.rootName).join(', '),
+        }),
+      });
+    }
+  };
+  const canDragEntry = (entry: UnifiedSessionEntry): boolean => {
+    if (entry.session.archived || entry.session.kind !== 'agent' || groupBusy()) return false;
+    if (entry.isLocal) return !props.connectionLost();
+    return !entry.mirrored && isFleetRootConnected(entry.ref.rootId);
+  };
   const resolveDropTarget = (data: SessionDropTarget): ResolvedDropTarget | null => {
     if (data.kind === 'pin') return { kind: 'pin', label: tr('Pinned') };
     if (data.kind === 'unpin') return { kind: 'unpin', label: tr('Unpin') };
     if (data.kind === 'ungroup') return { kind: 'ungroup', label: tr('Ungrouped') };
     if (data.kind === 'group') {
-      const target = browser.sessionGroups().find((item) => item.id === data.groupId);
-      return target ? { kind: 'group', groupId: target.id, label: target.name } : null;
+      const target = groupsById().get(data.groupKey);
+      return target?.logicalGroup
+        ? {
+            kind: 'group',
+            groupKey: target.key,
+            logicalGroup: target.logicalGroup,
+            label: target.name,
+          }
+        : null;
     }
     if (!sortByGroup()) return null;
     const enclosing = sessionGroupById().get(data.sessionId);
     if (!enclosing) return null;
     if (enclosing.pinned) return { kind: 'pin', label: tr('Pinned') };
-    if (enclosing.customGroup) {
+    if (enclosing.logicalGroup) {
       return {
         kind: 'group',
-        groupId: enclosing.customGroup.id,
-        label: enclosing.customGroup.name,
+        groupKey: enclosing.key,
+        logicalGroup: enclosing.logicalGroup,
+        label: enclosing.name,
       };
     }
     if (enclosing.key === 'ungrouped') return { kind: 'ungroup', label: tr('Ungrouped') };
     return null;
   };
-  const runGroupAssignment = (
-    session: AgentSession,
-    groupId: string | null,
+  const changeEntryPin = async (entry: UnifiedSessionEntry, kind: 'pin' | 'unpin') => {
+    if (entry.isLocal) {
+      await props.changeSession(
+        { kind, session: sessionActionTarget(entry.session) },
+        props.selected(),
+      );
+      return;
+    }
+    const scoped = await hostForRoot(entry.ref.rootId);
+    await performSessionAction(
+      async (method, input) =>
+        unwrapControlReceipt(method, (await scoped.control(method, input)).reply),
+      { kind, session: sessionActionTarget(entry.session) },
+    );
+    props.fleet?.catalog.refresh();
+  };
+  const runEntryGroupAssignment = (
+    entry: UnifiedSessionEntry,
+    targetGroup: LogicalSessionGroup | null,
+    expandGroupKey: string | null,
     unpinFirst: boolean,
   ) => {
     void (async () => {
       groupBusyCount.set(groupBusyCount() + 1);
       try {
-        if (unpinFirst && session.pinned) {
-          await props.changeSession(
-            { kind: 'unpin', session: sessionActionTarget(session) },
-            props.selected(),
-          );
+        if (unpinFirst && entry.session.pinned) {
+          await changeEntryPin(entry, 'unpin');
         }
-        await assignSessionToGroup(host, session.id, groupId);
-        if (groupId !== null && collapsed().has(`custom:${groupId}`)) {
+        const targetRootId = entry.ref.rootId;
+        await assignSessionToLogicalGroup({
+          targetRootId,
+          sessionId: entry.ref.sessionId,
+          targetGroup,
+          existingRootGroups: groupsByRootMap().get(targetRootId) ?? [],
+          hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+          creationCache: groupCreationCache,
+        });
+        if (expandGroupKey !== null && collapsed().has(expandGroupKey)) {
           const next = new Set(collapsed());
-          next.delete(`custom:${groupId}`);
+          next.delete(expandGroupKey);
           collapsed.set(next);
         }
       } catch (reason) {
@@ -960,48 +1209,62 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       }
     })();
   };
-  const sessionDrop = createDropSession<AgentSession, SessionDropTarget>({
-    canDrop: (session, target) => {
-      if (session.archived || props.connectionLost() || groupBusy()) return false;
+  const sessionDrop = createDropSession<UnifiedSessionEntry, SessionDropTarget>({
+    canDrop: (entry, target) => {
+      if (!canDragEntry(entry)) return false;
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return false;
-      if (resolved.kind === 'pin') return !session.pinned;
-      if (resolved.kind === 'unpin') return session.pinned;
+      if (resolved.kind === 'pin') return !entry.session.pinned;
+      if (resolved.kind === 'unpin') return entry.session.pinned;
       if (resolved.kind === 'group') {
-        return session.pinned || (session.groupId ?? null) !== resolved.groupId;
+        const currentGid = entry.session.groupId ?? null;
+        const alreadyInGroup =
+          currentGid !== null &&
+          resolved.logicalGroup.backing.some(
+            (b) => b.rootId === entry.ref.rootId && b.groupId === currentGid,
+          );
+        return entry.session.pinned || !alreadyInGroup;
       }
-      return session.pinned || Boolean(session.groupId);
+      return entry.session.pinned || Boolean(entry.session.groupId);
     },
     onHoverDwell: (target) => {
       const resolved = resolveDropTarget(target.data);
       if (resolved?.kind !== 'group') return false;
-      const key = `custom:${resolved.groupId}`;
+      const key = resolved.groupKey;
       if (!collapsed().has(key)) return false;
       const next = new Set(collapsed());
       next.delete(key);
       collapsed.set(next);
       return true;
     },
-    onDrop: (session, target) => {
+    onDrop: (entry, target) => {
       const resolved = resolveDropTarget(target.data);
       if (!resolved) return;
       if (resolved.kind === 'pin' || resolved.kind === 'unpin') {
-        void props.changeSession(
-          { kind: resolved.kind, session: sessionActionTarget(session) },
-          props.selected(),
-        );
+        void changeEntryPin(entry, resolved.kind).catch((reason) => {
+          toast.show({
+            id: 'workbench.session-group-error',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not update the conversation.')),
+          });
+        });
         return;
       }
       if (resolved.kind === 'group') {
-        runGroupAssignment(session, resolved.groupId, session.pinned);
+        runEntryGroupAssignment(
+          entry,
+          resolved.logicalGroup,
+          resolved.groupKey,
+          entry.session.pinned,
+        );
         return;
       }
-      runGroupAssignment(session, null, session.pinned);
+      runEntryGroupAssignment(entry, null, null, entry.session.pinned);
     },
   });
   effect(() => {
     const active = sessionDrop.state();
-    draggingGroupedSession.set(Boolean(active?.item.groupId));
+    draggingGroupedSession.set(Boolean(active?.item.session.groupId));
   });
   holdSidebarHover(
     () => addingProject() || Boolean(props.projectActionBusy?.()) || sessionDrop.state() !== null,
@@ -1011,9 +1274,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const target = sessionDrop.state()?.target;
     return target ? resolveDropTarget(target.data) : null;
   });
-  const hoveredCustomGroupId = () => {
+  const hoveredCustomGroupKey = () => {
     const resolved = activeResolvedDropTarget();
-    return resolved?.kind === 'group' ? resolved.groupId : null;
+    return resolved?.kind === 'group' ? resolved.groupKey : null;
   };
   const hoveredUngrouped = () => activeResolvedDropTarget()?.kind === 'ungroup';
   const renderedSessionIds = computed(() =>
@@ -1047,7 +1310,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const items: string[] = [];
     const includeProjectsSection = showProjectsSection();
     const includeGroupsSection = showGroupsSection();
-    const hasCustomGroups = browser.sessionGroups().length > 0;
+    const hasCustomGroups = groups().some((group) => Boolean(group.customGroup));
     let projectsSectionInserted = false;
     let groupsSectionInserted = false;
     for (const group of groups()) {
@@ -1059,10 +1322,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         items.push('section:groups');
         if (
           !hasCustomGroups &&
-          browser.sessionGroupsLoaded() &&
+          allSessionGroupsLoaded() &&
           !browser.loading() &&
           !browser.error() &&
-          !browser.sessionGroupsError()
+          !activeSessionGroupsError()
         ) {
           items.push('empty:groups');
         }
@@ -1091,10 +1354,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       items.push('section:groups');
       if (
         !hasCustomGroups &&
-        browser.sessionGroupsLoaded() &&
+        allSessionGroupsLoaded() &&
         !browser.loading() &&
         !browser.error() &&
-        !browser.sessionGroupsError()
+        !activeSessionGroupsError()
       )
         items.push('empty:groups');
     }
@@ -1112,6 +1375,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
   const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   let selectSequence = 0;
+  let hoverPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimer !== undefined) {
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = undefined;
+    }
+  };
+  cleanup(cancelHoverPrefetch);
+  const schedulePrefetch = (id: string) => {
+    cancelHoverPrefetch();
+    if (!props.prefetchSession || id === props.selected()) return;
+    hoverPrefetchTimer = setTimeout(() => {
+      hoverPrefetchTimer = undefined;
+      if (alive && id !== props.selected()) props.prefetchSession?.(id);
+    }, 80);
+  };
+  const prefetchNow = (id: string) => {
+    cancelHoverPrefetch();
+    if (!props.prefetchSession || id === props.selected()) return;
+    props.prefetchSession(id);
+  };
   const select = async ({ id }: { id: string; origin: string | null }) => {
     if (!alive) return;
     const sequence = ++selectSequence;
@@ -1189,6 +1473,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // Automatically load additional pages driven by visible-row progress and active paging
   // demand (scroll-to-end or underfilled viewport) so large collapsed/capped projects never
   // stall NSH List's onLoadMore on an unchanged row count.
+  effect(() => {
+    if (!sortByGroup()) return;
+    const releaseLocal = browser.acquireGroupedSessions();
+    const releaseRemote = props.fleet?.catalog.acquireGroupedSessions();
+    return () => {
+      releaseLocal();
+      releaseRemote?.();
+    };
+  });
   effect(() => {
     const fleet = props.fleet;
     if (!fleet) return;
@@ -1364,16 +1657,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         minHeight: 0,
         backgroundColor: C.chrome,
         padding: sidebarPadding,
-        // Docked, its top row is the window's title bar there (unless the top chrome bar owns it).
-        paddingTop: titleBarRow() ? 0 : topChromeBar ? 4 : sidebarPadding,
+        paddingTop: sidebarTopInset(),
+        paddingBottom: platform.idiom === 'terminal' ? sidebarPadding : PANEL_INSET,
         gap: 8,
       }}
     >
       <If when={platform.idiom === 'terminal'}>
         <View
-          desktop={titleBarRow() ? windowDrag : undefined}
           style={{
-            height: titleBarRow() ? TITLE_BAR_HEIGHT : compact() ? 32 : 40,
+            height: compact() ? 32 : 40,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
@@ -1387,131 +1679,78 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Text>
         </View>
       </If>
-      <If when={platform.idiom !== 'terminal' && titleBarRow()}>
-        <SidebarTitleRow
-          toggle={inputAction(props.collapse, props.selected())}
-          pin={props.pinSidebar}
-          hover={props.sidebarHover}
-        />
+      <If when={inlineSidebarTitle()}>
+        <View desktop={windowDrag} style={{ height: TITLE_BAR_HEIGHT, flexShrink: 0 }} />
       </If>
       <If when={roomsSwitch()}>{props.modeSwitch?.()}</If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
-        {(() => {
-          const importHovered = signal(false);
-          return (
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-              <Button
-                accessibilityLabel={tr('New conversation')}
-                ref={(node) => {
-                  if (platform.idiom === 'terminal') return;
-                  navigationTarget = node;
-                  focusBrowser();
-                }}
-                disabled={props.switching()}
-                onPress={() => {
-                  const fleet = props.fleet;
-                  if (fleet) {
-                    const filter = fleet.computerFilter();
-                    if (
-                      filter &&
-                      (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
-                    ) {
-                      fleet.newConversationOn(filter);
-                      return;
-                    }
-                    const connectedRoots = fleet
-                      .roots()
-                      .filter((r) => r.connected && r.endpoints.includes('agent'));
-                    if (
-                      filter === null &&
-                      (connectedRoots.length > 1 || fleet.localRootId === null)
-                    ) {
-                      fleet.newConversationMulti();
-                      return;
-                    }
-                  }
-                  inputAction(props.newConversation, props.selected())();
-                }}
-                style={{
-                  // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
-                  // its icon stays on the rows' lane.
-                  ...raisedControlStyle(),
-                  flex: 1,
-                  minWidth: 0,
-                  borderRadius: radius(8),
-                  paddingHorizontal: 8,
-                  height: navigationRowHeight(),
-                  flexDirection: 'row',
-                  gap: 8,
-                  paddingVertical: 8,
-                  alignItems: 'center',
-                }}
-                hoverStyle={
-                  platform.idiom === 'terminal'
-                    ? { backgroundColor: C.pressed }
-                    : { backgroundColor: layered(C.sheet, 'quiet') }
-                }
-                activeStyle={
-                  platform.idiom === 'terminal'
-                    ? { backgroundColor: C.pressed }
-                    : { backgroundColor: layered(C.sheet, 'press') }
-                }
-                focusStyle={
-                  platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
-                }
-                disabledStyle={controlDisabledStyle}
-              >
-                <Icon name="squarePen" color={C.secondary} />
-                <Text
-                  style={[
-                    { color: navText(), fontSize: fontSizes.body, flex: 1, minWidth: 0 },
-                    { numberOfLines: 1, textOverflow: 'ellipsis' },
-                  ]}
-                >
-                  {tr('New conversation')}
-                </Text>
-              </Button>
-              <If when={Boolean(props.importConversation)}>
-                <Button
-                  testID="sidebar-import-conversation"
-                  surface="subtle"
-                  accessibilityLabel={tr('Import conversation…')}
-                  tooltip={textTooltip(() => tr('Import conversation…'))}
-                  disabled={props.switching()}
-                  onMouseEnter={() => importHovered.set(true)}
-                  onMouseLeave={() => importHovered.set(false)}
-                  onPress={() => props.importConversation?.()}
-                  style={{
-                    width: 32,
-                    height: 32,
-                    flexShrink: 0,
-                    borderRadius: radius(8),
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                  hoverStyle={
-                    platform.idiom === 'terminal'
-                      ? { backgroundColor: C.pressed }
-                      : { backgroundColor: stateLayer('quiet') }
-                  }
-                  activeStyle={
-                    platform.idiom === 'terminal'
-                      ? { backgroundColor: C.pressed }
-                      : { backgroundColor: stateLayer('press') }
-                  }
-                  focusStyle={
-                    platform.idiom === 'terminal'
-                      ? { backgroundColor: C.pressed }
-                      : quietFocusStyle()
-                  }
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Icon name="download" color={importHovered() ? C.secondary : C.muted} />
-                </Button>
-              </If>
-            </View>
-          );
-        })()}
+        <Button
+          accessibilityLabel={tr('New conversation')}
+          ref={(node) => {
+            if (platform.idiom === 'terminal') return;
+            navigationTarget = node;
+            focusBrowser();
+          }}
+          disabled={props.switching()}
+          onPress={() => {
+            const fleet = props.fleet;
+            if (fleet) {
+              const filter = fleet.computerFilter();
+              if (
+                filter &&
+                (filter !== fleet.localRootId || fleet.activeRootId() !== fleet.localRootId)
+              ) {
+                fleet.newConversationOn(filter);
+                return;
+              }
+              const connectedRoots = fleet
+                .roots()
+                .filter((r) => r.connected && r.endpoints.includes('agent'));
+              if (filter === null && (connectedRoots.length > 1 || fleet.localRootId === null)) {
+                fleet.newConversationMulti();
+                return;
+              }
+            }
+            inputAction(props.newConversation, props.selected())();
+          }}
+          style={{
+            // On the desktop a raised control a step out of the sidebar; its ring is drawn, so
+            // its icon stays on the rows' lane.
+            ...raisedControlStyle(),
+            borderRadius: radius(CONTROL_RADIUS),
+            paddingHorizontal: 8,
+            minHeight: navigationRowHeight(),
+            height: navigationRowHeight(),
+            flexDirection: 'row',
+            gap: 8,
+            paddingVertical: 0,
+            alignItems: 'center',
+          }}
+          hoverStyle={
+            platform.idiom === 'terminal'
+              ? { backgroundColor: C.pressed }
+              : { backgroundColor: layered(C.sheet, 'quiet') }
+          }
+          activeStyle={
+            platform.idiom === 'terminal'
+              ? { backgroundColor: C.pressed }
+              : { backgroundColor: layered(C.sheet, 'press') }
+          }
+          focusStyle={
+            platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
+          }
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="squarePen" size={sidebarIconSize()} color={C.secondary} />
+          <Text
+            style={[
+              { ...sidebarLabelStyle, color: navText(), flex: 1, minWidth: 0 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {tr('New conversation')}
+          </Text>
+        </Button>
         <If when={platform.idiom === 'terminal'}>
           <Button
             accessibilityLabel={tr('Choose workspace scope')}
@@ -1546,23 +1785,22 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             flexDirection: 'row',
             alignItems: 'center',
             paddingHorizontal: 8,
+            paddingVertical: 0,
             gap: 8,
-            height: 32,
+            minHeight: navigationRowHeight(),
+            height: navigationRowHeight(),
             backgroundColor: platform.idiom === 'terminal' ? C.background : 'transparent',
-            borderRadius: radius(8),
+            borderRadius: radius(CONTROL_RADIUS),
           }}
           surface="subtle"
           focusStyle={platform.idiom === 'terminal' ? controlFocusStyle() : quietFocusStyle()}
         >
-          <Icon name="search" color={C.secondary} />
+          <Icon name="search" size={sidebarIconSize()} color={C.secondary} />
           <If
             when={platform.idiom === 'terminal'}
             else={
               <Text
-                style={[
-                  { color: navText(), flex: 1, fontSize: fontSizes.body },
-                  { numberOfLines: 1 },
-                ]}
+                style={[{ ...sidebarLabelStyle, color: navText(), flex: 1 }, { numberOfLines: 1 }]}
               >
                 {tr('Search conversations')}
               </Text>
@@ -1581,6 +1819,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         <If when={showBotNav()}>
           <Button
             accessibilityLabel={tr('Baka')}
+            accessibilityState={{ current: botSelected() ? 'page' : undefined }}
             disabled={props.switching()}
             onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
@@ -1588,22 +1827,28 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 ? { backgroundColor: 'transparent' }
                 : platform.idiom === 'terminal'
                   ? { backgroundColor: C.line }
-                  : selectedRowStyle()),
+                  : sidebarSelectedRowStyle()),
               height: navigationRowHeight(),
               flexDirection: 'row',
               gap: 8,
               paddingHorizontal: 8,
-              paddingVertical: 8,
+              paddingVertical: 0,
               alignItems: 'center',
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
-            surface="subtle"
+            surface={botSelected() && sidebarSelectedUsesSheet() ? 'filled' : 'subtle'}
+            fill={C.sheet}
             focusStyle={
               platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="baka" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
+            <Icon
+              name="baka"
+              size={sidebarIconSize()}
+              color={botSelected() ? C.text : C.secondary}
+              filled={botSelected()}
+            />
             <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
             <If
               when={botOpenChoiceCount() > 0}
@@ -1648,7 +1893,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.key}>
             {(worker) => (
-              <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
+              <View style={{ height: navigationRowHeight(), paddingStart: nestInset }}>
                 <GuideLine
                   last={() =>
                     moreBotWorkers() === 0 && shownBotWorkers().at(-1)?.key === worker().key
@@ -1660,6 +1905,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     title: worker().title || tr('Untitled conversation'),
                   })}
                   selected={isBotWorkerSelected(worker())}
+                  accessibilityState={{
+                    current: isBotWorkerSelected(worker()) ? 'page' : undefined,
+                  }}
                   onPress={() => {
                     const current = worker();
                     if (
@@ -1682,18 +1930,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     alignItems: 'center',
                     gap: 6,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
+                    borderRadius: radius(CONTROL_RADIUS),
                     ...(isBotWorkerSelected(worker())
-                      ? selectedRowStyle()
+                      ? sidebarSelectedRowStyle()
                       : { backgroundColor: 'transparent' }),
                   }}
-                  surface="subtle"
+                  surface={
+                    isBotWorkerSelected(worker()) && sidebarSelectedUsesSheet()
+                      ? 'filled'
+                      : 'subtle'
+                  }
+                  fill={C.sheet}
                   focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Text
                     style={[
-                      { color: navText(), fontSize: fontSizes.secondary, flex: 1, minWidth: 0 },
+                      { ...sidebarLabelStyle, color: navText(), flex: 1, minWidth: 0 },
                       { numberOfLines: 1 },
                     ]}
                   >
@@ -1722,7 +1975,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             )}
           </Each>
           <If when={moreBotWorkers() > 0}>
-            <View style={{ height: navigationRowHeight(), paddingLeft: nestInset }}>
+            <View style={{ height: navigationRowHeight(), paddingStart: nestInset }}>
               <GuideLine last={() => true} height={navigationRowHeight} />
               <Button
                 accessibilityLabel={tr('{count} more in Baka', { count: moreBotWorkers() })}
@@ -1735,7 +1988,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   flex: 1,
                   justifyContent: 'center',
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
+                  borderRadius: radius(CONTROL_RADIUS),
                 }}
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
@@ -1751,6 +2004,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           <Button
             accessibilityLabel={tr('Automations')}
             selected={automationsSelected()}
+            accessibilityState={{ current: automationsSelected() ? 'page' : undefined }}
             disabled={props.connectionLost()}
             onPress={openAutomationsNav}
             style={{
@@ -1758,16 +2012,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 ? { backgroundColor: 'transparent' }
                 : platform.idiom === 'terminal'
                   ? { backgroundColor: C.line }
-                  : selectedRowStyle()),
+                  : sidebarSelectedRowStyle()),
               height: navigationRowHeight(),
               flexDirection: 'row',
               gap: 8,
               paddingHorizontal: 8,
-              paddingVertical: 8,
+              paddingVertical: 0,
               alignItems: 'center',
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
-            surface="subtle"
+            surface={automationsSelected() && sidebarSelectedUsesSheet() ? 'filled' : 'subtle'}
+            fill={C.sheet}
             focusStyle={
               platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
             }
@@ -1775,6 +2030,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="activity"
+              size={sidebarIconSize()}
               color={automationsSelected() ? C.text : C.secondary}
               filled={automationsSelected()}
             />
@@ -1793,17 +2049,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               gap: 8,
               paddingHorizontal: 8,
+              paddingVertical: 0,
+              minHeight: navigationRowHeight(),
               height: navigationRowHeight(),
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
             surface="subtle"
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="rooms" color={C.secondary} />
-            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
-              {tr('Rooms')}
-            </Text>
+            <Icon name="rooms" size={sidebarIconSize()} color={C.secondary} />
+            <Text style={{ ...sidebarLabelStyle, color: navText(), flex: 1 }}>{tr('Rooms')}</Text>
           </Button>
         </If>
 
@@ -1821,14 +2077,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               alignItems: 'center',
               gap: 8,
               paddingHorizontal: 8,
+              paddingVertical: 0,
+              minHeight: navigationRowHeight(),
               height: navigationRowHeight(),
-              borderRadius: radius(8),
+              borderRadius: radius(CONTROL_RADIUS),
             }}
             selectedStyle={{ backgroundColor: C.raised }}
             focusStyle={controlFocusStyle()}
           >
             <Icon
               name="inbox"
+              size={sidebarIconSize()}
               color={browser.filter() === 'needs_you' ? C.text : C.secondary}
               filled={browser.filter() === 'needs_you'}
             />
@@ -1861,15 +2120,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   alignItems: 'center',
                   gap: 8,
                   paddingHorizontal: 8,
+                  paddingVertical: 0,
+                  minHeight: navigationRowHeight(),
                   height: navigationRowHeight(),
-                  borderRadius: radius(8),
+                  borderRadius: radius(CONTROL_RADIUS),
                 }}
                 selectedStyle={{ backgroundColor: stateLayer('selected') }}
                 surface="subtle"
                 focusStyle={quietFocusStyle()}
               >
-                <Icon name="mosaic" color={C.muted} />
-                <Text style={{ color: C.muted, flex: 1, fontSize: fontSizes.body }}>
+                <Icon name="mosaic" size={sidebarIconSize()} color={C.muted} />
+                <Text style={{ ...sidebarLabelStyle, color: C.muted, flex: 1 }}>
                   {tr('More features')}
                 </Text>
               </Button>
@@ -2049,12 +2310,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             alignItems: 'center',
             gap: 8,
             paddingHorizontal: 8,
+            paddingVertical: 0,
+            minHeight: navigationRowHeight(),
+            height: navigationRowHeight(),
+            borderRadius: radius(CONTROL_RADIUS),
           }}
           surface="subtle"
           focusStyle={quietFocusStyle()}
         >
-          <Icon name="back" color={C.secondary} />
-          <Text style={{ color: C.text, fontWeight: fontWeights.medium }}>{tr('Archived')}</Text>
+          <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+          <Text
+            style={{ color: C.text, fontSize: fontSizes.secondary, fontWeight: fontWeights.medium }}
+          >
+            {tr('Archived')}
+          </Text>
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
@@ -2070,7 +2339,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           Boolean(
             browser.error() ||
               browser.projectError() ||
-              (sortByGroup() && browser.sessionGroupsError()),
+              (sortByGroup() && activeSessionGroupsError()),
           )
         }
       >
@@ -2080,7 +2349,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           message={String(
             browser.error() ||
               browser.projectError() ||
-              (sortByGroup() ? browser.sessionGroupsError() : ''),
+              (sortByGroup() ? activeSessionGroupsError() : ''),
           )}
           action={{ label: tr('Refresh'), onPress: inputAction(refresh, null) }}
         />
@@ -2104,7 +2373,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           !choosingWorkspace() &&
           browser.filter() === 'all' &&
           Boolean(sessionDrop.state()) &&
-          !sessionDrop.state()!.item.pinned &&
+          !sessionDrop.state()!.item.session.pinned &&
           !hasPinned()
         }
       >
@@ -2171,9 +2440,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           // sidebar padding so it runs there, clear of the rows' times and buttons,
           // and 2pt in from the edge, clear of the docked sidebar's resize handle.
           contentStyle={
-            platform.idiom === 'terminal' ? undefined : { paddingRight: sidebarPadding }
+            platform.idiom === 'terminal'
+              ? undefined
+              : isRtlLayout()
+                ? { paddingLeft: sidebarPadding }
+                : { paddingRight: sidebarPadding }
           }
-          scrollbarInset={platform.idiom === 'terminal' ? undefined : { right: 2 }}
+          scrollbarInset={
+            platform.idiom === 'terminal' ? undefined : isRtlLayout() ? { left: 2 } : { right: 2 }
+          }
           estimatedItemSize={rowHeight()}
           empty={() => (
             <View
@@ -2190,7 +2465,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   Boolean(
                     browser.error() ||
                       browser.projectError() ||
-                      (sortByGroup() && browser.sessionGroupsError()),
+                      (sortByGroup() && activeSessionGroupsError()),
                   )
                 }
                 else={
@@ -2209,7 +2484,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           surface="subtle"
                           accessibilityLabel={tr('Import conversation…')}
                           disabled={props.switching()}
-                          onPress={() => props.importConversation?.()}
+                          onPress={() => {
+                            const filter = props.fleet?.computerFilter();
+                            props.importConversation?.(filter ? { rootId: filter } : undefined);
+                          }}
                           style={{
                             ...controlStyle(),
                             height: 32,
@@ -2245,7 +2523,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                   title={String(
                     browser.error() ||
                       browser.projectError() ||
-                      (sortByGroup() ? browser.sessionGroupsError() : ''),
+                      (sortByGroup() ? activeSessionGroupsError() : ''),
                   )}
                   retry={inputAction(refresh, null)}
                   retryLabel={tr('Refresh browser')}
@@ -2258,7 +2536,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           style={{
             flex: 1,
             minHeight: 32,
-            marginRight: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
+            marginEnd: platform.idiom === 'terminal' ? 0 : -sidebarPadding,
           }}
           accessibilityLabel={choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')}
         >
@@ -2268,7 +2546,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 if (choosingWorkspace()) {
                   if (key() === 'action:add-project') {
                     return (
-                      <View style={{ flexDirection: 'row', height: 32 }}>
+                      <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
                         <Button
                           accessibilityLabel={tr('Add project')}
                           disabled={
@@ -2320,7 +2598,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           flex: 1,
                           paddingHorizontal: 8,
                           justifyContent: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
@@ -2370,15 +2648,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
-                        height: 28,
+                        height: navigationRowHeight(),
                         marginTop: key() === rowIds()[0] ? 0 : 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         borderWidth: lineWidth(),
                         borderColor: unpinHovered() ? C.accent : 'transparent',
                         backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                       }}
                     >
-                      <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                      <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
                         <Text
                           role="header"
                           style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
@@ -2399,11 +2677,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         }
                         onPress={props.addProject ? inputAction(props.addProject, null) : undefined}
                         style={{
-                          width: 32,
-                          height: 28,
+                          width: navigationRowHeight(),
+                          height: navigationRowHeight(),
                           alignItems: 'center',
                           justifyContent: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         hoverStyle={{ backgroundColor: stateLayer('quiet') }}
                         activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -2419,7 +2697,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 if (key() === 'empty:projects') {
                   return (
-                    <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                    <View
+                      style={{
+                        height: navigationRowHeight(),
+                        justifyContent: 'center',
+                        paddingHorizontal: 8,
+                      }}
+                    >
                       <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
                         {tr('No projects yet.')}
                       </Text>
@@ -2438,15 +2722,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       style={{
                         flexDirection: 'row',
                         alignItems: 'center',
-                        height: 28,
+                        height: navigationRowHeight(),
                         marginTop: key() === rowIds()[0] ? 0 : 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         borderWidth: lineWidth(),
                         borderColor: unpinHovered() ? C.accent : 'transparent',
                         backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
                       }}
                     >
-                      <View style={{ flex: 1, minWidth: 0, paddingLeft: 8 }}>
+                      <View style={{ flex: 1, minWidth: 0, paddingStart: 8 }}>
                         <Text
                           role="header"
                           style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}
@@ -2457,14 +2741,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       <Button
                         accessibilityLabel={tr('New group')}
                         tooltip={textTooltip(() => tr('New group'))}
-                        disabled={props.connectionLost() || groupBusy()}
-                        onPress={() => groupDialog.set({ kind: 'create' })}
+                        disabled={!canCreateGroup() || groupBusy()}
+                        onPress={() =>
+                          groupDialog.set({ kind: 'create', targetRootId: createTargetRootId() })
+                        }
                         style={{
-                          width: 32,
-                          height: 28,
+                          width: navigationRowHeight(),
+                          height: navigationRowHeight(),
                           alignItems: 'center',
                           justifyContent: 'center',
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         hoverStyle={{ backgroundColor: stateLayer('quiet') }}
                         activeStyle={{ backgroundColor: stateLayer('press') }}
@@ -2478,7 +2764,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 }
                 if (key() === 'empty:groups') {
                   return (
-                    <View style={{ height: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+                    <View
+                      style={{
+                        height: navigationRowHeight(),
+                        justifyContent: 'center',
+                        paddingHorizontal: 8,
+                      }}
+                    >
                       <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
                         {tr('No groups yet.')}
                       </Text>
@@ -2499,7 +2791,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     );
                   };
                   return (
-                    <View style={{ flexDirection: 'row', height: 28 }}>
+                    <View style={{ flexDirection: 'row', height: navigationRowHeight() }}>
                       <Button
                         accessibilityLabel={tr(
                           open()
@@ -2513,12 +2805,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 6,
-                          paddingLeft:
+                          paddingStart:
                             showProjectsSection() || groupKey.startsWith('custom:')
                               ? 8 + projectIndent
                               : 8,
-                          paddingRight: 8,
-                          borderRadius: radius(8),
+                          paddingEnd: 8,
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
@@ -2547,11 +2839,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           { label: tr('Unpin'), priority: 10, clip: 'list' },
                         )}
                         style={{
-                          height: 28,
+                          height: navigationRowHeight(),
                           justifyContent: 'center',
                           paddingHorizontal: 8,
                           marginTop: key() === rowIds()[0] ? 0 : 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                           borderWidth: lineWidth(),
                           borderColor: unpinHovered() ? C.accent : 'transparent',
                           backgroundColor: unpinHovered() ? stateLayer('selected') : 'transparent',
@@ -2581,9 +2873,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
-                          height: 28,
+                          height: navigationRowHeight(),
                           marginTop: key() === rowIds()[0] ? 0 : 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                           borderWidth: lineWidth(),
                           borderColor: ungroupedDropHovered() ? C.accent : 'transparent',
                           backgroundColor: ungroupedDropHovered()
@@ -2599,12 +2891,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           style={{
                             flex: 1,
                             minWidth: 0,
-                            height: 28,
+                            height: navigationRowHeight(),
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 6,
                             paddingHorizontal: 8,
-                            borderRadius: radius(8),
+                            borderRadius: radius(CONTROL_RADIUS),
                           }}
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
@@ -2628,60 +2920,87 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     );
                   }
                   if (initialGroup.customGroup) {
-                    const customId = initialGroup.customGroup.id;
+                    const customGroupKey = initialGroup.key;
                     const open = () => !collapsed().has(group().key);
                     const afterGroupsSection = () =>
                       rowIds()[rowIds().indexOf(key()) - 1] === 'section:groups';
-                    const groupUnread = () =>
-                      hasLocalSurface()
-                        ? projectUnreadSessions(group(), [
-                            ...unreadSummary().sessions,
-                            ...sessionsById().values(),
-                          ])
-                        : [];
-                    const groupRemoteUnread = (): FleetMarkReadTarget[] => {
-                      if (hasLocalSurface()) return [];
-                      const targets = remoteUnreadInGroup(group());
-                      const activeRootId = props.fleet?.activeRootId() ?? null;
-                      if (!activeRootId || !isFleetRootConnected(activeRootId)) return targets;
-                      const seen = new Set(
-                        targets.map((target) => `${target.rootId}\0${target.sessionId}`),
-                      );
-                      for (const session of projectUnreadSessions(group(), [
+                    const logicalUnreadTargets = () => {
+                      const logical = group().logicalGroup;
+                      const localCandidates = [
                         ...unreadSummary().sessions,
                         ...sessionsById().values(),
-                      ])) {
-                        const key = `${activeRootId}\0${session.id}`;
-                        if (seen.has(key)) continue;
-                        seen.add(key);
-                        targets.push({
-                          kind: 'session',
-                          rootId: activeRootId,
-                          sessionId: session.id,
+                      ];
+                      if (!logical) {
+                        return {
+                          localSessions: hasLocalSurface()
+                            ? projectUnreadSessions(group(), localCandidates)
+                            : [],
+                          remoteTargets: remoteUnreadInGroup(group()),
+                        };
+                      }
+                      const fleet = props.fleet;
+                      if (!fleet) {
+                        return collectLogicalGroupUnreadTargets({
+                          logicalGroup: logical,
+                          localRootId: '',
+                          localCandidates,
+                          remoteCandidates: [],
+                          isRootConnected: () => false,
                         });
                       }
-                      return targets;
+                      const activeRootId = fleet.activeRootId();
+                      const webActiveRows =
+                        fleet.localRootId === null && activeRootId
+                          ? localCandidates.map((session) => ({
+                              ref: {
+                                rootId: activeRootId,
+                                sessionId: session.id,
+                                kind: 'agent' as const,
+                              },
+                              session,
+                            }))
+                          : [];
+                      return collectLogicalGroupUnreadTargets({
+                        logicalGroup: logical,
+                        localRootId: fleet.localRootId,
+                        localCandidates,
+                        remoteCandidates: [
+                          ...fleet.catalog.unreadSessions(),
+                          ...fleet.catalog.merged().rows,
+                          ...fleet.catalog.groupedRows(),
+                          ...webActiveRows,
+                        ],
+                        isRootConnected: isFleetRootConnected,
+                      });
                     };
+                    const groupUnread = () => logicalUnreadTargets().localSessions;
+                    const groupRemoteUnread = (): FleetMarkReadTarget[] =>
+                      logicalUnreadTargets().remoteTargets;
                     const groupHasUnread = () => group().sessions.some((id) => unreadIds().has(id));
                     const canMarkRead = () =>
                       (Boolean(props.markSessionsRead) && groupUnread().length > 0) ||
                       (Boolean(props.fleet?.markReadTargets) && groupRemoteUnread().length > 0);
-                    const customDropHovered = () => hoveredCustomGroupId() === customId;
-                    const currentGroupObj = () =>
-                      browser.sessionGroups().find((item) => item.id === customId) ?? null;
+                    const customDropHovered = () => hoveredCustomGroupKey() === customGroupKey;
+                    const currentLogicalGroup = (): LogicalSessionGroup | null =>
+                      group().logicalGroup ?? null;
+                    const hasOnlineBacking = () => {
+                      const logical = currentLogicalGroup();
+                      if (!logical) return false;
+                      return logical.backing.some((entry) => isGroupTargetRootOnline(entry.rootId));
+                    };
                     const row = (
                       <View
                         ref={sessionDrop.registerTarget(
-                          `drop:custom:${customId}`,
-                          { kind: 'group', groupId: customId },
-                          { label: initialGroup.customGroup.name, priority: 20, clip: 'list' },
+                          `drop:custom:${customGroupKey}`,
+                          { kind: 'group', groupKey: customGroupKey },
+                          { label: initialGroup.name, priority: 20, clip: 'list' },
                         )}
                         style={{
                           flexDirection: 'row',
                           alignItems: 'center',
-                          height: 32,
+                          height: navigationRowHeight(),
                           marginTop: key() === rowIds()[0] || afterGroupsSection() ? 0 : 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                           borderWidth: lineWidth(),
                           borderColor: customDropHovered() ? C.accent : 'transparent',
                           backgroundColor: customDropHovered()
@@ -2697,26 +3016,26 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           style={{
                             flex: 1,
                             minWidth: 0,
-                            height: 32,
+                            height: navigationRowHeight(),
                             flexDirection: 'row',
                             alignItems: 'center',
                             gap: 8,
                             paddingHorizontal: 8,
-                            borderRadius: radius(8),
+                            borderRadius: radius(CONTROL_RADIUS),
                           }}
                           surface="subtle"
                           focusStyle={quietFocusStyle()}
                         >
+                          <Icon name={open() ? 'down' : 'right'} size={12} color={C.muted} />
                           <Icon
                             name={open() ? 'folderOpen' : 'folder'}
-                            size={16}
+                            size={sidebarIconSize()}
                             color={C.secondary}
                           />
                           <Text
                             style={[
                               {
-                                fontSize: fontSizes.body,
-                                lineHeight: 20,
+                                ...sidebarLabelStyle,
                                 fontWeight: fontWeights.medium,
                                 color: C.text,
                                 flex: 1,
@@ -2730,13 +3049,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           <If when={!open() && groupHasUnread()}>
                             <Icon name="unread" color={C.accentText} />
                           </If>
-                          <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                         </Button>
                       </View>
                     );
                     return (
                       <ContextMenu
-                        disabled={props.switching() || props.connectionLost() || groupBusy()}
+                        disabled={
+                          props.switching() ||
+                          groupBusy() ||
+                          (!hasOnlineBacking() && !canMarkRead())
+                        }
                         offset={4}
                         margin={8}
                         popupStyle={floatingStyle()}
@@ -2748,6 +3070,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           markReadDisabled={
                             isMarkingRead() || (groupUnread().length > 0 && props.connectionLost())
                           }
+                          renameDisabled={!hasOnlineBacking()}
+                          deleteDisabled={!hasOnlineBacking()}
                           onMarkRead={() => {
                             const localTargets = groupUnread();
                             const remoteTargets = groupRemoteUnread();
@@ -2757,11 +3081,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             }
                           }}
                           onRename={() => {
-                            const target = currentGroupObj();
+                            const target = currentLogicalGroup();
                             if (target) groupDialog.set({ kind: 'rename', group: target });
                           }}
                           onDelete={() => {
-                            const target = currentGroupObj();
+                            const target = currentLogicalGroup();
                             if (!target) return;
                             groupDialog.set({ kind: 'delete', group: target });
                           }}
@@ -2791,7 +3115,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     !pinned && rowIds()[rowIds().indexOf(key()) - 1] === 'section:projects';
                   const projectRow = () => !pinned && showProjectsSection();
                   const hasHeaderComputer = () => projectRow() && group().headerComputer !== null;
-                  const groupHeight = () => (pinned ? 28 : hasHeaderComputer() ? 46 : 32);
+                  const groupHeight = () =>
+                    platform.idiom === 'terminal'
+                      ? hasHeaderComputer()
+                        ? 48
+                        : 32
+                      : hasHeaderComputer()
+                        ? sidebarRowHeight() > 36
+                          ? 46
+                          : 42
+                        : navigationRowHeight();
                   const canCreate = () =>
                     browser.filter() === 'all' &&
                     (workspace() !== null || connectedCheckouts().length > 0);
@@ -2878,7 +3211,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         height: groupHeight(),
                         // Each workspace after the first starts its own block.
                         marginTop: key() === rowIds()[0] || afterProjectsSection() ? 0 : 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         borderWidth: lineWidth(),
                         borderColor: groupDropHovered() ? C.accent : 'transparent',
                         backgroundColor: groupDropHovered()
@@ -2897,10 +3230,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           height: groupHeight(),
                           flexDirection: hasHeaderComputer() ? 'column' : 'row',
                           alignItems: hasHeaderComputer() ? 'stretch' : 'center',
-                          justifyContent: 'center',
+                          justifyContent: hasHeaderComputer() ? 'center' : 'flex-start',
                           gap: hasHeaderComputer() ? 1 : pinned ? 6 : 8,
                           paddingHorizontal: 8,
-                          borderRadius: radius(8),
+                          borderRadius: radius(CONTROL_RADIUS),
                         }}
                         surface="subtle"
                         focusStyle={quietFocusStyle()}
@@ -2909,16 +3242,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           when={hasHeaderComputer()}
                           else={
                             <>
+                              <Icon name={open() ? 'down' : 'right'} size={12} color={C.muted} />
                               <If when={projectRow()}>
-                                <Icon name="folderOpen" size={16} color={C.secondary} />
+                                <Icon
+                                  name={open() ? 'folderOpen' : 'folder'}
+                                  size={sidebarIconSize()}
+                                  color={C.secondary}
+                                />
                               </If>
                               <Text
                                 role={pinned ? 'header' : undefined}
                                 style={[
                                   projectRow()
                                     ? {
-                                        fontSize: fontSizes.body,
-                                        lineHeight: 20,
+                                        ...sidebarLabelStyle,
                                         fontWeight: fontWeights.medium,
                                         color: C.text,
                                         flex: 1,
@@ -2936,7 +3273,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               <If when={!open() && groupHasUnread()}>
                                 <Icon name="unread" color={C.accentText} />
                               </If>
-                              <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                             </>
                           }
                         >
@@ -2944,15 +3280,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             style={{
                               flexDirection: 'row',
                               alignItems: 'center',
-                              gap: 8,
+                              gap: 6,
                             }}
                           >
-                            <Icon name="folderOpen" size={16} color={C.secondary} />
+                            <Icon name={open() ? 'down' : 'right'} size={12} color={C.muted} />
+                            <Icon
+                              name={open() ? 'folderOpen' : 'folder'}
+                              size={sidebarIconSize()}
+                              color={C.secondary}
+                            />
                             <Text
                               style={[
                                 {
-                                  fontSize: fontSizes.body,
-                                  lineHeight: 20,
+                                  ...sidebarLabelStyle,
                                   fontWeight: fontWeights.medium,
                                   color: C.text,
                                   flex: 1,
@@ -2966,14 +3306,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                             <If when={!open() && groupHasUnread()}>
                               <Icon name="unread" color={C.accentText} />
                             </If>
-                            <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
                           </View>
                           <View
                             style={{
                               flexDirection: 'row',
                               alignItems: 'center',
                               gap: 4,
-                              paddingLeft: 24,
+                              paddingStart: 38,
                             }}
                           >
                             <Icon
@@ -3030,17 +3369,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 }
                               }}
                               style={{
-                                width: 32,
-                                height: 32,
+                                width: navigationRowHeight(),
+                                height: navigationRowHeight(),
                                 alignItems: 'center',
                                 justifyContent: 'center',
-                                borderRadius: radius(8),
+                                borderRadius: radius(CONTROL_RADIUS),
                               }}
                               surface="subtle"
                               focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
-                              <Icon name="squarePen" color={C.muted} />
+                              <Icon name="squarePen" size={sidebarIconSize()} color={C.muted} />
                             </Button>
                           }
                         >
@@ -3059,17 +3398,17 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 )}
                                 disabled={props.switching()}
                                 style={{
-                                  width: 32,
-                                  height: 32,
+                                  width: navigationRowHeight(),
+                                  height: navigationRowHeight(),
                                   alignItems: 'center',
                                   justifyContent: 'center',
-                                  borderRadius: radius(8),
+                                  borderRadius: radius(CONTROL_RADIUS),
                                 }}
                                 surface="subtle"
                                 focusStyle={quietFocusStyle()}
                                 disabledStyle={controlDisabledStyle}
                               >
-                                <Icon name="squarePen" color={C.muted} />
+                                <Icon name="squarePen" size={sidebarIconSize()} color={C.muted} />
                               </Button>
                             }
                           >
@@ -3245,11 +3584,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const menuItems = () => {
                   if (isRemote()) {
                     const remoteEntry = entry()!;
-                    const canMoveWebActive =
-                      props.fleet?.localRootId === null &&
-                      remoteEntry.ref.rootId === props.fleet.activeRootId() &&
+                    const canGroupRemote =
+                      platform.idiom !== 'terminal' &&
+                      canActRemote() &&
+                      remoteEntry.session.kind === 'agent' &&
                       !remoteEntry.session.archived &&
                       !nestedRows().has(key());
+                    const remoteCurrentGroupId =
+                      remoteEntry.session.groupId ??
+                      (props.fleet?.localRootId === null &&
+                      remoteEntry.ref.rootId === props.fleet.activeRootId()
+                        ? (sessionsById().get(remoteEntry.session.id)?.groupId ?? null)
+                        : null);
                     return (
                       <SessionMenuItems
                         session={sessionActionTarget(remoteEntry.session)}
@@ -3272,17 +3618,22 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         }
                         markReadDisabled={isMarkingRead()}
                         onMoveToGroup={
-                          canMoveWebActive && platform.idiom !== 'terminal'
+                          canGroupRemote
                             ? () =>
                                 groupDialog.set({
                                   kind: 'move',
-                                  sessionId: remoteEntry.session.id,
-                                  currentGroupId:
-                                    sessionsById().get(remoteEntry.session.id)?.groupId ?? null,
+                                  targetRootId: remoteEntry.ref.rootId,
+                                  sessionId: remoteEntry.ref.sessionId,
+                                  currentGroupId: remoteCurrentGroupId,
                                 })
                             : undefined
                         }
-                        groupActionDisabled={props.connectionLost() || groupBusy()}
+                        onRemoveFromGroup={
+                          canGroupRemote && Boolean(remoteCurrentGroupId)
+                            ? () => runEntryGroupAssignment(remoteEntry, null, null, false)
+                            : undefined
+                        }
+                        groupActionDisabled={groupBusy()}
                       />
                     );
                   }
@@ -3316,6 +3667,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           ? () =>
                               groupDialog.set({
                                 kind: 'move',
+                                targetRootId:
+                                  entry()?.ref.rootId ?? props.fleet?.localRootId ?? null,
                                 sessionId: current.id,
                                 currentGroupId: current.groupId ?? null,
                               })
@@ -3326,7 +3679,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         !current.archived &&
                         !nestedRows().has(key()) &&
                         Boolean(current.groupId)
-                          ? () => runGroupAssignment(current, null, false)
+                          ? () => {
+                              const currentEntry = entry();
+                              if (currentEntry)
+                                runEntryGroupAssignment(currentEntry, null, null, false);
+                            }
                           : undefined
                       }
                       groupActionDisabled={props.connectionLost() || groupBusy()}
@@ -3388,16 +3745,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 };
                 const isTwoLine = () =>
                   platform.idiom !== 'terminal' && !isBubble() && subtitleTokens().length > 0;
-                const itemHeight = () =>
-                  compact()
-                    ? isTwoLine()
-                      ? 46
-                      : 32
-                    : platform.idiom === 'terminal'
-                      ? 48
-                      : isTwoLine()
-                        ? 52
-                        : 36;
+                const itemHeight = () => (isTwoLine() ? (compact() ? 46 : 52) : rowHeight());
                 const canOpenMenu = () => (isRemote() ? canActRemote() : Boolean(session()));
                 const actionsShown = () =>
                   canOpenMenu() &&
@@ -3427,7 +3775,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const row = (
                   <View
                     ref={
-                      isRemote()
+                      isRemote() && !canActRemote()
                         ? undefined
                         : sessionDrop.registerTarget(
                             `drop:row:${key()}`,
@@ -3440,7 +3788,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       height: itemHeight(),
                       paddingVertical: compact() ? 0 : 2,
                       // Under the conversation that created it.
-                      paddingLeft: nested() ? nestInset + nestedOffset() : 0,
+                      paddingStart: nested() ? nestInset + nestedOffset() : 0,
                     }}
                   >
                     <If when={nested()}>
@@ -3459,11 +3807,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                         flex: 1,
                         minWidth: 0,
                         flexDirection: 'row',
-                        borderRadius: radius(8),
+                        borderRadius: radius(CONTROL_RADIUS),
                         ...(platform.idiom === 'terminal'
                           ? {}
                           : current()
-                            ? selectedRowStyle()
+                            ? sidebarSelectedRowStyle()
                             : {
                                 backgroundColor: props.beside?.().includes(key())
                                   ? stateLayer('selected')
@@ -3475,18 +3823,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     >
                       <View
                         {...sessionDrop.draggableProps(
-                          () => localSession()!,
+                          () => entry()!,
                           () => ({
                             label: session()?.title || tr('Untitled conversation'),
                             icon: 'conversation',
                             disabled:
-                              isRemote() ||
-                              !localSession() ||
-                              localSession()!.archived ||
+                              !entry() ||
+                              !canDragEntry(entry()!) ||
                               isBubble() ||
-                              browser.filter() !== 'all' ||
-                              props.connectionLost() ||
-                              groupBusy(),
+                              browser.filter() !== 'all',
                           }),
                         )}
                         style={{ flex: 1, minWidth: 0, flexDirection: 'row' }}
@@ -3511,6 +3856,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           })()}
                           disabled={!session()}
                           selected={highlightedId() === key()}
+                          accessibilityState={{
+                            current: highlightedId() === key() ? 'page' : undefined,
+                          }}
                           tooltip={
                             platform.idiom === 'terminal'
                               ? undefined
@@ -3524,6 +3872,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       : undefined;
                                 })
                           }
+                          onMouseEnter={() => {
+                            if (!isRemote()) schedulePrefetch(key());
+                          }}
+                          onMouseLeave={cancelHoverPrefetch}
+                          onPressDown={() => {
+                            if (!isRemote()) prefetchNow(key());
+                          }}
                           onPress={() => {
                             if (isRemote()) {
                               selectSequence += 1;
@@ -3536,16 +3891,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                           style={{
                             flex: 1,
                             minWidth: 0,
-                            paddingLeft: inProject() && !nested() ? 8 + projectIndent : 8,
-                            paddingRight:
+                            paddingStart: inProject() && !nested() ? 8 + projectIndent : 8,
+                            paddingEnd:
                               platform.idiom === 'terminal' || isBubble()
                                 ? 8
                                 : Math.max(48, Math.ceil(40 * fontScale()) + 8),
                             paddingVertical: isTwoLine() ? 4 : 0,
                             justifyContent: 'center',
                             gap: isTwoLine() ? 2 : 0,
-                            borderRadius: radius(8),
-                            opacity: sessionDrop.state()?.item.id === key() ? 0.35 : 1,
+                            borderRadius: radius(CONTROL_RADIUS),
+                            opacity: sessionDrop.state()?.item.key === key() ? 0.35 : 1,
                             backgroundColor:
                               platform.idiom === 'terminal'
                                 ? highlightedId() === key()
@@ -3554,9 +3909,18 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                 : 'transparent',
                           }}
                           hoverStyle={
-                            platform.idiom === 'terminal' ? { backgroundColor: C.line } : undefined
+                            platform.idiom === 'terminal'
+                              ? { backgroundColor: C.line }
+                              : current() && sidebarSelectedUsesSheet()
+                                ? { backgroundColor: layered(C.sheet, 'hover') }
+                                : undefined
                           }
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          activeStyle={{
+                            backgroundColor:
+                              current() && sidebarSelectedUsesSheet()
+                                ? layered(C.sheet, 'press')
+                                : stateLayer('press'),
+                          }}
                           focusStyle={quietFocusStyle()}
                         >
                           <View
@@ -3574,6 +3938,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       flex: 1,
                                     }
                                   : {
+                                      ...sidebarLabelStyle,
                                       color: C.text,
                                       fontWeight: current() ? fontWeights.medium : undefined,
                                       flex: 1,
@@ -3725,7 +4090,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               style={[
                                 {
                                   position: 'absolute',
-                                  right: 8,
+                                  end: 8,
                                   top: 0,
                                   ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
                                   width: 16,
@@ -3810,7 +4175,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       }
                                     : {
                                         position: 'absolute',
-                                        right: 0,
+                                        end: 0,
                                         top: 0,
                                         width: 32,
                                         ...(isTwoLine() ? { height: 28 } : { bottom: 0 }),
@@ -3906,19 +4271,23 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           style={{
             ...controlStyle(),
             flex: 1,
+            minHeight: navigationRowHeight(),
+            height: navigationRowHeight(),
+            paddingVertical: 0,
             flexDirection: 'row',
             justifyContent: 'flex-start',
             alignItems: 'center',
             gap: 8,
             paddingHorizontal: 8,
+            borderRadius: radius(CONTROL_RADIUS),
           }}
           surface="subtle"
           focusStyle={
             platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
           }
         >
-          <Icon name="settings" color={C.secondary} />
-          <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
+          <Icon name="settings" size={sidebarIconSize()} color={C.secondary} />
+          <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>{tr('Settings')}</Text>
         </Button>
         <If when={platform.idiom !== 'terminal'}>
           <Button
@@ -3935,8 +4304,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             )}
             style={{
               ...controlStyle(),
-              width: 32,
+              minHeight: navigationRowHeight(),
+              width: navigationRowHeight(),
+              height: navigationRowHeight(),
+              paddingVertical: 0,
               paddingHorizontal: 0,
+              borderRadius: radius(CONTROL_RADIUS),
               alignItems: 'center',
               justifyContent: 'center',
             }}
@@ -3946,6 +4319,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           >
             <Icon
               name="archive"
+              size={sidebarIconSize()}
               color={browser.filter() === 'archived' ? C.accentText : C.muted}
               filled={browser.filter() === 'archived'}
             />
@@ -4023,39 +4397,124 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           const dialog = item();
           const closeDialog = () => groupDialog.set(null);
           if (dialog.kind === 'create') {
+            const targetId = dialog.targetRootId;
             return (
               <SessionGroupCreateDialog
-                blocked={() => props.connectionLost() || groupBusy()}
+                existingGroups={() => {
+                  const hostGroups = groupsByRootMap().get(targetId ?? '') ?? [];
+                  if (props.fleet && props.fleet.computerFilter() === null) {
+                    return [
+                      ...hostGroups,
+                      ...availableLogicalGroups().map((g) => ({ id: g.key, name: g.name })),
+                    ];
+                  }
+                  return hostGroups;
+                }}
+                onCreate={async (trimmedName) => {
+                  const targetHost = await hostForRoot(targetId);
+                  return createSessionGroup(targetHost, trimmedName);
+                }}
+                blocked={() => !isGroupTargetRootOnline(targetId) || groupBusy()}
                 close={closeDialog}
               />
             );
           }
           if (dialog.kind === 'rename') {
+            const logical = dialog.group;
             return (
               <SessionGroupRenameDialog
-                group={dialog.group}
-                blocked={() => props.connectionLost() || groupBusy()}
+                group={{ id: logical.primary.groupId, name: logical.name }}
+                onRename={
+                  props.fleet
+                    ? async (trimmedName) => {
+                        const summary = await renameLogicalSessionGroup({
+                          group: logical,
+                          rawName: trimmedName,
+                          roots: props.fleet!.roots(),
+                          groupsByRoot: groupsByRootMap(),
+                          hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+                        });
+                        for (const id of summary.updatedRootIds)
+                          groupCreationCache.invalidateRoot(id);
+                        reportMultiHostGroupSummary('rename', summary);
+                      }
+                    : undefined
+                }
+                existingGroups={props.fleet ? undefined : () => groupsByRootMap().get('') ?? []}
+                blocked={() => groupBusy()}
                 close={closeDialog}
               />
             );
           }
           if (dialog.kind === 'delete') {
+            const logical = dialog.group;
             return (
               <SessionGroupDeleteDialog
-                group={dialog.group}
-                blocked={() => props.connectionLost() || groupBusy()}
+                group={{ id: logical.primary.groupId, name: logical.name }}
+                onDelete={
+                  props.fleet
+                    ? async () => {
+                        const summary = await deleteLogicalSessionGroup({
+                          group: logical,
+                          roots: props.fleet!.roots(),
+                          hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+                        });
+                        for (const id of summary.updatedRootIds)
+                          groupCreationCache.invalidateRoot(id);
+                        reportMultiHostGroupSummary('delete', summary);
+                      }
+                    : undefined
+                }
+                blocked={() => groupBusy()}
                 close={closeDialog}
               />
             );
           }
+          const targetId = dialog.targetRootId ?? '';
+          const moveLogicalGroups = () => availableLogicalGroups();
+          const currentLogicalKey = () => {
+            if (dialog.currentGroupId === null) return null;
+            const match = moveLogicalGroups().find((g) =>
+              g.backing.some((b) => b.rootId === targetId && b.groupId === dialog.currentGroupId),
+            );
+            return match?.key ?? dialog.currentGroupId;
+          };
           return (
             <SessionMoveToGroupDialog
               sessionId={dialog.sessionId}
-              currentGroupId={dialog.currentGroupId}
-              groups={() => browser.sessionGroups()}
-              groupsLoaded={() => browser.sessionGroupsLoaded()}
-              groupsError={() => browser.sessionGroupsError()}
-              blocked={() => props.connectionLost() || groupBusy()}
+              currentGroupId={currentLogicalKey()}
+              groups={() => moveLogicalGroups().map((g) => ({ id: g.key, name: g.name }))}
+              existingTargetHostGroups={() => groupsByRootMap().get(targetId) ?? []}
+              onAssign={async (selectedKey) => {
+                const targetLogical =
+                  selectedKey === null
+                    ? null
+                    : (moveLogicalGroups().find((g) => g.key === selectedKey) ?? null);
+                await assignSessionToLogicalGroup({
+                  targetRootId: targetId,
+                  sessionId: dialog.sessionId,
+                  targetGroup: targetLogical,
+                  existingRootGroups: groupsByRootMap().get(targetId) ?? [],
+                  hostForRoot: (id): Promise<GroupControlHost> => hostForRoot(id),
+                  creationCache: groupCreationCache,
+                });
+              }}
+              onCreateAndAssign={async (trimmedName) => {
+                const targetHost = await hostForRoot(targetId);
+                const created = await createSessionGroup(targetHost, trimmedName);
+                await assignSessionToLogicalGroup({
+                  targetRootId: targetId,
+                  sessionId: dialog.sessionId,
+                  targetGroup: {
+                    name: created.name,
+                    backing: [{ rootId: targetId, groupId: created.id, name: created.name }],
+                  },
+                  existingRootGroups: groupsByRootMap().get(targetId) ?? [],
+                  hostForRoot: () => targetHost,
+                });
+              }}
+              groupsError={() => activeSessionGroupsError()}
+              blocked={() => !isGroupTargetRootOnline(dialog.targetRootId) || groupBusy()}
               close={closeDialog}
             />
           );
