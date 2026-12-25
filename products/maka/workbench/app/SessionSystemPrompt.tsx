@@ -19,7 +19,7 @@
 
 import { cleanup, inputAction, signal, Text, View } from 'nsh';
 import { LoadingState } from './Loading';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
 import { SettingsEditor } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { useHost } from './host';
@@ -30,18 +30,7 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { createText, errorText } from './text';
-import {
-  Button,
-  C,
-  bodyTextStyle,
-  isTouchIdiom,
-  captionTextStyle,
-  controlDisabledStyle,
-  controlHoverStyle,
-  controlStyle,
-  quietActiveStyle,
-  quietFocusStyle,
-} from './ui';
+import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
 
 type Form = {
   revision: number;
@@ -126,8 +115,9 @@ export function SessionSystemPrompt(props: {
     if (value.form.draft.length === 0) return;
     state.set({ ...value, form: { ...value.form, draft: '' } });
   };
+  const modal = useModalOpen(props.close);
   const close = () => {
-    if (current() && !pending() && !composing()) props.close();
+    if (current() && !pending() && !composing()) modal.dismiss();
   };
   const save = async () => {
     const value = state();
@@ -140,7 +130,7 @@ export function SessionSystemPrompt(props: {
         session: { ...target, revision: value.form.revision },
         prompt: normalizePrompt(value.form.draft),
       });
-      if (current()) props.close();
+      if (current()) modal.dismiss();
     } catch (reason) {
       if (!current()) return;
       error.set(errorText(reason, 'Could not save session prompt.'));
@@ -152,7 +142,13 @@ export function SessionSystemPrompt(props: {
   };
   void load();
   return (
-    <ModalDialog size="editor" height={800} onCancel={close}>
+    <ModalDialog
+      open={modal.open()}
+      size="editor"
+      height={800}
+      onCancel={close}
+      onClose={modal.onClose}
+    >
       <View style={{ gap: 8 }}>
         <DialogHeader title={tr('Session prompt')} />
         <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
@@ -183,18 +179,13 @@ export function SessionSystemPrompt(props: {
       <DialogFooter>
         <Each of={forms()} key={() => target.id}>
           {(value) => (
-            <Button
+            <SettingsButton
+              label={tr('Clear')}
+              tone="quiet"
               disabled={pending() || value().draft.length === 0}
               accessibilityLabel={tr('Clear session prompt')}
               onPress={inputAction(clear, null)}
-              style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Clear')}</Text>
-            </Button>
+            />
           )}
         </Each>
         <View style={{ flex: 1 }} />

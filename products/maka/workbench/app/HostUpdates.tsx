@@ -18,9 +18,15 @@
  */
 
 import { Scroll, Text, effect, signal } from 'nsh';
-import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
 import { tr } from './locale';
-import { SettingsButton, SettingsProblem, SettingsRow, SettingsSwitch } from './SettingsPage';
+import {
+  SettingsButton,
+  SettingsProblem,
+  SettingsRow,
+  SettingsSection,
+  SettingsSwitch,
+} from './SettingsPage';
 import { C, captionTextStyle } from './ui';
 
 type UpdateTarget = { deploymentId: string; configRevision: number; policyRevision: number };
@@ -140,20 +146,29 @@ export function HostUpdates({
         return message() || undefined;
     }
   };
+  const modal = useModalOpen(close);
   return (
     <ModalDialog
+      open={modal.open()}
       size="form"
       dismissOnBackdrop={!confirming()}
       accessibilityLabel={tr('Update {name}', { name: name })}
       onOpen={refresh}
-      onCancel={cancel}
+      onCancel={() => {
+        if (confirming()) {
+          cancel();
+        } else {
+          modal.dismiss();
+        }
+      }}
+      onClose={modal.onClose}
     >
       <DialogHeader
         title={name}
         detail={rootId.slice(0, 8) + '…' + rootId.slice(-4)}
         trailing={
           <If when={!confirming()}>
-            <DialogClose onPress={close} />
+            <DialogClose onPress={modal.dismiss} />
           </If>
         }
       />
@@ -166,7 +181,7 @@ export function HostUpdates({
         </If>
         <If when={status()}>
           {(current) => (
-            <>
+            <SettingsSection>
               <SettingsRow
                 line={false}
                 label={tr('Version {version}', { version: current().currentVersion })}
@@ -234,7 +249,7 @@ export function HostUpdates({
                   />
                 )}
               </If>
-            </>
+            </SettingsSection>
           )}
         </If>
       </Scroll>

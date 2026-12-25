@@ -22,7 +22,6 @@ import {
   cleanup,
   computed,
   effect,
-  platform,
   reduceMotion,
   Scroll,
   signal,
@@ -41,18 +40,17 @@ import {
   encodeHostToWebViewMessage,
   type SpaceUiRuntime,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { Checkbox, Tabs } from 'nsh/base';
+import { Checkbox } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type { SpaceMediaCommand } from '../../../../packages/plugin-sdk/src/rtc.js';
 import type { Host } from './host';
 import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { dispatchRoomModelShare } from './roomModelShare';
 import { RoomPluginSurface } from './RoomPluginSurface';
-import { SettingsSelect } from './SettingsPage';
-import { Input } from './Workbench';
+import { SettingsSearch, SettingsSelect } from './SettingsPage';
 import { currentLocale, tr } from './locale';
 import {
   CHAT_PACKAGE,
@@ -84,8 +82,6 @@ import {
   captionTextStyle,
   fontSizes,
   fontWeights,
-  inputBorderRadius,
-  inputTextStyle,
   lineWidth,
   motion,
   quietFocusStyle,
@@ -93,6 +89,7 @@ import {
   selectedRowStyle,
   stateLayer,
   ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 
 export function CreateRoomSpaceSelector(props: {
@@ -658,7 +655,7 @@ export function RoomSpaceStage(props: {
             <DialogFooter>
               <ActionButton
                 label={tr('Deny')}
-                tone="default"
+                tone="quiet"
                 onPress={() => prompt().finish(false)}
               />
               <ActionButton
@@ -794,50 +791,24 @@ export function RoomSpacesModal(props: {
       <DialogHeader
         title={tr('Room spaces')}
         trailing={
-          <Tabs
-            orientation="horizontal"
-            style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-            indicatorStyle={{
-              top: 0,
-              bottom: 0,
-              borderRadius: radius(PILL),
-              backgroundColor: stateLayer('selected'),
-              borderWidth: lineWidth(),
-              borderColor: C.accent,
-            }}
-          >
-            <Each
-              of={props.guest ? (['room'] as const) : (['room', 'discover'] as const)}
-              key={(id) => id}
-            >
-              {(id) => {
-                const selected = () => tab() === id();
-                return (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <ViewSegmentGroup accessibilityLabel={tr('Room spaces')}>
+              <Each
+                of={props.guest ? (['room'] as const) : (['room', 'discover'] as const)}
+                key={(id) => id}
+              >
+                {(id) => (
                   <ViewSegment
                     testID={`room-spaces-tab-${id()}`}
                     label={id() === 'room' ? tr('This room') : tr('Discover')}
-                    selected={selected()}
+                    selected={tab() === id()}
                     onPress={() => tab.set(id())}
-                    style={{
-                      height: 26,
-                      paddingHorizontal: 10,
-                      borderWidth: lineWidth(),
-                      borderColor: selected()
-                        ? platform.idiom === 'terminal'
-                          ? C.accent
-                          : 'transparent'
-                        : C.lineSoft,
-                    }}
-                    textStyle={{
-                      ...captionTextStyle,
-                      color: selected() ? C.accentText : C.secondary,
-                      fontWeight: selected() ? fontWeights.semibold : fontWeights.regular,
-                    }}
                   />
-                );
-              }}
-            </Each>
-          </Tabs>
+                )}
+              </Each>
+            </ViewSegmentGroup>
+            <DialogClose onPress={props.onClose} />
+          </View>
         }
       />
 
@@ -1056,7 +1027,7 @@ export function RoomSpacesModal(props: {
                           borderRadius: radius(10),
                           borderWidth: lineWidth(),
                           borderColor: C.lineSoft,
-                          backgroundColor: C.surface,
+                          backgroundColor: C.card,
                         }}
                       >
                         <Icon name="mosaic" size={15} color={C.secondary} />
@@ -1100,21 +1071,10 @@ export function RoomSpacesModal(props: {
 
       <If when={tab() === 'discover'}>
         <View style={{ gap: 10 }}>
-          <Input
-            accessibilityLabel={tr('Search room plugins')}
-            placeholder={tr('Search room plugins…')}
+          <SettingsSearch
+            label={tr('Search room plugins')}
             value={search()}
-            onChange={({ value }) => search.set(value)}
-            style={{
-              ...inputTextStyle,
-              color: C.text,
-              backgroundColor: C.raised,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              padding: 9,
-            }}
-            focusStyle={{ borderColor: C.accent }}
+            change={(value) => search.set(value)}
           />
           <If when={discoverError()}>
             <Text style={{ ...captionTextStyle, color: C.danger }}>{discoverError()}</Text>
@@ -1134,12 +1094,8 @@ export function RoomSpacesModal(props: {
                     animationFrameRate: 30,
                   }}
                 >
-                  <View
-                    style={{ height: 48, borderRadius: radius(10), backgroundColor: C.surface }}
-                  />
-                  <View
-                    style={{ height: 48, borderRadius: radius(10), backgroundColor: C.surface }}
-                  />
+                  <View style={{ height: 48, borderRadius: radius(10), backgroundColor: C.card }} />
+                  <View style={{ height: 48, borderRadius: radius(10), backgroundColor: C.card }} />
                 </View>
               }
             >
@@ -1180,7 +1136,7 @@ export function RoomSpacesModal(props: {
                             borderRadius: radius(10),
                             borderWidth: lineWidth(),
                             borderColor: C.lineSoft,
-                            backgroundColor: C.surface,
+                            backgroundColor: C.card,
                           }}
                         >
                           <Icon name="mosaic" size={16} color={C.accentText} />

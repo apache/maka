@@ -17,11 +17,12 @@
  * under the License.
  */
 
-import { Overlay, platform, Text, View, type Bounds } from 'nsh';
+import { platform, Text, type Bounds } from 'nsh';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import {
+  AnimatedOverlay,
   Button,
   C,
   captionTextStyle,
@@ -78,53 +79,48 @@ export function SelectionToolbar(props: {
   const hasActions = () => !!(props.onQuote || props.onComment || props.onAsk);
   const target = () => (hasActions() ? props.selection.floating() : null);
   return (
-    <If when={target() !== null}>
-      <Overlay
-        anchor={target()!.pageBounds}
-        placement="top"
-        align="center"
-        offset={8}
-        margin={8}
-        onCancel={() => props.selection.clear()}
-      >
-        <View
-          focusable={false}
-          style={{
-            ...floatingStyle(),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 2,
-            paddingHorizontal: 4,
-            paddingVertical: 3,
-            borderRadius: radius(PILL),
-          }}
-        >
-          <If when={props.onQuote !== undefined}>
-            <ToolbarAction
-              icon="snippet"
-              label={tr('Quote')}
-              selection={props.selection}
-              onRun={(passage) => props.onQuote?.(passage) ?? false}
-            />
-          </If>
-          <If when={props.onComment !== undefined}>
-            <ToolbarAction
-              icon="squarePen"
-              label={tr('Comment')}
-              selection={props.selection}
-              onRun={(passage) => props.onComment?.(passage) ?? false}
-            />
-          </If>
-          <If when={props.onAsk !== undefined}>
-            <ToolbarAction
-              icon="ask"
-              label={tr('Ask beside')}
-              selection={props.selection}
-              onRun={(passage, pageBounds) => props.onAsk?.(passage, pageBounds?.origin.y)}
-            />
-          </If>
-        </View>
-      </Overlay>
-    </If>
+    <AnimatedOverlay
+      open={target() !== null}
+      anchor={target()?.pageBounds}
+      placement="top"
+      align="center"
+      offset={8}
+      margin={8}
+      onCancel={() => props.selection.clear()}
+      style={{
+        ...floatingStyle(),
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 2,
+        paddingHorizontal: 4,
+        paddingVertical: 3,
+        borderRadius: radius(PILL),
+      }}
+    >
+      <If when={props.onQuote !== undefined}>
+        <ToolbarAction
+          icon="snippet"
+          label={tr('Quote')}
+          selection={props.selection}
+          onRun={(passage) => props.onQuote?.(passage) ?? false}
+        />
+      </If>
+      <If when={props.onComment !== undefined}>
+        <ToolbarAction
+          icon="squarePen"
+          label={tr('Comment')}
+          selection={props.selection}
+          onRun={(passage) => props.onComment?.(passage) ?? false}
+        />
+      </If>
+      <If when={props.onAsk !== undefined}>
+        <ToolbarAction
+          icon="ask"
+          label={tr('Ask beside')}
+          selection={props.selection}
+          onRun={(passage, pageBounds) => props.onAsk?.(passage, pageBounds?.origin.y) ?? false}
+        />
+      </If>
+    </AnimatedOverlay>
   );
 }

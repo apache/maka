@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, inputAction, List, Overlay, platform, signal, Text, View } from 'nsh';
+import { cleanup, effect, inputAction, List, platform, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { Bounds, CaretEvent, InputRef, ListRef, ViewRef } from 'nsh';
 import { keymap } from 'nsh';
@@ -51,6 +51,7 @@ import {
 } from './composerCompletionSyntax.ts';
 import type { CompletionToken, Selection } from './composerCompletionSyntax.ts';
 import {
+  AnimatedOverlay,
   Button,
   C,
   captionTextStyle,
@@ -1413,196 +1414,217 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
   // the menu sliding over the line being typed.
   const room = signal<number | null>(null);
   const noteHeight = signal(0);
+  // Hold the last open snapshot while AnimatedOverlay plays its 150ms exit transition
+  // so width, offset, search bar, and rows never jump or collapse mid-exit.
+  const lastOpened = signal<ReturnType<ComposerCompletionView['opened']>>(null);
+  const lastRows = signal<readonly ComposerCompletionRow[]>([]);
+  const lastEmpty = signal('');
+  effect(() => {
+    const current = state.opened();
+    if (current !== null) {
+      lastOpened.set(current);
+      lastRows.set(state.rows());
+      lastEmpty.set(state.empty());
+    }
+  });
+  const shownOpened = () => state.opened() ?? lastOpened();
+  const shownRows = () => (state.opened() !== null ? state.rows() : lastRows());
+  const shownEmpty = () => (state.opened() !== null ? state.empty() : lastEmpty());
   return (
-    <If when={state.opened() !== null && state.anchor() != null}>
-      <Overlay
-        anchor={state.anchor()}
-        placement="top"
-        align="start"
-        // From the first line: the composer's top padding, then an 8pt gap.
-        offset={20}
-        margin={16}
-        onPosition={({ available }) => room.set(available.height)}
-        onPressOutside={state.close}
-        onCancel={state.dismiss}
-        accessibilityLabel={state.title()}
-        style={{
-          ...floatingStyle(),
-          width: Math.min(480, Math.max(0, windowSize().width - 32)),
-          maxHeight: room() ?? Math.max(0, windowSize().height - 32),
-        }}
-      >
-        <If when={state.opened()?.explicit && state.opened()?.source !== 'add'}>
-          <View style={menuRowStyle()}>
-            <Icon name="search" color={C.muted} />
-            <Input
-              ref={state.queryInput}
-              onFocus={() => state.queryFocused.set(true)}
-              onBlur={() => state.queryFocused.set(false)}
-              value={state.query()}
-              onChange={({ value: text }) => state.query.set(text)}
-              onSelectionChange={state.querySelection}
-              onSubmit={inputAction(state.acceptSelected, {
-                read: state.opened()!.serial,
-              })}
-              onCompositionChange={state.queryComposition}
-              placeholder={state.queryPlaceholder()}
-              accessibilityLabel={state.queryPlaceholder()}
-              style={{
-                ...captionTextStyle,
-                flex: 1,
-                minWidth: 0,
-                color: C.text,
-                placeholderColor: C.muted,
-              }}
-            />
-          </View>
-          <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-        </If>
-        <View
-          style={{ flexShrink: 0 }}
-          onLayout={({ bounds }) => noteHeight.set(bounds.size.height)}
-        >
-          <If when={state.loading()}>
-            <Text style={noteStyle()}>
-              {state.opened()?.source === 'references'
-                ? tr('Loading…')
-                : state.opened()?.source === 'files'
-                  ? tr('Searching files…')
-                  : tr('Loading skills…')}
-            </Text>
-          </If>
-          <If when={state.error()}>
-            <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
-              {state.error()}
-            </Text>
-          </If>
-        </View>
-        <If when={!state.queryComposing()}>
-          <List
-            each={state.rows()}
-            keyExtractor={(row) => row.id}
-            ref={state.list}
-            estimatedItemSize={ROW}
+    <AnimatedOverlay
+      open={state.opened() !== null && state.anchor() != null}
+      anchor={state.anchor()}
+      placement="top"
+      align="start"
+      // From the first line: the composer's top padding, then an 8pt gap;
+      // when anchored directly to the `+` trigger button, sit cleanly 8pt above it.
+      offset={shownOpened()?.explicit ? 8 : 20}
+      margin={8}
+      onPosition={({ available }) => room.set(available.height)}
+      onPressOutside={state.close}
+      onCancel={state.dismiss}
+      onClosed={() => {
+        if (state.opened() === null) {
+          lastOpened.set(null);
+          lastRows.set([]);
+          lastEmpty.set('');
+        }
+      }}
+      accessibilityLabel={state.title()}
+      style={{
+        ...floatingStyle(),
+        width: Math.min(
+          shownOpened()?.source === 'add' ? 264 : 440,
+          Math.max(0, windowSize().width - 32),
+        ),
+        maxHeight: room() ?? Math.max(0, windowSize().height - 32),
+      }}
+    >
+      <If when={shownOpened()?.explicit && shownOpened()?.source !== 'add'}>
+        <View style={menuRowStyle()}>
+          <Icon name="search" color={C.muted} />
+          <Input
+            ref={state.queryInput}
+            onFocus={() => state.queryFocused.set(true)}
+            onBlur={() => state.queryFocused.set(false)}
+            value={state.query()}
+            onChange={({ value: text }) => state.query.set(text)}
+            onSelectionChange={state.querySelection}
+            onSubmit={inputAction(state.acceptSelected, {
+              read: shownOpened()!.serial,
+            })}
+            onCompositionChange={state.queryComposition}
+            placeholder={state.queryPlaceholder()}
+            accessibilityLabel={state.queryPlaceholder()}
             style={{
-              height: shownListHeight(
-                state.rows(),
-                Math.min(
-                  windowSize().height / 2,
-                  // The menu frame, status notes and search row sit above the list.
-                  (room() ?? Infinity) -
-                    10 -
-                    noteHeight() -
-                    (state.opened()?.explicit && state.opened()?.source !== 'add'
-                      ? ROW + DIVIDER
-                      : 0),
-                ),
-              ),
-              flexShrink: 1,
-              minHeight: 0,
+              ...captionTextStyle,
+              flex: 1,
+              minWidth: 0,
+              color: C.text,
+              placeholderColor: C.muted,
             }}
-            empty={
-              !state.loading() && !state.error() ? (
-                <Text style={noteStyle()}>{state.empty()}</Text>
-              ) : (
-                <View />
-              )
-            }
-          >
-            {(row, index) => (
-              <View>
-                <If when={row().divider && index() > 0}>
-                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
-                </If>
-                <If when={opensSection(state.rows(), index())}>
-                  <Text style={menuLabelStyle()}>{row().heading}</Text>
-                </If>
-                <Button
-                  accessibilityLabel={row().title}
-                  disabled={row().disabled}
-                  onPress={inputAction(state.accept, row().action)}
+          />
+        </View>
+        <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+      </If>
+      <View style={{ flexShrink: 0 }} onLayout={({ bounds }) => noteHeight.set(bounds.size.height)}>
+        <If when={state.loading()}>
+          <Text style={noteStyle()}>
+            {shownOpened()?.source === 'references'
+              ? tr('Loading…')
+              : shownOpened()?.source === 'files'
+                ? tr('Searching files…')
+                : tr('Loading skills…')}
+          </Text>
+        </If>
+        <If when={state.error()}>
+          <Text style={[{ ...noteStyle(), color: C.danger }, { userSelect: 'text' }]}>
+            {state.error()}
+          </Text>
+        </If>
+      </View>
+      <If when={!state.queryComposing()}>
+        <List
+          each={shownRows()}
+          keyExtractor={(row) => row.id}
+          ref={state.list}
+          estimatedItemSize={ROW}
+          style={{
+            height: shownListHeight(
+              shownRows(),
+              Math.min(
+                windowSize().height / 2,
+                // The menu frame, status notes and search row sit above the list.
+                (room() ?? Infinity) -
+                  10 -
+                  noteHeight() -
+                  (shownOpened()?.explicit && shownOpened()?.source !== 'add' ? ROW + DIVIDER : 0),
+              ),
+            ),
+            flexShrink: 1,
+            minHeight: 0,
+          }}
+          empty={
+            !state.loading() && !state.error() ? (
+              <Text style={noteStyle()}>{shownEmpty()}</Text>
+            ) : (
+              <View />
+            )
+          }
+        >
+          {(row, index) => (
+            <View>
+              <If when={row().divider && index() > 0}>
+                <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+              </If>
+              <If when={opensSection(shownRows(), index())}>
+                <Text style={menuLabelStyle()}>{row().heading}</Text>
+              </If>
+              <Button
+                accessibilityLabel={row().title}
+                disabled={row().disabled}
+                onPress={inputAction(state.accept, row().action)}
+                style={{
+                  ...menuRowStyle(),
+                  height: ROW,
+                  backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
+                }}
+                focusVisibleStyle={menuRowHoverStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Icon name={row().icon} size={14} color={C.secondary} />
+                <View
                   style={{
-                    ...menuRowStyle(),
-                    height: ROW,
-                    backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
+                    flex: 1,
+                    minWidth: 0,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
                   }}
-                  focusVisibleStyle={menuRowHoverStyle()}
-                  disabledStyle={controlDisabledStyle}
                 >
-                  <Icon name={row().icon} size={14} color={C.secondary} />
-                  <View
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
+                  <Text
+                    style={[
+                      {
+                        ...captionTextStyle,
+                        color: C.text,
+                        flexShrink: 0,
+                        maxWidth: row().detail ? '62%' : '100%',
+                      },
+                      singleLineText,
+                    ]}
                   >
+                    {row().title}
+                  </Text>
+                  <If when={row().detail}>
                     <Text
                       style={[
                         {
-                          ...captionTextStyle,
-                          color: C.text,
-                          flexShrink: 0,
-                          maxWidth: row().detail ? '62%' : '100%',
+                          fontSize: fontSizes.caption,
+                          lineHeight: 16,
+                          color: C.muted,
+                          flex: 1,
+                          minWidth: 0,
                         },
                         singleLineText,
                       ]}
                     >
-                      {row().title}
+                      {row().detail}
                     </Text>
-                    <If when={row().detail}>
-                      <Text
-                        style={[
-                          {
-                            fontSize: fontSizes.caption,
-                            lineHeight: 16,
-                            color: C.muted,
-                            flex: 1,
-                            minWidth: 0,
-                          },
-                          singleLineText,
-                        ]}
-                      >
-                        {row().detail}
-                      </Text>
-                    </If>
-                  </View>
-                  <If when={row().shortcut}>
-                    <View
+                  </If>
+                </View>
+                <If when={row().shortcut}>
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: radius(4),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                    }}
+                  >
+                    <Text
                       style={{
-                        paddingHorizontal: 5,
-                        paddingVertical: 1,
-                        borderRadius: radius(4),
-                        backgroundColor: C.card,
-                        borderWidth: lineWidth(),
-                        borderColor: C.lineSoft,
+                        fontSize: fontSizes.micro,
+                        lineHeight: 14,
+                        color: C.muted,
                       }}
                     >
-                      <Text
-                        style={{
-                          fontSize: fontSizes.micro,
-                          lineHeight: 14,
-                          color: C.muted,
-                        }}
-                      >
-                        {row().shortcut}
-                      </Text>
-                    </View>
-                  </If>
-                  <If when={state.opened()?.source === 'references' && state.index() === index()}>
-                    <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
-                      ↵
+                      {row().shortcut}
                     </Text>
-                  </If>
-                </Button>
-              </View>
-            )}
-          </List>
-        </If>
-      </Overlay>
-    </If>
+                  </View>
+                </If>
+                <If when={state.opened()?.source === 'references' && state.index() === index()}>
+                  <Text style={{ fontSize: fontSizes.caption, lineHeight: 16, color: C.muted }}>
+                    ↵
+                  </Text>
+                </If>
+              </Button>
+            </View>
+          )}
+        </List>
+      </If>
+    </AnimatedOverlay>
   );
 }
 

@@ -19,12 +19,14 @@
 
 import {
   Button,
-  quietActiveStyle,
   textTooltip,
   fontSizes,
   fontWeights,
   captionTextStyle,
   menuDetailTextStyle,
+  radius,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
@@ -41,7 +43,6 @@ import {
   View,
   List,
 } from 'nsh';
-import { Input } from 'nsh/base';
 import type { ListRef, Signal } from 'nsh';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
@@ -53,21 +54,12 @@ import type {
   AgentDirectoryPage,
   AgentWorkspaceSelection,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import {
-  C,
-  inputBorderRadius,
-  compact,
-  controlStyle,
-  controlHoverStyle,
-  controlDisabledStyle,
-  lineWidth,
-  shortcut,
-  stateLayer,
-} from './ui';
+import { C, controlDisabledStyle, shortcut, stateLayer } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
-import { dialogTop, ownTitleBar } from './chrome';
-import { dialogCardStyle, dialogMotionProps, WindowDialog } from './ModalDialog';
+import { ownTitleBar } from './chrome';
+import { DialogClose, DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { SettingsButton, SettingsSearch } from './SettingsPage';
 
 type Location = {
   id: number;
@@ -324,29 +316,16 @@ export function WorkspacePicker(props: {
   });
   void load();
   return (
-    <WindowDialog
+    <ModalDialog
       open={open()}
-      {...dialogMotionProps()}
-      closeOnEscape
-      closeOnBackdropPress
-      closeOnSwipe
-      onOpenChange={({ open: next }) => {
-        if (!next) dismiss();
-      }}
+      size="editor"
+      height={Math.min(520, windowSize().height - 32)}
+      dismissOnBackdrop
+      onCancel={dismiss}
       onClose={() => {
         props.close(props.instance);
       }}
-      backdropStyle={platform.idiom === 'terminal' ? undefined : { backgroundColor: C.scrim }}
-      style={{
-        flex: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-        padding: 16,
-        paddingTop: dialogTop(16),
-        ...(platform.idiom === 'terminal'
-          ? { backgroundColor: C.scrim }
-          : { pointerEvents: 'box-none' }),
-      }}
+      style={{ gap: 12 }}
     >
       <Each of={[location().id]} key={(id: number) => id}>
         {() => {
@@ -355,7 +334,7 @@ export function WorkspacePicker(props: {
             <If
               when={Boolean(error()) && !matches().length}
               else={
-                <View style={{ gap: 8, padding: 12 }}>
+                <View style={{ gap: 8, paddingVertical: 12, paddingHorizontal: 4 }}>
                   <If when={loading()}>
                     <Text style={{ color: C.muted, ...captionTextStyle }}>
                       {tr('Loading folders…')}
@@ -398,194 +377,80 @@ export function WorkspacePicker(props: {
             <View
               onFocusIn={() => cardFocused.set(true)}
               onFocusOut={() => cardFocused.set(false)}
-              style={{
-                width: '100%',
-                maxWidth: 720,
-                flex: 1,
-                minHeight: 0,
-                maxHeight: Math.min(500, windowSize().height - 32),
-                ...dialogCardStyle(),
-              }}
+              style={{ flex: 1, minHeight: 0, gap: 12 }}
             >
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  gap: 12,
-                  paddingHorizontal: 16,
-                  paddingTop: 12,
-                  paddingBottom: 8,
-                }}
-              >
-                <Icon name="folder" color={C.secondary} />
-                <Text
-                  style={{
-                    flex: 1,
-                    color: C.text,
-                    fontSize: fontSizes.title,
-                    lineHeight: 24,
-                    fontWeight: fontWeights.semibold,
-                  }}
-                >
-                  {props.purpose === 'project'
+              <DialogHeader
+                icon={<Icon name="folder" color={C.secondary} />}
+                title={
+                  props.purpose === 'project'
                     ? tr('Add project')
                     : activeTarget() && !props.targets
                       ? tr('Choose workspace on {computer}', { computer: activeTarget()!.name })
-                      : tr('Choose workspace')}
-                </Text>
-                <Button
-                  accessibilityLabel={tr('Close workspace picker')}
-                  tooltip={textTooltip(() => tr('Close · Esc'))}
-                  onPress={dismiss}
-                  style={{
-                    ...controlStyle(),
-                    width: 32,
-                    paddingHorizontal: 8,
-                    alignItems: 'center',
-                  }}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Icon name="close" color={C.muted} />
-                </Button>
-              </View>
+                      : tr('Choose workspace')
+                }
+                trailing={<DialogClose onPress={dismiss} />}
+              />
               <If when={(props.targets?.length ?? 0) > 1}>
-                <View
-                  style={{
-                    flexDirection: 'row',
-                    flexWrap: 'wrap',
-                    gap: 6,
-                    paddingHorizontal: 16,
-                    paddingBottom: 8,
-                  }}
-                >
-                  <Each of={props.targets ?? []} key={(item) => item.rootId}>
-                    {(item) => {
-                      const active = () => selectedTargetId() === item().rootId;
-                      return (
-                        <Button
-                          accessibilityLabel={item().name}
-                          selected={active()}
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>
+                  <ViewSegmentGroup accessibilityLabel={tr('Computers')}>
+                    <Each of={props.targets ?? []} key={(item) => item.rootId}>
+                      {(item) => (
+                        <ViewSegment
+                          label={item().kind === 'local' ? tr('This computer') : item().name}
+                          selected={selectedTargetId() === item().rootId}
                           onPress={() => {
                             if (selectedTargetId() === item().rootId) return;
                             selectedTargetId.set(item().rootId);
                             navigate([]);
                           }}
-                          style={{
-                            ...controlStyle(),
-                            height: 28,
-                            paddingHorizontal: 10,
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            gap: 6,
-                            backgroundColor: active() ? stateLayer('selected') : 'transparent',
-                            borderColor: active() ? C.accent : C.line,
-                          }}
-                          surface="subtle"
-                          disabledStyle={controlDisabledStyle}
-                        >
-                          <Icon
-                            name={
-                              item().kind === 'wsl'
-                                ? 'terminal'
-                                : item().kind === 'remote'
-                                  ? 'globe'
-                                  : 'app'
-                            }
-                            size={13}
-                            color={active() ? C.text : C.secondary}
-                          />
-                          <Text
-                            style={{
-                              fontSize: fontSizes.small,
-                              fontWeight: active() ? fontWeights.medium : fontWeights.regular,
-                              color: active() ? C.text : C.secondary,
-                            }}
-                          >
-                            {item().kind === 'local' ? tr('This computer') : item().name}
-                          </Text>
-                        </Button>
-                      );
-                    }}
-                  </Each>
+                        />
+                      )}
+                    </Each>
+                  </ViewSegmentGroup>
                 </View>
               </If>
-              <View
-                style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 16, paddingBottom: 8 }}
-              >
-                <Button
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <SettingsButton
+                  icon="back"
+                  label={tr('Parent')}
+                  tone="quiet"
                   disabled={!read.trail.length}
                   accessibilityLabel={tr('Parent workspace folder')}
                   tooltip={textTooltip(() => shortcut(tr('Parent folder'), 'alt+up'))}
                   onPress={inputAction(back, { location: read.id })}
-                  style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Icon name="back" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
-                    {tr('Parent')}
-                  </Text>
-                </Button>
-                <Button
+                />
+                <SettingsButton
+                  icon="folder"
+                  label={tr('Locations')}
+                  tone="quiet"
                   disabled={!read.trail.length}
                   accessibilityLabel={tr('Workspace locations')}
                   onPress={inputAction(back, { location: read.id, roots: true })}
-                  style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Icon name="folder" color={C.secondary} />
-                  <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>
-                    {tr('Locations')}
-                  </Text>
-                </Button>
+                />
                 <If when={ownTitleBar && localFilesystem()}>
                   <View style={{ flex: 1 }} />
-                  <Button
+                  <SettingsButton
+                    icon="folder"
+                    label={picking() ? tr('Opening folder…') : tr('Choose folder…')}
                     disabled={picking()}
                     accessibilityLabel={tr('Choose a folder on this computer')}
                     onPress={inputAction(chooseFolder, null)}
-                    style={{
-                      ...controlStyle(),
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                    disabledStyle={controlDisabledStyle}
-                  >
-                    <Icon name="folder" color={C.accentText} />
-                    <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
-                      {picking() ? tr('Opening folder…') : tr('Choose folder…')}
-                    </Text>
-                  </Button>
+                  />
                 </If>
               </View>
-              <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
-                <Input
-                  onFocus={() => searchFocused.set(true)}
-                  onBlur={() => searchFocused.set(false)}
-                  autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
-                  accessibilityLabel={tr('Search workspace folders')}
-                  value={query()}
-                  onChange={({ value: text }) => {
-                    if (!owns(read)) return;
-                    selected.set(0);
-                    query.set(text);
-                    list?.scrollToIndex({ index: 0, animated: false });
-                  }}
-                  placeholder={tr('Search workspaces…')}
-                  style={{
-                    placeholderColor: C.muted,
-                    color: C.text,
-                    height: compact() ? 32 : 40,
-                    backgroundColor: C.background,
-                    borderWidth: lineWidth(),
-                    borderColor: C.line,
-                    borderRadius: inputBorderRadius(),
-                    paddingHorizontal: 12,
-                    fontSize: fontSizes.body,
-                  }}
-                  focusStyle={{ borderColor: C.accent }}
-                />
-              </View>
+              <SettingsSearch
+                label={tr('Search workspace folders')}
+                autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
+                value={query()}
+                onFocus={() => searchFocused.set(true)}
+                onBlur={() => searchFocused.set(false)}
+                change={(text) => {
+                  if (!owns(read)) return;
+                  selected.set(0);
+                  query.set(text);
+                  list?.scrollToIndex({ index: 0, animated: false });
+                }}
+              />
               <List
                 each={matches()}
                 keyExtractor={(entry) => entry.name}
@@ -594,7 +459,7 @@ export function WorkspacePicker(props: {
                 }}
                 estimatedItemSize={32}
                 header={() => (
-                  <View style={{ gap: 4, paddingHorizontal: 16, paddingBottom: 12 }}>
+                  <View style={{ gap: 2, paddingHorizontal: 4, paddingBottom: 8 }}>
                     <Text
                       style={{ color: C.text, ...captionTextStyle, fontWeight: fontWeights.medium }}
                     >
@@ -647,16 +512,17 @@ export function WorkspacePicker(props: {
                     })}
                     style={{
                       height: 32,
-                      paddingHorizontal: 16,
+                      paddingHorizontal: 10,
+                      borderRadius: radius(8),
                       flexDirection: 'row',
                       alignItems: 'center',
-                      gap: 12,
+                      gap: 10,
                       backgroundColor: isSelected(entry()) ? stateLayer('selected') : 'transparent',
                     }}
                     focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name="folder" color={C.secondary} />
+                    <Icon name="folder" size={14} color={C.secondary} />
                     <Text
                       style={[
                         { flex: 1, color: C.text, fontSize: fontSizes.secondary },
@@ -665,32 +531,15 @@ export function WorkspacePicker(props: {
                     >
                       {entry().name}
                     </Text>
-                    <Icon name="right" color={C.muted} />
+                    <Icon name="right" size={14} color={C.muted} />
                   </Button>
                 )}
               </List>
-              <View
-                style={{
-                  flexDirection: 'row',
-                  justifyContent: 'flex-end',
-                  alignItems: 'center',
-                  gap: 8,
-                  paddingHorizontal: 16,
-                  paddingVertical: 12,
-                  borderTopWidth: 1,
-                  borderTopColor: C.lineSoft,
-                }}
-              >
-                <Button
-                  accessibilityLabel={tr('Cancel')}
-                  onPress={dismiss}
-                  style={controlStyle()}
-                  hoverStyle={controlHoverStyle()}
-                  activeStyle={quietActiveStyle()}
-                >
-                  <Text style={{ color: C.secondary, ...captionTextStyle }}>{tr('Cancel')}</Text>
-                </Button>
-                <Button
+              <DialogFooter>
+                <SettingsButton label={tr('Cancel')} tone="quiet" onPress={dismiss} />
+                <SettingsButton
+                  label={props.purpose === 'project' ? tr('Add project') : tr('Use this folder')}
+                  tone="primary"
                   disabled={!currentDirectory(read) || !!error()}
                   accessibilityLabel={
                     props.purpose === 'project'
@@ -703,36 +552,16 @@ export function WorkspacePicker(props: {
                       'mod+enter',
                     ),
                   )}
-                  onPress={
-                    currentDirectory(read)
-                      ? inputAction(choose, {
-                          location: read.id,
-                          path: currentDirectory(read)!.path,
-                        })
-                      : undefined
-                  }
-                  style={{ ...controlStyle(), backgroundColor: C.action }}
-                  surface="action"
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Text
-                    style={{
-                      color:
-                        platform.idiom === 'terminal' && (!currentDirectory(read) || !!error())
-                          ? C.muted
-                          : C.onAction,
-                      ...captionTextStyle,
-                      fontWeight: fontWeights.medium,
-                    }}
-                  >
-                    {props.purpose === 'project' ? tr('Add project') : tr('Use this folder')}
-                  </Text>
-                </Button>
-              </View>
+                  onPress={() => {
+                    const dir = currentDirectory(read);
+                    if (dir) choose({ location: read.id, path: dir.path });
+                  }}
+                />
+              </DialogFooter>
             </View>
           );
         }}
       </Each>
-    </WindowDialog>
+    </ModalDialog>
   );
 }

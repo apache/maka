@@ -25,8 +25,9 @@ import type { SessionMenuAction } from './SessionMenu';
 import { useHost } from './host';
 import { forkTitle, sessionActionTarget, SessionRevisionConflict } from './sessionLifecycle';
 import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
-import { C, inputBorderRadius, inputTextStyle, lineWidth } from './ui';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { C } from './ui';
+import { DialogFooter, DialogHeader, ModalDialog, useModalOpen } from './ModalDialog';
+import { modalInputStyle } from './SettingsField';
 import { SettingsButton } from './SettingsPage';
 import { AppliedRoleDialog } from './AppliedRoleDetails';
 import { SessionTree } from './SessionTree';
@@ -59,13 +60,17 @@ export function SessionActions(props: {
   });
   const active = () => alive && props.current();
   const sameSession = (original: SessionActionTarget) => original.id === session().id;
+  const modal = useModalOpen(props.close);
   const back = (from: SessionMenuAction) => {
-    if (active() && !pending() && page() === from) props.close();
+    if (active() && !pending() && page() === from) {
+      if (from === 'rename' || from === 'fork' || from === 'remove') modal.dismiss();
+      else props.close();
+    }
   };
   const direct =
     action === 'pin' || action === 'unpin' || action === 'archive' || action === 'restore';
   const submit = async (action: SessionAction) => {
-    if (!active() || pending() || !sameSession(action.session)) return;
+    if (!active() || !modal.open() || pending() || !sameSession(action.session)) return;
     if (action.kind !== page()) return;
     if (
       (action.kind === 'rename' || action.kind === 'fork') &&
@@ -77,7 +82,10 @@ export function SessionActions(props: {
     error.set('');
     try {
       await props.change(currentAction);
-      if (active()) props.close();
+      if (active()) {
+        if (direct) props.close();
+        else modal.dismiss();
+      }
     } catch (reason) {
       if (!active()) return;
       error.set(errorText(reason, 'Could not update the conversation.'));
@@ -176,7 +184,12 @@ export function SessionActions(props: {
         />
       </If>
       <If when={page() === 'rename' || page() === 'fork'}>
-        <ModalDialog size="form" onCancel={() => back(page())}>
+        <ModalDialog
+          open={modal.open()}
+          size="form"
+          onCancel={() => back(page())}
+          onClose={modal.onClose}
+        >
           <DialogHeader
             title={page() === 'fork' ? tr('Fork conversation') : tr('Rename conversation')}
             detail={
@@ -200,16 +213,7 @@ export function SessionActions(props: {
             // Enter saves, as the button below does.
             onSubmit={() => void submit(titleAction())}
             placeholder={tr('Conversation title')}
-            style={{
-              height: 32,
-              color: C.text,
-              backgroundColor: C.background,
-              paddingHorizontal: 8,
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: inputBorderRadius(),
-              ...inputTextStyle,
-            }}
+            style={modalInputStyle(pending())}
             focusStyle={{ borderColor: C.accent }}
           />
           <Status />
@@ -233,7 +237,12 @@ export function SessionActions(props: {
         </ModalDialog>
       </If>
       <If when={page() === 'remove'}>
-        <ModalDialog size="alert" onCancel={() => back('remove')}>
+        <ModalDialog
+          open={modal.open()}
+          size="alert"
+          onCancel={() => back('remove')}
+          onClose={modal.onClose}
+        >
           <DialogHeader
             title={tr('Delete “{title}”?', {
               title: session().title || tr('Untitled conversation'),
