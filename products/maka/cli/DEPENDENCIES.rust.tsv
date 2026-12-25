@@ -89,7 +89,6 @@ blake3@1.8.7		X	X					X
 block-buffer@0.10.4		X										X							
 block-buffer@0.12.1		X										X							
 block-padding@0.4.2		X										X							
-block2@0.5.1												X							
 block2@0.6.2												X							
 blocking@1.7.0		X										X							
 borrow-or-share@0.2.4													X						
@@ -236,9 +235,7 @@ digest@0.11.3		X										X
 diplomat_core@0.16.1		X										X							
 diplomat-runtime@0.16.1		X										X							
 diplomat@0.16.1		X										X							
-dirs-sys@0.4.1		X										X							
 dirs-sys@0.5.0		X										X							
-dirs@5.0.1		X										X							
 dirs@7.0.0		X										X							
 dispatch2@0.3.1		X										X							X
 displaydoc@0.2.7		X										X							
@@ -275,7 +272,7 @@ equivalent@1.0.3		X										X
 errno@0.3.14		X										X							
 error-code@3.4.0						X													
 escape-simd@0.1.1		X										X							
-evdev@0.12.2		X										X							
+evdev@0.13.2		X										X							
 event-listener-strategy@0.5.4		X										X							
 event-listener@5.4.2		X										X							
 fallible-iterator@0.3.0		X										X							
@@ -443,10 +440,8 @@ heapless@0.7.17		X										X
 heck@0.5.0		X										X							
 hex-simd@0.8.0												X							
 hex@0.4.3		X										X							
-hkdf@0.12.4		X										X							
 hkdf@0.13.0		X										X							
 hmac-sha1-compact@1.1.8											X								
-hmac@0.12.1		X										X							
 hmac@0.13.0		X										X							
 home@0.5.12		X										X							
 html-escape@0.2.15												X							
@@ -655,7 +650,6 @@ maybe-owned@0.3.4		X										X
 md-5@0.11.0		X										X							
 memchr@2.8.3												X						X	
 memmap2@0.9.12		X										X							
-memoffset@0.6.5												X							
 memoffset@0.9.1												X							
 meval@0.2.0												X						X	
 micromap@0.3.0												X							
@@ -693,7 +687,6 @@ netlink-sys@0.9.0												X
 netwatch@0.20.3		X										X							
 new_debug_unreachable@1.0.6												X							
 nibble_vec@0.1.0												X							
-nix@0.23.2												X							
 nix@0.29.0												X							
 nix@0.31.3												X							
 nodejs-built-in-modules@1.0.0												X							
@@ -741,8 +734,6 @@ num-iter@0.1.46		X										X
 num-rational@0.4.2		X										X							
 num-traits@0.2.19		X										X							
 num@0.4.3		X										X							
-objc-sys@0.3.5												X							
-objc2-app-kit@0.2.2												X							
 objc2-app-kit@0.3.2		X										X							X
 objc2-authentication-services@0.3.2		X										X							X
 objc2-av-foundation@0.3.2		X										X							X
@@ -757,19 +748,16 @@ objc2-core-services@0.3.2		X										X							X
 objc2-core-text@0.3.2		X										X							X
 objc2-core-video@0.3.2		X										X							X
 objc2-encode@4.1.0												X							
-objc2-foundation@0.2.2												X							
 objc2-foundation@0.3.2												X							
 objc2-image-io@0.3.2		X										X							X
 objc2-io-kit@0.3.2		X										X							X
 objc2-io-surface@0.3.2		X										X							X
 objc2-metal@0.3.2		X										X							X
-objc2-quartz-core@0.2.2												X							
 objc2-quartz-core@0.3.2		X										X							X
 objc2-screen-capture-kit@0.3.2		X										X							X
 objc2-system-configuration@0.3.2		X										X							X
 objc2-ui-kit@0.3.2		X										X							X
 objc2-user-notifications@0.3.2		X										X							X
-objc2@0.5.3												X							
 objc2@0.6.5												X							
 object@0.39.1		X										X							
 oid-registry@0.8.1		X										X							
@@ -898,11 +886,11 @@ quick-error@2.0.1		X										X
 quick-xml@0.41.0												X							
 quick-xml@0.42.0												X							
 quick-xml@0.43.0												X							
-quickjs-jit-core@0.15.1												X							
-quickjs-jit-macro@0.15.1												X							
-quickjs-jit-stdlib@0.15.1		X																	
-quickjs-jit-sys@0.15.1												X							
-quickjs-jit@0.15.1												X							
+quickjs-jit-core@0.15.3												X							
+quickjs-jit-macro@0.15.3												X							
+quickjs-jit-stdlib@0.15.3		X																	
+quickjs-jit-sys@0.15.3												X							
+quickjs-jit@0.15.3												X							
 quote-use-macros@0.9.0												X							
 quote-use@0.9.0												X							
 quote@1.0.47		X										X							
@@ -1058,7 +1046,6 @@ sha1_smol@1.0.1					X
 sha1@0.10.7		X										X							
 sha1@0.11.0		X										X							
 sha1dc@0.1.5		X										X							
-sha2@0.10.9		X										X							
 sha2@0.11.3		X										X							
 sha3@0.12.0		X										X							
 shake@0.1.0		X										X							
@@ -1154,9 +1141,7 @@ time-core@0.1.9		X										X
 time-macros@0.2.32		X										X							
 time@0.3.55		X										X							
 timezone_provider@0.2.6		X										X							
-tiny-skia-path@0.11.4					X														
 tiny-skia-path@0.12.0					X														
-tiny-skia@0.11.4					X														
 tiny-skia@0.12.0					X														
 tinystr@0.8.5																X			
 tinyvec@1.13.3		X										X							X
@@ -1166,7 +1151,6 @@ tokio-rustls-acme@0.11.0		X										X
 tokio-rustls@0.26.6		X										X							
 tokio-socks@0.5.3												X							
 tokio-stream@0.1.19												X							
-tokio-tungstenite@0.24.0												X							
 tokio-tungstenite@0.28.0												X							
 tokio-tungstenite@0.30.0												X							
 tokio-util@0.7.20												X							
@@ -1199,7 +1183,6 @@ try-lock@0.2.5												X
 ts-rs-macros@12.0.1												X							
 ts-rs@12.0.1												X							
 ttf-parser@0.25.1		X										X							
-tungstenite@0.24.0		X										X							
 tungstenite@0.28.0		X										X							
 tungstenite@0.30.0		X										X							
 two-face@0.4.5		X										X							
@@ -1288,39 +1271,26 @@ wide@1.7.1		X										X							X
 widestring@1.2.1		X										X							
 winapi-util@0.1.11												X						X	
 winapi@0.3.9		X										X							
-windows_x86_64_gnu@0.48.5		X										X							
 windows_x86_64_gnu@0.52.6		X										X							
-windows_x86_64_msvc@0.48.5		X										X							
 windows_x86_64_msvc@0.52.6		X										X							
-windows-collections@0.2.0		X										X							
 windows-collections@0.3.2		X										X							
-windows-core@0.61.2		X										X							
 windows-core@0.62.2		X										X							
-windows-future@0.2.1		X										X							
 windows-future@0.3.2		X										X							
 windows-implement@0.60.2		X										X							
 windows-interface@0.59.3		X										X							
-windows-link@0.1.3		X										X							
 windows-link@0.101.0		X										X							
 windows-link@0.2.1		X										X							
 windows-native-keyring-store@1.1.0		X										X							
-windows-numerics@0.2.0		X										X							
 windows-numerics@0.3.1		X										X							
 windows-registry@0.6.1		X										X							
-windows-result@0.3.4		X										X							
 windows-result@0.4.1		X										X							
-windows-strings@0.4.2		X										X							
 windows-strings@0.5.1		X										X							
 windows-sys@0.101.0		X										X							
-windows-sys@0.48.0		X										X							
 windows-sys@0.59.0		X										X							
 windows-sys@0.61.2		X										X							
-windows-targets@0.48.5		X										X							
 windows-targets@0.52.6		X										X							
-windows-threading@0.1.0		X										X							
 windows-threading@0.2.1		X										X							
 windows-win@3.0.0						X													
-windows@0.61.3		X										X							
 windows@0.62.2		X										X							
 winnow@0.7.15												X							
 winnow@1.0.4												X							
@@ -1374,10 +1344,8 @@ zlib-rs@0.6.8																			X
 zmij@1.0.23												X							
 zoneinfo64@0.3.0																X			
 zopfli@0.8.4		X																	
-zstd-safe@7.4.2					X														
 zstd-safe@8.5.0					X														
 zstd-sys@2.2.1+zstd.1.6.0				X	X														
-zstd@0.13.6					X														
 zstd@0.14.6					X														
 zune-core@0.5.1		X										X							X
 zune-jpeg@0.5.15		X										X							X
