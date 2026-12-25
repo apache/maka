@@ -28,6 +28,7 @@ mod dictation;
 mod exchange_rates;
 mod file_search;
 mod files;
+mod image_clipboard;
 mod links;
 mod media_viewer;
 mod message_export;
@@ -142,50 +143,57 @@ fn translate_host_path(filesystem: &HostFilesystem, path: String) -> Result<Stri
     }
 }
 
+async fn require_local_file_service(
+    owner: &Owner,
+    client: &Client,
+    method: &str,
+) -> Result<(), String> {
+    let domain = client.source().state_domain.clone();
+    match &owner.filesystem {
+        HostFilesystem::Remote => return Err("Requires local Host".into()),
+        HostFilesystem::Native => {
+            if !client.is_local_owner().await || domain != owner.local_root_id {
+                return Err("Requires local Host".into());
+            }
+        }
+        HostFilesystem::Wsl { distro } => {
+            let matched_distro = domain.parse::<RootId>().ok().and_then(|id| {
+                owner
+                    .desktop_owner
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(|desktop| desktop.fleet.wsl_distro_for_root(&id))
+                    .or_else(|| owner.fleet.wsl_distro_for_root(&id))
+            });
+            if !client.is_local_owner().await
+                || domain != owner.client().source().state_domain
+                || matched_distro.as_deref() != Some(distro.as_str())
+            {
+                return Err("Requires matching WSL Host".into());
+            }
+        }
+    }
+    // A UI import with a matching schema is not authority over the local filesystem.
+    let bound = client.describe(AGENT).await?;
+    let original = owner.client().describe(AGENT).await?;
+    if bound.provider != original.provider || bound.export != original.export {
+        return Err("Requires the local workspace service".into());
+    }
+    require_contract(AGENT, method, &bound.contract)
+}
+
 async fn resolve_local_file_target(
     owner: Arc<Owner>,
     source: ApplicationClient,
     session_id: String,
     path: JsonValue,
 ) -> Result<String, String> {
-    let wsl_distro = match &owner.filesystem {
-        HostFilesystem::Native => None,
-        HostFilesystem::Wsl { distro } => Some(distro.clone()),
-        HostFilesystem::Remote => return Err("Requires local Host".into()),
-    };
+    if matches!(owner.filesystem, HostFilesystem::Remote) {
+        return Err("Requires local Host".into());
+    }
     execute(owner.clone(), async move {
         let client = source.resolve(&owner).await?;
-        let domain = client.source().state_domain.clone();
-        match &wsl_distro {
-            None => {
-                if !client.is_local_owner().await || domain != owner.local_root_id {
-                    return Err("Requires local Host".into());
-                }
-            }
-            Some(distro) => {
-                let matched_distro = domain.parse::<RootId>().ok().and_then(|id| {
-                    owner
-                        .desktop_owner
-                        .as_ref()
-                        .and_then(std::sync::Weak::upgrade)
-                        .and_then(|desktop| desktop.fleet.wsl_distro_for_root(&id))
-                        .or_else(|| owner.fleet.wsl_distro_for_root(&id))
-                });
-                if !client.is_local_owner().await
-                    || domain != owner.client().source().state_domain
-                    || matched_distro.as_deref() != Some(distro.as_str())
-                {
-                    return Err("Requires matching WSL Host".into());
-                }
-            }
-        }
-        // A UI import with a matching schema is not authority over the local filesystem.
-        let bound = client.describe(AGENT).await?;
-        let original = owner.client().describe(AGENT).await?;
-        if bound.provider != original.provider || bound.export != original.export {
-            return Err("Reveal requires the local workspace service".into());
-        }
-        require_contract(AGENT, "resolveRevealTarget", &bound.contract)?;
+        require_local_file_service(&owner, &client, "resolveRevealTarget").await?;
         let target = client
             .query(
                 AGENT,
@@ -197,10 +205,11 @@ async fn resolve_local_file_target(
             .await?;
         let resolved = serde_json::from_value::<String>(target)
             .map_err(|_| "Invalid reveal target".to_owned())?;
-        match &wsl_distro {
-            None => Ok(resolved),
-            Some(distro) => maka_wsl_bridge::paths::linux_to_unc(distro, &resolved)
-                .map_err(|error| error.to_string()),
+        if let HostFilesystem::Wsl { distro } = &owner.filesystem {
+            maka_wsl_bridge::paths::linux_to_unc(distro, &resolved)
+                .map_err(|error| error.to_string())
+        } else {
+            Ok(resolved)
         }
     })
     .await
@@ -1873,6 +1882,63 @@ impl ApplicationHost {
         nsh_core::element::open_path(path).await
     }
 
+    pub async fn copy_workspace_image(
+        this: Instance<Self>,
+        session_id: String,
+        path: JsonValue,
+        version: String,
+    ) -> Result<(), String> {
+        use maka_agent_api::contract::{FileRead, FileReadTarget};
+        use nsh_core::platform::clipboard;
+
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        if matches!(owner.filesystem, HostFilesystem::Remote) {
+            return Err("Requires local Host".into());
+        }
+        let path = serde_json::from_value(path).map_err(|_| "Invalid file path")?;
+        if matches!(path, FileReadTarget::Attachment { .. }) {
+            return Err("Requires a local image file".into());
+        }
+        let file = FileRead {
+            session_id,
+            path,
+            expected_version: Some(version),
+            image_only: true,
+        };
+        static COPYING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let change = image_clipboard::change_count();
+        let (_permit, uri) = execute(owner.clone(), async move {
+            let permit = COPYING
+                .try_acquire()
+                .map_err(|_| "Already copying an image")?;
+            let owner = &owner;
+            let file = &file;
+            let bytes = source
+                .read(owner, |client| async move {
+                    require_local_file_service(owner, &client, "readFile").await?;
+                    files::read_image(&client, file, Some(clipboard::MAX_IMAGE_BYTES as u64)).await
+                })
+                .await?;
+            tokio::task::spawn_blocking(move || {
+                let png = image_clipboard::png(&bytes)?;
+                drop(bytes);
+                if png.len() > clipboard::MAX_IMAGE_BYTES {
+                    return Err("Image is too large to copy".to_owned());
+                }
+                Ok((permit, clipboard::data_uri("image/png", &png)))
+            })
+            .await
+            .map_err(|e| format!("Clipboard image worker failed: {e}"))?
+        })
+        .await?;
+        if change != image_clipboard::change_count() {
+            return Err("The clipboard changed while copying the image".into());
+        }
+        nsh_core::element::set_clipboard_image(uri);
+        Ok(())
+    }
+
     pub async fn open_browser(this: Instance<Self>, target: String) -> Result<(), String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
@@ -3285,7 +3351,7 @@ impl ScopedSubscription {
         let (source, client) =
             source.ok_or("File subscription already consumed or is not a file read")?;
         let capture = execute(owner, async move {
-            let outcome = files::collect(&subscription, &source).await?;
+            let outcome = files::collect(&subscription, &source, None).await?;
             tokio::task::spawn_blocking(move || {
                 let mut capture = files::presentation(outcome, source)?;
                 capture.route_image(&client)?;
