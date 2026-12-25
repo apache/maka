@@ -245,6 +245,17 @@ impl Fixture {
         prompt: &str,
         at_ms: u64,
     ) -> (RunId, Head, DriverClaim) {
+        self.admit_message_with_mcp(session, prompt, None, at_ms)
+            .await
+    }
+
+    async fn admit_message_with_mcp(
+        &self,
+        session: &str,
+        prompt: &str,
+        mcp_revision: Option<String>,
+        at_ms: u64,
+    ) -> (RunId, Head, DriverClaim) {
         let input_text = MessageInput::from(prompt.to_string());
         let msg = RootSourceMessage {
             message: DeliveredMessage {
@@ -265,7 +276,8 @@ impl Fixture {
             source_messages: vec![msg],
         })
         .unwrap();
-        let spec = self.run_spec(session, input.reference().clone());
+        let mut spec = self.run_spec(session, input.reference().clone());
+        spec.mcp_revision = mcp_revision;
         let run = RunId::new();
         let head = self
             .store
@@ -1042,6 +1054,17 @@ impl Fixture {
         name: &str,
         at_ms: u64,
     ) -> (AgentStepLink, ToolKey, Vec<Change>, Vec<ContentBlob>) {
+        let (link, mut tools, changes, blobs) =
+            self.prepare_calls(run, &[(call, name, false, true)], at_ms);
+        (link, tools.remove(0), changes, blobs)
+    }
+
+    fn prepare_calls(
+        &self,
+        run: RunId,
+        calls: &[(&str, &str, bool, bool)],
+        at_ms: u64,
+    ) -> (AgentStepLink, Vec<ToolKey>, Vec<Change>, Vec<ContentBlob>) {
         let surface = ContentBlob::json(&CompositionSurface {
             system_prompt: None,
             tools: Vec::new(),
@@ -1057,11 +1080,7 @@ impl Fixture {
         ))
         .unwrap();
         let attempt = ModelAttemptId::new();
-        let tool = ToolKey {
-            attempt,
-            call: call.to_string(),
-        };
-        let facts = [
+        let mut facts = vec![
             Fact::StepPrepared {
                 step,
                 request: req.reference().clone(),
@@ -1072,24 +1091,36 @@ impl Fixture {
                 attempt,
                 upstream: json!({}),
             },
-            Fact::ModelObserved {
-                attempt,
-                index: 0,
-                continuation: None,
-                part: ModelPart::ToolCall {
-                    call: ModelToolCall {
-                        id: call.into(),
-                        name: name.into(),
-                        input: ToolInput::Json(if name == "tool_search" {
-                            json!({"query":call})
-                        } else {
-                            json!({"code":"1 + 1"})
-                        }),
-                        provider_options: None,
-                        provider_executed: false,
+        ];
+        let keys: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, &(call, name, provider_executed, _))| {
+                facts.push(Fact::ModelObserved {
+                    attempt,
+                    index: i as u64,
+                    continuation: None,
+                    part: ModelPart::ToolCall {
+                        call: ModelToolCall {
+                            id: call.into(),
+                            name: name.into(),
+                            input: ToolInput::Json(if name == "tool_search" {
+                                json!({"query":call})
+                            } else {
+                                json!({"code":"1 + 1"})
+                            }),
+                            provider_options: None,
+                            provider_executed,
+                        },
                     },
-                },
-            },
+                });
+                ToolKey {
+                    attempt,
+                    call: call.to_string(),
+                }
+            })
+            .collect();
+        facts.extend([
             Fact::ModelClosed {
                 attempt,
                 outcome: Outcome::Success,
@@ -1101,26 +1132,32 @@ impl Fixture {
                 attempt,
                 cleanup: OperationCleanup::Confirmed,
             },
-            Fact::ToolDecided {
-                tool: tool.clone(),
-                decision: ToolDecision::Approved {
-                    input: self.empty.reference().clone(),
-                    resources: vec![],
-                    approval: None,
-                    display: ToolDisplay::default(),
-                    semantics: ToolSemantics::Parallel,
-                },
-            },
-            Fact::ToolAdmitted { tool: tool.clone() },
-        ];
+        ]);
+        for (tool, &(_, _, _, admit)) in keys.iter().zip(calls) {
+            if admit {
+                facts.extend([
+                    Fact::ToolDecided {
+                        tool: tool.clone(),
+                        decision: ToolDecision::Approved {
+                            input: self.empty.reference().clone(),
+                            resources: vec![],
+                            approval: None,
+                            display: ToolDisplay::default(),
+                            semantics: ToolSemantics::Parallel,
+                        },
+                    },
+                    Fact::ToolAdmitted { tool: tool.clone() },
+                ]);
+            }
+        }
         let changes = facts
             .into_iter()
-            .zip([10, 20, 30, 40, 50, 55, 60, 70])
-            .map(|(fact, offset)| Change::new(fact, UnixMillis((at_ms + offset) as i64)))
+            .enumerate()
+            .map(|(i, fact)| Change::new(fact, UnixMillis((at_ms + 10 + (i as u64) * 5) as i64)))
             .collect();
         (
             AgentStepLink { run, step, attempt },
-            tool,
+            keys,
             changes,
             vec![surface, req],
         )
@@ -3524,4 +3561,531 @@ async fn abandoned_host_interaction_and_ended_unknown_retire_and_missing_returns
     assert_eq!(protection_at_run4.len(), 1);
     assert_eq!(protection_at_run4[0].run, run1);
     assert_eq!(protection_at_run4[0].cell, cell1);
+}
+
+#[tokio::test]
+async fn terminal_failed_and_cancelled_tool_retirement() {
+    use maka_agent_facts::{
+        durable::{RiskActionScope, RiskDecision},
+        operation::{RecordedOperationReply, RecordedOperationResult},
+    };
+    use maka_plugin_core::operation::{OperationOutcome, OperationReply, Receipt, RecoveryRef};
+
+    let fx = Fixture::open().await;
+    let t0 = 1_700_000_000_000u64;
+    let stop = CancellationToken::new();
+    let data = fx.root.data_writer().unwrap();
+    let owner_json = serde_json::to_string(&fx.owner).unwrap();
+    let empty = fx.empty.reference().clone();
+    let quiescence = |s: &str| fx.store.session_quiescence(fx.owner.clone(), s.into());
+    let at = |base: u64, off: u64| UnixMillis((base + 100 + off) as i64);
+    let make_ref = |export: &str, method: &str| -> RecoveryRef {
+        let d = format!("sha256-{}", "d".repeat(64));
+        serde_json::from_value(json!({
+            "source": {"stateDomain": "d".repeat(64), "deployment": Uuid::new_v4(), "revision": 1},
+            "namespace": [Uuid::new_v4()], "export": export, "method": method,
+            "operation": Uuid::new_v4(), "fingerprint": d, "recovery": "journal_v1",
+            "contract": {"name": "maka.workspace.Computer", "version": 1, "transport": "remote", "digest": d}
+        }))
+        .unwrap()
+    };
+    let host_unknown = |tool: &ToolKey, op_ref: &RecoveryRef, cleanup, blocker, base, off| {
+        let receipt = Receipt::Recorded {
+            outcome: OperationOutcome::Unknown {
+                diagnostic: "unknown".into(),
+            },
+            cleanup,
+        };
+        [
+            Fact::ToolOriginalBound {
+                tool: tool.clone(),
+                reference: op_ref.clone(),
+            },
+            Fact::OperationObserved {
+                tool: tool.clone(),
+                reply: OperationReply {
+                    reference: op_ref.clone(),
+                    receipt,
+                },
+            },
+            Fact::Blocked {
+                blocker,
+                reason: BlockerKind::OperationUnknown {
+                    tool: tool.clone(),
+                    reference: op_ref.clone(),
+                },
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(move |(i, f)| Change::new(f, at(base, off + (i as u64) * 5)))
+    };
+
+    struct CatalogUnknown(RunId);
+    impl Query for CatalogUnknown {
+        type Output = bool;
+        fn execute(self, c: &Connection) -> Result<bool, StoreError> {
+            c.query_row(
+                "SELECT unknown_effects FROM agent_catalog_runs WHERE run=?1",
+                [self.0.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        }
+    }
+
+    let ended = "s_ended_unknown";
+    let ended_dst = "s_ended_unknown_fork";
+    let ended_rev = fx.create_session(ended, ended, t0).await;
+    fx.create_session(ended_dst, ended_dst, t0 + 500).await;
+    let prompt = "ended_unknown_with_unadmitted_sibling";
+    let (ended_run, head, claim) = fx
+        .admit_message_with_mcp(ended, prompt, Some("mcp-ended".into()), t0 + 100)
+        .await;
+    let (_, tools, mut changes, blobs) = fx.prepare_calls(
+        ended_run,
+        &[
+            ("call_a", "cua_repl", false, true),
+            ("call_b", "cua_repl", false, false),
+        ],
+        t0 + 100,
+    );
+    changes.extend(host_unknown(
+        &tools[0],
+        &make_ref("computer", "eval"),
+        OperationCleanup::Confirmed,
+        BlockerId::new(),
+        t0,
+        80,
+    ));
+    changes.extend([
+        Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::ResourcesUnavailable {
+                    tool: tools[1].clone(),
+                },
+            },
+            at(t0, 95),
+        ),
+        Change::new(
+            Fact::RunTerminated {
+                terminal: Terminal::Failed,
+                diagnostic: Some("unknown".into()),
+            },
+            at(t0, 100),
+        ),
+    ]);
+    fx.store.append(&claim, head, changes, blobs).await.unwrap();
+
+    let ended_frontier = fx.store.frontier(ended_run).await.unwrap();
+    assert!(ended_frontier.blocks_continuation() && !ended_frontier.blocks_followup());
+    assert!(data.query(CatalogUnknown(ended_run)).await.unwrap());
+    assert_eq!(
+        quiescence(ended).await.unwrap(),
+        SessionQuiescence::Quiescent
+    );
+    let ended_history = fx.history(ended);
+    let captured = ended_history
+        .capture_fork_snapshot(
+            SnapshotId::new(),
+            ForkPosition::End,
+            fx.revision_guard(ended, ended_rev).await,
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        captured.source(),
+        ForkSnapshotSource::Canonical { run: ended_run }
+    );
+    fx.adopt_fork(ended, ended_rev, ended_dst, &captured, t0 + 600)
+        .await;
+    let dst_history = fx.history(ended_dst);
+    let dst_cut = dst_history.capture().await.unwrap();
+    assert_eq!(
+        SourceTree::live(&dst_history, &dst_cut)
+            .await
+            .unwrap()
+            .find_page(find_request(prompt), stop)
+            .await
+            .unwrap()
+            .matches
+            .len(),
+        1
+    );
+
+    let mixed = "s_mixed_unconfirmed";
+    let mb = t0 + 10_000;
+    fx.create_session(mixed, mixed, mb).await;
+    let (mixed_run, head, claim) = fx
+        .admit_message_with_mcp(mixed, "Mixed", Some("mcp-mixed".into()), mb + 100)
+        .await;
+    let (_, tools, mut changes, blobs) = fx.prepare_calls(
+        mixed_run,
+        &[
+            ("ok", "cua_repl", false, true),
+            ("bad", "cua_repl", false, true),
+        ],
+        mb + 100,
+    );
+    changes.extend(host_unknown(
+        &tools[0],
+        &make_ref("computer", "ok"),
+        OperationCleanup::Confirmed,
+        BlockerId::new(),
+        mb,
+        80,
+    ));
+    changes.extend(host_unknown(
+        &tools[1],
+        &make_ref("computer", "bad"),
+        OperationCleanup::Unconfirmed,
+        BlockerId::new(),
+        mb,
+        100,
+    ));
+    changes.push(Change::new(
+        Fact::RunTerminated {
+            terminal: Terminal::Failed,
+            diagnostic: Some("mixed".into()),
+        },
+        at(mb, 120),
+    ));
+    fx.store.append(&claim, head, changes, blobs).await.unwrap();
+    let mf = fx.store.frontier(mixed_run).await.unwrap();
+    assert!(
+        mf.blocks_continuation()
+            && mf.blocks_followup()
+            && data.query(CatalogUnknown(mixed_run)).await.unwrap()
+    );
+    assert_eq!(
+        quiescence(mixed).await.unwrap(),
+        SessionQuiescence::Busy(SessionObligation::Tool)
+    );
+    assert!(matches!(
+        fx.history(mixed).fork_cut(ForkPosition::End).await,
+        Err(StoreError::InvalidTransition(_))
+    ));
+
+    let provider = "s_provider_unknown";
+    let pb = t0 + 20_000;
+    fx.create_session(provider, provider, pb).await;
+    let (provider_run, head, claim) = fx
+        .admit_message_with_mcp(provider, "Provider", Some("mcp-provider".into()), pb + 100)
+        .await;
+    let (link, _, mut changes, blobs) = fx.prepare_calls(
+        provider_run,
+        &[("call_web", "web_search", true, false)],
+        pb + 100,
+    );
+    changes.extend([
+        Change::new(
+            Fact::Blocked {
+                blocker: BlockerId::new(),
+                reason: BlockerKind::ProviderEffectUnknown {
+                    attempt: link.attempt,
+                    call: "call_web".into(),
+                },
+            },
+            at(pb, 80),
+        ),
+        Change::new(
+            Fact::RunTerminated {
+                terminal: Terminal::Failed,
+                diagnostic: Some("provider".into()),
+            },
+            at(pb, 90),
+        ),
+    ]);
+    fx.store.append(&claim, head, changes, blobs).await.unwrap();
+    assert!(data.query(CatalogUnknown(provider_run)).await.unwrap());
+    assert_eq!(
+        quiescence(provider).await.unwrap(),
+        SessionQuiescence::Quiescent
+    );
+    fx.history(provider)
+        .fork_cut(ForkPosition::End)
+        .await
+        .unwrap();
+
+    let cancelled = "s_risk_cancelled";
+    let cb = t0 + 30_000;
+    fx.create_session(cancelled, cancelled, cb).await;
+    let (cancelled_run, head, claim) = fx
+        .admit_message_with_mcp(cancelled, "Cancel", Some("mcp-cancelled".into()), cb + 100)
+        .await;
+    let (_, tool, mut changes, blobs) =
+        fx.prepare_tool(cancelled_run, "call_c", "cua_repl", cb + 100);
+    let blocker = BlockerId::new();
+    changes.extend(host_unknown(
+        &tool,
+        &make_ref("computer", "eval"),
+        OperationCleanup::Confirmed,
+        blocker,
+        cb,
+        80,
+    ));
+    changes.extend([
+        Change::new(
+            Fact::RiskAdjudicated {
+                blocker,
+                decision: RiskDecision::CancelBlockedRun {
+                    diagnostic: "cancel".into(),
+                },
+                scope: RiskActionScope::RunCancellation,
+            },
+            at(cb, 100),
+        ),
+        Change::new(
+            Fact::RunTerminated {
+                terminal: Terminal::Cancelled,
+                diagnostic: Some("cancel".into()),
+            },
+            at(cb, 110),
+        ),
+    ]);
+    fx.store.append(&claim, head, changes, blobs).await.unwrap();
+    assert!(data.query(CatalogUnknown(cancelled_run)).await.unwrap());
+    assert_eq!(
+        quiescence(cancelled).await.unwrap(),
+        SessionQuiescence::Quiescent
+    );
+    fx.history(cancelled)
+        .fork_cut(ForkPosition::End)
+        .await
+        .unwrap();
+
+    let mut cell_failed_run = None;
+    for (idx, (session, mcp, cleanup, expect_retired)) in [
+        (
+            "s_cell_failed",
+            "mcp-cell-failed",
+            OperationCleanup::Failed {
+                diagnostic: "fail".into(),
+            },
+            true,
+        ),
+        (
+            "s_cell_unconfirmed",
+            "mcp-cell-unconfirmed",
+            OperationCleanup::Unconfirmed,
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = t0 + 40_000 + (idx as u64) * 10_000;
+        fx.create_session(session, session, base).await;
+        let (run, head, claim) = fx
+            .admit_message_with_mcp(session, "Exec", Some(mcp.into()), base + 100)
+            .await;
+        let (link, _, mut changes, mut blobs) =
+            fx.prepare_tool(run, "call_exec", "exec", base + 100);
+        let owner = CellOwner::Agent {
+            link,
+            call: "call_exec".into(),
+        };
+        let cell = owner.cell_id().unwrap();
+        let op = Uuid::new_v4();
+        let cref = make_ref("processes", "execute");
+        let child = CellChild {
+            name: "Shell".into(),
+            display: None,
+            semantics: ToolSemantics::ExclusiveStep,
+            input: empty.clone(),
+            resources: vec![],
+            reference: Some(cref.clone()),
+            reply: None,
+            local_result: None,
+            provider_result: None,
+            approvals: Default::default(),
+            admitted: true,
+            rejected: None,
+        };
+        let report = ContentBlob::json(&CellInterruption {
+            cell,
+            diagnostic: "int".into(),
+            children: [(op, child)].into(),
+            prior_output: None,
+        })
+        .unwrap();
+        let result = RecordedOperationResult::Referenced {
+            content: empty.clone(),
+            is_error: false,
+        };
+        let reply = RecordedOperationReply {
+            reference: cref.clone(),
+            receipt: Receipt::Recorded {
+                outcome: OperationOutcome::Returned { result },
+                cleanup,
+            },
+        };
+        changes.push(Change {
+            id: cell.started_fact_id(),
+            at: at(base, 80),
+            fact: Fact::Cell {
+                event: CellEvent::Started {
+                    cell,
+                    owner,
+                    source: empty.clone(),
+                },
+            },
+        });
+        let events = [
+            CellEvent::ChildPrepared {
+                cell,
+                operation: op,
+                name: "Shell".into(),
+                semantics: ToolSemantics::ExclusiveStep,
+                input: empty.clone(),
+                resources: vec![],
+            },
+            CellEvent::ChildAdmitted {
+                cell,
+                operation: op,
+            },
+            CellEvent::ChildBound {
+                cell,
+                operation: op,
+                reference: cref,
+            },
+            CellEvent::ChildObserved {
+                cell,
+                operation: op,
+                reply,
+            },
+            CellEvent::Interrupted {
+                cell,
+                report: report.reference().clone(),
+            },
+        ];
+        changes.extend(
+            events
+                .into_iter()
+                .enumerate()
+                .map(|(i, event)| Change::new(Fact::Cell { event }, at(base, 85 + (i as u64) * 5))),
+        );
+        changes.extend([
+            Change::new(
+                Fact::Blocked {
+                    blocker: BlockerId::new(),
+                    reason: BlockerKind::CodeCellRecoveryUnavailable {
+                        cell: cell.to_string(),
+                    },
+                },
+                at(base, 115),
+            ),
+            Change::new(
+                Fact::RunTerminated {
+                    terminal: Terminal::Failed,
+                    diagnostic: Some("cell".into()),
+                },
+                at(base, 120),
+            ),
+        ]);
+        blobs.push(report);
+        fx.store.append(&claim, head, changes, blobs).await.unwrap();
+        let expected = if expect_retired {
+            cell_failed_run = Some(run);
+            SessionQuiescence::Quiescent
+        } else {
+            SessionQuiescence::Busy(SessionObligation::Tool)
+        };
+        assert_eq!(quiescence(session).await.unwrap(), expected, "{session}");
+        assert!(matches!(
+            fx.history(session).fork_cut(ForkPosition::End).await,
+            Err(StoreError::InvalidTransition(_))
+        ));
+    }
+
+    let retained_mcp = fx
+        .store
+        .referenced_mcp_revisions(fx.owner.clone())
+        .await
+        .unwrap();
+    for s in [
+        "mcp-ended",
+        "mcp-provider",
+        "mcp-cancelled",
+        "mcp-cell-failed",
+    ] {
+        assert!(!retained_mcp.contains(s), "{s}");
+    }
+    for s in ["mcp-mixed", "mcp-cell-unconfirmed"] {
+        assert!(retained_mcp.contains(s), "{s}");
+    }
+
+    let cut_before = ended_history.capture().await.unwrap();
+    let page_before = ended_history.page(&cut_before, 0, 100).await.unwrap();
+    let policy = StorageLifecyclePolicy {
+        cold_archive_after_days: Some(30),
+        archive_explicitly_archived: true,
+        prune_stale_traces_after_days: None,
+    };
+    apply_storage_lifecycle(&data, policy, t0 + 40 * MS_PER_DAY, false, None)
+        .await
+        .unwrap();
+    for (session, archived) in [
+        (ended, true),
+        (mixed, false),
+        (provider, true),
+        (cancelled, true),
+        ("s_cell_failed", true),
+        ("s_cell_unconfirmed", false),
+    ] {
+        assert_eq!(
+            data.query(IsArchived(owner_json.clone(), session.into()))
+                .await
+                .unwrap(),
+            archived,
+            "{session}"
+        );
+    }
+    for (session, run) in [
+        (cancelled, cancelled_run),
+        ("s_cell_failed", cell_failed_run.unwrap()),
+    ] {
+        assert_eq!(
+            quiescence(session).await.unwrap(),
+            SessionQuiescence::Quiescent,
+            "{session} frozen"
+        );
+        let _ = fx.store.frontier(run).await.unwrap();
+        assert_eq!(
+            quiescence(session).await.unwrap(),
+            SessionQuiescence::Quiescent,
+            "{session} thawed"
+        );
+    }
+
+    let cut_after = ended_history.capture().await.unwrap();
+    assert_eq!(cut_after, cut_before);
+    let page_after = ended_history.page(&cut_after, 0, 100).await.unwrap();
+    assert_eq!(page_after.items.len(), page_before.items.len());
+    for (a, b) in page_after.items.iter().zip(&page_before.items) {
+        assert_eq!((a.sequence, &a.recorded), (b.sequence, &b.recorded));
+    }
+    let ended_after = fx.store.frontier(ended_run).await.unwrap();
+    assert_eq!(
+        (ended_after.tools, ended_after.terminal),
+        (ended_frontier.tools, ended_frontier.terminal)
+    );
+    assert_eq!(
+        quiescence(ended).await.unwrap(),
+        SessionQuiescence::Quiescent
+    );
+
+    fx.append_completed_turn(ended, "Follow-up", "Recovered", t0 + 2_000)
+        .await;
+    fx.history(ended).fork_cut(ForkPosition::End).await.unwrap();
+    fx.root
+        .remove_session_family(ended, ended_rev)
+        .await
+        .unwrap();
+    fx.store
+        .release_removed_session(fx.owner.clone(), ended.into())
+        .await
+        .unwrap();
 }

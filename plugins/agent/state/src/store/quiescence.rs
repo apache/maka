@@ -330,10 +330,6 @@ pub(crate) fn observe(
             "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_attempts a WHERE a.run=r.run AND a.pending=1))",
         ),
         (
-            SessionObligation::Tool,
-            "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND EXISTS(SELECT 1 FROM agent_tools t WHERE t.run=r.run AND t.pending=1))",
-        ),
-        (
             SessionObligation::Wait,
             "SELECT EXISTS(SELECT 1 FROM agent_runs r WHERE r.owner=?1 AND r.session=?2 AND r.local=1 AND json_extract(r.terminal,'$') IS NOT 'cancelled' AND EXISTS(SELECT 1 FROM agent_waits w WHERE w.run=r.run AND w.pending=1))",
         ),
@@ -353,7 +349,7 @@ pub(crate) fn observe(
     for (obligation, sql) in checks {
         let busy: bool = c
             .prepare_cached(sql)?
-            .query_row(params![owner, session], |r| r.get(0))?;
+            .query_row(params![&owner, session], |r| r.get(0))?;
         if busy {
             return Ok(SessionQuiescence::Busy(obligation));
         }
@@ -362,6 +358,7 @@ pub(crate) fn observe(
     struct RunRetirement {
         closed_native_external: bool,
         settled_interrupted_host_calls: bool,
+        tools_retired: bool,
     }
     let mut retirement_by_run: HashMap<RunId, RunRetirement> = HashMap::new();
     let mut run_retirement = |run: RunId| -> Result<RunRetirement, StoreError> {
@@ -372,10 +369,32 @@ pub(crate) fn observe(
         let summary = RunRetirement {
             closed_native_external: view.is_sealed_closed_native_external(),
             settled_interrupted_host_calls: view.settled_interrupted_host_calls(),
+            tools_retired: view.tools.values().all(|tool| view.tool_retired(tool)),
         };
         retirement_by_run.insert(run, summary);
         Ok(summary)
     };
+    let mut pending_tools = c.prepare_cached(
+        "SELECT r.run, r.terminal, maka_content_text(t.body, t.body_encoding) FROM agent_runs r JOIN agent_tools t ON t.run=r.run WHERE +r.owner=?1 AND r.session=?2 AND r.local=1 AND t.pending=1",
+    )?;
+    let mut tool_rows = pending_tools.query(params![&owner, session])?;
+    while let Some(row) = tool_rows.next()? {
+        let terminal: Option<Terminal> = row
+            .get::<_, Option<String>>(1)?
+            .map(|body| serde_json::from_str(&body))
+            .transpose()?;
+        if !matches!(terminal, Some(Terminal::Failed | Terminal::Cancelled)) {
+            return Ok(SessionQuiescence::Busy(SessionObligation::Tool));
+        }
+        let tool: crate::fold::Tool = serde_json::from_str(&row.get::<_, String>(2)?)?;
+        if tool.ended_unknown() || tool.call.provider_executed {
+            continue;
+        }
+        let run: RunId = serde_json::from_value(serde_json::Value::String(row.get(0)?))?;
+        if !run_retirement(run)?.tools_retired {
+            return Ok(SessionQuiescence::Busy(SessionObligation::Tool));
+        }
+    }
     let mut effects = c.prepare_cached(
         "SELECT r.run, e.body FROM agent_runs r JOIN agent_external_effects e ON e.run=r.run WHERE +r.owner=?1 AND r.session=?2 AND r.local=1 AND e.pending=1",
     )?;

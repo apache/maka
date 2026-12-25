@@ -385,7 +385,12 @@ fn any_pending<T: DeserializeOwned>(
     Ok(false)
 }
 
-fn tool_needs_catalog(tool: Tool) -> bool {
+fn tool_needs_catalog(tool: Tool, terminal: &Terminal) -> bool {
+    if matches!(terminal, Terminal::Failed | Terminal::Cancelled)
+        && (tool.ended_unknown() || tool.call.provider_executed)
+    {
+        return false;
+    }
     if tool.accepted.is_some() {
         return fold::tool_pending(&tool);
     }
@@ -418,14 +423,15 @@ fn terminal_needs_catalog(
         run,
         "SELECT maka_content_text(body,body_encoding) FROM agent_attempts WHERE run=? AND pending=1",
         |attempt| attempt.admission.is_some(),
-    )? || any_pending::<Tool>(
-        c,
-        run,
-        "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND pending=1",
-        tool_needs_catalog,
     )? {
         return Ok(true);
     }
+    let unsettled_tools = any_pending::<Tool>(
+        c,
+        run,
+        "SELECT maka_content_text(body,body_encoding) FROM agent_tools WHERE run=? AND pending=1",
+        |tool| tool_needs_catalog(tool, terminal),
+    )?;
     let blocking_cells = any_pending::<CellView>(
         c,
         run,
@@ -438,9 +444,10 @@ fn terminal_needs_catalog(
         "SELECT body FROM agent_external_effects WHERE run=? AND pending=1",
         |effect| effect.unsettled(),
     )?;
-    if blocking_cells || unsettled_effects {
+    if unsettled_tools || blocking_cells || unsettled_effects {
         let view = crate::sql::load(c, run, &[], false)?;
-        if (blocking_cells && !view.settled_interrupted_host_calls())
+        if (unsettled_tools && view.tools.values().any(|tool| !view.tool_retired(tool)))
+            || (blocking_cells && !view.settled_interrupted_host_calls())
             || (unsettled_effects
                 && view.external.as_ref().is_some_and(|task| {
                     task.effects
