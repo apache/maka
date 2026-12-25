@@ -22,6 +22,7 @@ import {
   computed,
   effect,
   inputAction,
+  keymap,
   platform,
   signal,
   Text,
@@ -30,8 +31,8 @@ import {
   windowSize,
 } from 'nsh';
 import {
+  BOT_CHOICE_DISMISS_ALL_CONFIRM_MS,
   deriveBotChoiceViewportStrip,
-  resolveBotChoiceStripStepTarget,
   type BotChoiceViewportStripState,
   type BotChoiceVisibilitySnapshot,
   type BotOpenChoiceLike,
@@ -55,6 +56,7 @@ import {
   controlDisabledStyle,
   controlStyle,
   fontWeights,
+  isDark,
   isTouchIdiom,
   lineWidth,
   PILL,
@@ -422,6 +424,7 @@ export interface BotChoiceViewportStripProps {
   visibility(): BotChoiceVisibilitySnapshot | null;
   lastFocusedKey?(): string | null;
   onJumpChoice(choice: BotOpenChoiceLike): void;
+  onDismissAll?(): Promise<unknown> | void;
   strip?(): BotChoiceViewportStripState;
 }
 
@@ -443,32 +446,88 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
     );
   });
 
+  const confirmingDismissAll = signal(false);
+  const dismissingAll = signal(false);
+  let alive = true;
+  let confirmResetTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const cancelDismissConfirm = () => {
+    clearTimeout(confirmResetTimer);
+    confirmResetTimer = undefined;
+    if (untracked(confirmingDismissAll)) confirmingDismissAll.set(false);
+  };
+
+  cleanup(() => {
+    alive = false;
+    clearTimeout(confirmResetTimer);
+  });
+
+  effect(() => {
+    const visible = strip().visible;
+    const count = strip().openCount;
+    if (!visible || count === 0) cancelDismissConfirm();
+  });
+
+  effect(() => {
+    if (!confirmingDismissAll()) return;
+    return keymap.bind('escape', cancelDismissConfirm, { when: 'always' });
+  });
+
   const isTerminal = () => platform.idiom === 'terminal';
   const isTouch = () => !isTerminal() && isTouchIdiom();
-  const canStep = () => strip().openCount > 1;
+  const prevTarget = () => strip().prevTarget;
+  const nextTarget = () => strip().nextTarget;
+  const canStepUp = () => prevTarget() !== null;
+  const canStepDown = () => nextTarget() !== null;
+  const hasDismissAll = () => Boolean(props.onDismissAll) && strip().openCount > 0;
   const controlSize = () => (isTerminal() ? 16 : 22);
   const arrowWidth = () => (isTerminal() ? 16 : isTouch() ? 36 : 22);
   const pillLabel = () => tr('botChoice.pillCount', { count: strip().openCount });
   const pendingCountLabel = () => tr('botChoice.pendingCount', { count: strip().openCount });
+  const confirmDismissFill = () =>
+    isTerminal() ? C.raised : `${C.danger.slice(0, 7)}${isDark() ? '2e' : '1a'}`;
+  const confirmDismissHover = () =>
+    isTerminal() ? C.pressed : `${C.danger.slice(0, 7)}${isDark() ? '42' : '29'}`;
+  const confirmDismissActive = () =>
+    isTerminal() ? C.pressed : `${C.danger.slice(0, 7)}${isDark() ? '52' : '38'}`;
+
   const jumpActive = () => {
+    cancelDismissConfirm();
     const target = strip().activeChoice;
     if (target) props.onJumpChoice(target);
   };
+
   const stepChoice = (direction: -1 | 1) => {
-    if (!canStep()) return;
-    const target = resolveBotChoiceStripStepTarget(
-      strip(),
-      props.openChoices(),
-      props.lastFocusedKey?.() ?? null,
-      direction,
-    );
+    cancelDismissConfirm();
+    const target = direction === -1 ? prevTarget() : nextTarget();
     if (target) props.onJumpChoice(target);
+  };
+
+  const pressDismissAll = () => {
+    if (!props.onDismissAll || dismissingAll()) return;
+    if (!confirmingDismissAll()) {
+      confirmingDismissAll.set(true);
+      clearTimeout(confirmResetTimer);
+      confirmResetTimer = setTimeout(() => {
+        confirmResetTimer = undefined;
+        if (alive) confirmingDismissAll.set(false);
+      }, BOT_CHOICE_DISMISS_ALL_CONFIRM_MS);
+      return;
+    }
+    cancelDismissConfirm();
+    dismissingAll.set(true);
+    void Promise.resolve(props.onDismissAll())
+      .catch(() => {})
+      .finally(() => {
+        if (alive) dismissingAll.set(false);
+      });
   };
 
   return (
     <If when={strip().visible}>
       <View
         accessibilityLabel={pillLabel()}
+        onFocusOut={cancelDismissConfirm}
         style={{
           height: isTerminal() ? undefined : isTouch() ? 36 : 28,
           paddingHorizontal: isTerminal() ? 4 : isTouch() ? 0 : 2,
@@ -484,10 +543,10 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
         }}
       >
         <Button
-          disabled={!canStep()}
+          disabled={!canStepUp()}
           accessibilityLabel={tr('Previous pending choice')}
           tooltip={
-            isTerminal() || !canStep()
+            isTerminal() || !canStepUp()
               ? undefined
               : textTooltip(() => tr('Previous pending choice'))
           }
@@ -498,10 +557,10 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
             borderRadius: radius(isTerminal() ? 4 : PILL),
             alignItems: 'center',
             justifyContent: 'center',
-            cursor: canStep() ? 'pointer' : 'default',
+            cursor: canStepUp() ? 'pointer' : 'default',
           }}
-          hoverStyle={canStep() ? quietHoverStyle() : undefined}
-          activeStyle={canStep() ? quietActiveStyle() : undefined}
+          hoverStyle={canStepUp() ? quietHoverStyle() : undefined}
+          activeStyle={canStepUp() ? quietActiveStyle() : undefined}
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
@@ -537,10 +596,12 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
           </Text>
         </Button>
         <Button
-          disabled={!canStep()}
+          disabled={!canStepDown()}
           accessibilityLabel={tr('Next pending choice')}
           tooltip={
-            isTerminal() || !canStep() ? undefined : textTooltip(() => tr('Next pending choice'))
+            isTerminal() || !canStepDown()
+              ? undefined
+              : textTooltip(() => tr('Next pending choice'))
           }
           onPress={() => stepChoice(1)}
           style={{
@@ -549,15 +610,90 @@ export function BotChoiceViewportStrip(props: BotChoiceViewportStripProps) {
             borderRadius: radius(isTerminal() ? 4 : PILL),
             alignItems: 'center',
             justifyContent: 'center',
-            cursor: canStep() ? 'pointer' : 'default',
+            cursor: canStepDown() ? 'pointer' : 'default',
           }}
-          hoverStyle={canStep() ? quietHoverStyle() : undefined}
-          activeStyle={canStep() ? quietActiveStyle() : undefined}
+          hoverStyle={canStepDown() ? quietHoverStyle() : undefined}
+          activeStyle={canStepDown() ? quietActiveStyle() : undefined}
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
           <Icon name="latest" size={12} color={C.secondary} />
         </Button>
+        <If when={hasDismissAll()}>
+          <View
+            accessibilityElementsHidden
+            style={{
+              width: lineWidth(),
+              height: isTerminal() ? 10 : 12,
+              backgroundColor: C.lineSoft,
+              marginHorizontal: isTerminal() ? 1 : isTouch() ? 0 : 1,
+              flexShrink: 0,
+            }}
+          />
+          <Button
+            disabled={dismissingAll()}
+            accessibilityLabel={
+              confirmingDismissAll()
+                ? tr('Confirm dismiss all pending choices')
+                : tr('Dismiss all pending choices')
+            }
+            tooltip={
+              isTerminal() || dismissingAll()
+                ? undefined
+                : textTooltip(() =>
+                    confirmingDismissAll()
+                      ? tr('Confirm dismiss all pending choices')
+                      : tr('Dismiss all pending choices'),
+                  )
+            }
+            onPress={pressDismissAll}
+            style={{
+              ...(confirmingDismissAll()
+                ? { paddingHorizontal: isTerminal() ? 4 : isTouch() ? 10 : 6 }
+                : { width: arrowWidth() }),
+              ...(isTouch() ? { alignSelf: 'stretch' } : { height: controlSize() }),
+              borderRadius: radius(isTerminal() ? 4 : PILL),
+              backgroundColor: confirmingDismissAll() ? confirmDismissFill() : undefined,
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              cursor: dismissingAll() ? 'default' : 'pointer',
+              flexShrink: 0,
+            }}
+            hoverStyle={
+              dismissingAll()
+                ? undefined
+                : confirmingDismissAll()
+                  ? { backgroundColor: confirmDismissHover() }
+                  : quietHoverStyle()
+            }
+            activeStyle={
+              dismissingAll()
+                ? undefined
+                : confirmingDismissAll()
+                  ? { backgroundColor: confirmDismissActive() }
+                  : quietActiveStyle()
+            }
+            focusStyle={quietFocusStyle()}
+            disabledStyle={controlDisabledStyle}
+          >
+            <If
+              when={confirmingDismissAll()}
+              else={<Icon name="close" size={isTerminal() ? 11 : 12} color={C.muted} />}
+            >
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  color: C.danger,
+                  flexShrink: 0,
+                }}
+              >
+                {tr('botChoice.confirmDismissAll')}
+              </Text>
+            </If>
+          </Button>
+        </If>
       </View>
     </If>
   );

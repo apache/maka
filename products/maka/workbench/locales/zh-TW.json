@@ -2759,6 +2759,7 @@
   "Respond to a request": "回應請求",
   "Response recorded": "已記錄回應",
   "Responses": "Responses 相容介面",
+  "Restart Maka": "重新啟動 Maka",
   "Restart application": "重新啟動應用程式",
   "Restart to update": "重啟並更新",
   "Restart to update to {version}": "重啟以更新到 {version}",
@@ -4650,6 +4651,7 @@
   "All available quick tools are in the menu.": "所有可用的快速工具都已加入選單。",
   "Shown when icon is visible": "圖示可見時生效",
   "{count} items": "{count} 個項目",
+  "Hidden while restart is unavailable": "重新啟動無法使用時自動隱藏",
   "Hidden while updates are unavailable": "更新無法使用時自動隱藏",
   "Idea": "靈感",
   "Filters": "篩選",
@@ -4759,6 +4761,9 @@
   "Previous pending choice": "上一項待選擇",
   "Next pending choice": "下一項待選擇",
   "Jump to pending choice": "跳轉到待選擇項",
+  "Dismiss all pending choices": "關閉全部待選擇",
+  "Confirm dismiss all pending choices": "確認關閉全部待選擇",
+  "botChoice.confirmDismissAll": "確認關閉",
   "Room invitation": "房間邀請",
   "Join from": "從哪台電腦加入",
   "Join room": "加入房間",
@@ -5022,5 +5027,7 @@
   "Use {path}": "使用 {path}",
   "Detected Git Bash": "偵測到的 Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "未自動偵測到 Git Bash，請輸入 bash.exe 的路徑。",
-  "Choose file…": "選擇檔案…"
+  "Choose file…": "選擇檔案…",
+  "This conversation format is not supported or the file is damaged.": "暫不支援該對話格式，或來源檔案已損壞。",
+  "This conversation source is currently unavailable.": "目前無法存取該對話來源。"
 }

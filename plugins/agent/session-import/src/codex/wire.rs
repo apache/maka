@@ -51,6 +51,7 @@ pub(super) enum Kind {
 pub(super) struct Meta {
     pub id: Option<String>,
     pub session_id: Option<String>,
+    pub forked_from_id: Option<String>,
     pub cwd: Option<String>,
 }
 #[derive(Deserialize)]

@@ -24,14 +24,6 @@ export interface ClipboardEntry {
   dimensions?: string | null;
 }
 
-export interface CommunityRoomSpace {
-  id: string;
-  displayName: string;
-  description: string;
-  defaultCompanionSpaces: (string)[];
-  capabilities: (string)[];
-}
-
 export interface ComposerChange {
   value: string;
   count: number;
@@ -55,6 +47,11 @@ export interface ComposerPastedFiles {
   text: string;
   html: string;
   fallbackText?: string | null;
+}
+
+export interface ComposerReference {
+  name: string;
+  session?: ComposerSessionReference | null;
 }
 
 export interface ComposerReplacement {
@@ -87,14 +84,6 @@ export interface ConnectRoot {
   clientInstance?: string | null;
 }
 
-/** Normalized USD-based exchange rates snapshot returned to the calculator UI. */
-export interface ExchangeRates {
-  base: string;
-  date: string;
-  fetchedAt: number;
-  rates: Record<string, number>;
-}
-
 /** One original source line, including its original line ending. */
 export interface FileLine {
   /** Byte offset in the verified UTF-8 source. */
@@ -116,43 +105,9 @@ export interface InstalledApplication {
   removable: boolean;
 }
 
-export interface LiveImageError {
-  message: string;
-}
-
-export interface LiveImageFrame {
-  mimeType: string;
-  dataBase64: string;
-  width: number;
-  height: number;
-}
-
-export interface LiveImageLoad {
-  width: number;
-  height: number;
-}
-
-export type MarkdownLink = { kind: 'disk'; pathBytes: string; line: number | null; endLine: number | null; column: number | null } | { kind: 'remote'; uri: string } | { kind: 'attachment'; id: string };
-
-export interface Page {
-  repositories: (Repository)[];
-  more: boolean;
-}
-
 export interface Preview {
   id: string;
   preview: string;
-}
-
-export interface Repository {
-  name: string;
-  id?: string | null;
-  description: string;
-  installable: boolean;
-  category: string;
-  title: string;
-  version?: string | null;
-  roomSpaces: (CommunityRoomSpace)[];
 }
 
 /** A file pasted into a `RichEditor` with its bytes (an image, a screenshot). */
@@ -370,18 +325,16 @@ export interface ComposerInputRef {
   replaceRange(request: ComposerReplacement): Promise<boolean>;
 }
 
-export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel"> {
+export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "accessibilityLabel" | "onCompositionChange"> {
   ref?: ComposerInputRef | ((ref: ComposerInputRef) => void);
   value: string;
   valueCount?: number;
   readOnly?: boolean;
-  openSessionReferences?: boolean;
   pasteFiles?: boolean;
   placeholder?: string;
   accessibilityLabel?: string;
-  tokenColor: string;
-  tokenBackgroundColor: string;
-  tokenIcon: string;
+  linkColor: string;
+  renderReference?: (value: ComposerReference) => JSX.Element;
   captureKeys?: (ComposerKeyCapture)[];
   styles?: RichEditorStyles;
   sourceId?: string | null;
@@ -392,22 +345,12 @@ export interface ComposerInputProps extends Omit<ComponentHostProps, "ref" | "ac
   onCompositionChange?: (event: { composing: boolean }) => void;
   onSubmit?: (event: ComposerSubmit) => void;
   onKey?: (event: ComposerKey) => void;
-  onOpenSessionReference?: (event: ComposerSessionReference) => void;
   onFocus?: () => void;
   onBlur?: () => void;
   onPasteFiles?: (event: ComposerPastedFiles) => void;
 }
 
 export declare const ComposerInput: ((props: ComposerInputProps) => JSX.Element);
-
-export interface LiveImageProps extends ComponentHostProps {
-  frame?: LiveImageFrame | null;
-  onLoad?: (event: LiveImageLoad) => void;
-  onError?: (event: LiveImageError) => void;
-}
-
-/** Setting `frame` to null clears the preview; unmounting disposes it. This is a JPEG/PNG live image preview, not a video decoder. */
-export declare const LiveImage: ((props: LiveImageProps) => JSX.Element);
 
 export interface MarkdownFileEditorProps extends Omit<ComponentHostProps, "accessibilityLabel"> {
   initialValue: string;
@@ -526,12 +469,8 @@ export declare class ApplicationHost {
   builtinServerInvite(request: unknown): Promise<unknown>;
   joinMakaServer(input: unknown): Promise<void>;
   leaveMakaServer(role: string): Promise<void>;
-  communityPlugins(query: string, page: number, locale: string): Promise<Page>;
-  communityRoomPlugins(query: string, page: number, locale: string): Promise<Page>;
   registerSpaceWebAssets(spaceId: string, entryPath: string, files: unknown): string;
   unregisterSpaceWebAssets(mountId: string): void;
-  communityPlugin(repo: string, locale: string): Promise<Repository>;
-  exchangeRates(): Promise<ExchangeRates>;
   installedApplications(): Promise<(InstalledApplication)[]>;
   applicationIcon(id: string): Promise<string>;
   startMenuApplications(): Promise<(StartMenuApplication)[]>;
@@ -569,7 +508,6 @@ export declare class ApplicationHost {
   beginUiReload(): Promise<void>;
   cancelUiReload(): void;
   reloadUi(state: unknown): void;
-  markdownLink(target: string): MarkdownLink;
   /** Convert diagram labels to paths locally; NSH keeps its existing SVG loader. */
   diagramImage(svg: string): Promise<string>;
   revealWorkspaceFile(sessionId: string, path: unknown): Promise<void>;

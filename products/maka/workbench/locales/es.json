@@ -2759,6 +2759,7 @@
   "Respond to a request": "Responder a una solicitud",
   "Response recorded": "Respuesta registrada",
   "Responses": "Responses",
+  "Restart Maka": "Reiniciar Maka",
   "Restart application": "Reiniciar aplicación",
   "Restart to update": "Reiniciar para actualizar",
   "Restart to update to {version}": "Reiniciar para actualizar a {version}",
@@ -4650,6 +4651,7 @@
   "All available quick tools are in the menu.": "Todas las herramientas rápidas disponibles ya están en el menú.",
   "Shown when icon is visible": "Activo cuando el icono es visible",
   "{count} items": "{count} elementos",
+  "Hidden while restart is unavailable": "Oculto mientras el reinicio no está disponible",
   "Hidden while updates are unavailable": "Oculto mientras las actualizaciones no están disponibles",
   "Idea": "Idea",
   "Filters": "Filtros",
@@ -4759,6 +4761,9 @@
   "Previous pending choice": "Elección pendiente anterior",
   "Next pending choice": "Siguiente elección pendiente",
   "Jump to pending choice": "Ir a la elección pendiente",
+  "Dismiss all pending choices": "Descartar todas las opciones pendientes",
+  "Confirm dismiss all pending choices": "Confirmar descartar todas las opciones pendientes",
+  "botChoice.confirmDismissAll": "¿Cerrar todo?",
   "Room invitation": "Invitación a la sala",
   "Join from": "Unirse desde",
   "Join room": "Unirse a la sala",
@@ -5022,5 +5027,7 @@
   "Use {path}": "Usar {path}",
   "Detected Git Bash": "Git Bash detectado",
   "Not detected automatically. Enter the path to bash.exe.": "No se detectó automáticamente. Introduce la ruta a bash.exe.",
-  "Choose file…": "Elegir archivo…"
+  "Choose file…": "Elegir archivo…",
+  "This conversation format is not supported or the file is damaged.": "Este formato de conversación no es compatible o el archivo está dañado.",
+  "This conversation source is currently unavailable.": "Esta fuente de conversaciones no está disponible actualmente."
 }

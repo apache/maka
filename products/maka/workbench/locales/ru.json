@@ -2759,6 +2759,7 @@
   "Respond to a request": "Ответить на запрос",
   "Response recorded": "Ответ записан",
   "Responses": "Responses",
+  "Restart Maka": "Перезапустить Maka",
   "Restart application": "Перезапустить приложение",
   "Restart to update": "Перезапустить для обновления",
   "Restart to update to {version}": "Перезапустить для обновления до {version}",
@@ -4650,6 +4651,7 @@
   "All available quick tools are in the menu.": "Все доступные быстрые инструменты уже добавлены в меню.",
   "Shown when icon is visible": "Доступно при видимом значке",
   "{count} items": "{count} пунктов",
+  "Hidden while restart is unavailable": "Скрыто, пока перезапуск недоступен",
   "Hidden while updates are unavailable": "Скрыто, пока обновления недоступны",
   "Idea": "Идея",
   "Filters": "Фильтры",
@@ -4759,6 +4761,9 @@
   "Previous pending choice": "Предыдущий ожидающий выбор",
   "Next pending choice": "Следующий ожидающий выбор",
   "Jump to pending choice": "Перейти к ожидающему выбору",
+  "Dismiss all pending choices": "Закрыть все ожидающие выборы",
+  "Confirm dismiss all pending choices": "Подтвердить закрытие всех ожидающих выборов",
+  "botChoice.confirmDismissAll": "Закрыть все?",
   "Room invitation": "Приглашение в комнату",
   "Join from": "Войти с компьютера",
   "Join room": "Войти в комнату",
@@ -5022,5 +5027,7 @@
   "Use {path}": "Использовать {path}",
   "Detected Git Bash": "Обнаруженный Git Bash",
   "Not detected automatically. Enter the path to bash.exe.": "Не обнаружен автоматически. Введите путь к bash.exe.",
-  "Choose file…": "Выбрать файл…"
+  "Choose file…": "Выбрать файл…",
+  "This conversation format is not supported or the file is damaged.": "Этот формат диалога не поддерживается или файл повреждён.",
+  "This conversation source is currently unavailable.": "Этот источник диалогов сейчас недоступен."
 }

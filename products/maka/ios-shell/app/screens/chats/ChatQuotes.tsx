@@ -281,9 +281,12 @@ export function MessageBody(props: {
           const excerpt = trimHostWhitespace(text);
           selection.set(excerpt ? { key: props.row.key, body: props.row.text, text } : null);
         }}
-        selectionMenu={
+        contextMenu={
           !props.selecting && isQuotable(props.row)
             ? [
+                { role: 'copy' },
+                { role: 'selectAll' },
+                { type: 'separator' },
                 {
                   label: tr('Add to quotes'),
                   symbol: 'quote.bubble',
@@ -324,7 +327,7 @@ export function MessageBody(props: {
                     ]
                   : []),
               ]
-            : []
+            : undefined
         }
       >
         <If

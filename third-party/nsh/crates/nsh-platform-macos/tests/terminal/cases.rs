@@ -1525,8 +1525,8 @@ mount(App);
         !surface.pressable_bounds("EditorFocused").is_empty()
     });
 
-    // Double-click "Model" in the selectable output (blurring RichEditor), then
-    // refocus RichEditor programmatically so the output selection remains active.
+    // Double-click "Model" in the selectable output while RichEditor stays focused
+    // so the output selection remains active alongside the focused editor.
     let at = point(px(12.0), px(12.0));
     let mut down = MouseDownEvent::default();
     down.button = MouseButton::Left;
@@ -1541,13 +1541,9 @@ mount(App);
         .unwrap();
     surface.dispatch_input(PlatformInput::MouseUp(up)).unwrap();
     pump_until(&surface, || {
-        !surface.pressable_bounds("EditorBlurred").is_empty()
-    });
-
-    key(&surface, "f6");
-    pump_until(&surface, || {
         !surface.pressable_bounds("EditorFocused").is_empty()
     });
+    assert!(surface.pressable_bounds("EditorBlurred").is_empty());
 
     let _ = surface.take_clipboard_write();
     chord("c");
