@@ -87,6 +87,7 @@ export type WorkspaceBrowserFleet = {
   searchAcrossComputers?(): void;
   confirmRemoteSessionRemoval?(ref: ScopedSessionRef, current: () => boolean): Promise<boolean>;
   onRemoteSessionRemoved?(ref: ScopedSessionRef): void;
+  onRemoteSessionChanged?(ref: ScopedSessionRef): Promise<void>;
   markReadTargets?(
     targets: readonly FleetMarkReadTarget[],
     options?: { readonly expandUnreadRoots?: readonly string[] },

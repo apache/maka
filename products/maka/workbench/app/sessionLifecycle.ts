@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { message as uiMessage, UiError } from './text';
+import { ActionPending, message as uiMessage, UiError } from './text';
 import { tr, type MessageKey } from './locale';
 import type {
   AgentForkPosition,
@@ -134,6 +134,7 @@ export const forkTitle = (title: string) => {
 
 const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
   changeSession: 'Update conversation',
+  changeSessionWorkspace: 'Choose workspace',
   fork: 'Fork conversation',
   metadata: 'Update conversation',
   setCompactionPrompt: 'Save compaction instructions',
@@ -216,6 +217,50 @@ export async function performSessionAction(
   if (result.kind === 'changed' || result.kind === 'committed')
     return { kind: 'updated', session: result.session };
   throw new UiError('Host returned an unexpected conversation action result.');
+}
+
+export type WorkspaceChangeControlResult =
+  | { kind: 'changed' }
+  | { kind: 'revision_conflict'; expected?: number; actual?: number }
+  | { kind: 'rejected'; reason: string };
+
+export function assertWorkspaceChangeResult(
+  result: WorkspaceChangeControlResult,
+  conflictError: () => Error = () => new SessionRevisionConflict(),
+): void {
+  if (result.kind === 'changed') return;
+  if (result.kind === 'revision_conflict') throw conflictError();
+  if (result.kind === 'rejected') {
+    switch (result.reason) {
+      case 'busy':
+        throw new UiError(
+          'Stop the current run and clear any queued messages before changing workspaces.',
+        );
+      case 'workspace_unavailable':
+        throw new UiError('The selected workspace is unavailable. Choose another folder.');
+      default:
+        throw new UiError('Could not change the workspace. Reopen the conversation and try again.');
+    }
+  }
+  throw new UiError('Could not change the workspace. Reopen the conversation and try again.');
+}
+
+export async function unpinMovedSession(
+  control: Control,
+  observe: () => Promise<Parameters<typeof sessionActionTarget>[0]>,
+  isAlive: () => boolean,
+): Promise<void> {
+  try {
+    const observed = await observe();
+    if (!isAlive() || !observed.pinned) return;
+    await performSessionAction(control, {
+      kind: 'unpin',
+      session: sessionActionTarget(observed),
+    });
+  } catch (reason) {
+    if (reason instanceof UiError || reason instanceof ActionPending) throw reason;
+    throw new UiError('Could not update the conversation.');
+  }
 }
 
 export type SessionPaneSlot = {

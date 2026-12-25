@@ -480,3 +480,96 @@ export function groupWorkspace(
   const seed = group.sessions[0];
   return seed ? { kind: 'session', sessionId: seed } : null;
 }
+
+export type FolderDropTarget = {
+  groupKey: string;
+  projectId: string;
+  path: string;
+  label: string;
+};
+
+export type FolderDropCheckout = {
+  rootId: string;
+  path: string;
+  projectId: string | null;
+};
+
+export function folderDropTarget(
+  group: ConversationGroup<Pick<AgentProject, 'reference' | 'archived' | 'available' | 'path'>> & {
+    name: string;
+    remoteOnly?: boolean;
+  },
+): FolderDropTarget | null {
+  if (
+    group.remoteOnly ||
+    group.pinned ||
+    group.customGroup !== null ||
+    group.key.startsWith('time:') ||
+    group.key === 'ungrouped'
+  ) {
+    return null;
+  }
+  if (!group.project || group.project.archived || !group.project.available || !group.project.path) {
+    return null;
+  }
+  return {
+    groupKey: group.key,
+    projectId: group.project.reference.id,
+    path: group.project.path,
+    label: group.name,
+  };
+}
+
+export function folderDropTargetForRoot(
+  group: ConversationGroup<Pick<AgentProject, 'reference' | 'archived' | 'available' | 'path'>> & {
+    name: string;
+    remoteOnly?: boolean;
+    checkouts?: readonly FolderDropCheckout[];
+  },
+  isLocal: boolean,
+  rootId: string,
+): FolderDropTarget | null {
+  if (isLocal) return folderDropTarget(group);
+  if (
+    group.pinned ||
+    group.customGroup !== null ||
+    group.key.startsWith('time:') ||
+    group.key === 'ungrouped'
+  ) {
+    return null;
+  }
+  const rootCheckouts = (group.checkouts ?? []).filter(
+    (item) => item.rootId === rootId && Boolean(item.path),
+  );
+  if (rootCheckouts.length !== 1) return null;
+  const checkout = rootCheckouts[0]!;
+  if (checkout.projectId === null) return null;
+  return {
+    groupKey: group.key,
+    projectId: checkout.projectId,
+    path: checkout.path,
+    label: group.name,
+  };
+}
+
+export function sessionBelongsToFolder(
+  session: { workspace: { projectId?: string | null; path: string } },
+  target: Pick<FolderDropTarget, 'projectId'>,
+): boolean {
+  return (session.workspace.projectId ?? null) === target.projectId;
+}
+
+export function canDropSessionOnFolder(
+  session: {
+    archived?: boolean;
+    pinned: boolean;
+    kind?: string;
+    workspace: { projectId?: string | null; path: string };
+  },
+  target: Pick<FolderDropTarget, 'projectId'>,
+  canChangeWorkspace: boolean,
+): boolean {
+  if (session.archived || session.kind === 'room') return false;
+  if (sessionBelongsToFolder(session, target)) return session.pinned;
+  return canChangeWorkspace;
+}

@@ -2889,6 +2889,11 @@ function App(
         void sessionRemoved(ref.sessionId).catch(reportRoots);
       }
     },
+    onRemoteSessionChanged: async (ref) => {
+      if (ref.rootId === rootId()) {
+        await sessionChanged(ref.sessionId);
+      }
+    },
     markingRead: () => fleetMarkingRead(),
     markReadTargets: async (targets, options) => {
       if (!alive || fleetMarkingRead()) return;

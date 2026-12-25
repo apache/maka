@@ -21,12 +21,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   browserOrder,
+  canDropSessionOnFolder,
   desktopSidebarGroups,
+  folderDropTarget,
+  folderDropTargetForRoot,
   mergeGroupedSessions,
   projectSessionLimit,
   projectUnreadSessions,
+  sessionBelongsToFolder,
   withinLimit,
 } from '../app/conversationGroups.ts';
+import { groupLogicalProjects } from '../app/scopedRoots.ts';
 import {
   createSessionGroupCreationCache,
   executeAssignSessionToLogicalGroup,
@@ -559,4 +564,247 @@ test('executeAssignSessionToLogicalGroup deduplicates concurrent and rapid back-
   );
   assert.equal(createCount, 2);
   assert.equal(r4.groupId, 'win-new-2');
+});
+
+test('folderDropTarget and folderDropTargetForRoot resolve local and same-computer remote folders safely', () => {
+  const activeProject = {
+    reference: { id: 'proj-a' },
+    name: 'Alpha',
+    archived: false,
+    available: true,
+    path: '/work/alpha',
+  };
+  const unavailableProject = {
+    reference: { id: 'proj-offline' },
+    name: 'Offline',
+    archived: false,
+    available: false,
+    path: '/work/offline',
+  };
+  const archivedProject = {
+    reference: { id: 'proj-archived' },
+    name: 'Archived',
+    archived: true,
+    available: true,
+    path: '/work/archived',
+  };
+
+  const groups = desktopSidebarGroups(
+    [
+      makeSession('s-pinned', { pinned: true }),
+      makeSession('s-path', { workspace: { projectId: null, path: '/tmp/scratch' } }),
+      makeSession('s-offline', {
+        workspace: { projectId: 'proj-offline', path: '/work/offline' },
+      }),
+      makeSession('s-archived', {
+        workspace: { projectId: 'proj-archived', path: '/work/archived' },
+      }),
+    ],
+    [activeProject, unavailableProject, archivedProject],
+    [],
+    { mode: 'project', withEmpty: true, attachBubbles: false },
+  ).map((group) => ({
+    ...group,
+    name: group.pinned
+      ? 'Pinned'
+      : (group.project?.name ?? group.path?.split('/').filter(Boolean).at(-1) ?? ''),
+  }));
+
+  const byKey = new Map(groups.map((g) => [g.key, g]));
+  assert.equal(folderDropTarget(byKey.get('pinned')), null);
+  assert.deepEqual(folderDropTarget(byKey.get('project:proj-a')), {
+    groupKey: 'project:proj-a',
+    projectId: 'proj-a',
+    path: '/work/alpha',
+    label: 'Alpha',
+  });
+  assert.equal(folderDropTarget(byKey.get('project:proj-offline')), null);
+  assert.equal(folderDropTarget(byKey.get('project:proj-archived')), null);
+  // Unregistered path groups are rejected so drops never implicitly register new projects.
+  assert.equal(folderDropTarget(byKey.get('path:/tmp/scratch')), null);
+
+  // Remote-only folder is rejected for local sessions, accepted only for matching remote root.
+  const remoteOnlyFolder = {
+    key: 'remote:proj-r',
+    pinned: false,
+    project: null,
+    customGroup: null,
+    path: null,
+    sessions: [],
+    nested: new Set(),
+    name: 'RemoteRepo',
+    remoteOnly: true,
+    checkouts: [{ rootId: 'root-win', projectId: 'win-proj-1', path: 'C:/work/repo' }],
+  };
+  assert.equal(folderDropTargetForRoot(remoteOnlyFolder, true, 'root-mac'), null);
+  assert.equal(folderDropTargetForRoot(remoteOnlyFolder, false, 'root-linux'), null);
+  assert.deepEqual(folderDropTargetForRoot(remoteOnlyFolder, false, 'root-win'), {
+    groupKey: 'remote:proj-r',
+    projectId: 'win-proj-1',
+    path: 'C:/work/repo',
+    label: 'RemoteRepo',
+  });
+
+  // Remote unregistered / unavailable / archived checkouts (projectId: null) and ambiguous
+  // multi-checkout same-root folders are rejected.
+  assert.equal(
+    folderDropTargetForRoot(
+      {
+        ...remoteOnlyFolder,
+        checkouts: [{ rootId: 'root-win', projectId: null, path: 'C:/work/unregistered' }],
+      },
+      false,
+      'root-win',
+    ),
+    null,
+  );
+  assert.equal(
+    folderDropTargetForRoot(
+      {
+        ...remoteOnlyFolder,
+        checkouts: [
+          { rootId: 'root-win', projectId: 'win-proj-1', path: 'C:/work/repo-a' },
+          { rootId: 'root-win', projectId: 'win-proj-2', path: 'C:/work/repo-b' },
+        ],
+      },
+      false,
+      'root-win',
+    ),
+    null,
+  );
+
+  // Shared multi-computer repo resolves local checkout for local session and remote checkout for remote root.
+  const sharedRepo = {
+    ...byKey.get('project:proj-a'),
+    remoteOnly: false,
+    checkouts: [{ rootId: 'root-win', projectId: 'win-alpha', path: 'C:/work/alpha' }],
+  };
+  assert.deepEqual(folderDropTargetForRoot(sharedRepo, true, 'root-mac'), {
+    groupKey: 'project:proj-a',
+    projectId: 'proj-a',
+    path: '/work/alpha',
+    label: 'Alpha',
+  });
+  assert.deepEqual(folderDropTargetForRoot(sharedRepo, false, 'root-win'), {
+    groupKey: 'project:proj-a',
+    projectId: 'win-alpha',
+    path: 'C:/work/alpha',
+    label: 'Alpha',
+  });
+});
+
+test('groupLogicalProjects clears projectId on archived/unavailable remote projects and upgrades unregistered rows', () => {
+  const remoteProjects = new Map([
+    [
+      'root-win',
+      [
+        {
+          reference: { id: 'win-active' },
+          name: 'Active',
+          path: 'C:/work/active',
+          available: true,
+          archived: false,
+        },
+        {
+          reference: { id: 'win-archived' },
+          name: 'Archived',
+          path: 'C:/work/archived',
+          available: true,
+          archived: true,
+        },
+        {
+          reference: { id: 'win-offline' },
+          name: 'Offline',
+          path: 'C:/work/offline',
+          available: false,
+          archived: false,
+        },
+      ],
+    ],
+  ]);
+  const rows = [
+    {
+      ref: { rootId: 'root-win', sessionId: 's-unreg-in-active', kind: 'agent' },
+      session: { workspace: { projectId: null, path: 'C:/work/active' } },
+    },
+    {
+      ref: { rootId: 'root-win', sessionId: 's-archived', kind: 'agent' },
+      session: { workspace: { projectId: 'win-archived', path: 'C:/work/archived' } },
+    },
+    {
+      ref: { rootId: 'root-win', sessionId: 's-offline', kind: 'agent' },
+      session: { workspace: { projectId: 'win-offline', path: 'C:/work/offline' } },
+    },
+  ];
+  const identities = new Map([['root-win C:/work/active', 'github.com/org/active']]);
+  const logical = groupLogicalProjects(rows, remoteProjects, identities);
+  const toSidebarGroup = (group) => ({
+    key: `remote-project:${group.key}`,
+    name: group.name,
+    pinned: false,
+    project: null,
+    customGroup: null,
+    path: group.checkouts[0]?.path ?? null,
+    sessions: [],
+    nested: new Set(),
+    remoteOnly: true,
+    checkouts: group.checkouts,
+  });
+
+  const activeGroup = logical.find((g) => g.checkouts.some((c) => c.path === 'C:/work/active'));
+  const archivedGroup = logical.find((g) => g.checkouts.some((c) => c.path === 'C:/work/archived'));
+  const offlineGroup = logical.find((g) => g.checkouts.some((c) => c.path === 'C:/work/offline'));
+
+  assert.deepEqual(folderDropTargetForRoot(toSidebarGroup(activeGroup), false, 'root-win'), {
+    groupKey: `remote-project:${activeGroup.key}`,
+    projectId: 'win-active',
+    path: 'C:/work/active',
+    label: activeGroup.name,
+  });
+  assert.equal(folderDropTargetForRoot(toSidebarGroup(archivedGroup), false, 'root-win'), null);
+  assert.equal(folderDropTargetForRoot(toSidebarGroup(offlineGroup), false, 'root-win'), null);
+});
+
+test('canDropSessionOnFolder enforces same-folder, worktree, pinned, path, and lifecycle rules', () => {
+  const folderA = { projectId: 'proj-a', path: '/work/alpha' };
+  const folderB = { projectId: 'proj-b', path: '/work/beta' };
+
+  const inA = makeSession('s-a', { workspace: { projectId: 'proj-a', path: '/work/alpha' } });
+  const inAWorktree = makeSession('s-wt', {
+    workspace: { projectId: 'proj-a', path: '/worktrees/alpha-1' },
+  });
+  const pinnedInA = makeSession('s-pin-a', {
+    pinned: true,
+    workspace: { projectId: 'proj-a', path: '/work/alpha' },
+  });
+  const inPathX = makeSession('s-x', { workspace: { projectId: null, path: '/tmp/x' } });
+  const unregisteredAtAlpha = makeSession('s-unreg', {
+    workspace: { projectId: null, path: '/work/alpha' },
+  });
+  const archived = makeSession('s-arch', { archived: true });
+  const room = makeSession('s-room', { kind: 'room' });
+
+  // Same folder (including managed worktree of the same project) rejects unpinned drop.
+  assert.equal(sessionBelongsToFolder(inA, folderA), true);
+  assert.equal(sessionBelongsToFolder(inAWorktree, folderA), true);
+  assert.equal(canDropSessionOnFolder(inA, folderA, true), false);
+  assert.equal(canDropSessionOnFolder(inAWorktree, folderA, true), false);
+
+  // Moving to another registered project folder is allowed when workspace changes are supported.
+  assert.equal(canDropSessionOnFolder(inA, folderB, true), true);
+  assert.equal(canDropSessionOnFolder(inA, folderB, false), false);
+  assert.equal(canDropSessionOnFolder(inPathX, folderA, true), true);
+
+  // Unregistered path session at the same filesystem path can move into the registered project.
+  assert.equal(sessionBelongsToFolder(unregisteredAtAlpha, folderA), false);
+  assert.equal(canDropSessionOnFolder(unregisteredAtAlpha, folderA, true), true);
+
+  // Pinned session can unpin into its own folder even without workspace change, or move + unpin to another.
+  assert.equal(canDropSessionOnFolder(pinnedInA, folderA, false), true);
+  assert.equal(canDropSessionOnFolder(pinnedInA, folderB, true), true);
+  assert.equal(canDropSessionOnFolder(pinnedInA, folderB, false), false);
+
+  // Archived sessions and rooms are never droppable onto folders.
+  assert.equal(canDropSessionOnFolder(archived, folderB, true), false);
+  assert.equal(canDropSessionOnFolder(room, folderB, true), false);
 });
