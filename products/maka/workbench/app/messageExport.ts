@@ -266,7 +266,7 @@ export function sanitizeDownloadFilename(raw: string, fallback = 'maka-message')
   return cleaned;
 }
 
-const ESCAPABLE_MARKDOWN_CHAR = /^[\\`*_{}\[\]()#+\-.!|>~$]$/;
+const ESCAPABLE_MARKDOWN_CHAR = /^[\\`*_{}\[\]()#+\-.!|>~]$/;
 
 function stripInlineMarkdown(raw: string): string {
   let open = '\uE000';

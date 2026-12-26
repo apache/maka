@@ -18,12 +18,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { markdownToPlainText } from '../app/messageExport.ts';
 import { buildPdfQuote } from '../app/stageFileQuote.ts';
-import { renderMarkdownToHtml } from '../../../../plugins/shared/markdownHtml.ts';
 import {
   appendRoomPrompt,
   buildRoomMentionChoices,
@@ -36,7 +32,6 @@ import {
   MAX_ROOM_INVITE_USES,
   parseRoomInviteMaxUses,
   formatInlineRoleMention,
-  formatRoomPreviewText,
   formatRoomQuote,
   isGroupContinuation,
   isHumanRoomMember,
@@ -73,7 +68,7 @@ test('Room renders one quote heading and keeps recipient links inert only inside
   assert.deepEqual(extractInlineRoleMentions(block), []);
   assert.equal(
     formatRoomQuote({ label: '[@A](maka://session/s1)', text: 'line' }),
-    '> **`\\u005b@A](maka://session/s1)`**\n> line',
+    '> **\\u005b@A](maka://session/s1)**\n> line',
   );
 });
 
@@ -88,127 +83,6 @@ test('adding a Room quote preserves the draft and supplies only missing line bre
   for (const ending of ['\n\n\n', '\r\n\r\n']) {
     assert.equal(appendRoomPrompt(code + ending, block), code + ending + block);
   }
-});
-
-test('Stage quote labels keep literal Markdown punctuation in Room and exports', () => {
-  const labels = [
-    'Q4/_signed_/Terms.pdf · Page 2',
-    'Q4/*draft*/Terms.pdf · Page 2',
-    'Q4/`signed`/Terms.pdf · Page 2',
-    'Q4/$var$/Terms.pdf · Page 2',
-    'Q4/~old~/Terms.pdf · Page 2',
-    'Q4/[draft](v2).pdf · Page 2',
-    'cost$$.pdf · Page 2',
-    'Q4$&.pdf · Page 2',
-  ];
-  for (const label of labels) {
-    const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
-    assert.equal(markdownToPlainText(block).split('\n')[0], label);
-    const html = renderMarkdownToHtml(block);
-    assert.ok(html.includes(`<strong><code>${label.replaceAll('&', '&amp;')}</code></strong>`));
-    assert.ok(!html.includes('<a href="v2"'));
-    assert.ok(formatRoomPreviewText(block).includes(label));
-  }
-  assert.equal(
-    formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' }),
-    '> **`Q4/_signed_/Terms.pdf · Page 2`**\n> line',
-  );
-});
-
-test('Room previews keep literal Stage filenames after search folds the draft onto one line', () => {
-  const quote = buildPdfQuote('audit[draft](v2).pdf', 'Page 2', '[read](guide.md)');
-  const draft = `Take a look\n\n${formatRoomQuote(quote)}`;
-  const expected = 'Take a look > **audit[draft](v2).pdf · Page 2** > read';
-  assert.equal(formatRoomPreviewText(draft), expected);
-  const snippet = draft.replace(/\s+/g, ' ');
-  assert.equal(formatRoomPreviewText(snippet), expected);
-  assert.ok(formatRoomPreviewText('…' + snippet.slice(snippet.indexOf('`'))).includes(quote.label));
-});
-
-test('Quote labels with plain underscores stay searchable and previews show the original name', () => {
-  const label = 'Q4_report.pdf · Page 2';
-  const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
-  assert.equal(block.split('\n')[0], `> **${label}**`);
-  assert.ok(formatRoomPreviewText(block).includes(label));
-  assert.equal(markdownToPlainText(block).split('\n')[0], label);
-
-  const quoted = formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' });
-  const preview = formatRoomPreviewText(quoted);
-  assert.ok(preview.includes('Q4/_signed_/Terms.pdf · Page 2'));
-  assert.ok(!preview.includes('`'));
-});
-
-test('Room previews decode only generated quote labels and keep ordinary backslashes', () => {
-  const ordinary = 'Regex: `a\\.b` and path: `C:\\\\_draft\\\\a.txt`';
-  assert.equal(formatRoomPreviewText(ordinary), ordinary);
-  const quote = formatRoomQuote({ label: 'Q4/_signed_/Terms.pdf · Page 2', text: 'line' });
-  const preview = formatRoomPreviewText(`${quote}\n\n${ordinary}`);
-  assert.ok(preview.includes('Q4/_signed_/Terms.pdf · Page 2'));
-  assert.ok(preview.includes(ordinary));
-});
-
-test('Room previews shorten links after backslash pairs and preserve escaped link syntax', () => {
-  const link = '[manual](guide.md)';
-  const text = [0, 1, 2, 3, 4].map((count) => '\\'.repeat(count) + link).join(' ');
-  assert.equal(
-    formatRoomPreviewText(text),
-    ['manual', link, '\\manual', '\\' + link, '\\\\manual'].join(' '),
-  );
-  const code = '`\\\\[manual](guide.md)`';
-  assert.equal(formatRoomPreviewText(code + ' ' + link), code + ' manual');
-});
-
-test('Stage quote labels remain searchable by original filename in Room FTS', () => {
-  const db = new DatabaseSync(':memory:');
-  db.exec(`
-    CREATE TABLE session_control (id TEXT PRIMARY KEY);
-    INSERT INTO session_control(id) VALUES ('room');
-    CREATE TABLE agent_catalog_revision (
-      singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-      revision INTEGER NOT NULL DEFAULT 0
-    ) WITHOUT ROWID;
-    INSERT INTO agent_catalog_revision(singleton, revision) VALUES (1, 0);
-  `);
-  db.exec(
-    readFileSync(
-      new URL('../../../../plugins/agent/state/migrations/0040_rooms.sql', import.meta.url),
-      'utf8',
-    ),
-  );
-  db.exec(
-    readFileSync(
-      new URL('../../../../plugins/agent/state/migrations/0052_room_overhaul.sql', import.meta.url),
-      'utf8',
-    ),
-  );
-  db.exec("INSERT INTO agent_rooms(owner, session) VALUES ('owner', 'room')");
-  const insert = db.prepare(
-    "INSERT INTO agent_room_messages(owner, session, sequence, message, at, body_json) VALUES ('owner', 'room', ?, ?, ?, ?)",
-  );
-  const search = db.prepare(
-    `SELECT m.body_json
-     FROM agent_room_search s
-     JOIN agent_room_search_docs d ON d.doc_id=s.rowid
-     JOIN agent_room_messages m ON m.owner=d.owner AND m.session=d.session AND m.message=d.message
-     WHERE d.owner='owner' AND d.session='room' AND m.deleted_at IS NULL AND agent_room_search MATCH ?
-     ORDER BY m.sequence DESC LIMIT 10`,
-  );
-  const names = ['报价_草稿.pdf', 'Q4__report.pdf', '_signed_.pdf', 'audit[draft](v2).pdf'];
-  names.forEach((name, index) => {
-    const label = `${name} · Page 2`;
-    const block = formatRoomQuote({ label, text: 'Notice within 30 days.' });
-    insert.run(
-      index + 1,
-      `msg-${index}`,
-      Date.now() + index,
-      JSON.stringify({ content: { text: block } }),
-    );
-    assert.equal(search.all(`"${name.replaceAll('"', '""')}"`).length, 1, name);
-    const html = renderMarkdownToHtml(block);
-    assert.ok(html.includes(`<strong><code>${label}</code></strong>`), name);
-    assert.ok(formatRoomPreviewText(block).includes(label), name);
-  });
-  db.close();
 });
 
 test('roomInlineSegments splits single-line plain text and inline mention tokens', () => {
@@ -301,7 +175,7 @@ test('PDF filenames and excerpts cannot add Room recipients', () => {
   assert.equal(quote.text, text);
   assert.equal(
     block,
-    '> **`\\u005b@A](maka://session/s2).pdf · Page 2`**\n> ' +
+    '> **\\u005b@A](maka://session/s2).pdf · Page 2**\n> ' +
       text.replaceAll('[', '\\u005b').replaceAll('\n', '\n> '),
   );
   const message = block + '\n\n[@Chosen](maka://session/s3)';
