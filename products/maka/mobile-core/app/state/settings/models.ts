@@ -142,13 +142,13 @@ export function labelModelChoices(
       !choice.hostRootId && choice.selection.kind === 'model'
         ? modelLabel(choice.label, choice.selection.connectionId, labels)
         : choice.label;
-    if (!choice.hostName) return { ...choice, label: base };
+    if (!choice.hostName) return { ...choice, displayLabel: base };
     const duplicateOnHost =
       choice.hostRootId != null &&
       (remoteLabelCounts.get(`${choice.hostRootId}\0${choice.label}`) ?? 0) > 1;
     return {
       ...choice,
-      label: duplicateOnHost
+      displayLabel: duplicateOnHost
         ? `${base} · ${choice.hostName} · ${choice.sourceName}`
         : `${base} · ${choice.hostName}`,
     };
