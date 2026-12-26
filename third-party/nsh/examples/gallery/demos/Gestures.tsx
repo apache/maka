@@ -255,7 +255,7 @@ function PressEvents() {
         onPress={() => fire("press")}
         onLongPress={() => fire("longPress")}
         hoverStyle={{ opacity: 0.94 }}
-        activeStyle={{ opacity: 0.7, transform: [{ scale: 0.99 }] }}
+        activeStyle={{ opacity: 0.7 }}
         role="button"
         style={{
           height: pointer ? 44 : 56,
@@ -390,7 +390,7 @@ function HitSlop() {
             scale: ring.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1.04] }),
           }}
         />
-        <Press hitSlop={30} scale={0.8} onPress={() => taps.set(taps() + 1)} accessibilityLabel="Tiny dot">
+        <Press hitSlop={30} onPress={() => taps.set(taps() + 1)} accessibilityLabel="Tiny dot">
           <View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: colors.danger, ...knob() }} />
         </Press>
       </View>
@@ -405,7 +405,7 @@ function PointerEvents() {
   return (
     <Card icon="nav" title="Pointer events" subtitle={hint("An overlay that lets taps through", "An overlay that lets clicks through")} right={<Badge label={`${through()}`} tone="up" />}>
       <View style={{ height: 88 }}>
-        <Press onPress={() => through.set(through() + 1)} scale={0.98} style={{ flex: 1 }}>
+        <Press onPress={() => through.set(through() + 1)} style={{ flex: 1 }}>
           <View
             style={{
               flex: 1,

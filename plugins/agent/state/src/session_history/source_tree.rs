@@ -69,7 +69,7 @@ pub enum RunRows {
 pub enum TranscriptFilter {
     #[default]
     All,
-    /// Ordinary Chat view: skips Room-only turns (turns whose user inputs all have `origin.kind = 'room'`).
+    /// Ordinary Chat skips turns driven solely by Room messages or Room Space wakes.
     Chat,
     /// Bot Chat view: skips Room-only turns unless their turn ID is in `send_user_turns`.
     BotChat { send_user_turns: Arc<[String]> },

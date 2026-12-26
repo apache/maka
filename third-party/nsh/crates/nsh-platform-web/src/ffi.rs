@@ -37,7 +37,8 @@ unsafe extern "C" {
         numeric_len: usize,
         features: *const u8,
         features_len: usize,
-        spacing: f32,
+        letter_spacing: f32,
+        word_spacing: f32,
         text: *const u8,
         text_len: usize,
         ranges: *const u32,
@@ -169,8 +170,8 @@ pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
     unsafe { js_measure_text(font.as_ptr(), font.len(), text.as_ptr(), text.len()) as f32 }
 }
 
-/// The width of `text` with CSS `font`, `font-variant-numeric` and
-/// `font-feature-settings`, in points, as the DOM draws it.
+/// The width of `text` with CSS `font`, `font-variant-numeric` and font
+/// settings (`FontSettings::css`), in points, as the DOM draws it.
 pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, text: &str) -> f32 {
     // SAFETY: the slices are valid for the call; JS only reads them.
     unsafe {
@@ -191,7 +192,7 @@ pub(crate) fn measure_numeric_text(font: &str, numeric: &str, features: &str, te
 /// (`measureBatch` in `nsh.js`), avoiding one forced reflow per token.
 ///
 /// `styles_meta` holds 6 `u32`s per style (`[font_off, font_len, numeric_off,
-/// numeric_len, features_off, features_len]` into `styles_buf`), and
+/// numeric_len, settings_off, settings_len]` into `styles_buf`), and
 /// `items_meta` holds 3 `u32`s per item (`[style_idx, text_off, text_len]`
 /// into `texts_buf`).
 pub(crate) fn measure_text_batch(
@@ -227,7 +228,7 @@ pub(crate) fn measure_text_batch(
 pub(crate) fn text_cluster_boxes(
     font: &str,
     (numeric, features): (&str, &str),
-    spacing: f32,
+    (letter_spacing, word_spacing): (f32, f32),
     text: &str,
     rtl: bool,
     ranges: &[[u32; 2]],
@@ -244,7 +245,8 @@ pub(crate) fn text_cluster_boxes(
             numeric.len(),
             features.as_ptr(),
             features.len(),
-            spacing,
+            letter_spacing,
+            word_spacing,
             text.as_ptr(),
             text.len(),
             ranges.as_ptr().cast(),
@@ -436,16 +438,28 @@ pub(crate) const BODY_STREAM: u32 = 2;
 /// Starts request `id` (`headers`: JSON `[name, value]` pairs; `cache`:
 /// the Fetch cache mode); what
 /// happens to it comes back through the `nsh_fetch_*` exports.
-pub(crate) fn fetch_start(
-    id: u32,
-    method: &str,
-    url: &str,
-    headers: &str,
-    body: &[u8],
-    body_kind: u32,
-    follow: bool,
-    cache: &str,
-) {
+pub(crate) struct FetchStartArgs<'a> {
+    pub(crate) id: u32,
+    pub(crate) method: &'a str,
+    pub(crate) url: &'a str,
+    pub(crate) headers: &'a str,
+    pub(crate) body: &'a [u8],
+    pub(crate) body_kind: u32,
+    pub(crate) follow: bool,
+    pub(crate) cache: &'a str,
+}
+
+pub(crate) fn fetch_start(args: FetchStartArgs<'_>) {
+    let FetchStartArgs {
+        id,
+        method,
+        url,
+        headers,
+        body,
+        body_kind,
+        follow,
+        cache,
+    } = args;
     // SAFETY: the slices are valid for the call; JS copies them.
     unsafe {
         js_fetch_start(

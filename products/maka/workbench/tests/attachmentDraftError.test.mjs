@@ -18,196 +18,35 @@
  */
 
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { registerHooks } from 'node:module';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { errorMessage, errorText, message } from '../app/text-value.ts';
 
-const cleanupHandlers = [];
-globalThis.__makaAttachmentTestNsh = {
-  signal(initial) {
-    let value = initial;
-    const read = () => value;
-    read.set = (next) => {
-      value = next;
-    };
-    read.update = (fn) => {
-      value = fn(value);
-    };
-    return read;
-  },
-  context(defaultValue) {
-    return {
-      defaultValue,
-      use: () => defaultValue,
-    };
-  },
-  cleanup(fn) {
-    cleanupHandlers.push(fn);
-  },
-  effect(fn) {
-    fn();
-  },
-};
+const enCatalog = JSON.parse(readFileSync(new URL('../locales/en.json', import.meta.url), 'utf8'));
 
-registerHooks({
-  resolve(specifier, ctx, nextResolve) {
-    if (specifier === 'nsh') return { url: 'maka-attachment-test:///nsh', shortCircuit: true };
-    if (specifier === 'maka/host')
-      return { url: 'maka-attachment-test:///maka-host', shortCircuit: true };
-    if ((specifier.startsWith('./') || specifier.startsWith('../')) && ctx.parentURL) {
-      try {
-        return nextResolve(specifier, ctx);
-      } catch {
-        const base = new URL(specifier, ctx.parentURL);
-        const tsPath = specifier.endsWith('.js')
-          ? fileURLToPath(base).replace(/\.js$/, '.ts')
-          : `${fileURLToPath(base)}.ts`;
-        if (existsSync(tsPath)) return { url: pathToFileURL(tsPath).href, shortCircuit: true };
-      }
-    }
-    return nextResolve(specifier, ctx);
-  },
-  load(url, ctx, nextLoad) {
-    if (url === 'maka-attachment-test:///nsh') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source:
-          'const api = globalThis.__makaAttachmentTestNsh; export const { signal, context, cleanup, effect } = api;',
-      };
-    }
-    if (url === 'maka-attachment-test:///maka-host') {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export const host = { systemLocale: "en" };',
-      };
-    }
-    return nextLoad(url, ctx);
-  },
-});
-
-function drainCleanups() {
-  while (cleanupHandlers.length > 0) cleanupHandlers.pop()();
-}
-
-const { createAttachmentDraft } = await import('../app/attachmentDraft.ts');
-const { message, renderText } = await import('../app/text.ts');
-
-function createDraftForTest() {
-  const client = {
-    async findUpload() {
-      return null;
-    },
-    watchUploads() {
-      return {
-        async next() {
-          return null;
-        },
-        close() {},
-      };
-    },
-  };
-  return createAttachmentDraft({
-    sessionId: 'session-1',
-    client,
-    changed() {},
-    focus() {},
-  });
-}
-
-async function flushMicrotasks() {
-  await Promise.resolve();
-  await Promise.resolve();
-}
-
-test('attachmentDraft.status maps selected_file_permission_denied to localized guidance without exposing raw code', async () => {
-  const draft = createDraftForTest();
-  try {
-    draft.status({
-      operationId: 'op-perm',
-      name: 'wechat-export.pdf',
-      kind: 'failed',
-      error: 'selected_file_permission_denied',
-    });
-    await flushMicrotasks();
-
-    const row = draft.rows().find((item) => item.id === 'op-perm');
-    assert.ok(row);
-    assert.equal(row.kind, 'failed');
-    const expected =
-      'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.';
-    assert.deepEqual(row.error, message(expected));
-    const rendered = renderText(row.error);
+test('errorText maps selected_file_permission_denied to localized guidance without exposing raw code', () => {
+  const expected =
+    'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.';
+  for (const reason of [
+    'selected_file_permission_denied',
+    new Error('selected_file_permission_denied'),
+  ]) {
+    assert.equal(errorMessage(reason), 'selected_file_permission_denied');
+    const mapped = errorText(reason, 'Could not attach the file.');
+    assert.deepEqual(mapped, message(expected));
+    const rendered = enCatalog[mapped.key];
     assert.equal(rendered, expected);
     assert.equal(rendered.includes('selected_file_permission_denied'), false);
-  } finally {
-    drainCleanups();
   }
 });
 
-test('attachmentDraft.status formats unknown error codes with fallback copy and preserves undefined when absent', async () => {
-  const draft = createDraftForTest();
-  try {
-    draft.status({
-      operationId: 'op-reading',
-      name: 'notes.txt',
-      kind: 'reading',
-    });
-    const readingRow = draft.rows().find((item) => item.id === 'op-reading');
-    assert.ok(readingRow);
-    assert.equal(readingRow.kind, 'reading');
-    assert.equal(readingRow.error, undefined);
-
-    draft.status({
-      operationId: 'op-unknown',
-      name: 'broken.bin',
-      kind: 'failed',
-      error: 'unexpected_read_failure',
-    });
-    await flushMicrotasks();
-
-    const failedRow = draft.rows().find((item) => item.id === 'op-unknown');
-    assert.ok(failedRow);
-    assert.equal(failedRow.kind, 'failed');
-    assert.equal(renderText(failedRow.error), 'Could not attach the file. unexpected_read_failure');
-  } finally {
-    drainCleanups();
-  }
-});
-
-test('attachmentDraft.observeIntake formats failed file-status errors through errorText', async () => {
-  const draft = createDraftForTest();
-  try {
-    const events = [
-      { operationId: 'op-intake', name: 'paste.png', kind: 'reading' },
-      {
-        operationId: 'op-intake',
-        name: 'paste.png',
-        kind: 'failed',
-        error: 'selected_file_permission_denied',
-      },
-      null,
-    ];
-    let index = 0;
-    draft.observeIntake({
-      async next() {
-        return events[index++] ?? null;
-      },
-      close() {},
-    });
-    await flushMicrotasks();
-    await flushMicrotasks();
-
-    const row = draft.rows().find((item) => item.id === 'op-intake');
-    assert.ok(row);
-    assert.equal(row.kind, 'failed');
-    assert.equal(
-      renderText(row.error),
-      'Maka does not have permission to read that file. Allow access in System Settings or save a copy to an accessible folder.',
-    );
-  } finally {
-    drainCleanups();
-  }
+test('errorText preserves unknown attachment error codes under fallback copy and ignores empty errors', () => {
+  assert.deepEqual(errorText('unexpected_read_failure', 'Could not attach the file.'), {
+    key: '{message} {detail}',
+    values: {
+      message: message('Could not attach the file.'),
+      detail: 'unexpected_read_failure',
+    },
+  });
+  assert.equal(errorText('', 'Could not attach the file.'), '');
 });

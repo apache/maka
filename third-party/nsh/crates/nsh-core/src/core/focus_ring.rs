@@ -13,10 +13,11 @@
 //! clipping ancestor up to its layout root. A scroll view clips to its
 //! content, not its viewport: a view scrolled partly out of sight shows its
 //! ring again once scrolled back, while a ring past the content's edge
-//! never shows. When the ring does not fit, the mounted style draws it
-//! inside the view's border box instead (the outline's offset becomes
-//! minus its width, ring shadows become inset), so every platform shows it
-//! whole.
+//! never shows. Ancestors further out are compared with where scrolling can
+//! bring the ring, not with its place in that content (#8024). When the
+//! ring does not fit, the mounted style draws it inside the view's border
+//! box instead (the outline's offset becomes minus its width, ring shadows
+//! become inset), so every platform shows it whole.
 
 use super::{Core, Key, Kind, NO_KEY};
 use crate::{effects::Outline, style::ViewStyle, tailwind::state, text::TextEngine};
@@ -92,7 +93,9 @@ impl<M: TextEngine> Core<M> {
         if f.origin.x.0.is_nan() || f.size.width.0.is_nan() {
             return false;
         }
-        // The ring's rectangle in the coordinates of the view `at` is in.
+        // The ring's rectangle in the coordinates of the view `at` is in:
+        // past a scroll view, its start as scrolled to the start and its end
+        // as scrolled to the end, the least each is ever cut.
         let (mut x0, mut y0) = (f.origin.x.0 - reach, f.origin.y.0 - reach);
         let (mut x1, mut y1) = (
             f.origin.x.0 + f.size.width.0 + reach,
@@ -125,6 +128,15 @@ impl<M: TextEngine> Core<M> {
                     || y1 > ch + TOLERANCE)
             {
                 return true;
+            }
+            if let (Kind::Scroll | Kind::List, Some(s)) = (a.kind, a.scroll.as_deref())
+                && let Some(c) = s.content
+            {
+                if s.horizontal {
+                    x1 -= (c.width.0 - w).max(0.0);
+                } else {
+                    y1 -= (c.height.0 - h).max(0.0);
+                }
             }
             // Laid out on its own (a screen, an overlay, a popup): what
             // is around it does not place it.

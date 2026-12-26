@@ -25,7 +25,8 @@ use maka_capabilities::call::{Attachments, Scope};
 use maka_host_runtime::application::NativeServices;
 use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
 use maka_workspace_api::decisions_api::{
-    Answer, Evaluation, EvaluationResult, Question, ResultValue, Status,
+    Answer, Evaluation, EvaluationResult, QUICK_JUDGMENT_TIMEOUT, Question, ResultValue, Status,
+    YES_NO_QUESTION, YesNoDecision,
 };
 use serde_json::{Value, json};
 use std::{
@@ -579,7 +580,7 @@ fn finalize_selection(
     (tools, skills)
 }
 
-fn turn_input_text(message: &MessageInput) -> Option<String> {
+pub(super) fn turn_input_text(message: &MessageInput) -> Option<String> {
     let mut parts = Vec::new();
     let primary = message
         .display_text
@@ -598,6 +599,13 @@ fn turn_input_text(message: &MessageInput) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+pub(super) struct YesNoPrompt<'a> {
+    pub input: Value,
+    pub instructions: &'a str,
+    pub when_true: &'a str,
+    pub when_false: &'a str,
 }
 
 pub(super) struct RecommendationContext<'a> {
@@ -688,6 +696,149 @@ impl Owner {
             }
             score = evaluate => Ok(score),
         }
+    }
+
+    fn tool_decision_scope(
+        context: &maka_agent_facts::tools::ToolCallContext,
+        sandbox_floor: &maka_sandbox::Sandbox,
+        cancel: &CancellationToken,
+    ) -> Option<maka_capabilities::call::Owned> {
+        let identity = maka_capabilities::call::Identity::Agent {
+            execution: context.execution.clone(),
+            operation_id: Some(context.operation_id.clone()),
+        };
+        let mut scope = match context.custody.clone() {
+            Some(custody) => maka_capabilities::call::Issuer::default()
+                .issue_with_work(identity, (), cancel.clone(), custody)
+                .ok()?,
+            None => maka_capabilities::call::Issuer::default()
+                .issue(identity, cancel.clone())
+                .ok()?,
+        };
+        scope.restrict_sandbox(sandbox_floor).ok()?;
+        Some(maka_capabilities::call::Owned::new(scope))
+    }
+
+    async fn settle_decision_scope(&self, owned: maka_capabilities::call::Owned, settled: bool) {
+        if settled {
+            let _ = owned.finish().await;
+        } else {
+            // Detached cleanup keeps caller fail-open on timeout without waiting for
+            // slow or unresponsive providers during resource group drain.
+            owned.scope().cancellation.cancel();
+            self.workers.spawn(async move {
+                let _ = owned.finish().await;
+            });
+        }
+    }
+
+    pub(super) async fn is_decisions_ready_for_tool(
+        &self,
+        context: &maka_agent_facts::tools::ToolCallContext,
+        budget: std::time::Duration,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let timeout = budget.min(QUICK_JUDGMENT_TIMEOUT);
+        if timeout.is_zero() {
+            return false;
+        }
+        let Some(client) = self.decisions.as_ref() else {
+            return false;
+        };
+        let Some(owned) =
+            Self::tool_decision_scope(context, &maka_sandbox::Sandbox::Disabled, cancel)
+        else {
+            return false;
+        };
+        let scope = owned.scope();
+        let (ready, settled) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (false, false),
+            _ = self.stop.cancelled() => (false, false),
+            _ = tokio::time::sleep(timeout) => {
+                tracing::debug!("Decision model status check timed out");
+                (false, false)
+            }
+            ready = client.is_ready(&self.workers, &scope) => (ready, true),
+        };
+        self.settle_decision_scope(owned, settled).await;
+        ready
+    }
+
+    pub(super) async fn judge_yes_no_scoped(
+        &self,
+        prompt: YesNoPrompt<'_>,
+        budget: std::time::Duration,
+        parent: &Scope,
+        cancel: &CancellationToken,
+        check_ready: bool,
+    ) -> (Option<YesNoDecision>, bool) {
+        let timeout = budget.min(QUICK_JUDGMENT_TIMEOUT);
+        if timeout.is_zero() {
+            return (None, true);
+        }
+        let Some(client) = self.decisions.as_ref() else {
+            return (None, true);
+        };
+        let Ok(child) = parent.with_child_cancellation() else {
+            return (None, true);
+        };
+        let _cancel_on_drop = child.cancellation.drop_guard_ref();
+        let evaluation = Evaluation::yes_no(
+            prompt.input,
+            prompt.instructions,
+            prompt.when_true,
+            prompt.when_false,
+        );
+        let evaluate = async {
+            if check_ready && !client.is_ready(&self.workers, &child).await {
+                return None;
+            }
+            let result = client.evaluate(&self.workers, &child, evaluation).await?;
+            let probability = answer_probability(&result.answers, YES_NO_QUESTION)?;
+            Some(YesNoDecision {
+                yes: probability >= 0.5,
+                probability,
+            })
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                child.cancellation.cancel();
+                (None, false)
+            }
+            _ = parent.cancellation.cancelled() => {
+                child.cancellation.cancel();
+                (None, false)
+            }
+            _ = self.stop.cancelled() => {
+                child.cancellation.cancel();
+                (None, false)
+            }
+            _ = tokio::time::sleep(timeout) => {
+                child.cancellation.cancel();
+                tracing::debug!("Decision model quick yes/no judgment timed out");
+                (None, false)
+            }
+            verdict = evaluate => (verdict, true),
+        }
+    }
+
+    pub(super) async fn judge_yes_no_ready_for_tool(
+        &self,
+        context: &maka_agent_facts::tools::ToolCallContext,
+        sandbox_floor: &maka_sandbox::Sandbox,
+        prompt: YesNoPrompt<'_>,
+        budget: std::time::Duration,
+        cancel: &CancellationToken,
+    ) -> Option<YesNoDecision> {
+        self.decisions.as_ref()?;
+        let owned = Self::tool_decision_scope(context, sandbox_floor, cancel)?;
+        let (verdict, settled) = self
+            .judge_yes_no_scoped(prompt, budget, &owned.scope(), cancel, false)
+            .await;
+        self.settle_decision_scope(owned, settled).await;
+        verdict
     }
 
     pub(super) async fn decisions_enabled_and_ready(

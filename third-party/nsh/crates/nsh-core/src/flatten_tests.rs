@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     geometry::{Size, bounds},
     ops::{EventMask, ROOT_ID},
+    platform::MENU_BUTTON_COMPONENT,
 };
 
 fn frame(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
@@ -166,6 +167,101 @@ fn anything_beyond_a_frame_keeps_a_new_node_real() {
         ]
     );
     assert!(!f.is_flat(3));
+}
+
+/// The parts of a `MenuButton` in `parent`: the box `id` around the app's
+/// content (`id + 1`) and the system's button over it (`id + 2`).
+fn menu_button(parent: NodeId, id: NodeId) -> Vec<MountItem> {
+    vec![
+        create(id, ViewKind::View),
+        create(id + 1, ViewKind::Text),
+        insert(id, id + 1, None),
+        create(id + 2, ViewKind::Native),
+        component(id + 2, MENU_BUTTON_COMPONENT),
+        insert(id, id + 2, None),
+        insert(parent, id, None),
+    ]
+}
+
+fn component(id: NodeId, name: &str) -> MountItem {
+    MountItem::Component {
+        id,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn the_box_around_a_menu_button_stays_real() {
+    let mut f = Flattener::new();
+    let mut items = vec![create(2, ViewKind::View), create(3, ViewKind::View)];
+    items.extend(menu_button(3, 10));
+    items.extend(menu_button(3, 20));
+    items.extend([
+        create(4, ViewKind::Text),
+        insert(3, 4, None),
+        insert(2, 3, None),
+        insert(ROOT_ID, 2, None),
+    ]);
+    let out = show(&run(&mut f, items));
+    // Each button is in a box of its own, with the content it stands for,
+    // not in the host beside the page's other views.
+    for (id, inside) in [(10, [11, 12]), (20, [21, 22])] {
+        assert!(!f.is_flat(id));
+        assert!(out.contains(&format!("insert {id} in 2")), "{out:?}");
+        for view in inside {
+            assert!(out.contains(&format!("insert {view} in {id}")), "{out:?}");
+        }
+    }
+    assert!(out.contains(&"insert 4 in 2".into()), "{out:?}");
+    // A box holding other views only is flat as ever.
+    assert!(f.is_flat(3));
+}
+
+#[test]
+fn a_box_around_another_component_is_flat() {
+    let mut f = Flattener::new();
+    run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::Native),
+            component(4, "com.example.map"),
+            insert(3, 4, None),
+            insert(2, 3, None),
+            insert(ROOT_ID, 2, None),
+        ],
+    );
+    assert!(f.is_flat(3));
+}
+
+#[test]
+fn a_menu_button_mounted_later_promotes_the_flat_box_around_it() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let out = show(&run(
+        &mut f,
+        vec![
+            create(6, ViewKind::Native),
+            component(6, MENU_BUTTON_COMPONENT),
+            insert(3, 6, None),
+        ],
+    ));
+    assert_eq!(
+        out,
+        [
+            "create 3",
+            "insert 3 in 2",
+            "frame 3 20 30",
+            "insert 4 in 3",
+            "frame 4 1 2",
+            "insert 5 in 3",
+            "frame 5 3 4",
+            "create 6",
+            "other",
+            "insert 6 in 3",
+        ]
+    );
 }
 
 #[test]

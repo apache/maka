@@ -29,3 +29,15 @@ fn main() {
     );
     std::process::exit(1);
 }
+
+#[cfg(target_os = "ios")]
+// SAFETY: unique C entry point for the bundled Swift App Intents.
+#[unsafe(no_mangle)]
+extern "C" fn maka_open_chats(compose: bool) {
+    let url = if compose {
+        "maka://new-chat"
+    } else {
+        "maka://chats"
+    };
+    nsh_platform_ios::deliver_url(url.into());
+}

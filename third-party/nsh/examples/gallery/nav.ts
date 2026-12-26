@@ -10,6 +10,9 @@ export interface DemoEntry {
   /** The demo shows pages of its own, with their headers and the way back:
    * on a phone it takes the whole page, without the gallery's header. */
   fill?: boolean;
+  /** The demo fills the pane with panes of its own on 16 pt gutters, not a
+   * `DemoPage` on 32: the toolbar's breadcrumb starts on the same line. */
+  panes?: boolean;
   screen: () => JSX.Element;
 }
 

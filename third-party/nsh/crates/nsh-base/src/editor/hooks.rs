@@ -9,10 +9,13 @@
 //!
 //! Where the text is in the root view: the editor measures its box and the
 //! rows' box (`ElementRef::measure`) when they are laid out, and each
-//! pointer event over the rows tells where they are exactly then. The
-//! offset of the rows in the editor moves only with the editor's own
-//! scrolling, which it knows; so a box of the text is placed with what was
-//! last seen and the scrolling since.
+//! pointer event over the rows tells where they are exactly then. Its box
+//! in the root view is also watched (`watch_measure`): scrolling or moving
+//! a view around the editor changes the editor's place without changing
+//! its frame in its parent, and without any pointer event reaching a hit
+//! layer that lets them through. The offset of the rows in the editor
+//! moves only with the editor's own scrolling, which it knows; so a box of
+//! the text is placed with what was last seen and the scrolling since.
 
 use std::{
     cell::{Cell, RefCell},
@@ -22,6 +25,7 @@ use std::{
 };
 
 use nsh_core::{
+    element::watch_measure,
     keymap::Modifiers,
     prelude::*,
     time::{Instant, now},
@@ -151,6 +155,9 @@ pub(crate) struct Hooks {
     /// The rows' box.
     pub(crate) rows: ElementRef,
     place: Rc<RefCell<Option<Place>>>,
+    /// The editor's outer view's top left in the root view, as the
+    /// measure watch last saw it.
+    outer_page: Rc<Cell<Option<Point<Points>>>>,
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
@@ -162,6 +169,7 @@ impl Hooks {
             outer: element_ref(),
             rows: element_ref(),
             place: Rc::default(),
+            outer_page: Rc::new(Cell::new(None)),
             placed: signal(0),
             hover: Rc::default(),
         }
@@ -193,12 +201,13 @@ pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
             over: false,
         };
     }
-    let row = st.display.row(st.display.row_at_y(point.y));
+    let row = st.display.row_at_y(point.y);
+    let row = st.display.drawn(&st.buffer, row);
     let x = st.caret_point(near).x;
     if x > point.x {
         // The nearest boundary is right of the point: the character before
         // it is under the point, unless the row starts there.
-        if near > row.range.start {
+        if near > row.start {
             return Hit {
                 offset: movement::prev_grapheme(&st.buffer, near),
                 over: true,
@@ -213,7 +222,7 @@ pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
     // before its last character, a line's end after it.
     Hit {
         offset: near,
-        over: near < row.range.end,
+        over: near < row.end,
     }
 }
 
@@ -354,8 +363,7 @@ pub(crate) fn rows_in_view(
 
 impl Ed {
     /// Follows what ends a hover: an edit or a new layout of the text, and
-    /// scrolling (the text moves from under the pointer); and keeps where
-    /// the rows are in the editor as the gutter changes width.
+    /// scrolling (the text moves from under the pointer).
     pub(crate) fn follow_hooks(&self) {
         let ed = self.clone();
         effect(move || {
@@ -374,23 +382,27 @@ impl Ed {
                 untracked(|| ed.scroll_x.set(px(0.0)));
             }
         });
+        // The editor can move in its root view without a layout of its own
+        // (an ancestor scroll view or an animated view around it), and its
+        // own hit layer may let pointer events through: keep the origin
+        // from the watch, in the batch that moves it.
         let ed = self.clone();
-        let gutter = computed(move || {
-            ed.text_rev.get();
-            let st = ed.st.borrow();
-            let digits = st.buffer.line_count().max(1).ilog10();
-            (
-                ed.props.line_numbers.get(),
-                ed.props.folding.get(),
-                st.has_gutter_marks(),
-                digits,
-            )
-        });
-        let ed = self.clone();
-        effect(move || {
-            gutter.get();
-            ed.measure_place();
-        });
+        watch_measure(
+            move || ed.hooks.outer.node(),
+            move |m: &Measurement, _: Size<Points>| {
+                ed.outer_measured(m.page);
+            },
+        );
+    }
+
+    /// The editor's outer view's top left in the root view: the last
+    /// `place` written keeps this origin, and one measured earlier does
+    /// not overwrite it when it answers after a later layout.
+    fn outer_measured(&self, page: Point<Points>) {
+        self.hooks.outer_page.set(Some(page));
+        if let Some(place) = self.hooks.place.borrow_mut().as_mut() {
+            place.page = page;
+        }
     }
 
     /// Measures where the editor and its rows are (after a layout).
@@ -433,8 +445,11 @@ impl Ed {
                 // The text does not scroll sideways.
                 scroll.x = px(0.0);
             }
+            // A measurement can answer after a later layout moved the
+            // editor in its root view: the watch has the newest origin.
+            let page = ed.hooks.outer_page.get().unwrap_or(outer.page);
             *ed.hooks.place.borrow_mut() = Some(Place {
-                page: outer.page,
+                page,
                 rows: rows_in_editor,
                 scroll,
             });
@@ -653,7 +668,7 @@ impl Ed {
 
     pub(crate) fn set_scroll_offset(&self, offset: Point<Points>) {
         // The last scroll asked for wins over a reveal still waiting.
-        self.drop_pending_reveal();
+        self.drop_owed();
         let y = offset.y.max(px(0.0));
         self.scroll_y.set(y);
         self.vscroll.scroll_to(Point::new(px(0.0), y), false);
@@ -685,6 +700,13 @@ impl Ed {
     pub(crate) fn offset_to_position(&self, offset: u32) -> EditorPosition {
         let st = self.st.borrow();
         st.position(byte_offset(&st.buffer, offset))
+    }
+
+    pub(crate) fn offset_at(&self, page: Point<Points>) -> Option<u32> {
+        let place = (*self.hooks.place.borrow())?;
+        let local = page - place.page - place.rows_at(self.scroll_offset());
+        let st = self.st.borrow();
+        Some(utf16_offset(&st.buffer, st.offset_at(local)))
     }
 
     pub(crate) fn position_to_offset(&self, position: EditorPosition) -> u32 {

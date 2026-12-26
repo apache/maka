@@ -4,6 +4,11 @@
 
 use std::time::Duration;
 
+use nsh_base::rich_editor::{
+    model::Slice,
+    state::{Plugin, PluginKey, PluginSpec, Transaction},
+};
+
 use super::*;
 
 /// [`start`] for documents that may hold bold text already.
@@ -131,6 +136,65 @@ fn text_pasted_with_files_reaches_the_app() {
         r#"doc="original" caret=1 read=[("image.png", [7])] over=[] uris=[] text="A1\tB1" html="<table><tr><td>A1</td><td>B1</td></tr></table>""#,
     )
     .unwrap();
+}
+
+/// Counts the pastes with nothing in them, and leaves them to the editor.
+struct EmptyPastes(Signal<usize>);
+
+impl PluginSpec for EmptyPastes {
+    fn key(&self) -> PluginKey {
+        PluginKey::new("emptyPastes")
+    }
+
+    fn handle_paste(
+        &self,
+        _state: &EditorState,
+        slice: &Slice,
+        _dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        if slice.content.size() == 0 {
+            self.0.update(|n| *n += 1);
+        }
+        false
+    }
+}
+
+#[component]
+fn EmptyPaste() -> impl IntoElement {
+    let empty = signal(0);
+    let schema = schema();
+    let mut plugins = starter::plugins(&schema);
+    plugins.push(Arc::new(EmptyPastes(empty)) as Plugin);
+    let doc = schema.node_from_json(&paragraphs(&["original"])).unwrap();
+    let session = EditorSession::new(
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap(),
+        NodeViews::new(),
+    );
+    let document = session.clone();
+    let transactions = signal(0);
+    session.subscribe(Arc::new(move |_| transactions.update(|n| *n += 1)));
+    view()
+        .child(rich_editor().test_id("editor").h(px(100.0)).editor(session))
+        .child(text(move || {
+            format!(
+                "empty={} transactions={} {}",
+                empty.get(),
+                transactions.get(),
+                doc_text(document.state().doc())
+            )
+        }))
+}
+
+#[test]
+fn a_paste_with_nothing_in_it_reaches_handle_paste() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<EmptyPaste>())).unwrap();
+    app.wait_for("empty=0 transactions=0 original").unwrap();
+    // Nothing the plugins do not handle goes into the document.
+    paste(&mut app, "");
+    app.wait_for("empty=1 transactions=0 original").unwrap();
+    paste(&mut app, "new ");
+    app.wait_for("empty=1 transactions=1 new original").unwrap();
 }
 
 // Marks.

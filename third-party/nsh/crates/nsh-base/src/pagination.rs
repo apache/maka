@@ -56,7 +56,9 @@ pub enum PaginationItem {
 /// (`gpui-base`'s `calculate_items`): none for a single page, every page
 /// while they fit, else the first and the last pages around the current
 /// one and its neighbours, `(visible_pages - 3) / 2` on each side, with an
-/// ellipsis for each run of pages left out.
+/// ellipsis for each run of pages left out. Near the first or the last page
+/// the neighbours the other side would show move to this side, so as many
+/// pages show there as in the middle.
 pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<PaginationItem> {
     let total = total_pages.max(1);
     let current = page.clamp(1, total);
@@ -68,17 +70,20 @@ pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<
         return (1..=total).map(PaginationItem::Page).collect();
     }
     let side = (visible - 3) / 2;
+    // The run of neighbours around the current page, kept as long near
+    // either end as in the middle.
+    let run = side * 2;
     let start = if current <= side + 1 {
         2
-    } else if current > total - side - 1 {
-        total - side - 1
+    } else if current >= total - side {
+        total - 1 - run
     } else {
         current - side
     };
     let end = if current >= total - side {
         total - 1
     } else if current <= side + 1 {
-        side + 2
+        2 + run
     } else {
         current + side
     };

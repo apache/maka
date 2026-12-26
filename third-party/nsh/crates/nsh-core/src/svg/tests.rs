@@ -360,7 +360,12 @@ fn svg_safety_file_hrefs_are_not_read() {
     let path = sentinel("file");
     let absolute = image_href(path.to_str().unwrap());
     // usvg's own options would read the file: the test would see a read.
-    let tree = usvg::Tree::from_data(&absolute, &usvg::Options::default()).unwrap();
+    let tree = usvg::Tree::from_data(
+        &absolute,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )
+    .unwrap();
     let mut pixmap = tiny_skia::Pixmap::new(10, 10).unwrap();
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     assert_eq!(
@@ -379,21 +384,21 @@ fn svg_safety_file_hrefs_are_not_read() {
     // directory, and the resolver ignores one even where it is set.
     let dir = path.parent().unwrap();
     let relative = image_href("sentinel.svg");
-    let in_dir = |options: usvg::Options<'static>| {
+    let in_dir = |resolvers: usvg::Resolvers<'static>| {
         let options = usvg::Options {
             resources_dir: Some(dir.into()),
-            ..options
+            ..usvg::Options::default()
         };
-        parse_with(&relative, &options)
+        parse_with(&relative, &options, &resolvers)
             .unwrap()
             .root()
             .has_children()
     };
     assert!(
-        in_dir(usvg::Options::default()),
+        in_dir(usvg::Resolvers::default()),
         "the sentinel is reachable relatively"
     );
-    assert!(!in_dir(options(false)), "the resolver reads nothing");
+    assert!(!in_dir(resolvers()), "the resolver reads nothing");
     assert!(
         transparent(&rasterize(&relative, 10).unwrap()),
         "relative path"
@@ -558,13 +563,22 @@ fn svg_safety_huge_filters_and_patterns_are_refused() {
         let error = rasterize(doc.as_bytes(), 100).unwrap_err();
         assert!(matches!(error, Error::OverBudget { .. }), "{error}: {doc}");
     };
-    // A filter region is not clamped to the canvas, and every primitive's
-    // result stays until the filter ends.
+    // A filter region is clamped to 5 × the canvas, so a huge one draws.
+    let region = r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e5" y="-1e5" width="2e5" height="2e5"><feFlood/><feFlood/></filter>"#;
+    let huge = doc(region, r#"<rect width="10" height="10" filter="url(#f)"/>"#);
+    assert!(!transparent(&rasterize(huge.as_bytes(), 100).unwrap()));
+    // The clamp is around the canvas without the group's skew, so skewed
+    // groups grow it at every level.
+    let depth = 3;
     refused(doc(
-        r#"<filter id="f" filterUnits="userSpaceOnUse" x="-1e5" y="-1e5" width="2e5" height="2e5"><feFlood/><feFlood/></filter>"#,
-        r#"<rect width="10" height="10" filter="url(#f)"/>"#,
+        region,
+        &format!(
+            r#"{}<rect width="10" height="10"/>{}"#,
+            r#"<g transform="skewX(85)" filter="url(#f)">"#.repeat(depth),
+            "</g>".repeat(depth)
+        ),
     ));
-    // A pattern's tile is not clamped either.
+    // A pattern's tile is not clamped.
     refused(doc(
         r#"<pattern id="p" patternUnits="userSpaceOnUse" width="1e5" height="1e5"><rect width="1" height="1"/></pattern>"#,
         r#"<rect width="10" height="10" fill="url(#p)"/>"#,
@@ -575,6 +589,78 @@ fn svg_safety_huge_filters_and_patterns_are_refused() {
         r#"<rect width="10" height="10" filter="url(#b)"/>"#,
     );
     assert!(!transparent(&rasterize(blur.as_bytes(), 100).unwrap()));
+}
+
+#[test]
+fn svg_safety_tall_convolve_matrices_are_refused() {
+    // feConvolveMatrix keeps a row of the image for each row of its matrix.
+    let doc = |rows: usize| {
+        let matrix = "1 ".repeat(rows);
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><filter id="f"><feConvolveMatrix order="1 {rows}" kernelMatrix="{matrix}"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"#
+        )
+    };
+    rasterize(doc(3).as_bytes(), 1000).unwrap();
+    assert!(matches!(
+        rasterize(doc(20_000).as_bytes(), 1000),
+        Err(Error::OverBudget { .. })
+    ));
+}
+
+#[test]
+fn svg_safety_slow_filters_and_long_gradients_are_refused() {
+    let refused = |defs: String, body: String| {
+        let doc = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs>{defs}</defs>{body}</svg>"#
+        );
+        let error = rasterize(doc.as_bytes(), 10).unwrap_err();
+        assert!(
+            matches!(error, Error::OverBudget { .. } | Error::TooManyNodes),
+            "{error}"
+        );
+    };
+    let rect = r#"<rect width="10" height="10" filter="url(#f)"/>"#;
+    // Every node looks for a buffer among those of the others.
+    refused(
+        format!(
+            r#"<filter id="f">{}</filter>"#,
+            r#"<feOffset dx="1"/>"#.repeat(20_000)
+        ),
+        rect.into(),
+    );
+    // Every use of a filter reads all of its inputs.
+    refused(
+        format!(
+            r#"<filter id="f"><feMerge>{}</feMerge></filter>"#,
+            "<feMergeNode/>".repeat(2000)
+        ),
+        rect.repeat(1000),
+    );
+    // A gradient in linear RGB gets up to 255 stops between two of them.
+    refused(
+        format!(
+            r#"<linearGradient id="g" color-interpolation="linearRGB">{}</linearGradient>"#,
+            (0..40_000)
+                .map(|i| format!(
+                    r#"<stop offset="{}" stop-color="{}"/>"#,
+                    f64::from(i) / 40_000.0,
+                    if i % 2 == 0 { "black" } else { "white" }
+                ))
+                .collect::<String>()
+        ),
+        r#"<rect width="10" height="10" fill="url(#g)"/>"#.into(),
+    );
+}
+
+#[test]
+fn svg_safety_thin_layers_at_an_offset_are_budgeted() {
+    // The thin box rounds to nothing at its offset in the canvas, but not in
+    // the layer around it, where resvg draws it.
+    let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="15000" height="15000"><rect width="9" height="9"/></pattern></defs><g opacity=".5"><path d="M900 0h50v50h-50z"/><g transform="translate(900 0)" opacity=".5"><path d="M0 0H.00002V5H0z" fill="url(#p)"/></g></g></svg>"#;
+    assert!(matches!(
+        rasterize(doc.as_bytes(), 1000),
+        Err(Error::OverBudget { .. })
+    ));
 }
 
 #[test]
@@ -873,6 +959,105 @@ fn svg_safety_use_chains_do_not_overflow_the_stack() {
 }
 
 #[test]
+fn svg_safety_nested_transfer_functions_are_counted() {
+    // A filter's plan holds 255 regions for a gamma function, and lives while
+    // the `feImage` in it draws the next filter.
+    let transfer = format!(
+        "<feComponentTransfer>{}</feComponentTransfer>",
+        ["R", "G", "B", "A"]
+            .map(|c| format!(r#"<feFunc{c} type="gamma"/>"#))
+            .concat()
+    );
+    let nested = |filters: usize, transfers: usize| {
+        let filters: String = (0..filters)
+            .map(|i| {
+                format!(
+                    r##"<filter id="f{i}" filterUnits="userSpaceOnUse" x="0" y="0" width="9" height="9"><feImage href="#g{}"/>{}</filter><g id="g{i}"><path d="M0 0h9v9z" filter="url(#f{i})"/></g>"##,
+                    i + 1,
+                    transfer.repeat(transfers)
+                )
+            })
+            .collect();
+        format!(r##"{OPEN}<defs>{filters}</defs><use href="#g0"/></svg>"##)
+    };
+    rasterize(nested(3, 3).as_bytes(), 9).unwrap();
+    let error = rasterize(nested(60, 2_000).as_bytes(), 9).unwrap_err();
+    assert!(
+        matches!(error, Error::OverBudget { .. } | Error::TooManyNodes),
+        "{error}"
+    );
+}
+
+#[test]
+fn svg_a_glow_over_a_4k_canvas_draws() {
+    // Layers, buffers and the blur's planes: about six canvases of the eight
+    // the budget holds.
+    let doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160"><filter id="f"><feGaussianBlur stdDeviation="8"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><path d="M0 0h3840v2160H0z" filter="url(#f)"/></svg>"##;
+    let tree = parse_with(
+        doc.as_bytes(),
+        &usvg::Options::default(),
+        &super::resolvers(),
+    )
+    .unwrap();
+    let pixels =
+        super::layers::peak(&tree, tiny_skia::Transform::identity(), (3840, 2160)).unwrap();
+    assert!(pixels <= f64::from(super::MAX_LAYER_PIXELS), "{pixels}");
+}
+
+#[test]
+fn svg_safety_reference_cycles_and_deep_xml_do_not_overflow_the_stack() {
+    // usvg before 0.51 followed a cycle of three resources forever, and
+    // roxmltree before 0.21.2 recursed into each nested element: both ended
+    // the process, on a stack of any size.
+    type Link = fn(usize, usize) -> String;
+    let links: [(&str, Link); 4] = [
+        ("clip-path", |i, to| {
+            format!(
+                r##"<clipPath id="e{i}" clip-path="url(#e{to})"><path d="M0 0h9v9z"/></clipPath>"##
+            )
+        }),
+        ("mask", |i, to| {
+            format!(r##"<mask id="e{i}"><path d="M0 0h9v9z" mask="url(#e{to})"/></mask>"##)
+        }),
+        ("fill", |i, to| {
+            format!(
+                r##"<pattern id="e{i}" width="9" height="9" patternUnits="userSpaceOnUse"><path d="M0 0h9v9z" fill="url(#e{to})"/></pattern>"##
+            )
+        }),
+        ("filter", |i, to| {
+            format!(
+                r##"<filter id="e{i}"><feImage href="#g{i}"/></filter><g id="g{i}" filter="url(#e{to})"><path d="M0 0h9v9z"/></g>"##
+            )
+        }),
+    ];
+    let mut docs = Vec::new();
+    for (property, link) in links {
+        for count in [2, 3, 20] {
+            let cycle: String = (0..count).map(|i| link(i, (i + 1) % count)).collect();
+            docs.push(format!(
+                r##"{OPEN}{cycle}<path d="M0 0h9v9z" {property}="url(#e0)"/></svg>"##
+            ));
+        }
+    }
+    let nested = format!(
+        "{OPEN}{}{}</svg>",
+        "<g>".repeat(50_000),
+        "</g>".repeat(50_000)
+    );
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            for doc in docs {
+                rasterize(doc.as_bytes(), 10).unwrap_or_else(|e| panic!("{e}: {doc}"));
+            }
+            assert_eq!(size(nested.as_bytes()), Err(Error::TooManyNodes));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn svg_safety_whitespace_is_not_a_visited_node() {
     // usvg builds no node for a whitespace text node. Counting them makes a
     // document of 500 001 paths fail a bound usvg itself accepts.
@@ -1005,10 +1190,16 @@ fn svg_text_draws_with_the_font_database() {
     .expect("OFL font fixture");
     let mut fontdb = usvg::fontdb::Database::new();
     fontdb.load_font_data(pacifico);
-    let mut options = options(true);
-    options.fontdb = std::sync::Arc::new(fontdb);
-    options.font_family = "Pacifico".into();
-    let tree = parse_with(TEXT, &options).unwrap();
+    let fonts = usvg::FontdbResolver::new(move || fontdb);
+    let resolvers = usvg::Resolvers {
+        font: &fonts,
+        ..resolvers()
+    };
+    let options = usvg::Options {
+        font_family: "Pacifico".into(),
+        ..usvg::Options::default()
+    };
+    let tree = parse_with(TEXT, &options, &resolvers).unwrap();
     let raster = draw(&tree, 40.0, MAX_SIDE).unwrap();
     assert_eq!(raster.size, pt(40.0, 20.0));
     assert!(

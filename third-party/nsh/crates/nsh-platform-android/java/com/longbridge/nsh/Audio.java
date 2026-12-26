@@ -23,6 +23,9 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * {@code Sound} and {@code AudioPlayer} of {@code nsh} ({@code docs/dev/audio-design.md}), one {@code Audio} per
@@ -51,13 +54,21 @@ final class Audio {
     /** Sounds by their {@code SoundPool} id, while they load and after. */
     private final SparseArray<Sound> byPool = new SparseArray<>();
     private final SparseArray<Player> players = new SparseArray<>();
-    /** Sounds whose bytes are being read from a MediaStore item; an unload meanwhile drops the read. */
+    /** Sounds being read off the UI thread ({@link Source}); an unload meanwhile drops the read. */
     private final HashSet<Integer> reading = new HashSet<>();
+    /** Reads the sounds' bytes, one after another; its thread goes when it has had nothing to do for a while. */
+    private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(), r -> {
+                Thread thread = new Thread(r, "nsh-audio");
+                thread.setDaemon(true);
+                return thread;
+            });
     /** The only URLs a sound loads from here ({@code LoadUrl}): MediaStore items, as the core grants them. */
     private static final String MEDIA_STORE = "content://media/";
 
     Audio(Mounter mounter) {
         this.mounter = mounter;
+        worker.allowCoreThreadTimeOut(true);
     }
 
     /** A command, as {@code encode.rs} wrote it. */
@@ -220,21 +231,38 @@ final class Audio {
         }
     }
 
-    private void load(int id, byte[] bytes, String hint, int maxMs) {
-        unload(id);
-        File dir = new File(mounter.context.getCacheDir(), "nsh-audio");
-        File file = null;
-        try {
-            //noinspection ResultOfMethodCallIgnored
-            dir.mkdirs();
-            file = File.createTempFile("sound", ".bin", dir);
-            try (FileOutputStream out = new FileOutputStream(file)) {
-                out.write(bytes);
+    /**
+     * A sound's bytes in the temporary file {@code SoundPool} loads, and what {@link MediaExtractor} reads of it.
+     * Writing the file and the extractor (another process) take milliseconds a sound, and an app loads its set at
+     * once as it starts or opens a page: made off the UI thread.
+     */
+    private static final class Source {
+        File file;
+        long durationMs;
+        int sampleRate = 44100;
+        int channels = 2;
+        /** Why it does not load (null: it does). */
+        String error;
+
+        static Source of(File dir, byte[] bytes, String hint) {
+            Source source = new Source();
+            try {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                source.file = File.createTempFile("sound", ".bin", dir);
+                try (FileOutputStream out = new FileOutputStream(source.file)) {
+                    out.write(bytes);
+                }
+                if (!source.extract()) source.fail("not audio the platform decodes: " + hint);
+            } catch (IOException | RuntimeException e) {
+                Log.w(TAG, "a sound did not load", e);
+                source.fail(String.valueOf(e.getMessage()));
             }
-            long durationUs = 0;
-            int sampleRate = 44100;
-            int channels = 2;
-            boolean audio = false;
+            return source;
+        }
+
+        /** Reads the first audio track's format; false without one. */
+        private boolean extract() throws IOException {
             MediaExtractor extractor = new MediaExtractor();
             try {
                 extractor.setDataSource(file.getPath());
@@ -242,53 +270,76 @@ final class Audio {
                     MediaFormat format = extractor.getTrackFormat(i);
                     String mime = format.getString(MediaFormat.KEY_MIME);
                     if (mime == null || !mime.startsWith("audio/")) continue;
-                    audio = true;
-                    if (format.containsKey(MediaFormat.KEY_DURATION)) durationUs = format.getLong(MediaFormat.KEY_DURATION);
+                    if (format.containsKey(MediaFormat.KEY_DURATION)) durationMs = format.getLong(MediaFormat.KEY_DURATION) / 1000;
                     if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                     if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-                    break;
+                    return true;
                 }
+                return false;
             } finally {
                 extractor.release();
             }
-            if (!audio) {
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-                failed(id, "decode", "not audio the platform decodes: " + hint);
-                return;
-            }
-            long durationMs = durationUs / 1000;
-            boolean truncated = durationMs > maxMs;
-            long keptMs = Math.min(durationMs, maxMs);
-            Sound sound = new Sound(id);
-            sound.durationMs = keptMs;
-            // Decoded PCM, 16 bits a sample.
-            sound.bytes = keptMs * sampleRate / 1000 * channels * 2;
-            if (truncated) {
-                // SoundPool cannot stop short: a minutes-long clip would fill memory. Reported, not loaded.
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-                sounds.put(id, sound);
-                report(id, "loaded", "durationMs", sound.durationMs, "bytes", sound.bytes, "truncated", true);
-                return;
-            }
-            sound.file = file;
-            sound.poolId = pool().load(file.getPath(), 1);
-            if (sound.poolId == 0) {
-                deleteFile(sound);
-                failed(id, "decode", "the sound did not load");
-                return;
-            }
-            sounds.put(id, sound);
-            byPool.put(sound.poolId, sound);
-        } catch (IOException | RuntimeException e) {
-            if (file != null) {
-                //noinspection ResultOfMethodCallIgnored
-                file.delete();
-            }
-            Log.w(TAG, "sound " + id + " did not load", e);
-            failed(id, "decode", e.getMessage());
         }
+
+        private void fail(String message) {
+            error = message;
+            delete();
+        }
+
+        void delete() {
+            if (file == null) return;
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+            file = null;
+        }
+    }
+
+    private File directory() {
+        return new File(mounter.context.getCacheDir(), "nsh-audio");
+    }
+
+    private void load(int id, byte[] bytes, String hint, int maxMs) {
+        unload(id);
+        File dir = directory();
+        reading.add(id);
+        worker.execute(() -> {
+            Source source = Source.of(dir, bytes, hint);
+            handler.post(() -> read(id, source, maxMs));
+        });
+    }
+
+    /** A sound's file is ready: {@code SoundPool} loads it. */
+    private void read(int id, Source source, int maxMs) {
+        // Unloaded (or released) meanwhile: nothing is reported of it.
+        if (!reading.remove(id)) {
+            source.delete();
+            return;
+        }
+        if (source.error != null) {
+            failed(id, "decode", source.error);
+            return;
+        }
+        boolean truncated = source.durationMs > maxMs;
+        Sound sound = new Sound(id);
+        sound.durationMs = Math.min(source.durationMs, maxMs);
+        // Decoded PCM, 16 bits a sample.
+        sound.bytes = sound.durationMs * source.sampleRate / 1000 * source.channels * 2;
+        if (truncated) {
+            // SoundPool cannot stop short: a minutes-long clip would fill memory. Reported, not loaded.
+            source.delete();
+            sounds.put(id, sound);
+            report(id, "loaded", "durationMs", sound.durationMs, "bytes", sound.bytes, "truncated", true);
+            return;
+        }
+        sound.file = source.file;
+        sound.poolId = pool().load(source.file.getPath(), 1);
+        if (sound.poolId == 0) {
+            deleteFile(sound);
+            failed(id, "decode", "the sound did not load");
+            return;
+        }
+        sounds.put(id, sound);
+        byPool.put(sound.poolId, sound);
     }
 
     /**
@@ -425,6 +476,7 @@ final class Audio {
         boolean pausedByFocus;
         AudioFocusRequest focusRequest;
         boolean hasFocus;
+        final NoisyAudio noisy = new NoisyAudio(mounter.context, this::pause);
 
         final Runnable ticker = new Runnable() {
             @Override
@@ -445,6 +497,11 @@ final class Audio {
 
         boolean http() {
             return src.startsWith("http://") || src.startsWith("https://");
+        }
+
+        void setPlaying(boolean playing) {
+            this.playing = playing;
+            noisy.heard(playing && volume > 0);
         }
 
         /** The duration, or -1 for a live stream. */
@@ -475,7 +532,7 @@ final class Audio {
             if (failed || closed) return;
             failed = true;
             wantsPlay = false;
-            playing = false;
+            setPlaying(false);
             handler.removeCallbacks(ticker);
             releasePlayer();
             abandonFocus();
@@ -526,7 +583,7 @@ final class Audio {
             });
             p.setOnCompletionListener(m -> {
                 if (m != mp || looped) return;
-                playing = false;
+                setPlaying(false);
                 atEnd = true;
                 handler.removeCallbacks(ticker);
                 int duration = duration();
@@ -583,13 +640,14 @@ final class Audio {
             if (mp == null || !prepared || closed) return;
             try {
                 if (atEnd) {
-                    mp.seekTo(0);
+                    // Without a duration it cannot seek, and starts over by itself.
+                    if (duration() >= 0) mp.seekTo(0);
                     atEnd = false;
                 }
                 wantsPlay = false;
                 requestFocus();
                 mp.start();
-                playing = true;
+                setPlaying(true);
             } catch (IllegalStateException e) {
                 fail(String.valueOf(e.getMessage()));
                 return;
@@ -634,7 +692,7 @@ final class Audio {
                     Log.w(TAG, "player " + id + " did not pause", e);
                 }
             }
-            playing = false;
+            setPlaying(false);
             handler.removeCallbacks(ticker);
             if (!keepFocus) abandonFocus();
             if (was) report(id, "paused");
@@ -646,7 +704,9 @@ final class Audio {
                 return;
             }
             int duration = duration();
-            int to = Math.max(0, duration >= 0 ? Math.min(ms, duration) : ms);
+            // A live stream has no duration: a seek is an error there, which ends it.
+            if (duration < 0) return;
+            int to = Math.max(0, Math.min(ms, duration));
             try {
                 mp.seekTo(to, MediaPlayer.SEEK_CLOSEST);
                 // A player that ended and is sought is not at its end.
@@ -660,6 +720,7 @@ final class Audio {
             this.volume = volume;
             this.rate = rate;
             this.looped = looped;
+            setPlaying(playing);
             apply();
             applyRate();
         }
@@ -668,7 +729,7 @@ final class Audio {
             if (closed) return;
             closed = true;
             wantsPlay = false;
-            playing = false;
+            setPlaying(false);
             handler.removeCallbacks(ticker);
             releasePlayer();
             abandonFocus();

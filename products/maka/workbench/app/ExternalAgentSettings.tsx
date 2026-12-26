@@ -21,6 +21,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { computed, inputAction, View } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
+import { filterAcpCandidates, resolveConfiguredAcpCandidateId } from './externalAgentCore';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineCallout } from './Feedback';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
@@ -35,6 +36,7 @@ import {
   SettingsInput,
   SettingsProblem,
   SettingsRow,
+  SettingsSearch,
   SettingsSection,
   SettingsSwitch,
   SettingsTextArea,
@@ -249,6 +251,12 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
     draft().name.trim().length > 0 &&
     draft().executable.trim().length > 0 &&
     (!needsConsent() || draft().acknowledged);
+  const filteredCandidates = () =>
+    filterAcpCandidates(owner.discovery().candidates, owner.discovery().query);
+  const showCandidateSearch = () =>
+    draft().mode === 'add' &&
+    !owner.discovery().loading &&
+    (owner.discovery().candidates.length > 5 || owner.discovery().query.trim().length > 0);
   return (
     <SettingsBody
       footerShown
@@ -265,6 +273,140 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
     >
       <If when={!!draft().error}>
         <InlineCallout tone="danger" message={draft().error!} />
+      </If>
+      <If when={showCandidateSearch()}>
+        <SettingsSearch
+          label={tr('Search ACP agents')}
+          value={owner.discovery().query}
+          change={(value) => owner.setAcpDiscoveryQuery({ ...owner.action(), value })}
+        />
+      </If>
+      <If when={draft().mode === 'add'}>
+        <SettingsSection
+          title={tr('Detected ACP agents')}
+          trailing={
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <SettingsButton
+                label={tr('Refresh')}
+                tone="quiet"
+                disabled={owner.disabled() || owner.discovery().loading}
+                onPress={inputAction(owner.refreshAcpDiscovery, owner.action())}
+              />
+              <SettingsButton
+                label={tr('Verify ACP support')}
+                tone="quiet"
+                disabled={
+                  owner.disabled() ||
+                  owner.discovery().loading ||
+                  owner.discovery().candidates.length === 0
+                }
+                onPress={inputAction(owner.verifyAcpDiscovery, owner.action())}
+              />
+            </View>
+          }
+        >
+          <If when={owner.discovery().loading}>
+            <SettingsRow
+              label={
+                owner.discovery().verifying
+                  ? tr('Verifying local ACP agents…')
+                  : tr('Checking local ACP agents…')
+              }
+              tone="muted"
+            />
+          </If>
+          <If when={!owner.discovery().loading && !!owner.discovery().error}>
+            <InlineCallout tone="danger" message={owner.discovery().error!} />
+          </If>
+          <If
+            when={
+              !owner.discovery().loading &&
+              !owner.discovery().error &&
+              owner.discovery().candidates.length === 0
+            }
+          >
+            <SettingsRow
+              label={tr('No local ACP agents detected. Enter the command manually.')}
+              tone="muted"
+            />
+          </If>
+          <If
+            when={
+              !owner.discovery().loading &&
+              !owner.discovery().verified &&
+              owner.discovery().candidates.length > 0
+            }
+          >
+            <SettingsRow
+              label={tr(
+                'Verification starts each detected agent locally to complete the ACP handshake.',
+              )}
+              tone="muted"
+            />
+          </If>
+          <If
+            when={
+              !owner.discovery().loading &&
+              !owner.discovery().error &&
+              owner.discovery().candidates.length > 0 &&
+              filteredCandidates().length === 0
+            }
+          >
+            <SettingsRow label={tr('No matches.')} tone="muted" />
+          </If>
+          <Each
+            of={filteredCandidates()}
+            key={(candidate) => `${candidate.executable}\0${candidate.args.join('\0')}`}
+          >
+            {(candidate) => {
+              const configuredId = () =>
+                resolveConfiguredAcpCandidateId(candidate(), owner.runtimes());
+              return (
+                <SettingsRow
+                  label={candidate().name}
+                  description={[candidate().executable, ...candidate().args].join(' ')}
+                  status={configuredId() ? tr('Configured') : undefined}
+                  tone={configuredId() || candidate().configured ? 'muted' : undefined}
+                  trailing={
+                    configuredId() ? (
+                      <SettingsButton
+                        label={tr('Edit')}
+                        accessibilityLabel={tr('Edit {name}', { name: candidate().name })}
+                        tone="quiet"
+                        disabled={owner.disabled()}
+                        onPress={inputAction(owner.openEditAcp, {
+                          ...owner.action(),
+                          runtime: configuredId()!,
+                        })}
+                      />
+                    ) : candidate().configured ? (
+                      <SettingsButton
+                        label={tr('Configured')}
+                        tone="quiet"
+                        disabled
+                        onPress={inputAction(owner.useAcpCandidate, {
+                          ...owner.action(),
+                          candidate: candidate(),
+                        })}
+                      />
+                    ) : (
+                      <SettingsButton
+                        label={tr('Use')}
+                        accessibilityLabel={tr('Use {name}', { name: candidate().name })}
+                        tone="quiet"
+                        disabled={owner.disabled()}
+                        onPress={inputAction(owner.useAcpCandidate, {
+                          ...owner.action(),
+                          candidate: candidate(),
+                        })}
+                      />
+                    )
+                  }
+                />
+              );
+            }}
+          </Each>
+        </SettingsSection>
       </If>
       <SettingsSection title={tr('Agent command')}>
         <SettingsInput

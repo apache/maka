@@ -85,15 +85,25 @@ has queued or running. The jobs that build (all but `CI paths`) are debounced: t
 followed by another within that time cancels the first run before it starts. Each workflow's concurrency group is
 the pull request's number, or the ref for pushes and queue runs (`github.event.pull_request.number || github.ref`):
 a merged pull request's `closed` event carries the base branch as its ref, so a group of the ref alone would cancel
-`main`'s run of the merge commit. Groups cancel in progress (Website's pushes to `main` queue instead: each one
-deploys).
+`main`'s run of the merge commit. Pull requests' and queue runs cancel the ones in progress; `main`'s do not: with
+hours of queue each scheduled run cancelled the last before it saved its cache.
+One job per system does all its workflow has to do there (Linux's and Windows' `check`): lints, unit tests and the tests
+in windows run one after another with the command line `cargo test` linked. Jobs side by side each set up the machine
+and built NSH's crates again, 3 to 7 minutes a job, while the runners they took were what everyone waited for. The steps
+that were jobs of their own run `if: !cancelled()`, so a failing lint does not hide a failing window test. The job takes
+about as long as the longest one (Rust application's `web`). Core, Compat and Windows' gnullvm tests build with
+`CARGO_PROFILE_DEV_OPT_LEVEL=1`, since their tests run longer than they compile; debug assertions and overflow checks
+stay on.
 CI builds with huacnlee/cargo, as developers do: `.github/actions/cargo` installs a pinned release after the toolchain
 and caches the dependencies' builds (`~/.cargo/targets/shared-deps`) with the registry, one cache per job, saved by
-`main` and restored by pull requests. It builds without incremental state or debug info and ignores the toolchain
-file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from outside its
-directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
-self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's
-runners as their fallback (`docs/dev/tooling.md` "Runners").
+`main` and restored by pull requests. GitHub keeps 10 GB of caches for the repository and drops the least recently used
+past that, within hours when they exceed it: only the jobs most pull requests run have one (not GPUI's, Package's or
+Examples'), and `main` starts a new one when a file in its key (`lockfiles`) changes instead of adding to the last. A job
+whose workflow sets a profile lists that workflow there too. It builds without incremental state or debug info and
+ignores the toolchain file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from
+outside its directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
+self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's runners
+as their fallback (`docs/dev/tooling.md` "Runners").
 
 ## Parallel agents
 

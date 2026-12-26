@@ -3,7 +3,7 @@
 import type { TextStyle, ViewStyle } from "nsh";
 import { platform } from "nsh";
 import { colors, finish, focusRing, hovered, terminal, TERMINAL_GAP } from "../theme";
-import { pressSink, pressTransition } from "./press";
+import { pressFade, pressTransition } from "./press";
 
 /** A toggle's size: 24 / 28 / 34 points with a pointer, 32 / 38 / 44 on a touch screen. */
 export type ToggleSize = "small" | "regular" | "large";
@@ -54,13 +54,10 @@ const TOUCH_TARGET = 44;
  * points without the toggle looking bigger: none with a pointer. */
 const slop = (side: number) => (pointer || terminal ? undefined : Math.max(0, (TOUCH_TARGET - side) / 2) || undefined);
 
-/** How far a press sinks a toggle (`activeStyle`): none with reduced motion. */
-const sink = (scale: number): ViewStyle => pressSink(scale).activeStyle;
-
 /** The properties a toggle's states change, eased as a button's press
- * (`pressTransition`): the sink (Design Guides, "Motion"), the on fill
+ * (`pressTransition`): the press's fade (Design Guides, "Motion"), the on fill
  * fading in and out, the hover's. */
-const transition: ViewStyle = pressTransition("background-color, border-color, box-shadow, opacity");
+const transition: ViewStyle = pressTransition("background-color, border-color, box-shadow");
 
 const read = <T,>(v: Live<T> | undefined): T | undefined => (typeof v === "function" ? (v as () => T)() : v);
 
@@ -75,7 +72,7 @@ const dimensions = (o?: ToggleLookOptions) => toggleSizes[read(o?.size) ?? "regu
  * 44 points. Off, a `ghost` is bare and an `outline` sits on a field's
  * edge; on (`pressedStyle`), it takes `finish.on`, a fill that stands off
  * its surface in both appearances, further than the hover's whisper of the
- * text color. Pressed it sinks to 92% (none with reduced motion). Keyboard
+ * text color. Pressed it lightens (`pressFade`). Keyboard
  * focus: `focusRing(1)`. Disabled: 50%, no hover or press. Pair it with
  * `toggleLabel` for a label and `toggleGlyph` for an icon: muted while
  * off, the text's color while on.
@@ -112,7 +109,7 @@ export function toggleLook(o?: ToggleLookOptions) {
       return read(o?.on) || read(o?.disabled) ? undefined : hovered();
     },
     get activeStyle(): ViewStyle | undefined {
-      return read(o?.disabled) ? undefined : sink(0.92);
+      return read(o?.disabled) ? undefined : pressFade;
     },
     get focusVisibleStyle(): ViewStyle {
       return focusRing(1);

@@ -12,13 +12,18 @@
 //!   app exits does nothing when pressed, and the daemon's ids die with the
 //!   process, so a restarted app cannot replace or close those it left
 //!   (`CloseAll` closes those of this run).
+//! - Buttons ([`Notification::action`]) show where the daemon has the
+//!   `actions` capability. A daemon may leave a notification on the screen
+//!   once its button is pressed (dunst does), so NSH closes it.
 //! - The badge is the Unity launcher API's signal
 //!   (`com.canonical.Unity.LauncherEntry`), the one standard docks share
 //!   (Plasma, Ubuntu's and Dash to Dock). No one listening means no badge.
 //!
 //! The daemon's numeric id for a notification comes back in the reply to
 //! showing it, so the calls run one at a time, in order: a `Close` right
-//! after a `Show` waits for the id it needs.
+//! after a `Show` waits for the id it needs. A notification with an icon
+//! joins them once its icon is loaded: the calls behind it do not wait for a
+//! download.
 
 use std::{
     cell::RefCell,
@@ -26,10 +31,13 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use gtk4::{self as gtk, gio, glib, glib::prelude::*, prelude::*};
+use gtk4::{self as gtk, gdk, gio, glib, glib::prelude::*, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    notifications::{Notification, NotificationCommand, NotificationEvent, NotificationPermission},
+    notifications::{
+        Notification, NotificationCommand, NotificationEvent, NotificationPermission,
+        NotificationPress, WaitingIcons,
+    },
 };
 use nsh_engine::EngineControl;
 
@@ -41,6 +49,14 @@ const LAUNCHER_PATH: &str = "/com/canonical/unity/launcherentry/nsh";
 const LAUNCHER_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
 /// Milliseconds a daemon has to answer, which holds up the calls behind it.
 const TIMEOUT: i32 = 5000;
+/// The side in pixels an icon is fitted in: daemons show one at 32 to 64
+/// points and shrink a larger one themselves.
+const ICON_SIDE: u32 = 128;
+/// The service's action for a press of the notification itself.
+const DEFAULT_ACTION: &str = "default";
+/// What the service's action of a button starts with, the button's id after
+/// it, so that one the app calls `default` stays a button.
+const BUTTON: &str = "button:";
 
 /// A call waiting for those before it.
 enum Call {
@@ -51,15 +67,58 @@ enum Call {
     Show {
         control: EngineControl,
         id: u32,
-        notification: Notification,
+        notification: Box<Notification>,
         /// The app's sound, on disk ([`Notification::sound`]).
         sound: Option<String>,
+        /// The app's image, loaded ([`Notification::icon`]).
+        icon: Option<Icon>,
         surface: Weak<Surface>,
     },
     Close(String),
     /// Every notification this process shows, once those before it have
     /// their ids.
     CloseAll,
+}
+
+/// An image as the service's `image-data` takes it: straight RGBA, rows
+/// packed.
+struct Icon {
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+}
+
+impl Icon {
+    fn new(texture: &gdk::Texture) -> Self {
+        let mut downloader = gdk::TextureDownloader::new(texture);
+        downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+        let (bytes, stride) = downloader.download_bytes();
+        let (width, height) = (texture.width(), texture.height());
+        let row = width as usize * 4;
+        let mut pixels = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            pixels.extend_from_slice(&bytes[y * stride..y * stride + row]);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// `(iiibiiay)`: width, height, row stride, alpha, bits per sample,
+    /// channels, pixels.
+    fn hint(&self) -> glib::Variant {
+        glib::Variant::tuple_from_iter([
+            self.width.to_variant(),
+            self.height.to_variant(),
+            (self.width * 4).to_variant(),
+            true.to_variant(),
+            8i32.to_variant(),
+            4i32.to_variant(),
+            glib::Variant::array_from_fixed_array(&self.pixels),
+        ])
+    }
 }
 
 /// A notification the daemon shows.
@@ -69,23 +128,33 @@ struct Shown {
     surface: Weak<Surface>,
 }
 
+/// What the daemon can do, of what NSH asks for.
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    /// It reads markup in a body.
+    markup: bool,
+    /// It shows buttons.
+    actions: bool,
+}
+
 #[derive(Default)]
 struct State {
     app_id: String,
     app_name: String,
     bus: Option<gio::DBusConnection>,
     subscription: Option<gio::SignalSubscription>,
-    /// Whether the daemon reads markup in a body, once asked.
-    markup: Option<bool>,
+    /// What the daemon can do, once asked.
+    capabilities: Option<Capabilities>,
     calls: VecDeque<Call>,
     calling: bool,
+    waiting: WaitingIcons,
     shown: HashMap<String, Shown>,
     /// The activation token of the last action, sent just before it.
     token: Option<(u32, String)>,
     /// The engine that listens to presses, once the app does.
     listener: Option<EngineControl>,
     /// Presses before the app listens.
-    presses: Vec<String>,
+    presses: Vec<NotificationPress>,
 }
 
 thread_local! {
@@ -135,19 +204,67 @@ pub(crate) fn command(
             control: control.clone(),
             id: *id,
         },
-        NotificationCommand::Show { id, notification } => Call::Show {
-            control: control.clone(),
-            id: *id,
-            notification: notification.clone(),
-            sound: sound_file(notification, base),
-            surface: Rc::downgrade(surface),
-        },
-        NotificationCommand::Close(id) => Call::Close(id.clone()),
-        NotificationCommand::CloseAll => Call::CloseAll,
+        NotificationCommand::Show { id, notification } => {
+            let call = Call::Show {
+                control: control.clone(),
+                id: *id,
+                notification: Box::new(notification.clone()),
+                sound: sound_file(notification, base),
+                icon: None,
+                surface: Rc::downgrade(surface),
+            };
+            if notification.icon.is_some() {
+                show_with_icon(surface, notification, call);
+                return;
+            }
+            STATE.with(|s| s.borrow_mut().waiting.forget(&notification.id));
+            call
+        }
+        NotificationCommand::Close(id) => {
+            STATE.with(|s| s.borrow_mut().waiting.forget(id));
+            Call::Close(id.clone())
+        }
+        NotificationCommand::CloseAll => {
+            STATE.with(|s| s.borrow_mut().waiting.clear());
+            Call::CloseAll
+        }
         _ => return,
     };
+    enqueue(call);
+}
+
+/// Runs `call` after those before it.
+fn enqueue(call: Call) {
     STATE.with(|s| s.borrow_mut().calls.push_back(call));
     next();
+}
+
+/// Enqueues `call`, which shows `notification`, once its icon is loaded, and
+/// without it when it does not load. One the app has shown again or closed
+/// meanwhile is not shown: it counts as shown and replaced.
+fn show_with_icon(surface: &Surface, notification: &Notification, mut call: Call) {
+    let Some(source) = &notification.icon else {
+        return;
+    };
+    let (name, uri) = (notification.id.clone(), source.uri.clone());
+    let load = STATE.with(|s| s.borrow_mut().waiting.wait(&name));
+    crate::image::load_icon(surface, source, ICON_SIDE, move |result| {
+        let Call::Show {
+            control, id, icon, ..
+        } = &mut call
+        else {
+            return;
+        };
+        if !STATE.with(|s| s.borrow_mut().waiting.take(&name, load)) {
+            answer_shown(control, *id, true);
+            return;
+        }
+        match result {
+            Ok((texture, _)) => *icon = Some(Icon::new(&texture)),
+            Err(e) => log::warn!("notifications: the icon {uri} did not load: {e}"),
+        }
+        enqueue(call);
+    });
 }
 
 /// Runs the next call, unless one is running.
@@ -212,9 +329,9 @@ fn on_signal(member: &str, args: &glib::Variant) {
         }
         "ActionInvoked" => {
             if let Some((number, action)) = args.get::<(u32, String)>()
-                && action == "default"
+                && let Some(button) = button(&action)
             {
-                invoked(number);
+                invoked(number, button);
             }
         }
         "NotificationClosed" => {
@@ -226,9 +343,18 @@ fn on_signal(member: &str, args: &glib::Variant) {
     }
 }
 
-/// The user pressed notification `number`, which may be another app's: the
-/// signals are broadcast.
-fn invoked(number: u32) {
+/// The button the service's `action` is the press of: its id, or `None` for
+/// the notification itself. `None` for an action that is not NSH's.
+fn button(action: &str) -> Option<Option<String>> {
+    if action == DEFAULT_ACTION {
+        return Some(None);
+    }
+    Some(Some(action.strip_prefix(BUTTON)?.to_owned()))
+}
+
+/// The user pressed notification `number`, or its button called `button`. It
+/// may be another app's: the signals are broadcast.
+fn invoked(number: u32, button: Option<String>) {
     let (found, token) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let token = s.token.take().filter(|(n, _)| *n == number).map(|(_, t)| t);
@@ -253,24 +379,23 @@ fn invoked(number: u32) {
             crate::window::reopen(&surface);
         } else if let Some(window) = surface.root.root().and_downcast::<gtk::Window>() {
             // An embedding host's window holds the view.
-            if let Some(token) = token {
-                window.set_startup_id(&token);
-            }
-            window.present();
+            crate::window::present_with(&window, token);
         }
     }
-    pressed(id);
+    if button.is_some() {
+        STATE.with(|s| s.borrow_mut().calls.push_back(Call::Close(id.clone())));
+        next();
+    }
+    pressed(NotificationPress::new(id, button));
 }
 
 /// Reports a press to the app, or keeps it until the app listens.
-fn pressed(id: String) {
+fn pressed(press: NotificationPress) {
     match STATE.with(|s| s.borrow().listener.clone()) {
-        Some(control) => control.dispatch_event(
-            ROOT_ID,
-            EventKind::Notification,
-            EventPayload::Map(vec![(NotificationEvent::PRESSED, PayloadValue::Str(id))]),
-        ),
-        None => STATE.with(|s| s.borrow_mut().presses.push(id)),
+        Some(control) => {
+            control.dispatch_event(ROOT_ID, EventKind::Notification, press.into_payload())
+        }
+        None => STATE.with(|s| s.borrow_mut().presses.push(press)),
     }
 }
 
@@ -292,14 +417,15 @@ fn run(bus: Option<gio::DBusConnection>, call: Call) {
             id,
             notification,
             sound,
+            icon,
             surface,
         } => {
             let Some(bus) = bus else {
                 answer_shown(&control, id, false);
                 return finished();
             };
-            with_markup(&bus.clone(), move |markup| {
-                show(&bus, control, id, &notification, sound, surface, markup);
+            with_capabilities(&bus.clone(), move |can| {
+                show(&bus, control, id, &notification, sound, icon, surface, can);
             });
         }
         Call::Close(id) => {
@@ -330,28 +456,41 @@ fn run(bus: Option<gio::DBusConnection>, call: Call) {
     }
 }
 
-/// Calls `f` with whether the daemon reads markup in a body.
-fn with_markup(bus: &gio::DBusConnection, f: impl FnOnce(bool) + 'static) {
-    if let Some(markup) = STATE.with(|s| s.borrow().markup) {
-        f(markup);
+/// Calls `f` with what the daemon can do.
+fn with_capabilities(bus: &gio::DBusConnection, f: impl FnOnce(Capabilities) + 'static) {
+    if let Some(capabilities) = STATE.with(|s| s.borrow().capabilities) {
+        f(capabilities);
         return;
     }
     call_daemon(bus, "GetCapabilities", None, move |reply| {
-        let capabilities = reply.ok().and_then(|r| r.get::<(Vec<String>,)>());
-        let markup = capabilities.is_some_and(|(c,)| c.iter().any(|c| c == "body-markup"));
-        STATE.with(|s| s.borrow_mut().markup = Some(markup));
-        f(markup);
+        let names = reply.ok().and_then(|r| r.get::<(Vec<String>,)>());
+        let has = |name| {
+            names
+                .as_ref()
+                .is_some_and(|(n,)| n.iter().any(|n| n == name))
+        };
+        let capabilities = Capabilities {
+            markup: has("body-markup"),
+            actions: has("actions"),
+        };
+        // A daemon that did not answer may not be up yet: ask again next time.
+        if names.is_some() {
+            STATE.with(|s| s.borrow_mut().capabilities = Some(capabilities));
+        }
+        f(capabilities);
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show(
     bus: &gio::DBusConnection,
     control: EngineControl,
     id: u32,
     notification: &Notification,
     sound: Option<String>,
+    icon: Option<Icon>,
     surface: Weak<Surface>,
-    markup: bool,
+    can: Capabilities,
 ) {
     let (args, name) = STATE.with(|s| {
         let s = s.borrow();
@@ -363,7 +502,8 @@ fn show(
                 replaces,
                 notification,
                 sound.as_deref(),
-                markup,
+                icon.as_ref(),
+                can,
             ),
             notification.id.clone(),
         )
@@ -393,11 +533,12 @@ fn notify_args(
     replaces: u32,
     notification: &Notification,
     sound: Option<&str>,
-    markup: bool,
+    icon: Option<&Icon>,
+    can: Capabilities,
 ) -> glib::Variant {
     // A daemon that reads markup would read the app's text as markup, where
     // `<` and `&` go wrong and tags can load images.
-    let body = if markup {
+    let body = if can.markup {
         glib::markup_escape_text(&notification.body).to_string()
     } else {
         notification.body.clone()
@@ -409,8 +550,16 @@ fn notify_args(
     } else if let Some(sound) = sound {
         hints.insert("sound-file", sound.to_variant());
     }
-    // "default" is the press on the notification itself, so it has no label.
-    let actions = vec!["default", ""];
+    if let Some(icon) = icon {
+        hints.insert("image-data", icon.hint());
+    }
+    // Each action and its label; the notification itself has none.
+    let mut actions = vec![DEFAULT_ACTION.to_owned(), String::new()];
+    if can.actions {
+        for action in &notification.actions {
+            actions.extend([format!("{BUTTON}{}", action.id), action.label.clone()]);
+        }
+    }
     let expire = -1i32;
     (
         app_name,
@@ -506,10 +655,27 @@ fn answer_shown(control: &EngineControl, id: u32, shown: bool) {
 mod tests {
     use super::*;
 
+    const NONE: Capabilities = Capabilities {
+        markup: false,
+        actions: false,
+    };
+    const MARKUP: Capabilities = Capabilities {
+        markup: true,
+        ..NONE
+    };
+
     #[test]
     fn notify_has_the_signature_of_the_service() {
         let notification = Notification::new("a", "Title", "x < y & z");
-        let args = notify_args("com.example.app", "App", 7, &notification, None, true);
+        let args = notify_args(
+            "com.example.app",
+            "App",
+            7,
+            &notification,
+            None,
+            None,
+            MARKUP,
+        );
         assert_eq!(args.type_().as_str(), "(susssasa{sv}i)");
         assert_eq!(args.child_value(1).get::<u32>(), Some(7));
         assert_eq!(
@@ -532,9 +698,43 @@ mod tests {
     }
 
     #[test]
+    fn buttons_go_to_a_daemon_that_shows_them() {
+        let notification = Notification::new("a", "T", "")
+            .action("reply", "Reply")
+            .action("default", "Later");
+        let actions = |can| {
+            notify_args("id", "App", 0, &notification, None, None, can)
+                .child_value(5)
+                .get::<Vec<String>>()
+                .expect("actions")
+        };
+        assert_eq!(actions(NONE), ["default", ""]);
+        let can = Capabilities {
+            actions: true,
+            ..NONE
+        };
+        let sent = actions(can);
+        assert_eq!(
+            sent,
+            [
+                "default",
+                "",
+                "button:reply",
+                "Reply",
+                "button:default",
+                "Later"
+            ]
+        );
+        assert_eq!(button(&sent[0]), Some(None));
+        assert_eq!(button(&sent[2]), Some(Some("reply".into())));
+        assert_eq!(button(&sent[4]), Some(Some("default".into())));
+        assert_eq!(button("reply"), None, "another app's");
+    }
+
+    #[test]
     fn a_silent_notification_asks_the_daemon_for_no_sound() {
         let notification = Notification::new("a", "T", "").silent(true);
-        let args = notify_args("id", "App", 0, &notification, None, false);
+        let args = notify_args("id", "App", 0, &notification, None, None, NONE);
         let hints = args
             .child_value(6)
             .get::<HashMap<String, glib::Variant>>()
@@ -545,10 +745,18 @@ mod tests {
     #[test]
     fn the_app_s_sound_goes_to_the_daemon_unless_silent() {
         let hints = |notification: &Notification| {
-            notify_args("id", "App", 0, notification, Some("/app/ding.wav"), false)
-                .child_value(6)
-                .get::<HashMap<String, glib::Variant>>()
-                .expect("hints")
+            notify_args(
+                "id",
+                "App",
+                0,
+                notification,
+                Some("/app/ding.wav"),
+                None,
+                NONE,
+            )
+            .child_value(6)
+            .get::<HashMap<String, glib::Variant>>()
+            .expect("hints")
         };
         let loud = hints(&Notification::new("a", "T", "").sound("ding.wav"));
         assert_eq!(
@@ -561,6 +769,32 @@ mod tests {
                 .silent(true),
         );
         assert!(!quiet.contains_key("sound-file"));
+    }
+
+    #[test]
+    fn an_icon_goes_to_the_daemon_as_its_pixels() {
+        let notification = Notification::new("a", "T", "").icon("asset:/ada.png");
+        let icon = Icon {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 0, 0, 255, 128],
+        };
+        let hints = |icon| {
+            notify_args("id", "App", 0, &notification, None, icon, NONE)
+                .child_value(6)
+                .get::<HashMap<String, glib::Variant>>()
+                .expect("hints")
+        };
+        let image = &hints(Some(&icon))["image-data"];
+        assert_eq!(image.type_().as_str(), "(iiibiiay)");
+        assert_eq!(
+            image.get::<(i32, i32, i32, bool, i32, i32, Vec<u8>)>(),
+            Some((2, 1, 8, true, 8, 4, icon.pixels.clone()))
+        );
+        assert!(
+            !hints(None).contains_key("image-data"),
+            "one that did not load leaves the text"
+        );
     }
 
     #[test]
@@ -584,14 +818,14 @@ mod tests {
     #[test]
     fn a_body_is_escaped_only_for_a_daemon_that_reads_markup() {
         let notification = Notification::new("a", "T", "x < y & <img src=\"u\">");
-        let body = |markup| {
-            notify_args("id", "App", 0, &notification, None, markup)
+        let body = |can| {
+            notify_args("id", "App", 0, &notification, None, None, can)
                 .child_value(4)
                 .get::<String>()
                 .expect("body")
         };
-        assert_eq!(body(true), "x &lt; y &amp; &lt;img src=&quot;u&quot;&gt;");
-        assert_eq!(body(false), "x < y & <img src=\"u\">");
+        assert_eq!(body(MARKUP), "x &lt; y &amp; &lt;img src=&quot;u&quot;&gt;");
+        assert_eq!(body(NONE), "x < y & <img src=\"u\">");
     }
 
     #[test]
@@ -631,7 +865,7 @@ mod tests {
                 );
                 s.token = Some((42, "token-42".into()));
             });
-            invoked(42);
+            invoked(42, None);
             assert!(!host.is_visible(), "the hidden host window stays hidden");
             assert_eq!(
                 crate::window::take_activation_token(std::time::Instant::now()).as_deref(),

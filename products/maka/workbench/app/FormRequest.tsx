@@ -18,7 +18,7 @@
  */
 
 import { Text, View } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { FormField } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { FormDraft, FormRequest as Request } from './interaction-form';
 import { ChoiceIndicator } from './ChoiceIndicator';

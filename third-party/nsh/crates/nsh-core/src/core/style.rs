@@ -144,6 +144,7 @@ impl<M: TextEngine> Core<M> {
         let rtl = self.resolved_rtl(key);
         let mut pending = pending;
         let sticky = prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
+        self.prepare_borders(&mut layout, &view);
         // An input always clips: it scrolls its own text, so text taller than
         // its box (a fixed height, a `maxHeight`) stays in it and must not
         // grow the content size of a scroll view around it.
@@ -358,6 +359,9 @@ impl<M: TextEngine> Core<M> {
         // Clipping decides whether a nowrap line takes its ellipsis.
         let clip_changed = overflow_clip_changed && !node.inline && node.kind == Kind::Text;
         let text_same = text.same(&node.text_style);
+        let font_size_changed = !text_same
+            && (node.text_style.font_size != text.get().font_size
+                || node.text_style.font_size_em != text.get().font_size_em);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
         let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
@@ -509,6 +513,9 @@ impl<M: TextEngine> Core<M> {
                 _ => {}
             }
         }
+        if font_size_changed {
+            self.font_sized_changed(key);
+        }
         // A canvas painting with its view's style (`currentColor` too) sees
         // the change, and the nodes inside take what it passes on now.
         if paint_changed || text_changed {
@@ -600,6 +607,100 @@ impl<M: TextEngine> Core<M> {
         }
         pending.clear();
         self.fitted_pending = pending;
+    }
+
+    fn enclosing_text_font_multiplier(&self, key: Key) -> f32 {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.kind == Kind::Text && !node.inline {
+                return node.rare().paragraph.font_multiplier(self.font_scale);
+            }
+            k = node.parent;
+        }
+        self.font_scale
+    }
+
+    fn canvas_natural_size(
+        &self,
+        key: Key,
+        drawing: &crate::canvas::Drawing,
+    ) -> Option<Size<Points>> {
+        let fit = drawing.fit()?;
+        let Some(base) = self.nodes[key as usize].rare().canvas_font_size else {
+            return Some(fit.size);
+        };
+        let multiplier = self.enclosing_text_font_multiplier(key);
+        let raw = self.font_size_at(key) * multiplier / base.0;
+        let scale = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        Some(Size::new(
+            Points(fit.size.width.0 * scale),
+            Points(fit.size.height.0 * scale),
+        ))
+    }
+
+    pub(super) fn sync_canvas_natural_size(
+        &mut self,
+        key: Key,
+        drawing: &crate::canvas::Drawing,
+    ) -> bool {
+        let natural = self.canvas_natural_size(key, drawing);
+        let target = natural.map(|n| LeafContext::Image(Some(n)));
+        let Some(layout) = self.nodes[key as usize].layout else {
+            return false;
+        };
+        let changed = match (self.layout.get_node_context(layout), &target) {
+            (Some(LeafContext::Image(cur)), Some(LeafContext::Image(next))) => cur != next,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.layout.set_node_context(layout, target);
+            self.layout.mark_dirty(layout);
+            self.needs_layout = true;
+            return true;
+        }
+        false
+    }
+
+    /// A moved subtree, a changed font size or a changed text font scale
+    /// can resize every font-sized canvas inside `key`.
+    pub(super) fn font_sized_changed(&mut self, key: Key) {
+        if self.font_sized_readers == 0 || !self.nodes.contains(key as usize) {
+            return;
+        }
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if node.rare().canvas_font_size.is_some() {
+                self.font_sized_pending.push(k);
+            }
+            // Not one released, still listed after a deferred detach.
+            stack.extend(
+                node.children
+                    .iter()
+                    .filter(|&&c| self.nodes.contains(c as usize)),
+            );
+        }
+    }
+
+    pub(super) fn sync_font_sized_canvases(&mut self) {
+        let mut pending = std::mem::take(&mut self.font_sized_pending);
+        pending.sort_unstable();
+        pending.dedup();
+        for &key in &pending {
+            let Some(drawing) = self.nodes.get(key as usize).and_then(|n| {
+                n.rare().canvas_font_size?;
+                n.rare().drawing.clone()
+            }) else {
+                continue;
+            };
+            if self.sync_canvas_natural_size(key, &drawing) {
+                self.mark(key, dirty::CANVAS);
+            }
+        }
+        pending.clear();
+        self.font_sized_pending = pending;
     }
 
     /// The paint properties canvas `key` paints with (its own over those

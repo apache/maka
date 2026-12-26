@@ -1,8 +1,9 @@
 ---
 // The gallery, the site's showcase: `examples/gallery` published with
 // `nsh package --target web` (`cargo xtask web` writes it to
-// `public/play/gallery/`), shown full size in a frame that switches between
-// a desktop and a phone width, and linked to open on its own.
+// `public/play/gallery/`) in a frame that switches between a desktop and a
+// phone width. The page is one screen: a line of controls, and the frame over
+// all that is left.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { BASE, REPO_URL, url, type Lang } from '../lib/site';
@@ -24,7 +25,7 @@ const link = (path: string) => url(zh ? `zh-CN/${path}` : path);
 const t = zh
   ? {
       title: '示例应用',
-      intro: 'NSH 的示例应用 Gallery：用 TSX 编写的完整应用，涵盖列表、导航、表单、手势、动画、画布、文本和图片。这里运行的是用 nsh package --target web 发布的版本，与它在 iOS、Android 和桌面上运行的代码完全相同。',
+      intro: '用 TSX 编写的完整应用，与它在 iOS、Android 和桌面上运行的代码完全相同。',
       view: '宽度',
       desktop: '桌面',
       phone: '手机',
@@ -36,7 +37,7 @@ const t = zh
     }
   : {
       title: 'Gallery',
-      intro: 'The NSH gallery: a whole app written in TSX, with lists, navigation, forms, gestures, animations, canvas, text and images. This is the build nsh package --target web publishes, the same code that runs on iOS, Android and the desktop.',
+      intro: 'A whole app written in TSX, the same code that runs on iOS, Android and the desktop.',
       view: 'Width',
       desktop: 'Desktop',
       phone: 'Phone',
@@ -49,17 +50,17 @@ const t = zh
 ---
 
 <section class="gallery" data-gallery>
-  <header class="gallery__head page-head page-head--compact">
-    <div>
-      <h1>{t.title}</h1>
-      <p>{t.intro}</p>
-    </div>
+  <header class="gallery__head">
+    <h1>{t.title}</h1>
+    <p>{t.intro}</p>
     <div class="gallery__actions">
+      <a class="gallery__link" href={link('docs/web#publish-an-app')}>{t.how}</a>
+      <a class="gallery__link" href={`${REPO_URL}/tree/main/examples/gallery`} target="_blank" rel="noopener noreferrer">{t.source}</a>
       <ToggleGroup variant="segmented" size="sm" aria-label={t.view}>
         <ToggleGroupItem data-width="desktop" on>{t.desktop}</ToggleGroupItem>
         <ToggleGroupItem data-width="phone">{t.phone}</ToggleGroupItem>
       </ToggleGroup>
-      <Button size="sm" href={src} target="_blank" rel="noopener">{t.open}</Button>
+      <Button size="sm" variant="secondary" href={src} target="_blank" rel="noopener">{t.open}</Button>
     </div>
   </header>
 
@@ -68,12 +69,6 @@ const t = zh
       ? <iframe class="gallery__frame" src={src} title={t.frame} allow="clipboard-write" data-frame></iframe>
       : <p class="gallery__pending">{t.pending}</p>}
   </div>
-
-  <p class="gallery__links">
-    <a href={link('docs/web#publish-an-app')}>{t.how}</a>
-    <span aria-hidden="true">·</span>
-    <a href={`${REPO_URL}/tree/main/examples/gallery`} target="_blank" rel="noopener noreferrer">{t.source}</a>
-  </p>
 </section>
 
 <script>
@@ -127,43 +122,69 @@ const t = zh
 </script>
 
 <style is:global>
+  /* One screen under the nav: the frame takes what the line of controls
+     leaves, at least 30rem, below which the page scrolls. */
   .gallery {
-    max-width: 1440px;
-    margin: 0 auto;
-    padding: 2.25rem clamp(1rem, 3vw, 2.5rem) 2.5rem;
+    display: flex;
+    flex-direction: column;
+    height: calc(100dvh - var(--nav-height));
+    min-height: 34rem;
+    padding: 0 1rem 1rem;
   }
   .gallery__head {
+    flex: none;
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 1rem 2rem;
+    align-items: center;
+    gap: 0.75rem;
+    height: 3.25rem;
   }
-  .gallery__head p { margin: 0.35rem 0 0; color: var(--muted-foreground); max-width: 52rem; }
-  .gallery__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; }
+  .gallery__head h1 { margin: 0; font-size: 1rem; font-weight: 600; line-height: 1.4; }
+  .gallery__head p {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    color: var(--muted-foreground);
+    font-size: 0.85rem;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .gallery__actions { flex: none; display: flex; align-items: center; gap: 0.6rem; }
+  .gallery__link { margin-inline-end: 0.6rem; color: var(--muted-foreground); font-size: 0.85rem; white-space: nowrap; }
+  .gallery__link:hover { color: var(--foreground); }
   .gallery__stage {
-    margin-top: 1.25rem;
+    flex: 1;
+    min-height: 0;
     display: flex;
+    align-items: center;
     justify-content: center;
   }
   .gallery__frame {
     display: block;
     width: 100%;
-    height: max(560px, calc(100dvh - 15rem));
+    height: 100%;
     border: 1px solid var(--border);
     border-radius: 14px;
-    background: #000;
-    box-shadow: var(--shadow-panel);
+    background: var(--screen);
     transition: width 220ms ease;
   }
   .gallery__stage[data-mode="phone"] .gallery__frame {
     width: 390px;
     max-width: 100%;
-    height: min(844px, max(560px, calc(100dvh - 15rem)));
+    max-height: 844px;
     border-radius: 28px;
   }
   .gallery__pending { padding: 4rem 1rem; color: var(--muted-foreground); text-align: center; }
-  .gallery__links { margin: 1rem 0 0; display: flex; gap: 0.5rem; justify-content: center; font-size: 0.85rem; color: var(--muted-foreground); }
-  .gallery__links a { color: inherit; }
-  .gallery__links a:hover { color: var(--foreground); }
+  @media (max-width: 1100px) {
+    .gallery__head p { visibility: hidden; }
+  }
+  @media (max-width: 760px) {
+    .gallery__link { display: none; }
+  }
+  /* A phone shows the phone layout as wide as it is: no width to choose. */
+  @media (max-width: 640px) {
+    .gallery { padding: 0 0.5rem 0.5rem; }
+    .gallery__actions [role="radiogroup"] { display: none; }
+    .gallery__stage[data-mode="phone"] .gallery__frame { width: 100%; max-height: none; border-radius: 14px; }
+  }
 </style>

@@ -65,11 +65,8 @@ import {
   groupInstalledVersion,
   hasAvailableUpdate,
 } from './pluginLifecycle';
-import type {
-  CommunityPluginCategory,
-  CommunityPluginRepo,
-  PluginSettingsOwner,
-} from './pluginSettingsState';
+import type { CommunityPluginRepo } from './community';
+import type { CommunityPluginCategory, PluginSettingsOwner } from './pluginSettingsState';
 function SearchPlaceholder() {
   const bar = { height: 9, borderRadius: 5, backgroundColor: C.pressed };
   return (

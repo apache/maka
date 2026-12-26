@@ -1477,12 +1477,11 @@ impl Guest {
         budget: Duration,
     ) {
         let deadline = tokio::time::Instant::now() + budget;
-        if let Some((link, _inflight)) = self.live_link_in_flight(key_file).await {
-            if Self::best_effort_leave_on_link(id, &link.client, deadline).await
-                || Self::link_is_healthy(&link)
-            {
-                return;
-            }
+        if let Some((link, _inflight)) = self.live_link_in_flight(key_file).await
+            && (Self::best_effort_leave_on_link(id, &link.client, deadline).await
+                || Self::link_is_healthy(&link))
+        {
+            return;
         }
         let _dial_guard =
             match tokio::time::timeout_at(deadline, self.lock_exclusive_dial(key_file)).await {

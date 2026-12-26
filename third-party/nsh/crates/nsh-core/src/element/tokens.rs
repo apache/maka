@@ -12,10 +12,15 @@
 //! `tailwind/theme.rs`), TS reads them with `nsh`'s `token()`, and Rust
 //! components with [`super::tokens`].
 
+mod number;
+
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+pub use self::number::{
+    MAX_EXPR_DEPTH, NumberKind, TokenNumber, find_var_open, parse_var_call, resolve_number_vars,
+};
 use super::style::AdaptiveColor;
 use crate::{color::Hsla, style::Color};
 
@@ -36,6 +41,10 @@ pub struct Tokens {
     /// custom properties cascade.
     sources: FxHashMap<Box<str>, ColorSource>,
     numbers: FxHashMap<Box<str>, f32>,
+    /// The numbers written with others (`calc(var(--radius) - 4px)`), as
+    /// written: laid over or under other tokens, they are worked out again
+    /// from the result ([`Tokens::over`]), as colors' sources are.
+    number_sources: FxHashMap<Box<str>, Arc<str>>,
     /// The numbers written without a length unit (`1.4286`, not `20px` or
     /// `1.25rem`): a factor where a length or a factor may go, as a
     /// `text-<step>--line-height` (a multiple of the size, as in CSS).
@@ -135,6 +144,78 @@ impl Resolve<'_> {
         }
         self.truncated |= outer;
         color
+    }
+}
+
+/// Working out the numbers of [`Tokens::number_sources`].
+struct ResolveNumbers<'a> {
+    tokens: &'a Tokens,
+    /// The numbers in a cycle: they keep theirs.
+    cyclic: FxHashSet<Box<str>>,
+    /// What each number is as written, once worked out.
+    memo: FxHashMap<Box<str>, Option<TokenNumber>>,
+    /// The numbers being worked out, which one in a cycle only through a
+    /// fallback meets again: it is none there.
+    busy: FxHashSet<Box<str>>,
+    /// Whether what is being worked out met one in `busy`: then it is not
+    /// kept in `memo`.
+    truncated: bool,
+}
+
+impl ResolveNumbers<'_> {
+    /// What a `var()` met at nesting `depth` names `name` as, as
+    /// [`resolve_number_vars`] takes it: a number as written, else as it
+    /// is now; none for a color or a font; `None` for no token (as a
+    /// number written with others that is none).
+    fn var(&mut self, name: &str, depth: usize) -> Option<Option<TokenNumber>> {
+        let tokens = self.tokens;
+        if tokens.number_sources.contains_key(name)
+            && let Some(n) = self.written(name, depth)
+        {
+            return Some(Some(n));
+        }
+        if let Some(n) = TokenNumber::of(tokens, name) {
+            return Some(Some(n));
+        }
+        let named = tokens.colors.contains_key(name) || tokens.fonts.contains_key(name);
+        named.then_some(None)
+    }
+
+    /// The number the source of `name` is as written, read at nesting
+    /// `depth`.
+    fn written(&mut self, name: &str, depth: usize) -> Option<TokenNumber> {
+        if self.cyclic.contains(name) {
+            return None;
+        }
+        if let Some(n) = self.memo.get(name) {
+            return *n;
+        }
+        if depth >= MAX_EXPR_DEPTH || !self.busy.insert(name.into()) {
+            self.truncated = true;
+            return None;
+        }
+        let tokens = self.tokens;
+        let value = &tokens.number_sources[name];
+        let outer = std::mem::take(&mut self.truncated);
+        let number =
+            resolve_number_vars(
+                name,
+                value,
+                depth + 1,
+                |var, depth| Ok(self.var(var, depth)),
+            )
+            .ok()
+            .flatten()
+            .map(|n| TokenNumber {
+                value: if n.value == 0.0 { 0.0 } else { n.value },
+                ..n
+            });
+        self.busy.remove(name);
+        if !self.truncated {
+            self.memo.insert(name.into(), number);
+        }
+        self.truncated |= outer;
+        number
     }
 }
 
@@ -245,7 +326,19 @@ impl Tokens {
     /// Sets the number named `name`.
     pub fn set_number(&mut self, name: &str, value: f32) {
         self.unitless.remove(name);
+        self.number_sources.remove(name);
         self.numbers.insert(name.into(), value);
+    }
+
+    /// Keeps how the number named `name` was written when it names others
+    /// (`calc(var(--radius) - 4px)`), after [`Tokens::set_number`] set
+    /// what it is now, if it is one yet (an override naming a number only
+    /// the tokens under it have is not): tokens laid over or under these
+    /// work it out again ([`Tokens::over`]). For the UI sets that read
+    /// theme files.
+    #[doc(hidden)]
+    pub fn set_number_source(&mut self, name: &str, value: &str) {
+        self.number_sources.insert(name.into(), value.into());
     }
 
     /// Marks the number named `name`, after [`Tokens::set_number`] set it,
@@ -294,6 +387,7 @@ impl Tokens {
         self.colors.is_empty()
             && self.sources.is_empty()
             && self.numbers.is_empty()
+            && self.number_sources.is_empty()
             && self.fonts.is_empty()
     }
 
@@ -312,14 +406,16 @@ impl Tokens {
         self.fonts.iter().map(|(k, f)| (&**k, f))
     }
 
-    /// `self` with the tokens of `base` it does not have. The colors of
-    /// either written with others (`var(--primary)`) are worked out again
-    /// from the result, as CSS custom properties cascade: `base`'s
-    /// `ring: var(--primary)` is `self`'s `primary` when `self` sets one,
-    /// and `self`'s `var(--brand)` names `base`'s `brand`. An appearance
-    /// `self` did not write (a `dark`-only override) is `base`'s. One that
-    /// names no color there, or names itself through others, keeps the
-    /// color it had.
+    /// `self` with the tokens of `base` it does not have. The colors and
+    /// numbers of either written with others (`var(--primary)`,
+    /// `calc(var(--radius) - 4px)`) are worked out again from the result,
+    /// as CSS custom properties cascade: `base`'s `ring: var(--primary)` is
+    /// `self`'s `primary` when `self` sets one, `base`'s `radius-sm` follows
+    /// `self`'s `radius`, and `self`'s `var(--brand)` names `base`'s
+    /// `brand`. An appearance `self` did not write (a `dark`-only override)
+    /// is `base`'s. One that names no color or number there, or names
+    /// itself through others, keeps the value it had. A number keeps the
+    /// kind it is worked out to ([`Tokens::is_unitless`]).
     pub fn over(&self, base: &Tokens) -> Tokens {
         let mut out = base.clone();
         if !out.sources.is_empty() {
@@ -343,16 +439,89 @@ impl Tokens {
         out.numbers
             .extend(self.numbers.iter().map(|(k, n)| (k.clone(), *n)));
         for name in self.numbers.keys() {
+            out.number_sources.remove(name);
             if self.unitless.contains(name) {
                 out.unitless.insert(name.clone());
             } else {
                 out.unitless.remove(name);
             }
         }
+        out.number_sources.extend(
+            self.number_sources
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
         out.fonts
             .extend(self.fonts.iter().map(|(k, f)| (k.clone(), f.clone())));
         out.resolve_sources();
+        out.resolve_number_sources();
         out
+    }
+
+    /// Works out each number written with others from the tokens now, as
+    /// [`Tokens::resolve_sources`] does colors: the numbers naming
+    /// themselves through others keep theirs, and what names them reads
+    /// those.
+    fn resolve_number_sources(&mut self) {
+        if self.number_sources.is_empty() {
+            return;
+        }
+        let mut resolve = ResolveNumbers {
+            tokens: self,
+            cyclic: self.cyclic_number_sources(),
+            memo: FxHashMap::default(),
+            busy: FxHashSet::default(),
+            truncated: false,
+        };
+        let numbers: Vec<(Box<str>, TokenNumber)> = self
+            .number_sources
+            .keys()
+            .filter_map(|name| Some((name.clone(), resolve.written(name, 0)?)))
+            .collect();
+        for (name, n) in numbers {
+            self.numbers.insert(name.clone(), n.value);
+            // A kind the parts leave unknown is a length, as read from a
+            // theme file.
+            if n.kind == NumberKind::Unitless {
+                self.unitless.insert(name);
+            } else {
+                self.unitless.remove(&name);
+            }
+        }
+    }
+
+    /// The numbers with a source that names themselves through the
+    /// sources of others.
+    fn cyclic_number_sources(&self) -> FxHashSet<Box<str>> {
+        let named: FxHashMap<&str, Vec<&str>> = self
+            .number_sources
+            .iter()
+            .map(|(name, value)| {
+                let names = number::var_names(value)
+                    .into_iter()
+                    .filter(|var| self.number_sources.contains_key(*var))
+                    .collect();
+                (&**name, names)
+            })
+            .collect();
+        let reaches_itself = |start: &str| {
+            let mut seen = FxHashSet::default();
+            let mut stack = named[start].clone();
+            while let Some(name) = stack.pop() {
+                if name == start {
+                    return true;
+                }
+                if seen.insert(name) {
+                    stack.extend(&named[name]);
+                }
+            }
+            false
+        };
+        named
+            .keys()
+            .filter(|name| reaches_itself(name))
+            .map(|name| (*name).into())
+            .collect()
     }
 
     /// How the color named `name` is written in one appearance, for tokens
@@ -846,5 +1015,152 @@ mod tests {
         let tokens = Tokens::default().over(&odd);
         assert_eq!(tokens.color("a"), Some(rgb(0x111111).into()));
         assert_eq!(tokens.color("b"), Some(rgb(0x222222).into()));
+    }
+
+    /// A number with a source: `value` what it is now, `written` as
+    /// written.
+    fn derived_number(tokens: &mut Tokens, name: &str, value: f32, written: &str) {
+        tokens.set_number(name, value);
+        tokens.set_number_source(name, written);
+    }
+
+    #[test]
+    fn numbers_written_with_others_are_worked_out_again_over_and_under() {
+        let mut base = Tokens::default();
+        base.set_number("radius", 10.0);
+        derived_number(&mut base, "radius-sm", 6.0, "calc(var(--radius) - 4px)");
+        derived_number(&mut base, "button-radius", 6.0, "var(--radius-sm)");
+        derived_number(
+            &mut base,
+            "edge",
+            12.0,
+            "clamp(4px, var(--radius) + 2px, 16px)",
+        );
+        base.set_number("app-gap", 12.0);
+        let mut top = Tokens::default();
+        top.set_number("radius", 6.0);
+        // Names a number only `base` has: none of its own yet.
+        top.set_number_source("card-gap", "calc(var(--app-gap) / 2)");
+        assert!(!top.is_empty());
+
+        let tokens = top.over(&base);
+        assert_eq!(tokens.number("radius-sm"), Some(2.0));
+        assert_eq!(tokens.number("button-radius"), Some(2.0));
+        assert_eq!(tokens.number("edge"), Some(8.0));
+        assert_eq!(tokens.number("card-gap"), Some(6.0));
+        // Laid under others again, they still follow.
+        let mut again = Tokens::default();
+        again.set_number("radius", 20.0);
+        again.set_number("app-gap", 30.0);
+        let tokens = again.over(&tokens);
+        assert_eq!(tokens.number("button-radius"), Some(16.0));
+        assert_eq!(tokens.number("card-gap"), Some(15.0));
+
+        // A plain number wins over a derivation, and stays plain under
+        // others.
+        let mut plain = Tokens::default();
+        plain.set_number("radius-sm", 3.0);
+        let tokens = plain.over(&base);
+        assert_eq!(tokens.number("radius-sm"), Some(3.0));
+        assert_eq!(tokens.number("button-radius"), Some(3.0));
+        assert_eq!(top.over(&tokens).number("radius-sm"), Some(3.0));
+        // `set_number` drops the source.
+        let mut set = base.clone();
+        set.set_number("radius-sm", 1.0);
+        assert_eq!(top.over(&set).number("radius-sm"), Some(1.0));
+    }
+
+    #[test]
+    fn a_number_naming_nothing_keeps_what_it_had() {
+        let mut base = Tokens::default();
+        base.set_color("primary", rgb(0x111111).into());
+        derived_number(&mut base, "lost", 5.0, "calc(var(--gone) + 1px)");
+        derived_number(&mut base, "fallback", 5.0, "var(--gone, 7px)");
+        derived_number(&mut base, "colored", 5.0, "var(--primary, 7px)");
+        derived_number(&mut base, "unread", 5.0, "calc(var(--radius) / 0)");
+        base.set_number("radius", 2.0);
+        let mut top = Tokens::default();
+        top.set_number("radius", 4.0);
+        // Naming nothing anywhere: no number.
+        top.set_number_source("nowhere", "var(--nothing)");
+        // A `var()` naming one of those takes its fallback.
+        top.set_number_source("named", "var(--nowhere, 3px)");
+        let tokens = top.over(&base);
+        assert_eq!(tokens.number("lost"), Some(5.0));
+        assert_eq!(tokens.number("fallback"), Some(7.0));
+        // A color is no number, and has no fallback.
+        assert_eq!(tokens.number("colored"), Some(5.0));
+        assert_eq!(tokens.number("unread"), Some(5.0));
+        assert_eq!(tokens.number("nowhere"), None);
+        assert_eq!(tokens.number("named"), Some(3.0));
+        assert_eq!(tokens.color("primary"), Some(rgb(0x111111).into()));
+    }
+
+    /// A number keeps the kind it is worked out to: a factor of factors
+    /// is one, a length scaled is a length, a host's `set_number` is a
+    /// length.
+    #[test]
+    fn numbers_worked_out_again_have_their_kind() {
+        let mut base = Tokens::default();
+        base.set_number("leading", 1.25);
+        base.mark_unitless("leading");
+        derived_number(
+            &mut base,
+            "line",
+            1.25 / 0.875,
+            "calc(var(--leading) / 0.875)",
+        );
+        base.mark_unitless("line");
+        base.set_number("size", 14.0);
+        derived_number(&mut base, "ratio", 2.0, "calc(var(--size) / 7px)");
+        base.mark_unitless("ratio");
+        derived_number(&mut base, "odd", 15.0, "calc(var(--size) + 1)");
+        derived_number(&mut base, "odd-ratio", 1.0, "calc(var(--odd) / 15px)");
+
+        let mut top = Tokens::default();
+        top.set_number("leading", 1.5);
+        top.mark_unitless("leading");
+        top.set_number("size", 21.0);
+        let tokens = top.over(&base);
+        assert!(tokens.is_unitless("line"));
+        assert_eq!(tokens.number("ratio"), Some(3.0));
+        assert!(tokens.is_unitless("ratio"));
+        // A kind the parts leave unknown is a length, and stays unknown
+        // for what names it, as when read from a theme file.
+        assert_eq!(tokens.number("odd"), Some(22.0));
+        assert!(!tokens.is_unitless("odd"));
+        assert!(!tokens.is_unitless("odd-ratio"));
+
+        let mut length = Tokens::default();
+        length.set_number("leading", 2.0);
+        let tokens = length.over(&base);
+        assert_eq!(tokens.number("line"), Some(2.0 / 0.875));
+        assert!(!tokens.is_unitless("line"));
+    }
+
+    /// Numbers naming each other across layers keep the numbers they had,
+    /// whichever the walk meets first, and what names them reads those.
+    #[test]
+    fn numbers_naming_each_other_across_layers_keep_theirs() {
+        let mut base = Tokens::default();
+        base.set_number("radius", 10.0);
+        derived_number(&mut base, "radius-sm", 6.0, "calc(var(--radius) - 4px)");
+        derived_number(&mut base, "button-radius", 6.0, "var(--radius-sm)");
+        let mut top = Tokens::default();
+        top.set_number_source("radius", "calc(var(--radius-sm) + 4px)");
+        top.set_number_source("focus", "calc(var(--radius) * 2)");
+        let tokens = top.over(&base);
+        assert_eq!(tokens.cyclic_number_sources().len(), 2);
+        assert_eq!(tokens.number("radius"), Some(10.0));
+        assert_eq!(tokens.number("radius-sm"), Some(6.0));
+        assert_eq!(tokens.number("button-radius"), Some(6.0));
+        assert_eq!(tokens.number("focus"), Some(20.0));
+        // A cycle only through a fallback is no cycle; meeting itself
+        // there, it is none and keeps what it had.
+        let mut loose = Tokens::default();
+        derived_number(&mut loose, "a", 1.0, "var(--missing, var(--a))");
+        let tokens = Tokens::default().over(&loose);
+        assert!(tokens.cyclic_number_sources().is_empty());
+        assert_eq!(tokens.number("a"), Some(1.0));
     }
 }

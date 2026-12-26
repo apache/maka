@@ -603,16 +603,7 @@ fn log_line(s: &PerfSnapshot, phases: &[Stat; 3]) -> String {
         s.process
             .memory
             .map_or_else(|| "-".to_owned(), |m| format!("{:.1} MB", m as f64 / 1e6)),
-        s.memory.map_or_else(
-            || "heap - objects - nodes - ids -".to_owned(),
-            |m| format!(
-                "heap {:.1} MB objects {} nodes {} ids {}",
-                m.js_heap as f64 / 1e6,
-                m.js_objects,
-                m.nodes,
-                m.node_ids
-            ),
-        ),
+        nsh_engine::perf::memory_fields(s.memory.as_ref()),
         s.gc.count,
         ms(s.gc.longest),
         s.gc.auto,

@@ -539,6 +539,10 @@ fn reload(ui: &Rc<RefCell<DevUi>>) {
 }
 
 /// Places the overlays for a root of `size` (points).
+///
+/// The error panel stays below the update prompt and status pill so a
+/// rebuild or disconnect stays visible over an error and the reload pill
+/// stays clickable.
 fn place(ui: &DevUi, size: (f32, f32)) {
     let host = host_view(ui);
     let size = if host == ui.root {
@@ -546,25 +550,22 @@ fn place(ui: &DevUi, size: (f32, f32)) {
     } else {
         view_size(&host)
     };
-    if let Some(status) = &ui.status {
-        let r = status.layout(size.0);
-        host.set_native(
-            &(status.clone() as Rc<dyn Hosted>),
-            rect(r.0, r.1, r.2, r.3),
-        );
+    if let Some(error) = &ui.error {
+        let item = error.clone() as Rc<dyn Hosted>;
+        host.set_native(&item, rect(0.0, 0.0, size.0, size.1));
+        host.raise_native(&item);
     }
     if let Some(prompt) = &ui.prompt {
         let r = prompt.layout(size.0);
-        host.set_native(
-            &(prompt.clone() as Rc<dyn Hosted>),
-            rect(r.0, r.1, r.2, r.3),
-        );
+        let item = prompt.clone() as Rc<dyn Hosted>;
+        host.set_native(&item, rect(r.0, r.1, r.2, r.3));
+        host.raise_native(&item);
     }
-    if let Some(error) = &ui.error {
-        host.set_native(
-            &(error.clone() as Rc<dyn Hosted>),
-            rect(0.0, 0.0, size.0, size.1),
-        );
+    if let Some(status) = &ui.status {
+        let r = status.layout(size.0);
+        let item = status.clone() as Rc<dyn Hosted>;
+        host.set_native(&item, rect(r.0, r.1, r.2, r.3));
+        host.raise_native(&item);
     }
 }
 
@@ -785,6 +786,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
         message: clean_message(message).into_owned(),
         prose,
         copied: Cell::new(false),
+        pressed: Cell::new(ErrorPress::None),
         layout: RefCell::new(None),
     }));
     let size = root_size(&state);
@@ -845,9 +847,9 @@ const ERROR_TOP: f32 = 20.0;
 const ERROR_BOTTOM: f32 = 24.0;
 const ERROR_SIDE: f32 = 16.0;
 const ERROR_GAP: f32 = 12.0;
-/// The Copy button's size and its distance from the top and the right.
+/// The Copy button's size and its gap after the title (points).
 const COPY_SIZE: (f32, f32) = (76.0, 28.0);
-const COPY_MARGIN: (f32, f32) = (14.0, 24.0);
+const COPY_GAP: f32 = 12.0;
 /// Longest message shown (UTF-16 units are counted by DirectWrite; this
 /// caps the characters handed to it): a runaway log stays cheap.
 const MAX_MESSAGE_CHARS: usize = 20_000;
@@ -1002,6 +1004,10 @@ impl Hosted for StatusLine {
 
     fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
         false
+    }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
     }
 }
 
@@ -1217,13 +1223,28 @@ impl Hosted for ReloadPrompt {
     fn placed(&self, rect: Option<RECT>) {
         self.placed.set(rect);
     }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
+    }
+}
+
+/// Where a pointer press on [`ErrorOverlay`] started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorPress {
+    None,
+    Copy,
+    Dismiss,
 }
 
 /// The error overlay's layouts for one size.
 struct ErrorLayout {
     size: (f32, f32),
     title: Option<IDWriteTextLayout>,
-    title_height: f32,
+    /// Tall enough for both the title and the Copy button beside it
+    /// (measured down from [`ERROR_TOP`]).
+    header_height: f32,
+    copy_rect: (f32, f32, f32, f32),
     message: Option<IDWriteTextLayout>,
     hint: Option<IDWriteTextLayout>,
     hint_height: f32,
@@ -1231,14 +1252,30 @@ struct ErrorLayout {
     copy: [Option<IDWriteTextLayout>; 2],
 }
 
-/// The Copy button's frame (x, y, width, height) in an overlay of `size`.
-fn copy_rect(size: (f32, f32)) -> (f32, f32, f32, f32) {
-    (
-        size.0 - COPY_MARGIN.1 - COPY_SIZE.0,
-        COPY_MARGIN.0,
-        COPY_SIZE.0,
-        COPY_SIZE.1,
-    )
+/// The Copy button's frame (x, y, width, height) in an overlay of `size`,
+/// beside a title `title_width` points wide whose first line is
+/// `first_line_height` points tall. Keeps clear of the window's top-right
+/// corner, where a custom title bar puts its caption buttons.
+fn copy_rect(size: (f32, f32), title_width: f32, first_line_height: f32) -> (f32, f32, f32, f32) {
+    let max_x = (size.0 - ERROR_SIDE - COPY_SIZE.0).max(0.0);
+    let min_x = ERROR_SIDE.min(max_x);
+    let desired_x = if title_width > 0.0 {
+        ERROR_SIDE + title_width + COPY_GAP
+    } else {
+        ERROR_SIDE
+    };
+    let x = desired_x.clamp(min_x, max_x);
+    let max_y = (size.1 - COPY_SIZE.1).max(0.0);
+    let y = (ERROR_TOP + (first_line_height - COPY_SIZE.1) / 2.0).clamp(0.0, max_y);
+    (x, y, COPY_SIZE.0, COPY_SIZE.1)
+}
+
+fn point_in_rect((x, y, w, h): (f32, f32, f32, f32), px: f32, py: f32) -> bool {
+    (x..=x + w).contains(&px) && (y..=y + h).contains(&py)
+}
+
+fn point_in_size((w, h): (f32, f32), px: f32, py: f32) -> bool {
+    px >= 0.0 && py >= 0.0 && px < w && py < h
 }
 
 /// A panel over the whole app with an error's title and message; a click
@@ -1254,27 +1291,43 @@ struct ErrorOverlay {
     prose: bool,
     /// Whether the Copy button was clicked (it says "Copied" then).
     copied: Cell<bool>,
+    /// Where the active pointer press began.
+    pressed: Cell<ErrorPress>,
     layout: RefCell<Option<ErrorLayout>>,
 }
 
 impl ErrorOverlay {
     fn lay_out(&self, size: (f32, f32)) -> ErrorLayout {
         let width = (size.0 - 2.0 * ERROR_SIDE).max(1.0);
-        // Clear of the Copy button.
-        let title_width = (copy_rect(size).0 - ERROR_SIDE - ERROR_GAP).max(1.0);
+        // Leave room for the Copy button beside the title.
+        let title_max_width = (width - COPY_GAP - COPY_SIZE.0).max(1.0);
         let title = text_format("Segoe UI", 16.0, DWRITE_FONT_WEIGHT_BOLD)
-            .and_then(|f| layout(&self.title, &f, title_width, size.1));
+            .and_then(|f| layout(&self.title, &f, title_max_width, size.1));
         let copy = ["Copy", "Copied"].map(|label| {
             text_format("Segoe UI", 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)
                 .and_then(|f| layout(label, &f, COPY_SIZE.0, COPY_SIZE.1))
         });
-        let title_height = title.as_ref().map_or(0.0, |l| measure(l).1);
+        let (title_width, title_height, first_line_height) = match &title {
+            Some(l) => {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                // SAFETY: a valid out pointer.
+                let (w, h) = match unsafe { l.GetMetrics(&mut m) } {
+                    Ok(()) => (m.width, m.height),
+                    Err(_) => (0.0, 0.0),
+                };
+                let first = line_metrics(l).first().map_or(h, |line| line.height);
+                (w, h, first)
+            }
+            None => (0.0, 0.0, 0.0),
+        };
+        let copy_rect = copy_rect(size, title_width, first_line_height);
+        let header_height = title_height.max(copy_rect.1 + copy_rect.3 - ERROR_TOP);
         let hint = text_format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL)
             .and_then(|f| layout("Click to dismiss · Ctrl+R to reload", &f, width, size.1));
         let hint_height = hint.as_ref().map_or(0.0, |l| measure(l).1);
         let room = (size.1
             - ERROR_TOP
-            - title_height
+            - header_height
             - ERROR_GAP
             - ERROR_GAP
             - hint_height
@@ -1321,7 +1374,8 @@ impl ErrorOverlay {
         ErrorLayout {
             size,
             title,
-            title_height,
+            header_height,
+            copy_rect,
             message,
             hint,
             hint_height,
@@ -1344,7 +1398,7 @@ impl Hosted for ErrorOverlay {
                 cx.solid(ERROR_BACKGROUND),
             )
         };
-        let (bx, by, bw, bh) = copy_rect(size);
+        let (bx, by, bw, bh) = l.copy_rect;
         let button = D2D1_ROUNDED_RECT {
             rect: rect_f(bx, by, bw, bh),
             radiusX: 6.0,
@@ -1363,7 +1417,7 @@ impl Hosted for ErrorOverlay {
         if let Some(title) = &l.title {
             draw_layout(cx, title, ERROR_SIDE, y, ERROR_TITLE);
         }
-        y += l.title_height + ERROR_GAP;
+        y += l.header_height + ERROR_GAP;
         let bottom = size.1 - ERROR_BOTTOM - l.hint_height - ERROR_GAP;
         if let Some(message) = &l.message {
             cx.push_clip_rect(
@@ -1387,45 +1441,77 @@ impl Hosted for ErrorOverlay {
     }
 
     fn pointer(&self, event: &ItemPointer) -> bool {
-        if event.kind == PointerKind::Up {
-            // Not while input still walks the root's items.
-            let key = self.key;
-            // Pointer handlers run on the surface's UI thread.
-            let ui = crate::window::UiThread::current();
-            let size = self.layout.borrow().as_ref().map(|l| l.size);
-            if let Some(size) = size {
-                let (x, y, w, h) = copy_rect(size);
-                if (x..=x + w).contains(&event.x) && (y..=y + h).contains(&event.y) {
-                    let error = format!("{}\n\n{}", self.title, self.message);
-                    let owner = self
-                        .surface
-                        .upgrade()
-                        .map_or_else(Default::default, |surface| surface.hwnd());
-                    if !crate::system::set_clipboard_text(owner, &error) {
-                        log::debug!("windows: cannot set the clipboard");
+        match event.kind {
+            PointerKind::Down => {
+                let target = self.layout.borrow().as_ref().map_or(ErrorPress::None, |l| {
+                    if !point_in_size(l.size, event.x, event.y) {
+                        ErrorPress::None
+                    } else if point_in_rect(l.copy_rect, event.x, event.y) {
+                        ErrorPress::Copy
+                    } else {
+                        ErrorPress::Dismiss
                     }
-                    self.copied.set(true);
-                    // Drawn again with its new label.
-                    ui.invoke(move || {
-                        if let Some(ui) = session(key) {
-                            let ui = ui.borrow();
-                            place(&ui, root_size(&ui));
+                });
+                self.pressed.set(target);
+            }
+            PointerKind::Move => {}
+            PointerKind::Cancel | PointerKind::Leave => {
+                self.pressed.set(ErrorPress::None);
+            }
+            PointerKind::Up => {
+                let pressed = self.pressed.replace(ErrorPress::None);
+                let action = self.layout.borrow().as_ref().map_or(ErrorPress::None, |l| {
+                    let in_copy = point_in_rect(l.copy_rect, event.x, event.y);
+                    match pressed {
+                        ErrorPress::Copy if in_copy => ErrorPress::Copy,
+                        ErrorPress::Dismiss
+                            if point_in_size(l.size, event.x, event.y) && !in_copy =>
+                        {
+                            ErrorPress::Dismiss
                         }
-                    });
-                    return true;
+                        _ => ErrorPress::None,
+                    }
+                });
+                match action {
+                    ErrorPress::Copy => {
+                        let error = format!("{}\n\n{}", self.title, self.message);
+                        if let Some(surface) = self.surface.upgrade()
+                            && !crate::system::set_clipboard_text(surface.hwnd(), &error)
+                        {
+                            log::debug!("windows: cannot set the clipboard");
+                        }
+                        self.copied.set(true);
+                        // Drawn again with its new label.
+                        let key = self.key;
+                        crate::window::UiThread::current().invoke(move || {
+                            if let Some(ui) = session(key) {
+                                let ui = ui.borrow();
+                                place(&ui, root_size(&ui));
+                            }
+                        });
+                    }
+                    ErrorPress::Dismiss => {
+                        // Not while input still walks the root's items.
+                        let key = self.key;
+                        crate::window::UiThread::current().invoke(move || {
+                            if let Some(ui) = session(key) {
+                                hide_error(&ui);
+                            }
+                        });
+                    }
+                    ErrorPress::None => {}
                 }
             }
-            ui.invoke(move || {
-                if let Some(ui) = session(key) {
-                    hide_error(&ui);
-                }
-            });
         }
         true
     }
 
     fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
         Some(Cursor::Arrow)
+    }
+
+    fn bypasses_box_only(&self) -> bool {
+        true
     }
 }
 
@@ -1655,13 +1741,14 @@ mod tests {
             message,
             prose: false,
             copied: Cell::new(false),
+            pressed: Cell::new(ErrorPress::None),
             layout: RefCell::new(None),
         };
         let l = overlay.lay_out((320.0, 200.0));
         let message = l.message.expect("a layout");
         let lines = line_metrics(&message);
         let room =
-            200.0 - ERROR_TOP - l.title_height - 2.0 * ERROR_GAP - l.hint_height - ERROR_BOTTOM;
+            200.0 - ERROR_TOP - l.header_height - 2.0 * ERROR_GAP - l.hint_height - ERROR_BOTTOM;
         assert!(
             lines.len() > 1 && lines.len() < 40,
             "{} lines in {room} points",
@@ -1676,5 +1763,329 @@ mod tests {
         // The cut line counts as left out.
         assert_eq!(truncate_at("é😀x\ny", 2), "é\n… 2 more lines");
         assert_eq!(truncate_at("é😀x\ny", 3), "é😀\n… 2 more lines");
+    }
+
+    /// Removes a test session from [`SESSIONS`] when dropped.
+    struct SessionGuard(u64);
+
+    impl Drop for SessionGuard {
+        fn drop(&mut self) {
+            let _ = SESSIONS.try_with(|s| s.borrow_mut().remove(&self.0));
+        }
+    }
+
+    fn test_session(size: (f32, f32)) -> (Rc<RefCell<DevUi>>, NshView, SessionGuard) {
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let root = NshView::new(nsh_core::ROOT_ID, nsh_core::ViewKind::View);
+        root.state_mut().frame = rect(0.0, 0.0, size.0, size.1);
+        let ui = Rc::new(RefCell::new(DevUi {
+            key,
+            view: Weak::new(),
+            root: root.clone(),
+            surface: Weak::new(),
+            running: None,
+            latest: None,
+            status: None,
+            prompt: None,
+            client: std::sync::Weak::new(),
+            error: None,
+            held: false,
+        }));
+        SESSIONS.with(|s| s.borrow_mut().insert(key, ui.clone()));
+        (ui, root, SessionGuard(key))
+    }
+
+    fn pointer_event(kind: PointerKind, x: f32, y: f32) -> ItemPointer {
+        ItemPointer {
+            kind,
+            x,
+            y,
+            clicks: 1,
+            modifiers: crate::input::Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        }
+    }
+
+    fn pump_ui_thread() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: pumps this test thread's own message queue so closures
+        // posted via `UiThread::current().invoke` run synchronously.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn native_index(root: &NshView, item: &Rc<dyn Hosted>) -> Option<usize> {
+        root.state()
+            .natives
+            .iter()
+            .position(|n| Rc::ptr_eq(&n.item, item))
+    }
+
+    #[test]
+    fn copy_button_sits_beside_title_and_stays_in_bounds() {
+        let make = |title: &str| ErrorOverlay {
+            surface: Weak::new(),
+            key: 0,
+            title: title.to_owned(),
+            message: "line 1\nline 2".to_owned(),
+            prose: false,
+            copied: Cell::new(false),
+            pressed: Cell::new(ErrorPress::None),
+            layout: RefCell::new(None),
+        };
+
+        // Short title on a wide window: beside the title, clear of the
+        // top-right window caption buttons, and above the message.
+        let short = make("Build failed");
+        let l = short.lay_out((800.0, 600.0));
+        let title_layout = l.title.as_ref().expect("title layout");
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: a valid out pointer.
+        unsafe { title_layout.GetMetrics(&mut m) }.expect("title metrics");
+        let first_line = line_metrics(title_layout)
+            .first()
+            .map_or(m.height, |line| line.height);
+        let (bx, by, bw, bh) = l.copy_rect;
+        assert!((bx - (ERROR_SIDE + m.width + COPY_GAP)).abs() < 0.5);
+        assert!(
+            bx + bw < 800.0 - 150.0,
+            "Copy button should sit beside the title, not in the top-right corner ({bx}..{})",
+            bx + bw
+        );
+        let expected_y = ERROR_TOP + (first_line - COPY_SIZE.1) / 2.0;
+        assert!((by - expected_y).abs() < 0.5);
+        assert!(by >= 0.0);
+        let message_y = ERROR_TOP + l.header_height + ERROR_GAP;
+        assert!(message_y >= by + bh + ERROR_GAP - 0.5);
+        assert!(message_y >= ERROR_TOP + m.height + ERROR_GAP - 0.5);
+
+        // Long wrapped title: stays inside horizontal and vertical bounds,
+        // does not overlap the title, and keeps the message below both.
+        let long = make(
+            "This host cannot run the application because a required native extension is missing",
+        );
+        let l = long.lay_out((320.0, 240.0));
+        let title_layout = l.title.as_ref().expect("long title layout");
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: a valid out pointer.
+        unsafe { title_layout.GetMetrics(&mut m) }.expect("long title metrics");
+        assert!(line_metrics(title_layout).len() > 1);
+        let (bx, by, bw, bh) = l.copy_rect;
+        assert!(bx >= ERROR_SIDE);
+        assert!(bx + bw <= 320.0 - ERROR_SIDE + 0.5);
+        assert!(bx >= ERROR_SIDE + m.width + COPY_GAP - 0.5);
+        assert!(by >= 0.0);
+        let message_y = ERROR_TOP + l.header_height + ERROR_GAP;
+        assert!(message_y >= ERROR_TOP + m.height + ERROR_GAP - 0.5);
+        assert!(message_y >= by + bh + ERROR_GAP - 0.5);
+
+        // Narrow windows: never clips past top/right when the button fits,
+        // and never panics or produces negative coordinates on tiny windows.
+        for (w, h) in [(140.0, 200.0), (96.0, 200.0), (50.0, 20.0)] {
+            let l = long.lay_out((w, h));
+            let (bx, by, bw, bh) = l.copy_rect;
+            assert!(bx >= 0.0 && by >= 0.0, "negative rect at ({w}, {h})");
+            if w >= 2.0 * ERROR_SIDE + COPY_SIZE.0 {
+                assert!(bx >= ERROR_SIDE && bx + bw <= w - ERROR_SIDE + 0.5);
+            } else if w >= COPY_SIZE.0 {
+                assert!(bx + bw <= w + 0.5);
+            }
+            if h >= COPY_SIZE.1 {
+                assert!(by + bh <= h + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn error_overlay_pointer_tracks_press_origin() {
+        let size = (400.0, 300.0);
+        let (ui, root, _guard) = test_session(size);
+        show_error(&ui, "Build failed", "unexpected token", false);
+        let overlay = ui.borrow().error.clone().expect("error overlay");
+        let layout = overlay.lay_out(size);
+        let (bx, by, bw, bh) = layout.copy_rect;
+        *overlay.layout.borrow_mut() = Some(layout);
+
+        let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
+        let (ox, oy) = (ERROR_SIDE, 200.0);
+        assert!(!point_in_rect((bx, by, bw, bh), ox, oy));
+
+        // Stray Up without a preceding Down is ignored everywhere.
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, ox, oy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, cx, cy)));
+        pump_ui_thread();
+        assert!(ui.borrow().error.is_some());
+        assert!(!overlay.copied.get());
+
+        // Down on Copy -> Up outside Copy neither copies nor dismisses.
+        assert!(overlay.pointer(&pointer_event(PointerKind::Down, cx, cy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Move, ox, oy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, ox, oy)));
+        pump_ui_thread();
+        assert!(ui.borrow().error.is_some());
+        assert!(!overlay.copied.get());
+
+        // Down outside Copy -> Up on Copy neither copies nor dismisses.
+        assert!(overlay.pointer(&pointer_event(PointerKind::Down, ox, oy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Move, cx, cy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, cx, cy)));
+        pump_ui_thread();
+        assert!(ui.borrow().error.is_some());
+        assert!(!overlay.copied.get());
+
+        // Cancel and Leave clear the active press for both targets.
+        for kind in [PointerKind::Cancel, PointerKind::Leave] {
+            assert!(overlay.pointer(&pointer_event(PointerKind::Down, cx, cy)));
+            assert!(overlay.pointer(&pointer_event(kind, cx, cy)));
+            assert!(overlay.pointer(&pointer_event(PointerKind::Up, cx, cy)));
+            assert!(overlay.pointer(&pointer_event(PointerKind::Down, ox, oy)));
+            assert!(overlay.pointer(&pointer_event(kind, ox, oy)));
+            assert!(overlay.pointer(&pointer_event(PointerKind::Up, ox, oy)));
+        }
+        pump_ui_thread();
+        assert!(ui.borrow().error.is_some());
+        assert!(!overlay.copied.get());
+
+        // Presses starting or ending outside the overlay bounds do nothing.
+        assert!(overlay.pointer(&pointer_event(PointerKind::Down, -5.0, -5.0)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, ox, oy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Down, ox, oy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, -5.0, -5.0)));
+        pump_ui_thread();
+        assert!(ui.borrow().error.is_some());
+
+        // Down on Copy -> Up on Copy marks copied and keeps the overlay open.
+        assert!(overlay.pointer(&pointer_event(PointerKind::Down, cx, cy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, cx, cy)));
+        pump_ui_thread();
+        assert!(overlay.copied.get());
+        assert!(ui.borrow().error.is_some());
+
+        // Down outside Copy -> Up outside Copy dismisses the overlay.
+        assert!(overlay.pointer(&pointer_event(PointerKind::Down, ox, oy)));
+        assert!(overlay.pointer(&pointer_event(PointerKind::Up, ox, oy)));
+        pump_ui_thread();
+        assert!(ui.borrow().error.is_none());
+        assert!(root.state().natives.is_empty());
+    }
+
+    #[test]
+    fn overlays_keep_error_below_prompt_and_status() {
+        let size = (640.0, 480.0);
+
+        // Status first, then error: status stays above error.
+        let (ui, root, _guard) = test_session(size);
+        show_status(&ui, Status::Building);
+        show_error(&ui, "Uncaught error", "boom", false);
+        let error = ui.borrow().error.clone().expect("error") as Rc<dyn Hosted>;
+        let status = ui.borrow().status.clone().expect("status") as Rc<dyn Hosted>;
+        let (ei, si) = (
+            native_index(&root, &error).expect("error hosted"),
+            native_index(&root, &status).expect("status hosted"),
+        );
+        assert!(ei < si, "expected error < status");
+
+        // Error first, then status: status stays above error.
+        let (ui, root, _guard) = test_session(size);
+        show_error(&ui, "Build failed", "boom", false);
+        show_status(&ui, Status::Reconnecting);
+        let error = ui.borrow().error.clone().expect("error") as Rc<dyn Hosted>;
+        let status = ui.borrow().status.clone().expect("status") as Rc<dyn Hosted>;
+        let (ei, si) = (
+            native_index(&root, &error).expect("error hosted"),
+            native_index(&root, &status).expect("status hosted"),
+        );
+        assert!(ei < si, "expected error < status");
+
+        // Status, then prompt (with recorded placement), then error:
+        // error < prompt < status, and prompt's placed rect is kept intact.
+        let (ui, root, _guard) = test_session(size);
+        show_status(&ui, Status::Reconnecting);
+        show_prompt(&ui);
+        let placed = RECT {
+            left: 100,
+            top: 10,
+            right: 260,
+            bottom: 36,
+        };
+        ui.borrow()
+            .prompt
+            .as_ref()
+            .expect("prompt")
+            .placed(Some(placed));
+        show_error(&ui, "Uncaught error", "boom", false);
+        let error = ui.borrow().error.clone().expect("error") as Rc<dyn Hosted>;
+        let prompt_rc = ui.borrow().prompt.clone().expect("prompt");
+        assert_eq!(prompt_rc.placed.get(), Some(placed));
+        let prompt = prompt_rc as Rc<dyn Hosted>;
+        let status = ui.borrow().status.clone().expect("status") as Rc<dyn Hosted>;
+        let (ei, pi, si) = (
+            native_index(&root, &error).expect("error hosted"),
+            native_index(&root, &prompt).expect("prompt hosted"),
+            native_index(&root, &status).expect("status hosted"),
+        );
+        assert!(ei < pi && pi < si, "expected error < prompt < status");
+
+        // Hit testing walks natives in reverse: clicking the prompt pill
+        // hits the prompt above the error overlay (status passes through),
+        // while clicking elsewhere hits the error overlay.
+        let natives = root.state().natives.clone();
+        let prompt_rect = natives[pi].rect;
+        let hit_at = |x: f32, y: f32| {
+            natives.iter().rev().find(|n| {
+                n.item.hit(
+                    x - n.rect.origin.x.0,
+                    y - n.rect.origin.y.0,
+                    (n.rect.size.width.0, n.rect.size.height.0),
+                )
+            })
+        };
+        let pill_hit = hit_at(
+            prompt_rect.origin.x.0 + prompt_rect.size.width.0 / 2.0,
+            prompt_rect.origin.y.0 + prompt_rect.size.height.0 / 2.0,
+        )
+        .expect("pill hit");
+        assert!(Rc::ptr_eq(&pill_hit.item, &prompt));
+        let bg_hit = hit_at(ERROR_SIDE, 200.0).expect("overlay hit");
+        assert!(Rc::ptr_eq(&bg_hit.item, &error));
+
+        // Error first, then status, then prompt: still error < prompt < status.
+        let (ui, root, _guard) = test_session(size);
+        show_error(&ui, "Build failed", "boom", false);
+        show_status(&ui, Status::Building);
+        show_prompt(&ui);
+        let error = ui.borrow().error.clone().expect("error") as Rc<dyn Hosted>;
+        let prompt = ui.borrow().prompt.clone().expect("prompt") as Rc<dyn Hosted>;
+        let status = ui.borrow().status.clone().expect("status") as Rc<dyn Hosted>;
+        let (ei, pi, si) = (
+            native_index(&root, &error).expect("error hosted"),
+            native_index(&root, &prompt).expect("prompt hosted"),
+            native_index(&root, &status).expect("status hosted"),
+        );
+        assert!(ei < pi && pi < si, "expected error < prompt < status");
+
+        // Error first, then prompt, then status: still error < prompt < status.
+        let (ui, root, _guard) = test_session(size);
+        show_error(&ui, "Build failed", "boom", false);
+        show_prompt(&ui);
+        show_status(&ui, Status::Reconnecting);
+        let error = ui.borrow().error.clone().expect("error") as Rc<dyn Hosted>;
+        let prompt = ui.borrow().prompt.clone().expect("prompt") as Rc<dyn Hosted>;
+        let status = ui.borrow().status.clone().expect("status") as Rc<dyn Hosted>;
+        let (ei, pi, si) = (
+            native_index(&root, &error).expect("error hosted"),
+            native_index(&root, &prompt).expect("prompt hosted"),
+            native_index(&root, &status).expect("status hosted"),
+        );
+        assert!(ei < pi && pi < si, "expected error < prompt < status");
     }
 }

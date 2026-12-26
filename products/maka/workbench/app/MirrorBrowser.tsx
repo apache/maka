@@ -28,6 +28,7 @@ import {
   fontWeights,
   lineWidth,
   menuDetailTextStyle,
+  prettyTextClass,
   radius,
   secondaryTextStyle,
   titleTextStyle,
@@ -127,7 +128,10 @@ export function MirrorBrowser(props: {
                 {props.root!.name}
               </Text>
             </If>
-            <Text style={{ ...bodyTextStyle, color: C.secondary, textAlign: 'center' }}>
+            <Text
+              class={prettyTextClass}
+              style={{ ...bodyTextStyle, color: C.secondary, textAlign: 'center' }}
+            >
               {failure() ?? tr('The computer is unavailable.')}
             </Text>
           </View>

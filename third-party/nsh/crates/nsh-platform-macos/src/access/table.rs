@@ -218,7 +218,7 @@ fn descendants_checked(
                 *complete = false;
                 continue;
             };
-            if cs.access().is_some_and(|a| a.ax.hidden) {
+            if reached(&cs) == Reached::None {
                 continue;
             }
             let role = cs.props().accessibility.role;

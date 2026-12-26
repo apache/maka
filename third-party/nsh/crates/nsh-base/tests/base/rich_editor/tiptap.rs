@@ -582,7 +582,7 @@ fn an_image_is_typed_as_markdown() {
     let s = type_all(&empty(), "a ![x](https://e.x/i.png)");
     assert_doc(
         &s,
-        r#"doc(paragraph("a ", image{src="https://e.x/i.png"}))"#,
+        r#"doc(paragraph("a "), image{src="https://e.x/i.png"})"#,
     );
 }
 

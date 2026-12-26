@@ -20,7 +20,7 @@ pub const BYTECODE_VERSION: &str = "quickjs-ng-0.18.0+d7215b0/bc29/le";
 /// version). The test `engines_build_the_named_quickjs` holds them to the
 /// lockfile.
 #[cfg(test)]
-const ENGINES: &[(&str, &str)] = &[("quickjs-jit-sys", "0.15.1")];
+const ENGINES: &[(&str, &str)] = &[("quickjs-jit-sys", "0.15.3")];
 
 /// Module name every bundle is evaluated under; JS stack frames reference
 /// it as `bundle.js:LINE:COL`.

@@ -1,0 +1,7 @@
+{
+  "name": "Later",
+  "id": "com.longbridge.nsh.extensionchecks.later",
+  "version": "1.0.0",
+  "build": 1,
+  "entry": "Later.tsx"
+}

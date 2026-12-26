@@ -30,6 +30,7 @@ export const ALL_TRAY_SYSTEM_ACTIONS = [
   'settings',
   'customize-menu',
   'check-updates',
+  'restart',
   'quit',
 ] as const;
 
@@ -75,6 +76,7 @@ type NativeTrayMenuItem =
 interface TrayMenuBuildContext {
   readonly os?: string;
   readonly appReady: boolean;
+  readonly canRestart?: boolean;
   readonly quickToolsEnabled: boolean;
   readonly launcherShortcut?: string;
   readonly updateState: TrayUpdateMenuState;
@@ -232,6 +234,7 @@ function defaultTrayMenuItems(): TrayMenuEntry[] {
     { kind: 'separator', id: 'sep-2' },
     { kind: 'system', id: 'settings' },
     { kind: 'system', id: 'customize-menu' },
+    { kind: 'system', id: 'restart' },
     { kind: 'system', id: 'quit' },
   ];
 }
@@ -525,6 +528,8 @@ function isSystemActionAvailable(id: TraySystemActionId, context: TrayMenuBuildC
     case 'open-maka':
     case 'quit':
       return true;
+    case 'restart':
+      return Boolean(context.canRestart);
     case 'new-conversation':
     case 'maka-bot':
     case 'settings':
@@ -566,6 +571,15 @@ export function buildNativeTrayMenu(
           ...(state === 'installing'
             ? { disabled: true }
             : { onSelect: () => context.runSystem('check-updates') }),
+        });
+        continue;
+      }
+      if (entry.id === 'restart') {
+        raw.push({
+          label: context.systemLabel('restart'),
+          ...(context.updateState === 'installing'
+            ? { disabled: true }
+            : { onSelect: () => context.runSystem('restart') }),
         });
         continue;
       }

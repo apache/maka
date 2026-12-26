@@ -1,0 +1,5 @@
+{
+  "name": "App view",
+  "id": "com.longbridge.nsh.appviewchecks",
+  "capabilities": { "host": ["greeted", "open", "close"] }
+}

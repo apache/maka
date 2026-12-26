@@ -1,0 +1,68 @@
+---
+// An effect's tile on the wall and under "More effects": a still, a short
+// silent loop over it while it is pointed at, focused or, on touch, nearest the
+// middle of the screen (`lib/effects-client.ts`), and below the picture the
+// effect's name and how it is made.
+import type { HTMLAttributes } from 'astro/types';
+import { hasEffectsPlayer, mediaHref, opensWith, type Effect } from '../lib/effects';
+import { url } from '../lib/site';
+
+export interface Props extends HTMLAttributes<'a'> {
+  effect: Effect;
+  /** Load the still at once: the wall's first tiles. */
+  eager?: boolean;
+}
+
+const { effect, eager = false, ...rest } = Astro.props;
+const { poster, loop } = effect.media;
+---
+
+<a class="effect-tile" href={url(`effects/${effect.id}`)} data-effect={effect.id} data-opens={hasEffectsPlayer() ? JSON.stringify(opensWith(effect)) : undefined} {...rest}>
+  <span class="effect-tile__picture">
+    {poster && <img src={mediaHref(poster)} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" draggable="false" />}
+    {loop && <video data-src={mediaHref(loop)} muted loop playsinline preload="none" disablepictureinpicture tabindex="-1" aria-hidden="true"></video>}
+  </span>
+  <span class="effect-tile__name">{effect.name}</span>
+  <span class="effect-tile__made">{effect.techniques.slice(0, 2).join(', ')}</span>
+</a>
+
+<style is:global>
+  .effect-tile {
+    display: grid;
+    grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) auto;
+    gap: 0.75rem 1rem;
+    color: var(--foreground);
+    text-decoration: none;
+  }
+  .effect-tile__picture {
+    position: relative;
+    grid-column: 1 / -1;
+    aspect-ratio: var(--picture, 4 / 3);
+    overflow: hidden;
+    border-radius: var(--radius-surface);
+    /* A tile without a picture is calm ground with a soft light on it. */
+    background: radial-gradient(60% 70% at 50% 45%, color-mix(in srgb, var(--foreground) 6%, transparent), transparent) var(--card);
+  }
+  .effect-tile :is(img, video) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .effect-tile video { opacity: 0; pointer-events: none; }
+  /* It answers in the frame of the press. */
+  .effect-tile:active .effect-tile__picture { transform: scale(0.985); }
+  .effect-tile video[data-playing] { opacity: 1; }
+  /* The edge is drawn over the picture: a picture of the page's own tone keeps its shape. */
+  .effect-tile__picture::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    border: 1px solid var(--border);
+    pointer-events: none;
+  }
+  .effect-tile:hover .effect-tile__picture::after { border-color: var(--brand-line); }
+  .effect-tile:focus-visible { outline: none; }
+  .effect-tile:focus-visible .effect-tile__picture { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .effect-tile__name { overflow: hidden; font-size: 0.9375rem; font-weight: 600; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+  .effect-tile__made { color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.5; }
+  @media (prefers-reduced-motion: no-preference) {
+    .effect-tile video { transition: opacity 120ms ease; }
+  }
+</style>

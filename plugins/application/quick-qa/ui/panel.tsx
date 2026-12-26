@@ -36,6 +36,7 @@ import {
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  dropdownMotionProps,
   floatingStyle,
   IconButton,
   lineWidth,
@@ -143,6 +144,7 @@ export function QuickQuestionPanel(props: {
               onOpenChange={({ open }) => menu.set(open)}
               placement="bottom"
               align="end"
+              {...dropdownMotionProps('bottom', 'end')}
               popupStyle={{ ...floatingStyle(), width: 224 }}
               trigger={
                 <Button

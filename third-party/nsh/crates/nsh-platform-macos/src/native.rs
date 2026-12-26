@@ -60,6 +60,7 @@ use nsh_core::{
     WebSource,
     access::WebMedia,
     geometry::Point,
+    web_resource::AppPage,
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl, Policy};
@@ -791,6 +792,30 @@ fn set_inspectable(web: &AnyObject) {
     }
 }
 
+/// Keeps the page of `web` visible while other windows or the lock screen
+/// cover its window, when a test drives the surface of `key`: a test's
+/// window opens behind the one the user works in. WebKit hides the page of
+/// a covered window (`document.visibilityState`), stops its frames and
+/// drops what it painted, so a picture of the window shows it blank. The
+/// window's own `occlusionState` stays true: the surface reads from it
+/// whether display links fire.
+#[cfg(feature = "dev")]
+fn show_covered_in_tests(web: &AnyObject, key: u64) {
+    if !crate::surface::Surface::with_key(key).is_some_and(|s| s.testing()) {
+        return;
+    }
+    // SAFETY: WebKit's own switch for its test runner, which takes a `BOOL`;
+    // private, so only development hosts name it, and sent only where it
+    // exists.
+    unsafe {
+        let detect = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+        let responds: bool = msg_send![web, respondsToSelector: detect];
+        if responds {
+            let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+        }
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -1019,10 +1044,12 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
             // WebKit may call the handler back synchronously (`stopLoading`
             // fails the navigation): the hosts are not borrowed meanwhile.
             let found = match surface.native.hosts.borrow().get(&view.id()) {
-                Some(Host::Web(web)) => web
-                    .web
-                    .clone()
-                    .map(|w| (w, web.handler.ivars().evaluations.clone())),
+                Some(Host::Web(web)) => web.web.clone().map(|w| {
+                    if let Command::Load(load) = command {
+                        web.opened(&load.src);
+                    }
+                    (w, web.handler.ivars().evaluations.clone())
+                }),
                 _ => None,
             };
             if let Some((web, evaluations)) = found {
@@ -2441,6 +2468,9 @@ struct WebIvars {
     /// here: the only files this web view may open (its pages can link to
     /// each other, never to a file outside it).
     file: RefCell<Option<String>>,
+    /// The page of a URL scheme the web view serves that the app itself
+    /// opened last, if it did: its pages may link to each other.
+    app_page: RefCell<AppPage>,
     /// The web view's `allowOrigin`, from its latest props.
     allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
     /// The web view's `allowNavigation`, from its latest props.
@@ -2472,7 +2502,8 @@ define_class!(
             });
         }
 
-        /// Top-level navigations stay within the app's `webview` capability.
+        /// Top-level navigations stay within the app's `webview` capability
+        /// and the app's own pages ([`AppPage`]).
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn decide_policy(
             &self,
@@ -2493,18 +2524,22 @@ define_class!(
                 (main, url.unwrap_or_default())
             };
             let ivars = self.ivars();
-            let allowed = navigation_allowed(
-                ivars.access.as_deref(),
-                ivars.allow_origin.borrow().as_ref(),
-                ivars.file.borrow().as_deref(),
-                main,
-                &url,
-            ) && (!main
-                || ivars
-                    .allow_navigation
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|h| h.allows(&url)));
+            let allowed = ivars
+                .app_page
+                .borrow()
+                .allows(ivars.access.as_deref(), &url)
+                || navigation_allowed(
+                    ivars.access.as_deref(),
+                    ivars.allow_origin.borrow().as_ref(),
+                    ivars.file.borrow().as_deref(),
+                    main,
+                    &url,
+                ) && (!main
+                    || ivars
+                        .allow_navigation
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|h| h.allows(&url)));
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
                 let message = format!("navigation to {url} is not granted");
@@ -2690,6 +2725,7 @@ impl WebHandler {
             navigation: Cell::default(),
             downloading: RefCell::default(),
             file: RefCell::new(None),
+            app_page: RefCell::default(),
             allow_origin: RefCell::default(),
             allow_navigation: RefCell::default(),
             evaluations,
@@ -2741,12 +2777,7 @@ impl WebHandler {
         // for the navigation we deliberately converted into a download.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![err, domain], msg_send![err, code]) };
-        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
-        if (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
-            || (downloading
-                && code == 102
-                && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
-        {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -2762,6 +2793,14 @@ impl WebHandler {
 /// The identity of a native object (a download, a navigation) in a map.
 fn download_key(download: &AnyObject) -> usize {
     download as *const AnyObject as usize
+}
+
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
@@ -3045,6 +3084,8 @@ impl WebHost {
         }
         self.config = Some(spare.config);
         set_inspectable(&spare.web);
+        #[cfg(feature = "dev")]
+        show_covered_in_tests(&spare.web, self.surface);
         self.web = Some(spare.web);
         self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -3139,6 +3180,8 @@ impl WebHost {
         });
         if let Some(web) = &web {
             set_inspectable(web);
+            #[cfg(feature = "dev")]
+            show_covered_in_tests(web, self.surface);
         }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -3286,6 +3329,13 @@ impl WebHost {
         self.props = Some(p.clone());
     }
 
+    /// The app itself opens `url` (`load()`): the next navigations are
+    /// checked with its page.
+    fn opened(&self, url: &str) {
+        let schemes = self.props.as_ref().map_or(&[][..], |p| &p.url_schemes);
+        *self.handler.ivars().app_page.borrow_mut() = AppPage::opened(url, schemes);
+    }
+
     /// Loads what `p` shows.
     fn load(&self, p: &WebProps) {
         let Some(web) = &self.web else { return };
@@ -3295,6 +3345,10 @@ impl WebHost {
             // any other source.
             *self.handler.ivars().file.borrow_mut() = None;
             if p.source != WebSource::None {
+                // So is only the scheme of the page it opens; without a
+                // source the page, which `load()` may have opened, stays.
+                *self.handler.ivars().app_page.borrow_mut() =
+                    AppPage::shown(&p.source, &p.url_schemes);
                 self.handler.ivars().evaluations.navigated();
                 self.handler.ivars().loading.set(true);
             }
@@ -3868,5 +3922,34 @@ mod tests {
         assert!(components.factory(&"com.example.map".into()).is_some());
         assert!(components.factory(&"com.example.none".into()).is_none());
         assert_eq!(format!("{components:?}"), r#"{"com.example.map"}"#);
+    }
+
+    #[test]
+    fn ignores_cancelled_and_download_handoff_navigation_errors() {
+        // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+        let url_domain = unsafe { NSURLErrorDomain };
+        let webkit_domain = ns_string!("WebKitErrorDomain");
+        let other_domain = ns_string!("OtherErrorDomain");
+
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+        assert!(ignore_navigation_error(
+            url_domain,
+            NSURLErrorCancelled,
+            true
+        ));
+        assert!(!ignore_navigation_error(url_domain, -1009, false));
+        assert!(!ignore_navigation_error(
+            other_domain,
+            NSURLErrorCancelled,
+            false
+        ));
+
+        assert!(ignore_navigation_error(webkit_domain, 102, true));
+        assert!(!ignore_navigation_error(webkit_domain, 102, false));
+        assert!(!ignore_navigation_error(webkit_domain, 101, true));
     }
 }

@@ -70,3 +70,7 @@ A watch replay, app activation or list layout must not clear desktop unread stat
 | Chat selection | Replace the tab bar and running accessory with the selection toolbar above the safe area or keyboard, even before the first check. Fade rows and toolbar together on entry and exit; immediate with Reduce Motion. |
 | Two-finger batch selection | While dragging near a viewport edge, scroll in direct, unanimated steps and check newly crossed rows. Stop on leaving the edge, release or cancellation; no momentum, including with Reduce Motion. |
 | Notification categories and authorization | Native switches, system prompt and Settings transition follow iOS motion preferences. Keep rows fixed during saves; show the Settings action in place on denial. |
+
+Room invitation entry uses the existing native menu, alert and Room info sheet. The
+system owns presentation, dismissal, keyboard focus and reduced-motion behavior;
+preview and confirmation update in place.

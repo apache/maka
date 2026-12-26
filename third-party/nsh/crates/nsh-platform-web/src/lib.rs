@@ -43,6 +43,8 @@ mod gpu;
 mod net;
 mod shader;
 mod storage;
+#[cfg(test)]
+mod test_log;
 mod text;
 mod websocket;
 
@@ -52,10 +54,11 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
     keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
+    notifications::NotificationCommand,
 };
 use nsh_engine::{
     App, Assets, ColorScheme, EngineConfig, EngineControl, Environment, Idiom, Lifecycle, Limits,
@@ -75,6 +78,12 @@ type FsRegistryFn = fn() -> Registry;
 type FsFactoryFn = fn(String) -> std::sync::Arc<dyn nsh_core::filesystem::FileSystem>;
 #[cfg(feature = "browser-core")]
 type FsReplyFn = fn(u32, &str, &[u8]) -> f64;
+
+type PluginBinaryOutbox = (
+    u32,
+    std::collections::VecDeque<u32>,
+    rustc_hash::FxHashMap<u32, Vec<u8>>,
+);
 
 thread_local! {
     static APP: RefCell<Option<Running>> = const { RefCell::new(None) };
@@ -138,11 +147,7 @@ thread_local! {
     #[cfg(feature = "browser-core")]
     static FS_NAMESPACE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Queued `Command::PluginBinary` frames waiting for `nsh.js` to copy them out.
-    static PLUGIN_BINARY_OUTBOX: RefCell<(
-        u32,
-        std::collections::VecDeque<u32>,
-        rustc_hash::FxHashMap<u32, Vec<u8>>,
-    )> = RefCell::new((
+    static PLUGIN_BINARY_OUTBOX: RefCell<PluginBinaryOutbox> = RefCell::new((
         0,
         std::collections::VecDeque::new(),
         rustc_hash::FxHashMap::default(),
@@ -389,53 +394,92 @@ thread_local! {
     static PARTS: RefCell<Vec<nsh_base::parts::Part>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "base-full")]
+fn add_base_part(part: nsh_base::parts::Part) {
+    PARTS.with(|p| {
+        let mut parts = p.borrow_mut();
+        if !parts.iter().any(|q| std::ptr::fn_addr_eq(*q, part)) {
+            parts.push(part);
+        }
+    });
+}
+
 /// Exports one `nsh_part_<name>` per part of `nsh/base`: the page calls
 /// those of the parts its app uses, and a runtime linked for the app keeps
 /// only the parts it exports. The list must name every part of
 /// [`nsh_base::parts::ALL`] (checked at compile time): a part without its
 /// gate is never registered, and an app importing one of its exports fails
 /// to link ("does not provide an export named …").
+///
+/// `core` registers [`nsh_base::parts::core_base`] (the `Scrollbar` and
+/// `AlertDialog` modules and the built-in scroll bar factory); each control
+/// family in `core` has its own gate in [`base_control_parts!`].
 macro_rules! base_parts {
-    ($($name:ident => $export:ident),* $(,)?) => {
+    (core => $core_export:ident, $($name:ident => $export:ident),* $(,)?) => {
         #[cfg(feature = "base-full")]
         const _: () = assert!(
-            covers_every_part(&[$(stringify!($name)),*]),
+            covers_every_part(&["core", $(stringify!($name)),*]),
             "base_parts! must list every part of nsh_base::parts::ALL",
         );
+        /// Adds `nsh/base`'s core modules and built-in scroll bars to the
+        /// apps started from now on.
+        #[cfg(feature = "base-full")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $core_export() {
+            add_base_part(nsh_base::parts::core_base as nsh_base::parts::Part);
+        }
         $(
         /// Adds this part of `nsh/base` to the apps started from now on.
         #[cfg(feature = "base-full")]
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
-            PARTS.with(|p| {
-                let mut parts = p.borrow_mut();
-                let part = nsh_base::parts::$name as nsh_base::parts::Part;
-                if !parts.iter().any(|q| std::ptr::fn_addr_eq(*q, part)) {
-                    parts.push(part);
-                }
-            });
+            add_base_part(nsh_base::parts::$name as nsh_base::parts::Part);
         }
         )*
     };
 }
 
+/// Exports one `nsh_part_<control>` per control family of `nsh/base`'s core
+/// ([`nsh_base::parts::CONTROL_PART_NAMES`], checked at compile time).
+macro_rules! base_control_parts {
+    ($($name:ident => $export:ident),* $(,)?) => {
+        #[cfg(feature = "base-full")]
+        const _: () = assert!(
+            covers_every_control_part(&[$(stringify!($name)),*]),
+            "base_control_parts! must list every family of nsh_base::parts::CONTROL_PART_NAMES",
+        );
+        $(
+        /// Adds this core control family of `nsh/base` to the apps started
+        /// from now on.
+        #[cfg(feature = "base-full")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            add_base_part(nsh_base::parts::controls::$name as nsh_base::parts::Part);
+        }
+        )*
+    };
+}
+
+/// Whether `a` and `b` are equal byte for byte (const helper).
+#[cfg(feature = "base-full")]
+const fn same_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Whether `names` are exactly the parts of [`nsh_base::parts::ALL`].
 #[cfg(feature = "base-full")]
 const fn covers_every_part(names: &[&str]) -> bool {
-    const fn same(a: &str, b: &str) -> bool {
-        let (a, b) = (a.as_bytes(), b.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut i = 0;
-        while i < a.len() {
-            if a[i] != b[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
     let all = nsh_base::parts::ALL;
     if names.len() != all.len() {
         return false;
@@ -445,7 +489,30 @@ const fn covers_every_part(names: &[&str]) -> bool {
         let mut j = 0;
         let mut found = false;
         while j < names.len() {
-            found |= same(all[i].0, names[j]);
+            found |= same_str(all[i].0, names[j]);
+            j += 1;
+        }
+        if !found {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `names` are exactly [`nsh_base::parts::CONTROL_PART_NAMES`].
+#[cfg(feature = "base-full")]
+const fn covers_every_control_part(names: &[&str]) -> bool {
+    let all = nsh_base::parts::CONTROL_PART_NAMES;
+    if names.len() != all.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < all.len() {
+        let mut j = 0;
+        let mut found = false;
+        while j < names.len() {
+            found |= same_str(all[i], names[j]);
             j += 1;
         }
         if !found {
@@ -480,6 +547,25 @@ base_parts!(
     resizable => nsh_part_resizable,
     plot => nsh_part_plot,
     term => nsh_part_term,
+);
+
+base_control_parts!(
+    accordion => nsh_part_accordion,
+    avatar => nsh_part_avatar,
+    button => nsh_part_button,
+    link => nsh_part_link,
+    checkbox => nsh_part_checkbox,
+    collapsible => nsh_part_collapsible,
+    pagination => nsh_part_pagination,
+    radio => nsh_part_radio,
+    slider => nsh_part_slider,
+    scrollbar => nsh_part_scrollbar,
+    switch => nsh_part_switch,
+    progress => nsh_part_progress,
+    tabs => nsh_part_tabs,
+    toggle => nsh_part_toggle,
+    title_bar => nsh_part_title_bar,
+    toolbar => nsh_part_toolbar,
 );
 
 /// Makes `TextView`'s formulas typeset: no app imports this. A published
@@ -1398,7 +1484,7 @@ pub unsafe extern "C" fn nsh_after_gate(ptr: *const u8, len: usize) -> f64 {
         return pump();
     }
     // A Rust app's shaders that waited for their gate (`shader::note`).
-    #[cfg(feature = "rust-parts")]
+    #[cfg(all(feature = "rust-parts", feature = "shader"))]
     if gate == "nsh_feature_shader" {
         let waiting = shader::gate_ran();
         if !waiting.is_empty() {
@@ -1708,27 +1794,24 @@ fn flush() {
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
                     continue;
                 }
-                if let MountItem::Image {
-                    source, options, ..
-                } = item
-                {
-                    for source in source.iter().chain(&options.placeholder) {
-                        if let Some(data) = &source.data
-                            && app.inline_images.register(source)
-                        {
-                            match data.rgba() {
-                                // An `<img>` shows files only: a pixel
-                                // buffer goes as a PNG made for the hand-over
-                                // and dropped after it, not kept with the
-                                // pixels.
-                                Some((width, height, pixels)) => ffi::image_bytes(
-                                    &source.uri,
-                                    &nsh_core::image::rgba_png(width, height, pixels),
-                                ),
-                                None => ffi::image_bytes(&source.uri, data),
-                            }
+                match item {
+                    MountItem::Image {
+                        source, options, ..
+                    } => {
+                        for source in source.iter().chain(&options.placeholder) {
+                            register_image(&mut app.inline_images, source);
                         }
                     }
+                    MountItem::Command {
+                        command:
+                            Command::Notification(NotificationCommand::Show { notification, .. }),
+                        ..
+                    } => {
+                        if let Some(icon) = &notification.icon {
+                            register_image(&mut app.inline_images, icon);
+                        }
+                    }
+                    _ => {}
                 }
                 if !matches!(
                     item,
@@ -1750,6 +1833,24 @@ fn flush() {
         finish_animations(app);
     });
     request_frames();
+}
+
+/// Hands the page the bytes of `source` when they are in memory and it does
+/// not have them.
+fn register_image(images: &mut nsh_core::image::InlineImages, source: &nsh_core::ImageSource) {
+    let Some(data) = &source.data else { return };
+    if !images.register(source) {
+        return;
+    }
+    match data.rgba() {
+        // An `<img>` shows files only: a pixel buffer goes as a PNG made for
+        // the hand-over and dropped after it, not kept with the pixels.
+        Some((width, height, pixels)) => ffi::image_bytes(
+            &source.uri,
+            &nsh_core::image::rgba_png(width, height, pixels),
+        ),
+        None => ffi::image_bytes(&source.uri, data),
+    }
 }
 
 fn finish_animations(app: &mut Running) {

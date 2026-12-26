@@ -341,6 +341,33 @@ test("the ref copies a reversed cell range in display order", async () => {
   expect(app.clipboard()).toBe("Person 2\tKyoto\t20\nPerson 3\tCairo\t-3");
 });
 
+test("the ref scrolls within a row and clamps both axes at the edges", async () => {
+  const app = await start();
+  await app.press("partial");
+  await app.waitFor("text:/scroll=17,9/");
+  await app.press("offset");
+  await app.waitFor("text:/offset=17,9/");
+  // Both visible ranges stay the same.
+  await app.press("nudge");
+  await app.waitFor("text:/scroll=18,10/");
+  // 60 rows of 32 points, less the 236-point body below two title rows.
+  await app.press("edge");
+  await app.waitFor("text:/scroll=0,1684/");
+  await app.press("offset");
+  await app.waitFor("text:/offset=0,1684/");
+  await app.waitFor("Person 59");
+});
+
+test("reading and restoring a deep offset does not round it again", async () => {
+  const app = await start();
+  await app.press("huge");
+  await app.press("deep");
+  await app.waitFor("text:/scroll=0,50000008/");
+  await app.press("restore");
+  await app.press("offset");
+  await app.waitFor("text:/offset=0,50000008/");
+});
+
 test("the ref selects, scrolls, sizes, fits, reads and copies", async () => {
   const app = await start();
   await app.press("select-3");

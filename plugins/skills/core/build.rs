@@ -54,15 +54,30 @@ const AUTHORING_RESOURCES: &[&str] = &[
 const SDK_RESOURCES: &[&str] = &[
     "composer-view.ts",
     "configurations.ts",
+    "contract-subset.ts",
     "contracts.ts",
-    "generated/runtime.ts",
+    "decisions.ts",
     "generated/methods.ts",
+    "generated/runtime.ts",
+    "gpu.ts",
     "i18n.ts",
     "index.ts",
     "native.ts",
-    "workbench.ts",
+    "rtc.ts",
+    "space-webview-bridge.ts",
+    "space.ts",
+    "stage.ts",
     "workbench-views.ts",
+    "workbench.ts",
     "workspace-view.ts",
+];
+const SOURCE_RESOURCES: &[&str] = &[
+    "plugins/application/gateway/package.ts",
+    "plugins/application/notes/package.ts",
+    "plugins/application/stage-browser/contract.ts",
+    "plugins/application/stage-browser/package.ts",
+    "plugins/shared/package.ts",
+    "products/maka/bundle/src/composition.ts",
 ];
 
 fn declared_file(root: &Path, relative: &str) -> PathBuf {
@@ -102,37 +117,187 @@ fn collect_declared(
     }
 }
 
-/// A build-time allowlist keeps artifacts, credentials and unrelated source out
-/// even when the source distribution has no Git metadata.
-fn collect_sources(repo: &Path, directory: &Path, files: &mut BTreeMap<String, PathBuf>) {
-    println!("cargo:rerun-if-changed={}", directory.display());
-    for entry in fs::read_dir(directory).expect("authoring source directory") {
-        let entry = entry.expect("authoring source entry");
-        let path = entry.path();
-        let kind = entry.file_type().unwrap();
-        assert!(
-            !kind.is_symlink(),
-            "authoring sources must not follow symlinks"
-        );
-        if kind.is_dir() {
-            // Runtime implementations and generated/build output are not examples.
-            continue;
+fn resolve_sdk_import(from_resource: &str, specifier: &str) -> String {
+    let mut parts: Vec<&str> = from_resource
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.split('/').collect())
+        .unwrap_or_default();
+    for segment in specifier.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                assert!(
+                    parts.pop().is_some(),
+                    "relative SDK import escapes root: {from_resource} -> {specifier}"
+                );
+            }
+            other => parts.push(other),
         }
-        if !kind.is_file() || path.extension().is_none_or(|extension| extension != "ts") {
-            continue;
-        }
-        let relative = path
-            .strip_prefix(repo)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .replace('\\', "/");
-        assert!(
-            files
-                .insert(format!("references/source/{relative}"), path)
-                .is_none()
-        );
     }
+    let resolved = parts.join("/");
+    if let Some(stem) = resolved.strip_suffix(".js") {
+        format!("{stem}.ts")
+    } else if resolved.ends_with(".ts") {
+        resolved
+    } else {
+        format!("{resolved}.ts")
+    }
+}
+
+enum TsToken<'a> {
+    Ident(&'a str),
+    Str(String),
+    LParen,
+    Other,
+}
+
+fn tokenize_ts(source: &str) -> Vec<TsToken<'_>> {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            let start = i;
+            let mut value = String::new();
+            let mut chunk_start = start;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    value.push_str(&source[chunk_start..i]);
+                    i += 2;
+                    chunk_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            value.push_str(&source[chunk_start..i]);
+            if i < bytes.len() {
+                i += 1;
+            }
+            tokens.push(TsToken::Str(value));
+            continue;
+        }
+        if b == b'`' {
+            i += 1;
+            let start = i;
+            let mut has_interpolation = false;
+            let mut value = String::new();
+            let mut chunk_start = start;
+            while i < bytes.len() && bytes[i] != b'`' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    value.push_str(&source[chunk_start..i]);
+                    i += 2;
+                    chunk_start = i;
+                } else if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    has_interpolation = true;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            value.push_str(&source[chunk_start..i]);
+            if i < bytes.len() {
+                i += 1;
+            }
+            if has_interpolation {
+                tokens.push(TsToken::Other);
+            } else {
+                tokens.push(TsToken::Str(value));
+            }
+            continue;
+        }
+        if b == b'(' {
+            tokens.push(TsToken::LParen);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            tokens.push(TsToken::Ident(&source[start..i]));
+            continue;
+        }
+        tokens.push(TsToken::Other);
+        i += 1;
+    }
+    tokens
+}
+
+fn extract_relative_import_specifiers(source: &str) -> Vec<String> {
+    let tokens = tokenize_ts(source);
+    let mut specifiers = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let candidate = match (&tokens[i], tokens.get(i + 1), tokens.get(i + 2)) {
+            (TsToken::Ident("from" | "import"), Some(TsToken::Str(s)), _) => {
+                i += 2;
+                Some(s.as_str())
+            }
+            (TsToken::Ident("import"), Some(TsToken::LParen), Some(TsToken::Str(s))) => {
+                i += 3;
+                Some(s.as_str())
+            }
+            _ => {
+                i += 1;
+                None
+            }
+        };
+        if let Some(specifier) = candidate
+            && (specifier.starts_with("./") || specifier.starts_with("../"))
+        {
+            specifiers.push(specifier.to_owned());
+        }
+    }
+    specifiers
+}
+
+fn verify_sdk_imports(files: &BTreeMap<String, PathBuf>) {
+    let mut missing = Vec::new();
+    for (name, path) in files {
+        if !name.starts_with("references/sdk/") || !name.ends_with(".ts") {
+            continue;
+        }
+        let source = fs::read_to_string(path).expect("bundled SDK TypeScript file");
+        for specifier in extract_relative_import_specifiers(&source) {
+            let target = resolve_sdk_import(name, &specifier);
+            if !files.contains_key(&target) {
+                missing.push(format!("{name} -> {specifier} (expected {target})"));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "bundled SDK resources contain dangling relative imports; add them to SDK_RESOURCES:\n  {}",
+        missing.join("\n  ")
+    );
 }
 
 // Contracts are one generated object in the SDK. Publish its members separately
@@ -225,13 +390,8 @@ fn main() {
             let sdk = repo.join("packages/plugin-sdk/src");
             collect_declared(&sdk, SDK_RESOURCES, "references/sdk/", &mut files);
             split_contracts(&mut files);
-            for relative in [
-                "plugins/shared",
-                "plugins/application/gateway",
-                "products/maka/bundle/src",
-            ] {
-                collect_sources(repo, &repo.join(relative), &mut files);
-            }
+            verify_sdk_imports(&files);
+            collect_declared(repo, SOURCE_RESOURCES, "references/source/", &mut files);
             let mut index = String::from(
                 "# Sources from this build\n\nRead a path with the skill resource reader. Paths under `references/source/` preserve checkout paths; SDK imports resolve to the existing `references/sdk/` resources.\n\n",
             );

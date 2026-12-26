@@ -37,6 +37,51 @@ private func check(_ error: UnsafeMutablePointer<CChar>?) throws {
     throw NshError(message: message)
 }
 
+/// An error of the app an ``NshAppView`` runs (``NshAppView/onAppError``).
+public struct NshAppError: Error, Sendable {
+    /// What went wrong.
+    public enum Kind: Sendable {
+        /// The app did not start: its bundle threw as it was evaluated, or
+        /// its engine could not be made.
+        case load
+        /// An exception escaped a callback (an event handler, a timer, a
+        /// promise). The app keeps running.
+        case uncaught
+        /// The app was stopped: it ran out of memory or went over a limit.
+        /// None of its JS runs again and its views stay as they were.
+        case stopped
+        /// A development update could not be evaluated; the app keeps the
+        /// modules that ran.
+        case hotUpdate
+        /// A file the app needs (a font) could not be loaded.
+        case asset
+
+        /// The kind of a `NSH_APP_ERROR_*`. One this module does not know is
+        /// `uncaught`: it does not claim that the app stopped.
+        fileprivate init(_ raw: UInt32) {
+            switch raw {
+            case UInt32(NSH_APP_ERROR_LOAD): self = .load
+            case UInt32(NSH_APP_ERROR_STOPPED): self = .stopped
+            case UInt32(NSH_APP_ERROR_HOT_UPDATE): self = .hotUpdate
+            case UInt32(NSH_APP_ERROR_ASSET): self = .asset
+            default: self = .uncaught
+            }
+        }
+    }
+
+    /// What went wrong.
+    public let kind: Kind
+    /// The message (`Error: boom`), without the stack.
+    public let message: String
+    /// The JS stack, mapped to the app's sources when the bundle has a source
+    /// map; `nil` for an error without one.
+    public let stack: String?
+
+    /// Whether the app cannot go on (`load` or `stopped`): fall back to
+    /// another build here.
+    public var isFatal: Bool { kind == .load || kind == .stopped }
+}
+
 /// Where the apps an `NshAppView` loads keep their caches, and how much each
 /// keeps: today the images they download, kept as the server sent them so
 /// they show again without a download (and offline).
@@ -108,6 +153,12 @@ private final class ErrorHandlerBox {
     init(_ handler: @escaping (String) -> Void) { self.handler = handler }
 }
 
+/// Holds an app error handler for the C callback.
+private final class AppErrorHandlerBox {
+    let handler: (NshAppError) -> Void
+    init(_ handler: @escaping (NshAppError) -> Void) { self.handler = handler }
+}
+
 /// A view running a nsh app. Add it to any hierarchy, then load a bundle,
 /// a signed package or (with `NativeShellDev.xcframework`) a dev server.
 /// Loading again replaces the running app; the app stops when the view is
@@ -144,9 +195,10 @@ public final class NshAppView: UIView {
         nsh_app_destroy(app)
     }
 
-    /// Receives fatal app errors (load failures, uncaught JS exceptions) on
-    /// the main thread. They are always logged; development builds also
-    /// show them over the app.
+    /// Receives the app's errors as text (load failures, uncaught JS
+    /// exceptions, which the app outlives, an app stopped by a limit) on the
+    /// main thread. They are always logged; development builds also show them
+    /// over the app. ``onAppError`` tells them apart.
     public var onError: ((String) -> Void)? {
         didSet {
             guard let onError else {
@@ -162,6 +214,33 @@ public final class NshAppView: UIView {
                 },
                 box,
                 { context in Unmanaged<ErrorHandlerBox>.fromOpaque(context!).release() }
+            )
+        }
+    }
+
+    /// Receives the app's errors with their parts on the main thread: what
+    /// went wrong, whether the app can go on (``NshAppError/isFatal``), the
+    /// message and the stack. ``onError`` hears the same errors, first. The
+    /// handler may load another app in this view.
+    public var onAppError: ((NshAppError) -> Void)? {
+        didSet {
+            guard let onAppError else {
+                nsh_app_set_app_error_handler(app, nil, nil, nil)
+                return
+            }
+            let box = Unmanaged.passRetained(AppErrorHandlerBox(onAppError)).toOpaque()
+            nsh_app_set_app_error_handler(
+                app,
+                { context, kind, message, stack in
+                    let box = Unmanaged<AppErrorHandlerBox>.fromOpaque(context!).takeUnretainedValue()
+                    box.handler(NshAppError(
+                        kind: NshAppError.Kind(kind),
+                        message: String(cString: message),
+                        stack: stack.map { String(cString: $0) }
+                    ))
+                },
+                box,
+                { context in Unmanaged<AppErrorHandlerBox>.fromOpaque(context!).release() }
             )
         }
     }
@@ -357,7 +436,9 @@ public final class NshAppView: UIView {
     /// Runs a verified package (``NshTrust/openPackage(at:)``).
     public func run(_ package: NshPackage) {
         guard let handle = package.take() else {
-            onError?("the package already ran")
+            let message = "the package already ran"
+            onError?(message)
+            onAppError?(NshAppError(kind: .load, message: message, stack: nil))
             return
         }
         nsh_app_run_package(app, handle)

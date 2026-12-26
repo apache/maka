@@ -37,6 +37,10 @@ pub struct List {
     #[serde(default)]
     #[schemars(range(max = 9007199254740991u64))]
     pub offset: u64,
+    /// Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),
+    /// `false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_only: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,6 +49,9 @@ pub struct Target {
     pub session_id: String,
     #[serde(rename = "ref")]
     pub reference: String,
+    /// Optional visibility guard: when set, rejects resources outside that visibility scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_only: Option<bool>,
 }
 /// Exclusive cursor in this original target's native Data/Resize log. A Data
 /// delivery can combine adjacent records; its sequence is the last consumed
@@ -114,6 +121,9 @@ pub struct Start {
     pub size: Option<TerminalSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Launch as a human-only terminal invisible to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_only: Option<bool>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

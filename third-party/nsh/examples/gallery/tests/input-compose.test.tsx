@@ -1,7 +1,7 @@
 // What an input method composes counts in a multiline input's height: a
 // composition that wraps the line grows the input before it commits, as
 // the text it commits will, and the value stays what was committed.
-// Headless, and on macOS (`nsh test --target macos`).
+// Headless, and on macOS and Windows (`nsh test --target macos|windows`).
 import { expect, open, test } from "nsh/test";
 
 const desktop = { width: 600, height: 500, platform: "macos" } as const;

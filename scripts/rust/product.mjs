@@ -90,7 +90,7 @@ async function product(action, args) {
   const env = { ...process.env, MAKA_UI_BUNDLER: await uiCompiler() };
   await run(['products/maka/bundle/scripts/build.mjs', ...(action === 'build' ? args : [])], env);
   if (action === 'test' && tests.length > 0) {
-    await run(['--test', '--test-concurrency=1', ...args, ...tests], env);
+    await run(['--test', ...args, ...tests], env);
   }
 }
 

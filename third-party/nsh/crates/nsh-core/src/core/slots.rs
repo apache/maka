@@ -88,6 +88,8 @@ pub(super) fn split(attrs: &Attrs) -> (Attrs, Attrs) {
                 drawing: r.drawing.clone(),
                 selectable_view: r.selectable_view,
                 continues_text: r.continues_text,
+                selection_document: r.selection_document.clone(),
+                document_line: r.document_line,
                 render: r.render.clone(),
                 ..Default::default()
             }

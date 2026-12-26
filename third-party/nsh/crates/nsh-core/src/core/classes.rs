@@ -215,6 +215,15 @@ impl Part {
     }
 }
 
+/// The header colors resolved from a screen's `Part::Header` classes and
+/// inline style, cached so unchanged restyles do not resend `ScreenConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeaderColors {
+    pub(super) background: Option<Color>,
+    pub(super) title: Option<Color>,
+    pub(super) tint: Option<Color>,
+}
+
 /// What only some nodes have ([`super::Node`]'s `parts`).
 #[derive(Debug, Default)]
 pub(super) struct NodeParts {
@@ -232,6 +241,8 @@ pub(super) struct NodeParts {
     /// `contentClass`; a typed list has none): they are parsed again when
     /// the theme or the design tokens they read change.
     class_names: Vec<(Part, Box<str>)>,
+    /// The last resolved colors of [`Part::Header`].
+    header: Option<HeaderColors>,
     /// The group whose press it shows as a part (`Prop::ProjectedActive`).
     active_group: Option<&'static str>,
     /// It was last styled with that group's press.
@@ -379,6 +390,12 @@ impl<M: TextEngine> Core<M> {
         self.appearance.resolve(system) == ColorScheme::Dark
     }
 
+    /// The appearance the app asked for (`nsh.json` `"appearance"`, TS
+    /// `setColorScheme`, [`crate::element::set_color_scheme`]).
+    pub fn appearance(&self) -> Appearance {
+        self.appearance
+    }
+
     /// The appearance the app asks for (`nsh.json` `"appearance"`, TS
     /// `setColorScheme`, [`crate::element::set_color_scheme`]): what
     /// `dark:` variants and the components' theme follow in place of the
@@ -426,7 +443,6 @@ impl<M: TextEngine> Core<M> {
             self.all_hero_links_changed();
         }
         self.restyle_where(changed);
-        self.parts_restyled();
     }
 
     /// The platform reports interaction states of view `id` (`active:`,
@@ -531,8 +547,14 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .any(|&(k, imp_id, _)| k == key && imp_id == id);
         let held = self.components.touch.pressed.contains(&Some(id)) || impulse_held;
+        // Another state of a view the core blurred as it left the window,
+        // reported before the platform took the focus off it: no new focus.
+        let blurred = self.blur_told == Some(id) && self.out_of_window(key);
         let node = &mut self.nodes[key as usize];
         let mut new = node.states & !REPORTED | states & REPORTED;
+        if blurred {
+            new &= !state::FOCUSED;
+        }
         if held {
             new |= state::PRESSED;
         }
@@ -611,6 +633,7 @@ impl<M: TextEngine> Core<M> {
             let given_back = self.pointer_focus_back.take() == Some(id);
             self.focus_by_pointer = given_back || self.modality == Some(InputModality::Pointer);
             self.blur_held = false;
+            self.blur_told.take_if(|told| *told == id);
         } else if self.focus == Some((key, id)) {
             self.focus = None;
             self.blur_held = true;
@@ -790,6 +813,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn update_focus_within(&mut self) {
         self.focus_moved = false;
         self.blur_held = false;
+        self.disabled_focus = true;
         let focus = self
             .focus
             .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id));
@@ -806,11 +830,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // The focus inside a subtree taken out of the window but kept (a
-        // ref holds it): no platform reports it left, as it reports only
-        // another view taking it, so the core blurs it here (#4757).
-        if let (Some((key, id)), Some(&(top, top_id))) = (focus, chain.last())
-            && top != self.root
-            && !self.windows.contains_key(&top_id)
+        // ref holds it): not every platform reports it left, so the core
+        // blurs it here (#4757).
+        if let Some((key, id)) = focus
+            && self.out_of_window(key)
         {
             chain.clear();
             self.focus = None;
@@ -871,6 +894,38 @@ impl<M: TextEngine> Core<M> {
                 .push(JsEvent::Event(id, EventKind::Blur, EventPayload::None));
         }
         self.commands.push((id, Command::Blur));
+        self.blur_told = Some(id);
+    }
+
+    /// Whether the app is not to hear `event`, a focus or blur the platform
+    /// reports on view `id`, as the core blurred the view when it left the
+    /// window. Some platforms (UIKit, Android) report that blur too as the
+    /// native view goes, maybe after the app put the view back: only a new
+    /// focus in the window makes the next blur a new one. A focus reported
+    /// with the view out of the window is over already, as its blur is.
+    pub fn blur_told(&mut self, id: NodeId, event: EventKind) -> bool {
+        if self.blur_told != Some(id) {
+            return false;
+        }
+        match event {
+            EventKind::Blur => true,
+            EventKind::Focus => {
+                let out = self.key(id).is_ok_and(|key| self.out_of_window(key));
+                if !out {
+                    self.blur_told = None;
+                }
+                out
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `key` is in a subtree that no window shows.
+    pub(super) fn out_of_window(&self, mut key: Key) -> bool {
+        while self.nodes[key as usize].parent != NO_KEY {
+            key = self.nodes[key as usize].parent;
+        }
+        key != self.root && !self.windows.contains_key(&self.nodes[key as usize].id)
     }
 
     /// Whether the keyboard focus is on view `id` or a view inside it
@@ -911,6 +966,7 @@ impl<M: TextEngine> Core<M> {
             node.states &= !state::DISABLED;
         }
         if node.states != before {
+            self.disabled_focus |= disabled;
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }
@@ -1094,6 +1150,7 @@ impl<M: TextEngine> Core<M> {
         if self.class_env.reduce_motion {
             crate::transition::reduce_motion(&mut style);
         }
+        style.borders.widths = self.used_borders(style.borders.widths);
         if !node.is_overlay()
             && node
                 .layout
@@ -1277,7 +1334,13 @@ impl<M: TextEngine> Core<M> {
         match part {
             Part::Header => {
                 if self.nodes[key as usize].kind == Kind::Screen {
-                    self.mark(key, dirty::SCREEN);
+                    let colors = self.header_colors(key);
+                    if let Some(parts) = self.nodes[key as usize].parts.as_deref_mut()
+                        && parts.header != colors
+                    {
+                        parts.header = colors;
+                        self.mark(key, dirty::SCREEN);
+                    }
                 }
             }
             Part::Content => {
@@ -1290,6 +1353,18 @@ impl<M: TextEngine> Core<M> {
             }
             _ => {}
         }
+    }
+
+    /// The background, title and tint colors resolved from `key`'s
+    /// `Part::Header` classes and inline style; `None` when it has neither.
+    pub(super) fn header_colors(&self, key: Key) -> Option<HeaderColors> {
+        let style = self.part_resolved(key, Part::Header)?;
+        let background = style.view.background_color;
+        Some(HeaderColors {
+            background: (background.0 & 0xff != 0).then_some(background),
+            title: style.text.color,
+            tint: style.view.tint_color,
+        })
     }
 
     /// The padding, gaps and cell alignment a list's `contentClass` sets.
@@ -1395,20 +1470,6 @@ impl<M: TextEngine> Core<M> {
         }
         if content {
             self.part_changed(key, Part::Content);
-        }
-    }
-
-    /// The parts whose classes resolve again when the environment changes
-    /// (a header's `dark:` colors).
-    fn parts_restyled(&mut self) {
-        let keys: Vec<(Key, Part)> = self
-            .nodes
-            .iter()
-            .filter_map(|(k, n)| Some((k as Key, n.parts.as_deref()?)))
-            .flat_map(|(k, p)| p.classes.iter().map(move |(part, _)| (k, *part)))
-            .collect();
-        for (key, part) in keys {
-            self.part_changed(key, part);
         }
     }
 
@@ -1719,21 +1780,28 @@ impl<M: TextEngine> Core<M> {
         self.components.environment.window
     }
 
-    /// Restyles the nodes whose classes depend on any of `changed`.
+    /// Restyles the nodes and node parts whose classes depend on any of `changed`.
     pub(super) fn restyle_where(&mut self, changed: u16) {
         if changed == 0 {
             return;
         }
-        let keys: Vec<_> = self
-            .nodes
-            .iter()
-            .filter_map(|(k, n)| {
-                let classes = n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0);
-                let motion = changed & deps::MOTION != 0
-                    && (n.view_style.transition.is_some() || n.view_style.animation.is_some());
-                (classes || motion).then_some((k as Key, classes, motion))
-            })
-            .collect();
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        for (k, n) in self.nodes.iter() {
+            let classes = n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0);
+            let motion = changed & deps::MOTION != 0
+                && (n.view_style.transition.is_some() || n.view_style.animation.is_some());
+            if classes || motion {
+                keys.push((k as Key, classes, motion));
+            }
+            if let Some(node_parts) = n.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & changed != 0 {
+                        parts.push((k as Key, *part));
+                    }
+                }
+            }
+        }
         for (key, classes, motion) in keys {
             if classes {
                 self.restyle(key);
@@ -1741,6 +1809,9 @@ impl<M: TextEngine> Core<M> {
             if motion {
                 self.mark(key, dirty::VIEW);
             }
+        }
+        for (key, part) in parts {
+            self.part_changed(key, part);
         }
     }
 
@@ -2387,7 +2458,12 @@ impl<M: TextEngine> Core<M> {
     /// The nearest ancestor of `key` that is `@container` `name` (`""`:
     /// any container).
     fn container_of(&self, key: Key, name: &str) -> Option<Key> {
-        let mut k = self.nodes[key as usize].parent;
+        self.container_from(self.nodes[key as usize].parent, name)
+    }
+
+    /// The nearest node from `k` upward (inclusive) that is `@container`
+    /// `name` (`""`: any container).
+    fn container_from(&self, mut k: Key, name: &str) -> Option<Key> {
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.classes.as_ref().is_some_and(|c| {
@@ -2422,11 +2498,62 @@ impl<M: TextEngine> Core<M> {
         self.content_width(self.container_of(key, name)?)
     }
 
-    /// `key` was inserted: its classes and those under it were resolved
-    /// where it was (detached, before the insert, no container around), so
-    /// those reading a container now in an `@container` resolve again.
-    pub(super) fn container_moved(&mut self, key: Key) {
-        if self.container_of(key, "").is_none() {
+    /// Whether `k` or any ancestor of `k` is an `@container` or was detached
+    /// from one (`Node::left_container`).
+    fn has_container_or_left(&self, mut k: Key) -> bool {
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.left_container()
+                || node
+                    .classes
+                    .as_ref()
+                    .is_some_and(|c| !c.containers().is_empty())
+            {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
+    }
+
+    fn set_left_container(&mut self, key: Key, on: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.left_container() != on {
+            node.positional.set(Positional::LEFT_CONTAINER, on);
+            if on {
+                self.left_containers += 1;
+            } else {
+                self.left_containers -= 1;
+            }
+        }
+    }
+
+    /// `key` was detached from `old_parent`: remember if it left an
+    /// `@container` subtree so the next insert resolves its `@*` classes
+    /// without restyling during detach, closing animations, or unmount.
+    pub(super) fn container_detached(&mut self, key: Key, old_parent: Key) {
+        if self.has_container_or_left(old_parent) {
+            self.set_left_container(key, true);
+        }
+    }
+
+    /// `key` moved from `old_parent` to its current parent: its classes and
+    /// those under it were resolved under its previous containers, so if it
+    /// was detached from a container, or either `old_parent` or its new parent
+    /// sits in an `@container`, those reading a container resolve again.
+    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key) {
+        let new_parent = self.nodes[key as usize].parent;
+        if old_parent == new_parent {
+            return;
+        }
+        let left = self.nodes[key as usize].left_container();
+        if left {
+            self.set_left_container(key, false);
+        }
+        if !left
+            && !self.has_container_or_left(old_parent)
+            && self.container_from(new_parent, "").is_none()
+        {
             return;
         }
         if self.nodes[key as usize]
@@ -2713,6 +2840,7 @@ impl<M: TextEngine> Core<M> {
             } = style;
             let has_logical = !logical.is_empty();
             let sticky = super::prepare_layout(&mut layout, &mut view, &logical, &mut pending, rtl);
+            self.prepare_borders(&mut layout, &view);
             // An input clips whatever it sets; inputs never reach here.
             super::clip_overflow(&mut layout, view.overflow_hidden);
             let layout = self.layout.share(layout);
@@ -2918,6 +3046,7 @@ impl<M: TextEngine> Core<M> {
             font.italic,
             font.font_variant,
             font.font_feature_settings,
+            font.font_variation_settings,
         );
         if let Some(&w) = self.zero_advances.get(&at) {
             return w;
@@ -3333,7 +3462,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .map(|l| self.layout.style(l).padding)
             .or_else(|| node.rare().base_layout.as_deref().map(|s| s.padding));
-        let w = view.borders.widths;
+        let w = self.used_borders(view.borders.widths);
         let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
             border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
         };

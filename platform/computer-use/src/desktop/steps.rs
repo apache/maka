@@ -198,12 +198,11 @@ impl ContextState {
                     let _ = ax::AXUIElementSetMessagingTimeout(app, 0.35);
                     for window in ax::copy_ax_windows(app) {
                         let _ = ax::AXUIElementSetMessagingTimeout(window, 0.35);
-                        if ax::copy_bool_attr(window, "AXModal") == Some(true)
-                            || ax::copy_string_attr(window, "AXRole").as_deref() == Some("AXSheet")
+                        if (ax::copy_bool_attr(window, "AXModal") == Some(true)
+                            || ax::copy_string_attr(window, "AXRole").as_deref() == Some("AXSheet"))
+                            && let Some(id) = ax::ax_get_window_id(window)
                         {
-                            if let Some(id) = ax::ax_get_window_id(window) {
-                                modal.push(id)
-                            }
+                            modal.push(id)
                         }
                         core_foundation::base::CFRelease(window.cast());
                     }

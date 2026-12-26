@@ -12,6 +12,7 @@ repository.workspace = true
 [lints]
 workspace = true
 
+
 [dependencies]
 log.workspace = true
 

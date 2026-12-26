@@ -25,7 +25,7 @@ function Insets() {
  * chevron; a hairline above all but the first, the theme's hover fill. */
 function LinkRow(props: { icon: IconName; title: string; note: string; first?: boolean; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.99} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <View
         hoverStyle={hovered()}
         style={{
@@ -436,7 +436,7 @@ function Unsaved() {
               color: colors.text,
               backgroundColor: colors.field,
               borderWidth: 1,
-              borderColor: focused() ? colors.accent : colors.fieldBorder,
+              borderColor: focused() ? colors.text : colors.fieldBorder,
               borderRadius: radius.control,
               ...finish.field,
             }}
@@ -446,6 +446,14 @@ function Unsaved() {
           </Text>
         </Card>
       </Page>
+    </NavPage>
+  );
+}
+
+function Slid() {
+  return (
+    <NavPage title="Slide" {...header} animation="slide" header={<PageHeader title="Slide" />}>
+      <Page intro="This screen slid in, on desktop too, and slides out." />
     </NavPage>
   );
 }
@@ -496,7 +504,7 @@ function Headerless() {
             </Section>
           </Appear>
           <View style={{ flex: 1 }} />
-          <Button label="Back" onPress={() => nav.pop()} />
+          <Button variant="secondary" label="Back" onPress={() => nav.pop()} />
         </View>
       </View>
     </NavPage>
@@ -568,7 +576,7 @@ function ModalBody(props: { title: string; note: string; body: string; fullScree
           <Insets />
         </Section>
         <View style={{ flex: 1 }} />
-        <Button label="Close" onPress={props.onClose} />
+        <Button variant="secondary" label="Close" onPress={props.onClose} />
       </View>
     </View>
   );
@@ -782,6 +790,7 @@ export function Navigation() {
               <LinkRow icon="text" title="Long custom title" note="headerTitle, clamped" onPress={push(LongTitle)} />
               <LinkRow icon="sliders" title="Native bar buttons" note="ios.headerRightItems" onPress={push(NativeBarButtons)} />
               <LinkRow icon="mobile" title="No header" note="headerVisible={false}" onPress={push(Headerless)} />
+              <LinkRow icon="nav" title="Slide in" note='animation="slide"' onPress={push(Slid)} />
               <LinkRow icon="spark" title="Fade in" note='animation="fade"' onPress={push(Faded)} />
               <LinkRow icon="animation" title="No animation" note='animation="none"' onPress={push(Instant)} />
               <LinkRow icon="back" title="No swipe back" note="popOnSwipe={false}" onPress={push(Locked)} />

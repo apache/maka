@@ -193,6 +193,10 @@ pub enum JsEvent {
         /// props reading the latest value, and a later `Render` of the key
         /// sets that value in place (no new holder).
         func: Option<std::rc::Rc<dyn super::CallbackHandle>>,
+        /// With `func`: JS calls it again for each value, as a prop's
+        /// function (one given in a prop's data, a table column's
+        /// `renderCell`), instead of once with props reading the value.
+        call: bool,
     },
     /// No element of the component's render (`prop`, `key`) is placed any
     /// more ([`Self::Render`]): JS removes its holder and disposes what it
@@ -209,6 +213,17 @@ pub enum JsEvent {
     /// would be made now: JS renders them in their place.
     #[doc(hidden)]
     Rows(Vec<NodeId>),
+    /// The user typed into an input whose text is bound in the view of the
+    /// Rust component hosted by `host` (or of one in it), maybe to a prop JS
+    /// gives it: one JS gives props and listens to. JS sends a prop that
+    /// changes; from here on it also sends a text or a number that was
+    /// written and stayed as it was, for the input to go back to
+    /// ([`crate::reactive::Graph::edited`]).
+    #[doc(hidden)]
+    Typed {
+        /// The component's host node.
+        host: NodeId,
+    },
     /// The result of call `call` (its promise settles).
     Reply {
         /// The call number.
@@ -234,6 +249,7 @@ impl fmt::Debug for JsEvent {
             } => write!(f, "Render({host}, {prop}, {key})"),
             JsEvent::Unrender { host, prop, key } => write!(f, "Unrender({host}, {prop}, {key})"),
             JsEvent::Rows(ids) => write!(f, "Rows({ids:?})"),
+            JsEvent::Typed { host } => write!(f, "Typed({host})"),
             JsEvent::Reply { call, result } => write!(f, "Reply({call}, ok: {})", result.is_ok()),
         }
     }

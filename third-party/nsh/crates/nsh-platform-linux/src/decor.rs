@@ -3,9 +3,9 @@
 //!
 //! Order, bottom to top (CSS painting order): outer shadows (`boxShadow`
 //! layers, last first), the background color, gradients (last first), inset shadows (inside the padding box),
-//! the children, the border and the outline. The border is drawn over the
-//! children, as UIKit draws layer borders: the core places content inside
-//! the border, so only overflowing children reach under it. Filters ([`push_filters`]) wrap all of it.
+//! the view's own content, the border, the children and the outline. A view
+//! that clips its children has the border over them, since it clips them to
+//! its border box (`view.rs`). Filters ([`push_filters`]) wrap all of it.
 //!
 //! Not drawn: `mixBlendMode` and `backdropFilter` need what lies behind the
 //! view, which a widget's snapshot does not have (GTK 4.22's copy / paste
@@ -31,7 +31,8 @@ use std::{cell::RefCell, collections::VecDeque};
 
 use gtk4::{self as gtk, gdk, graphene, gsk, prelude::*};
 use nsh_core::{
-    BorderStyle, Color, Filter, Gradient, GradientKind, GradientSize,
+    BorderStyle, ClipPath, Color, Filter, Gradient, GradientKind, GradientSize,
+    canvas::FillRule,
     geometry::{Corners, Percentage, Points, Radians, Size, bounds, deg, point, size},
     shape::{self, Segment},
 };
@@ -302,6 +303,43 @@ pub(crate) fn push_clip(snapshot: &gtk::Snapshot, state: &ViewState) {
         Some(shape) => snapshot.push_fill(&shape.path(), gsk::FillRule::Winding),
         None => snapshot.push_rounded_clip(&state.rounded_bounds()),
     }
+}
+
+/// Clips what follows to `clip`'s outline in a box of `size`, until the
+/// snapshot pops it.
+pub(crate) fn push_clip_path(snapshot: &gtk4::Snapshot, clip: &ClipPath, size: Size<Points>) {
+    // GSK keeps a path's raster by the path's identity: the outline of a clip
+    // that stays is made once, however often what is in it draws again.
+    const CLIPS: usize = 32;
+    thread_local! {
+        static OUTLINES: RefCell<VecDeque<(ClipPath, Size<Points>, gsk::Path)>> =
+            const { RefCell::new(VecDeque::new()) };
+    }
+    let path = OUTLINES.with_borrow_mut(|cache| {
+        if let Some(i) = cache.iter().position(|(c, s, _)| *s == size && c == clip)
+            && let Some(entry) = cache.remove(i)
+        {
+            let path = entry.2.clone();
+            cache.push_front(entry);
+            return path;
+        }
+        let path = gsk::PathBuilder::new();
+        clip.outline(size, &mut |s| match s {
+            Segment::Move(p) => path.move_to(p.x.0, p.y.0),
+            Segment::Line(p) => path.line_to(p.x.0, p.y.0),
+            Segment::Cubic([a, b, p]) => path.cubic_to(a.x.0, a.y.0, b.x.0, b.y.0, p.x.0, p.y.0),
+            Segment::Close => path.close(),
+        });
+        let path = path.to_path();
+        cache.truncate(CLIPS - 1);
+        cache.push_front((clip.clone(), size, path.clone()));
+        path
+    });
+    let rule = match clip.fill_rule() {
+        FillRule::NonZero => gsk::FillRule::Winding,
+        FillRule::EvenOdd => gsk::FillRule::EvenOdd,
+    };
+    snapshot.push_fill(&path, rule);
 }
 
 /// Masks what follows with the view's `maskImage`, until the matching pop;
@@ -670,9 +708,8 @@ fn outset_shadow(
     snapshot.pop();
 }
 
-/// Shadows, the background, gradients and inset shadows, under the
-/// content; the border too when the children are not clipped. `soft`
-/// draws outer shadows as blurred shapes ([`soft_shadows`]).
+/// Shadows, the background, gradients and inset shadows, under the content.
+/// `soft` draws outer shadows as blurred shapes ([`soft_shadows`]).
 pub(crate) fn draw_background(
     snapshot: &gtk::Snapshot,
     state: &ViewState,
@@ -714,7 +751,10 @@ pub(crate) fn draw_background(
 
     let bg = state.background();
     let gradients = effects.map_or(&[][..], |e| &e.background_images[..]);
-    if !bg.is_transparent() || !gradients.is_empty() {
+    // `backgroundClip: "text"`: painted inside the glyphs instead
+    // ([`draw_text_background`]).
+    let clip_text = clips_background_to_text(state);
+    if !clip_text && (!bg.is_transparent() || !gradients.is_empty()) {
         let round = radii.iter().any(|&r| r > 0.0);
         if let Some(shape) = &shape {
             snapshot.push_fill(&shape.path(), gsk::FillRule::Winding);
@@ -758,8 +798,44 @@ pub(crate) fn draw_background(
     }
 }
 
-/// The border and the outline, over the children (as UIKit draws layer
-/// borders, so content the core placed under a border never covers it).
+/// Whether the view's background goes inside its text's glyphs
+/// (`backgroundClip: "text"` on a view with text).
+fn clips_background_to_text(state: &ViewState) -> bool {
+    state.text.is_some()
+        && state
+            .style
+            .effects
+            .as_deref()
+            .is_some_and(|e| e.background_clip_text)
+}
+
+/// The background color and gradients of a `backgroundClip: "text"` view,
+/// inside its glyphs, under the text itself.
+pub(crate) fn draw_text_background(snapshot: &gtk::Snapshot, state: &ViewState) {
+    if !clips_background_to_text(state) {
+        return;
+    }
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let bg = state.background();
+    let gradients = state
+        .style
+        .effects
+        .as_deref()
+        .map_or(&[][..], |e| &e.background_images[..]);
+    if w <= 0.0 || h <= 0.0 || (bg.is_transparent() && gradients.is_empty()) {
+        return;
+    }
+    crate::text::draw_clipped_background(snapshot, state, |snapshot| {
+        if !bg.is_transparent() {
+            snapshot.append_color(&rgba(bg), &graphene::Rect::new(0.0, 0.0, w, h));
+        }
+        for g in gradients.iter().rev() {
+            draw_gradient(snapshot, g, w, h);
+        }
+    });
+}
+
+/// The border.
 pub(crate) fn draw_border(snapshot: &gtk::Snapshot, state: &ViewState) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     if w <= 0.0 || h <= 0.0 {
@@ -767,18 +843,22 @@ pub(crate) fn draw_border(snapshot: &gtk::Snapshot, state: &ViewState) {
     }
     // With the animated color: a border declared transparent shows once
     // its color is animated.
-    let border = state.borders().is_visible();
-    let o = state.style.outline;
-    if !border && !o.is_visible() {
-        return;
-    }
-    let radii = state.radii();
-    let continuous = Shape::of(state).is_some();
-    if border {
-        let outline = rounded(graphene::Rect::new(0.0, 0.0, w, h), radii);
+    if state.borders().is_visible() {
+        let outline = rounded(graphene::Rect::new(0.0, 0.0, w, h), state.radii());
         draw_borders(snapshot, state, &outline);
     }
+}
+
+/// The outline, over the children.
+pub(crate) fn draw_outline(snapshot: &gtk::Snapshot, state: &ViewState) {
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let o = state.style.outline;
     if o.is_visible() {
+        let radii = state.radii();
+        let continuous = Shape::of(state).is_some();
         // Outside the border box by `offset`; rounded corners follow the
         // border radius outwards, square ones stay square.
         let (d, width) = ((o.offset + o.width).0, o.width.0);

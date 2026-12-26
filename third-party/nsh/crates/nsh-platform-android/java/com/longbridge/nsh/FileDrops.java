@@ -24,7 +24,14 @@ import java.util.List;
 /**
  * Files dragged in from other apps (`onFileDragEnter`, `onFileDragLeave`,
  * `onFileDrop`), as another app in split screen or a freeform window drags
- * them (`View.DRAG_FLAG_GLOBAL`).
+ * them (`View.DRAG_FLAG_GLOBAL`), and text dragged in from another app or
+ * from the app's own text (`TextDrop`, a Rust component's such as
+ * `RichEditor`'s).
+ *
+ * <p>A text drag goes to the inputs under it, which take text themselves;
+ * where none is, the closest view around the drop that listens to text drops
+ * and is enabled hears the text, and its HTML when the drag has some, as on
+ * iOS. It has no enter or leave.
  *
  * <p>Android sends a drag's events to the views under it that took interest
  * when it started; the surface's view takes drags that offer content rather
@@ -51,6 +58,8 @@ final class FileDrops implements View.OnDragListener {
     private int target;
     /** The drag in progress offers files. */
     private boolean files;
+    /** The drag in progress offers text only. */
+    private boolean text;
 
     FileDrops(Mounter mounter, View root) {
         this.mounter = mounter;
@@ -66,12 +75,19 @@ final class FileDrops implements View.OnDragListener {
         return false;
     }
 
+    /** Whether a drag offers text (plain or HTML). */
+    static boolean offersText(ClipDescription description) {
+        return description != null && (description.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
+                || description.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML));
+    }
+
     @Override
     public boolean onDrag(View v, DragEvent e) {
         switch (e.getAction()) {
             case DragEvent.ACTION_DRAG_STARTED:
                 files = offersFiles(e.getClipDescription());
-                return files;
+                text = !files && offersText(e.getClipDescription());
+                return files || text;
             case DragEvent.ACTION_DRAG_ENTERED:
                 return true;
             case DragEvent.ACTION_DRAG_LOCATION:
@@ -81,10 +97,11 @@ final class FileDrops implements View.OnDragListener {
                 setTarget(0, true);
                 return true;
             case DragEvent.ACTION_DROP:
-                return drop(e);
+                return text ? dropText(e) : drop(e);
             case DragEvent.ACTION_DRAG_ENDED:
                 setTarget(0, true);
                 files = false;
+                text = false;
                 return true;
             default:
                 return false;
@@ -108,6 +125,49 @@ final class FileDrops implements View.OnDragListener {
             v = p instanceof View ? (View) p : null;
         }
         return 0;
+    }
+
+    /** The view at ({@code x}, {@code y}) of {@code root} that takes a drop of text, 0 when none. */
+    static int textTargetAt(Mounter mounter, View root, float x, float y) {
+        for (View v = TouchTracker.deepest(root, x, y); v != null; ) {
+            if (v instanceof Node) {
+                int id = ((Node) v).nodeId();
+                if (mounter.takesTextDrops(id)) return id;
+            }
+            if (v == root) break;
+            ViewParent p = v.getParent();
+            v = p instanceof View ? (View) p : null;
+        }
+        return 0;
+    }
+
+    /**
+     * A drop of text no input took: whether a view there takes it. Its plain text is each item's text, or what
+     * its HTML reads as, joined by line breaks; its HTML the items' HTML, joined by {@code <br>}. Only text the drag
+     * carries is read: an item that is a URI is no text here.
+     */
+    private boolean dropText(DragEvent e) {
+        float x = e.getX(), y = e.getY();
+        int id = textTargetAt(mounter, root, x, y);
+        ClipData clip = e.getClipData();
+        if (id == 0 || clip == null) return false;
+        StringBuilder plain = new StringBuilder(), html = new StringBuilder();
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            ClipData.Item item = clip.getItemAt(i);
+            CharSequence itemText = item.getText();
+            String itemHtml = item.getHtmlText();
+            if (itemText == null && itemHtml != null) itemText = android.text.Html.fromHtml(itemHtml, 0).toString();
+            if (itemText == null) continue;
+            if (plain.length() > 0) plain.append('\n');
+            plain.append(itemText);
+            if (itemHtml != null) {
+                if (html.length() > 0) html.append("<br>");
+                html.append(itemHtml);
+            }
+        }
+        if (plain.length() == 0 && html.length() == 0) return false;
+        mounter.textDrop(id, plain.toString(), html.toString(), x, y);
+        return true;
     }
 
     /** Makes {@code id} the destination; {@code leave}: the previous one hears it left. */

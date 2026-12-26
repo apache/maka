@@ -143,6 +143,54 @@ pub(crate) fn show(surface: &Surface) -> gtk::Window {
     window
 }
 
+/// A theme in the user's `~/.config/gtk-4.0/gtk.css`, at the priority GTK
+/// loads that file with, until it is dropped.
+pub(crate) struct UserTheme(gtk::CssProvider);
+
+impl UserTheme {
+    pub(crate) fn new(css: &str) -> Self {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(css);
+        gtk::style_context_add_provider_for_display(
+            &gtk::gdk::Display::default().expect("a display"),
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER,
+        );
+        Self(provider)
+    }
+}
+
+impl Drop for UserTheme {
+    fn drop(&mut self) {
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_remove_provider_for_display(&display, &self.0);
+        }
+    }
+}
+
+/// What `widget`, in a shown window, draws: its pixels in rows, red, green,
+/// blue and (premultiplied) alpha.
+pub(crate) fn pixels(widget: &impl IsA<gtk::Widget>) -> Vec<[u8; 4]> {
+    let (w, h) = (widget.width() as f32, widget.height() as f32);
+    let snapshot = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(widget)).snapshot(&snapshot, f64::from(w), f64::from(h));
+    let Some(node) = snapshot.to_node() else {
+        return Vec::new();
+    };
+    let texture = widget
+        .native()
+        .and_then(|n| n.renderer())
+        .expect("a shown window has a renderer")
+        .render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w, h)));
+    let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+    let (bytes, stride) = downloader.download_bytes();
+    bytes
+        .chunks(stride)
+        .flat_map(|row| row[..w as usize * 4].as_chunks::<4>().0.to_vec())
+        .collect()
+}
+
 /// Runs the GTK thread's main loop until `done`, for five seconds at most:
 /// whether it is done.
 pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
@@ -157,4 +205,28 @@ pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         }
     }
     true
+}
+
+/// Flushes the engine again until it reports idle: a flush that ends while
+/// something is still due (a timer coming due as it ran) answers false once
+/// and nothing more.
+pub(crate) fn flush(surface: &Surface) {
+    let (sent, received) = mpsc::channel();
+    let send = || {
+        let sent = sent.clone();
+        surface.control(|control| {
+            control.flush(move |idle| {
+                let _ = sent.send(idle);
+            });
+        });
+    };
+    send();
+    assert!(wait_until(|| match received.try_recv() {
+        Ok(true) => true,
+        Ok(false) => {
+            send();
+            false
+        }
+        Err(_) => false,
+    }));
 }

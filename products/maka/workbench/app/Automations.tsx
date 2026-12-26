@@ -33,7 +33,8 @@ import {
   type ViewRef,
   type ViewStyle,
 } from 'nsh';
-import { Input, Popover, Tab } from 'nsh/base';
+import { Popover, Tab } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentScheduleChange,

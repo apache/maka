@@ -882,3 +882,183 @@ async fn codex_reads_delegated_thread_call_outputs_and_skips_configuration_updat
         Err(Error::Unsupported(_))
     ));
 }
+
+#[tokio::test]
+async fn codex_handles_encrypted_content_blocks_and_fails_closed_on_malformed() {
+    use maka_session_import::ExactPart;
+
+    let valid = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check memory"}]}}),
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":[
+            {"type":"input_text","text":"ok"},
+            {"type":"encrypted_content","encrypted_content":"enc-tool-payload"}
+        ]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[
+            {"type":"output_text","text":"Done."},
+            {"type":"encrypted_content","encrypted_content":"enc-asst-payload"}
+        ]}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","id":"fco_del","name":"create_thread","output":[
+            {"type":"output_text","text":"Delegated prompt"},
+            {"type":"encrypted_content","encrypted_content":"enc-del-payload"}
+        ]}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t2","item":{
+            "type":"AgentMessage",
+            "id":"msg_ev",
+            "content":[
+                {"type":"Text","text":"Event reply"},
+                {"type":"encrypted_content","encrypted_content":"enc-ev-payload"}
+            ]
+        }}}),
+    ]);
+
+    let (transcript, sink) = read_exact(&valid, "source").await.unwrap();
+    assert_eq!(transcript.title, "Check memory");
+
+    let mut saw_tool_return = false;
+    let mut saw_asst = false;
+    for message in &sink.messages {
+        for part in &message.parts {
+            match part {
+                ExactPart::ToolReturn {
+                    call_id,
+                    output,
+                    projection,
+                    ..
+                } if call_id == "call_1" => {
+                    saw_tool_return = true;
+                    assert_eq!(projection.len(), 1);
+                    match output {
+                        maka_agent_facts::tool_output::ToolOutput::Json(value) => {
+                            assert_eq!(value.as_array().unwrap().len(), 2);
+                            assert_eq!(value[1]["encrypted_content"], "enc-tool-payload");
+                        }
+                        other => panic!("expected raw JSON tool output, got {other:?}"),
+                    }
+                }
+                ExactPart::Model {
+                    part: maka_agent_facts::model::ModelPart::Text { text, .. },
+                } if text.chunks().collect::<String>() == "Done." => {
+                    saw_asst = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_tool_return);
+    assert!(saw_asst);
+
+    // Malformed encrypted_content (missing or non-string payload) still fails closed.
+    let bad_tool = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"call_1","name":"exec","arguments":"{}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":[{"type":"encrypted_content","encrypted_content":42}]}}),
+    ]);
+    assert!(matches!(
+        read_exact(&bad_tool, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+
+    let bad_asst = lines(vec![
+        meta(),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"encrypted_content"}]}}),
+    ]);
+    assert!(matches!(
+        read_exact(&bad_asst, "source").await,
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
+async fn codex_skips_nul_padded_lines_without_masking_corruption() {
+    let mut raw = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Before hole"}}),
+    ]);
+    raw.extend(std::iter::repeat_n(0u8, 3991));
+    raw.push(b'\n');
+    raw.extend_from_slice(&lines(vec![
+        json!({"type":"event_msg","payload":{"type":"agent_message","message":"After hole"}}),
+    ]));
+
+    let (exact_transcript, exact_sink) = read_exact(&raw, "source").await.unwrap();
+    assert_eq!(exact_transcript.title, "Before hole");
+    assert_eq!(exact_transcript.fingerprint.bytes, raw.len() as u64);
+    assert!(!exact_transcript.fingerprint.incomplete_tail);
+    assert_eq!(exact_sink.raw_records, 4);
+    assert_eq!(exact_sink.messages.len(), 2);
+
+    let legacy = read(&raw, "source").await.unwrap();
+    assert_eq!(legacy.records.len(), 2);
+
+    // Non-NUL corruption on an interior line must still fail closed with Error::Decode.
+    let mut corrupt = lines(vec![
+        meta(),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Before corrupt"}}),
+    ]);
+    corrupt.extend_from_slice(b"\0{broken}\n");
+    assert!(matches!(
+        read_exact(&corrupt, "source").await,
+        Err(Error::Decode { line: 3, .. })
+    ));
+    assert!(matches!(
+        read(&corrupt, "source").await,
+        Err(Error::Decode { line: 3, .. })
+    ));
+}
+
+#[tokio::test]
+async fn codex_accepts_forked_from_id_ancestor_session_meta_and_rejects_unrelated() {
+    let forked = lines(vec![
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "child-session",
+                "session_id": "parent-session",
+                "forked_from_id": "parent-session",
+                "cwd": "/work/child"
+            }
+        }),
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "parent-session",
+                "forked_from_id": "root-session",
+                "cwd": "/work/parent"
+            }
+        }),
+        json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "root-session",
+                "cwd": "/work/root"
+            }
+        }),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Continued from fork"}}),
+    ]);
+
+    let (exact_transcript, _) = read_exact(&forked, "child-session").await.unwrap();
+    assert_eq!(exact_transcript.cwd.as_deref(), Some("/work/child"));
+    assert_eq!(exact_transcript.title, "Continued from fork");
+
+    let legacy = read(&forked, "child-session").await.unwrap();
+    assert_eq!(legacy.cwd.as_deref(), Some("/work/child"));
+    assert_eq!(legacy.title, "Continued from fork");
+
+    // Unrelated secondary session_meta not declared via forked_from_id still fails closed.
+    let unrelated = lines(vec![
+        json!({"type":"session_meta","payload":{"id":"child-session","cwd":"/work/child"}}),
+        json!({"type":"session_meta","payload":{"id":"intruder-session","cwd":"/work/other"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Hello"}}),
+    ]);
+    assert!(matches!(
+        read_exact(&unrelated, "child-session").await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        read(&unrelated, "child-session").await,
+        Err(Error::Invalid(_))
+    ));
+}

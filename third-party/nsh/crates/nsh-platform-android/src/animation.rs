@@ -3,7 +3,7 @@
 //! Java as `[animating, (view, prop, value)*]` float arrays.
 
 use nsh_core::{
-    GestureValues, MAX_TRANSFORMS, MountItem, Transform,
+    GestureValues, MAX_TRANSFORMS, Matrix, MountItem, Transform,
     animation::{AnimationProp, AnimationValue, Finished, Graph, NodeId},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,16 +33,22 @@ fn argb(value: AnimationValue) -> f32 {
     }
 }
 
+/// How many values [`view_transform`] gives.
+const TRANSFORM_VALUES: usize = 9;
 /// Codes of the [`view_transform`] values, in order.
-const TRANSFORM_CODES: [f32; 8] = [1.0, 2.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0];
+const TRANSFORM_CODES: [f32; TRANSFORM_VALUES] = [1.0, 2.0, 4.0, 5.0, 6.0, 8.0, 9.0, 10.0, 13.0];
 
 /// A transform list as Android view properties: translation x / y (dp),
 /// scale x / y, rotation, rotation x / y (degrees) and the perspective
 /// term (`-1 / distance`, 0 for none; Java turns it into a camera
-/// distance). `value(i)` overrides entry `i` (an animated value). Skew has
-/// no view property and is dropped.
-pub(crate) fn view_transform(t: &Transform, value: impl Fn(usize) -> Option<f32>) -> [f32; 8] {
-    match t.matrix(value).decompose() {
+/// distance), and the skew, which Java draws itself (`Skew.java`).
+/// `value(i)` overrides entry `i` (an animated value).
+pub(crate) fn view_transform(
+    t: &Transform,
+    value: impl Fn(usize) -> Option<f32>,
+) -> [f32; TRANSFORM_VALUES] {
+    let matrix = t.matrix(value);
+    match matrix.decompose() {
         Some(d) => [
             d.translate[0].0,
             d.translate[1].0,
@@ -52,9 +58,25 @@ pub(crate) fn view_transform(t: &Transform, value: impl Fn(usize) -> Option<f32>
             d.rotate[0].to_degrees(),
             d.rotate[1].to_degrees(),
             d.perspective.map_or(0.0, |distance| -1.0 / distance.0),
+            skew(&matrix),
         ],
         // A zero scale: invisible.
-        None => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        None => [0.0; TRANSFORM_VALUES],
+    }
+}
+
+/// What [`Matrix::decompose`] leaves out of `m`, as a shear along x before
+/// the rest: how far x moves per unit of y. The images of the axes (the
+/// matrix's first two rows) are at right angles without one.
+fn skew(m: &Matrix) -> f32 {
+    let (x, y) = (&m.0[0..3], &m.0[4..7]);
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+    let shear = dot(x, y) / dot(x, x);
+    // Rounding of a rotation is no skew.
+    if shear.is_finite() && shear.abs() > 1e-6 {
+        shear as f32
+    } else {
+        0.0
     }
 }
 
@@ -72,7 +94,7 @@ struct SentView {
     background: Option<u32>,
     border_color: Option<u32>,
     color: Option<u32>,
-    transform: Option<[u32; 8]>,
+    transform: Option<[u32; TRANSFORM_VALUES]>,
     canvas: FxHashMap<u16, u32>,
     component: FxHashMap<u16, AnimationValue>,
 }
@@ -775,11 +797,11 @@ impl UiAnimation {
 #[cfg(test)]
 mod tests {
     use nsh_core::{
-        MountItem,
+        MountItem, Transform, TransformKind,
         animation::{AnimationOp, Driver, Easing},
     };
 
-    use super::UiAnimation;
+    use super::{UiAnimation, view_transform};
 
     fn timing(node: u32, frame_rate: Option<f32>) -> MountItem {
         MountItem::Animation(AnimationOp::Start {
@@ -793,6 +815,66 @@ mod tests {
             },
             animation: node,
         })
+    }
+
+    fn list(ops: &[(TransformKind, f32)]) -> Transform {
+        let mut list = Transform::IDENTITY;
+        for &(kind, value) in ops {
+            list.push(kind, value).expect("room");
+        }
+        list
+    }
+
+    /// The view properties and the skew within them make the matrix again.
+    #[test]
+    fn a_skew_and_the_view_properties_make_the_transform() {
+        use TransformKind::{Rotate, RotateX, RotateY, Scale, ScaleX, ScaleY, SkewX, SkewY};
+        for ops in [
+            &[(SkewX, 45.0)][..],
+            &[(SkewY, 45.0)],
+            &[(SkewX, 20.0), (SkewY, -35.0)],
+            &[(Rotate, 30.0), (SkewX, 20.0), (Scale, 0.8)],
+            &[(ScaleX, -1.5), (SkewX, 25.0), (ScaleY, 0.5)],
+            &[(RotateY, 40.0), (SkewY, 15.0)],
+            &[
+                (RotateX, 50.0),
+                (Rotate, 20.0),
+                (SkewX, -30.0),
+                (ScaleY, 2.0),
+            ],
+        ] {
+            let whole = list(ops).matrix(|_| None);
+            let [_, _, sx, sy, rotate, rotate_x, rotate_y, _, skew] =
+                view_transform(&list(ops), |_| None);
+            assert_ne!(skew, 0.0, "{ops:?}");
+            let parts = list(&[
+                (Rotate, rotate),
+                (RotateY, rotate_y),
+                (RotateX, rotate_x),
+                (ScaleX, sx),
+                (ScaleY, sy),
+                (SkewX, skew.atan().to_degrees()),
+            ])
+            .matrix(|_| None);
+            // Where the plane's axes go.
+            for i in 0..8 {
+                let (a, b) = (whole.0[i], parts.0[i]);
+                assert!((a - b).abs() < 1e-4, "{ops:?}: {whole:?} {parts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_transform_without_skew_has_none() {
+        use TransformKind::{Rotate, RotateX, RotateY, Scale, ScaleY};
+        for ops in [
+            &[][..],
+            &[(Rotate, 33.0), (Scale, 1.7), (ScaleY, 0.3)],
+            &[(RotateX, 50.0), (RotateY, 20.0), (Rotate, 75.0)],
+            &[(Scale, 0.0)],
+        ] {
+            assert_eq!(view_transform(&list(ops), |_| None)[8], 0.0, "{ops:?}");
+        }
     }
 
     #[test]
@@ -980,16 +1062,16 @@ mod tests {
             entries
         };
 
-        // First call emits opacity (1), all 8 transform channels (8), and sticky offset (1).
+        // First call emits opacity (1), all 9 transform channels (9), and sticky offset (1).
         let first = anim.outputs(|_, _, _| false);
         assert_eq!(first[0], 0.0);
-        assert_eq!(pairs(&first).len(), 10);
+        assert_eq!(pairs(&first).len(), 11);
 
         // Unchanged second call emits only the animating flag.
         let second = anim.outputs(|_, _, _| false);
         assert_eq!(second, vec![0.0]);
 
-        // Updating only translateX emits only transform code 1 (translateX), not all 8.
+        // Updating only translateX emits only transform code 1 (translateX), not all 9.
         anim.apply(MountItem::Animation(AnimationOp::Set {
             node: 2,
             value: 40.0,
@@ -1008,7 +1090,7 @@ mod tests {
         // Density change invalidation re-emits every bound property and sticky offset.
         anim.invalidate_sent();
         let rescaled = anim.outputs(|_, _, _| false);
-        assert_eq!(pairs(&rescaled).len(), 10);
+        assert_eq!(pairs(&rescaled).len(), 11);
 
         // Mutating only the sticky offset node emits only the sticky cell.
         anim.apply(MountItem::Animation(AnimationOp::Set {

@@ -1,0 +1,5 @@
+{
+  "name": "Android web view input tests",
+  "id": "com.longbridge.nsh.android.webinput.tests",
+  "capabilities": { "webview": { "input": true } }
+}

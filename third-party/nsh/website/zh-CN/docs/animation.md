@@ -903,7 +903,7 @@ const collapse = () => {
 <View ref={(r) => (header = r)} style={{ height: compact() ? 56 : 120 }} />;
 ```
 
-按物理参数给出的弹簧（设计系统通常这样给出）为 `LayoutTransition::spring(spring)`，其中 `Spring` 与 gpui-base 的一致：`Spring::new(response_ms)`（无阻尼时的周期，临界阻尼）或 `Spring::from_stiffness(stiffness)`（质量为 1），再用 `.damping_ratio(ζ)` 调整阻尼比。动画持续到弹簧停留在目标的千分之一以内为止（`Spring::settle_ms`），与过渡给定的时长无关，并在每个平台上都按同样的物理规律运动（`LayoutCurve::Spring`）。在 TSX 中，写了 `stiffness`、`damping`（阻尼系数，不是阻尼比）或 `mass` 的 `"spring"` 阶段就是这样的弹簧，未写的取 `Animated.spring` 的默认值（170、26 和 1）；此时不使用它的 `duration` 和 `springDamping`。`configureNext` 和 `ref.animateLayout` 都可以这样写。不带这些参数的 `"spring"` 阶段（`springDamping`）是 `LayoutCurve::FittedSpring { damping_ratio }`：它的刚度按过渡的时长拟合。
+按物理参数给出的弹簧（设计系统通常这样给出）为 `LayoutTransition::spring(spring)`，其中 `Spring` 与 gpui-base 的一致：`Spring::new(response_ms)`（无阻尼时的周期，临界阻尼）或 `Spring::from_stiffness(stiffness)`（质量为 1），再用 `.damping_ratio(ζ)` 调整阻尼比。动画持续到弹簧停留在目标的千分之一以内为止（`Spring::settle_ms`），与过渡给定的时长无关，并在每个平台上都按同样的物理规律运动（`LayoutCurve::Spring`）。在 TSX 中，写了 `stiffness`、`damping`（阻尼系数，不是阻尼比）或 `mass` 的 `"spring"` 阶段就是这样的弹簧，未写的取 `Animated.spring` 的默认值（170、26 和 1）；此时不使用它的 `duration` 和 `springDamping`。`configureNext` 和 `ref.animateLayout` 都可以这样写。不带这些参数的 `"spring"` 阶段（`springDamping`）是 `LayoutCurve::FittedSpring { damping_ratio }`：它的刚度按过渡的时长拟合。打断另一个弹簧的弹簧会保留当时的速度：半途被送回的面板先减速，再转向。
 
 ```tsx tabs
 // 刚度 620、阻尼 36、质量 1：阻尼比约 0.72，约 380 ms 停稳。
@@ -948,7 +948,7 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
-移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。同一次更新里开始的两段移动互相交叉时（例如一张照片缩回所在的行，同时另一张展开），结束时更大的那个画在前面；从另一个视图里面出发、单独移动的那个，画在那个视图前面。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
+移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。同一次更新里开始的两段移动互相交叉时（例如一张照片缩回所在的行，同时另一张展开），结束时更大的那个画在前面（一样大时，在树里靠后的那个画在前面）；从另一个视图里面出发、单独移动的那个，画在那个视图前面。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
 
 只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。同一个 `Dialog` 或浮层内的视图可以配对，但不能跨越它们配对：核心不知道平台把它放在哪里，所以 `Dialog` 中的视图不会与外部的视图配对。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
@@ -1035,7 +1035,7 @@ view()
 view().shared_scope(Some("favorites".into())).children(/* 收藏的缩略图 */)
 ```
 
-配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。在 Android 10 及以上，用户用返回键或工具栏的返回箭头弹出页面时，它们同样缩回；预测性返回手势（Android 14 及以上）进行中，它们跟随手指移动，用户松手后随页面自身的转场落地。在 iOS 上，它们也随侧滑返回和返回按钮缩回：跟随手指移动，用户松手后随 UIKit 自带的转场落地。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对，除非页面设了 `animation="shared"`：这时它的视图从下层的视图展开，返回时再缩回去（见 [NavStack](../elements/nav-stack.md#共享元素转场)）。缩回从正在显示的页面出发：app 一次弹出多个页面，或者弹出顶层之下的页面时，没有显示过的页面里的视图不会缩回，下层的视图留在原处。在 Android 10 及以上，用户用返回键或工具栏的返回箭头弹出页面时，它们同样缩回；预测性返回手势（Android 14 及以上）进行中，它们跟随手指移动，用户松手后随页面自身的转场落地。在 iOS 上，它们也随侧滑返回和返回按钮缩回：跟随手指移动，用户松手后随 UIKit 自带的转场落地。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。两者都在页面的作用域里找这个视图：给推入的页面设上它所来自那一组的 `sharedScope`。
 
 ```tsx
 <NavPage title="Photo" sharedScope={from} ios={{ zoomTransition: `photo-${id}` }}>

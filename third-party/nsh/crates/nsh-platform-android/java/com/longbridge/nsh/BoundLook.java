@@ -1,7 +1,7 @@
 package com.longbridge.nsh;
 
 /**
- * A view's bound look properties (alpha through a text's color, by their codes in `animation.rs`) as the animator
+ * A view's bound look properties (alpha through the skew, by their codes in `animation.rs`) as the animator
  * last sent them. The animator sends a value only when it changes (or its view is bound again or restyled), so
  * whatever else writes a view's look from its style (a transition's or keyframes' frames, a layout animation, a cell
  * mirrored by the list it moved into) puts the bound ones back over it from here: a bound value shows over the
@@ -12,7 +12,7 @@ package com.longbridge.nsh;
  */
 final class BoundLook {
     /** The last property code of a view's look (`animation.rs`). */
-    static final int LAST = 12;
+    static final int LAST = 13;
 
     /** Which properties are bound (bit per code). */
     int bound;
@@ -70,6 +70,11 @@ final class BoundLook {
     /** The perspective term (`-1 / distance`, 0 for none), given the style's. */
     float perspective(float rest) {
         return has(10) ? values[10] : rest;
+    }
+
+    /** The skew ({@code Skew.java}), given the style's. */
+    float skew(float rest) {
+        return has(13) ? values[13] : rest;
     }
 
     /** The fill (ARGB), given the style's. */

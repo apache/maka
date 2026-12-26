@@ -10,17 +10,24 @@
 //! with the source and `{ signal, refetching }`, and the promise it returns
 //! is followed natively. The effect's cleanup (it runs again, or its owner
 //! goes away) aborts the signal and marks the load as no longer counting,
-//! so a load superseded or orphaned changes nothing when it ends.
+//! so a load superseded or orphaned changes nothing when it ends. In a
+//! development bundle, a memo makes the effect of a resource of a module's
+//! top level, so that a hot update can stop it ([`add_loader`]).
 
 use std::{
+    cell::Cell,
     ffi::{c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 use nsh_core::resource::{ResourceState, Run, Runs};
 use rquickjs::qjs;
 
-use crate::reactive;
+use crate::{
+    reactive,
+    web::js::{self, V},
+};
 
 type JsValue = qjs::JSValue;
 type JsContext = qjs::JSContext;
@@ -50,6 +57,9 @@ struct Data {
     /// The count signal of the `<Loading>` boundary this resource's first
     /// load holds (`undefined`: none, or the first load ended).
     boundary: JsValue,
+    /// The memo that starts the loads of a resource made at a module's top
+    /// level in a development bundle ([`add_loader`]; `undefined`: another).
+    loader: JsValue,
 }
 
 impl Data {
@@ -62,6 +72,7 @@ impl Data {
             self.fetcher,
             self.abort,
             self.boundary,
+            self.loader,
         ]
         .into_iter()
         .chain(self.source)
@@ -143,9 +154,32 @@ fn read_of(cx: *mut JsContext, obj: JsValue, pick: fn(&Data) -> JsValue) -> JsVa
     let Some(signal) = signal_of(cx, obj, pick) else {
         return not_a_resource(cx);
     };
+    let followed = follow_loader(cx, obj);
+    // SAFETY: an inline check; the signal is ours.
+    if unsafe { qjs::JS_IsException(followed) } {
+        unsafe { qjs::JS_FreeValue(cx, signal) };
+        return followed;
+    }
     let v = read(cx, signal);
     unsafe { qjs::JS_FreeValue(cx, signal) };
     v
+}
+
+/// Reads the loader of resource `obj`, if it has one, tracked: `undefined`,
+/// or what starting the loads again threw.
+fn follow_loader(cx: *mut JsContext, obj: JsValue) -> JsValue {
+    let Some(loader) = signal_of(cx, obj, |d| d.loader) else {
+        return UNDEFINED;
+    };
+    // SAFETY: an inline check; the dup `signal_of` made is freed.
+    unsafe {
+        if qjs::JS_IsUndefined(loader) {
+            return UNDEFINED;
+        }
+        let r = read(cx, loader);
+        qjs::JS_FreeValue(cx, loader);
+        r
+    }
 }
 
 fn not_a_resource(cx: *mut JsContext) -> JsValue {
@@ -312,6 +346,7 @@ fn make(
                     Some(qjs::JS_DupValue(cx, s))
                 } else {
                     let memo = reactive::memo(cx, qjs::JS_DupValue(cx, s), false);
+                    reactive::park_on_rerun(cx, memo, None);
                     let r = reactive::finish_value(cx, UNDEFINED);
                     if qjs::JS_IsException(r) {
                         qjs::JS_FreeValue(cx, memo);
@@ -351,12 +386,20 @@ fn make(
             refetching: false,
             tracked,
             boundary: UNDEFINED,
+            loader: UNDEFINED,
         });
         qjs::JS_FreeValue(cx, name);
         if let Some(v) = initial {
             qjs::JS_FreeValue(cx, v);
         }
         let obj = qjs::JS_NewObjectClass(cx, reactive::resource_class(cx) as _);
+        if qjs::JS_IsException(obj) {
+            // Out of memory: no object owns the data, so its values go now.
+            for v in data.values() {
+                qjs::JS_FreeValue(cx, v);
+            }
+            return obj;
+        }
         qjs::JS_SetOpaque(obj, Box::into_raw(data) as *mut c_void);
         // Own and bound: `onRefresh={user.refetch}` keeps its resource.
         for (name, f, length) in [
@@ -375,8 +418,15 @@ fn make(
             hold_boundary(cx, obj);
         }
         let run = bound(cx, load, 0, &mut [obj]);
-        let r = reactive::render_effect(cx, run);
-        qjs::JS_FreeValue(cx, r);
+        if reactive::at_top_level(cx) {
+            if add_loader(cx, obj, run).is_err() {
+                qjs::JS_FreeValue(cx, obj);
+                return qjs::JS_EXCEPTION;
+            }
+        } else {
+            let r = reactive::render_effect(cx, run);
+            qjs::JS_FreeValue(cx, r);
+        }
         // A throw of the source is the round's error.
         let r = reactive::finish_value(cx, UNDEFINED);
         if qjs::JS_IsException(r) {
@@ -385,6 +435,29 @@ fn make(
         }
         obj
     }
+}
+
+/// Starts the loads of resource `obj`, made at a module's top level in a
+/// development bundle, from a memo: it runs their effect, `run` (owned), in a
+/// root of its own. Each read of the resource follows the memo, so the loads
+/// end as a `computed` does once the module ran again and nothing follows it
+/// ([`crate::hot::park_on_rerun`]), and start again with the next read.
+fn add_loader(cx: *mut JsContext, obj: JsValue, run: JsValue) -> js::R<()> {
+    let root = Rc::new(Cell::new(nsh_core::reactive::NONE));
+    let loads = root.clone();
+    let start = js::closure(cx, vec![V::own(cx, run)], move |cx, captures, _| {
+        let run = captures[0].clone_ref().take();
+        let (id, r) = reactive::with_root(cx, || reactive::render_effect(cx, run));
+        root.set(id);
+        drop(V::own(cx, r));
+        Ok(V::undefined())
+    })?;
+    let memo = reactive::memo(cx, start.take(), false);
+    reactive::park_on_rerun(cx, memo, Some(loads));
+    if let Some(d) = data(cx, obj) {
+        d.loader = memo;
+    }
+    Ok(())
 }
 
 type Bound = unsafe extern "C" fn(
@@ -777,7 +850,9 @@ unsafe extern "C" fn refetch(
     reactive::set_signal(cx, trigger, qjs::JS_NewFloat64(n + 1.0));
     // SAFETY: the dup `signal_of` made.
     unsafe { qjs::JS_FreeValue(cx, trigger) };
-    reactive::finish_value(cx, UNDEFINED)
+    // Loads that ended did not hear it: they start again.
+    let r = reactive::untracked_with(cx, || follow_loader(cx, obj));
+    reactive::finish_value(cx, r)
 }
 
 /// `user.mutate(value)`: sets the value here, clearing the error.

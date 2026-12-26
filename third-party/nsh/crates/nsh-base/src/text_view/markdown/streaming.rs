@@ -29,19 +29,19 @@ pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn repair_mapped(source: Source) -> Source {
-    repair(source, false, false, &mut |_| {}).unwrap_or_default()
+    repair(source, false, &mut |_| {}).unwrap_or_default()
 }
 
 /// [`repair_streaming`] of `tail`, the end of a source from the start of a
 /// line after a blank line outside its fenced blocks (an offset a scan of
 /// the source gave `blank`): the scan of the whole source is in the same
 /// state there as at the start of a text, so the repair of the whole is
-/// the text before `tail` as written, then this. `None` when it is not: a
-/// line held back at the start of `tail` leaves the repair to the block
-/// before it. `blank` gets where each line after a blank line of `tail`
-/// outside its fenced blocks starts.
+/// the text before `tail` as written, then this. `None` when a line held
+/// back leaves nothing of `tail` but blank lines: the whole source is then
+/// read, the text before `tail` as written there too. `blank` gets where
+/// each line after a blank line of `tail` outside its fenced blocks starts.
 pub(super) fn repair_tail(source: Source, blank: &mut dyn FnMut(usize)) -> Option<Source> {
-    repair(source, true, false, blank)
+    repair(source, true, blank)
 }
 
 /// The blank lines of `source` outside its fenced blocks, as the repair's
@@ -50,27 +50,21 @@ pub(super) fn blank_lines(source: &str, blank: &mut dyn FnMut(usize)) {
     last_block(source, blank);
 }
 
-/// `source` repaired; with `tail`, `None` when the repair would reach the
-/// text before `source` ([`repair_tail`]). With `last_line_ended`, the last
-/// line of `source` had ended (a held line followed it): no marker on it is
-/// held.
-fn repair(
-    mut source: Source,
-    tail: bool,
-    last_line_ended: bool,
-    blank: &mut dyn FnMut(usize),
-) -> Option<Source> {
+/// `source` repaired; with `tail`, `None` when a held line leaves nothing
+/// of it but blank lines ([`repair_tail`]).
+fn repair(mut source: Source, tail: bool, blank: &mut dyn FnMut(usize)) -> Option<Source> {
     let tail_start = match last_block(&source, blank) {
         Last::Block(start) => start,
         Last::Fenced => return Some(source),
         Last::Hold(at) => {
-            // The rest is repaired as if the held line had not arrived.
-            let keep = source[..at].trim_end().len();
-            if tail && keep == 0 {
+            // The rest is repaired as if the held line had not arrived. Its
+            // last line has ended, so nothing more is held: this goes one
+            // call deep.
+            if tail && source[..at].trim_end().is_empty() {
                 return None;
             }
-            source.truncate(keep);
-            return repair(source, tail, true, &mut |_| {});
+            source.truncate(at);
+            return repair(source, tail, &mut |_| {});
         }
     };
     let tail_slice = source.slice(tail_start..source.len());
@@ -79,7 +73,7 @@ fn repair(
     }
     let repaired = match table(&tail_slice) {
         Some(table) => Cow::Owned(table),
-        None => match held_line(&tail_slice).filter(|_| !last_line_ended) {
+        None => match held_line(&tail_slice) {
             // The line before a held one had ended: it is not held.
             Some(at) => {
                 let kept = tail_slice.slice(0..tail_slice[..at].trim_end().len());
@@ -91,9 +85,7 @@ fn repair(
                 // last line's marker alone (`- **` without its `**`),
                 // but not on a line before it that had ended.
                 let lines = tail_slice.matches('\n').count();
-                match held_line(&text)
-                    .filter(|&at| !last_line_ended && text[..at].matches('\n').count() == lines)
-                {
+                match held_line(&text).filter(|&at| text[..at].matches('\n').count() == lines) {
                     Some(at) => {
                         let kept = text.slice(0..text[..at].trim_end().len());
                         Cow::Owned(inline(&kept).into_owned())
@@ -1078,17 +1070,71 @@ mod tests {
         check("Intro **bold\n```py", "Intro **bold**");
         check("- ```", "");
         // The line before the opening line had ended: it stays.
-        check("#\n```py", "#");
-        check("Title\n---\n```py", "Title\n---");
+        check("#\n```py", "#\n");
+        check("Title\n---\n```py", "Title\n---\n");
         // Opened, the block shows as it grows.
         check("```py\n", "```py\n");
         check("```py\nx", "```py\nx");
         // A closer half typed is not code.
-        check("```py\nx\n``", "```py\nx");
-        check("````\nx\n```", "````\nx");
-        check("~~~\nx\n~", "~~~\nx");
+        check("```py\nx\n``", "```py\nx\n");
+        check("````\nx\n```", "````\nx\n");
+        check("~~~\nx\n~", "~~~\nx\n");
         check("```py\nx\n```", "```py\nx\n```");
         check("```py\nx\n``\n", "```py\nx\n``\n");
+    }
+
+    #[test]
+    fn held_fence_lines_leave_what_had_ended() {
+        use crate::text_view::{MarkdownOptions, Parser};
+
+        let parser = Parser::new().options(MarkdownOptions {
+            streaming: true,
+            ..Default::default()
+        });
+        for (ended, held) in [
+            // Lines before a closer half typed that look like one: code.
+            ("```\n`\n", "`"),
+            ("```\nx\n``\n`\n", "``"),
+            ("~~~~\n~\n~~~\n", "~~"),
+            ("> ```\n> `\n", "> `"),
+            // The opening line, blank lines and spaces before it: as typed.
+            ("```py\n", "`"),
+            ("Intro\n\n```py\n", "``"),
+            ("```\nx  \n\n\n", "`"),
+            // The block before a blank line is complete.
+            ("**a\n\n", "```py"),
+            ("> **a\n>\n", "```py"),
+            ("**a\n", "```py"),
+        ] {
+            let source = format!("{ended}{held}");
+            assert_eq!(repair(&source), repair(ended), "{source:?}");
+            assert_eq!(
+                parser.markdown(&source),
+                parser.markdown(ended),
+                "{source:?}"
+            );
+        }
+    }
+
+    /// Lines of a code block that each look like a closer half typed: only
+    /// the last is held, whatever their number, so the stack and the scans of
+    /// the text do not grow with them.
+    #[test]
+    fn many_lines_like_half_typed_closers() {
+        // A few first, so a chain of held lines fails here rather than by
+        // running the stack out below, which ends the whole test process.
+        for lines in [2, 50, 20_000] {
+            let kept = format!("```{}\n", "\n`".repeat(lines));
+            let source = format!("{kept}`");
+            let repaired = std::thread::Builder::new()
+                .name("many_lines_like_half_typed_closers".into())
+                .stack_size(512 * 1024)
+                .spawn(move || repair(&source).into_owned())
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(repaired == kept, "{lines} lines");
+        }
     }
 
     #[test]
@@ -1318,11 +1364,11 @@ mod tests {
         ] {
             assert!(matches!(repair(input), Cow::Borrowed(_)), "{input:?}");
         }
-        assert!(matches!(repair("Intro\n```py"), Cow::Owned(s) if s == "Intro"));
+        assert!(matches!(repair("Intro\n```py"), Cow::Owned(s) if s == "Intro\n"));
         assert!(super::repair_tail(super::Source::original("```py"), &mut |_| {}).is_none());
         assert!(matches!(
             super::repair_tail(super::Source::original("a\n\n```py"), &mut |_| {}),
-            Some(s) if &*s == "a"
+            Some(s) if &*s == "a\n\n"
         ));
         check("a **  ", "a");
         check("a **`", "a");

@@ -78,9 +78,12 @@ fn native_editor_focus_and_text_do_not_wait_for_another_pixel_frame() {
             append(root, input);
             const body = element('view');
             prop(body, 'selectable', true);
-            prop(body, 'onPress', () => {});
             prop(body, 'style', {width: 240, height: 64, backgroundColor: '#406020'});
             append(root, body);
+            const blank = element('view');
+            prop(blank, 'style', {position: 'absolute', left: 264, top: 80, width: 48, height: 48,
+                backgroundColor: '#604020'});
+            append(root, blank);
             const other = element('input');
             prop(other, 'style', {position: 'absolute', left: 264, top: 16, width: 48, height: 48,
                 backgroundColor: '#302040', color: '#ffffff'});
@@ -277,9 +280,17 @@ fn native_editor_focus_and_text_do_not_wait_for_another_pixel_frame() {
     assert_eq!(wakes.load(Ordering::SeqCst), before_queries);
     assert_eq!(count.get(), initial_count.get());
 
-    // The same registered handler must consult live focus: clicking a selectable
-    // target outside the editor stops paste without a paint to unregister it.
+    // Clicking selectable output keeps the editor focused (NSH 0.11 selection
+    // focus), so its live IME anchor still needs no paint to stay readable.
     click(96.0);
+    assert_eq!(platform.input_caret_bounds(), Some(end));
+    assert_eq!(platform.input_candidate_bounds(), Some(end));
+    click(32.0);
+    assert_eq!(copied(), "a你好😀");
+
+    // A plain view blurs the editor without waiting for another paint, and
+    // input or paste cannot enter the blurred editor.
+    click_at(280.0, 100.0);
     assert!(platform.input_caret_bounds().is_none());
     assert!(platform.input_candidate_bounds().is_none());
     insert("must not enter the old editor");

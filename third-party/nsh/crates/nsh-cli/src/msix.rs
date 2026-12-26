@@ -62,6 +62,10 @@ const MAX_VERSION_TESTED: &str = "10.0.26100.0";
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WindowsConfig {
+    /// The files Windows packages ship besides `nsh.json` `assets`, relative to
+    /// `nsh.json` ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// Package/Identity/Name (default: the app's id).
     pub(crate) identity_name: Option<String>,
     /// Package/Identity/Publisher, a distinguished name such as

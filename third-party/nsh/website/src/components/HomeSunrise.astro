@@ -1,0 +1,19 @@
+---
+// The chart in the chat's answer: the sun's way up over the horizon, with the walk from the start to the sunrise
+// picked out. The curve stretches with the card; the points, placed in percent, stay round. Colors are in features.css.
+const rise = 66, start = 22, horizon = 42;
+const height = (x: number) => horizon - 24 * Math.sin((x - rise) * 0.026);
+const way = (from: number, to: number) => Array.from({ length: 25 }, (_, i) => from + ((to - from) * i) / 24)
+  .map((x, i) => `${i ? 'L' : 'M'}${x.toFixed(1)} ${height(x).toFixed(2)}`).join('');
+const at = (x: number) => `left:${x}%;top:${height(x).toFixed(2)}%`;
+---
+
+<figure class="f-sun">
+  <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    <rect y={horizon} width="100" height={100 - horizon} />
+    <path d={way(0, 100)} />
+    <path class="walk" d={way(start, rise)} />
+  </svg>
+  <span style={at(start)}>5:50</span>
+  <b style={at(rise)}>6:30</b>
+</figure>

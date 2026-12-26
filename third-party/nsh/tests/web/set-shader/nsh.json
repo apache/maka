@@ -1,0 +1,5 @@
+{
+  "name": "Set Shader Web",
+  "id": "com.example.nsh.set-shader-web",
+  "rust": "native"
+}

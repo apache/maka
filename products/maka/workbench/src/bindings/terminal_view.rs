@@ -451,7 +451,7 @@ impl TerminalController {
             let cur_bottom = cur_top + vis_rows;
             found
                 .iter()
-                .rposition(|m| m.line >= cur_top && m.line < cur_bottom)
+                .rposition(|m| m.end.line >= cur_top && m.start.line < cur_bottom)
                 .or_else(|| Some(count - 1))
         } else {
             self.current_match
@@ -465,7 +465,7 @@ impl TerminalController {
             && let Some(idx) = next_current
             && let Some(m) = self.matches.borrow().get(idx)
         {
-            self.scroll_to_abs_line(m.line);
+            self.scroll_to_abs_line(m.start.line);
         }
         self.cx
             .emit(TerminalViewEvent::SearchChange(TerminalSearchState {
@@ -488,7 +488,7 @@ impl TerminalController {
         };
         self.current_match.set(Some(next));
         if let Some(m) = self.matches.borrow().get(next) {
-            self.scroll_to_abs_line(m.line);
+            self.scroll_to_abs_line(m.start.line);
         }
         self.cx
             .emit(TerminalViewEvent::SearchChange(TerminalSearchState {
@@ -999,8 +999,8 @@ impl TerminalController {
             } else {
                 let typed = if text.starts_with(sent.as_str()) {
                     text[sent.len()..].to_owned()
-                } else if sent.starts_with(text) {
-                    "\x7f".repeat(sent[text.len()..].chars().count())
+                } else if let Some(rest) = sent.strip_prefix(text) {
+                    "\x7f".repeat(rest.chars().count())
                 } else {
                     let shared: usize = sent
                         .chars()

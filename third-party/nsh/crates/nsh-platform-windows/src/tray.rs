@@ -24,7 +24,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::{
@@ -75,6 +75,9 @@ struct Item {
     /// The surface whose app set it, which its reports go to.
     surface: Weak<Surface>,
     tray: Tray,
+    /// The pending opening owns its anchor until the app has answered.
+    /// Dropping the engine's reply also releases it, allowing another click.
+    opening: std::sync::Weak<POINT>,
     /// The icon shown; destroyed with the item unless it is the app's.
     icon: Icon,
     /// The icon source shown or loading, kept to see whether it changed.
@@ -147,13 +150,17 @@ pub(crate) fn set(surface: &Rc<Surface>, tray: Option<&Tray>) {
             hwnd,
             surface: Rc::downgrade(surface),
             tray: tray.clone(),
+            opening: Default::default(),
             icon: app_icon(hwnd),
             source: None,
             loaded: None,
             load: None,
             added: Cell::new(false),
         });
-        item.surface = Rc::downgrade(surface);
+        if !item.surface.ptr_eq(&Rc::downgrade(surface)) {
+            item.opening = Default::default();
+            item.surface = Rc::downgrade(surface);
+        }
         item.tray = tray.clone();
         item.source != new_source
     });
@@ -305,12 +312,18 @@ fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
 pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
     let event = (lparam.0 as u32) & 0xFFFF;
     let found = ITEM.with(|item| {
-        item.borrow()
-            .as_ref()
-            .filter(|i| i.hwnd == hwnd)
-            .map(|i| (i.tray.click, i.tray.menu.clone()))
+        item.borrow().as_ref().filter(|i| i.hwnd == hwnd).map(|i| {
+            (
+                i.tray.click,
+                i.tray.menu_open,
+                i.tray.menu.clone(),
+                i.opening.strong_count() != 0,
+            )
+        })
     });
-    let Some((click, menu)) = found else { return };
+    let Some((click, menu_open, menu, opening)) = found else {
+        return;
+    };
     // The icon's position, in screen pixels.
     let anchor = POINT {
         x: i32::from(wparam.0 as u16 as i16),
@@ -323,8 +336,45 @@ pub(crate) fn message(surface: &Rc<Surface>, hwnd: HWND, wparam: WPARAM, lparam:
             payload.push(("bounds", PayloadValue::Bounds(bounds)));
         }
         surface.event(ROOT_ID, EventKind::Menu, EventPayload::Map(payload));
-    } else if (primary || event == WM_CONTEXTMENU) && !menu.is_empty() {
+    } else if (primary || event == WM_CONTEXTMENU)
+        && !menu.is_empty()
+        && !opening
+        && !crate::chrome::tray_menu_active(surface)
+    {
+        if menu_open != 0 {
+            // Let the engine update the menu before we load its icons or
+            // enter TrackPopupMenuEx's message loop. Keep pumping meanwhile.
+            surface.chrome.context_area.take();
+            let request = Arc::new(anchor);
+            ITEM.with_borrow_mut(|item| {
+                if let Some(i) = item {
+                    i.opening = Arc::downgrade(&request);
+                }
+            });
+            let mut sent = false;
+            surface.control(|c| {
+                sent = c.prepare_tray_menu(menu_open, move || menu_ready(request));
+            });
+            if sent {
+                return;
+            }
+        }
         crate::chrome::popup_tray(surface, menu, anchor);
+    }
+}
+
+/// Back on the UI thread, after the handler's SetTray commands. A removed
+/// or replaced icon no longer owns this opening, even on the same window.
+fn menu_ready(request: Arc<POINT>) {
+    let current = ITEM.with_borrow(|item| {
+        let i = item.as_ref()?;
+        if !i.opening.ptr_eq(&Arc::downgrade(&request)) || i.tray.menu.is_empty() {
+            return None;
+        }
+        Some((i.surface.upgrade()?, i.tray.menu.clone()))
+    });
+    if let Some((surface, menu)) = current {
+        crate::chrome::popup_tray(&surface, menu, *request);
     }
 }
 

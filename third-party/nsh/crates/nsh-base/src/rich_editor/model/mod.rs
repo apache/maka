@@ -26,6 +26,7 @@ mod slice;
 mod to_dom;
 
 pub use content::ContentMatch;
+pub(crate) use dom::css_declarations;
 pub use dom::{ClearMark, DomElement, DomNode, GetAttrs, ParseRule, RuleInput, Whitespace};
 pub use fragment::Fragment;
 pub use mark::{Mark, marks_kept_on_split};

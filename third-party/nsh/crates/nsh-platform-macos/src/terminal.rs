@@ -760,7 +760,7 @@ fn pressable_bounds_in(surface: &crate::surface::Surface, label: &str) -> Vec<Bo
                 || state.events.contains(nsh_core::EventKind::LongPress));
         drop(state);
         if pressable && crate::access::name_of(view).as_deref() == Some(label) {
-            let visible = view.visible_bounds();
+            let visible = view.terminal_visible_bounds();
             if visible.size.width.0 > 0.0
                 && visible.size.height.0 > 0.0
                 && let Some(bounds) = view

@@ -1,0 +1,18 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>The crystal tube and its liquids</title><style>
+:root{--bg:#fff;--ink:#111513;--dim:#68736d;--g-clear-e:rgb(94 116 107/.20);--g-clear-m:rgb(94 116 107/.055);--g-clear-o:rgb(94 116 107/.18);--g-clear-l:rgb(70 92 83/.34);--g-clear-h:rgb(255 255 255/.85);--g-lit-e:#a5f071;--g-lit-m:#58d624;--g-lit-o:#86e64f;--g-lit-l:#35a80c;--g-lit-h:rgb(255 255 255/.75);--g-blue-e:#a4dcff;--g-blue-m:#2f97ff;--g-blue-o:#7cc6ff;--g-blue-l:#1268d2;--g-blue-h:rgb(255 255 255/.75);--g-honey-e:#ffe59a;--g-honey-m:#ffb01f;--g-honey-o:#ffd15f;--g-honey-l:#d98200;--g-honey-h:rgb(255 255 255/.8);--g-red-e:#ffb9ac;--g-red-m:#ff5145;--g-red-o:#ff8d7d;--g-red-l:#d42a2a;--g-red-h:rgb(255 255 255/.72);}html.dark{--bg:#0a0d0c;--ink:#eef3f0;--dim:#87928c;--g-clear-e:rgb(214 232 224/.20);--g-clear-m:rgb(214 232 224/.035);--g-clear-o:rgb(214 232 224/.17);--g-clear-l:rgb(214 232 224/.30);--g-clear-h:rgb(255 255 255/.13);--g-lit-l:#a4f070;--g-blue-l:#9bd3ff;--g-honey-l:#ffdf8a;--g-red-l:#ffb0a4;}
+*{box-sizing:border-box;margin:0}body{background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,sans-serif}
+main{max-width:1400px;margin:0 auto;padding:40px 40px 64px;display:grid;grid-template-columns:repeat(3,1fr);gap:36px 40px}
+figure>div{position:relative;aspect-ratio:8/7}canvas,svg{display:block;width:100%;height:100%}svg{overflow:visible}
+figcaption{text-align:center;display:grid;gap:2px}b{font-weight:500;font-size:17px}span{color:var(--dim)}
+output{position:absolute;left:62%;transform:translateY(-50%);font-size:26px;font-variant-numeric:tabular-nums}
+button{position:fixed;right:20px;top:12px;font:inherit;border:0;background:none;color:var(--dim);cursor:pointer}
+.hit{pointer-events:all}[data-look]>g{transition:transform 380ms cubic-bezier(.3,1.6,.5,1)}.on>g{transform:translate(calc(var(--x)*7px),calc(var(--y)*7px))}
+@media(max-width:900px){main{grid-template-columns:1fr 1fr}}@media(max-width:560px){main{grid-template-columns:1fr}}
+</style><button onclick="document.documentElement.classList.toggle('dark')">Dark / light</button><main>
+<figure><div><canvas data-k="0"></canvas></div><figcaption><b>Green: a spirit level</b><span>Stability, alignment, dragging</span></figcaption></figure>
+<figure><div><canvas data-k="1"></canvas></div><figcaption><b>Honey: slowly filling up</b><span>Loading, downloads, what builds up</span></figcaption></figure>
+<figure><div><canvas data-k="2"></canvas><output></output></div><figcaption><b>Red: a thermometer</b><span>Load, limits, reminders</span></figcaption></figure>
+<figure><div><canvas data-k="3"></canvas></div><figcaption><b>Blue: a laboratory line</b><span>Transfer, sync, messages</span></figcaption></figure>
+<figure><div><svg id="ring" viewBox="0 0 400 350"></svg></div><figcaption><b>Several colours: segments</b><span>Shares, make-up, comparison</span></figcaption></figure>
+<figure><div><canvas data-k="4"></canvas></div><figcaption><b>Liquid to glass: set</b><span>Saved, released, done</span></figcaption></figure>
+</main><script src="crystal-tube-arc.js"></script><script src="crystal-tube.js"></script></html>

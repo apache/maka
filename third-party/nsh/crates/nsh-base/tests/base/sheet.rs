@@ -2016,6 +2016,7 @@ fn HeardScreen(props: HeardProps) -> impl IntoElement {
     let heard = signal(String::from("heard:"));
     let hear = move |what: &str| heard.update(|h| h.push_str(&format!(" {what}")));
     on_key("f9", move |_| open.set(false));
+    on_key("f10", move |_| open.set(true));
     if let Some(ms) = props.close_at {
         set_timeout(Duration::from_millis(ms), move || open.set(false));
     }
@@ -2310,4 +2311,60 @@ fn backdrop_press_and_escape_keep_emitting_cancel_while_sheet_stays_open() {
         app.screen().texts()
     );
     assert!(app.shows("closed:0"));
+}
+
+/// The web player keeps no history entry for a sheet that only slides out:
+/// its dialog says so in the turn that closes it, and takes it back when it
+/// opens again on its way.
+#[test]
+fn on_the_web_the_dialog_says_the_sheet_is_closing_as_it_starts_to_slide_out() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::{MountItem, platform::Os};
+
+    for (os, says) in [(Os::Web, true), (Os::Android, false)] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<HeardScreen>(|| {
+                HeardProps {
+                    open: true,
+                    close_at: None,
+                    reopen_at: None,
+                }
+            }))
+        };
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        let closing = Arc::new(Mutex::new(Vec::new()));
+        let seen = closing.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::ModalConfig { config, .. } = item {
+                    seen.lock().unwrap().push(config.closing);
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert_eq!(*closing.lock().unwrap(), [false], "{os:?}: open");
+        app.pause_clock().unwrap();
+        app.press_key("f9").unwrap();
+        assert!(app.shows("Sheet body"), "{os:?}: sliding out");
+        let said: &[bool] = if says { &[false, true] } else { &[false] };
+        assert_eq!(*closing.lock().unwrap(), said, "{os:?}: closing");
+        app.run_for(Duration::from_millis(50)).unwrap();
+        app.press_key("f10").unwrap();
+        app.run_for(Duration::from_millis(900)).unwrap();
+        assert!(app.shows("Sheet body"), "{os:?}: back in");
+        let said: &[bool] = if says {
+            &[false, true, false]
+        } else {
+            &[false]
+        };
+        assert_eq!(*closing.lock().unwrap(), said, "{os:?}: open again");
+    }
 }

@@ -57,8 +57,8 @@ public final class EllipsisSpaceTest extends android.app.Instrumentation {
     }
 
     private static TextLayouts.Prepared prepare(String text, int maxLines) {
-        int[] ints = {0, text.length(), 600, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
-        float[] floats = {17, 24, 0, 0, 0, 0, 0, 0};
+        int[] ints = {0, text.length(), 600, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
+        float[] floats = {17, 24, 0, 0, 0, 0, 0, 0, 0};
         return (TextLayouts.Prepared) TextLayouts.prepare(text, ints, floats, new String[0], TextLayouts.ALIGN_LEFT,
                 maxLines, TAIL, DENSITY, 0, 0, 0, 0, 0, new float[0], null, 400, false, 17, 24);
     }

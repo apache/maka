@@ -19,7 +19,7 @@
 
 //! Canvas row painting from `alacritty_terminal` cells via `maka_process::terminal::display::View`.
 
-use super::terminal_query::{GridSelection, SearchMatch};
+use super::terminal_query::{GridPos, GridSelection, SearchMatch};
 use maka_plugin_core::terminal::display::Color;
 use maka_process::terminal::display::{CellFlags as Flags, View};
 use nsh_base::TerminalPalette;
@@ -492,13 +492,8 @@ pub(super) fn build_row_paint(
         ..RowPaint::default()
     };
 
-    // Collect search match ranges on this line for O(matches_on_line) lookup.
-    let mut line_matches: Vec<(u16, u16, bool)> = Vec::new();
-    for (idx, m) in hl.matches.iter().enumerate() {
-        if m.line == line {
-            line_matches.push((m.start_col, m.end_col, hl.current_match == Some(idx)));
-        }
-    }
+    let mut next_match = hl.matches.partition_point(|m| m.end.line < line);
+    let current = hl.current_match.and_then(|idx| hl.matches.get(idx));
     let link_ranges: Vec<(u16, u16)> = hl
         .hovered_link
         .map(|spans| {
@@ -548,10 +543,15 @@ pub(super) fn build_row_paint(
         }
 
         let in_selection = sel_range.is_some_and(|(sc, ec)| col < ec && col + width > sc);
-        let match_state = line_matches
-            .iter()
-            .find(|&&(sc, ec, _)| col < ec && col + width > sc)
-            .map(|&(_, _, is_cur)| is_cur);
+        let pos = GridPos { line, col };
+        while hl.matches.get(next_match).is_some_and(|m| m.end <= pos) {
+            next_match += 1;
+        }
+        let match_state = hl
+            .matches
+            .get(next_match)
+            .filter(|m| m.contains(&pos))
+            .map(|_| current.is_some_and(|m| m.contains(&pos)));
         let in_link = link_ranges
             .iter()
             .any(|&(sc, ec)| col < ec && col + width > sc);
@@ -679,149 +679,6 @@ pub(super) fn build_row_paint(
         paint.plain_text.pop();
     }
     paint
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_plugin_core::terminal::TerminalSize;
-    use maka_process::terminal::Screen;
-
-    #[test]
-    fn light_theme_keeps_ansi_white_readable_on_light_surface() {
-        let mut s = Screen::new(TerminalSize::new(40, 2).unwrap());
-        s.write("\x1b[37mwhite\x1b[0m \x1b[30mblack\x1b[0m")
-            .unwrap();
-        let mut palette = TerminalPalette::default();
-        palette.foreground = Some(
-            Rgb {
-                r: 0x12,
-                g: 0x16,
-                b: 0x1c,
-            }
-            .to_hsla(1.0),
-        );
-        palette.background = Some(
-            Rgb {
-                r: 0xf3,
-                g: 0xf5,
-                b: 0xf7,
-            }
-            .to_hsla(1.0),
-        );
-        let theme = ThemeColors::from_palette(&palette, None, None);
-        assert!(theme.light_mode);
-        let hl = RowHighlight {
-            selection: None,
-            matches: &[],
-            current_match: None,
-            hovered_link: None,
-            find_active: false,
-        };
-        let row = build_row_paint(View::Live(&s), 0, &theme, &hl);
-        assert_eq!(row.plain_text, "white black");
-        assert!(row.texts.len() >= 2);
-        assert_ne!(row.texts[0].fg, theme.bg);
-        assert_ne!(row.texts[0].fg, row.texts[1].fg);
-    }
-
-    #[test]
-    fn light_theme_preserves_ansi_white_on_dark_and_colored_backgrounds_and_inverse() {
-        let mut s = Screen::new(TerminalSize::new(60, 2).unwrap());
-        s.write("\x1b[97;40mblackbg\x1b[0m \x1b[97;44mbluebg\x1b[0m \x1b[7;30minv\x1b[0m")
-            .unwrap();
-        let mut palette = TerminalPalette::default();
-        palette.foreground = Some(
-            Rgb {
-                r: 0x12,
-                g: 0x16,
-                b: 0x1c,
-            }
-            .to_hsla(1.0),
-        );
-        palette.background = Some(
-            Rgb {
-                r: 0xf3,
-                g: 0xf5,
-                b: 0xf7,
-            }
-            .to_hsla(1.0),
-        );
-        let theme = ThemeColors::from_palette(&palette, None, None);
-        assert!(theme.light_mode);
-        let hl = RowHighlight {
-            selection: None,
-            matches: &[],
-            current_match: None,
-            hovered_link: None,
-            find_active: false,
-        };
-        let row = build_row_paint(View::Live(&s), 0, &theme, &hl);
-        let find = |needle: &str| {
-            row.texts
-                .iter()
-                .find(|r| r.text.contains(needle))
-                .unwrap_or_else(|| panic!("missing run {needle}: {:?}", row.texts))
-        };
-        assert!(
-            find("blackbg").fg.luma() > 0.7,
-            "SGR 97 on black bg must stay bright white, got {:?}",
-            find("blackbg").fg
-        );
-        assert!(
-            find("bluebg").fg.luma() > 0.7,
-            "SGR 97 on blue bg must stay bright white, got {:?}",
-            find("bluebg").fg
-        );
-        assert!(
-            find("inv").fg.luma() > 0.7,
-            "inverse text on dark swapped bg must stay bright, got {:?}",
-            find("inv").fg
-        );
-    }
-
-    #[test]
-    fn light_theme_inverse_bright_white_on_default_surface_stays_visible() {
-        // Matches Terminal.tsx light palette where ansi[15] equals C.surface (theme.bg).
-        let mut s = Screen::new(TerminalSize::new(40, 2).unwrap());
-        s.write("\x1b[7;97minvwhite\x1b[0m").unwrap();
-        let surface_rgb = Rgb {
-            r: 0xf3,
-            g: 0xf5,
-            b: 0xf7,
-        };
-        let mut palette = TerminalPalette::default();
-        palette.foreground = Some(
-            Rgb {
-                r: 0x12,
-                g: 0x16,
-                b: 0x1c,
-            }
-            .to_hsla(1.0),
-        );
-        palette.background = Some(surface_rgb.to_hsla(1.0));
-        let mut theme = ThemeColors::from_palette(&palette, None, None);
-        theme.ansi[15] = surface_rgb;
-        assert!(theme.light_mode);
-        let hl = RowHighlight {
-            selection: None,
-            matches: &[],
-            current_match: None,
-            hovered_link: None,
-            find_active: false,
-        };
-        let row = build_row_paint(View::Live(&s), 0, &theme, &hl);
-        let run = row
-            .texts
-            .iter()
-            .find(|r| r.text.contains("invwhite"))
-            .unwrap();
-        assert!(
-            run.fg.luma() < 0.25,
-            "SGR 7;97 on matching light surface must flip fg to dark readable text, got {:?}",
-            run.fg
-        );
-    }
 }
 
 fn push_deco(
@@ -1292,5 +1149,148 @@ fn draw_box(pen: &mut Pen, c: char, x: f32, cw: f32, lh: f32, color: Hsla, thin:
             pen.rect(x0, 0.0, w, lh);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_plugin_core::terminal::TerminalSize;
+    use maka_process::terminal::Screen;
+
+    #[test]
+    fn light_theme_keeps_ansi_white_readable_on_light_surface() {
+        let mut s = Screen::new(TerminalSize::new(40, 2).unwrap());
+        s.write("\x1b[37mwhite\x1b[0m \x1b[30mblack\x1b[0m")
+            .unwrap();
+        let mut palette = TerminalPalette::default();
+        palette.foreground = Some(
+            Rgb {
+                r: 0x12,
+                g: 0x16,
+                b: 0x1c,
+            }
+            .to_hsla(1.0),
+        );
+        palette.background = Some(
+            Rgb {
+                r: 0xf3,
+                g: 0xf5,
+                b: 0xf7,
+            }
+            .to_hsla(1.0),
+        );
+        let theme = ThemeColors::from_palette(&palette, None, None);
+        assert!(theme.light_mode);
+        let hl = RowHighlight {
+            selection: None,
+            matches: &[],
+            current_match: None,
+            hovered_link: None,
+            find_active: false,
+        };
+        let row = build_row_paint(View::Live(&s), 0, &theme, &hl);
+        assert_eq!(row.plain_text, "white black");
+        assert!(row.texts.len() >= 2);
+        assert_ne!(row.texts[0].fg, theme.bg);
+        assert_ne!(row.texts[0].fg, row.texts[1].fg);
+    }
+
+    #[test]
+    fn light_theme_preserves_ansi_white_on_dark_and_colored_backgrounds_and_inverse() {
+        let mut s = Screen::new(TerminalSize::new(60, 2).unwrap());
+        s.write("\x1b[97;40mblackbg\x1b[0m \x1b[97;44mbluebg\x1b[0m \x1b[7;30minv\x1b[0m")
+            .unwrap();
+        let mut palette = TerminalPalette::default();
+        palette.foreground = Some(
+            Rgb {
+                r: 0x12,
+                g: 0x16,
+                b: 0x1c,
+            }
+            .to_hsla(1.0),
+        );
+        palette.background = Some(
+            Rgb {
+                r: 0xf3,
+                g: 0xf5,
+                b: 0xf7,
+            }
+            .to_hsla(1.0),
+        );
+        let theme = ThemeColors::from_palette(&palette, None, None);
+        assert!(theme.light_mode);
+        let hl = RowHighlight {
+            selection: None,
+            matches: &[],
+            current_match: None,
+            hovered_link: None,
+            find_active: false,
+        };
+        let row = build_row_paint(View::Live(&s), 0, &theme, &hl);
+        let find = |needle: &str| {
+            row.texts
+                .iter()
+                .find(|r| r.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing run {needle}: {:?}", row.texts))
+        };
+        assert!(
+            find("blackbg").fg.luma() > 0.7,
+            "SGR 97 on black bg must stay bright white, got {:?}",
+            find("blackbg").fg
+        );
+        assert!(
+            find("bluebg").fg.luma() > 0.7,
+            "SGR 97 on blue bg must stay bright white, got {:?}",
+            find("bluebg").fg
+        );
+        assert!(
+            find("inv").fg.luma() > 0.7,
+            "inverse text on dark swapped bg must stay bright, got {:?}",
+            find("inv").fg
+        );
+    }
+
+    #[test]
+    fn light_theme_inverse_bright_white_on_default_surface_stays_visible() {
+        // Matches Terminal.tsx light palette where ansi[15] equals C.surface (theme.bg).
+        let mut s = Screen::new(TerminalSize::new(40, 2).unwrap());
+        s.write("\x1b[7;97minvwhite\x1b[0m").unwrap();
+        let surface_rgb = Rgb {
+            r: 0xf3,
+            g: 0xf5,
+            b: 0xf7,
+        };
+        let mut palette = TerminalPalette::default();
+        palette.foreground = Some(
+            Rgb {
+                r: 0x12,
+                g: 0x16,
+                b: 0x1c,
+            }
+            .to_hsla(1.0),
+        );
+        palette.background = Some(surface_rgb.to_hsla(1.0));
+        let mut theme = ThemeColors::from_palette(&palette, None, None);
+        theme.ansi[15] = surface_rgb;
+        assert!(theme.light_mode);
+        let hl = RowHighlight {
+            selection: None,
+            matches: &[],
+            current_match: None,
+            hovered_link: None,
+            find_active: false,
+        };
+        let row = build_row_paint(View::Live(&s), 0, &theme, &hl);
+        let run = row
+            .texts
+            .iter()
+            .find(|r| r.text.contains("invwhite"))
+            .unwrap();
+        assert!(
+            run.fg.luma() < 0.25,
+            "SGR 7;97 on matching light surface must flip fg to dark readable text, got {:?}",
+            run.fg
+        );
     }
 }

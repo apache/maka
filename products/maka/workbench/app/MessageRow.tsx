@@ -33,6 +33,7 @@ import type { SideMark } from './sideQuestions';
 import type { MessageSenders } from './messageSenders';
 import { Icon } from './Icon';
 import {
+  activityMessage,
   hasTextPrefix,
   isReplyWithActions,
   messageBytes,
@@ -240,6 +241,7 @@ export function MessageRow({
   finalActions,
   replyNotes,
   sideMarks,
+  onSideMarksMatch,
   openSide,
   quoteMessage,
   commentMessage,
@@ -253,9 +255,11 @@ export function MessageRow({
   multiSelect,
   multiSelectId,
   isLive,
+  fillingPrefix,
   testID,
 }: {
   item: () => Row;
+  fillingPrefix?(): boolean;
   compactChat?: boolean;
   /** Drawn in a card beside the conversation, on the sidebar's tone. */
   beside?: boolean;
@@ -294,6 +298,8 @@ export function MessageRow({
   replyNotes?(row: () => Row, marked: () => ReadonlySet<string>): JSX.Element;
   /** The side questions asked beside a reply, to underline what they quote. */
   sideMarks?(row: Row): readonly SideMark[];
+  /** Reports which side mark ids matched inline in this row, for turn-wide note deduplication. */
+  onSideMarksMatch?(ids: ReadonlySet<string>): void;
   openSide?(sessionId: string): void;
   /** Quotes a user message or its selected passage into the current draft. */
   quoteMessage?(quote: QuoteRef): boolean;
@@ -394,23 +400,26 @@ export function MessageRow({
             return null;
           return senderSession(value.origin);
         };
-        const automation = () => {
-          const origin = row().origin;
-          return row().role === 'user' && origin?.kind === 'automation' ? origin : null;
-        };
-        const remoteRoom = () => {
+        const scheduled = () => {
           const value = row();
-          return (
-            value.role === 'user' && value.origin?.kind === 'room' && Boolean(value.origin.rootId)
-          );
+          const origin = value.origin;
+          return value.role === 'user' &&
+            (origin?.kind === 'automation' || origin?.kind === 'discovery')
+            ? origin
+            : null;
         };
-        if (sender() || automation() || remoteRoom()) {
+        if (row().role === 'user' && activityMessage(row().origin)) {
           const remoteLabel = (rootId: string, id: string) =>
             id + ' · ' + (senders?.rootName?.(rootId) ?? roomRootLabel([], rootId));
           const title = () => {
-            const auto = automation();
-            if (auto) return tr('Automation: {title}', { title: auto.title });
+            const task = scheduled();
+            if (task)
+              return tr(task.kind === 'discovery' ? 'Discovery: {title}' : 'Automation: {title}', {
+                title: task.title,
+              });
             const rawOrigin = row().origin;
+            if (rawOrigin?.kind === 'room_space')
+              return `${tr('Room spaces')} · ${rawOrigin.spaceId}`;
             if (rawOrigin?.kind === 'room') {
               const roomName = rawOrigin.rootId
                 ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)
@@ -468,7 +477,6 @@ export function MessageRow({
               through: value.metadataThrough ?? through(),
             };
           });
-          // An agent writes Markdown; an Automation's prompt is the user's own text.
           const agentMarkdown = (text?: () => string) => (
             <MarkdownBody
               sessionId={sessionId}
@@ -486,7 +494,7 @@ export function MessageRow({
               <Disclosure
                 label={preview() ? `${title()} · ${preview()}` : title()}
                 tooltip={title()}
-                icon={automation() ? 'activity' : 'split'}
+                icon={scheduled() ? 'activity' : 'split'}
                 open={expanded()}
                 terminalInset={controlStyle().paddingHorizontal}
                 onPress={inputAction(setExpanded, {
@@ -739,6 +747,7 @@ export function MessageRow({
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
         const marked = signal<ReadonlySet<string>>(new Set());
+        if (onSideMarksMatch) cleanup(() => onSideMarksMatch(new Set()));
         const withMenu = (trigger: JSX.Element) => (
           <ContextMenu
             offset={4}
@@ -853,13 +862,17 @@ export function MessageRow({
                               sessionId={sessionId}
                               row={row}
                               sourceId={sourceId()}
+                              fillingPrefix={fillingPrefix}
                               openLink={openLink}
                               userScroll={userScroll}
                               menu={menu ? withMenu : undefined}
                               selection={selection}
                               marks={marks}
                               openSide={openSide}
-                              onMarksMatch={(ids) => marked.set(ids)}
+                              onMarksMatch={(ids) => {
+                                marked.set(ids);
+                                onSideMarksMatch?.(ids);
+                              }}
                             />
                           </If>
                         }

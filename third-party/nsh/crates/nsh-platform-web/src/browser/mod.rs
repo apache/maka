@@ -25,7 +25,7 @@ mod values;
 use std::{cell::RefCell, rc::Rc};
 
 use nsh_core::{element::JsHost, js::host::HostInput};
-use values::{EXCEPTION, Value};
+use values::{Args, EXCEPTION, Value};
 
 thread_local! {
     /// The page runs on an Apple platform, as its last environment said:
@@ -82,6 +82,12 @@ impl Drop for CallDepth<'_> {
         self.0.call_depth.set(depth);
         if depth == 0 && !self.0.bindings.stopped.get() {
             self.0.dom.flush_releases();
+            // An input goes back to its text at the next pump
+            // (`Dom::rewrite_texts`). JavaScript queued no op for it, and so
+            // asked for none: a timer's write has no other.
+            if self.0.reactive.has_rewritten() {
+                crate::ffi::request_pump();
+            }
         }
     }
 }
@@ -128,7 +134,7 @@ impl Runtime {
         nsh_core::element::PropError(thrown.message().into())
     }
 
-    fn call(&self, op: u32, args: &Value) -> Result<Value, nsh_core::element::PropError> {
+    fn call(&self, op: u32, args: &Args) -> Result<Value, nsh_core::element::PropError> {
         match op {
             1000..=1006 => self.timers.call(op, args),
             1007..=1009 => self.fetches.call(op, args),
@@ -146,13 +152,13 @@ impl Runtime {
             800..=807 => self.resources.call(op, args),
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
-            313..=317 => self.dom.call(op, args),
+            313..=318 => self.dom.call(op, args),
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),
             310..=312 => self.rows.call(op, args),
             300..=309 => self.dom.call(op, args),
-            100..=114 => self.reactive.call(op, args),
+            100..=115 => self.reactive.call(op, args),
             430 => {
                 let host = self.host.borrow().clone();
                 let available = host.as_ref().is_some_and(|host| host.available());
@@ -179,7 +185,7 @@ impl Runtime {
                     &name,
                 );
                 checked.map_err(|e| self.throw(e))?;
-                let data = protocol::to_json(&compat::Value::new(args.index(1)?))?;
+                let data = protocol::to_json(&compat::Value::new(args.index(1)?.clone()))?;
                 let id = args.index(2)?.as_number().unwrap_or(0.0) as u64;
                 let host = self
                     .host
@@ -251,7 +257,7 @@ impl Runtime {
                     let tokens = theme.as_ref().and_then(|t| t.of(&json));
                     (json, tokens)
                 } else if value.is_object() {
-                    let json = protocol::to_json(&compat::Value::new(value))?.to_string();
+                    let json = protocol::to_json(&compat::Value::new(value.clone()))?.to_string();
                     match theme.as_ref().and_then(|t| t.checked(&json)) {
                         Some(Err(what)) => {
                             return Err(self.throw(JsError::Type(format!("setTheme: {what}"))));
@@ -326,6 +332,15 @@ impl Runtime {
                 ));
                 Ok(Value(0))
             }
+            // A development bundle starts, and a hot update of it (`hot.js`).
+            411 | 412 => {
+                self.bindings.ops.borrow_mut().push(if op == 411 {
+                    nsh_core::Op::TakeHotUpdates
+                } else {
+                    nsh_core::Op::HotUpdate
+                });
+                Ok(Value(0))
+            }
             // `addTranslations(json)`, checked by `i18n.js`: merges runtime
             // translations into the core's dictionary too.
             409 => {
@@ -352,7 +367,7 @@ impl Runtime {
                     .as_string()
                     .ok_or_else(|| nsh_core::element::PropError("expected font URI".into()))?;
                 self.fonts.borrow_mut().push(uri);
-                args.index(1)
+                Ok(args.index(1)?.clone())
             }
             405 => {
                 let json = args.index(0)?.as_string().unwrap_or_default();
@@ -373,7 +388,7 @@ impl Runtime {
             }
             400 => {
                 let listener = args.index(0)?;
-                *self.listener.borrow_mut() = Some(listener);
+                *self.listener.borrow_mut() = Some(listener.clone());
                 Ok(Value(0))
             }
             206 => {
@@ -382,7 +397,20 @@ impl Runtime {
                     nsh_core::element::PropError("expected component node".into())
                 })?;
                 let key = args.index(2)?.as_string().unwrap_or_default();
-                self.modules.prop(index, node, &key, args.index(3)?)
+                self.modules.prop(index, node, &key, args.index(3)?.clone())
+            }
+            // A component's props effect starts (210) and ends (211): the ops
+            // queued between are the props one update wrote, which the core
+            // applies in one batch (`nsh_core::PropRuns`).
+            210 => {
+                let queued = self.bindings.ops.borrow().len();
+                self.bindings.prop_runs.borrow_mut().begin(queued);
+                Ok(Value(0))
+            }
+            211 => {
+                let queued = self.bindings.ops.borrow().len();
+                self.bindings.prop_runs.borrow_mut().end(queued);
+                Ok(Value(0))
             }
             207 => {
                 let index = args.index(0)?.as_number().unwrap_or(f64::NAN) as usize;
@@ -395,8 +423,8 @@ impl Runtime {
                         index,
                         node,
                         method,
-                        args.index(3)?,
-                        args.index(4)?,
+                        args.index(3)?.clone(),
+                        args.index(4)?.clone(),
                         args.index(5)?.as_number().unwrap_or(0.0) as u32,
                     )
                     .map_err(|e| nsh_core::element::PropError(e.message().into()))
@@ -406,16 +434,16 @@ impl Runtime {
                 let result = if op == 201 {
                     self.modules.function(
                         index,
-                        args.index(1)?,
-                        args.index(2)?,
+                        args.index(1)?.clone(),
+                        args.index(2)?.clone(),
                         args.index(3)?.as_number().unwrap_or(0.0) as u32,
                     )
                 } else {
                     self.modules.member(
                         index,
                         args.index(1)?.as_number().unwrap_or(f64::NAN) as usize,
-                        args.index(2)?,
-                        args.index(3)?,
+                        args.index(2)?.clone(),
+                        args.index(3)?.clone(),
                         args.index(4)?.as_number().unwrap_or(0.0) as u32,
                     )
                 };
@@ -466,7 +494,7 @@ impl Runtime {
                 self.bindings.settle(
                     args.index(0)?.as_number().unwrap_or(0.0) as u32,
                     args.index(1)?.truthy(),
-                    args.index(2)?,
+                    args.index(2)?.clone(),
                 );
                 Ok(Value(0))
             }
@@ -572,16 +600,25 @@ pub(crate) extern "C" fn nsh_browser_trace() {
     }
 }
 
-/// Dispatch one synchronous call with arguments in a borrowed browser
-/// array. The result is an owned value handle (or the exception sentinel).
+/// Dispatch one synchronous call with borrowed argument handles (0,
+/// `undefined`, for those not given). The result is an owned value handle
+/// (or the exception sentinel).
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn nsh_browser_call(op: u32, args: u32) -> u32 {
+pub(crate) extern "C" fn nsh_browser_call(
+    op: u32,
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+) -> u32 {
     let runtime = REACTIVE.with(|slot| slot.borrow().clone());
     let result = runtime
         .ok_or_else(|| nsh_core::element::PropError("the app was disposed".into()))
         .and_then(|runtime| {
             let _depth = CallDepth::enter(&runtime);
-            runtime.call(op, &Value::borrowed(args))
+            runtime.call(op, &Args::borrowed([a, b, c, d, e, f]))
         });
     match result {
         Ok(value) => value.into_raw(),

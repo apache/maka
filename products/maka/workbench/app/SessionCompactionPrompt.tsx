@@ -27,18 +27,7 @@ import type { SessionAction, SessionActionTarget } from './sessionLifecycle';
 import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import {
-  Button,
-  C,
-  bodyTextStyle,
-  isTouchIdiom,
-  captionTextStyle,
-  controlStyle,
-  controlHoverStyle,
-  quietFocusStyle,
-  controlDisabledStyle,
-  stateLayer,
-} from './ui';
+import { C, bodyTextStyle, captionTextStyle, isTouchIdiom } from './ui';
 
 type PromptChoice = { kind: 'inherited' } | { kind: 'custom'; text: string };
 type Form = {
@@ -185,20 +174,14 @@ export function SessionCompactionPrompt(props: {
       <DialogFooter>
         <Each of={forms()} key={() => target.id}>
           {(value) => (
-            <Button
-              disabled={pending()}
+            <SettingsButton
+              label={tr('Use global settings')}
+              tone="quiet"
               selected={value().choice.kind === 'inherited'}
+              disabled={pending()}
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
-              style={controlStyle()}
-              selectedStyle={{ backgroundColor: stateLayer('selected') }}
-              focusStyle={quietFocusStyle()}
-              disabledStyle={controlDisabledStyle}
-            >
-              <Text style={{ ...captionTextStyle, color: C.text }}>
-                {tr('Use global settings')}
-              </Text>
-            </Button>
+            />
           )}
         </Each>
         <View style={{ flex: 1 }} />

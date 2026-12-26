@@ -93,7 +93,7 @@ fn picker() -> impl IntoElement {
 | `groupLabels` | `.group_labels(..)` | `EmojiGroupLabels` | `{}` | 各分组的标题（`{ recent, smileysEmotion, ... }`）：没有标题的分组不显示标题行（除非 `renderGroup` 绘制）。 |
 | `annotations` | `.annotations(..)` | `EmojiAnnotation[]` | `[]` | 应用语言的表情名称和关键词（`{ emoji, label, keywords }`）。 |
 | `emojiVersion` | `.emoji_version(..)` | `string` | 无 | 显示的最新 Emoji 版本（`"15.1"`）。 |
-| `searchable` | `.searchable(..)` | `boolean` | `true` | 网格上方的搜索框。没有它时面板在键盘焦点里只占一站，方向键移动高亮。 |
+| `searchable` | `.searchable(..)` | `boolean` | `true` | 网格上方的搜索框，已关闭自动纠错。没有它时面板在键盘焦点里只占一站，方向键移动高亮。 |
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 搜索框的占位文字。 |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | 搜索框显示后获得键盘焦点：适合桌面。手机上弹出的键盘会挡住表情。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对网格的称呼（"表情"）；未设置 `searchAccessibilityLabel` 时也是搜索框的称呼。 |

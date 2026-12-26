@@ -181,7 +181,7 @@ pub async fn read(
     let mut plan = Turns::default();
     let mut preferred = BTreeMap::<(TurnKey, String), Preference>::new();
     let mut cwd = None;
-    let mut matched = false;
+    let mut meta = super::MetaTracker::new(expected.to_owned());
     let mut rows = Rows::new_zstd(file);
     while let Some(raw) = rows.next().await {
         if let Some(row) = raw.value {
@@ -190,17 +190,11 @@ pub async fn read(
                 let payload = row
                     .get("payload")
                     .ok_or(Error::Invalid("Codex metadata payload is absent"))?;
-                if payload
-                    .get("session_id")
-                    .or_else(|| payload.get("id"))
-                    .and_then(Value::as_str)
-                    != Some(expected)
-                {
-                    return Err(Error::Invalid(
-                        "Codex session metadata differs from selected session",
-                    ));
-                }
-                matched = true;
+                meta.observe(
+                    payload.get("id").and_then(Value::as_str),
+                    payload.get("session_id").and_then(Value::as_str),
+                    payload.get("forked_from_id").and_then(Value::as_str),
+                )?;
                 if cwd.is_none() {
                     cwd = crate::transcript::source_cwd(
                         payload
@@ -225,7 +219,7 @@ pub async fn read(
         }
     }
     let fingerprint = rows.finish().await?;
-    if !matched {
+    if !meta.matched() {
         return Err(Error::Invalid("Codex session metadata is missing"));
     }
     validate_media_mirrors(&preferred, &plan.active)?;
@@ -314,16 +308,22 @@ pub async fn read(
                                 )?;
                                 let mut text = String::new();
                                 for block in body {
-                                    let field = match content::string(block, "type")? {
-                                        "output_text" | "text" => "text",
-                                        "refusal" => "refusal",
+                                    match content::string(block, "type")? {
+                                        "output_text" | "text" => {
+                                            text.push_str(content::string(block, "text")?);
+                                        }
+                                        "refusal" => {
+                                            text.push_str(content::string(block, "refusal")?);
+                                        }
+                                        "encrypted_content" => {
+                                            content::validate_encrypted_content(block)?;
+                                        }
                                         kind => {
                                             return Err(Error::Unsupported(format!(
                                                 "Codex assistant response block {kind}"
                                             )));
                                         }
-                                    };
-                                    text.push_str(content::string(block, field)?);
+                                    }
                                 }
                                 parts.push((
                                     HistoricalRole::Assistant,
@@ -332,11 +332,13 @@ pub async fn read(
                             } else if let Some(body) = item.get("content") {
                                 for block in blocks(body) {
                                     let part = if let Some(text) = block.as_str() {
-                                        content::text(text, false, content::options(item))
+                                        Some(content::text(text, false, content::options(item)))
                                     } else {
                                         content::assistant(block, &mut calls, "codex")?
                                     };
-                                    parts.push((HistoricalRole::Assistant, part));
+                                    if let Some(part) = part {
+                                        parts.push((HistoricalRole::Assistant, part));
+                                    }
                                 }
                             } else {
                                 let text = item
@@ -409,10 +411,11 @@ pub async fn read(
                             }
                         }
                         "tool" => match content::string(item, "type")? {
-                            "function_call" | "custom_tool_call" => parts.push((
-                                HistoricalRole::Assistant,
-                                content::assistant(item, &mut calls, "codex")?,
-                            )),
+                            "function_call" | "custom_tool_call" => {
+                                if let Some(part) = content::assistant(item, &mut calls, "codex")? {
+                                    parts.push((HistoricalRole::Assistant, part));
+                                }
+                            }
                             "function_call_output" | "custom_tool_call_output" => {
                                 let call = content::string(item, "call_id")?;
                                 let name = calls.remove(call).ok_or_else(|| {
@@ -550,13 +553,19 @@ async fn delegated_output_parts(
         Value::Array(items) => {
             let mut parts = Vec::with_capacity(items.len());
             for block in items {
-                if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                    parts.push(ExactPart::Input {
-                        content: content::string(block, "text")?.to_owned().into(),
-                        media: vec![],
-                    });
-                } else {
-                    parts.push(content::input(views, block, cwd).await?);
+                match block.get("type").and_then(Value::as_str) {
+                    Some("output_text") => {
+                        parts.push(ExactPart::Input {
+                            content: content::string(block, "text")?.to_owned().into(),
+                            media: vec![],
+                        });
+                    }
+                    Some("encrypted_content") => {
+                        content::validate_encrypted_content(block)?;
+                    }
+                    _ => {
+                        parts.push(content::input(views, block, cwd).await?);
+                    }
                 }
             }
             Ok(parts)

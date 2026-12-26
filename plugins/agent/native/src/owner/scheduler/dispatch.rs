@@ -281,15 +281,16 @@ impl Owner {
             Some(ceiling) => native.with_sandbox_floor(ceiling)?,
             None => native,
         };
-        let captured = self
-            .capture_current_run(
+        let captured = crate::owner::box_future(|| {
+            self.capture_current_run(
                 id,
                 Some(backend),
                 String::new(),
                 crate::owner::send::PinCapture::Excluded,
                 native.scope(),
             )
-            .await;
+        })
+        .await;
         let cleanup = native.finish().await;
         let mut basis = crate::owner::send::finish_capture(captured, cleanup)?;
         let current = self.mutable_session(id).await?;
@@ -586,9 +587,10 @@ impl Owner {
             };
             let expired = plan.task.expires_at.is_some_and(|expires| at >= expires);
             let exhausted = retry.is_some_and(|retry| retry.delay >= Retry::MAX_DELAY);
-            match self
-                .dispatch_scheduled(fire, &plan, expired, exhausted)
-                .await
+            match crate::owner::box_future(|| {
+                self.dispatch_scheduled(fire, &plan, expired, exhausted)
+            })
+            .await
             {
                 Ok(Some(run)) => {
                     // This receipt also handles a restart between releasing the slot and saving the plan.
@@ -751,13 +753,13 @@ impl Owner {
             }
             MessageResolution::Missing => {}
         }
-        let prepared = async {
+        let prepared = crate::owner::box_future(|| async {
             let basis = self
                 .prepare_scheduled_background(approval, &fire.task_id)
                 .await?;
             self.validate_background(&basis).await?;
             Ok::<_, String>(basis)
-        }
+        })
         .await;
         let mut basis = match prepared {
             Ok(basis) => basis,

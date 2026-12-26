@@ -1118,7 +1118,7 @@ pub fn pick_files(
 pub fn notification_permission() -> Answer<crate::notifications::NotificationPermission> {
     let (answer, slot) = Answer::new();
     act(Action::Notification(
-        super::NotificationAction::Permission {
+        super::NotificationRequest::Permission {
             ask: false,
             answer: slot,
         },
@@ -1132,7 +1132,7 @@ pub fn notification_permission() -> Answer<crate::notifications::NotificationPer
 pub fn request_notification_permission() -> Answer<crate::notifications::NotificationPermission> {
     let (answer, slot) = Answer::new();
     act(Action::Notification(
-        super::NotificationAction::Permission {
+        super::NotificationRequest::Permission {
             ask: true,
             answer: slot,
         },
@@ -1144,7 +1144,7 @@ pub fn request_notification_permission() -> Answer<crate::notifications::Notific
 /// system took it: not without the permission. To await in a task.
 pub fn show_notification(notification: crate::notifications::Notification) -> Answer<bool> {
     let (answer, slot) = Answer::new();
-    act(Action::Notification(super::NotificationAction::Show {
+    act(Action::Notification(super::NotificationRequest::Show {
         notification,
         answer: slot,
     }));
@@ -1154,7 +1154,7 @@ pub fn show_notification(notification: crate::notifications::Notification) -> An
 /// Removes the notification called `id`, shown or waiting to show (TS:
 /// `Notifications.close`).
 pub fn close_notification(id: impl Into<String>) {
-    act(Action::Notification(super::NotificationAction::Close(
+    act(Action::Notification(super::NotificationRequest::Close(
         id.into(),
     )));
 }
@@ -1163,22 +1163,22 @@ pub fn close_notification(id: impl Into<String>) {
 /// an earlier run of the app left included where the platform can reach
 /// them (TS: `Notifications.closeAll`): what signing out clears.
 pub fn close_all_notifications() {
-    act(Action::Notification(super::NotificationAction::CloseAll));
+    act(Action::Notification(super::NotificationRequest::CloseAll));
 }
 
 /// Shows `count` on the app's icon, 0 clears it (TS: `Notifications.setBadge`).
 pub fn set_badge(count: u32) {
-    act(Action::Notification(super::NotificationAction::SetBadge(
+    act(Action::Notification(super::NotificationRequest::SetBadge(
         count,
     )));
 }
 
-/// The id of the next notification the user presses (TS:
+/// The next press of a notification or of one of its buttons (TS:
 /// `Notifications.on("press", ...)`), those that started the app first. To
 /// await in a task.
-pub fn next_notification_press() -> Answer<String> {
+pub fn next_notification_press() -> Answer<crate::notifications::NotificationPress> {
     let (answer, slot) = Answer::new();
-    act(Action::Notification(super::NotificationAction::NextPress(
+    act(Action::Notification(super::NotificationRequest::NextPress(
         slot,
     )));
     answer
@@ -1465,8 +1465,8 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS, Windows) and the app's capabilities grant
-/// `webview.input`. Elsewhere `send_input` does nothing. To await in a
+/// the platform delivers it (macOS, Windows, Android) and the app's
+/// capabilities grant `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {
     let (answer, slot) = Answer::new();
@@ -2122,6 +2122,13 @@ impl KeyBindingHandle {
             keys.borrow_mut().set_pass_through(self.id, pass_through);
         }
     }
+
+    /// The key that fired this binding goes on to the next binding below it,
+    /// for a handler that turns out to have no use for it.
+    #[doc(hidden)]
+    pub fn pass_on(&self) {
+        act_if_running(Action::PassKey { binding: self.id });
+    }
 }
 
 /// [`on_key_with`] returning a handle that can update `pass_through` in place.
@@ -2141,9 +2148,10 @@ pub fn on_key_with_handle(
     let owner = Owner::current();
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
     // It belongs to the window whose tree binds it (`current_window`); with
-    // no window around it in Rust (a component JS placed in a `Window`),
-    // the core finds the window its owner's component shows in. An app-wide
-    // binding (`KeyScope::App`) belongs to every window.
+    // no `window()` around it in Rust (a component JS placed in a `Window`,
+    // and may move out of it), the core finds the window its owner's
+    // component shows in. An app-wide binding (`KeyScope::App`) belongs to
+    // every window.
     let (window, app) = match options.scope {
         KeyScope::App => (None, true),
         KeyScope::Window => (
@@ -2180,24 +2188,51 @@ pub fn on_key_with_handle(
     handle
 }
 
-/// Runs `handler` with the characters a key types while no text input
-/// edits and the current owner lives: what the key types on the layout in
-/// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a
-/// Russian layout's `"ж"`), as the DOM's `key` of a printable key, GPUI's
-/// `key_char`, AppKit's `characters` or Windows' `WM_CHAR` give it. A
-/// list's typeahead takes them, which no keystroke can name.
+/// Turns the app's shortcuts off while the current owner lives: the
+/// bindings of [`on_key`] and JS's keymap do not fire, so the keys reach
+/// the focused view. `nsh-base`'s `ShortcutInput` holds it while it
+/// records. The platform's own keys (quitting, full screen) and the
+/// application menu's shortcuts are not part of the keymap and are not
+/// affected.
+#[doc(hidden)]
+pub fn suspend_shortcuts() {
+    let keys = executor().keys.clone();
+    {
+        let mut keys = keys.borrow_mut();
+        keys.suspended += 1;
+        keys.changed = true;
+    }
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let mut keys = keys.borrow_mut();
+            keys.suspended -= 1;
+            keys.changed = true;
+        }
+    });
+}
+
+/// Runs `handler` with the characters a key types while the current owner
+/// lives: what the key types on the layout in use, in its case (Shift+A is
+/// `"A"`, a French layout's key `"é"`, a Russian layout's `"ж"`), as the
+/// DOM's `key` of a printable key, GPUI's `key_char`, AppKit's
+/// `characters` or Windows' `WM_CHAR` give it. A list's typeahead takes
+/// them, which no keystroke can name.
 ///
 /// Only text comes: a key a binding of [`on_key`] takes goes there; Space
 /// alone, named keys and control characters do not come; nor a key typed
 /// with Command, or with Control or Alt unless AltGr typed it (Option,
 /// which types characters on Apple platforms, does); nor anything while an
-/// input method composes or a text input has the focus. The key is
-/// consumed. The newest binding of the window takes it, as with `on_key`;
-/// `options` say which window ([`KeyOptions::scope`]) and whether a held
-/// key's auto-repeats come ([`KeyOptions::repeat`]); its `when`,
-/// `pass_through`, `for_focus` and `over_focused` do not apply. Desktop
-/// platforms and browsers deliver it; elsewhere it is kept but nothing
-/// comes.
+/// input method composes. The key is consumed. The newest binding of the
+/// window takes it, as with `on_key`; `options` say which window
+/// ([`KeyOptions::scope`]), whether a held key's auto-repeats come
+/// ([`KeyOptions::repeat`]) and whether the characters come while a text
+/// input has the focus ([`KeyOptions::when`]): only with
+/// [`When::Always`](crate::keymap::When::Always), as a menu the pointer
+/// opened over a field that keeps editing takes them; by default the
+/// input types them. Its `pass_through`, `for_focus` and `over_focused`
+/// do not apply. Desktop platforms and browsers deliver it; elsewhere it
+/// is kept but nothing comes.
 pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let owner = Owner::current();
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
@@ -2213,16 +2248,17 @@ pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
         modifiers: crate::keymap::Modifiers::default(),
         key: crate::keymap::Key::Char(' '),
     };
+    // Typed characters are what a text input edits by: only `Always`
+    // takes them from one.
+    let when = match options.when {
+        crate::keymap::When::Always => crate::keymap::When::Always,
+        crate::keymap::When::Auto | crate::keymap::When::NotEditing => {
+            crate::keymap::When::NotEditing
+        }
+    };
     let keys = executor().keys.clone();
     let id = keys.borrow_mut().add(
-        |id| {
-            crate::keymap::KeyBinding::new(
-                id,
-                stroke,
-                crate::keymap::When::NotEditing,
-                options.repeat,
-            )
-        },
+        |id| crate::keymap::KeyBinding::new(id, stroke, when, options.repeat),
         "".into(),
         handler,
         window,
@@ -2360,10 +2396,44 @@ pub fn watch_order(
     elements: impl Fn() -> Vec<super::ElementRef> + 'static,
     handler: impl Fn(&[usize]) + 'static,
 ) -> super::OrderWatch {
+    add_order_watch(elements, false, move |order, _| {
+        // In order already (what the watch keeps sorted stays so): nothing
+        // to tell, no round to run.
+        if order.iter().enumerate().all(|(at, &i)| at == i) {
+            return false;
+        }
+        handler(order);
+        true
+    })
+}
+
+/// [`watch_order`] that also follows the elements out of the tree and back:
+/// a component TSX removes lives on while JS holds its node (a kept `ref`),
+/// and may be inserted again. `handler` hears, each time the core looks,
+/// the order and which elements of the list are on a node out of the tree
+/// (not those on no node yet), and returns whether it changed anything. The
+/// core looks after a round that took a node out of the subtree the
+/// elements share too, and while an element is away, after any that put a
+/// node in or took one out.
+#[doc(hidden)]
+pub fn watch_placement(
+    elements: impl Fn() -> Vec<super::ElementRef> + 'static,
+    handler: impl Fn(&[usize], &[bool]) -> bool + 'static,
+) -> super::OrderWatch {
+    add_order_watch(elements, true, handler)
+}
+
+fn add_order_watch(
+    elements: impl Fn() -> Vec<super::ElementRef> + 'static,
+    placement: bool,
+    handler: impl Fn(&[usize], &[bool]) -> bool + 'static,
+) -> super::OrderWatch {
     let owner = Owner::current();
-    let handler = Rc::new(move |order: &[usize]| owner.run(|| handler(order)));
+    let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches.borrow_mut().add_order(Rc::new(elements), handler);
+    let (id, dirty) = watches
+        .borrow_mut()
+        .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
     cleanup(move || {
         if let Some(watches) = weak.upgrade() {
@@ -2669,7 +2739,7 @@ mod tests {
 
     #[test]
     fn a_timer_no_instant_can_hold_stays_pending() {
-        let mut delay = Box::pin(timer(Duration::MAX));
+        let mut delay = std::pin::pin!(timer(Duration::MAX));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(delay.as_mut().poll(&mut cx).is_pending());

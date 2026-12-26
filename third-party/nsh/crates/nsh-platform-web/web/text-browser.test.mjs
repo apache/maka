@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,6 +59,11 @@ test('measurement and caret geometry follow explicit font features and reset the
         if (getComputedStyle(probe).fontFeatureSettings !== 'normal') throw Error('font did not reset features');
         if (Math.abs(probe.getBoundingClientRect().width - widths[2]) > 0.01) throw Error('reset width mismatch');
         document.body.style.fontFeatureSettings = 'normal';
+        // The same for variable font axes.
+        document.body.style.fontVariationSettings = '"wdth" 75';
+        probe.style.cssText = 'position:absolute; font:48px Arial; white-space:pre';
+        if (getComputedStyle(probe).fontVariationSettings !== 'normal') throw Error('font did not reset variations');
+        document.body.style.fontVariationSettings = 'normal';
         const canvas = document.createElement('canvas').getContext('2d');
         const systemFont = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         for (const features of ['"tnum" 0', '"tnum" 1', '"liga" 0', 'normal']) {
@@ -97,9 +103,9 @@ test('measurement and caret geometry follow explicit font features and reset the
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('tabular digits are measured as wide as the DOM draws them', { skip: !chromium }, async () => {
@@ -148,9 +154,9 @@ test('tabular digits are measured as wide as the DOM draws them', { skip: !chrom
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 
@@ -186,9 +192,9 @@ test('emoji are measured as wide as the DOM draws them on a 2x screen', { skip: 
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--force-device-scale-factor=2',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 // Canvas measures some text other than as the DOM draws it at the screen's
@@ -234,9 +240,9 @@ for (const ratio of ['1', '1.25', '1.5', '2', '3']) {
         '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
         '--force-device-scale-factor=' + ratio,
         '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
       assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-    } finally { await rm(dir, { recursive: true, force: true }); }
+    } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
   });
 }
 
@@ -268,9 +274,9 @@ test('cluster boxes follow bidi reordering and preserve measurement styles', { s
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a link stays in its run, drawn in its text\'s bidi order', { skip: !chromium }, async () => {
@@ -330,9 +336,9 @@ test('a link stays in its run, drawn in its text\'s bidi order', { skip: !chromi
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a text of one color transitions it on its element, from the color on screen', { skip: !chromium }, async () => {
@@ -392,9 +398,9 @@ test('a text of one color transitions it on its element, from the color on scree
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('the characters lines broke at stand between the runs, read but never drawn', { skip: !chromium }, async () => {
@@ -442,9 +448,63 @@ test('the characters lines broke at stand between the runs, read but never drawn
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a justified line spreads its spaces, and its spans and carets agree', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-justify-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, textClusterBoxes, measureDrawnText };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <body><script type="module">
+      import { Player, textClusterBoxes, measureDrawnText } from '${module}';
+      try {
+        const near = (a, b, what) => { if (Math.abs(a - b) > 0.1) throw Error(what + ': ' + a + ' is not ' + b); };
+        const player = Object.create(Player.prototype);
+        player.styleClass = () => '';
+        const font = '400 20px Arial';
+        const el = document.createElement('div');
+        el._animation = {};
+        el.style.cssText = 'position:absolute;left:0;top:0;white-space:pre;font:' + font;
+        document.body.append(el);
+        // [x, y, text, style, start, parts, after, height, rtl, spread]
+        const line = (text, rtl, spread) => [[0, 0, text, 0, 0, null, null, null, rtl, spread]];
+        const width = () => { const s = el.querySelector('.nsh-run'); s.style.position = 'absolute'; return s.getBoundingClientRect().width; };
+        // No-break spaces are widened too, and a run may start with a space.
+        for (const text of ['a b\\u00a0c', ' b c', 'אב גד ה']) {
+          const plain = measureDrawnText(font, 'normal', text);
+          const all = [[0, text.length]];
+          player.replaceRuns(el, 0, 0, line(text, false, 15), [{}], null, null);
+          near(width(), plain + 30, 'made');
+          if (!player.updateRuns(el, 0, 0, line(text, false, 5), [{}], null, null)) throw Error('made again');
+          near(width(), plain + 10, 'updated');
+          // The last line of a paragraph takes the span of a spread one.
+          player.updateRuns(el, 0, 0, line(text), [{}], null, null);
+          near(width(), plain, 'no longer spread');
+          for (const rtl of [false, true]) {
+            const [[left, right]] = textClusterBoxes(font, '', 0, text, all, 'normal', rtl, 15);
+            near(right - left, plain + 30, 'measured');
+          }
+          // Later measurements are not spread, nor letter-spaced ones.
+          near(measureDrawnText(font, 'normal', text), plain, 'reset');
+          near(textClusterBoxes(font, '', 2, text, all, 'normal', false, 15)[0][1], plain + 30 + 2 * text.length, 'with letterSpacing');
+          near(textClusterBoxes(font, '', 0, text, all)[0][1], plain, 'reset');
+        }
+        // "b" stands after one widened space.
+        const [[, a], [b]] = textClusterBoxes(font, '', 0, 'a b c', [[0, 1], [2, 3]], 'normal', false, 15);
+        near(b - a, measureDrawnText(font, 'normal', ' ') + 15, 'b');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a text streamed in keeps the spans and breaks of the lines it already had', { skip: !chromium }, async () => {
@@ -494,9 +554,9 @@ test('a text streamed in keeps the spans and breaks of the lines it already had'
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a run in a taller line gets a line box that tall around the same baseline', { skip: !chromium }, async () => {
@@ -547,9 +607,9 @@ test('a run in a taller line gets a line box that tall around the same baseline'
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('the line baselines a batch places runs at are measured in one layout, at the font the engine measured', { skip: !chromium }, async () => {
@@ -610,9 +670,9 @@ test('the line baselines a batch places runs at are measured in one layout, at t
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chromium }, async () => {
@@ -651,9 +711,9 @@ test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chro
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('measureDrawnBatch matches measureDrawnText across CJK, emoji, variants and features', { skip: !chromium }, async () => {
@@ -705,7 +765,215 @@ test('measureDrawnBatch matches measureDrawnText across CJK, emoji, variants and
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+const varFontUrl = new URL('../tests/fonts/AdwaitaSans-Var-Subset.ttf', import.meta.url);
+
+test('text is measured with its variable font axes', { skip: !chromium || (!existsSync(varFontUrl) && 'variable font fixture excluded') }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-axes-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureDrawnText, measureDrawnBatch };').toString('base64');
+    // Adwaita Sans (OFL), subset to H with the wght and opsz axes.
+    const font = (await readFile(varFontUrl)).toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
+      import { measureDrawnText, measureDrawnBatch } from '${module}';
+      try {
+        const face = new FontFace('Var', 'url(data:font/ttf;base64,${font})', { weight: '100 900' });
+        document.fonts.add(await face.load());
+        const css = '400 48px Var';
+        const probe = document.createElement('span');
+        document.body.append(probe);
+        const drawn = (axes) => {
+          probe.style.cssText = 'position:absolute;white-space:pre;font:' + css + ';font-variation-settings:' + axes;
+          probe.textContent = 'HHHHHHHH';
+          return probe.getBoundingClientRect().width;
+        };
+        const styles = [], widths = [];
+        // At 48px the browser itself picks the largest optical size.
+        for (const axes of ['normal', '"opsz" 14', '"wght" 900', '"opsz" 14, "wght" 900']) {
+          const settings = axes === 'normal' ? 'normal' : 'normal;' + axes;
+          styles.push([css, 'normal', settings]);
+          widths.push(drawn(axes));
+          const measured = measureDrawnText(css, 'normal', 'HHHHHHHH', settings);
+          if (Math.abs(measured - widths.at(-1)) > 0.01) throw Error(axes + ': ' + measured + ', drawn ' + widths.at(-1));
+        }
+        if (new Set(widths.map(Math.round)).size !== 4) throw Error('axes did not change the width: ' + widths);
+        const plain = measureDrawnText(css, 'normal', 'HHHHHHHH', 'normal');
+        if (Math.abs(plain - widths[0]) > 0.01) throw Error('axes kept: ' + plain + ' != ' + widths[0]);
+        const out = new Float32Array(4);
+        if (!measureDrawnBatch(styles, Array(4).fill('HHHHHHHH'), Uint32Array.of(0, 1, 2, 3), out)) throw Error('expected DOM batch');
+        out.forEach((w, i) => {
+          if (Math.abs(w - widths[i]) > 0.01) throw Error('batch ' + i + ': ' + w + ' != ' + widths[i]);
+        });
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('cursive runs joined with synthetic U+200D match whole-word widths, cluster boxes and clean copy', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-text-cursive-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(
+      source + '\nexport { Player, defineClass, measureDrawnText, textClusterBoxes, KEYFRAMES };'
+    ).toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
+      import { Player, defineClass, measureDrawnText, textClusterBoxes, KEYFRAMES } from '${module}';
+      try {
+        const sheet = document.createElement('style');
+        sheet.textContent = KEYFRAMES;
+        document.head.append(sheet);
+        const font = '400 40px "Segoe UI", Tahoma, Arial, sans-serif';
+        defineClass('nsh-c0', 'font:' + font + ';color:rgb(17, 24, 39);');
+        defineClass('nsh-c1', 'font:' + font + ';color:rgb(220, 38, 38);');
+        const near = (a, b, what) => {
+          if (Math.abs(a - b) > 0.1) throw Error(what + ': ' + a + ' != ' + b);
+        };
+
+        // Whole word "القطار" vs unjoined "ال" + "قطار" vs joined "ال\\u200d" + "\\u200dقطار".
+        const wholeW = measureDrawnText(font, 'normal', 'القطار');
+        const unjoinedW = measureDrawnText(font, 'normal', 'ال') + measureDrawnText(font, 'normal', 'قطار');
+        if (!(unjoinedW > wholeW + 2)) throw Error('font did not join Arabic cursively: ' + unjoinedW + ' vs ' + wholeW);
+
+        const twoW = measureDrawnText(font, 'normal', 'ال\\u200d') + measureDrawnText(font, 'normal', '\\u200dقطار');
+        near(twoW, wholeW, 'two-run joined width');
+
+        const letterPieces = ['ا', 'ل\\u200d', '\\u200dق\\u200d', '\\u200dط\\u200d', '\\u200dا', 'ر'];
+        const letterW = letterPieces.reduce((sum, s) => sum + measureDrawnText(font, 'normal', s), 0);
+        near(letterW, wholeW, 'letter-by-letter joined width');
+
+        // Per-character cluster boxes across split runs match whole "القطار" to within 0.1px.
+        const wholeBoxes = textClusterBoxes(font, '', 0, 'القطار', [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6]], 'normal', true);
+        const rightW = measureDrawnText(font, 'normal', '\\u200dقطار');
+        const leftBoxes = textClusterBoxes(font, '', 0, 'ال\\u200d', [[0, 1], [1, 2]], 'normal', true)
+          .map(([l, r]) => [rightW + l, rightW + r]);
+        const rightBoxes = textClusterBoxes(font, '', 0, '\\u200dقطار', [[1, 2], [2, 3], [3, 4], [4, 5]], 'normal', true);
+        const splitBoxes = [...leftBoxes, ...rightBoxes];
+        wholeBoxes.forEach(([wl, wr], i) => {
+          near(splitBoxes[i][0], wl, 'two-run cluster ' + i + ' left');
+          near(splitBoxes[i][1], wr, 'two-run cluster ' + i + ' right');
+        });
+
+        let x = wholeW;
+        letterPieces.forEach((piece, i) => {
+          const w = measureDrawnText(font, 'normal', piece);
+          x -= w;
+          const lead = piece.startsWith('\\u200d') ? 1 : 0;
+          const [[l, r]] = textClusterBoxes(font, '', 0, piece, [[lead, lead + 1]], 'normal', true);
+          near(x + l, wholeBoxes[i][0], 'letter ' + i + ' left');
+          near(x + r, wholeBoxes[i][1], 'letter ' + i + ' right');
+        });
+
+        // Right-joining alef ("ا" | "لقطار") must NOT join "ل" backward to "ا":
+        // "لقطار" keeps initial lam, whereas "\\u200dلقطار" draws medial lam's right-hand tail.
+        const alefSplitW = measureDrawnText(font, 'normal', 'ا') + measureDrawnText(font, 'normal', 'لقطار');
+        near(alefSplitW, wholeW, 'unjoined after alef matches whole width');
+        const bitmap = (s) => {
+          const c = document.createElement('canvas');
+          c.width = 160;
+          c.height = 80;
+          const cx = c.getContext('2d');
+          cx.direction = 'rtl';
+          cx.font = font;
+          cx.fillText(s, 140, 55);
+          return cx.getImageData(0, 0, 160, 80).data.join(',');
+        };
+        if (bitmap('لقطار') === bitmap('\\u200dلقطار')) {
+          throw Error('expected medial "\\u200dلقطار" glyph shape to differ from initial "لقطار"');
+        }
+
+        // Mounted DOM spans (replaceRuns, updateRuns, link fillRun, and selectedText).
+        const player = Object.create(Player.prototype);
+        player.styleClass = (c) => c;
+        player.textLinkAddress = (href) => href;
+        player.root = document.body;
+        const el = document.createElement('div');
+        el.className = 'nsh-selectable';
+        el._animation = {};
+        el.style.cssText = 'position:absolute;left:0;top:0';
+        document.body.append(el);
+
+        const leftW = measureDrawnText(font, 'normal', 'ال\\u200d');
+        const runs = [
+          [rightW, 0, 'ال', 0, 0, null, null, null, true, null, 2],
+          [0, 0, 'قطار', 1, 2, [[0, 2, 0]], null, null, true, null, 1],
+        ];
+        player.replaceRuns(el, 0, 0, runs, ['nsh-c0', 'nsh-c1'], null, [[10, ['onPress'], 1, 'https://example.com']]);
+        const domSpans = el.querySelectorAll(':scope > .nsh-run');
+        near(domSpans[0].getBoundingClientRect().width, leftW, 'DOM span 0 width');
+        near(domSpans[1].getBoundingClientRect().width, rightW, 'DOM span 1 width with edge link');
+
+        const sel = getSelection();
+        sel.selectAllChildren(el);
+        const copied = player.selectedText(el);
+        if (copied !== 'القطار') throw Error('copied: ' + JSON.stringify(copied));
+
+        // Plain runs updated via updateRuns preserve user emoji ZWJ while stripping synthetic edge ZWJ.
+        const emojiRuns = [
+          [rightW, 0, '👨‍👩‍👧‍👦 ال', 0, 0, null, null, null, true, null, 2],
+          [0, 0, 'قطار', 1, 15, null, null, null, true, null, 1],
+        ];
+        player.replaceRuns(el, 0, 0, emojiRuns, ['nsh-c0', 'nsh-c1'], null, null);
+        if (!player.updateRuns(el, 0, 0, emojiRuns, ['nsh-c0', 'nsh-c1'], null, null)) throw Error('expected updateRuns');
+        sel.selectAllChildren(el);
+        const copiedEmoji = player.selectedText(el);
+        if (copiedEmoji !== '👨‍👩‍👧‍👦 القطار') throw Error('copiedEmoji: ' + JSON.stringify(copiedEmoji));
+
+        // Canvas copy (paintRun) draws RTL runs with direction = "rtl" and textAlign = "left"
+        // so Chromium keeps trailing synthetic U+200D joined at x.
+        const runSpan = document.createElement('span');
+        runSpan.className = 'nsh-run nsh-rtl nsh-c0';
+        runSpan.textContent = 'ال\\u200d';
+        document.body.append(runSpan);
+        const paintPixels = (fn) => {
+          const c = document.createElement('canvas');
+          c.width = 120;
+          c.height = 80;
+          const cx = c.getContext('2d');
+          fn(cx);
+          return cx.getImageData(0, 0, 120, 80).data.join(',');
+        };
+        const painted = paintPixels((cx) => {
+          player.paintRun(cx, runSpan, { font, color: 'rgb(17, 24, 39)', measured: font }, 10, 10, leftW);
+        });
+        const expectedJoined = paintPixels((cx) => {
+          cx.font = font;
+          cx.fillStyle = 'rgb(17, 24, 39)';
+          cx.textBaseline = 'alphabetic';
+          cx.direction = 'rtl';
+          cx.textAlign = 'left';
+          const m = cx.measureText('ال\\u200d');
+          cx.fillText('ال\\u200d', 10, 10 + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        });
+        const unjoinedLtr = paintPixels((cx) => {
+          cx.font = font;
+          cx.fillStyle = 'rgb(17, 24, 39)';
+          cx.textBaseline = 'alphabetic';
+          cx.direction = 'ltr';
+          cx.textAlign = 'left';
+          const m = cx.measureText('ال\\u200d');
+          cx.fillText('ال\\u200d', 10, 10 + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        });
+        if (painted !== expectedJoined) throw Error('paintRun did not match RTL canvas shaping');
+        if (painted === unjoinedLtr) throw Error('paintRun drew unjoined LTR glyphs for RTL run');
+
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

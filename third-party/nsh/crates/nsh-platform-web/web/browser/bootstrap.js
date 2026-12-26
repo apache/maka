@@ -42,7 +42,7 @@
 			for (const entry of [...entries]) {
 				if (!entries.has(entry)) continue;
 				try {
-					reactive.runWithOwner(entry.owner, () => reactive.untracked(() => reactive.protect(() => entry.fn(data))));
+					reactive.listen(entry.owner, () => entry.fn(data));
 				} catch (error) {
 					failure ??= { error };
 				}
@@ -2213,11 +2213,11 @@
 		function make(sourced, source, fetcher, options, tracked) {
 			if (typeof fetcher !== "function") throw new TypeError("resource: the fetcher is not a function");
 			const initial = options != null && "initialValue" in Object(options);
-			const id = invoke(800, [initial]);
+			const handle = { id: invoke(800, [initial]) };
+			finalizers.register(handle, handle.id);
 			const value = reactive.signal(initial ? options.initialValue : void 0);
 			const error = reactive.signal(void 0), state = reactive.signal(initial ? "ready" : "unresolved"), trigger = reactive.signal(0);
 			const read = () => value();
-			finalizers.register(read, id);
 			let refetching = false;
 			let controller;
 			let release = initial ? void 0 : reactive.holdLoading?.();
@@ -2229,7 +2229,7 @@
 			if (release) reactive.cleanup(letGo);
 			const settle = (run, ok, result) => {
 				if (!live()) return;
-				const next = invoke(ok ? 804 : 805, [id, run]);
+				const next = invoke(ok ? 804 : 805, [handle.id, run]);
 				if (next === void 0) return;
 				controller = void 0;
 				reactive.batch(() => {
@@ -2249,7 +2249,7 @@
 					trigger.update((n) => n + 1);
 				},
 				mutate(next) {
-					const status = invoke(806, [id]);
+					const status = invoke(806, [handle.id]);
 					reactive.batch(() => {
 						value.set(next);
 						error.set(void 0);
@@ -2264,18 +2264,18 @@
 				trigger();
 				const key = sourced ? typeof sourceKey === "function" ? sourceKey() : sourceKey : void 0;
 				reactive.cleanup(() => {
-					invoke(803, [id]);
+					invoke(803, [handle.id]);
 					controller?.abort();
 				});
 				const begin = reactive.untracked(() => {
 					const refreshing = refetching;
 					refetching = false;
 					if (sourced && (key === void 0 || key === null || key === false)) {
-						state.set(invoke(802, [id]));
+						state.set(invoke(802, [handle.id]));
 						letGo();
 						return;
 					}
-					const [run, status] = invoke(801, [id]);
+					const [run, status] = invoke(801, [handle.id]);
 					controller = new AbortController();
 					state.set(status);
 					return {
@@ -2310,6 +2310,7 @@
 		"each",
 		"children",
 		"keyExtractor",
+		"estimatedItemSize",
 		"stickyHeaderIndices",
 		"initialScrollIndex",
 		"initialScrollAtEnd",
@@ -2319,6 +2320,8 @@
 		"onRefresh",
 		"onLoadMore",
 		"loadMoreThreshold",
+		"onLoadMoreAtStart",
+		"loadMoreAtStartThreshold",
 		"header",
 		"footer",
 		"empty"
@@ -2329,11 +2332,10 @@
 			"viewabilityConfig",
 			"refreshing",
 			"onRefresh",
-			"onLoadMore"
+			"onLoadMore",
+			"onLoadMoreAtStart"
 		].includes(k)),
 		"ref",
-		"estimatedItemSize",
-		"loadMoreAtStartThreshold",
 		"separator"
 	]);
 	const MAX_SOURCE_LENGTH = 4194304;
@@ -2495,7 +2497,7 @@
 				rt.prop(node, "count", len);
 			});
 			if (!live() || lists.get(id) !== state) return node;
-			const previous = /* @__PURE__ */ new Map();
+			const previous = /* @__PURE__ */ new Map(), bound = /* @__PURE__ */ new Set();
 			reactive.renderEffect(() => {
 				const keys = ["viewport", ...Object.keys(props).filter((k) => k !== "viewport" && !own.has(k))];
 				for (const key of previous.keys()) if (!keys.includes(key)) {
@@ -2503,6 +2505,10 @@
 					previous.delete(key);
 				}
 				for (const key of keys) {
+					if (dom.takesElement(key)) {
+						dom.bindElement(bound, node, key, props);
+						continue;
+					}
 					const value = props[key];
 					if (!previous.has(key) || previous.get(key) !== value) {
 						rt.prop(node, key, value);
@@ -3153,8 +3159,16 @@
 							return typeof v === "string" ? v.length : NaN;
 						}
 						case 4: {
-							const v = this.get(a), { read, written } = encoder.encodeInto(v, bytes(b, c));
-							return read === v.length ? written : -1;
+							const v = this.get(a);
+							if (typeof v !== "string") return NaN;
+							const to = bytes(b, c), n = v.length;
+							if (n <= 32 && n <= c) {
+								let i = 0;
+								for (let code; i < n && (code = v.charCodeAt(i)) < 128; i++) to[i] = code;
+								if (i === n) return n;
+							}
+							const { read, written } = encoder.encodeInto(v, to);
+							return read === n ? written : -n;
 						}
 						case 5: return ArrayBuffer.isView(this.get(a)) && Object.prototype.toString.call(this.get(a)) === "[object Uint8Array]" ? this.get(a).byteLength : NaN;
 						case 6:
@@ -3189,10 +3203,14 @@
 						case 18: return this.put(number);
 						case 19: return this.put(text(b, c));
 						case 20: return this.put(bytes(b, c).slice());
-						case 21: return this.put([]);
-						case 22:
-							this.get(a)[b] = this.get(c);
-							return 0;
+						case 21: {
+							const ids = new Uint32Array(memory().buffer, b, c).slice();
+							try {
+								return this.put(Array.from(ids, (id) => this.get(id)));
+							} finally {
+								for (const id of ids) if (id !== 4294967295) this.release(id);
+							}
+						}
 						case 23: return this.put({});
 						case 24:
 							Object.defineProperty(this.get(a), this.get(b), {
@@ -3204,6 +3222,15 @@
 							return 0;
 						case 25: return this.put(new Date(number));
 						case 26: return this.put(Reflect.apply(this.get(a), this.get(b), this.get(c)));
+						case 56: {
+							const f = this.get(a);
+							return this.put(number === 0 ? f() : number === 1 ? f(this.get(b)) : f(this.get(b), this.get(c)));
+						}
+						case 57: return this.put([a, b]);
+						case 58: {
+							const n = this.get(a)?.[b];
+							return typeof n === "number" ? n : NaN;
+						}
 						case 27: {
 							const error = this.error;
 							this.error = null;
@@ -3468,12 +3495,23 @@
 		};
 		const batch = (fn) => call(107, fn);
 		const untracked = (fn) => call(108, fn);
-		const root = (fn) => call(105, (handle) => fn(() => {
+		const sharedReads = (fn) => call(115, fn);
+		const root = (fn, tracked = false) => call(105, (handle) => fn(() => {
 			if (handle && live()) call(106, handle);
-		}));
+		}), tracked);
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
+		const listen = (owner, fn) => {
+			try {
+				return runWithOwner(null, fn);
+			} catch (error) {
+				const boundary = owner == null ? void 0 : runWithOwner(owner, () => call(112, boundaryKey, void 0));
+				if (!boundary) throw error;
+				if (!caught.has(boundary)) caught.set(boundary, error);
+			}
+		};
 		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
+		const readChildren = (props) => computed(() => memoize(props.children));
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3483,7 +3521,7 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return untracked(() => memoize(props.children));
+					return readChildren(props);
 				});
 			};
 			return read;
@@ -3495,7 +3533,7 @@
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
 				return computed(() => {
 					call(113, boundaryKey, failed);
-					return untracked(() => memoize(props.children));
+					return readChildren(props);
 				});
 			});
 		};
@@ -3529,7 +3567,7 @@
 			const count = signal(0);
 			const view = computed(() => {
 				call(113, loadingKey, count);
-				return untracked(() => memoize(props.children));
+				return readChildren(props);
 			});
 			untracked(view);
 			let shown = false, fallback, made = false;
@@ -3599,6 +3637,8 @@
 			Loading
 		};
 		Object.defineProperty(api, "holdLoading", { value: holdLoading });
+		Object.defineProperty(api, "sharedReads", { value: sharedReads });
+		Object.defineProperty(api, "listen", { value: listen });
 		return api;
 	}
 
@@ -3941,7 +3981,10 @@
 						ownedNodes.set(key, list);
 						reactive.cleanup(() => {
 							ownedNodes.delete(key);
-							if (live() && !values.closed && list.length) invoke(317, [list]);
+							if (live() && !values.closed && list.length) {
+								invoke(317, [list]);
+								wake();
+							}
 						});
 					}
 					list.push(id);
@@ -3957,6 +4000,12 @@
 			wake();
 			return result;
 		};
+		const inputs = /* @__PURE__ */ new WeakSet();
+		const element = (tag) => {
+			const node = call(300, [tag]);
+			if (tag === "input") inputs.add(node);
+			return node;
+		};
 		const ref = (target, node, name) => {
 			if (values.signals.has(target)) {
 				target.set(node);
@@ -3970,7 +4019,7 @@
 			if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
 			return false;
 		};
-		const prop = (node, name, value) => {
+		const prop = (node, name, value, bound = false) => {
 			if (name === "children") return;
 			const shadowed = platformKeys.get(node);
 			if (shadowed?.has(name)) shadowed.set(name, true);
@@ -3999,12 +4048,17 @@
 				]);
 				return;
 			}
-			if (name === "selectionMenu") return;
+			if (name === "contextMenu") return;
 			if (PLATFORM_PROPS.has(name)) {
 				platformProps(node, name, value);
 				return;
 			}
-			call(303, [
+			call(303, bound && name === "value" ? [
+				node,
+				name,
+				value,
+				true
+			] : [
 				node,
 				name,
 				value
@@ -4091,7 +4145,7 @@
 			]);
 			else insert(parent, child);
 		};
-		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+		const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
 		const template = (desc) => ({ desc });
 		const make = (desc) => {
 			if (typeof desc === "string") return call(301, [desc]);
@@ -4113,7 +4167,11 @@
 		};
 		const each = (source, render, key) => {
 			const id = call(310, []);
-			reactive.cleanup(() => call(312, [id]));
+			let gone = false;
+			reactive.cleanup(() => {
+				gone = true;
+				call(312, [id]);
+			});
 			const factory = (value, position) => {
 				const item = reactive.signal(value), index = reactive.signal(position);
 				return reactive.root((dispose) => {
@@ -4132,6 +4190,7 @@
 			};
 			return reactive.computed(() => {
 				const items = source();
+				if (gone) return [];
 				return reactive.untracked(() => call(311, [
 					id,
 					items,
@@ -4140,36 +4199,58 @@
 				]));
 			});
 		};
-		const merge = (...sources) => new Proxy(Object.create(null), {
-			get(_, name) {
-				for (let i = sources.length - 1; i >= 0; i--) {
-					const source = typeof sources[i] === "function" ? sources[i]() : sources[i];
-					if (source && name in source) return source[name];
-				}
-			},
-			has(_, name) {
-				return sources.some((source) => {
-					const value = typeof source === "function" ? source() : source;
-					return value != null && name in value;
-				});
-			},
-			ownKeys() {
-				return [...new Set(sources.flatMap((source) => Reflect.ownKeys((typeof source === "function" ? source() : source) ?? {})))];
-			},
-			getOwnPropertyDescriptor(_, name) {
-				return {
-					enumerable: true,
-					configurable: true
-				};
+		const object = (value) => typeof value === "object" && value !== null ? value : void 0;
+		const given = (source) => object(typeof source === "function" ? source() : source);
+		const givenOne = (source) => object(typeof source === "function" ? reactive.sharedReads(source) : source);
+		const sourceOf = (sources, name) => {
+			for (let i = sources.length - 1; i >= 0; i--) {
+				const source = givenOne(sources[i]);
+				if (source !== void 0 && name in source) return source;
 			}
-		});
-		const spread = (node, source) => {
+		};
+		const merge = (...sources) => {
+			const assigned = Object.create(null);
+			const props = new Proxy(assigned, {
+				get: (_, name) => sourceOf(sources, name)?.[name],
+				has: (_, name) => sourceOf(sources, name) !== void 0,
+				ownKeys: () => [...new Set(sources.flatMap((source) => Reflect.ownKeys(givenOne(source) ?? {})))],
+				getOwnPropertyDescriptor(_, name) {
+					const source = sourceOf(sources, name);
+					const property = source && Object.getOwnPropertyDescriptor(source, name);
+					return property && {
+						...property,
+						configurable: true
+					};
+				},
+				set(_, name, value, receiver) {
+					const source = sourceOf(sources, name);
+					const property = source && Object.getOwnPropertyDescriptor(source, name);
+					if (property && !("value" in property)) return Reflect.set(source, name, value);
+					if (sources.at(-1) !== assigned) sources.push(assigned);
+					return Reflect.set(assigned, name, value, receiver === props ? assigned : receiver);
+				}
+			});
+			return props;
+		};
+		const bindElement = (bound, node, name, props, read = () => props[name]) => {
+			if (bound.has(name) || !(name in props)) return;
+			bound.add(name);
+			reactive.runWithOwner(owners.get(node), () => bindProp(node, name, read));
+		};
+		const spread = (node, source, skip = {}) => {
 			let keys = [];
+			const bound = /* @__PURE__ */ new Set();
+			const apart = (props, key) => FOLLOWED.has(key) && (typeof source !== "function" || bound.has(key) || Object.getOwnPropertyDescriptor(props, key)?.get !== void 0);
 			reactive.renderEffect(() => {
-				const props = typeof source === "function" ? source() ?? {} : source;
-				const next = Object.keys(props);
-				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
-				for (const key of next) prop(node, key, props[key]);
+				const props = given(source) ?? {};
+				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
+				for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, void 0);
+				for (const key of next) {
+					if (key === "children") continue;
+					if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
+					else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
+					else prop(node, key, props[key]);
+				}
 				keys = next;
 			});
 		};
@@ -4191,6 +4272,7 @@
 				base = value;
 			},
 			rootProp: (name, value) => prop(root, name, value),
+			rootCommand: (name) => call(314, [values.nodeIds.get(root), name]),
 			listen(node, name, value) {
 				let events = handlers.get(node);
 				if (!events) handlers.set(node, events = /* @__PURE__ */ new Map());
@@ -4202,8 +4284,10 @@
 					typeof value === "function"
 				]);
 			},
+			takesElement: (name) => FOLLOWED.has(name),
+			bindElement,
 			rt: {
-				element: (tag) => call(300, [tag]),
+				element,
 				text: (value) => call(301, [String(value)]),
 				prop,
 				bindProp,
@@ -4251,7 +4335,7 @@
 				if (name === "onTouch" && touches) return touches.dispatch(payload);
 				const target = values.nodes.get(id)?.deref();
 				const handler = target && handlers.get(target)?.get(name);
-				if (handler) reactive.batch(() => reactive.runWithOwner(owners.get(target), () => reactive.untracked(() => reactive.protect(() => handler(payload)))));
+				if (handler) reactive.batch(() => reactive.listen(owners.get(target), () => handler(payload)));
 			},
 			dispose() {
 				const stop = dispose;
@@ -4263,7 +4347,13 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/components.js
-	function createComponents(invoke, values, reactive, dom) {
+	const CLOSING = 2;
+	function createComponents(invoke, values, reactive, dom, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		const states = /* @__PURE__ */ new WeakMap();
 		const handler = (name) => "on" + name[0].toUpperCase() + name.slice(1);
 		const propsOf = (read) => new Proxy({}, {
@@ -4281,29 +4371,61 @@
 				return value == null ? null : Object.getPrototypeOf(Object(value));
 			}
 		});
+		const lazyChildren = (props, shown) => {
+			const when = reactive.computed(() => Boolean(shown()));
+			const closing = () => {
+				const open = props.open;
+				return open == null ? shown() === CLOSING : !open;
+			};
+			let made;
+			const dispose = () => {
+				const last = made;
+				made = void 0;
+				last?.dispose();
+			};
+			reactive.cleanup(dispose);
+			return reactive.computed(() => {
+				if (!when()) return void dispose();
+				if (made && reactive.untracked(closing)) {
+					closing();
+					return made.children;
+				}
+				dispose();
+				made = reactive.root((dispose) => ({
+					dispose,
+					children: props.children
+				}), true);
+				return made.children;
+			});
+		};
 		const make = (spec, call) => function(props = {}) {
 			const rt = dom.rt;
 			const node = rt.element("view");
 			rt.prop(node, "component", spec.name);
+			const owner = reactive.getOwner();
+			const previous = /* @__PURE__ */ new Map();
 			const state = {
+				spec,
 				node,
 				props,
-				owner: reactive.getOwner(),
+				owner,
+				sent: previous,
+				followed: /* @__PURE__ */ new Set(),
 				renders: /* @__PURE__ */ new Map(),
 				lazy: reactive.signal(false)
 			};
 			states.set(node, state);
-			if (spec.events.length || spec.lazy || spec.props.some((p) => p.kind === "renderer")) invoke(305, [
+			if (spec.events.length || spec.lazy || spec.props.some((p) => p.kind === "renderer")) write(305, [
 				node,
 				"onNativeEvent",
 				true
 			]);
 			if (spec.events.some((name) => handler(name) in props)) {
-				invoke(316, [node, true]);
-				reactive.cleanup(() => invoke(316, [node, false]));
+				write(316, [node, true]);
+				reactive.cleanup(() => write(316, [node, false]));
 			}
 			const disposeRender = (entry) => {
-				invoke(306, [node, entry.holder]);
+				write(306, [node, entry.holder]);
 				entry.dispose();
 			};
 			reactive.cleanup(() => {
@@ -4330,7 +4452,7 @@
 				rt.append(node, holder);
 				anchor ??= holder;
 			}
-			const previous = /* @__PURE__ */ new Map();
+			const bound = /* @__PURE__ */ new Set();
 			reactive.renderEffect(() => {
 				let failed;
 				const update = (name, set) => {
@@ -4343,13 +4465,28 @@
 						failed ??= error;
 					}
 				};
-				for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => invoke(206, [
-					spec.id,
-					node,
-					prop.name,
-					value
-				]));
-				for (const name of spec.hostProps) update(name, (value) => rt.prop(node, name, value));
+				invoke(210, []);
+				try {
+					for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => write(206, [
+						spec.id,
+						node,
+						prop.name,
+						value
+					]));
+					for (const name of spec.hostProps) {
+						if (!dom.takesElement(name)) {
+							update(name, (value) => rt.prop(node, name, value));
+							continue;
+						}
+						try {
+							dom.bindElement(bound, node, name, props);
+						} catch (error) {
+							failed ??= error;
+						}
+					}
+				} finally {
+					invoke(211, []);
+				}
 				if (failed) throw failed;
 			});
 			if (typeof props.ref === "function") {
@@ -4362,7 +4499,7 @@
 				reactive.untracked(() => props.ref(api));
 			}
 			if (spec.props.some((prop) => prop.kind === "children") && "children" in props) {
-				const children = spec.lazy ? rt.cond(state.lazy, () => props.children) : reactive.computed(() => props.children);
+				const children = spec.lazy ? lazyChildren(props, state.lazy) : reactive.computed(() => props.children);
 				rt.insert(node, children, anchor);
 			}
 			return node;
@@ -4376,23 +4513,47 @@
 			component(id, name, value) {
 				const current = state(id);
 				if (!current) return;
-				reactive.batch(() => reactive.runWithOwner(current.owner, () => reactive.untracked(() => reactive.protect(() => {
-					const fn = current.props[handler(name)];
-					if (typeof fn === "function") return fn(value);
-				}))));
+				reactive.batch(() => {
+					if (name === "openChange" && typeof value?.open === "boolean" && reactive.untracked(current.lazy)) current.lazy.set(value.open || CLOSING);
+					reactive.listen(current.owner, () => {
+						const fn = current.props[handler(name)];
+						if (typeof fn === "function") return fn(value);
+					});
+				});
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
 			},
-			render(id, prop, key, value, spread, inline, func) {
+			typed(id) {
+				const current = state(id);
+				if (!current) return;
+				const { spec, node, props, owner, sent, followed } = current;
+				reactive.runWithOwner(owner, () => {
+					for (const { name, kind } of spec.props) {
+						if (kind !== "value" || followed.has(name) || !["string", "number"].includes(typeof sent.get(name))) continue;
+						followed.add(name);
+						reactive.renderEffect(() => {
+							invoke(318, [
+								spec.id,
+								node,
+								name
+							]);
+							return props[name];
+						});
+					}
+				});
+			},
+			render(id, prop, key, value, spread, inline, func, call) {
 				const current = state(id);
 				if (!current) return;
 				const isInline = Boolean(inline);
+				let given;
+				if (typeof func === "function" && call) [given, func] = [func, void 0];
 				const held = typeof func === "function" ? current.renders.get(prop)?.get(key) : void 0;
 				if (held?.value && held.inline === isInline) return held.value.set(value);
 				reactive.runWithOwner(current.owner, () => reactive.protect(() => {
 					this.unrender(id, prop, key);
-					const render = typeof func === "function" ? func : current.props[prop];
+					const render = typeof func === "function" ? func : given ?? current.props[prop];
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
@@ -4420,7 +4581,7 @@
 				const current = state(id), entries = current?.renders.get(prop), entry = entries?.get(key);
 				if (!entry) return;
 				entries.delete(key);
-				invoke(306, [current.node, entry.holder]);
+				write(306, [current.node, entry.holder]);
 				entry.dispose();
 			}
 		};
@@ -4480,7 +4641,7 @@
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
 			const fn = handler(id, name);
-			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
+			if (fn) return reactive.listen(owners.get(node(id)), () => fn(...args));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -6025,7 +6186,12 @@
 			development: info.development === true
 		};
 	}
-	function createEnvironment(reactive, invoke, dom) {
+	function createEnvironment(reactive, invoke, dom, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		const fields = Object.fromEntries(Object.entries({
 			window: {
 				width: 0,
@@ -6116,7 +6282,7 @@
 			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
 			requestedFontScale = scale === "system" ? null : scale;
 			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
-			invoke(410, [requestedFontScale]);
+			write(410, [requestedFontScale]);
 		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
@@ -6162,7 +6328,7 @@
 					return invoke(402, [name, fields.colorScheme() === "dark"]);
 				},
 				setTheme(theme) {
-					invoke(406, [theme]);
+					write(406, [theme]);
 					tokens.update((value) => value + 1);
 				}
 			},
@@ -6199,6 +6365,16 @@
 			setInputModality(modality) {
 				if (reactive.untracked(inputModality) !== modality) inputModality.set(modality);
 			},
+			setAppearance(scheme) {
+				if (![
+					"light",
+					"dark",
+					"system"
+				].includes(scheme) || appearance === scheme) return;
+				appearance = scheme;
+				const next = scheme === "system" ? systemScheme : scheme;
+				if (reactive.untracked(fields.colorScheme) !== next) fields.colorScheme.set(next);
+			},
 			showLocale(tag) {
 				reactive.batch(() => {
 					const settings = reactive.untracked(fields.localeSettings);
@@ -6221,7 +6397,7 @@
 					"dark",
 					"system"
 				].includes(scheme)) setColorScheme(scheme);
-				if (typeof statusBar === "string") invoke(405, [statusBar]);
+				if (typeof statusBar === "string") write(405, [statusBar]);
 				if (typeof app === "string") appInfo = readAppInfo(app);
 			}
 		};
@@ -6236,7 +6412,12 @@
 	* them too (ops 407, 408 and 409), for the core's components and the language
 	* it reports. The browser's own `Intl` formats every language, so the
 	* bundle's language data stays unused here. */
-	function createI18n(reactive, invoke, env) {
+	function createI18n(reactive, invoke, env, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		let translations = Object.create(null);
 		const version = reactive.signal(0);
 		/** `key`'s text in `locale`, each shorter tag, then English. */
@@ -6268,7 +6449,7 @@
 				},
 				setLocale(locale) {
 					if (locale == null) {
-						invoke(408, [null]);
+						write(408, [null]);
 						return;
 					}
 					let tag;
@@ -6279,7 +6460,7 @@
 					}
 					if (typeof locale !== "string" || !tag) throw new RangeError("setLocale: expected a BCP 47 language tag (\"zh-CN\") or null");
 					env.showLocale(tag);
-					invoke(408, [tag]);
+					write(408, [tag]);
 				},
 				availableLocales: () => {
 					version();
@@ -6310,7 +6491,7 @@
 					}
 					translations = next;
 					version.update((value) => value + 1);
-					invoke(409, [JSON.stringify(added)]);
+					write(409, [JSON.stringify(added)]);
 				}
 			},
 			setup(json) {
@@ -6329,7 +6510,7 @@
 				}
 				translations = next;
 				version.update((value) => value + 1);
-				invoke(407, [json]);
+				write(407, [json]);
 			}
 		};
 	}
@@ -6721,9 +6902,11 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/hot.js
-	function createHot(reactive, report) {
+	function createHot(reactive, report, core) {
 		const factories = /* @__PURE__ */ new Map();
 		const fixed = /* @__PURE__ */ new Set();
+		const waits = /* @__PURE__ */ new Map();
+		const evaluating = /* @__PURE__ */ new Map();
 		const modules = /* @__PURE__ */ new Map();
 		const importers = /* @__PURE__ */ new Map();
 		const components = /* @__PURE__ */ new Map();
@@ -6733,7 +6916,8 @@
 		const undo = /* @__PURE__ */ new Map();
 		const renders = /* @__PURE__ */ new Map();
 		const pending = /* @__PURE__ */ new Map();
-		let natives = {}, entry = null, current = null;
+		let natives = {}, entry = null;
+		let current = null;
 		let forced = false;
 		let stale = [];
 		let applied = true;
@@ -6773,7 +6957,8 @@
 			modules.set(id, {
 				exports,
 				components: 0,
-				accepts: false
+				accepts: false,
+				ready: null
 			});
 			run(id);
 			return exports;
@@ -6795,6 +6980,42 @@
 			return Object.keys(exports).every((key) => proxies.has(exports[key]));
 		};
 		const run = (id) => {
+			const running = waits.has(id) ? after(id, waits.get(id), 0) : evaluate(id);
+			running?.catch(() => {});
+			const module = modules.get(id);
+			if (module) module.ready = running;
+			return running;
+		};
+		const after = (id, list, from) => {
+			for (let at = from; at < list.length; at++) {
+				const dep = list[at];
+				evaluating.set(id, dep);
+				try {
+					load(dep);
+				} catch (error) {
+					evaluating.delete(id);
+					throw error;
+				}
+				if (inCycle(dep, id)) continue;
+				const running = modules.get(dep)?.ready;
+				if (running) return running.then(() => after(id, list, at + 1), (error) => {
+					evaluating.delete(id);
+					throw error;
+				});
+			}
+			evaluating.delete(id);
+			return evaluate(id) ?? Promise.resolve();
+		};
+		const inCycle = (dep, id) => {
+			let at = dep;
+			for (let steps = 0; steps <= evaluating.size; steps++) {
+				if (!evaluating.has(at)) return false;
+				at = evaluating.get(at);
+				if (at === id) return true;
+			}
+			return false;
+		};
+		const evaluate = (id) => {
 			const factory = factories.get(id), module = modules.get(id);
 			if (!factory || !module) throw new TypeError(`nsh hot: no module ${id}`);
 			module.components = 0;
@@ -6809,22 +7030,34 @@
 			}
 			const exports = fixed.has(id) ? module.exports : {};
 			const record = { exports };
-			const previous = current;
-			current = id;
-			let failure = null;
+			const frame = current = {
+				id,
+				previous: current,
+				ended: false
+			};
+			const finish = (ok) => {
+				frame.ended = true;
+				while (current?.ended) current = current.previous;
+				const left = pending.get(id) ?? [];
+				pending.delete(id);
+				undoRenders(left);
+				if (!ok) return;
+				if (record.exports !== module.exports) forward(module.exports, record.exports);
+				module.accepts = accepts(module, module.exports);
+			};
+			let running;
 			try {
-				factory(record, exports, (spec) => require(id, spec));
+				running = factory(record, exports, (spec) => require(id, spec));
 			} catch (error) {
-				failure = { error };
-			} finally {
-				current = previous;
+				finish(false);
+				throw error;
 			}
-			const left = pending.get(id) ?? [];
-			pending.delete(id);
-			undoRenders(left);
-			if (failure) throw failure.error;
-			if (record.exports !== module.exports) forward(module.exports, record.exports);
-			module.accepts = accepts(module, module.exports);
+			if (running instanceof Promise) return running.then(() => finish(true), (error) => {
+				finish(false);
+				throw error;
+			});
+			finish(true);
+			return null;
 		};
 		const affected = (changed) => {
 			const rerun = /* @__PURE__ */ new Set(), queue = [...changed];
@@ -6847,6 +7080,33 @@
 			for (const id of sorted(rerun)) visit(id);
 			return order;
 		};
+		const rerun = (order, from, defined) => {
+			for (let at = from; at < order.length; at++) {
+				forced = !defined.has(order[at]);
+				let running;
+				try {
+					running = run(order[at]);
+				} catch (error) {
+					finishUpdate();
+					throw error;
+				}
+				if (running) return running.then(() => rerun(order, at + 1, defined), (error) => {
+					finishUpdate();
+					throw error;
+				});
+			}
+			const versions = finishUpdate();
+			reactive.batch(() => {
+				for (const version of versions) version.update((n) => n + 1);
+			});
+			return null;
+		};
+		const finishUpdate = () => {
+			forced = false;
+			const versions = stale.map((key) => components.get(key)?.version).filter(Boolean);
+			stale = [];
+			return versions;
+		};
 		const render = (key, version, props) => reactive.computed(() => {
 			version();
 			const fn = components.get(key)?.fn;
@@ -6860,15 +7120,18 @@
 		});
 		return {
 			hot: {
-				define(id, factory, isFixed) {
+				define(id, factory, isFixed, waitsFor) {
 					id = String(id);
 					factories.set(id, factory);
+					if (waitsFor) waits.set(id, waitsFor);
 					if (isFixed) fixed.add(id);
 				},
 				start(id, namespaces) {
 					entry = String(id);
 					natives = namespaces ?? {};
+					core?.takeHotUpdates();
 					load(entry);
+					return modules.get(entry).ready ?? void 0;
 				},
 				update(defs) {
 					applied = false;
@@ -6881,29 +7144,14 @@
 					const order = affected(changed);
 					if (!order) return false;
 					applied = true;
-					let failure = null;
-					for (const id of order) {
-						forced = !defined.has(id);
-						try {
-							run(id);
-						} catch (error) {
-							failure = { error };
-							break;
-						}
-					}
-					forced = false;
-					const versions = stale.map((key) => components.get(key)?.version).filter(Boolean);
-					stale = [];
-					if (failure) throw failure.error;
-					reactive.batch(() => {
-						for (const version of versions) version.update((n) => n + 1);
-					});
+					core?.hotUpdate();
+					rerun(order, 0, defined)?.catch(report);
 					return true;
 				},
 				component(module, name, fn, sig) {
 					const key = keyOf(module, name);
 					sig = String(sig);
-					const owner = current && modules.get(current);
+					const owner = current && modules.get(current.id);
 					if (owner) owner.components++;
 					const existing = components.get(key);
 					if (existing) {
@@ -6963,8 +7211,8 @@
 			},
 			rendered(app, dispose) {
 				if (current === null) return;
-				let list = renders.get(current);
-				if (!list) renders.set(current, list = []);
+				let list = renders.get(current.id);
+				if (!list) renders.set(current.id, list = []);
 				list.push({
 					app,
 					dispose
@@ -6972,12 +7220,12 @@
 			},
 			reuse(app, props) {
 				if (current === null) return null;
-				const list = pending.get(current);
+				const list = pending.get(current.id);
 				if (!list) return null;
 				if (!(props !== null && (typeof props === "object" || typeof props === "function")) && list.length && list[0].app === app) {
 					const render = list.shift();
-					let done = renders.get(current);
-					if (!done) renders.set(current, done = []);
+					let done = renders.get(current.id);
+					if (!done) renders.set(current.id, done = []);
 					done.push(render);
 					return render.dispose;
 				}
@@ -6986,8 +7234,8 @@
 			},
 			undoOnRerun(f) {
 				if (current === null) return false;
-				let list = undo.get(current);
-				if (!list) undo.set(current, list = []);
+				let list = undo.get(current.id);
+				if (!list) undo.set(current.id, list = []);
 				list.push(f);
 				return true;
 			},
@@ -6999,6 +7247,36 @@
 						return;
 					}
 				}
+			}
+		};
+	}
+
+//#endregion
+//#region ../nsh-platform-web/web/browser/back.js
+	function createBackHandler(module, reactive, dom, hot) {
+		let listeners = [];
+		const press = () => {
+			for (const { listener } of [...listeners].reverse()) if (listener()) return;
+			dom.rootCommand("back");
+		};
+		return {
+			...module,
+			on(event, listener) {
+				if (event !== "press" && event !== "progress") throw new TypeError("BackHandler.on: the event is \"press\" or \"progress\"");
+				if (typeof listener !== "function") throw new TypeError("BackHandler.on: a function");
+				if (event === "progress") return () => {};
+				const entry = { listener };
+				listeners.push(entry);
+				if (listeners.length === 1) dom.rootProp("onBackPress", press);
+				const remove = () => {
+					if (!listeners.includes(entry)) return;
+					listeners = listeners.filter((other) => other !== entry);
+					if (!listeners.length) dom.rootProp("onBackPress", void 0);
+					hot?.forgetUndo(remove);
+				};
+				if (reactive.getOwner()) reactive.cleanup(remove);
+				else hot?.undoOnRerun(remove);
+				return remove;
 			}
 		};
 	}
@@ -7039,6 +7317,7 @@
 		configureAPIs: () => configureAPIs,
 		configureAddress: () => configureAddress,
 		createAnimation: () => createAnimation,
+		createBackHandler: () => createBackHandler,
 		createCanvas: () => createCanvas,
 		createComponents: () => createComponents,
 		createDom: () => createDom,

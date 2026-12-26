@@ -112,6 +112,7 @@ const textSourceExtensions = new Set([
   '.sbpl',
   '.sh',
   '.sql',
+  '.strings',
   '.svg',
   '.swift',
   '.toml',

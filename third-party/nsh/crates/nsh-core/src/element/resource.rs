@@ -219,10 +219,9 @@ where
         .with_untracked(Option::is_none)
         .then(use_context::<LoadingScope>)
         .flatten();
-    // Outside the graph: the owner's cleanups run after what it made is
-    // disposed, so a value of the owner's is gone by then. The boundary's
-    // count is still there: it was made before the boundary's content,
-    // and what an owner made goes last made first.
+    // Shared by the owner's cleanup and the load's task. The boundary's
+    // count is still there for both: it was made before the boundary's
+    // content, and what an owner made goes last made first.
     let counted = Rc::new(Cell::new(false));
     let uncount = {
         let counted = counted.clone();

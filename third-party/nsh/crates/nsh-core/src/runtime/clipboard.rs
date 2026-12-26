@@ -5,8 +5,7 @@
 //! `ERR_ACCESS_DENIED` (checked here, in the call; the core also refuses
 //! the commands, for Rust components' calls, which then get nothing).
 //! Images are checked here too: where the platform has no images on the
-//! clipboard (Android, whose backend reads and writes text only, and
-//! platforms built outside NSH without images:
+//! clipboard (platforms built outside NSH that say so:
 //! [`crate::platform::Environment::clipboard_images`])
 //! `writeImage` and `readImage` reject with
 //! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and `hasImage` answers `false`
@@ -124,8 +123,8 @@ impl Clipboard {
 
     /// Puts the image of `src`, a base64 `data:` URL or the `url`
     /// `readImage` gave, on the clipboard, replacing what it holds. Rejects
-    /// with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the clipboard holds
-    /// text only (Android).
+    /// with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the platform has no
+    /// images on the clipboard.
     pub(crate) async fn write_image(src: String, sys: System) -> Result<(), JsError> {
         granted(&sys)?;
         images_available(&sys, "writeImage")?;
@@ -137,9 +136,9 @@ impl Clipboard {
     /// that an `Image` shows and `fetch` reads, `size` the image's size in
     /// pixels. Rejects with `ERR_NSH_QUOTA_EXCEEDED` for an image over
     /// 48 MB encoded, more than the app's memory may hold, and with
-    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the clipboard holds text
-    /// only (Android). On iOS, reading it may show the system's paste
-    /// notice.
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the platform has no
+    /// images on the clipboard. On iOS, reading it may show the system's
+    /// paste notice.
     pub(crate) async fn read_image(sys: System) -> Result<Option<ClipboardImage>, JsError> {
         granted(&sys)?;
         images_available(&sys, "readImage")?;

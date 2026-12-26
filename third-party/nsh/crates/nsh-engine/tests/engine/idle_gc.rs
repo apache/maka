@@ -1,5 +1,6 @@
 //! The idle cycle collection: it runs after commits that made or detached
-//! nodes, not after ones that only changed what nodes show.
+//! nodes, not after ones that only changed what nodes show, and waits for a
+//! scroll to end.
 
 use std::{
     sync::Arc,
@@ -7,7 +8,10 @@ use std::{
 };
 
 use crossbeam_channel::Receiver;
-use nsh_core::{ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem};
+use nsh_core::{
+    ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, ViewKind,
+    geometry::{point, px},
+};
 use nsh_engine::{Bundle, Engine, EngineConfig, perf::PerfMonitor};
 
 use crate::ChannelSink;
@@ -169,4 +173,72 @@ mount(() => (
         .filter(|i| matches!(i, MountItem::Delete { .. }))
         .count();
     assert!(deleted >= 20, "the subtree's views are deleted: {deleted}");
+}
+
+#[test]
+fn a_scroll_puts_the_collection_off_until_it_ends() {
+    // Each report shows another row: nodes come and go while it scrolls.
+    let (engine, rx, monitor) = start(
+        "scroll",
+        r#"import { mount, Scroll, signal, Text, View } from "nsh";
+const first = signal(0);
+const page = () => [0, 1, 2, 3].map((i) => first() + i);
+mount(() => (
+  <Scroll style={{ flex: 1 }} onScroll={(e) => first.set(Math.floor(e.offset.y / 10))}>
+    <Each of={page()}>{(row) => <Text>{`row ${row()}`}</Text>}</Each>
+    <View style={{ height: 100000 }} />
+  </Scroll>
+));
+"#,
+    );
+    let mounted = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let scroll = mounted
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a scroll view");
+    wait_for(&rx, Duration::from_secs(10), || {
+        monitor.snapshot().gc.count > 0
+    });
+
+    // Longer than the wait (5 s) after which a busy engine collects anyway.
+    let started = Instant::now();
+    let mut y = 0.0;
+    let mut shown = 0;
+    let mut last = started;
+    while started.elapsed() < Duration::from_millis(6500) {
+        // A machine too busy to run this thread leaves the engine quiet: that
+        // is a pause in the scroll, which may collect.
+        if last.elapsed() > Duration::from_millis(80) {
+            eprintln!("the test thread stalled at {:?}", started.elapsed());
+            return;
+        }
+        last = Instant::now();
+        y += 10.0;
+        engine
+            .control()
+            .scroll(scroll, point(px(0.0), px(y)), u32::MAX);
+        // One report a display frame, as a platform sends them.
+        shown += texts(&drain(&rx, Duration::from_millis(16))).len();
+        let collected = monitor.snapshot().gc.count;
+        assert!(
+            collected == 1 || last.elapsed() > Duration::from_millis(80),
+            "collected at {:?}",
+            started.elapsed()
+        );
+    }
+    assert!(shown > 20, "the scroll shows other rows: {shown}");
+
+    // It ended: the collection that waited runs.
+    wait_for(&rx, Duration::from_secs(4), || {
+        monitor.snapshot().gc.count > 1
+    });
 }

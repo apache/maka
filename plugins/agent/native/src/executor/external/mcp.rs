@@ -35,9 +35,58 @@ use std::sync::{Mutex, Weak};
 use tokio::sync::Notify;
 
 type Service = StreamableHttpService<Handler, LocalSessionManager>;
+#[derive(Clone)]
+pub(super) struct DiscoveryAttempt {
+    token: String,
+    listed: CancellationToken,
+}
+impl DiscoveryAttempt {
+    pub fn bearer(&self) -> &str {
+        &self.token
+    }
+    pub fn discovered(&self) -> bool {
+        self.listed.is_cancelled()
+    }
+}
 struct Route {
     bridge: Arc<Bridge>,
+    token: String,
+    attempt_stop: CancellationToken,
+    manager: Arc<LocalSessionManager>,
     service: Service,
+}
+fn new_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+fn build_route(
+    bridge: &Arc<Bridge>,
+    token: String,
+    attempt_listed: CancellationToken,
+    attempt_stop: CancellationToken,
+    manager: Arc<LocalSessionManager>,
+) -> Arc<Route> {
+    let weak = Arc::downgrade(bridge);
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = true;
+    config.json_response = true;
+    config.max_request_body_bytes = runtime::MAX_MESSAGE_BYTES;
+    config.cancellation_token = attempt_stop.clone();
+    let service = StreamableHttpService::new(
+        move || {
+            weak.upgrade()
+                .map(|bridge| Handler::new(bridge, attempt_listed.clone()))
+                .ok_or_else(|| std::io::Error::other("MCP scope retired"))
+        },
+        manager.clone(),
+        config,
+    );
+    Arc::new(Route {
+        bridge: bridge.clone(),
+        token,
+        attempt_stop,
+        manager,
+        service,
+    })
 }
 struct EndpointState {
     route: Option<Arc<Route>>,
@@ -94,7 +143,7 @@ impl Endpoint {
                                         .get("authorization")
                                         .and_then(|h| h.to_str().ok())
                                         .is_some_and(|h| {
-                                            h.strip_prefix("Bearer ") == Some(route.bridge.bearer())
+                                            h.strip_prefix("Bearer ") == Some(route.token.as_str())
                                         })
                             })
                             .cloned()
@@ -163,6 +212,10 @@ impl Endpoint {
                 "Previous Host MCP scope has not drained".into(),
             ));
         }
+        let initial_token = new_token();
+        let initial_listed = CancellationToken::new();
+        let sessions_stop = CancellationToken::new();
+        let initial_manager = Arc::new(LocalSessionManager::default());
         let bridge = Arc::new(Bridge {
             tools,
             endpoint: Arc::downgrade(self),
@@ -177,34 +230,23 @@ impl Endpoint {
             changed: Notify::new(),
             cancelled: CancellationToken::new(),
             failed: CancellationToken::new(),
-            listed: CancellationToken::new(),
+            listed: initial_listed.clone(),
             url: self.url.clone(),
             directory,
-            token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-            sessions_stop: CancellationToken::new(),
-            manager: Arc::new(LocalSessionManager::default()),
+            token: initial_token.clone(),
+            sessions_stop: sessions_stop.clone(),
+            managers: Mutex::new(vec![initial_manager.clone()]),
             closing: tokio::sync::Mutex::new(()),
         });
-        let weak = Arc::downgrade(&bridge);
-        let mut config = StreamableHttpServerConfig::default();
-        config.legacy_session_mode = true;
-        config.json_response = true;
-        config.max_request_body_bytes = runtime::MAX_MESSAGE_BYTES;
-        config.cancellation_token = bridge.sessions_stop.clone();
-        let service = StreamableHttpService::new(
-            move || {
-                weak.upgrade()
-                    .map(Handler::new)
-                    .ok_or_else(|| std::io::Error::other("MCP scope retired"))
-            },
-            bridge.manager.clone(),
-            config,
+        let route = build_route(
+            &bridge,
+            initial_token,
+            initial_listed,
+            sessions_stop.child_token(),
+            initial_manager,
         );
         state.active = Arc::downgrade(&bridge);
-        state.route = Some(Arc::new(Route {
-            bridge: bridge.clone(),
-            service,
-        }));
+        state.route = Some(route);
         Ok(bridge)
     }
     pub async fn finish(&self) -> Result<(), Error> {
@@ -254,7 +296,7 @@ impl Route {
                 let Ok(id) = id.to_str() else {
                     return StatusCode::BAD_REQUEST.into_response();
                 };
-                match self.bridge.manager.has_session(&id.to_owned().into()).await {
+                match self.manager.has_session(&id.to_owned().into()).await {
                     Ok(true) => {}
                     Ok(false) => return StatusCode::NOT_FOUND.into_response(),
                     Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -264,6 +306,7 @@ impl Route {
         };
         tokio::select! { biased;
             () = self.bridge.cancelled.cancelled() => StatusCode::UNAUTHORIZED.into_response(),
+            () = self.attempt_stop.cancelled() => StatusCode::UNAUTHORIZED.into_response(),
             response = work => response,
         }
     }
@@ -310,7 +353,7 @@ pub(super) struct Bridge {
     directory: PathBuf,
     token: String,
     sessions_stop: CancellationToken,
-    manager: Arc<LocalSessionManager>,
+    managers: Mutex<Vec<Arc<LocalSessionManager>>>,
     closing: tokio::sync::Mutex<()>,
 }
 impl maka_agent_ports::executor::RootSettlementOwner for Bridge {
@@ -347,6 +390,52 @@ impl Bridge {
     }
     pub fn bearer(&self) -> &str {
         &self.token
+    }
+    pub fn initial_discovery_attempt(&self) -> DiscoveryAttempt {
+        DiscoveryAttempt {
+            token: self.token.clone(),
+            listed: self.listed.clone(),
+        }
+    }
+    pub fn rotate_discovery_attempt(self: &Arc<Self>) -> Result<DiscoveryAttempt, Error> {
+        let endpoint = self.endpoint.upgrade().ok_or(Error::Retired)?;
+        let token = new_token();
+        let listed = CancellationToken::new();
+        let attempt_stop = self.sessions_stop.child_token();
+        let manager = Arc::new(LocalSessionManager::default());
+        let next_route = build_route(
+            self,
+            token.clone(),
+            listed.clone(),
+            attempt_stop,
+            manager.clone(),
+        );
+        let old_route = {
+            let mut endpoint_state = endpoint.state.lock().expect("MCP endpoint lock poisoned");
+            if endpoint_state.retired {
+                return Err(Error::Retired);
+            }
+            if !endpoint_state
+                .route
+                .as_ref()
+                .is_some_and(|route| std::ptr::eq(route.bridge.as_ref(), self.as_ref()))
+            {
+                return Err(Error::Retired);
+            }
+            let bridge_state = self.state.lock().expect("MCP admission lock poisoned");
+            if bridge_state.phase != Phase::Opening {
+                return Err(Error::Cancelled);
+            }
+            endpoint_state.route.replace(next_route)
+        };
+        self.managers
+            .lock()
+            .expect("MCP session managers lock poisoned")
+            .push(manager);
+        if let Some(old_route) = old_route {
+            old_route.attempt_stop.cancel();
+        }
+        Ok(DiscoveryAttempt { token, listed })
     }
     pub fn directory(&self) -> &std::path::Path {
         &self.directory
@@ -421,13 +510,20 @@ impl Bridge {
             changed.await;
         }
         self.sessions_stop.cancel();
+        let managers = self
+            .managers
+            .lock()
+            .expect("MCP session managers lock poisoned")
+            .clone();
         let close_sessions = async {
-            let ids: Vec<_> = self.manager.sessions.read().await.keys().cloned().collect();
-            for id in ids {
-                self.manager
-                    .close_session(&id)
-                    .await
-                    .map_err(|_| Error::CleanupUnconfirmed)?;
+            for manager in managers {
+                let ids: Vec<_> = manager.sessions.read().await.keys().cloned().collect();
+                for id in ids {
+                    manager
+                        .close_session(&id)
+                        .await
+                        .map_err(|_| Error::CleanupUnconfirmed)?;
+                }
             }
             // LocalSessionManager::close_session enqueues Close; handler drop proves worker exit.
             loop {
@@ -516,37 +612,53 @@ impl Bridge {
             .map_err(|_| rmcp::ErrorData::internal_error("Invalid Host tool projection", None))
     }
 }
-struct Handler(Arc<Bridge>);
+struct Handler {
+    bridge: Arc<Bridge>,
+    attempt_listed: CancellationToken,
+}
 impl Handler {
-    fn new(bridge: Arc<Bridge>) -> Self {
+    fn new(bridge: Arc<Bridge>, attempt_listed: CancellationToken) -> Self {
         bridge
             .state
             .lock()
             .expect("MCP admission lock poisoned")
             .handlers += 1;
-        Self(bridge)
+        Self {
+            bridge,
+            attempt_listed,
+        }
+    }
+
+    fn complete_list_tools(&self) -> Result<ListToolsResult, rmcp::ErrorData> {
+        let result = serde_json::from_value(serde_json::json!({"tools":self.bridge.definitions()}))
+            .map_err(|_| rmcp::ErrorData::internal_error("Invalid Host catalog", None));
+        if result.is_ok() {
+            self.attempt_listed.cancel();
+            self.bridge.listed.cancel();
+        }
+        result
     }
 }
 impl Clone for Handler {
     fn clone(&self) -> Self {
-        Self::new(self.0.clone())
+        Self::new(self.bridge.clone(), self.attempt_listed.clone())
     }
 }
 impl Drop for Handler {
     fn drop(&mut self) {
-        self.0
+        self.bridge
             .state
             .lock()
             .expect("MCP admission lock poisoned")
             .handlers -= 1;
-        self.0.changed.notify_waiters();
+        self.bridge.changed.notify_waiters();
     }
 }
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.instructions = Some(server_instructions(self.0.history_delivery()).into());
+        info.instructions = Some(server_instructions(self.bridge.history_delivery()).into());
         info
     }
     async fn list_tools(
@@ -554,19 +666,14 @@ impl ServerHandler for Handler {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
-        let result = serde_json::from_value(serde_json::json!({"tools":self.0.definitions()}))
-            .map_err(|_| rmcp::ErrorData::internal_error("Invalid Host catalog", None));
-        if result.is_ok() {
-            self.0.listed.cancel();
-        }
-        result
+        self.complete_list_tools()
     }
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        self.0.call(request, context.ct).await
+        self.bridge.call(request, context.ct).await
     }
 }
 
@@ -578,5 +685,117 @@ fn server_instructions(delivery: history::HistoryDelivery) -> &'static str {
         history::HistoryDelivery::Inline => {
             "Maka Host tools for workspace files, shell processes, session/Room coordination (`maka://session/<id>`), presets, goals, and computer automation. Use available `Session*` or `Recall` tools to inspect `maka://` sessions and earlier history."
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn late_in_flight_list_tools_from_retired_attempt_cannot_satisfy_rotated_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::open("test-mcp-rotation".into()).await.unwrap();
+        let proxy = tools::RemoteToolProxy {
+            definitions: vec![json!({
+                "name": "Read",
+                "description": "Read a file",
+                "inputSchema": {"type": "object", "properties": {}}
+            })],
+            history_file_delivery: false,
+            finish: CancellationToken::new(),
+            invoke: Arc::new(|_, _, _| {
+                Box::pin(async { (json!({"isError": false, "content": []}), None) })
+            }),
+        };
+        let bridge = endpoint.bind_remote(proxy, dir.path().join("mcp")).unwrap();
+
+        let attempt_0 = bridge.initial_discovery_attempt();
+        // Simulate an attempt-0 handler that already entered Host handling before rotation.
+        let in_flight_handler_0 = Handler::new(bridge.clone(), attempt_0.listed.clone());
+
+        let attempt_1 = bridge.rotate_discovery_attempt().unwrap();
+        assert_ne!(attempt_0.bearer(), attempt_1.bearer());
+
+        // Attempt 0's in-flight tools/list finishes AFTER attempt 1 has started.
+        let _ = in_flight_handler_0.complete_list_tools().unwrap();
+        drop(in_flight_handler_0);
+
+        assert!(attempt_0.discovered());
+        assert!(
+            !attempt_1.discovered(),
+            "retired attempt's late tools/list must not satisfy the rotated attempt"
+        );
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let stale_resp = client
+            .post(&bridge.url)
+            .header("Authorization", format!("Bearer {}", attempt_0.bearer()))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "stale-worker", "version": "1.6.4"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!attempt_1.discovered());
+
+        // Fresh attempt-1 worker authenticates with the rotated token and discovers tools.
+        let init_resp = client
+            .post(&bridge.url)
+            .header("Authorization", format!("Bearer {}", attempt_1.bearer()))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "fresh-worker", "version": "1.6.4"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(init_resp.status().is_success());
+        let sid = init_resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let _ = init_resp.text().await.unwrap();
+
+        let mut notify = client
+            .post(&bridge.url)
+            .header("Authorization", format!("Bearer {}", attempt_1.bearer()))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        if let Some(sid) = sid.as_deref() {
+            notify = notify.header("mcp-session-id", sid);
+        }
+        assert!(notify.send().await.unwrap().status().is_success());
+
+        let mut list = client
+            .post(&bridge.url)
+            .header("Authorization", format!("Bearer {}", attempt_1.bearer()))
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
+        if let Some(sid) = sid.as_deref() {
+            list = list.header("mcp-session-id", sid);
+        }
+        assert!(list.send().await.unwrap().status().is_success());
+        assert!(attempt_1.discovered());
+
+        endpoint.finish().await.unwrap();
     }
 }

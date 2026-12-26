@@ -1887,6 +1887,124 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     assert_eq!(style.outline.offset, px(-2.0));
 }
 
+/// Which of `root`'s mounted focusable cards (`card-0`, ...) have their focus
+/// ring drawn inside, each focused in turn.
+fn cards_ringed_inside(root: &crate::element::Root) -> Vec<usize> {
+    use crate::tailwind::state::FOCUSED;
+
+    let mut c = core();
+    c.begin_mount_turn();
+    c.mount_root(root);
+    let items = c.commit().unwrap().items;
+    let cards: Vec<_> = (0..30)
+        .map(|n| {
+            let name = format!("card-{n}");
+            items.iter().find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(&*name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    // Enough of them to reach past the window's edge.
+    assert!(
+        cards.iter().flatten().count() > 4,
+        "too few cards: {cards:?}"
+    );
+    let mut inside = Vec::new();
+    for (n, id) in cards.into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        c.set_states(id, FOCUSED);
+        let style = view_style_of(&c.commit().unwrap(), id).unwrap();
+        let shadows = &style.effects.as_ref().unwrap().box_shadows;
+        assert_eq!(shadows.len(), 1);
+        if shadows[0].inset {
+            inside.push(n);
+        }
+        c.set_states(id, 0);
+        c.commit();
+    }
+    inside
+}
+
+/// #8024: a card far along its row is not past the edges of the page around
+/// the row, which scrolling brings it into.
+#[test]
+fn a_focus_ring_in_a_scrolled_row_fits_the_page_around_it() {
+    use crate::{element::Root, prelude::*};
+
+    fn row() -> impl IntoElement {
+        list(30, |at| {
+            view().p(px(4.0)).child(
+                view()
+                    .w(px(192.0))
+                    .h(px(112.0))
+                    .focusable(true)
+                    .test_id(&format!("card-{}", at.index()))
+                    .focus(|s| s.ring(px(3.0)).ring_color(rgba(0xFFFFFFFF))),
+            )
+        })
+        .horizontal()
+        .estimated_item_size(px(200.0))
+        .h(px(120.0))
+    }
+
+    #[component]
+    fn InScroll() -> impl IntoElement {
+        scroll().flex_1().child(row())
+    }
+
+    #[component]
+    fn InList() -> impl IntoElement {
+        list(1, |_| row()).flex_1()
+    }
+
+    // A scrolling column in a card that rounds its corners.
+    #[component]
+    fn InClip() -> impl IntoElement {
+        view()
+            .h(px(200.0))
+            .overflow_hidden()
+            .child(scroll().flex_1().children((0..30).map(|n| {
+                view().p(px(4.0)).child(
+                    view()
+                        .h(px(40.0))
+                        .focusable(true)
+                        .test_id(&format!("card-{n}"))
+                        .focus(|s| s.ring(px(3.0)).ring_color(rgba(0xFFFFFFFF))),
+                )
+            })))
+    }
+
+    // The row sits 3 points above what its clip shows.
+    #[component]
+    fn CutAcross() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .h(px(120.0))
+            .child(view().mt(px(-3.0)).child(row()))
+    }
+
+    // The row starts 3 points before what its clip shows.
+    #[component]
+    fn CutAtStart() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .child(view().ml(px(-3.0)).child(row()))
+    }
+
+    let none = [0usize; 0];
+    // Across the row nothing scrolls: an edge there cuts every card's ring.
+    let cut = cards_ringed_inside(&Root::of::<CutAcross>());
+    assert!(cut.len() > 4, "{cut:?}");
+    // Along it, scrolling brings every card but the first clear of the edge.
+    assert_eq!(cards_ringed_inside(&Root::of::<CutAtStart>()), [0]);
+    assert_eq!(cards_ringed_inside(&Root::of::<InScroll>()), none);
+    assert_eq!(cards_ringed_inside(&Root::of::<InList>()), none);
+    assert_eq!(cards_ringed_inside(&Root::of::<InClip>()), none);
+}
+
 #[test]
 fn another_key_does_not_pair() {
     let mut c = core();
@@ -1904,7 +2022,7 @@ fn another_key_does_not_pair() {
 
 /// The focus inside a subtree taken out of the window while JS still holds
 /// it (a component ref keeps its node until the garbage collector frees
-/// it): the core blurs it, as no platform reports that, so its `onBlur`
+/// it): the core blurs it, as not every platform reports that, so its `onBlur`
 /// runs and its keys stop taking the app's (#4757). Put back, it is no
 /// focus until a view reports taking it again.
 #[test]
@@ -2168,5 +2286,221 @@ fn document_keys_leave_a_later_relative_key_in_place_on_a_short_scroll() {
     c.key_scrolled(2, KeyMove::Pages(-1.0));
     if let Some(batch) = c.commit() {
         assert!(page_scrolls(&batch).is_empty());
+    }
+}
+
+/// An input disabled with the keyboard focus, or in a view that is, gives
+/// the focus up, as does a disabled one the focus comes to: macOS and the
+/// phones leave the native field editing (#7828). An input disabled without
+/// the focus, or as the focus moves to an input that takes it, is told
+/// nothing.
+#[test]
+fn a_disabled_input_gives_up_the_focus() {
+    use crate::tailwind::state::FOCUSED;
+    let disable = |id, on| Op::SetProp {
+        id,
+        prop: Prop::Native(NativeProp::Disabled(on)),
+    };
+    let focus = |id| Op::Command {
+        id,
+        command: Command::Focus,
+    };
+    // Input 3 is in view 2, input 6 in an overlay in it; 4 is an input and
+    // 5 a view beside them.
+    let setup = |focused| {
+        let mut c = core();
+        let mut ops = vec![];
+        for (id, parent, tag) in [
+            (2, ROOT_ID, Tag::View),
+            (3, 2, Tag::Input),
+            (4, ROOT_ID, Tag::Input),
+            (5, ROOT_ID, Tag::View),
+            (7, 2, Tag::Overlay),
+            (6, 7, Tag::Input),
+        ] {
+            ops.push(Op::Create { id, tag });
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c.set_states(focused, FOCUSED);
+        c.commit();
+        c
+    };
+    // The focus and blur commands of a commit, in order.
+    let moves = |c: &mut Core<FakeEngine>| -> Vec<(NodeId, bool)> {
+        let items = c.commit().map(|b| b.items).unwrap_or_default();
+        items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command { id, command } => match command {
+                    Command::Focus => Some((*id, true)),
+                    Command::Blur => Some((*id, false)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    // The input itself, and the view around it.
+    for id in [3, 2] {
+        let mut c = setup(3);
+        c.apply(disable(id, true)).unwrap();
+        assert_eq!(moves(&mut c), [(3, false)], "{id} disabled");
+        c.set_states(3, 0);
+        assert_eq!(moves(&mut c), [], "told once");
+        // The focus comes to it after all (a dialog that closes).
+        c.set_states(3, FOCUSED);
+        assert_eq!(moves(&mut c), [(3, false)], "{id} is disabled");
+        c.set_states(3, 0);
+        c.apply(disable(id, false)).unwrap();
+        c.set_states(3, FOCUSED);
+        assert_eq!(moves(&mut c), [], "{id} enabled again");
+    }
+    // Another input, and one whose popup has the focus.
+    for (focused, disabled) in [(3, 4), (6, 2)] {
+        let mut c = setup(focused);
+        c.apply(disable(disabled, true)).unwrap();
+        assert_eq!(moves(&mut c), [], "{disabled} disabled");
+    }
+    // A focus of the same commit: one to an input that takes it moves it;
+    // before any other, the blur. The disabled input takes none.
+    for (to, expected) in [
+        (4, vec![(4, true)]),
+        (3, vec![(3, false)]),
+        (5, vec![(3, false), (5, true)]),
+    ] {
+        let mut c = setup(3);
+        c.apply(disable(3, true)).unwrap();
+        c.apply(focus(to)).unwrap();
+        assert_eq!(moves(&mut c), expected, "focus({to})");
+    }
+}
+
+/// Whether the disabled input that has the focus is blurred as another one
+/// is to take it: not when that one takes it at once, by a command or as it
+/// mounts with `autoFocus` (a blur would hide a phone's keyboard and bring
+/// it back), but when it is hidden, as Android waits until it shows and the
+/// disabled one would be typed in meanwhile (#7828).
+#[test]
+fn a_disabled_input_keeps_the_focus_only_for_an_input_that_takes_it() {
+    let blurred = |auto: bool, hide: Option<(&'static str, &'static str)>| {
+        let mut c = core();
+        let make = |id, parent, tag| {
+            [
+                Op::Create { id, tag },
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]
+        };
+        apply(&mut c, make(2, ROOT_ID, Tag::Input).into());
+        apply(&mut c, make(3, ROOT_ID, Tag::View).into());
+        if !auto {
+            apply(&mut c, make(4, 3, Tag::Input).into());
+        }
+        c.commit().unwrap();
+        c.set_states(2, crate::tailwind::state::FOCUSED);
+        c.commit();
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        })
+        .unwrap();
+        if auto {
+            apply(&mut c, make(4, 3, Tag::Input).into());
+            c.apply(Op::SetProp {
+                id: 4,
+                prop: Prop::AutoFocus(true),
+            })
+            .unwrap();
+        } else {
+            c.apply(Op::Command {
+                id: 4,
+                command: Command::Focus,
+            })
+            .unwrap();
+        }
+        // The view around it is hidden.
+        if let Some((name, value)) = hide {
+            c.apply(style_op(3, &[(name, StyleValue::Str(value))]))
+                .unwrap();
+        }
+        c.commit().unwrap().items.iter().any(|i| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Blur,
+                }
+            )
+        })
+    };
+    for auto in [false, true] {
+        assert!(!blurred(auto, None), "autoFocus {auto}");
+        for hide in [("display", "none"), ("visibility", "hidden")] {
+            assert!(blurred(auto, Some(hide)), "autoFocus {auto}, {hide:?}");
+        }
+    }
+
+    // Input 3 in the tree, out of it (held by a ref), and in another
+    // window (4), whose field leaves this one's its focus.
+    let mut c = core();
+    for (id, parent, tag) in [
+        (2, ROOT_ID, Tag::Input),
+        (3, ROOT_ID, Tag::Input),
+        (4, ROOT_ID, Tag::Modal),
+        (5, 4, Tag::Input),
+    ] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.apply(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.commit().unwrap();
+    let key = c.key(3).unwrap();
+    assert!(c.takes_text_now(key));
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 3,
+    })
+    .unwrap();
+    assert!(!c.takes_text_now(key));
+    c.set_states(2, crate::tailwind::state::FOCUSED);
+    c.commit();
+    for (window, blurs) in [(false, 0), (true, 1)] {
+        if window {
+            c.window_ids.insert("other".into(), (4, true));
+        }
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        })
+        .unwrap();
+        c.mount.clear();
+        c.mount.push(MountItem::Command {
+            id: 5,
+            command: Command::Focus,
+        });
+        c.blur_disabled_input();
+        let blurred = |i: &&MountItem| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Blur,
+                }
+            )
+        };
+        assert_eq!(c.mount.iter().filter(blurred).count(), blurs, "{window}");
     }
 }

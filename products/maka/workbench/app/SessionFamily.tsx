@@ -45,6 +45,8 @@ import {
   controlHoverStyle,
   dropdownMotionProps,
   floatingStyle,
+  menuLabelStyle,
+  menuSeparatorStyle,
   PILL,
   quietActiveStyle,
   quietFocusStyle,
@@ -55,7 +57,6 @@ import {
   textTooltip,
   fontSizes,
   fontWeights,
-  sectionHeaderTextStyle,
   menuDetailTextStyle,
 } from './ui';
 
@@ -118,7 +119,7 @@ function FamilyPopover(props: {
       margin={8}
       {...dropdownMotionProps('bottom', props.align ?? 'start')}
       style={props.shrink ? { minWidth: 0, flexShrink: 1 } : undefined}
-      popupStyle={{ ...floatingStyle(), width: 336, padding: 6 }}
+      popupStyle={{ ...floatingStyle(), width: 336 }}
       trigger={props.trigger}
     >
       <View style={{ gap: 2 }}>
@@ -133,14 +134,13 @@ function FamilyPopover(props: {
               style={{
                 paddingHorizontal: 8,
                 paddingVertical: 7,
-                borderRadius: radius(7),
+                borderRadius: radius(8),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 8,
               }}
               hoverStyle={{ backgroundColor: stateLayer('hover') }}
               activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
             >
               <Icon name="send" size={13} color={C.secondary} />
               <Text
@@ -153,36 +153,13 @@ function FamilyPopover(props: {
               </Text>
               <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Parent')}</Text>
             </Button>
-            <View
-              style={{
-                height: 1,
-                backgroundColor: C.lineSoft,
-                marginVertical: 4,
-                marginHorizontal: 4,
-              }}
-            />
+            <View style={menuSeparatorStyle()} />
           </View>
         </If>
         <If when={!props.parent?.()}>
-          <View
-            style={{
-              flexDirection: 'row',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingHorizontal: 8,
-              paddingTop: 3,
-              paddingBottom: 5,
-            }}
-          >
-            <Text
-              style={{
-                ...sectionHeaderTextStyle(),
-                textTransform: 'uppercase',
-              }}
-            >
-              {tr('{count} subagents', { count: ordered().length })}
-            </Text>
-          </View>
+          <Text style={menuLabelStyle()}>
+            {tr('{count} subagents', { count: ordered().length })}
+          </Text>
         </If>
         <Scroll style={{ maxHeight: 360 }}>
           <View style={{ gap: 2 }}>
@@ -219,15 +196,7 @@ function FamilyPopover(props: {
                 return (
                   <View>
                     <If when={firstIdleId() === child().id}>
-                      <View
-                        style={{
-                          height: 1,
-                          backgroundColor: C.lineSoft,
-                          marginTop: 4,
-                          marginBottom: 6,
-                          marginHorizontal: 4,
-                        }}
-                      />
+                      <View style={menuSeparatorStyle()} />
                     </If>
                     <ContextMenu
                       disabled={actionsDisabled()}
@@ -245,7 +214,7 @@ function FamilyPopover(props: {
                           style={{
                             flexDirection: 'row',
                             alignItems: 'center',
-                            borderRadius: radius(7),
+                            borderRadius: radius(8),
                             ...(isCurrent()
                               ? selectedRowStyle()
                               : {
@@ -263,14 +232,13 @@ function FamilyPopover(props: {
                               minWidth: 0,
                               paddingHorizontal: 8,
                               paddingVertical: 7,
-                              borderRadius: radius(7),
+                              borderRadius: radius(8),
                               flexDirection: 'row',
                               alignItems: 'flex-start',
                               gap: 10,
                             }}
                             hoverStyle={undefined}
                             activeStyle={quietActiveStyle()}
-                            focusStyle={quietFocusStyle()}
                           >
                             <View
                               style={{

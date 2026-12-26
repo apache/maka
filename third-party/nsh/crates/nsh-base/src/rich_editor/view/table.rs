@@ -604,6 +604,10 @@ impl PartialEq for TableItem {
 /// runs again when that table moves or changes: every block's layout comes
 /// as an event of its own, and one region over all the tables would lay
 /// every table out again for each block.
+///
+/// They are in a layer of their own, out of the document's flow. The rows an
+/// `each` has not made yet are sized as the views in the flow beside them:
+/// beside the document, each would be as high as all of it.
 pub(crate) fn controls(rv: Rv) -> impl IntoElement {
     let props = rv.props;
     let list_rv = rv.clone();
@@ -632,11 +636,20 @@ pub(crate) fn controls(rv: Rv) -> impl IntoElement {
         active_rv.hovered_table_cell.get();
         active_rv.active_grips()
     });
-    each(
-        tables,
-        |t: &TableItem| t.id,
-        move |item, _| table_controls(rv.clone(), item, active),
-    )
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .pointer_events(PointerEvents::BoxNone)
+        // Beside a view placed absolutely, the rows not made yet are made at
+        // once. The tables may have no controls now (no resize handles, and
+        // the caret elsewhere), which would leave them waiting for the
+        // viewport at places that are not their tables'.
+        .child(view().absolute())
+        .child(each(
+            tables,
+            |t: &TableItem| t.id,
+            move |item, _| table_controls(rv.clone(), item, active),
+        ))
 }
 
 /// The line showing where a dragged row or column drops, over the tables'

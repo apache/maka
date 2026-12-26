@@ -109,7 +109,11 @@ untracked(|| count.get());
 - Equality: `signal(v)` requires `T: PartialEq` and skips writes of an equal value, as TSX's default `===` does.
   `signal_with(v, Equals::Never)` notifies on every write and needs no `PartialEq`. `computed` requires `PartialEq`.
 - Owners are Solid's: a component's body, an effect, a branch of `when`, a row of `each` and a list cell each own what
-  they create, and dispose it (signals, effects, timers, tasks, subscriptions) when they go.
+  they create, and dispose it (signals, effects, timers, tasks, subscriptions) when they go. What it made is disposed
+  first, the last made first, then its cleanups run, then its values (signals, `stored`, the last values of its memos)
+  are freed: a cleanup still reads and writes them (`clean_node`). A write to one of them there wakes
+  nothing: the memos no longer run (its own `linked_signal` set in a cleanup still reads as before) and readers
+  outside are already unlinked.
 
 ### Components
 
@@ -278,7 +282,16 @@ bindings, and pushes `Op`s into a queue the core applies, exactly as JS's ops ar
    and applies the ops it queued.
 2. Events for its nodes go to the closures registered for them (the core's routing of odd ids stays); a closure writes
    signals; the graph runs the dependent bindings in one batch; their ops are applied before the commit.
-3. A prop from JS writes the prop's signal in the same way.
+3. A prop from JS writes the prop's signal in the same way. The adjacent Rust-prop ops of one node within one sync run are
+   written in one batch (`Core::apply_run`): the effects they queue run in one pass at the end, each once, with the props
+   of that batch set. A getter that creates another component between two writes splits the batch. The JS host, and the browser's (`web/browser/components.js`, ops 210 and 211), mark where an
+   update's props begin and end, so the props of two updates are never one batch, and two writes of one prop, one per
+   update, each reach the component. A prop that fails keeps its old value, and the others still apply. An effect
+   that writes a signal another effect reads runs that reader in the round after the effects the run queued, not before
+   the next prop is set, so the order of the events a component emits from such effects can differ from one prop at a
+   time. A call of the component's methods ends the run, so it acts on what the props before it wrote. A method called in
+   a `batch(fn)` of the app's own promises nothing about the writes before it: set what the method must act on as a
+   prop of the component.
 4. Releasing the host disposes the component's owner: its bindings, its tasks and timers, its back listeners and its
    child components.
 
