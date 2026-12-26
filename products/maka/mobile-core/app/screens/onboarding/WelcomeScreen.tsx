@@ -116,7 +116,7 @@ export function WelcomeScreen(props: {
             </Text>
             <If when={introduceBaka}>
               <Text style={{ ...type.body, textAlign: 'center', color: token('muted-foreground') }}>
-                {tr('Connect your computer to chat with Baka and follow tasks on your phone.')}
+                {tr('Connect your computer to chat and track tasks.')}
               </Text>
             </If>
           </If>

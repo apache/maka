@@ -22,6 +22,7 @@ import {
   reduceMotion,
   safeArea,
   Scroll,
+  Text,
   token,
   View,
   windowSize,
@@ -29,7 +30,7 @@ import {
 } from 'nsh';
 import { Dialog, Sheet } from 'nsh/base';
 import { tr } from '../../locale';
-import { spacing } from '../../theme/tokens';
+import { spacing, type } from '../../theme/tokens';
 import { SheetHeader } from '../../ui/SheetHeader';
 import { ActionButton } from '../../ui';
 
@@ -95,6 +96,13 @@ export function ConversationSheet(props: {
   busy?: boolean;
   open?: boolean;
   formAction?: { title: string; testID?: string; onPress: () => void };
+  confirm?: {
+    title: string;
+    accessibilityLabel: string;
+    testID?: string;
+    disabled: boolean;
+    onPress: () => void;
+  };
   preventDismiss?: boolean;
   onCancel?: () => void;
 }) {
@@ -124,14 +132,68 @@ export function ConversationSheet(props: {
         paddingBottom: props.formAction ? 'env(keyboard-inset-height)' : undefined,
       }}
     >
-      <SheetHeader
-        title={props.title}
-        action={props.formAction?.title ?? tr('Done')}
-        leadingAction={!!props.formAction}
-        actionTestID={props.formAction?.testID}
-        onPress={props.formAction?.onPress ?? props.onClose}
-        disabled={props.busy}
-      />
+      <If
+        when={props.formAction}
+        else={
+          <SheetHeader
+            title={props.title}
+            action={tr('Done')}
+            onPress={props.onClose}
+            disabled={props.busy}
+          />
+        }
+      >
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingHorizontal: spacing.pageX,
+            paddingVertical: 6,
+            flexShrink: 0,
+            gap: 4,
+          }}
+        >
+          <View style={{ width: '28%', alignItems: 'flex-start' }}>
+            <ActionButton
+              title={props.formAction!.title}
+              testID={props.formAction!.testID}
+              variant="quiet"
+              compact
+              pill
+              minHeight={spacing.rowMinHeight}
+              disabled={props.busy}
+              onPress={props.formAction!.onPress}
+            />
+          </View>
+          <Text
+            role="header"
+            style={{
+              ...type.headline,
+              flex: 1,
+              minWidth: 0,
+              textAlign: 'center',
+              color: token('foreground'),
+            }}
+          >
+            {props.title}
+          </Text>
+          <View style={{ width: '28%', alignItems: 'flex-end' }}>
+            <If when={props.confirm}>
+              <ActionButton
+                title={props.confirm!.title}
+                accessibilityLabel={props.confirm!.accessibilityLabel}
+                testID={props.confirm!.testID}
+                variant="glassPrimary"
+                compact
+                pill
+                minHeight={spacing.rowMinHeight}
+                disabled={props.confirm!.disabled}
+                onPress={props.confirm!.onPress}
+              />
+            </If>
+          </View>
+        </View>
+      </If>
       {props.children}
     </Dialog>
   );

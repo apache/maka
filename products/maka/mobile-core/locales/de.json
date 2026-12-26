@@ -1,6 +1,11 @@
 {
   "Me": "Ich",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "Verbinde deinen Computer, um auf dem Handy mit Baka zu chatten und Aufgaben zu verfolgen.",
+  "Connect your computer to chat and track tasks.": "Verbinde deinen Computer für Chats und Aufgaben.",
+  "Start": "Start",
+  "Create": "Erstellen",
+  "Open": "Öffnen",
+  "What should the agent accomplish?": "Was soll der Agent erreichen?",
+  "Add a project on this computer to get started.": "Füge zuerst ein Projekt auf diesem Computer hinzu.",
   "Check status": "Status prüfen",
   "Show details for this message": "Details dieser Nachricht anzeigen",
   "Hide details for this message": "Details dieser Nachricht ausblenden",

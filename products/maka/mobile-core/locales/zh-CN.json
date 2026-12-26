@@ -1,6 +1,11 @@
 {
   "Me": "我的",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "连接电脑后，就能在手机上和 Baka 聊天、查看任务进度。",
+  "Connect your computer to chat and track tasks.": "连接电脑后，随时聊天、查看进度。",
+  "Start": "开始",
+  "Create": "创建",
+  "Open": "打开",
+  "What should the agent accomplish?": "希望 Agent 完成什么？",
+  "Add a project on this computer to get started.": "这台电脑没有可用工作区，请先在电脑上添加项目。",
   "Check status": "检查状态",
   "Show details for this message": "显示此消息的详情",
   "Hide details for this message": "隐藏此消息的详情",

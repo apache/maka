@@ -1,6 +1,6 @@
 {
-  "Me": "我的",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "連接電腦後，就能在手機上與 Baka 聊天、查看任務進度。",
+  "What should the agent accomplish?": "希望 Agent 完成甚麼？",
+  "Add a project on this computer to get started.": "這部電腦沒有可用的工作區，請先在電腦上新增專案。",
   "User messages": "用戶訊息",
   "Select files": "選擇檔案",
   "Show details for this message": "顯示此訊息的詳情",
@@ -155,6 +155,5 @@
   "Connection to room space closed.": "與房間空間的連線已斷開。",
   "Room space is disconnected.": "房間空間已斷開連線。",
   "Awaiting form": "等待填寫表格",
-  "Message {name}\u2026": "傳送給 {name}…",
   "What can I help you with?": "想我幫你做甚麼？"
 }

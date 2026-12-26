@@ -328,6 +328,15 @@ export function NewChatSheet(props: {
     ready() &&
     (submission() !== null || createInput() !== null);
 
+  const createLabel = () => {
+    if (creating()) return tr('Creating…');
+    if (createdRoom()) return tr('Open Conversation');
+    if (savedHosts().length <= 1) return modeIndex() === 1 ? tr('Create Room') : tr('Start Chat');
+    return modeIndex() === 1
+      ? tr('Create Room on {name}', { name: selectedHostName() })
+      : tr('Start Chat on {name}', { name: selectedHostName() });
+  };
+
   const handleCreate = async () => {
     if (!canCreate()) return;
     if (modeIndex() === 1 || advanced()) titleInput?.blur();
@@ -400,6 +409,23 @@ export function NewChatSheet(props: {
       open={props.open}
       title={modeIndex() === 1 ? tr('New Room') : tr('New Chat')}
       formAction={{ title: tr('Cancel'), onPress: close }}
+      confirm={{
+        title: creating()
+          ? '…'
+          : createdRoom()
+            ? tr('Open')
+            : modeIndex() === 1
+              ? tr('Create')
+              : tr('Start'),
+        accessibilityLabel: createLabel(),
+        disabled: creating() || (!createdRoom() && !canCreate()),
+        onPress: () => {
+          if (creating()) return;
+          const room = createdRoom();
+          if (room) finish(room);
+          else void handleCreate();
+        },
+      }}
       busy={creating()}
       preventDismiss={dirty() || !!createdRoom()}
       onCancel={() => {
@@ -410,7 +436,7 @@ export function NewChatSheet(props: {
       <Scroll
         testID="new-chat-form"
         style={{ flex: 1, minHeight: 0 }}
-        contentStyle={{ paddingTop: 8 }}
+        contentStyle={{ paddingTop: 8, paddingBottom: 'calc(env(safe-area-inset-bottom) + 12px)' }}
         keyboardDismissMode="interactive"
         keyboardShouldPersistTaps="handled"
       >
@@ -506,7 +532,18 @@ export function NewChatSheet(props: {
             when={workspaces().length > 0}
             else={
               <GroupRow
-                title={loadingWorkspaces() ? tr('Loading workspaces…') : tr('Default workspace')}
+                title={
+                  !eligible(targetRootId())
+                    ? tr('Offline')
+                    : loadingWorkspaces()
+                      ? tr('Loading workspaces…')
+                      : tr('Unavailable')
+                }
+                subtitle={
+                  ready() && !submission()
+                    ? tr('Add a project on this computer to get started.')
+                    : undefined
+                }
               />
             }
           >
@@ -661,42 +698,6 @@ export function NewChatSheet(props: {
           </If>
         </View>
       </Scroll>
-      <View
-        style={{
-          flexShrink: 0,
-          paddingHorizontal: spacing.pageX,
-          paddingTop: 8,
-          paddingBottom: 'calc(env(safe-area-inset-bottom) + 12px)',
-        }}
-      >
-        <ActionButton
-          variant="glassPrimary"
-          accessibilityLabel={
-            savedHosts().length > 1 && !creating() && !createdRoom()
-              ? modeIndex() === 1
-                ? tr('Create Room on {name}', { name: selectedHostName() })
-                : tr('Start Chat on {name}', { name: selectedHostName() })
-              : undefined
-          }
-          minHeight={spacing.rowMinHeight}
-          title={
-            createdRoom() && !creating()
-              ? tr('Open Conversation')
-              : creating()
-                ? tr('Creating…')
-                : modeIndex() === 1
-                  ? tr('Create Room')
-                  : tr('Start Chat')
-          }
-          disabled={creating() || (!createdRoom() && !canCreate())}
-          onPress={() => {
-            if (creating()) return;
-            const room = createdRoom();
-            if (room) finish(room);
-            else void handleCreate();
-          }}
-        />
-      </View>
     </ConversationSheet>
   );
 }

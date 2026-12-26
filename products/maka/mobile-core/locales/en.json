@@ -1,6 +1,11 @@
 {
   "Me": "Me",
-  "Connect your computer to chat with Baka and follow tasks on your phone.": "Connect your computer to chat with Baka and follow tasks on your phone.",
+  "Connect your computer to chat and track tasks.": "Connect your computer to chat and track tasks.",
+  "Start": "Start",
+  "Create": "Create",
+  "Open": "Open",
+  "What should the agent accomplish?": "What should the agent accomplish?",
+  "Add a project on this computer to get started.": "Add a project on this computer to get started.",
   "Check status": "Check status",
   "Show details for this message": "Show details for this message",
   "Hide details for this message": "Hide details for this message",
