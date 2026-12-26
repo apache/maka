@@ -432,6 +432,17 @@ import {
   type BotTurnBodyItem,
 } from '../../../../products/maka/workbench/app/botQuietRuns';
 import { turnImages } from '../../../../products/maka/workbench/app/ToolImage';
+import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
+import { userMessagePresentation } from '../../../../products/maka/workbench/app/SkillMessage';
+import {
+  BodyImageGalleryProvider,
+  createBodyImageGallery,
+  extractBodyMarkdownSegmentImages,
+} from '../../../../products/maka/workbench/app/bodyImageGallery';
+import {
+  buildBodyImageDescriptors,
+  type BodyImageMessageInput,
+} from '../../../../products/maka/workbench/app/bodyImageGalleryCore';
 import type {
   ActivityPage,
   GroupViewState,
@@ -2623,6 +2634,127 @@ export function Conversation(props: ConversationProps) {
     return list.length ? list.at(list.length - 1) : undefined;
   };
   const displayKeys = () => keySections().flat();
+  const bodyImageEntries = computed(() => {
+    const items: BodyImageMessageInput[] = [];
+    for (const section of displaySections()) {
+      for (const entry of section) {
+        if (entry.kind === 'bot') {
+          const turnRows = historyRows().byTurn.get(entry.turnId) ?? [];
+          for (const message of bot.forTurn(entry.turnId)) {
+            const markdownSegments = extractBodyMarkdownSegmentImages(message.text, {
+              streaming: false,
+              interactiveBlocks: true,
+              roomInvites: false,
+            });
+            const attachments =
+              message.attachments && message.attachments.length > 0
+                ? message.attachments.map((attachment) => ({
+                    key: attachment.id,
+                    name: attachment.name,
+                    mimeType: attachment.mimeType,
+                    kind: attachment.kind,
+                    read: {
+                      sessionId,
+                      offset: 0,
+                      source: {
+                        kind: 'artifact' as const,
+                        id: attachment.id,
+                      },
+                    },
+                  }))
+                : undefined;
+            if (markdownSegments.length === 0 && (!attachments || attachments.length === 0))
+              continue;
+            items.push({
+              ownerKey: `bot:${entry.turnId}:${message.sequence}`,
+              sessionId,
+              imageSession: (target) => reportedImageSession(turnRows, target) ?? sessionId,
+              markdownSegments,
+              attachments,
+            });
+          }
+          continue;
+        }
+        if (entry.kind !== 'row') continue;
+        const row = currentRow(entry.rowId);
+        if (!row) continue;
+        if (
+          row.field === 'thinking' ||
+          row.role === 'thinking' ||
+          row.tool ||
+          row.role === 'failure' ||
+          row.role === 'compaction' ||
+          row.sourceCitation
+        )
+          continue;
+        const ownerKey = `row:${entry.rowId}`;
+        let markdownSegments: ReturnType<typeof extractBodyMarkdownSegmentImages> | undefined;
+        let attachmentsFirst = false;
+        if (row.role === 'assistant' && row.field === 'body' && hasTextPrefix(row)) {
+          markdownSegments = extractBodyMarkdownSegmentImages(row.text, {
+            streaming: row.closedAt === null || Boolean(row.preview),
+            interactiveBlocks: true,
+          });
+        } else if (row.role === 'user' && row.field === 'body' && hasTextPrefix(row)) {
+          const isAgentSender =
+            !(row.origin?.kind === 'room' && row.origin.rootId) &&
+            senderSession(row.origin) !== null;
+          if (isAgentSender) {
+            markdownSegments = extractBodyMarkdownSegmentImages(row.text, {
+              streaming: false,
+              interactiveBlocks: true,
+            });
+          } else {
+            attachmentsFirst = true;
+            if (userMessagePresentation(row).kind === 'markdown') {
+              markdownSegments = extractBodyMarkdownSegmentImages(row.text, {
+                streaming: false,
+                interactiveBlocks: false,
+              });
+            }
+          }
+        }
+        const attachments =
+          row.attachments && row.attachments.length > 0 && row.position
+            ? row.attachments.map((attachment, index) => ({
+                key: index,
+                name: attachment.name,
+                mimeType: attachment.mimeType,
+                kind: attachment.kind,
+                read: {
+                  sessionId,
+                  offset: 0,
+                  source: {
+                    kind: 'history' as const,
+                    through: row.metadataThrough ?? latestKnown,
+                    position: { ...row.position! },
+                    attachmentIndex: index,
+                  },
+                },
+              }))
+            : undefined;
+        if (
+          (markdownSegments && markdownSegments.length > 0) ||
+          (attachments && attachments.length > 0)
+        ) {
+          items.push({
+            ownerKey,
+            sessionId,
+            attachmentsFirst,
+            markdownSegments,
+            attachments,
+          });
+        }
+      }
+    }
+    return buildBodyImageDescriptors(items);
+  });
+  const bodyGallery = createBodyImageGallery({
+    host,
+    entries: bodyImageEntries,
+    canLoadOlder: () => historyWindow()?.before != null,
+    loadOlder: () => loadOlder(),
+  });
   const navigationItems = computed<TurnNavigationItem[]>(() => {
     const view = botView();
     const history = historyRows();
@@ -9729,6 +9861,7 @@ export function Conversation(props: ConversationProps) {
                   reportedImageSession(historyRows().byTurn.get(initial.turnId) ?? [], target) ??
                   sessionId
                 }
+                galleryOwner={(sequence) => `bot:${initial.turnId}:${sequence}`}
                 messages={() => bot.forTurn(initial.turnId)}
                 sessionId={sessionId}
                 onSubmitChoice={
@@ -9816,6 +9949,7 @@ export function Conversation(props: ConversationProps) {
               toolProgress={toolProgress}
               inspectTool={inspectToolInTrajectory}
               ownerKey={() => initial.rowId}
+              galleryOwner={`row:${initial.rowId}`}
               viewState={rowState(initial.rowId)}
               sessionId={sessionId}
               through={() => latestKnown}
@@ -10163,7 +10297,7 @@ export function Conversation(props: ConversationProps) {
     }
     inspectorSlot?.animateLayout(inspectorLayoutTransition(next.docked));
   });
-  return (
+  const content = (
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
@@ -10878,8 +11012,18 @@ export function Conversation(props: ConversationProps) {
           );
         }}
       </Each>
+      <If when={props.visible() && bodyGallery.viewing()}>
+        <ImageViewer
+          images={bodyGallery.images}
+          start={bodyGallery.viewing()!.id}
+          canLoadMore={bodyGallery.canLoadMore}
+          onBoundary={bodyGallery.onBoundary}
+          close={bodyGallery.close}
+        />
+      </If>
     </View>
   );
+  return <BodyImageGalleryProvider value={bodyGallery}>{content}</BodyImageGalleryProvider>;
 }
 const historyEdgeFadeHeight = 14;
 

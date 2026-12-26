@@ -53,16 +53,28 @@ import {
   PILL,
 } from './ui';
 
-export type ViewerImage = GalleryImage & { width: number; height: number };
+export type ViewerImage = GalleryImage & { uri: string; width: number; height: number };
+export type ResolvedGalleryImage = {
+  uri: string;
+  actions?: FileActions;
+  dispose?: () => void;
+};
 /** An image the viewer can page to; one without a size is measured when shown. */
 export type GalleryImage = {
-  uri: string;
+  /** Stable identity when the same URI appears more than once; falls back to `uri`. */
+  id?: string;
+  uri?: string;
   title: string;
   width?: number;
   height?: number;
   actions?: FileActions;
+  resolve?: () => Promise<ResolvedGalleryImage>;
 };
 export type OpenImageViewer = (image: ViewerImage, restoreFocus: () => boolean) => void;
+
+export function galleryImageKey(image: GalleryImage): string {
+  return image.id ?? image.uri ?? '';
+}
 type ImageControl = 'fit' | 'actual' | 'in' | 'out';
 
 const ZOOM_STEP = 1.25;
@@ -128,12 +140,21 @@ function createImageCanvas(
   },
 ) {
   // A replaced list may drop a size the first list carried; the loaded one is kept.
-  const measured = signal<{ uri: string; width: number; height: number } | null>(null);
+  const measured = signal<{ key: string; width: number; height: number } | null>(null);
+  const resolvedActions = signal<{ key: string; actions?: FileActions } | null>(null);
   const size = () => {
-    const { uri, width, height } = image();
-    if (width !== undefined && height !== undefined) return { width, height };
+    const current = image();
+    const key = galleryImageKey(current);
+    if (current.width !== undefined && current.height !== undefined)
+      return { width: current.width, height: current.height };
     const known = measured();
-    return known?.uri === uri ? { width: known.width, height: known.height } : null;
+    return known?.key === key ? { width: known.width, height: known.height } : null;
+  };
+  const actions = () => {
+    const current = image();
+    if (current.actions) return current.actions;
+    const known = resolvedActions();
+    return known?.key === galleryImageKey(current) ? known.actions : undefined;
   };
   const viewport = signal({ width: 0, height: 0 });
   const scale = createAnimatedValue(1);
@@ -183,8 +204,8 @@ function createImageCanvas(
       y.adjust(applied, 0);
     }
   };
-  const control = (target: { uri: string; kind: ImageControl }) => {
-    if (!alive || target.uri !== image().uri) return;
+  const control = (target: { key: string; kind: ImageControl }) => {
+    if (!alive || target.key !== galleryImageKey(image())) return;
     if (target.kind === 'fit' || target.kind === 'actual') {
       reset(target.kind === 'fit' ? fit() : 1);
     } else {
@@ -278,28 +299,71 @@ function createImageCanvas(
         }}
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
-          <Each of={[image()]} key={(item) => item.uri}>
+          <Each of={[image()]} key={(item) => galleryImageKey(item)}>
             {(item) => {
-              const originalUri = item().uri;
-              const isHostAsset =
-                originalUri.startsWith('asset:/tool-image/') ||
-                originalUri.startsWith('asset:/attachment-image/') ||
-                originalUri.startsWith('asset:/remote-image/');
-              const host = isHostAsset ? useHost() : null;
-              const needsResolve = host !== null && typeof host.resolveImageUri === 'function';
-              const resolved = signal<string | null>(needsResolve ? null : originalUri);
+              const initial = item();
+              const itemKey = galleryImageKey(initial);
+              const isHostAssetUri = (uri: string) =>
+                uri.startsWith('asset:/tool-image/') ||
+                uri.startsWith('asset:/attachment-image/') ||
+                uri.startsWith('asset:/remote-image/');
+              const host =
+                initial.resolve !== undefined ||
+                (initial.uri !== undefined && isHostAssetUri(initial.uri))
+                  ? useHost()
+                  : null;
+              const resolveAsset = (uri: string) =>
+                host && typeof host.resolveImageUri === 'function' && isHostAssetUri(uri)
+                  ? host.resolveImageUri(uri)
+                  : Promise.resolve(uri);
+              const directUri =
+                initial.uri !== undefined &&
+                !(host && typeof host.resolveImageUri === 'function' && isHostAssetUri(initial.uri))
+                  ? initial.uri
+                  : null;
+              const resolved = signal<string | null>(directUri);
               let itemAlive = true;
+              let disposeResolved: (() => void) | undefined;
               cleanup(() => {
                 itemAlive = false;
+                disposeResolved?.();
+                disposeResolved = undefined;
               });
-              if (needsResolve) {
+              if (directUri === null) {
+                let started = false;
                 effect(() => {
-                  void host.resolveImageUri!(originalUri)
+                  if (started) return;
+                  started = true;
+                  const task: Promise<ResolvedGalleryImage> =
+                    initial.uri !== undefined
+                      ? resolveAsset(initial.uri).then((uri) => ({ uri }))
+                      : initial.resolve
+                        ? initial.resolve().then(async (result) => {
+                            try {
+                              return {
+                                uri: await resolveAsset(result.uri),
+                                actions: result.actions,
+                                dispose: result.dispose,
+                              };
+                            } catch (reason) {
+                              result.dispose?.();
+                              throw reason;
+                            }
+                          })
+                        : Promise.reject(new Error(tr('Image unavailable')));
+                  void task
                     .then((next) => {
-                      if (itemAlive && alive && image().uri === originalUri) resolved.set(next);
+                      if (itemAlive && alive && galleryImageKey(image()) === itemKey) {
+                        disposeResolved = next.dispose;
+                        if (next.actions)
+                          resolvedActions.set({ key: itemKey, actions: next.actions });
+                        resolved.set(next.uri);
+                      } else {
+                        next.dispose?.();
+                      }
                     })
                     .catch((reason) => {
-                      if (itemAlive && alive && image().uri === originalUri) {
+                      if (itemAlive && alive && galleryImageKey(image()) === itemKey) {
                         options.failed(reason instanceof Error ? reason.message : String(reason));
                       }
                     });
@@ -312,14 +376,15 @@ function createImageCanvas(
                     role="image"
                     accessibilityLabel={item().title}
                     onLoad={({ size: dimensions }) => {
-                      if (!alive || image().uri !== originalUri) return;
+                      if (!alive || galleryImageKey(image()) !== itemKey) return;
                       const unknown = !size();
-                      measured.set({ uri: originalUri, ...dimensions });
+                      measured.set({ key: itemKey, ...dimensions });
                       if (unknown) reset(initialScale());
-                      options.loaded?.(dimensions, resolved() ?? originalUri);
+                      options.loaded?.(dimensions, resolved() ?? initial.uri);
                     }}
                     onError={(reason) => {
-                      if (alive && image().uri === originalUri) options.failed(reason.message);
+                      if (alive && galleryImageKey(image()) === itemKey)
+                        options.failed(reason.message);
                     }}
                     style={[
                       {
@@ -341,7 +406,15 @@ function createImageCanvas(
       </View>
     </View>
   );
-  return { Canvas, control, move, size, zoomPercent, resetFit: () => reset(initialScale()) };
+  return {
+    Canvas,
+    control,
+    move,
+    size,
+    actions,
+    zoomPercent,
+    resetFit: () => reset(initialScale()),
+  };
 }
 
 export function PreviewImageCanvas(props: {
@@ -360,36 +433,52 @@ export function PreviewImageCanvas(props: {
 
 /**
  * A list given as a function may be replaced while it is shown; the viewer
- * stays on the image it shows, by URI.
+ * stays on the image it shows, by gallery key (`id ?? uri`).
  */
 export function ImageViewer(props: {
   images: readonly GalleryImage[] | (() => readonly GalleryImage[]);
-  /** The URI shown first; the first image when absent. */
+  /** The gallery key (`id` or `uri`) shown first; the first image when absent. */
   start?: string;
+  canLoadMore?: (edge: 'start' | 'end') => boolean;
+  onBoundary?: (edge: 'start' | 'end') => void;
   close(): void;
 }) {
   const given = props.images;
   const images = typeof given === 'function' ? given : () => given;
-  const current = signal(props.start ?? images()[0]!.uri);
-  const index = () =>
-    Math.max(
-      0,
-      images().findIndex((item) => item.uri === current()),
-    );
-  const image = () => images()[index()]!;
+  const fallbackImage: GalleryImage = { id: '', uri: '', title: '' };
+  const initialFirst = images()[0];
+  const current = signal(props.start ?? (initialFirst ? galleryImageKey(initialFirst) : ''));
+  const index = () => {
+    const list = images();
+    const target = current();
+    const found = list.findIndex((item) => galleryImageKey(item) === target);
+    return found >= 0 ? found : 0;
+  };
+  const image = () => images()[index()] ?? fallbackImage;
   const error = createText();
   let alive = true;
   let closeButton: ViewRef | undefined;
-  const { Canvas, control, move, size, zoomPercent, resetFit } = createImageCanvas(image, {
+  effect(() => {
+    if (alive && images().length === 0) props.close();
+  });
+  const { Canvas, control, move, size, actions, zoomPercent, resetFit } = createImageCanvas(image, {
     failed: error.set,
   });
   const go = (step: -1 | 1) => {
+    if (!alive) return;
     const next = images()[index() + step];
-    if (!alive || !next) return;
+    if (!next) {
+      props.onBoundary?.(step < 0 ? 'start' : 'end');
+      return;
+    }
     error.set('');
-    current.set(next.uri);
+    current.set(galleryImageKey(next));
     if (size()) resetFit();
   };
+  const hasGalleryNav = () =>
+    images().length > 1 ||
+    Boolean(props.canLoadMore?.('start')) ||
+    Boolean(props.canLoadMore?.('end'));
   const open = signal(true);
   const dismiss = () => {
     if (platform.idiom === 'terminal') {
@@ -403,19 +492,19 @@ export function ImageViewer(props: {
   const unbind = keymap.bind(
     {
       escape: dismiss,
-      'mod+plus': () => control({ uri: image().uri, kind: 'in' }),
-      'mod+shift+plus': () => control({ uri: image().uri, kind: 'in' }),
-      plus: () => control({ uri: image().uri, kind: 'in' }),
-      'shift+plus': () => control({ uri: image().uri, kind: 'in' }),
-      'mod+minus': () => control({ uri: image().uri, kind: 'out' }),
-      minus: () => control({ uri: image().uri, kind: 'out' }),
-      'mod+0': () => control({ uri: image().uri, kind: 'fit' }),
-      '0': () => control({ uri: image().uri, kind: 'fit' }),
-      'mod+1': () => control({ uri: image().uri, kind: 'actual' }),
-      '1': () => control({ uri: image().uri, kind: 'actual' }),
+      'mod+plus': () => control({ key: galleryImageKey(image()), kind: 'in' }),
+      'mod+shift+plus': () => control({ key: galleryImageKey(image()), kind: 'in' }),
+      plus: () => control({ key: galleryImageKey(image()), kind: 'in' }),
+      'shift+plus': () => control({ key: galleryImageKey(image()), kind: 'in' }),
+      'mod+minus': () => control({ key: galleryImageKey(image()), kind: 'out' }),
+      minus: () => control({ key: galleryImageKey(image()), kind: 'out' }),
+      'mod+0': () => control({ key: galleryImageKey(image()), kind: 'fit' }),
+      '0': () => control({ key: galleryImageKey(image()), kind: 'fit' }),
+      'mod+1': () => control({ key: galleryImageKey(image()), kind: 'actual' }),
+      '1': () => control({ key: galleryImageKey(image()), kind: 'actual' }),
       // With several images the arrows page through them; dragging still pans.
-      left: () => (images().length > 1 ? go(-1) : move(KEY_PAN_STEP, 0)),
-      right: () => (images().length > 1 ? go(1) : move(-KEY_PAN_STEP, 0)),
+      left: () => (hasGalleryNav() ? go(-1) : move(KEY_PAN_STEP, 0)),
+      right: () => (hasGalleryNav() ? go(1) : move(-KEY_PAN_STEP, 0)),
       up: () => move(0, KEY_PAN_STEP),
       down: () => move(0, -KEY_PAN_STEP),
     },
@@ -507,7 +596,7 @@ export function ImageViewer(props: {
               <Text style={{ ...captionTextStyle, color: DARK.danger }}>{error()}</Text>
             </If>
           </View>
-          <Each of={fileActionItems(image().actions).reverse()} key={(item) => item.id}>
+          <Each of={fileActionItems(actions()).reverse()} key={(item) => item.id}>
             {(item) => (
               <Button
                 accessibilityLabel={item().label}
@@ -555,7 +644,12 @@ export function ImageViewer(props: {
           key={(item) => item.step}
         >
           {(item) => (
-            <If when={images()[index() + item().step] !== undefined}>
+            <If
+              when={
+                images()[index() + item().step] !== undefined ||
+                Boolean(props.canLoadMore?.(item().step < 0 ? 'start' : 'end'))
+              }
+            >
               <View
                 style={[
                   {
@@ -637,7 +731,10 @@ export function ImageViewer(props: {
                 <Button
                   accessibilityLabel={item().label()}
                   tooltip={textTooltip(() => item().label())}
-                  onPress={inputAction(control, { uri: image().uri, kind: item().kind })}
+                  onPress={inputAction(control, {
+                    key: galleryImageKey(image()),
+                    kind: item().kind,
+                  })}
                   style={{ ...darkControlStyle(), minWidth: 36, paddingHorizontal: 12 }}
                   hoverStyle={darkHoverStyle}
                   activeStyle={darkActiveStyle}

@@ -130,6 +130,12 @@ import { delayed } from './delayed';
 import { LOADING_DELAY_MS, LoadingIndicator } from './Loading';
 import { sessionIdFromLink } from './skillTokenText';
 import { ImageViewer } from './ImageViewer';
+import {
+  BodyImageGalleryProvider,
+  createBodyImageGallery,
+  extractBodyMarkdownSegmentImages,
+} from './bodyImageGallery';
+import { buildBodyImageDescriptors, type BodyImageMessageInput } from './bodyImageGalleryCore';
 import type { AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import {
@@ -172,6 +178,7 @@ import {
 } from './roomSpacesCore';
 import {
   roomDayKey,
+  roomInlineSegments,
   applyRoomWatchUpdate,
   resolveRoomTimelineInitialSurface,
   createSerialQueue,
@@ -1754,6 +1761,61 @@ export function RoomTimeline(props: {
   const atEnd = signal(peekRoomReadingPosition(props.sessionId) === null);
   const throughSignal = signal(0);
   const viewer = signal<ImagePreview | null>(null);
+  const bodyImageEntries = computed(() => {
+    const items: BodyImageMessageInput[] = [];
+    for (const message of messages()) {
+      if (message.deletedAt) continue;
+      const ownerKey = `room:${message.id}`;
+      const isHuman = message.author.kind === 'human';
+      const hasMarkdown =
+        Boolean(message.content.text) &&
+        !(isHuman && roomInlineSegments(message.content.text) !== null);
+      const markdownSegments = hasMarkdown
+        ? extractBodyMarkdownSegmentImages(message.content.text, {
+            streaming: false,
+            interactiveBlocks: true,
+          })
+        : undefined;
+      const attachments =
+        !props.guest && message.content.attachments.length > 0
+          ? message.content.attachments.map((attachment, index) => ({
+              key: index,
+              name: attachment.name,
+              mimeType: attachment.mimeType,
+              kind: attachment.kind,
+              read: {
+                sessionId: props.sessionId,
+                offset: 0,
+                source: {
+                  kind: 'room' as const,
+                  messageId: message.id,
+                  attachmentIndex: index,
+                },
+              },
+            }))
+          : undefined;
+      if (
+        (markdownSegments && markdownSegments.length > 0) ||
+        (attachments && attachments.length > 0)
+      ) {
+        items.push({
+          ownerKey,
+          sessionId: props.sessionId,
+          markdownSegments,
+          attachments,
+        });
+      }
+    }
+    return buildBodyImageDescriptors(items);
+  });
+  const bodyGallery = createBodyImageGallery({
+    host: props.host,
+    entries: bodyImageEntries,
+    canLoadOlder: () => Boolean(before()),
+    loadOlder: () => void earlier(),
+    canLoadNewer: () => Boolean(after()),
+    loadNewer: () => void newer(),
+  });
   const membersOpen = signal(false);
   const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
   const inspectorTab = signal<'members' | 'pinned' | 'connection'>('members');
@@ -2848,7 +2910,7 @@ export function RoomTimeline(props: {
     inspectorSlot?.animateLayout(inspectorLayoutTransition(next.shown));
   });
 
-  return (
+  const content = (
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
@@ -3226,6 +3288,7 @@ export function RoomTimeline(props: {
                         onDelete={deleteMessage}
                         onOpenAgent={openAgent}
                         onOpenLink={openLink}
+                        galleryOwner={`room:${message().id}`}
                         onPreviewImage={(image) => viewer.set(image)}
                         onOpenAttachment={props.openAttachment}
                         onUserScroll={() => {}}
@@ -3587,6 +3650,16 @@ export function RoomTimeline(props: {
         </DialogFooter>
       </ModalDialog>
 
+      <If when={props.visible() && bodyGallery.viewing()}>
+        <ImageViewer
+          images={bodyGallery.images}
+          start={bodyGallery.viewing()!.id}
+          canLoadMore={bodyGallery.canLoadMore}
+          onBoundary={bodyGallery.onBoundary}
+          close={bodyGallery.close}
+        />
+      </If>
+
       <If when={props.visible() && viewer()}>
         <ImageViewer
           images={[{ ...viewer()!, title: tr('Message attachments') }]}
@@ -3599,6 +3672,7 @@ export function RoomTimeline(props: {
       </If>
     </View>
   );
+  return <BodyImageGalleryProvider value={bodyGallery}>{content}</BodyImageGalleryProvider>;
 }
 
 function RoomMenuItem(props: { label: string; danger?: boolean; select(): void }) {

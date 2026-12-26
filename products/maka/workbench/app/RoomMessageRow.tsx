@@ -132,6 +132,7 @@ export function RoomMessageRow(props: {
   onOpenLink(target: string, restoreFocus: () => boolean): Promise<void>;
   onPreviewImage(image: ImagePreview): void;
   onOpenAttachment?(attachment: AttachmentFilePreview): void;
+  galleryOwner?: string;
   onUserScroll(): void;
   /** A message the Host has not posted yet: no actions, and progress in place of the time. */
   sending?: boolean;
@@ -305,6 +306,7 @@ export function RoomMessageRow(props: {
               })}
               sourceId={props.message().id}
               sessionId={props.sessionId}
+              galleryOwner={props.galleryOwner}
               openLink={props.onOpenLink}
               userScroll={props.onUserScroll}
             />
@@ -455,6 +457,7 @@ export function RoomMessageRow(props: {
           sessionId={props.sessionId}
           through={props.through()}
           roomMessageId={props.guest ? undefined : props.message().id}
+          galleryOwner={props.galleryOwner}
           attachments={props.message().content.attachments}
           preview={props.onPreviewImage}
           openAttachment={props.onOpenAttachment}

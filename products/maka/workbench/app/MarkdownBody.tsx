@@ -25,6 +25,7 @@ import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
 import { MarkdownImageView } from './MarkdownImage';
+import { createOccurrenceClaimer, markdownImageId } from './bodyImageGalleryCore';
 import { SpecView, markdownExtensions } from './SpecView';
 import { RoomInviteCard, withRoomInvitations } from './RoomInviteCard';
 import { ThemeCard } from './ThemeCard';
@@ -202,6 +203,8 @@ export function MarkdownBody(props: {
   fullColor?: boolean;
   /** The complete text, read apart from the row, shown in place of the row's own. */
   text?(): string;
+  /** Stable body-message key when this Markdown participates in the session image gallery. */
+  galleryOwner?: string;
   /** True while the owning conversation is actively fetching older pages to fill a missing prefix. */
   fillingPrefix?(): boolean;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
@@ -366,6 +369,7 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
+              const claimer = props.galleryOwner ? createOccurrenceClaimer() : null;
               let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
@@ -479,15 +483,31 @@ export function MarkdownBody(props: {
                             return target.focus();
                           });
                       }}
-                      renderImage={(image, context) => (
-                        <MarkdownImageView
-                          image={() => image}
-                          sessionId={props.sessionId}
-                          linked={context.link != null}
-                          flow={context.flow}
-                          lineHeight={context.lineHeight}
-                        />
-                      )}
+                      renderImage={(image, context) => {
+                        const linked = context.link != null;
+                        const owner = props.galleryOwner;
+                        const occurrence =
+                          !linked && owner && claimer ? claimer.claim(image.src) : undefined;
+                        return (
+                          <MarkdownImageView
+                            image={() => image}
+                            sessionId={props.sessionId}
+                            linked={linked}
+                            flow={context.flow}
+                            lineHeight={context.lineHeight}
+                            galleryId={
+                              owner && occurrence !== undefined
+                                ? markdownImageId(owner, segKey, image.src, occurrence)
+                                : undefined
+                            }
+                            onCleanup={
+                              claimer && occurrence !== undefined
+                                ? () => claimer.release(image.src, occurrence)
+                                : undefined
+                            }
+                          />
+                        );
+                      }}
                       renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
                       codeBlockActions={codeBlockActions()}
                       styles={chatMarkdownStyles({

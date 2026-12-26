@@ -23,6 +23,7 @@ import type { TextViewImage } from 'nsh/base';
 import { useHost, type Host } from './host';
 import { diskFileActions, type FileActions } from './fileActions';
 import { ImageViewer } from './ImageViewer';
+import { useBodyImageGallery } from './bodyImageGallery';
 import { createText, errorText, UiError, type UiText } from './text';
 import { tr } from './locale';
 import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
@@ -96,8 +97,12 @@ export function MarkdownImageView(props: {
   linked: boolean;
   flow: 'block' | 'inline';
   lineHeight: number;
+  galleryId?: string;
+  onCleanup?: () => void;
 }) {
   const host = useHost();
+  const gallery = props.galleryId && !props.linked ? useBodyImageGallery() : null;
+  const galleryId = gallery ? props.galleryId : undefined;
   const target = props.image().src;
   const sessionId = props.sessionId;
   const cacheKey = sessionId + IMAGE_KEY_SEP + target;
@@ -237,6 +242,8 @@ export function MarkdownImageView(props: {
   };
   cleanup(() => {
     alive = false;
+    if (gallery && galleryId) gallery.clearLoaded(galleryId);
+    props.onCleanup?.();
     void close(reading).catch(() => {});
   });
   if (!cached) read();
@@ -249,8 +256,29 @@ export function MarkdownImageView(props: {
   };
   const activate = (selected: { sessionId: string; target: string }) => {
     if (!owns() || selected.sessionId !== sessionId || selected.target !== target) return;
-    if (error()) read();
-    else if (source() && dimensions()) viewing.set(true);
+    if (error()) {
+      read();
+      return;
+    }
+    const loadedSource = source();
+    const loadedSize = dimensions();
+    if (!loadedSource || !loadedSize) return;
+    if (gallery && galleryId) {
+      gallery.reportLoaded(galleryId, {
+        uri: loadedSource.uri,
+        width: loadedSize.width,
+        height: loadedSize.height,
+        actions: loadedSource.actions,
+      });
+      const original = button;
+      gallery.open(galleryId, () => {
+        if (!owns() || !original || button !== original) return false;
+        original.focus();
+        return true;
+      });
+      return;
+    }
+    viewing.set(true);
   };
   const content = () => (
     <View style={{ gap: 4, width: width(), maxWidth: '100%' }}>
@@ -278,6 +306,14 @@ export function MarkdownImageView(props: {
                   });
                   loadState = { ...loadState, dimensions: size };
                   dimensions.set(size);
+                  if (gallery && galleryId) {
+                    gallery.reportLoaded(galleryId, {
+                      uri: captured.uri,
+                      width: size.width,
+                      height: size.height,
+                      actions: active?.actions ?? captured.actions,
+                    });
+                  }
                 }
               }}
               onError={(reason) => {
