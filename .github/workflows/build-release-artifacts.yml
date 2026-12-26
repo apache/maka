@@ -199,22 +199,28 @@ jobs:
           sudo rm -rf             /usr/share/dotnet             /usr/local/lib/android             /opt/ghc             /opt/hostedtoolcache/CodeQL             /usr/local/share/boost             /usr/local/share/powershell
           sudo apt-get clean
           avail_gb="$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')"
+          existing_swap_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          existing_swap_kb="${existing_swap_kb:-0}"
+          existing_swap_gb=$(( existing_swap_kb / 1024 / 1024 ))
           min_free_gb=14
           target_swap_gb=16
-          swap_gb=$(( avail_gb > min_free_gb ? avail_gb - min_free_gb : 0 ))
-          if (( swap_gb > target_swap_gb )); then
-            swap_gb=$target_swap_gb
-          fi
-          if (( swap_gb > 0 )); then
-            if ! sudo fallocate -l "${swap_gb}G" /swapfile; then
-              sudo dd if=/dev/zero of=/swapfile bs=1M count="$(( swap_gb * 1024 ))" status=none
+          needed_swap_gb=$(( target_swap_gb > existing_swap_gb ? target_swap_gb - existing_swap_gb : 0 ))
+          max_add_gb=$(( avail_gb > min_free_gb ? avail_gb - min_free_gb : 0 ))
+          swap_gb=$(( needed_swap_gb < max_add_gb ? needed_swap_gb : max_add_gb ))
+          swapfile="/maka-lto-swapfile"
+          if (( needed_swap_gb == 0 )); then
+            echo "Existing swap (${existing_swap_gb}G) already meets target (${target_swap_gb}G)."
+          elif (( swap_gb > 0 )); then
+            sudo rm -f "$swapfile"
+            if ! sudo fallocate -l "${swap_gb}G" "$swapfile"; then
+              sudo dd if=/dev/zero of="$swapfile" bs=1M count="$(( swap_gb * 1024 ))" status=none
             fi
-            sudo chmod 600 /swapfile
-            sudo mkswap /swapfile
-            sudo swapon /swapfile
+            sudo chmod 600 "$swapfile"
+            sudo mkswap "$swapfile"
+            sudo swapon "$swapfile"
             sudo sysctl -w vm.swappiness=20
           else
-            echo "::warning::Insufficient free disk space (${avail_gb}G) to allocate swap; continuing with RAM only."
+            echo "::warning::Insufficient free disk space (${avail_gb}G) to add swap (existing=${existing_swap_gb}G, target=${target_swap_gb}G); continuing with current memory."
           fi
           df -h /
           free -h
