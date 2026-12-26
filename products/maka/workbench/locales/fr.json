@@ -5065,5 +5065,6 @@
   "DashScope": "DashScope",
   "Volcengine Doubao": "Volcengine Doubao",
   "Volcengine speech resource ID, such as volc.bigasr.auc_turbo.": "ID de ressource vocale Volcengine, par exemple volc.bigasr.auc_turbo.",
-  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "Le modèle sélectionné n'est pas pris en charge pour la dictée par lots. Choisissez un modèle compatible."
+  "The selected model is not supported for batch dictation. Choose a batch-compatible model.": "Le modèle sélectionné n'est pas pris en charge pour la dictée par lots. Choisissez un modèle compatible.",
+  "Optional regional language code, such as zh-CN, en-US, or ja-JP.": "Code de langue régional facultatif, par exemple zh-CN, en-US ou ja-JP."
 }

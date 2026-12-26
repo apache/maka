@@ -1049,6 +1049,13 @@ fn proprietary_stt_connections_surface_model_hints_and_protocol_notes() {
             expect_volc_desc,
             "unexpected Volcengine resource ID hint for {conn_id}"
         );
+        app.press("text:Advanced").unwrap();
+        app.wait_for("text:Language").unwrap();
+        assert_eq!(
+            app.shows("Optional regional language code, such as zh-CN, en-US, or ja-JP."),
+            expect_volc_desc,
+            "unexpected Volcengine regional language hint for {conn_id}"
+        );
     }
 
     // Edit and save a custom Volcengine resource ID through Settings -> Dictation and confirm re-echo.

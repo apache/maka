@@ -97,7 +97,6 @@ mod tests {
                 "stepfun",
                 "togetherai",
                 "volcengine-speech",
-                "zhipu",
             ]
         );
         assert_eq!(
@@ -129,14 +128,6 @@ mod tests {
             Some(DictationProviderInfo {
                 protocol: AudioTranscriptionProtocol::VolcengineAsrFlash,
                 default_model: Some("volc.bigasr.auc_turbo"),
-                api_key_required: true,
-            })
-        );
-        assert_eq!(
-            dictation_provider_info("zhipu"),
-            Some(DictationProviderInfo {
-                protocol: AudioTranscriptionProtocol::OpenaiAudioTranscriptions,
-                default_model: Some("glm-asr-2512"),
                 api_key_required: true,
             })
         );
@@ -203,6 +194,7 @@ mod tests {
             "claude-subscription",
             "github-copilot",
             "openai-codex",
+            "zhipu",
         ] {
             assert_eq!(
                 dictation_provider_info(non_asr),

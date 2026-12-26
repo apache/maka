@@ -1446,6 +1446,31 @@ mod tests {
             BatchAudio::from_base64_wav(&over_deepseek, DictationProtocol::DeepseekToolsAsr),
             Err(TranscriptionError::InvalidAudio(_))
         ));
+
+        // DashScope inline Data URI stays within the 10 MB ceiling after Base64 expansion.
+        assert_eq!(
+            BatchAudio::max_wav_bytes(DictationProtocol::DashscopeAsr),
+            DASHSCOPE_MAX_WAV_BYTES
+        );
+        assert_eq!(DASHSCOPE_MAX_WAV_BYTES, 7 * 1024 * 1024);
+        let dashscope_max_b64 = BatchAudio::max_base64_len(DictationProtocol::DashscopeAsr);
+        assert!("data:audio/wav;base64,".len() + dashscope_max_b64 <= 10_000_000);
+
+        let mut full_dashscope_wav = vec![0u8; DASHSCOPE_MAX_WAV_BYTES];
+        full_dashscope_wav[0..4].copy_from_slice(b"RIFF");
+        full_dashscope_wav[8..12].copy_from_slice(b"WAVE");
+        let full_dashscope_b64 = STANDARD.encode(&full_dashscope_wav);
+        assert_eq!(full_dashscope_b64.len(), dashscope_max_b64);
+        let decoded_dashscope =
+            BatchAudio::from_base64_wav(&full_dashscope_b64, DictationProtocol::DashscopeAsr)
+                .expect("exact 7 MiB WAV must be accepted for DashScope");
+        assert_eq!(decoded_dashscope.bytes.len(), DASHSCOPE_MAX_WAV_BYTES);
+
+        let over_dashscope = "A".repeat(dashscope_max_b64 + 4);
+        assert!(matches!(
+            BatchAudio::from_base64_wav(&over_dashscope, DictationProtocol::DashscopeAsr),
+            Err(TranscriptionError::InvalidAudio(_))
+        ));
     }
 
     #[test]
@@ -2309,7 +2334,19 @@ mod tests {
             .expect("dashscope transcript");
         assert_eq!(ds_text, "你好百炼");
 
-        // Volcengine Doubao Flash: URL normalization, single key vs dual app_id:token, status headers
+        // DashScope VAD returns empty content array on silent audio
+        assert_eq!(
+            transcriber_for(DictationProtocol::DashscopeAsr)
+                .parse_response(
+                    reqwest::StatusCode::OK,
+                    &empty_headers,
+                    br#"{"output":{"choices":[{"message":{"content":[]}}]}}"#,
+                )
+                .expect("dashscope silent audio"),
+            ""
+        );
+
+        // Volcengine Doubao Flash: URL normalization, single key vs dual app_id:token, body layout, status headers
         let (vc_url, _, _) = resolve_transcription_url(
             "https://openspeech.bytedance.com/api/v3",
             DictationProtocol::VolcengineAsrFlash,
@@ -2328,8 +2365,12 @@ mod tests {
             is_loopback: false,
             audio_destination: DictationAudioDestination::RemoteEndpoint,
         };
+        let vc_hints = TranscriptionHints {
+            language: Some("zh-CN".into()),
+            prompt: hints.prompt.clone(),
+        };
         let vc_single_req = transcriber_for(DictationProtocol::VolcengineAsrFlash)
-            .build_request(wav.clone(), &vc_single_ep, &hints)
+            .build_request(wav.clone(), &vc_single_ep, &vc_hints)
             .expect("volc single request");
         assert!(
             vc_single_req
@@ -2343,6 +2384,30 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "X-Api-Resource-Id" && v == "volc.bigasr.auc_turbo")
         );
+        let PreparedBody::Json(ref vc_json) = vc_single_req.body else {
+            panic!("expected Volcengine JSON body");
+        };
+        assert_eq!(vc_json["user"]["uid"], "maka");
+        assert!(
+            vc_json["audio"]["data"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert_eq!(vc_json["audio"]["language"], "zh-CN");
+        assert!(vc_json["request"].get("language").is_none());
+        assert_eq!(vc_json["request"]["model_name"], "bigmodel");
+        assert_eq!(vc_json["request"]["enable_itn"], true);
+        assert_eq!(vc_json["request"]["enable_punc"], true);
+        let vc_context: serde_json::Value = serde_json::from_str(
+            vc_json["request"]["corpus"]["context"]
+                .as_str()
+                .expect("volc corpus context string"),
+        )
+        .expect("valid corpus context json");
+        assert_eq!(
+            vc_context["hotwords"],
+            serde_json::json!([{ "word": "Maka" }, { "word": "Antigravity" }])
+        );
         assert!(!format!("{vc_single_req:?}").contains("volc-single-secret-key"));
 
         let vc_dual_ep = ResolvedEndpoint {
@@ -2350,8 +2415,14 @@ mod tests {
             ..vc_single_ep
         };
         let vc_dual_req = transcriber_for(DictationProtocol::VolcengineAsrFlash)
-            .build_request(wav, &vc_dual_ep, &hints)
+            .build_request(wav, &vc_dual_ep, &TranscriptionHints::default())
             .expect("volc dual request");
+        let PreparedBody::Json(ref vc_dual_json) = vc_dual_req.body else {
+            panic!("expected Volcengine JSON body");
+        };
+        assert!(vc_dual_json["audio"].get("language").is_none());
+        assert!(vc_dual_json["request"].get("language").is_none());
+        assert!(vc_dual_json["request"].get("corpus").is_none());
         assert!(
             vc_dual_req
                 .headers

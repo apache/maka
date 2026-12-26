@@ -30,7 +30,8 @@ use serde_json::{Value, json};
 use std::fmt;
 
 pub const DEEPGRAM_MAX_WAV_BYTES: usize = 25 * 1024 * 1024;
-pub const DASHSCOPE_MAX_WAV_BYTES: usize = 10 * 1024 * 1024;
+// DashScope inline Data URI enforces a 10 MB ceiling after Base64 expansion (~4/3x).
+pub const DASHSCOPE_MAX_WAV_BYTES: usize = 7 * 1024 * 1024;
 pub const VOLCENGINE_MAX_WAV_BYTES: usize = 25 * 1024 * 1024;
 
 const MAX_HINT_TERMS: usize = 20;
@@ -605,6 +606,9 @@ impl SpeechTranscriber for DashscopeTranscriber {
                 return Ok(text.to_owned());
             }
             if let Some(blocks) = content.as_array() {
+                if blocks.is_empty() {
+                    return Ok(String::new());
+                }
                 let mut combined = String::new();
                 let mut found_text = false;
                 for block in blocks {
@@ -745,13 +749,17 @@ impl SpeechTranscriber for VolcengineFlashTranscriber {
         headers.push(("X-Api-Request-Id", uuid::Uuid::new_v4().to_string()));
         headers.push(("X-Api-Sequence", "-1".to_owned()));
 
+        let mut audio_obj = serde_json::Map::new();
+        audio_obj.insert("data".into(), Value::String(STANDARD.encode(&audio.bytes)));
+        // Volcengine Flash ASR expects language under audio (regional codes such as zh-CN, en-US, ja-JP).
+        if let Some(language) = non_empty_trimmed(hints.language.as_deref()) {
+            audio_obj.insert("language".into(), Value::String(language.to_owned()));
+        }
+
         let mut request_obj = serde_json::Map::new();
         request_obj.insert("model_name".into(), Value::String("bigmodel".into()));
         request_obj.insert("enable_itn".into(), Value::Bool(true));
         request_obj.insert("enable_punc".into(), Value::Bool(true));
-        if let Some(language) = non_empty_trimmed(hints.language.as_deref()) {
-            request_obj.insert("language".into(), Value::String(language.to_owned()));
-        }
         if let Some(prompt) = non_empty_trimmed(hints.prompt.as_deref()) {
             let terms = parse_hint_terms(prompt);
             if !terms.is_empty() {
@@ -766,7 +774,7 @@ impl SpeechTranscriber for VolcengineFlashTranscriber {
 
         let payload = json!({
             "user": { "uid": "maka" },
-            "audio": { "data": STANDARD.encode(&audio.bytes) },
+            "audio": Value::Object(audio_obj),
             "request": Value::Object(request_obj),
         });
 

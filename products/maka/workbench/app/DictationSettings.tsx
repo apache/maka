@@ -26,9 +26,9 @@ import {
 } from './dictationPreferences';
 import {
   blockedReasonMessageKey,
+  defaultLanguagePlaceholder,
   defaultModelPlaceholder,
   hasRelevantLoopback,
-  isBatchModelCompatible,
   isLoopbackDestination,
   isTextDraftDirty,
   nextBaselineAfterLocalDiscreteCommit,
@@ -243,13 +243,7 @@ export function DictationSettings(props: {
 
   const blockedMessage = (): string | null => {
     const current = resolved();
-    if (!current) return null;
-    if (current.model && !isBatchModelCompatible(current.protocol, current.model)) {
-      return tr(
-        'The selected model is not supported for batch dictation. Choose a batch-compatible model.',
-      );
-    }
-    if (current.ready) return null;
+    if (!current || current.ready) return null;
     const key = blockedReasonMessageKey(current.blockedReason);
     return key ? tr(key) : null;
   };
@@ -266,6 +260,13 @@ export function DictationSettings(props: {
     activeProtocol() === 'volcengine_asr_flash'
       ? tr('Volcengine speech resource ID, such as volc.bigasr.auc_turbo.')
       : undefined;
+
+  const languageDescription = () =>
+    activeProtocol() === 'volcengine_asr_flash'
+      ? tr('Optional regional language code, such as zh-CN, en-US, or ja-JP.')
+      : tr('Optional language code, such as en or zh.');
+
+  const languagePlaceholder = () => defaultLanguagePlaceholder(activeProtocol());
 
   const advancedSummary = () => {
     const parts: string[] = [];
@@ -430,8 +431,8 @@ export function DictationSettings(props: {
               <If when={advancedOpen()}>
                 <SettingsInput
                   label={tr('Language')}
-                  description={tr('Optional language code, such as en or zh.')}
-                  placeholder="en"
+                  description={languageDescription()}
+                  placeholder={languagePlaceholder()}
                   value={draft.language()}
                   change={(value) => draft.language.set(value)}
                   onSubmit={() => {
