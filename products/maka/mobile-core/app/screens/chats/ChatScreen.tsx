@@ -1485,9 +1485,13 @@ export function ChatScreen(
     !ctrl.isRoom() && appendDraftQuotes(rootId, sessionId, [messageQuote(row, text, combined)]);
   const commentMessage = (row: HistoryRow, text: string) => {
     if (!canComment()) return;
-    inputRef?.blur();
     const quote = messageQuote(row, text);
-    const existing = findDraftQuote(getDraft(rootId, sessionId).quotes, quote);
+    const existing = findDraftQuote(quotes(), quote);
+    if (!existing && quoteLimitReached()) {
+      showToast(tr('Quote limit reached ({count})', { count: quoteLimit }));
+      return;
+    }
+    inputRef?.blur();
     quoteNote.set(existing ? { kind: 'edit', quote: existing } : { kind: 'new', quote });
   };
   const quoteMessage = (...args: Parameters<typeof appendQuote>) => {
@@ -3955,7 +3959,6 @@ export function ChatScreen(
             ? (quote) => {
                 const current = quotes().find((item) => item.id === quote.id);
                 if (!current) return;
-                composerSheet.set(null);
                 quoteNote.set({ kind: 'edit', quote: current });
               }
             : undefined
@@ -5677,13 +5680,12 @@ export function ChatScreen(
                   );
                 } else if (!appendCommentedQuote(rootId, sessionId, current.quote, note)) return;
                 quoteNote.set(null);
-                composerSheet.set('quotes');
               }}
             />
           )}
         </If>
 
-        <If when={composerSheet() === 'quotes'}>
+        <If when={composerSheet() === 'quotes' && !quoteNote()}>
           <ChatSheet
             title={tr('Quote')}
             scrollId="chat-quote-sheet-scroll"

@@ -20,6 +20,7 @@
 import { signal, Text, token, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { QuoteRef } from '../../bridge';
+import { trimHostWhitespace } from '../../hostText';
 import { tr } from '../../locale';
 import { spacing, type } from '../../theme/tokens';
 import { ActionButton } from '../../ui';
@@ -55,32 +56,28 @@ export function QuoteNoteEditor(props: {
             variant="glassPrimary"
             compact
             minHeight={44}
-            disabled={props.required && !note().trim()}
+            disabled={props.required && !trimHostWhitespace(note())}
             onPress={() => props.onSave(note())}
           />
         </View>
-        <Text style={{ ...type.caption, color: token('muted-foreground') }}>
-          {props.reference.label || tr('Quote')}
-        </Text>
-        <Text
-          style={{
-            ...type.footnote,
-            color: token('foreground'),
-            numberOfLines: 4,
-            textOverflow: 'ellipsis',
-          }}
-        >
-          {props.reference.text}
-        </Text>
-        <If when={props.reference.note}>
-          <ActionButton
-            title={tr('Remove comment')}
-            variant="glassQuiet"
-            compact
-            minHeight={44}
-            onPress={() => props.onSave('')}
-          />
-        </If>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <View style={{ width: 3, borderRadius: 2, backgroundColor: token('glass-accent') }} />
+          <View style={{ flex: 1, gap: 3 }}>
+            <Text style={{ ...type.caption, color: token('muted-foreground') }}>
+              {props.reference.label || tr('Quote')}
+            </Text>
+            <Text
+              style={{
+                ...type.footnote,
+                color: token('foreground'),
+                numberOfLines: 4,
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {props.reference.text}
+            </Text>
+          </View>
+        </View>
         <Input
           testID="quote-comment-input"
           accessibilityLabel={tr('Comment')}
@@ -98,6 +95,17 @@ export function QuoteNoteEditor(props: {
             paddingVertical: 10,
           }}
         />
+        <If when={props.reference.note}>
+          <View style={{ alignSelf: 'flex-start', maxWidth: '100%' }}>
+            <ActionButton
+              title={tr('Remove comment')}
+              variant="glassDestructive"
+              compact
+              minHeight={44}
+              onPress={() => props.onSave('')}
+            />
+          </View>
+        </If>
       </View>
     </ChatSheet>
   );

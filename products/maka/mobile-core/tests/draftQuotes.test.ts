@@ -19,7 +19,12 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { consumeSentQuotes, findDraftQuote, saveQuoteComment } from '../app/state/draftQuotes.ts';
+import {
+  consumeSentQuotes,
+  findDraftQuote,
+  mergePendingQuotes,
+  saveQuoteComment,
+} from '../app/state/draftQuotes.ts';
 import { fileQuote } from '../app/draftQuotes.ts';
 
 const message = {
@@ -63,4 +68,31 @@ test('an old receipt cannot consume an edit, including when it arrives before th
   });
   assert.deepEqual(consumeSentQuotes(savedAfterReceipt, sent), savedAfterReceipt);
   assert.equal(saveQuoteComment(savedAfterReceipt, diff, 'over limit', 1), undefined);
+});
+
+test('editing a failed send recovers missing notes without replacing the draft quote', () => {
+  const failed = saveQuoteComment([], { ...message, id: 3 }, 'A', 16)!;
+  const restored = mergePendingQuotes([message], [...failed, diff])!;
+  assert.deepEqual(restored, [
+    { ...message, reference: { ...message.reference, note: 'A' } },
+    diff,
+  ]);
+  assert.deepEqual(mergePendingQuotes(restored, failed), restored);
+  assert.deepEqual(mergePendingQuotes(restored, [message]), restored);
+});
+
+test('conflicting notes reject the whole failed edit without changing either draft', () => {
+  const current = saveQuoteComment([diff], message, 'B', 16)!;
+  const pending = saveQuoteComment(saveQuoteComment([], diff, 'recover', 16)!, message, 'A', 16)!;
+  const before = structuredClone({ current, pending });
+  assert.equal(mergePendingQuotes(current, pending), undefined);
+  assert.deepEqual({ current, pending }, before);
+});
+
+test('blank comments follow the host Unicode whitespace rules on add and edit', () => {
+  const blank = saveQuoteComment([], message, '\u0085', 16)!;
+  assert.equal(blank[0].reference.note, undefined);
+  const edited = saveQuoteComment(blank, message, '\uFEFF', 16)!;
+  assert.equal(edited[0].reference.note, '\uFEFF');
+  assert.equal(saveQuoteComment(edited, message, '\u0085', 16)![0].reference.note, undefined);
 });
