@@ -210,8 +210,8 @@ export function ProjectFilesScreen(props: {
   });
   const loadDirectory = async (path: string) => {
     const request = ++directoryRequest;
-    dirEntries.set([]);
     dirLoading.set(true);
+    dirEntries.set([]);
     dirError.set(null);
     let after:
       | import('../../../../../../packages/plugin-sdk/src/generated/runtime').AgentFileCursor
@@ -245,11 +245,16 @@ export function ProjectFilesScreen(props: {
 
   void loadDiff();
 
-  effect(() => {
-    if (segment() === 1) {
-      void loadDirectory(currentDir());
-    }
-  });
+  const selectSegment = (index: number) => {
+    if (segment() === index) return;
+    if (index === 1) void loadDirectory(currentDir());
+    segment.set(index);
+  };
+
+  const openDirectory = (path: string) => {
+    void loadDirectory(path);
+    currentDir.set(path);
+  };
 
   const changesLabel = () =>
     diffFiles().length > 0 ? tr('Changes ({count})', { count: diffFiles().length }) : tr('Changes');
@@ -269,7 +274,7 @@ export function ProjectFilesScreen(props: {
     }
     hapticSelection();
     dirStack.update((s) => [...s, currentDir()]);
-    currentDir.set(entry.path);
+    openDirectory(entry.path);
   };
 
   const goUpDir = () => {
@@ -278,7 +283,7 @@ export function ProjectFilesScreen(props: {
     hapticSelection();
     const prev = stack[stack.length - 1];
     dirStack.set(stack.slice(0, -1));
-    currentDir.set(prev);
+    openDirectory(prev);
   };
 
   const copyItems = computed(() => [
@@ -437,7 +442,7 @@ export function ProjectFilesScreen(props: {
                   <View
                     role="button"
                     accessibilityLabel={changesLabel()}
-                    onPress={() => segment.set(0)}
+                    onPress={() => selectSegment(0)}
                     style={{
                       flex: 1,
                       minHeight: spacing.rowMinHeight,
@@ -454,7 +459,7 @@ export function ProjectFilesScreen(props: {
                   <View
                     role="button"
                     accessibilityLabel={tr('Files')}
-                    onPress={() => segment.set(1)}
+                    onPress={() => selectSegment(1)}
                     style={{
                       flex: 1,
                       minHeight: spacing.rowMinHeight,
@@ -476,7 +481,7 @@ export function ProjectFilesScreen(props: {
                 selectedIndex={segment()}
                 onChange={({ index }) => {
                   hapticSelection(segment(), index);
-                  segment.set(index);
+                  selectSegment(index);
                 }}
                 style={{ minHeight: spacing.rowMinHeight }}
               />
