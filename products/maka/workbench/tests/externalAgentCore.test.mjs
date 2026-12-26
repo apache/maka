@@ -19,7 +19,11 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { filterAcpCandidates, resolveConfiguredAcpCandidateId } from '../app/externalAgentCore.ts';
+import {
+  canUseAcpCandidate,
+  filterAcpCandidates,
+  resolveConfiguredAcpCandidateId,
+} from '../app/externalAgentCore.ts';
 
 test('filterAcpCandidates matches name, executable, and args case-insensitively', () => {
   const candidates = [
@@ -27,19 +31,16 @@ test('filterAcpCandidates matches name, executable, and args case-insensitively'
       name: 'Gemini CLI',
       executable: '/opt/homebrew/bin/gemini',
       args: ['--acp'],
-      configured: false,
     },
     {
       name: 'DeepSeek Harness',
       executable: '/usr/local/bin/dsh',
       args: ['--profile', 'acp'],
-      configured: false,
     },
     {
       name: 'Antigravity',
       executable: '/Users/demo/.local/bin/agy',
       args: ['acp'],
-      configured: true,
       configuredId: 'antigravity-acp',
     },
   ];
@@ -59,7 +60,7 @@ test('filterAcpCandidates matches name, executable, and args case-insensitively'
   assert.deepEqual(filterAcpCandidates(candidates, 'nonexistent'), []);
 });
 
-test('resolveConfiguredAcpCandidateId returns only live ACP runtime ids', () => {
+test('resolveConfiguredAcpCandidateId and canUseAcpCandidate fall back to Use when configuredId is stale or non-ACP', () => {
   const runtimes = [
     { id: 'codex', kind: 'native' },
     { id: 'opencode', kind: 'acp' },
@@ -74,4 +75,33 @@ test('resolveConfiguredAcpCandidateId returns only live ACP runtime ids', () => 
   assert.equal(resolveConfiguredAcpCandidateId({ configuredId: 'removed' }, runtimes), null);
   assert.equal(resolveConfiguredAcpCandidateId({ configuredId: null }, runtimes), null);
   assert.equal(resolveConfiguredAcpCandidateId({}, runtimes), null);
+
+  assert.equal(
+    canUseAcpCandidate(
+      { name: 'OpenCode', executable: '/usr/local/bin/opencode', configuredId: 'opencode' },
+      runtimes,
+    ),
+    false,
+  );
+  assert.equal(
+    canUseAcpCandidate(
+      { name: 'Removed', executable: '/usr/local/bin/removed', configuredId: 'removed' },
+      runtimes,
+    ),
+    true,
+  );
+  assert.equal(
+    canUseAcpCandidate(
+      { name: 'Codex', executable: '/usr/local/bin/codex', configuredId: 'codex' },
+      runtimes,
+    ),
+    true,
+  );
+  assert.equal(
+    canUseAcpCandidate(
+      { name: '   ', executable: '/usr/local/bin/x', configuredId: null },
+      runtimes,
+    ),
+    false,
+  );
 });

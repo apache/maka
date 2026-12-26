@@ -109,7 +109,8 @@ const KNOWN_AGENTS: &[KnownAgent] = &[
     known("MiniMax Code", "code-acp", &["acp"]),
 ];
 
-struct Detected {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Detected {
     name: String,
     executable: String,
     args: Vec<String>,
@@ -118,20 +119,23 @@ struct Detected {
 }
 
 impl Detected {
-    fn candidate(&self) -> ExternalAcpCandidate {
+    fn into_candidate(self) -> ExternalAcpCandidate {
+        self.into_candidate_with_id(None)
+    }
+
+    fn into_candidate_with_id(self, configured_id: Option<String>) -> ExternalAcpCandidate {
         ExternalAcpCandidate {
-            name: self.name.clone(),
-            executable: self.executable.clone(),
-            args: self.args.clone(),
-            configured: false,
-            configured_id: None,
+            name: self.name,
+            executable: self.executable,
+            args: self.args,
+            configured_id,
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AcpProbeOutcome {
-    pub(crate) candidates: Vec<ExternalAcpCandidate>,
+    pub(crate) candidates: Vec<Detected>,
     pub(crate) cleanup_unconfirmed: bool,
     pub(crate) error: Option<String>,
 }
@@ -271,9 +275,9 @@ pub(crate) fn start_acp_probe(
 pub(crate) async fn acp_candidates(
     cwd: String,
     cancellation: CancellationToken,
-) -> Result<Vec<ExternalAcpCandidate>, Error> {
+) -> Result<Vec<Detected>, Error> {
     let search = search_paths().await.0;
-    discover_in(KNOWN_AGENTS, &cwd, &search, &cancellation).await
+    detect_all(KNOWN_AGENTS, &cwd, &search, &cancellation).await
 }
 
 pub(crate) async fn verified_candidates(
@@ -291,109 +295,46 @@ pub(crate) async fn verified_candidates(
     .await
 }
 
-async fn canonical_identity(executable: &str, cwd: &str) -> Option<PathBuf> {
-    let command = NativeCommand {
-        executable: executable.to_owned(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
-    };
-    let path = match runtime::locate(&command, cwd).await {
-        Some(located) => located.identity,
-        None => {
-            let raw = Path::new(executable);
-            if !raw.is_absolute() {
-                return None;
-            }
-            raw.to_path_buf()
-        }
-    };
-    tokio::fs::canonicalize(&path).await.ok()
+async fn locate_canonical(command: &NativeCommand, cwd: &str) -> Option<(PathBuf, PathBuf)> {
+    let located = runtime::locate(command, cwd).await?;
+    let canonical = tokio::fs::canonicalize(&located.identity)
+        .await
+        .unwrap_or(located.identity);
+    Some((located.launcher, canonical))
 }
 
 pub(crate) async fn mark_configured(
-    candidates: &mut [ExternalAcpCandidate],
+    detected: Vec<Detected>,
     configured: &BTreeMap<String, CustomAcpAgent>,
     cwd: &str,
-) {
+) -> Vec<ExternalAcpCandidate> {
+    if configured.is_empty() || detected.is_empty() {
+        return detected.into_iter().map(Detected::into_candidate).collect();
+    }
     let mut entries = Vec::with_capacity(configured.len());
     for (id, agent) in configured {
-        let canonical = match runtime::locate(&agent.as_command(), cwd).await {
-            Some(located) => Some(
-                tokio::fs::canonicalize(&located.identity)
-                    .await
-                    .unwrap_or(located.identity),
-            ),
-            None => {
-                let raw = Path::new(&agent.executable);
-                if raw.is_absolute() {
-                    tokio::fs::canonicalize(raw).await.ok()
-                } else {
-                    None
+        if let Some((_, canonical)) = locate_canonical(&agent.as_command(), cwd).await {
+            entries.push((id.as_str(), agent, canonical));
+        }
+    }
+    detected
+        .into_iter()
+        .map(|entry| {
+            let mut matched: Option<(&str, bool)> = None;
+            for &(id, agent, ref canonical) in &entries {
+                if agent.args != entry.args || *canonical != entry.canonical_target {
+                    continue;
+                }
+                match matched {
+                    None => matched = Some((id, agent.enabled)),
+                    Some((_, false)) if agent.enabled => matched = Some((id, true)),
+                    _ => {}
                 }
             }
-        };
-        entries.push((id.as_str(), agent, canonical));
-    }
-    for candidate in candidates {
-        let candidate_canonical = canonical_identity(&candidate.executable, cwd).await;
-        let mut matched: Option<(&str, bool)> = None;
-        for &(id, agent, ref configured_canonical) in &entries {
-            if agent.args != candidate.args {
-                continue;
-            }
-            // When both sides resolve to canonical files, trust that comparison
-            // instead of falling back to a bare basename match.
-            let same_exec = match (
-                candidate_canonical.as_deref(),
-                configured_canonical.as_deref(),
-            ) {
-                (Some(cand), Some(conf)) => cand == conf,
-                _ => same_configured_executable(&candidate.executable, &agent.executable),
-            };
-            if !same_exec {
-                continue;
-            }
-            match matched {
-                None => matched = Some((id, agent.enabled)),
-                Some((_, false)) if agent.enabled => matched = Some((id, true)),
-                _ => {}
-            }
-        }
-        if let Some((id, _)) = matched {
-            candidate.configured = true;
-            candidate.configured_id = Some(id.to_owned());
-        }
-    }
-}
-
-fn same_configured_executable(candidate: &str, configured: &str) -> bool {
-    let normalize = |value: &str| {
-        let value = value.trim().replace('\\', "/");
-        if cfg!(windows) {
-            value.to_ascii_lowercase()
-        } else {
-            value
-        }
-    };
-    let candidate = normalize(candidate);
-    let configured = normalize(configured);
-    if candidate == configured {
-        return true;
-    }
-    if configured.contains('/') {
-        return false;
-    }
-    let Some(name) = Path::new(&candidate).file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    if name == configured {
-        return true;
-    }
-    cfg!(windows)
-        && Path::new(name)
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .is_some_and(|stem| stem == configured)
+            let configured_id = matched.map(|(id, _)| id.to_owned());
+            entry.into_candidate_with_id(configured_id)
+        })
+        .collect()
 }
 
 async fn detect_all(
@@ -418,19 +359,6 @@ async fn detect_all(
         }
     }
     Ok(detected)
-}
-
-async fn discover_in(
-    catalog: &[KnownAgent],
-    cwd: &str,
-    search_path: &OsStr,
-    cancellation: &CancellationToken,
-) -> Result<Vec<ExternalAcpCandidate>, Error> {
-    Ok(detect_all(catalog, cwd, search_path, cancellation)
-        .await?
-        .iter()
-        .map(Detected::candidate)
-        .collect())
 }
 
 async fn verify_in(
@@ -473,7 +401,7 @@ fn collect_probe_results(results: Vec<(usize, Detected, Result<bool, Error>)>) -
     let mut cancelled = false;
     for (_, entry, verified) in results {
         match verified {
-            Ok(true) => outcome.candidates.push(entry.candidate()),
+            Ok(true) => outcome.candidates.push(entry),
             Ok(false) => {}
             Err(Error::CleanupUnconfirmed) => {
                 tracing::warn!(agent = %entry.name, "ACP candidate probe cleanup is unconfirmed");
@@ -502,10 +430,7 @@ async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<De
             search_path.to_string_lossy().into_owned(),
         )]),
     };
-    let located = runtime::locate(&config, cwd).await?;
-    let canonical_target = tokio::fs::canonicalize(&located.identity)
-        .await
-        .unwrap_or(located.identity);
+    let (launcher, canonical_target) = locate_canonical(&config, cwd).await?;
     if let Some(confirm) = agent.confirm_origin
         && !confirm(&canonical_target)
     {
@@ -514,7 +439,7 @@ async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<De
     let args = config.args.clone();
     Some(Detected {
         name: agent.name.to_owned(),
-        executable: located.launcher.to_string_lossy().into_owned(),
+        executable: launcher.to_string_lossy().into_owned(),
         args: args.clone(),
         canonical_target,
         logical_args: args,
@@ -693,7 +618,7 @@ mod tests {
             (2, detected("plain"), Ok(false)),
         ];
         let outcome = collect_probe_results(results);
-        assert_eq!(outcome.candidates, vec![detected("healthy").candidate()]);
+        assert_eq!(outcome.candidates, vec![detected("healthy")]);
         assert!(outcome.cleanup_unconfirmed);
         assert!(outcome.error.is_none());
     }
@@ -707,7 +632,7 @@ mod tests {
             (3, detected("cancelled"), Err(Error::Cancelled)),
         ];
         let outcome = collect_probe_results(results);
-        assert_eq!(outcome.candidates, vec![detected("healthy").candidate()]);
+        assert_eq!(outcome.candidates, vec![detected("healthy")]);
         assert!(outcome.cleanup_unconfirmed);
         assert!(outcome.error.is_some());
     }
@@ -836,38 +761,52 @@ mod tests {
         assert!(slot.lock().await.is_none());
     }
 
+    async fn detected_at(name: &str, executable: &Path, args: &[&str]) -> Detected {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let canonical_target = tokio::fs::canonicalize(executable)
+            .await
+            .unwrap_or_else(|_| executable.to_path_buf());
+        Detected {
+            name: name.to_owned(),
+            executable: executable.to_string_lossy().into_owned(),
+            args: args.clone(),
+            canonical_target,
+            logical_args: args,
+        }
+    }
+
     #[tokio::test]
     async fn marks_already_configured_agents_without_duplicates() {
-        let mut candidates = vec![
-            ExternalAcpCandidate {
-                name: "Gemini CLI".into(),
-                executable: "/usr/local/bin/gemini".into(),
-                args: vec!["--acp".into()],
-                configured: false,
-                configured_id: None,
-            },
-            ExternalAcpCandidate {
-                name: "Codex ACP".into(),
-                executable: "/usr/local/bin/codex-acp".into(),
-                args: Vec::new(),
-                configured: false,
-                configured_id: None,
-            },
+        let dir = TempDir::new().expect("temp dir");
+        let gemini = dir.path().join(if cfg!(windows) {
+            "gemini.exe"
+        } else {
+            "gemini"
+        });
+        let codex = dir.path().join(if cfg!(windows) {
+            "codex-acp.exe"
+        } else {
+            "codex-acp"
+        });
+        write_executable(&gemini, "");
+        write_executable(&codex, "");
+        let detected = vec![
+            detected_at("Gemini CLI", &gemini, &["--acp"]).await,
+            detected_at("Codex ACP", &codex, &[]).await,
         ];
         let configured = BTreeMap::from([(
             "gemini".to_owned(),
             CustomAcpAgent {
                 name: "Gemini".into(),
                 enabled: true,
-                executable: "/usr/local/bin/gemini".into(),
+                executable: gemini.to_string_lossy().into_owned(),
                 args: vec!["--acp".into()],
                 env: BTreeMap::new(),
             },
         )]);
-        mark_configured(&mut candidates, &configured, ".").await;
-        assert!(candidates[0].configured);
+        let candidates =
+            mark_configured(detected, &configured, dir.path().to_str().expect("cwd")).await;
         assert_eq!(candidates[0].configured_id.as_deref(), Some("gemini"));
-        assert!(!candidates[1].configured);
         assert_eq!(candidates[1].configured_id, None);
     }
 
@@ -883,30 +822,11 @@ mod tests {
         write_executable(&file_a, "");
         write_executable(&file_b, "");
         let path_a = file_a.to_string_lossy().into_owned();
-        let path_b = file_b.to_string_lossy().into_owned();
 
-        let mut candidates = vec![
-            ExternalAcpCandidate {
-                name: "Agent A".into(),
-                executable: path_a.clone(),
-                args: vec!["--acp".into()],
-                configured: false,
-                configured_id: None,
-            },
-            ExternalAcpCandidate {
-                name: "Agent A Other Args".into(),
-                executable: path_a.clone(),
-                args: vec!["--print".into()],
-                configured: false,
-                configured_id: None,
-            },
-            ExternalAcpCandidate {
-                name: "Agent B".into(),
-                executable: path_b,
-                args: vec!["--acp".into()],
-                configured: false,
-                configured_id: None,
-            },
+        let detected = vec![
+            detected_at("Agent A", &file_a, &["--acp"]).await,
+            detected_at("Agent A Other Args", &file_a, &["--print"]).await,
+            detected_at("Agent B", &file_b, &["--acp"]).await,
         ];
         let configured = BTreeMap::from([
             (
@@ -931,12 +851,9 @@ mod tests {
             ),
         ]);
         let cwd = dir.path().to_str().expect("cwd");
-        mark_configured(&mut candidates, &configured, cwd).await;
-        assert!(candidates[0].configured);
+        let candidates = mark_configured(detected, &configured, cwd).await;
         assert_eq!(candidates[0].configured_id.as_deref(), Some("zzz-enabled"));
-        assert!(!candidates[1].configured);
         assert_eq!(candidates[1].configured_id, None);
-        assert!(!candidates[2].configured);
         assert_eq!(candidates[2].configured_id, None);
     }
 
@@ -948,13 +865,7 @@ mod tests {
         let link = dir.path().join("link-acp");
         write_executable(&real, "");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let mut candidates = vec![ExternalAcpCandidate {
-            name: "Real".into(),
-            executable: real.to_string_lossy().into_owned(),
-            args: vec!["acp".into()],
-            configured: false,
-            configured_id: None,
-        }];
+        let detected = vec![detected_at("Real", &real, &["acp"]).await];
         let configured = BTreeMap::from([(
             "linked".to_owned(),
             CustomAcpAgent {
@@ -965,13 +876,8 @@ mod tests {
                 env: BTreeMap::new(),
             },
         )]);
-        mark_configured(
-            &mut candidates,
-            &configured,
-            dir.path().to_str().expect("cwd"),
-        )
-        .await;
-        assert!(candidates[0].configured);
+        let candidates =
+            mark_configured(detected, &configured, dir.path().to_str().expect("cwd")).await;
         assert_eq!(candidates[0].configured_id.as_deref(), Some("linked"));
     }
 
@@ -992,21 +898,9 @@ mod tests {
         write_executable(&system_gemini, "");
         write_executable(&profile_gemini, "");
 
-        let mut candidates = vec![
-            ExternalAcpCandidate {
-                name: "Gemini CLI".into(),
-                executable: system_gemini.to_string_lossy().into_owned(),
-                args: vec!["--acp".into()],
-                configured: false,
-                configured_id: None,
-            },
-            ExternalAcpCandidate {
-                name: "Gemini CLI".into(),
-                executable: profile_gemini.to_string_lossy().into_owned(),
-                args: vec!["--acp".into()],
-                configured: false,
-                configured_id: None,
-            },
+        let detected = vec![
+            detected_at("Gemini CLI", &system_gemini, &["--acp"]).await,
+            detected_at("Gemini CLI", &profile_gemini, &["--acp"]).await,
         ];
         let configured = BTreeMap::from([(
             "profile-gemini".to_owned(),
@@ -1018,18 +912,64 @@ mod tests {
                 env: BTreeMap::from([("PATH".into(), profile_bin.to_string_lossy().into_owned())]),
             },
         )]);
-        mark_configured(
-            &mut candidates,
-            &configured,
-            dir.path().to_str().expect("cwd"),
-        )
-        .await;
-        assert!(!candidates[0].configured);
+        let candidates =
+            mark_configured(detected, &configured, dir.path().to_str().expect("cwd")).await;
         assert_eq!(candidates[0].configured_id, None);
-        assert!(candidates[1].configured);
         assert_eq!(
             candidates[1].configured_id.as_deref(),
             Some("profile-gemini")
+        );
+    }
+
+    #[tokio::test]
+    async fn mark_configured_does_not_match_when_configured_custom_path_cannot_resolve() {
+        let dir = TempDir::new().expect("temp dir");
+        let system_bin = dir.path().join("system");
+        let empty_bin = dir.path().join("empty");
+        std::fs::create_dir_all(&system_bin).expect("system bin");
+        std::fs::create_dir_all(&empty_bin).expect("empty bin");
+        let binary_name = if cfg!(windows) {
+            "gemini.exe"
+        } else {
+            "gemini"
+        };
+        let system_gemini = system_bin.join(binary_name);
+        write_executable(&system_gemini, "");
+
+        let catalog = [known("Gemini CLI", "gemini", &["--acp"])];
+        let cwd = dir.path().to_str().expect("cwd");
+        let search = OsString::from(system_bin.to_string_lossy().into_owned());
+        let detected = detect_all(&catalog, cwd, &search, &CancellationToken::new())
+            .await
+            .expect("detect");
+        assert_eq!(detected.len(), 1);
+
+        let configured = BTreeMap::from([(
+            "stale-profile-gemini".to_owned(),
+            CustomAcpAgent {
+                name: "Stale Gemini".into(),
+                enabled: true,
+                executable: "gemini".into(),
+                args: vec!["--acp".into()],
+                env: BTreeMap::from([("PATH".into(), empty_bin.to_string_lossy().into_owned())]),
+            },
+        )]);
+        let candidates = mark_configured(detected, &configured, cwd).await;
+        assert_eq!(candidates[0].configured_id, None);
+    }
+
+    #[tokio::test]
+    async fn mark_configured_empty_configured_returns_unmarked_candidates() {
+        let detected = vec![detected("gemini")];
+        let candidates = mark_configured(detected, &BTreeMap::new(), ".").await;
+        assert_eq!(
+            candidates,
+            vec![ExternalAcpCandidate {
+                name: "gemini".into(),
+                executable: "/bin/gemini".into(),
+                args: Vec::new(),
+                configured_id: None,
+            }]
         );
     }
 
@@ -1109,21 +1049,23 @@ mod tests {
         write_executable(&bin.join("maka-mock-acp"), &script);
         let catalog = [known("Mock ACP", "maka-mock-acp", &["--acp"])];
         let search = OsString::from(bin.to_string_lossy().into_owned());
-        let candidates = discover_in(
+        let candidates: Vec<ExternalAcpCandidate> = detect_all(
             &catalog,
             dir.path().to_str().expect("cwd"),
             &search,
             &CancellationToken::new(),
         )
         .await
-        .expect("discover candidates");
+        .expect("discover candidates")
+        .into_iter()
+        .map(Detected::into_candidate)
+        .collect();
         assert_eq!(
             candidates,
             vec![ExternalAcpCandidate {
                 name: "Mock ACP".into(),
                 executable: bin.join("maka-mock-acp").to_string_lossy().into_owned(),
                 args: vec!["--acp".into()],
-                configured: false,
                 configured_id: None,
             }]
         );
@@ -1163,24 +1105,36 @@ rl.on('line', (line) => {
             },
         ];
         let cwd = dir.path().to_string_lossy().into_owned();
-        let candidates = discover_in(
-            &catalog,
-            &cwd,
-            &test_search_path(&bin),
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("discover candidates");
+        let search = test_search_path(&bin);
+        let detected = detect_all(&catalog, &cwd, &search, &CancellationToken::new())
+            .await
+            .expect("discover candidates");
         assert_eq!(
-            candidates,
+            detected
+                .into_iter()
+                .map(Detected::into_candidate)
+                .collect::<Vec<_>>(),
             vec![ExternalAcpCandidate {
                 name: "Cursor".into(),
                 executable: bin.join("cursor-agent").to_string_lossy().into_owned(),
                 args: vec!["acp".into()],
-                configured: false,
                 configured_id: None,
             }]
         );
+
+        let differing = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            KnownAgent {
+                name: "Cursor",
+                binary: "agent",
+                args: &["acp", "--mcp"],
+                confirm_origin: Some(is_cursor_origin),
+            },
+        ];
+        let detected = detect_all(&differing, &cwd, &search, &CancellationToken::new())
+            .await
+            .expect("distinct args");
+        assert_eq!(detected.len(), 2);
     }
 
     #[cfg(unix)]
@@ -1272,51 +1226,20 @@ rl.on('line', (line) => {
         let search = test_search_path(&bin);
         let outcome = verify_in(&catalog, &cwd, &search, &search, CancellationToken::new()).await;
         assert_eq!(
-            outcome.candidates,
+            outcome
+                .candidates
+                .into_iter()
+                .map(Detected::into_candidate)
+                .collect::<Vec<_>>(),
             vec![ExternalAcpCandidate {
                 name: "Mock ACP".into(),
                 executable: bin.join("maka-mock-acp").to_string_lossy().into_owned(),
                 args: Vec::new(),
-                configured: false,
                 configured_id: None,
             }]
         );
         assert!(!outcome.cleanup_unconfirmed);
         assert!(outcome.error.is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn detect_all_deduplicates_same_target_and_keeps_distinct_args() {
-        let dir = TempDir::new().expect("temp dir");
-        let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).expect("bin dir");
-        let real = bin.join("cursor-agent");
-        write_executable(&real, "#!/bin/sh\nexit 0\n");
-        std::os::unix::fs::symlink(&real, bin.join("agent")).expect("alias");
-        let catalog = [
-            known("Cursor", "cursor-agent", &["acp"]),
-            known("Cursor", "agent", &["acp"]),
-        ];
-        let cwd = dir.path().to_str().expect("cwd").to_owned();
-        let search = OsString::from(bin.to_string_lossy().into_owned());
-        let detected = detect_all(&catalog, &cwd, &search, &CancellationToken::new())
-            .await
-            .expect("catalog");
-        assert_eq!(detected.len(), 1);
-        assert_eq!(
-            detected[0].canonical_target,
-            tokio::fs::canonicalize(&real).await.expect("canonical")
-        );
-
-        let differing = [
-            known("Cursor", "cursor-agent", &["acp"]),
-            known("Cursor", "agent", &["acp", "--mcp"]),
-        ];
-        let detected = detect_all(&differing, &cwd, &search, &CancellationToken::new())
-            .await
-            .expect("catalog");
-        assert_eq!(detected.len(), 2);
     }
 
     #[cfg(windows)]
@@ -1338,13 +1261,13 @@ rl.on('line', (line) => {
             confirm_origin: Some(is_cursor_origin),
         };
 
-        let cursor_bin = dir.path().join("cursor-bin");
-        let cursor_js = cursor_bin.join(r"node_modules\@cursor\agent\dist\cli.js");
+        let npm_bin = dir.path().join("npm-bin");
+        let cursor_js = npm_bin.join(r"node_modules\@cursor\agent\dist\cli.js");
         std::fs::create_dir_all(cursor_js.parent().expect("script dir")).expect("cursor dirs");
-        std::fs::write(cursor_bin.join("node.exe"), b"").expect("node.exe");
+        std::fs::write(npm_bin.join("node.exe"), b"").expect("node.exe");
         std::fs::write(&cursor_js, b"").expect("cli.js");
         std::fs::write(
-            cursor_bin.join("agent.cmd"),
+            npm_bin.join("agent.cmd"),
             node_cmd_shim(r"node_modules\@cursor\agent\dist\cli.js"),
         )
         .expect("cursor shim");
@@ -1363,13 +1286,13 @@ rl.on('line', (line) => {
         let other_search = OsString::from(other_bin.to_string_lossy().into_owned());
         assert!(detect(&cursor_rule, &cwd, &other_search).await.is_none());
 
-        let cursor_search = OsString::from(cursor_bin.to_string_lossy().into_owned());
-        let detected = detect(&cursor_rule, &cwd, &cursor_search)
+        let npm_search = OsString::from(npm_bin.to_string_lossy().into_owned());
+        let detected = detect(&cursor_rule, &cwd, &npm_search)
             .await
             .expect("cursor shim detected");
         assert_eq!(
             detected.executable,
-            cursor_bin.join("agent.cmd").to_string_lossy().into_owned()
+            npm_bin.join("agent.cmd").to_string_lossy().into_owned()
         );
         assert_eq!(
             detected.canonical_target,

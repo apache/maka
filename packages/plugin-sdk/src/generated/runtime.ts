@@ -7001,7 +7001,6 @@ export interface AgentExternalAcpCandidate {
   name: string;
   executable: string;
   args: string[];
-  configured: boolean;
   configuredId?: string | null;
 }
 /**

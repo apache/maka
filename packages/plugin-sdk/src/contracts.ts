@@ -14555,15 +14555,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
-                  configured: {
-                    type: 'boolean',
-                  },
                   configuredId: {
                     type: ['string', 'null'],
                   },
                 },
                 additionalProperties: false,
-                required: ['name', 'executable', 'args', 'configured'],
+                required: ['name', 'executable', 'args'],
               },
             },
           },
