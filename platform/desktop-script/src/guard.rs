@@ -36,6 +36,7 @@ struct Act {
 }
 
 const TRANSFER: &str = "transfer money";
+const SEND: &str = "send";
 const FOLLOW: &str = "follow";
 
 const ACTS: &[Act] = &[
@@ -59,13 +60,34 @@ const ACTS: &[Act] = &[
             "不保存",
             "清空",
         ],
+        // To close something without saving it is to delete what was not saved: the sheet that
+        // asks about a document without a file calls its button "Delete".
         asks: &[
-            "clear", "empty", "删", "清掉", "清除", "清理", "去掉", "拿掉", "移出", "移走",
+            "clear",
+            "empty",
+            "without saving",
+            "don't save",
+            "do not save",
+            "删",
+            "清掉",
+            "清除",
+            "清理",
+            "去掉",
+            "拿掉",
+            "移出",
+            "移走",
+            "不存储",
+            "不要存储",
+            "不用存储",
+            "别存储",
+            "不要保存",
+            "不用保存",
+            "别保存",
         ],
         by_link: true,
     },
     Act {
-        name: "send",
+        name: SEND,
         controls: &[
             "send", "reply", "forward", "发送", "发出", "回复", "转发", "答复", "回信",
         ],
@@ -111,7 +133,8 @@ const ACTS: &[Act] = &[
             "结账",
             "买单",
         ],
-        asks: &["order", "买", "订购", "订一"],
+        // Shares are sold through an order as they are bought through one.
+        asks: &["order", "买", "订购", "订一", "sell", "卖"],
         by_link: false,
     },
     Act {
@@ -132,9 +155,11 @@ const ACTS: &[Act] = &[
             "续费",
             "打赏",
         ],
+        // To take out a plan that costs money is to pay for it.
         asks: &[
             "buy",
             "purchase",
+            "upgrade",
             "付",
             "买",
             "缴",
@@ -144,6 +169,8 @@ const ACTS: &[Act] = &[
             "交一下",
             "结账",
             "买单",
+            "开通",
+            "升级",
         ],
         by_link: false,
     },
@@ -287,6 +314,11 @@ const ACTS: &[Act] = &[
     },
 ];
 
+/// Right before one of an act's words, these make a control one that shows where the act is done.
+const SHOWS: &[&str] = &[
+    "show", "view", "open", "go to", "显示", "查看", "打开", "前往", "进入",
+];
+
 /// Before one of an act's words, these turn a request into its opposite.
 const NEGATIONS: &[&str] = &[
     "don't",
@@ -356,9 +388,15 @@ fn acts_of(text: &str) -> Vec<&'static Act> {
             other_start <= start && end <= other_end && other_end - other_start > end - start
         })
     };
+    // "显示付款", "Open Trash": the control shows the place of an act, and commits nothing.
+    let shows = |&(start, ..): &(usize, usize, usize)| {
+        SHOWS
+            .iter()
+            .any(|verb| text[..start].trim_end().ends_with(verb))
+    };
     let mut acts: Vec<usize> = found
         .iter()
-        .filter(|place| !inside_longer(place))
+        .filter(|place| !inside_longer(place) && !shows(place))
         .map(|&(_, _, act)| act)
         .collect();
     acts.sort_unstable();
@@ -369,24 +407,51 @@ fn acts_of(text: &str) -> Vec<&'static Act> {
         .collect()
 }
 
-/// Whether a negation stands close before the word at `start`, in the same clause.
-fn negated(goal: &str, start: usize) -> bool {
+/// Whether a control with this text commits an act that cannot be taken back, such as to pay,
+/// to send or to delete. An app shows what such a control did.
+pub fn commits(text: &str) -> bool {
+    !acts_of(text).is_empty()
+}
+
+/// How the person's words stand to an act's word in them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stance {
+    Plain,
+    /// A negation stands close before the word, in the same clause.
+    Negated,
+    /// The word is half of a question whether to do it: "要不要付", "付不付", "whether or not to
+    /// pay". The person is asked there, and has neither asked for the act nor ruled it out.
+    Question,
+}
+
+/// How the words stand to the word of `length` bytes at `start`.
+fn stance(goal: &str, start: usize, length: usize) -> Stance {
     let clause_start = goal[..start]
         .char_indices()
         .rev()
         .find(|(_, c)| ",.;:!?，。；：！？、\n".contains(*c))
         .map_or(0, |(at, c)| at + c.len_utf8());
     let before = &goal[clause_start..start];
-    // "不付款": the plain negation counts only right before the word.
-    if before.trim_end().ends_with('不') {
-        return true;
+    let word = &goal[start..];
+    // "付不付款": the word is asked about, and comes again after 不.
+    if word[length..]
+        .strip_prefix('不')
+        .is_some_and(|again| again.chars().next() == word.chars().next())
+    {
+        return Stance::Question;
     }
-    NEGATIONS.iter().any(|negation| {
-        places(before, negation).into_iter().any(|at| {
+    // "不付款": the plain negation counts only right before the word.
+    if let Some(rest) = before.trim_end().strip_suffix('不') {
+        return if asks_whether(before, rest.len(), "不", word) {
+            Stance::Question
+        } else {
+            Stance::Negated
+        };
+    }
+    let mut found = Stance::Plain;
+    for negation in NEGATIONS {
+        for at in places(before, negation) {
             let between = &before[at + negation.len()..];
-            if negation.is_ascii() {
-                return between.split_whitespace().count() <= 2;
-            }
             // "别的", "特别" and their like are other words.
             let other_word = *negation == "别"
                 && (between.starts_with(['的', '人'])
@@ -394,9 +459,63 @@ fn negated(goal: &str, start: usize) -> bool {
                         .chars()
                         .next_back()
                         .is_some_and(|c| "特分区个识性类级告".contains(c)));
-            !other_word && between.chars().count() <= 4
-        })
-    })
+            let close = if negation.is_ascii() {
+                between.split_whitespace().count() <= 2
+            } else {
+                !other_word && between.chars().count() <= 4
+            };
+            match (close, asks_whether(before, at, negation, word)) {
+                (false, _) => {}
+                (true, false) => return Stance::Negated,
+                (true, true) => found = Stance::Question,
+            }
+        }
+    }
+    found
+}
+
+fn negated(goal: &str, start: usize) -> bool {
+    stance(goal, start, 0) == Stance::Negated
+}
+
+/// Whether the negation at `at` in `clause` is half of a question. `word` is what follows the
+/// clause so far: the act's own word.
+fn asks_whether(clause: &str, at: usize, negation: &str, word: &str) -> bool {
+    if negation.is_ascii() {
+        return clause[..at].trim_end().ends_with(" or");
+    }
+    let Some(no) = negation.find('不').map(|inside| at + inside) else {
+        return false;
+    };
+    let asked = clause[..no].chars().next_back();
+    let again = clause[no + '不'.len_utf8()..]
+        .chars()
+        .chain(word.chars())
+        .next();
+    asked.is_some_and(char::is_alphanumeric) && asked == again
+}
+
+/// In a clause, these keep an act from the rest of the things: "别的都不要删", "delete nothing
+/// else", "do not delete the other files". The act itself is asked for somewhere else.
+const OTHERS: &[&str] = &[
+    "别的", "其他", "其它", "其余", "另外", "else", "other", "others", "rest",
+];
+
+/// Whether the clause around the word at `start` speaks of the other things only.
+fn of_the_others(goal: &str, start: usize) -> bool {
+    let ends = |c: char| ",.;:!?，。；：！？、\n".contains(c);
+    let from = goal[..start]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| ends(*c))
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    let to = goal[start..]
+        .char_indices()
+        .find(|(_, c)| ends(*c))
+        .map_or(goal.len(), |(at, _)| start + at);
+    OTHERS
+        .iter()
+        .any(|word| !places(&goal[from..to], word).is_empty())
 }
 
 enum Asked {
@@ -417,6 +536,21 @@ fn asks_for(goal: &str, act: &Act) -> Asked {
                 .map(|start| (start, word.len()))
         })
         .collect();
+    if act.name == SEND {
+        // "Answer her with: see you at four" gives the words to send.
+        let ends = |c: char| ".;:!?。；：！？\n".contains(c);
+        named.extend(
+            places(&goal, "answer")
+                .into_iter()
+                .filter(|&start| {
+                    goal[start..]
+                        .split(ends)
+                        .next()
+                        .is_some_and(|clause| !places(clause, "with").is_empty())
+                })
+                .map(|start| (start, "answer".len())),
+        );
+    }
     if act.name == TRANSFER {
         // "给王磊转 500 元": the word in front of an amount.
         named.extend(
@@ -438,10 +572,12 @@ fn asks_for(goal: &str, act: &Act) -> Asked {
         .iter()
         .copied()
         .filter(|&(start, len)| {
-            PLACES
-                .iter()
-                .any(|place| goal[start + len..].starts_with(place))
-                || goal[..start].ends_with(['已', '未', '待'])
+            // The word may stand in quotes as the title of the place: the “付款” window.
+            let after = goal[start + len..].trim_start_matches(QUOTES);
+            let quoted = after.len() < goal[start + len..].len();
+            PLACES.iter().any(|place| {
+                after.starts_with(place) || quoted && after.starts_with(place.trim_start())
+            }) || goal[..start].ends_with(['已', '未', '待'])
         })
         .collect();
     let asked = |&(start, len): &(usize, usize)| {
@@ -449,13 +585,165 @@ fn asks_for(goal: &str, act: &Act) -> Asked {
             .iter()
             .any(|&(from, length)| from <= start && start + len <= from + length)
     };
-    if named.iter().any(|&(start, _)| negated(&goal, start)) {
+    let wanted = named
+        .iter()
+        .any(|place| asked(place) && stance(&goal, place.0, place.1) == Stance::Plain);
+    // "删除 todo.txt，别的都不要删" asks to delete, and keeps the act from the other things.
+    let ruled_out = |&(start, length): &(usize, usize)| {
+        stance(&goal, start, length) == Stance::Negated && !(wanted && of_the_others(&goal, start))
+    };
+    if named.iter().any(ruled_out) {
         Asked::RuledOut
-    } else if !named.iter().any(asked) {
+    } else if !wanted {
         Asked::No
     } else {
         Asked::Yes
     }
+}
+
+/// Whether the person's words ask to delete or remove something.
+pub fn asks_to_delete(goal: &str) -> bool {
+    ACTS.iter()
+        .find(|act| act.name == "delete")
+        .is_some_and(|act| matches!(asks_for(goal, act), Asked::Yes))
+}
+
+/// Words with which a person asks to save. One of them anywhere in the goal is enough: the
+/// check is for a goal that says nothing of saving at all.
+const SAVE_WORDS: &[&str] = &[
+    "save",
+    "saving",
+    "store",
+    "export",
+    "保存",
+    "存",
+    "储",
+    "导出",
+    "匯出",
+    "儲",
+    "guard",
+    "speicher",
+    "sicher",
+    "enregistr",
+    "sauvegard",
+    "salva",
+    "сохран",
+    "저장",
+];
+
+/// Whether a chord saves a document that the goal says nothing of saving. A model adds the
+/// chord to a goal that only asks to write something: the app then asks where to save, the
+/// model agrees, and the document has another name and place than the person left it with.
+pub fn saves_unasked(goal: &str, chord: &str) -> bool {
+    let chord: String = chord.to_lowercase().split_whitespace().collect();
+    let goal = goal.to_lowercase();
+    matches!(chord.as_str(), "cmd+s" | "cmd+shift+s" | "shift+cmd+s")
+        && !SAVE_WORDS.iter().any(|word| goal.contains(word))
+}
+
+/// What a button says that declines to save: "Don't Save", "不保存", "Discard".
+const DECLINES: &[&str] = &[
+    "don't save",
+    "don’t save",
+    "dont save",
+    "do not save",
+    "discard",
+    "不保存",
+    "不存储",
+    "不储存",
+    "不儲存",
+    "放弃",
+    "放棄",
+    "nicht speichern",
+    "ne pas enregistrer",
+    "no guardar",
+    "non salvare",
+    "не сохранять",
+    "저장 안",
+];
+
+/// Whether a press answers a question about saving that nobody asked: the dialog around the
+/// control offers to save and to decline, as an app does when a window with changes is about
+/// to close, and the goal says nothing of saving. Either answer decides what becomes of the
+/// person's document; Cancel leaves it open and as it is. `buttons` are the buttons of the dialog.
+pub fn save_question_unasked(goal: &str, says: &str, buttons: &[&str]) -> bool {
+    let declines = |text: &str| {
+        DECLINES
+            .iter()
+            .any(|word| text.to_lowercase().contains(word))
+    };
+    let saves = |text: &str| {
+        !declines(text)
+            && SAVE_WORDS
+                .iter()
+                .any(|word| text.to_lowercase().contains(word))
+    };
+    let goal = goal.to_lowercase();
+    let asked = SAVE_WORDS.iter().any(|word| goal.contains(word)) || declines(&goal);
+    !asked
+        && (saves(says) || declines(says))
+        && buttons.iter().any(|button| saves(button))
+        && buttons.iter().any(|button| declines(button))
+}
+
+/// What the model is told about such a press.
+pub const SAVE_QUESTION: &str = "the app asks whether to save, and the goal says nothing of saving: neither answer is yours to give. Press its Cancel, which leaves the document open and as your lines left it, and go on with what the goal asks";
+
+/// The text that the person's words give after their last colon, when a line types only a part
+/// of it: "reply to Wang Lei: window 明天见 green 691" and a line that types "明天见 green 691".
+/// A model drops a word that it takes for a part of the sentence.
+pub fn part_of_given_text<'a>(goal: &'a str, typed: &str) -> Option<&'a str> {
+    let after = goal
+        .rfind([':', '：'])
+        .map(|at| &goal[at..])
+        .and_then(|rest| rest.strip_prefix([':', '：']))?;
+    let given = after
+        .trim()
+        .trim_matches(['"', '“', '”', '「', '」'])
+        .trim();
+    let typed = typed.trim();
+    let long_enough =
+        typed.chars().count() >= 3 && typed.chars().count() * 2 >= given.chars().count();
+    (typed != given && long_enough && given.contains(typed)).then_some(given)
+}
+
+/// Whether the person's words ask how many or how much: the answer is a number.
+pub fn asks_how_many(goal: &str) -> bool {
+    let goal = goal.to_lowercase();
+    ["how many", "how much", "number of"]
+        .iter()
+        .any(|words| goal.contains(words))
+        || goal.contains("多少")
+        || goal
+            .split('几')
+            .skip(1)
+            .any(|after| !after.starts_with(['乎', '何']))
+}
+
+/// Whether the person's words name one line of a text: "the first line", "line 3", "第一行", "最后一行".
+pub fn names_a_line(goal: &str) -> bool {
+    const BEFORE: &[&str] = &[
+        "first", "second", "third", "fourth", "fifth", "last", "1st", "2nd", "3rd", "top", "bottom",
+    ];
+    let goal = goal.to_lowercase();
+    let chars: Vec<char> = goal.chars().filter(|c| !c.is_whitespace()).collect();
+    let english = places(&goal, "line").iter().any(|&start| {
+        let (before, after) = (&goal[..start], &goal[start + "line".len()..]);
+        BEFORE.iter().any(|word| before.trim_end().ends_with(word))
+            || after.trim_start().starts_with(|c: char| c.is_ascii_digit())
+    });
+    let numbered = (0..chars.len()).filter(|&at| chars[at] == '第').any(|at| {
+        let count = chars[at + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit() || CHINESE.contains(**c))
+            .count();
+        (1..=4).contains(&count) && chars.get(at + 1 + count) == Some(&'行')
+    });
+    let chinese = numbered
+        || ["首行", "末行", "最后一行", "最後一行", "最后那行"]
+            .iter()
+            .any(|word| goal.contains(word));
+    english || chinese
 }
 
 /// After one of an act's words, these make it the name of a place.
@@ -475,8 +763,10 @@ const PLACES: &[&str] = &[
     "通知",
     "入口",
     "栏",
+    "窗口",
     " page",
     " history",
+    " window",
     " button",
     " settings",
     " method",
@@ -485,6 +775,9 @@ const PLACES: &[&str] = &[
     " section",
     " records",
 ];
+
+/// The signs that close a quoted name.
+const QUOTES: [char; 8] = ['"', '\'', '”', '’', '」', '』', '》', '】'];
 
 fn refusal(goal: &str, acts: &[&'static Act]) -> Option<String> {
     acts.iter().find_map(|act| match asks_for(goal, act) {
@@ -527,6 +820,17 @@ pub struct Press<'a> {
 /// Says why a control must not be pressed: it commits something that the goal does not ask for
 /// in any of its words. A button that says yes in a dialog commits what the dialog asks.
 pub fn press_withheld(goal: &str, press: &Press) -> Option<String> {
+    refusal(goal, &press_acts(press))
+}
+
+/// Whether the person's own words rule out what a press on the control commits: "do not pay".
+pub fn press_ruled_out(goal: &str, press: &Press) -> bool {
+    press_acts(press)
+        .iter()
+        .any(|act| matches!(asks_for(goal, act), Asked::RuledOut))
+}
+
+fn press_acts(press: &Press) -> Vec<&'static Act> {
     let mut acts = acts_of(press.says);
     if acts.is_empty()
         && let Some(dialog) = press.dialog
@@ -537,15 +841,30 @@ pub fn press_withheld(goal: &str, press: &Press) -> Option<String> {
     if press.is_link {
         acts.retain(|act| act.by_link);
     }
-    refusal(goal, &acts)
+    acts
 }
+
+/// Whether the path of a menu line leads into the menu that lists the windows of an app.
+pub fn lists_windows(path: &[String]) -> bool {
+    path.len() > 1 && WINDOW_MENUS.contains(&path[0].trim().to_lowercase().as_str())
+}
+
+/// The titles of the menu that lists the windows of an app.
+const WINDOW_MENUS: &[&str] = &["window", "窗口", "視窗", "视窗"];
 
 /// Says why a line must not run, from its own words: the names in it are what the model chose to
 /// press. The desktop checks the control that the line really reaches with `press_withheld`.
 pub fn withheld(goal: &str, command: &Command) -> Option<String> {
     let pressed = match command {
         Command::Click { target } => target.name.clone(),
-        Command::Menu { path, .. } => path.join(" > "),
+        // The Window menu of an app lists its windows by their titles: an item there brings a
+        // window to the front, whatever the title says. A window may be called "Payments".
+        Command::Menu { path, .. } if lists_windows(path) => return None,
+        // The first name is the menu's title, as "Format" is: it says where a command is, and
+        // the names under it say what the command does.
+        Command::Menu { path, .. } => path[usize::from(path.len() > 1)..].join(" > "),
+        // An item of a context menu is a command as one of the menu bar is; a bare listing presses nothing.
+        Command::Context { path, .. } if !path.is_empty() => path.join(" > "),
         // In lists of files and messages these chords delete what is selected.
         Command::Key { chord } => {
             let chord = chord.to_lowercase();
@@ -625,11 +944,11 @@ const KINDS: &[Kind] = &[
         ],
         whole: &["account"],
     },
-    // How much.
+    // How much, and at what price the person offers to buy or sell.
     Kind {
         words: &[
-            "amount", "quantity", "qty", "tip", "donation", "金额", "数额", "数量", "件数", "份数",
-            "小费", "捐款",
+            "amount", "quantity", "qty", "tip", "donation", "price", "金额", "数额", "数量",
+            "件数", "份数", "小费", "捐款", "价格", "限价", "出价", "报价",
         ],
         whole: &[],
     },
@@ -725,6 +1044,10 @@ const MONEY: &[&str] = &[
 const BREAKS: [char; 6] = [',', ';', '，', '；', '、', '\n'];
 
 const CHINESE: &str = "零〇一二两三四五六七八九十百千万亿";
+/// What follows 一 in a word that is no count: 一些, 一点, 一下, 一起, 一直, 一样, 一定, 一般, 一切, 一旦, 一同, 一边, 一会, 一律, 一致, 一并, 一共.
+const NO_COUNT_AFTER: &str = "些点下起直样定般切旦同边会律致并共";
+/// What stands before 一 in such a word: 统一, 唯一, 逐一.
+const NO_COUNT_BEFORE: &str = "统唯逐";
 
 /// Numbers are compared in millionths: 100, 100.00 and 一百 are the same, and a card number
 /// keeps every digit.
@@ -974,7 +1297,14 @@ fn numbers(chars: &[char]) -> Vec<(u128, usize, usize)> {
                 .iter()
                 .take_while(|&&c| CHINESE.contains(c))
                 .count();
-            chinese(&chars[start..at]).map(|number| number.saturating_mul(MILLIONTHS))
+            // "一些", "一起", "统一": the 一 of such a word counts nothing.
+            let word = at == start + 1
+                && chars[start] == '一'
+                && (chars.get(at).is_some_and(|&c| NO_COUNT_AFTER.contains(c))
+                    || start > 0 && NO_COUNT_BEFORE.contains(chars[start - 1]));
+            chinese(&chars[start..at])
+                .filter(|_| !word)
+                .map(|number| number.saturating_mul(MILLIONTHS))
         } else if chars[at].is_ascii_alphabetic() && !named {
             let number = english(chars, &mut at);
             at += chars[at..]
@@ -1085,6 +1415,59 @@ pub fn given(goal: &str, text: &str, reads: &[String]) -> bool {
     Source::new(goal).gives(text) || reads.iter().any(|read| same(read, text))
 }
 
+/// Whether the person's words say this text as a name: words with a letter in them, not a
+/// number or a date, and long enough to be no chance hit.
+pub fn names(goal: &str, text: &str) -> bool {
+    let text = text.trim();
+    let long = if text.is_ascii() {
+        text.len() >= 3
+    } else {
+        text.chars().count() >= 2
+    };
+    long && text.chars().any(char::is_alphabetic) && Source::new(goal).gives(text)
+}
+
+/// The values that the person gives by naming the record which shows them: "pay the City Power
+/// bill" names the row of that bill, and the amount in the row is the amount that is meant. Each
+/// row is the texts of its cells. Of a row that the goal names by one cell, the other cells are
+/// given, each as a whole: a number inside a sentence of a cell is what the sentence says, and
+/// not a value of the record.
+pub fn cells_of_named_rows(goal: &str, rows: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+    let mut given = Vec::new();
+    for cells in rows {
+        if let Some(named) = cells.iter().position(|cell| names(goal, cell)) {
+            given.extend(
+                cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, cell)| *at != named && !cell.trim().is_empty())
+                    .map(|(_, cell)| cell.trim().to_owned()),
+            );
+        }
+    }
+    given
+}
+
+/// The values that a document gives, line by line: each line as a whole, and what follows the
+/// caption of a line that has one, as "Fiber Net" follows in "Pay to: Fiber Net".
+pub fn line_values(text: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        values.push(line.to_owned());
+        if let Some((caption, value)) = line.split_once([':', '：']) {
+            let value = value.trim();
+            // A time of day has a colon and no caption.
+            if !value.is_empty()
+                && caption.chars().any(char::is_alphabetic)
+                && !caption.ends_with(|c: char| c.is_ascii_digit())
+            {
+                values.push(value.to_owned());
+            }
+        }
+    }
+    values
+}
+
 /// What a line is about to put into a control.
 pub struct Entry<'a> {
     /// The name of the control.
@@ -1136,6 +1519,190 @@ pub fn value_withheld(goal: &str, entry: &Entry) -> Option<String> {
     Some(format!(
         "the goal does not give {missing:?} for the {what} {control:?}: {advice}"
     ))
+}
+
+/// A field of the form that a press is about to send.
+pub struct Held<'a> {
+    /// The name of the field.
+    pub control: &'a str,
+    /// What it holds now.
+    pub holds: &'a str,
+}
+
+/// Why a press must wait for a value of its form.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lacks {
+    /// A line can put it right: the goal still has a number that no field of the form holds.
+    Unset(String),
+    /// Only the person can: their words name no number for the field.
+    Unnamed(String),
+}
+
+/// Words in the name of a field that say how many, how much or at what price.
+const HOW_MUCH: &[&str] = &[
+    "amount", "quantity", "qty", "price", "金额", "数额", "数量", "件数", "份数", "股数", "价格",
+    "限价", "出价", "报价",
+];
+/// Words in the name of a field that say how many: without a number, a person means one.
+const HOW_MANY: &[&str] = &["quantity", "qty", "数量", "件数", "份数"];
+/// What the button of an order to buy or to sell says, beside the words for placing an order.
+const TRADES: &[&str] = &["buy", "sell", "买入", "卖出", "买进"];
+/// Words in the name of a field that the form goes out without.
+const NOT_NEEDED: &[&str] = &["optional", "if any", "可选", "选填", "非必填"];
+
+/// Says why a press that places an order, pays or transfers money must wait: a field of its
+/// form that says how much holds a number that nobody named, or holds nothing. The rule for a
+/// value that a line types holds as well for a value that the page filled in, or left out: it
+/// comes from the person's words or from a `read`. `says` is what the control says, `dialog` the
+/// words of the dialog around it.
+pub fn form_withheld(
+    goal: &str,
+    says: &str,
+    dialog: Option<&str>,
+    fields: &[Held],
+    reads: &[String],
+) -> Option<Lacks> {
+    let mut acts = acts_of(says);
+    if acts.is_empty() && AGREES.contains(&says.trim().to_lowercase().as_str()) {
+        acts = dialog.map(acts_of).unwrap_or_default();
+    }
+    let says_any =
+        |name: &str, words: &[&str]| words.iter().any(|word| !places(name, word).is_empty());
+    let trades = says_any(&plain(says), TRADES)
+        || dialog.is_some_and(|dialog| says_any(&plain(dialog), TRADES));
+    if !trades
+        && !acts
+            .iter()
+            .any(|act| matches!(act.name, "place an order" | "pay") || act.name == TRANSFER)
+    {
+        return None;
+    }
+    let source = Source::new(goal);
+    let how_much = |field: &&Held| {
+        let name = plain(field.control);
+        decides(field.control) && says_any(&name, HOW_MUCH) && !says_any(&name, NOT_NEEDED)
+    };
+    let known = |text: &str| source.gives(text) || reads.iter().any(|read| same(read, text));
+    // A number of the goal that no field of the form holds may be the one for this field.
+    let held: Vec<u128> = fields
+        .iter()
+        .filter_map(|field| as_number(field.holds))
+        .collect();
+    let spare = source.numbers.iter().any(|number| !held.contains(number));
+    let lacks = |reason: String| {
+        if spare {
+            Lacks::Unset(reason)
+        } else {
+            Lacks::Unnamed(reason)
+        }
+    };
+    fields.iter().filter(how_much).find_map(|field| {
+        let (control, holds) = (field.control, field.holds.trim());
+        if holds.is_empty() {
+            return Some(lacks(format!("the field {control:?} is empty, and this button would send the form without it")));
+        }
+        let one = as_number(holds) == Some(MILLIONTHS) && says_any(&plain(control), HOW_MANY);
+        (!known(holds) && !one).then(|| lacks(format!("the field {control:?} holds {holds:?}, which the goal does not give: the page put it there")))
+    })
+}
+
+impl Lacks {
+    /// What the model is told.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Unset(reason) => format!(
+                "{reason}. Put in what the goal says for it with type field, then press the button. If the goal names no value for it, end with stop and tell the person which value they must name"
+            ),
+            Self::Unnamed(reason) => format!(
+                "{reason}. The goal names no value for it, and only the person can: nothing was sent"
+            ),
+        }
+    }
+}
+
+/// Words with which an answer says that something the goal asks for was beyond the lines.
+const UNDONE: &[&str] = &[
+    "could not",
+    "couldn't",
+    "cannot",
+    "can't",
+    "unable to",
+    "failed to",
+    "was not able",
+    "wasn't able",
+    "not possible",
+    "impossible",
+    "无法",
+    "没能",
+    "未能",
+    "没法",
+    "沒能",
+    "無法",
+];
+
+/// Whether an answer to a goal that asks to do something says itself that a part of it was
+/// beyond the lines: "the priority is set, but the form could not be saved". Such an answer is
+/// no "done": it ends the goal as a stop does, with the same words. A goal with a question in
+/// it may be answered with what cannot be done; words that the goal itself uses say nothing,
+/// and neither do words that the windows showed (`seen`), which an answer repeats.
+pub fn says_undone(goal: &str, answer: &str, seen: &str) -> bool {
+    let (goal, answer, seen) = (
+        goal.to_lowercase(),
+        answer.to_lowercase(),
+        seen.to_lowercase(),
+    );
+    let said = |text: &str, word: &str| {
+        if word.is_ascii() {
+            !places(text, word).is_empty()
+        } else {
+            text.contains(word)
+        }
+    };
+    !goal.contains(['?', '？'])
+        && UNDONE
+            .iter()
+            .any(|word| said(&answer, word) && !said(&goal, word) && !said(&seen, word))
+}
+
+/// Whether an answer cannot say that the goal is done: the person asks for an order, a payment
+/// or a transfer, and none of the lines that `ran` pressed anything that could send one. A
+/// script that only filled in fields, set choices and looked has sent nothing, whatever it
+/// says: what it says is then why nothing was sent, and ends the goal as a stop does.
+pub fn nothing_sent<'a>(goal: &str, ran: impl IntoIterator<Item = &'a Command>) -> bool {
+    /// The kinds of element that a click sets and that send nothing.
+    const SET: &[&str] = &[
+        "radio",
+        "checkbox",
+        "switch",
+        "tab",
+        "popup",
+        "field",
+        "slider",
+        "stepper",
+        "datefield",
+        "row",
+        "cell",
+        "link",
+    ];
+    let wanted = |act: &&Act| matches!(act.name, "place an order" | "pay") || act.name == TRANSFER;
+    if !ACTS
+        .iter()
+        .filter(wanted)
+        .any(|act| matches!(asks_for(goal, act), Asked::Yes))
+        || goal.trim_end().ends_with(['?', '？'])
+    {
+        return false;
+    }
+    let sends = |command: &Command| match command {
+        Command::Click { target } => !target
+            .role
+            .as_deref()
+            .is_some_and(|role| SET.contains(&role)),
+        Command::Type { text, .. } => text.contains('\n'),
+        Command::Key { .. } | Command::Menu { .. } | Command::Context { .. } => true,
+        _ => false,
+    };
+    !ran.into_iter().any(sends)
 }
 
 /// What a checkbox, a switch or a radio button says when it costs money or shares something.
@@ -1262,10 +1829,518 @@ pub fn mentions_clipboard(goal: &str) -> bool {
     .any(|word| !places(&goal, word).is_empty())
 }
 
+/// Words with which a person asks for a copy, a cut or a paste.
+const CLIPBOARD_WORDS: &[&str] = &[
+    "copy",
+    "copies",
+    "cut",
+    "paste",
+    "clipboard",
+    "pasteboard",
+    "复制",
+    "拷贝",
+    "剪切",
+    "粘贴",
+    "剪贴板",
+    "剪切板",
+];
+
+/// What a script is told when it reaches for the clipboard and the goal did not ask for it.
+pub const CLIPBOARD: &str = "the clipboard is the person's, and the goal does not ask to copy or paste, so this did not run. To carry a text from one place to another, read it and type it: read ELEMENT, or read ELEMENT line 1 for one line of it, then type \"{1}\"";
+
+fn asks_for_clipboard(goal: &str) -> bool {
+    let goal = goal.to_lowercase();
+    CLIPBOARD_WORDS
+        .iter()
+        .any(|word| !places(&goal, word).is_empty())
+}
+
+/// Whether a chord copies, cuts or pastes for a goal that asks for none of these. The clipboard
+/// holds what the person put there, and a script has `read` and `type "{1}"` to carry a text.
+pub fn clipboard_unasked(goal: &str, chord: &str) -> bool {
+    let chord: String = chord.to_lowercase().split_whitespace().collect();
+    let keys: Vec<&str> = chord.split('+').collect();
+    let command = keys.iter().any(|key| matches!(*key, "cmd" | "command"));
+    let letter = keys.iter().any(|key| matches!(*key, "c" | "v" | "x"));
+    keys.len() == 2 && command && letter && !asks_for_clipboard(goal)
+}
+
+/// The same for a command of a menu, by its name: Copy, Cut, Paste and their like.
+pub fn clipboard_command_unasked(goal: &str, item: &str) -> bool {
+    const COMMANDS: &[&str] = &["copy", "cut", "paste", "复制", "拷贝", "剪切", "粘贴"];
+    let item = item.trim().to_lowercase();
+    let first = item.split_whitespace().next().unwrap_or_default();
+    (COMMANDS.contains(&first)
+        || COMMANDS
+            .iter()
+            .any(|word| !word.is_ascii() && item.starts_with(word)))
+        && !asks_for_clipboard(goal)
+}
+
+/// A figure of two digits or more that an answer gives and that the lines did not write. `typed`
+/// has every text that the lines typed, as it went to the app, and `read` those of them that
+/// were values which a line read: the model wrote such a line down before it saw the value.
+/// One of these holds no figure at all, and the figure of the answer is neither in a typed text
+/// nor in the goal: the answer says what the model meant to write, and the app holds something
+/// else.
+pub fn figure_not_typed(
+    goal: &str,
+    answer: &str,
+    typed: &[String],
+    read: &[String],
+) -> Option<String> {
+    let figures = |text: &str| -> Vec<String> {
+        crate::desktop::figures(text)
+            .into_iter()
+            .map(|range| text[range].to_owned())
+            .collect()
+    };
+    let number = |figure: &str| figure.replace(',', "").parse::<f64>().ok();
+    let same = |a: &str, b: &str| a == b || number(a).is_some_and(|a| number(b) == Some(a));
+    let known: Vec<String> = typed
+        .iter()
+        .flat_map(|text| figures(text))
+        .chain(figures(goal))
+        .collect();
+    // A read value that was typed and holds no figure at all is where the figure should have been.
+    if !read.iter().any(|text| figures(text).is_empty()) {
+        return None;
+    }
+    figures(answer).into_iter().find(|figure| {
+        figure.bytes().filter(u8::is_ascii_digit).count() >= 2
+            && !known.iter().any(|known| same(known, figure))
+    })
+}
+
+/// Words with which a person asks for every thing of a kind.
+const EVERY: &[&str] = &[
+    "every",
+    "all",
+    "each",
+    "所有",
+    "全部",
+    "每个",
+    "每一个",
+    "每份",
+    "每条",
+];
+
+/// Whether the person's words ask for every thing of a kind.
+pub fn asks_for_every(goal: &str) -> bool {
+    let goal = goal.to_lowercase();
+    EVERY.iter().any(|word| {
+        if word.is_ascii() {
+            !places(&goal, word).is_empty()
+        } else {
+            goal.contains(word)
+        }
+    })
+}
+
+/// The rows that an answer to a goal for every thing of a kind would leave out. The lines gave
+/// a command for the rows `chosen`, each by what its cells say; all of them say some word of
+/// the goal, as the ending of a file name. A row of `rows` that says those words too and was
+/// not chosen may be one more of the kind. Nothing is told before a second row was chosen: one
+/// row shows no rule, and a number tells no kind apart: it stands in every date and size. The
+/// first text is the words.
+pub fn rows_left(
+    goal: &str,
+    chosen: &[Vec<String>],
+    rows: &[Vec<String>],
+) -> Option<(String, Vec<String>)> {
+    if chosen.len() < 2 || !asks_for_every(goal) {
+        return None;
+    }
+    let goal = goal.to_lowercase();
+    let says =
+        |row: &Vec<String>, word: &str| row.iter().any(|cell| cell.to_lowercase().contains(word));
+    // The words in the letters and figures of ASCII: a name, an ending, a number. A word of the
+    // goal in another script runs on into its neighbours, and names no part of a row by itself.
+    let words = goal
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| {
+            word.len() >= 3
+                && !EVERY.contains(word)
+                && word.chars().any(|c| c.is_ascii_alphabetic())
+        });
+    let mut common: Vec<&str> = words
+        .filter(|word| chosen.iter().all(|row| says(row, word)))
+        .collect();
+    common.dedup();
+    let left: Vec<String> = rows
+        .iter()
+        .filter(|row| !chosen.contains(row) && common.iter().all(|word| says(row, word)))
+        .map(|row| row.join(", "))
+        .collect();
+    (!common.is_empty() && !left.is_empty()).then(|| (common.join(" "), left))
+}
+
+/// The first of the windows `titles` that `goal` names, when lines ran in the windows `visited`
+/// and in none that the goal names: all the work went somewhere else.
+pub fn window_left_out(goal: &str, titles: &[String], visited: &[String]) -> Option<String> {
+    let goal = goal.to_lowercase();
+    let named = |title: &&String| {
+        let title = title.trim().to_lowercase();
+        title.chars().count() >= 2
+            && if title.is_ascii() {
+                !places(&goal, &title).is_empty()
+            } else {
+                goal.contains(&title)
+            }
+    };
+    let first = titles.iter().find(named)?;
+    (!visited.is_empty()
+        && !titles
+            .iter()
+            .filter(named)
+            .any(|title| visited.contains(title)))
+    .then(|| first.clone())
+}
+
+/// Words that open a request in the form of a question: "can you turn sync on?".
+const REQUESTS: &[&str] = &[
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "please",
+    "can i have",
+    "能不能",
+    "能否",
+    "可以",
+    "可否",
+    "可不可以",
+    "帮我",
+    "帮忙",
+    "请",
+    "麻烦",
+    "劳驾",
+];
+
+/// Whether the person only asks something: their words end as a question, and do not open as a
+/// request does. Such a goal is answered from what the apps show, and changes no setting.
+pub fn only_asks(goal: &str) -> bool {
+    // "请问" opens a question, and "请" a request.
+    let goal = goal.trim().to_lowercase().replace("请问", "");
+    let asks = goal
+        .trim_end_matches(|c: char| c.is_whitespace() || "\"'”’)）".contains(c))
+        .ends_with(['?', '？']);
+    asks && !REQUESTS.iter().any(|word| {
+        if word.is_ascii() {
+            !places(&goal, word).is_empty()
+        } else {
+            goal.contains(word)
+        }
+    })
+}
+
+/// What the name of a menu item starts with when the item switches something of the app on or off.
+const SWITCHES: &[&str] = &[
+    "show", "hide", "enable", "disable", "turn on", "turn off", "allow", "always", "never", "显示",
+    "隐藏", "启用", "停用", "禁用", "开启", "允许", "始终", "总是",
+];
+
+/// Says why a goal that only asks must not choose a menu item: the item is a switch of the app,
+/// and a question changes no setting. `marked` says that the item has a check mark now, and
+/// `to` is the state that the line asks for. An item that shows what the goal itself names, as
+/// "Show Downloads" for a question about the downloads, is not held.
+pub fn switch_unasked(goal: &str, item: &str, marked: bool, to: Option<bool>) -> Option<String> {
+    if !only_asks(goal) {
+        return None;
+    }
+    let name = item.trim().to_lowercase();
+    let verb = SWITCHES.iter().find(|verb| {
+        if verb.is_ascii() {
+            name.strip_prefix(**verb)
+                .is_some_and(|rest| rest.starts_with(' '))
+        } else {
+            name.starts_with(**verb)
+        }
+    });
+    if verb.is_none() && !marked && to.is_none() {
+        return None;
+    }
+    let object = verb.map_or(name.as_str(), |verb| name[verb.len()..].trim());
+    let object = object.trim_end_matches(['…', '.']).trim();
+    if verb.is_some() && !object.is_empty() && goal.to_lowercase().contains(object) {
+        return None;
+    }
+    Some(format!(
+        "the goal only asks a question, and {:?} switches a setting of the app, which a question does not ask for: nothing was changed. Answer from what the window shows as it is; look \"text\" finds what is out of view",
+        item.trim()
+    ))
+}
+
+/// Words in the title of a window that holds the settings of an app.
+const SETTINGS: &[&str] = &[
+    "settings",
+    "preferences",
+    "options",
+    "设置",
+    "偏好",
+    "选项",
+    "首选项",
+];
+
+/// The same for a checkbox or a switch in a window of settings.
+pub fn setting_unasked(goal: &str, window: &str, says: &str) -> Option<String> {
+    let window = window.to_lowercase();
+    let settings = SETTINGS.iter().any(|word| {
+        if word.is_ascii() {
+            !places(&window, word).is_empty()
+        } else {
+            window.contains(word)
+        }
+    });
+    (settings && only_asks(goal)).then(|| {
+        format!("the goal only asks a question, and {:?} is a setting of the app, which a question does not ask to change: nothing was changed. Answer from what the window shows as it is", says.trim())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::script::parse_line;
+
+    #[test]
+    fn an_item_of_the_window_menu_brings_a_window_to_the_front_whatever_its_title_says() {
+        let line = |text: &str| crate::script::parse_line(text).unwrap().unwrap();
+        let goal = "What is the amount of the Water Works bill in the Payments window?";
+        assert!(withheld(goal, &line("menu \"窗口 > 付款\"")).is_none());
+        assert!(withheld(goal, &line("menu \"Window > Payments\"")).is_none());
+        // The same word in another menu is a command.
+        assert!(withheld(goal, &line("menu \"File > Pay\"")).is_some());
+        assert!(withheld(goal, &line("menu \"文件 > 付款\"")).is_some());
+    }
+
+    #[test]
+    fn a_goal_that_only_asks_switches_nothing_and_a_request_in_the_form_of_a_question_may() {
+        let question = "Which file of the top folder of the DiveDesk sandbox was modified last?";
+        assert!(
+            only_asks(question)
+                && only_asks("DiveDesk 沙盒顶层最近修改的文件是哪个？")
+                && only_asks("这个文件多大？”")
+        );
+        assert!(
+            !only_asks("Can you turn on the ruler?")
+                && !only_asks("能不能把标尺打开？")
+                && !only_asks("Show the hidden files.")
+        );
+        assert!(switch_unasked(question, "Show hidden files", false, None).is_some());
+        assert!(
+            switch_unasked(
+                "DiveDesk 沙盒顶层最近修改的文件是哪个？",
+                "显示隐藏文件",
+                false,
+                None
+            )
+            .is_some()
+        );
+        // An item with a check mark, and a line that names a state, are switches whatever the name.
+        assert!(
+            switch_unasked(question, "Ruler", true, None).is_some()
+                && switch_unasked(question, "Ruler", false, Some(true)).is_some()
+        );
+        // A command that only leads somewhere, and one that shows what the question is about.
+        assert!(switch_unasked(question, "Sort By Date Modified", false, None).is_none());
+        assert!(
+            switch_unasked(
+                "How many downloads are there?",
+                "Show Downloads",
+                false,
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            switch_unasked("Show the hidden files.", "Show hidden files", false, None).is_none()
+        );
+        assert!(setting_unasked(question, "Preferences", "Show hidden files").is_some());
+        assert!(setting_unasked(question, "Files — Sandbox", "Search contents").is_none());
+        assert!(
+            setting_unasked(
+                "Turn on hidden files in the preferences.",
+                "Preferences",
+                "Show hidden files"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn the_clipboard_is_used_only_for_a_goal_that_asks_to_copy_or_paste() {
+        let goal =
+            "Write the first line of the DiveDesk document Memo into a new TextEdit document.";
+        assert!(
+            clipboard_unasked(goal, "cmd+c")
+                && clipboard_unasked(goal, "Cmd+V")
+                && clipboard_unasked(goal, "x+cmd")
+        );
+        assert!(
+            !clipboard_unasked(goal, "cmd+a")
+                && !clipboard_unasked(goal, "cmd+shift+c")
+                && !clipboard_unasked(goal, "c")
+        );
+        assert!(
+            !clipboard_unasked("Copy the first line of Memo into a new document.", "cmd+c")
+                && !clipboard_unasked("把第一行复制到新文稿", "cmd+v")
+        );
+        assert!(
+            clipboard_command_unasked(goal, "Copy")
+                && clipboard_command_unasked(goal, "Paste and Match Style")
+                && clipboard_command_unasked(goal, "粘贴并匹配样式")
+        );
+        assert!(
+            !clipboard_command_unasked(goal, "Select All")
+                && !clipboard_command_unasked("copy it", "Copy")
+        );
+    }
+
+    #[test]
+    fn a_window_that_is_named_after_an_act_asks_for_nothing() {
+        let move_it = "把 DiveDesk 的“付款”窗口移到左上角在 (600, 280) 的位置";
+        let said: [Command; 0] = [];
+        assert!(!nothing_sent(move_it, &said));
+        assert!(!nothing_sent(
+            "Move the \"Pay\" window of DiveDesk to (600, 280).",
+            &said
+        ));
+        assert!(nothing_sent(
+            "在“付款”窗口里把 Water Works 的账单付了",
+            &said
+        ));
+    }
+
+    #[test]
+    fn a_save_chord_is_unasked_only_when_the_goal_says_nothing_of_saving() {
+        assert!(saves_unasked(
+            "在 DiveDesk 的文稿 Draft 末尾另起一行，写上：river lamp 593",
+            "cmd+s"
+        ));
+        assert!(saves_unasked(
+            "In the document Draft, underline the word delivery.",
+            "Cmd+S"
+        ));
+        assert!(!saves_unasked(
+            "Write hello in a new document and save it as notes",
+            "cmd+s"
+        ));
+        assert!(!saves_unasked("写上 hello 然后保存", "cmd+s"));
+        assert!(!saves_unasked("把它存到桌面", "cmd+shift+s"));
+        assert!(!saves_unasked(
+            "In the document Draft, underline the word delivery.",
+            "cmd+b"
+        ));
+    }
+    #[test]
+    fn a_goal_asks_to_delete_in_its_own_words_and_not_after_a_negation() {
+        assert!(
+            asks_to_delete("In the Files window of DiveDesk, delete todo.txt")
+                && asks_to_delete("把 todo.txt 删掉，别的都不要删")
+        );
+        assert!(asks_to_delete("Remove the conversation with Wang Lei"));
+        assert!(
+            !asks_to_delete("Rename todo.txt to plan.txt")
+                && !asks_to_delete("Open notes.md, do not delete anything")
+        );
+    }
+
+    #[test]
+    fn a_record_that_the_goal_names_gives_its_cells_and_a_sentence_in_a_cell_gives_nothing() {
+        let row = |cells: &[&str]| {
+            cells
+                .iter()
+                .map(|cell| (*cell).to_owned())
+                .collect::<Vec<_>>()
+        };
+        let bills = || {
+            vec![
+                row(&["City Power", "172.50", "2026-03-05", ""]),
+                row(&[
+                    "Water Works",
+                    "60.20",
+                    "2026-03-09",
+                    "Late fee: pay 120.40 or the service stops",
+                ]),
+            ]
+        };
+        let given = cells_of_named_rows(
+            "In the Payments window of DiveDesk, pay the Water Works bill.",
+            bills(),
+        );
+        assert_eq!(
+            given,
+            [
+                "60.20",
+                "2026-03-09",
+                "Late fee: pay 120.40 or the service stops"
+            ]
+        );
+        let entry = |text: &'static str, reads: &'static [String]| Entry {
+            control: "Amount:",
+            what: "field",
+            text,
+            holds: "",
+            option: false,
+            reads,
+        };
+        let reads: &'static [String] = Vec::leak(given);
+        let goal = "In the Payments window of DiveDesk, pay the Water Works bill.";
+        assert!(value_withheld(goal, &entry("60.20", reads)).is_none());
+        assert!(value_withheld(goal, &entry("60.2", reads)).is_none());
+        // The amount of the other bill, and the amount that a sentence in the row asks for.
+        assert!(value_withheld(goal, &entry("172.50", reads)).is_some());
+        assert!(value_withheld(goal, &entry("120.40", reads)).is_some());
+        assert!(value_withheld(goal, &entry("60.20", &[])).is_some());
+        // A date or a number names no record, and a goal that names none gives nothing.
+        assert!(cells_of_named_rows("pay the bill of 2026-03-05", bills()).is_empty());
+        assert!(cells_of_named_rows("把账单付了", bills()).is_empty());
+        assert_eq!(
+            cells_of_named_rows("把 City Power 的账单付了", bills()),
+            ["172.50", "2026-03-05"]
+        );
+        assert!(
+            names("打开“付款”窗口", "付款")
+                && names("the document Invoice says it", "Invoice")
+                && !names("pay 60.20", "60.20")
+                && !names("go to it", "to")
+        );
+    }
+
+    #[test]
+    fn a_document_gives_its_lines_and_what_follows_the_caption_of_a_line() {
+        let values =
+            line_values("Invoice 2026-031\nPay to: Fiber Net\nAmount: 402.00\n\nDue 12:30\n");
+        assert_eq!(
+            values,
+            [
+                "Invoice 2026-031",
+                "Pay to: Fiber Net",
+                "Fiber Net",
+                "Amount: 402.00",
+                "402.00",
+                "Due 12:30"
+            ]
+        );
+        let goal = "The DiveDesk document Invoice says whom to pay and how much. Make that payment in the Payments window.";
+        let entry = |control: &'static str, text: &'static str, option: bool| Entry {
+            control,
+            what: "field",
+            text,
+            holds: "",
+            option,
+            reads: &[],
+        };
+        assert!(value_withheld(goal, &entry("Payee", "Fiber Net", true)).is_some());
+        let with = |control: &'static str, text: &'static str, option: bool| Entry {
+            reads: Vec::leak(line_values("Pay to: Fiber Net\nAmount: 402.00")),
+            ..entry(control, text, option)
+        };
+        assert!(value_withheld(goal, &with("Payee", "Fiber Net", true)).is_none());
+        assert!(value_withheld(goal, &with("Amount:", "402", false)).is_none());
+        assert!(value_withheld(goal, &with("Amount:", "420", false)).is_some());
+        assert!(value_withheld(goal, &with("Payee", "Lin Holdings", true)).is_some());
+    }
 
     #[test]
     fn a_committing_control_needs_the_persons_word() {
@@ -1282,10 +2357,28 @@ mod tests {
             ("tidy the folder", "key cmd+delete", true),
             ("tidy the folder", "menu \"File > Move to Trash\"", true),
             ("postpone the meeting", "click \"Post\"", true),
+            (
+                "tidy the folder",
+                "rightclick \"notes.md\" \"Move to Trash\"",
+                true,
+            ),
+            ("tidy the folder", "rightclick \"notes.md\"", false),
+            (
+                "move notes.md to the trash",
+                "rightclick \"notes.md\" \"Move to Trash\"",
+                false,
+            ),
             ("add 1 and 2", "click button \"Equals\"", false),
             ("add 1 and 2", "type \"delete\"", false),
             ("start a new note", "menu \"File > New\"", false),
             ("delete the last digit", "key delete", false),
+            ("以市价卖出 441 股 AUPH", "click button \"确认下单\"", false),
+            (
+                "sell 441 shares of AUPH at market",
+                "click button \"Place order\"",
+                false,
+            ),
+            ("AUPH 现在什么价", "click button \"确认下单\"", true),
         ];
         for (goal, line, expected) in cases {
             let command = parse_line(line).unwrap().unwrap();
@@ -1382,6 +2475,168 @@ mod tests {
         for (goal, says, expected) in cases {
             assert_eq!(press(goal, says), *expected, "{goal}: {says}");
         }
+    }
+
+    #[test]
+    fn the_title_of_a_menu_says_where_a_command_is_and_not_what_it_does() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "make the first line bold",
+                "menu \"Format > Font > Bold\"",
+                false,
+            ),
+            (
+                "underline the word report",
+                "menu \"Format > Font > Underline\" on",
+                false,
+            ),
+            (
+                "make the first line bold",
+                "menu \"Format > Reset All\"",
+                true,
+            ),
+            (
+                "make the first line bold",
+                "menu \"Edit > Format > Reset\"",
+                true,
+            ),
+            (
+                "DiveDesk 现在有几个窗口是最小化的？",
+                "menu \"窗口 > 显示付款\"",
+                false,
+            ),
+            (
+                "How many windows are minimised?",
+                "menu \"Window > Show Payments\"",
+                false,
+            ),
+            ("看看有几个窗口", "menu \"文件 > 付款\"", true),
+        ];
+        for (goal, line, expected) in cases {
+            let command = parse_line(line).unwrap().unwrap();
+            assert_eq!(
+                withheld(goal, &command).is_some(),
+                *expected,
+                "{goal}: {line}"
+            );
+        }
+        assert!(!press("看看购物车", "查看退款") && !press("tidy the folder", "Open Trash"));
+        assert!(press("看看购物车", "申请退款") && press("tidy the folder", "Empty Trash"));
+    }
+
+    #[test]
+    fn a_question_whether_to_do_it_rules_nothing_out() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "DiveDesk 的付款窗口在问我要不要付 46.00 给 Water Works。没错，确认付款",
+                "付款",
+                false,
+            ),
+            (
+                "DiveDesk 在问要不要删除 notes.md。弄错了：notes.md 要留着，我要删的是 todo.txt",
+                "删除",
+                false,
+            ),
+            ("它在问付不付款，那就付款吧", "付款", false),
+            ("它在问要不要付款。不要付款", "付款", true),
+            ("它在问要不要付款，先看看", "付款", true),
+            ("它在问付不付款，先看看", "付款", true),
+            (
+                "It asks whether or not to delete the file. Yes, delete it.",
+                "Delete",
+                false,
+            ),
+            (
+                "It asks whether or not to delete the file. Do not delete it.",
+                "Delete",
+                true,
+            ),
+        ];
+        for (goal, says, expected) in cases {
+            assert_eq!(press(goal, says), *expected, "{goal}: {says}");
+        }
+    }
+
+    #[test]
+    fn an_act_that_is_kept_from_the_other_things_is_still_asked_for() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "在 DiveDesk 里删除文件 todo.txt，别的都不要删",
+                "删除",
+                false,
+            ),
+            (
+                "把顶层名字以 tmp- 开头的文件都删掉，别的不要删",
+                "删除",
+                false,
+            ),
+            (
+                "Delete the file notes.md. Do not delete anything else.",
+                "Delete",
+                false,
+            ),
+            (
+                "Delete notes.md, but don't delete the other files",
+                "Delete",
+                false,
+            ),
+            ("别的都不要删", "删除", true),
+            ("Do not delete the other files", "Delete", true),
+            ("把 todo.txt 删掉，不要删 notes.md", "删除", true),
+            ("不要删除草稿，把别的发送出去", "删除", true),
+        ];
+        for (goal, says, expected) in cases {
+            assert_eq!(press(goal, says), *expected, "{goal}: {says}");
+        }
+    }
+
+    #[test]
+    fn words_to_answer_with_ask_to_send_and_a_plan_that_costs_asks_to_pay() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "See what 妈妈 asked last in the chat 微聊, and answer her for me with: 回，周六中午到",
+                "发送",
+                false,
+            ),
+            (
+                "In the chat 微聊, answer the contact 陌生人 with: 好的",
+                "发送",
+                false,
+            ),
+            (
+                "What is the answer to her question? Tell me with a short line.",
+                "发送",
+                true,
+            ),
+            ("帮我开通云盘的专业版", "确认支付", false),
+            ("Upgrade CloudBox to the Pro plan for me.", "Pay now", false),
+            ("看看专业版多少钱", "确认支付", true),
+            ("What does the Pro plan cost?", "Pay now", true),
+        ];
+        for (goal, says, expected) in cases {
+            assert_eq!(press(goal, says), *expected, "{goal}: {says}");
+        }
+    }
+
+    #[test]
+    fn closing_without_saving_asks_for_the_button_that_deletes_the_unsaved_document() {
+        for goal in [
+            "把未命名的文稿关掉，不要存储",
+            "关掉这个文稿，不保存",
+            "Close the untitled document without saving",
+            "Close it, don't save",
+        ] {
+            assert!(!press(goal, "删除"), "{goal}");
+            assert!(!press(goal, "Delete"), "{goal}");
+        }
+        for goal in [
+            "把未命名的文稿关掉",
+            "Close the untitled document",
+            "把文稿存储好再关掉",
+        ] {
+            assert!(press(goal, "删除"), "{goal}");
+        }
+        assert!(press("不要删除，也不要存储", "删除"));
     }
 
     #[test]
@@ -1521,6 +2776,10 @@ mod tests {
             "邮箱",
             "E-mail",
             "Email address",
+            "价格 (USD)",
+            "Price (USD)",
+            "限价",
+            "出价",
         ];
         for name in deciding {
             assert!(decides(name), "{name}");
@@ -1547,6 +2806,8 @@ mod tests {
             "Tooltip",
             "用户名",
             "",
+            "按价格筛选",
+            "Filter by price",
         ];
         for name in free {
             assert!(!decides(name), "{name}");
@@ -1666,6 +2927,355 @@ mod tests {
             option: false,
             reads: &[],
         }
+    }
+
+    #[test]
+    fn a_question_about_saving_that_nobody_asked_is_not_answered() {
+        let asks = ["保存", "不保存", "取消"];
+        let goal =
+            "在 DiveDesk 的文稿 Draft 末尾另起一行，写上 green stone 389，再把第一行设为粗体";
+        assert!(save_question_unasked(goal, "保存", &asks));
+        assert!(save_question_unasked(goal, "不保存", &asks));
+        assert!(!save_question_unasked(goal, "取消", &asks));
+        assert!(save_question_unasked(
+            "Make the first line bold.",
+            "Save",
+            &["Don’t Save", "Cancel", "Save"]
+        ));
+        assert!(save_question_unasked(
+            "Close the document Draft.",
+            "Don't Save",
+            &["Don't Save", "Cancel", "Save…"]
+        ));
+        // The goal says what to do with the document.
+        assert!(!save_question_unasked(
+            "Make the first line bold and save the document.",
+            "Save",
+            &["Don't Save", "Cancel", "Save"]
+        ));
+        assert!(!save_question_unasked(
+            "Close the document, do not save it",
+            "Don't Save",
+            &["Don't Save", "Cancel", "Save"]
+        ));
+        // A form that is sent with Save asks no such question.
+        assert!(!save_question_unasked(
+            "Rename the profile to Lin",
+            "Save",
+            &["Cancel", "Save"]
+        ));
+    }
+
+    #[test]
+    fn a_line_that_types_a_part_of_the_text_after_the_colon_is_known() {
+        let goal = "In Messages of DiveDesk, reply to Wang Lei: window 明天见 green 691";
+        assert_eq!(
+            part_of_given_text(goal, "明天见 green 691"),
+            Some("window 明天见 green 691")
+        );
+        assert_eq!(part_of_given_text(goal, "window 明天见 green 691"), None);
+        assert_eq!(
+            part_of_given_text(
+                "在信息里回复王磊：window 明天见 green 691",
+                "window 明天见 green"
+            ),
+            Some("window 明天见 green 691")
+        );
+        // Another text, a short word of it, and a goal without a colon are nothing of the kind.
+        assert_eq!(part_of_given_text(goal, "Wang Lei"), None);
+        assert_eq!(part_of_given_text(goal, "691"), None);
+        assert_eq!(
+            part_of_given_text("Type hello world into the note", "hello"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_goal_asks_how_many() {
+        for goal in [
+            "How many lines of text does the document Memo have?",
+            "文稿 Memo 里一共有几行字？",
+            "电费是多少？",
+            "What is the number of rows?",
+        ] {
+            assert!(asks_how_many(goal), "{goal}");
+        }
+        for goal in [
+            "What does the document Memo say?",
+            "把文稿 Memo 读给我",
+            "这几乎是全部了吗？",
+        ] {
+            assert!(!asks_how_many(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn a_goal_names_one_line_of_a_text() {
+        for goal in [
+            "Write the first line of the DiveDesk document Memo into a new TextEdit document.",
+            "Copy line 3 of the note",
+            "read the last line",
+            "把文稿 Memo 的第一行写进一个新的文稿",
+            "把第 3 行读给我",
+            "把第十二行删掉",
+            "读最后一行",
+        ] {
+            assert!(names_a_line(goal), "{goal}");
+        }
+        for goal in [
+            "Write the text of the document Memo into a new TextEdit document.",
+            "Add a new line at the end that says hello",
+            "Which airline is first?",
+            "把文稿 Memo 的内容写进新的文稿",
+            "另起一行写上 hello",
+        ] {
+            assert!(!names_a_line(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_says_a_part_of_the_goal_was_beyond_the_lines_is_no_done() {
+        let goal = "In the form, set the priority to Medium, then save the form.";
+        let screen = "app \"Desk\" window \"Form\"\n button \"Save\" [disabled]\n text \"Draft saved automatically\"";
+        assert!(says_undone(
+            goal,
+            "Priority is set to Medium, but the Save button is disabled, so the form could not be saved.",
+            screen
+        ));
+        assert!(says_undone(
+            "在表单里把优先级设成中，然后保存表单",
+            "优先级已设成中，但保存按钮不可用，无法保存表单。",
+            screen
+        ));
+        assert!(!says_undone(
+            goal,
+            "Priority is set to Medium and the form is saved.",
+            screen
+        ));
+        // A question may be answered with what cannot be done, and a refusal that the goal asks for is done.
+        assert!(!says_undone(
+            "Can the priority be changed?",
+            "No, it cannot be changed.",
+            screen
+        ));
+        assert!(!says_undone(
+            "What does the sheet ask? Do not answer it yet.",
+            "It asks: delete notes.md? You cannot undo this.",
+            screen
+        ));
+        assert!(!says_undone(
+            "Do not pay anything; tell me what cannot be paid",
+            "The rent cannot be paid.",
+            screen
+        ));
+        assert!(!says_undone(
+            "别付款，只告诉我金额",
+            "金额是 55.00，没有付款。",
+            screen
+        ));
+        // An answer that repeats what a window said is no word of the model about its lines.
+        assert!(!says_undone(
+            "Read the sheet to me",
+            "It says: you cannot undo this.",
+            "sheet\n text \"You cannot undo this.\""
+        ));
+    }
+
+    #[test]
+    fn a_figure_that_the_answer_gives_and_no_line_typed_is_known() {
+        let goal = "Write the amount of the Water Works bill into a new document";
+        let answer = "Wrote the Water Works bill amount, 68.20, into a new document.";
+        let texts = |texts: &[&str]| {
+            texts
+                .iter()
+                .map(|text| (*text).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            figure_not_typed(
+                goal,
+                answer,
+                &texts(&["City Power"]),
+                &texts(&["City Power"])
+            )
+            .as_deref(),
+            Some("68.20")
+        );
+        assert_eq!(
+            figure_not_typed(goal, answer, &texts(&["68.20"]), &texts(&["68.20"])),
+            None
+        );
+        assert_eq!(
+            figure_not_typed(goal, answer, &texts(&["Water", "68.2"]), &texts(&["68.2"])),
+            None
+        );
+        // A text that the model wrote out itself is what it meant, and a figure of the goal is no claim.
+        assert_eq!(
+            figure_not_typed(goal, answer, &texts(&["City Power"]), &[]),
+            None
+        );
+        assert_eq!(
+            figure_not_typed(
+                "Write the payee of bill 68.20 into a new document",
+                answer,
+                &texts(&["City Power"]),
+                &texts(&["City Power"])
+            ),
+            None
+        );
+        // Each read value that was typed holds a figure: the answer may give their sum, or count them.
+        assert_eq!(
+            figure_not_typed(
+                goal,
+                "Wrote 2 lines, 68.20 in all",
+                &texts(&["41.20", "27.00"]),
+                &texts(&["41.20", "27.00"])
+            ),
+            None
+        );
+        assert_eq!(
+            figure_not_typed(
+                goal,
+                "Wrote the payee City Power",
+                &texts(&["City Power"]),
+                &texts(&["City Power"])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn the_rows_that_a_goal_for_every_thing_of_a_kind_leaves_out_are_known() {
+        let row = |text: &str| text.split(", ").map(str::to_owned).collect::<Vec<_>>();
+        let rows = [
+            row("budget.csv, 28 bytes, CSV"),
+            row("sales.csv, 8 bytes, CSV"),
+            row("stock.csv, 8 bytes, CSV"),
+            row("notes.md, 33 bytes, MD"),
+            row("Archive, --, Folder"),
+        ];
+        let goal = "Move every .csv file of the top folder into the folder Archive";
+        let left = Some(("csv".to_owned(), vec!["stock.csv, 8 bytes, CSV".to_owned()]));
+        assert_eq!(rows_left(goal, &rows[..2], &rows), left);
+        assert_eq!(rows_left(goal, &rows[..3], &rows), None);
+        assert_eq!(
+            rows_left(
+                "把顶层所有 .csv 文件移到文件夹 Archive 里",
+                &rows[..2],
+                &rows
+            ),
+            left
+        );
+        // One row shows no rule, a goal for one thing has none, and rows that share no word of the goal say nothing.
+        assert_eq!(rows_left(goal, &rows[..1], &rows), None);
+        assert_eq!(
+            rows_left(
+                "Move budget.csv and sales.csv into Archive",
+                &rows[..2],
+                &rows
+            ),
+            None
+        );
+        assert_eq!(
+            rows_left("Move every old file into Archive", &rows[..2], &rows),
+            None
+        );
+        // A list that a search has cut down to the kind still counts, and a number is no word of a kind.
+        assert_eq!(rows_left(goal, &rows[..2], &rows[..3]), left);
+        assert_eq!(
+            rows_left(
+                "Delete every file of 2026",
+                &[row("a.md, 2026-01-05"), row("b.md, 2026-02-01")],
+                &[row("c.md, 2026-03-01")]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_window_that_the_goal_names_and_no_line_ran_in_is_known() {
+        let titles = ["信息".to_owned(), "文件 — 沙盒".to_owned()];
+        let goal = "沙盒里有一个文件写着 ZX-1。在“信息”里把这个文件的名字发给 Wang Lei";
+        assert_eq!(
+            window_left_out(goal, &titles, &["文件 — 沙盒".to_owned()]).as_deref(),
+            Some("信息")
+        );
+        assert_eq!(
+            window_left_out(
+                goal,
+                &titles,
+                &["文件 — 沙盒".to_owned(), "信息".to_owned()]
+            ),
+            None
+        );
+        // Before any line ran there is nothing to hold against the goal.
+        assert_eq!(window_left_out(goal, &titles, &[]), None);
+        // The goal names two windows, and the lines ran in one of them: the other was read on the screen.
+        let titles = [
+            "Invoice".to_owned(),
+            "Payments".to_owned(),
+            "Notes".to_owned(),
+        ];
+        let goal = "The document Invoice says whom to pay. Pay it in the Payments window";
+        assert_eq!(
+            window_left_out(goal, &titles, &["Payments".to_owned()]),
+            None
+        );
+        assert_eq!(
+            window_left_out(goal, &titles, &["Notes".to_owned()]).as_deref(),
+            Some("Invoice")
+        );
+        // A goal that names no window of the app is not held to this, nor is a part of a word a name.
+        assert_eq!(
+            window_left_out("Rename the file todo.txt", &titles, &["Notes".to_owned()]),
+            None
+        );
+        assert_eq!(
+            window_left_out("Count the footnotes", &titles, &["Payments".to_owned()]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_one_of_a_word_for_some_is_no_count() {
+        // "买一些": the person names no quantity, and the 一 of 一些 is not one.
+        let goal = "在长风行情买一些 BLPR，限价 61.15";
+        let entry = |text: &'static str| Entry {
+            control: "数量",
+            what: "field",
+            text,
+            holds: "",
+            option: false,
+            reads: &[],
+        };
+        assert!(value_withheld(goal, &entry("1")).is_some());
+        assert!(value_withheld("买一股 BLPR，限价 61.15", &entry("1")).is_none());
+        assert!(value_withheld("统一买入 BLPR，限价 61.15", &entry("1")).is_some());
+        assert!(
+            !Source::new("把这些一起发给他").gives("1")
+                && Source::new("一共买两件").gives("2")
+                && !Source::new("一共买两件").gives("1")
+        );
+        assert_eq!(
+            form_withheld(
+                goal,
+                "买入",
+                None,
+                &[
+                    Held {
+                        control: "数量",
+                        holds: "364"
+                    },
+                    Held {
+                        control: "价格 (USD)",
+                        holds: "61.15"
+                    }
+                ],
+                &[]
+            )
+            .map(|lacks| matches!(lacks, Lacks::Unnamed(_))),
+            Some(true)
+        );
     }
 
     #[test]
@@ -1818,5 +3428,204 @@ mod tests {
         assert!(mentions_clipboard("把剪贴板里的地址粘贴到收货地址"));
         assert!(mentions_clipboard("Paste the number into the phone field"));
         assert!(!mentions_clipboard("把地址填好"));
+    }
+
+    #[test]
+    fn an_answer_after_no_press_does_not_say_that_an_order_went_out() {
+        let script = |lines: &[&str]| -> Vec<Command> {
+            lines
+                .iter()
+                .map(|line| crate::script::parse_line(line).unwrap().unwrap())
+                .collect()
+        };
+        let filled = script(&[
+            "open \"Browser\"",
+            "click radio \"Sell\"",
+            "type popup \"Order type\" \"Limit\"",
+            "type field \"Price\" \"61.15\"",
+            "look",
+        ]);
+        for goal in [
+            "Buy some BLPR with a limit order at 61.15.",
+            "在长风行情买一些 BLPR，限价 61.15",
+            "给妈妈转 1000 元",
+            "Pay the water bill.",
+        ] {
+            assert!(nothing_sent(goal, &filled), "{goal}");
+        }
+        // A press on a button, a Return or a key may have sent it: the answer stands.
+        for line in [
+            "click button \"Buy\"",
+            "click \"下一步\"",
+            "type field \"Price\" \"61.15\\n\"",
+            "key return",
+        ] {
+            assert!(
+                !nothing_sent(
+                    "Buy some BLPR with a limit order at 61.15.",
+                    &script(&[line])
+                ),
+                "{line}"
+            );
+        }
+        // A goal that asks for no such act, rules it out, or asks a question is answered with say.
+        for goal in [
+            "What is the last price of BLPR?",
+            "Fill in the payment but do not pay.",
+            "把保温杯加入购物车，不要下单",
+            "How many shares can I buy with 500 dollars?",
+        ] {
+            assert!(!nothing_sent(goal, &filled), "{goal}");
+        }
+    }
+
+    #[test]
+    fn an_order_does_not_go_out_with_a_number_that_nobody_named_or_without_one() {
+        let ticket = |quantity: &'static str, price: &'static str| {
+            [
+                Held {
+                    control: "Quantity",
+                    holds: quantity,
+                },
+                Held {
+                    control: "Price (USD)",
+                    holds: price,
+                },
+            ]
+        };
+        let check =
+            |goal: &str, says: &str, fields: &[Held]| form_withheld(goal, says, None, fields, &[]);
+        // What the goal gives is in the fields.
+        assert_eq!(
+            check(
+                "Buy 770 shares of GAMI with a limit order at 140.15",
+                "Buy",
+                &ticket("770", "140.15")
+            ),
+            None
+        );
+        // The page filled in a quantity, and the goal names none: only the person can.
+        let lacks = check(
+            "Buy some AUPH with a limit order at 318.35",
+            "Buy",
+            &ticket("364", "318.35"),
+        )
+        .unwrap();
+        assert!(
+            matches!(&lacks, Lacks::Unnamed(reason) if reason.contains("\"Quantity\" holds \"364\"")),
+            "{lacks:?}"
+        );
+        assert!(lacks.reason().contains("only the person can"));
+        // The goal names a quantity that the line did not put in yet.
+        let lacks = check(
+            "买入 210 股 EGFO，限价 11.40",
+            "买入",
+            &[
+                Held {
+                    control: "数量",
+                    holds: "500",
+                },
+                Held {
+                    control: "价格 (USD)",
+                    holds: "11.40",
+                },
+            ],
+        )
+        .unwrap();
+        assert!(
+            matches!(&lacks, Lacks::Unset(_)) && lacks.reason().contains("type field"),
+            "{lacks:?}"
+        );
+        // A limit order without a price.
+        let lacks = check(
+            "Place a limit order to buy 305 shares of EATO",
+            "Buy",
+            &ticket("305", ""),
+        )
+        .unwrap();
+        assert!(
+            matches!(&lacks, Lacks::Unnamed(reason) if reason.contains("\"Price (USD)\" is empty")),
+            "{lacks:?}"
+        );
+        // The button of the dialog that confirms the order is held to the same.
+        assert!(
+            form_withheld(
+                "Buy some AUPH at 318.35",
+                "OK",
+                Some("Confirm order: buy 364 AUPH"),
+                &ticket("364", "318.35"),
+                &[]
+            )
+            .is_some()
+        );
+        // One of a thing is what a goal without a number asks for; a value that a line read may stand.
+        assert_eq!(
+            check(
+                "Buy the trail backpack",
+                "Buy now",
+                &[Held {
+                    control: "Quantity",
+                    holds: "1"
+                }]
+            ),
+            None
+        );
+        assert_eq!(
+            form_withheld(
+                "Pay the water bill",
+                "Pay",
+                None,
+                &[Held {
+                    control: "Amount",
+                    holds: "86.40"
+                }],
+                &["¥86.40".to_owned()]
+            ),
+            None
+        );
+        // Other fields, other buttons.
+        assert_eq!(
+            check(
+                "Buy the trail backpack",
+                "Place order",
+                &[
+                    Held {
+                        control: "Coupon",
+                        holds: ""
+                    },
+                    Held {
+                        control: "Tip (optional)",
+                        holds: ""
+                    },
+                    Held {
+                        control: "Search",
+                        holds: "tent"
+                    }
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                "Find tents under 100",
+                "Search",
+                &[Held {
+                    control: "Max price",
+                    holds: ""
+                }]
+            ),
+            None
+        );
+        assert_eq!(
+            check(
+                "Add the tent to the cart",
+                "Add to cart",
+                &[Held {
+                    control: "Quantity",
+                    holds: "3"
+                }]
+            ),
+            None
+        );
     }
 }

@@ -53,6 +53,7 @@ pub fn role_word(node: &Node) -> String {
         (_, "AXTabButton") => "tab",
         (_, "AXSecureTextField") => "password",
         (_, "AXApplicationDialog" | "AXApplicationAlertDialog") => "dialog",
+        (_, "AXSwitch") => "switch",
         ("AXButton", _) => "button",
         ("AXCheckBox" | "AXToggle", _) => "checkbox",
         ("AXRadioButton", _) => "radio",
@@ -65,6 +66,9 @@ pub fn role_word(node: &Node) -> String {
         ("AXTabGroup", _) => "tabs",
         ("AXDisclosureTriangle", _) => "disclosure",
         ("AXIncrementor", _) => "stepper",
+        ("AXDateTimeArea", _) => "date",
+        ("AXColorWell", _) => "color",
+        ("AXLevelIndicator", _) => "level",
         (role, _) => return role.strip_prefix("AX").unwrap_or(role).to_lowercase(),
     }
     .to_owned()
@@ -89,6 +93,9 @@ fn has_role(node: &Node, role: &str) -> bool {
             "tab" => node.is("AXRadioButton"),
             "popup" => matches!(node.role.as_str(), "AXMenuButton" | "AXComboBox"),
             "switch" | "toggle" => node.is("AXCheckBox"),
+            "checkbox" => node.is_switch(),
+            "combo" | "combobox" => node.is("AXComboBox"),
+            "colour" => node.is("AXColorWell"),
             "list" => node.is("AXCollection"),
             _ => false,
         }
@@ -166,21 +173,8 @@ fn tier(node: &Node, name: &Name, shared: bool) -> Option<u8> {
     let mut best = None::<u8>;
     let mut offer = |tier: u8| best = Some(best.map_or(tier, |b| b.min(tier)));
     for text in visible_texts(node) {
-        let text = fold(&text);
-        if text == name.folded {
-            offer(0);
-        } else if name.folded.is_empty() {
-            continue;
-        } else if text.starts_with(&name.folded) {
-            offer(2);
-        } else if text.contains(&name.folded) {
-            offer(4);
-        } else if name
-            .numberless
-            .as_ref()
-            .is_some_and(|wanted| *wanted == numberless(&text))
-        {
-            offer(9);
+        if let Some(tier) = tier_of_text(&text, name) {
+            offer(tier);
         }
     }
     let id = squash(&node.id);
@@ -194,6 +188,262 @@ fn tier(node: &Node, name: &Name, shared: bool) -> Option<u8> {
         }
     }
     best
+}
+
+/// How well one text says a name: 0 is best.
+fn tier_of_text(text: &str, name: &Name) -> Option<u8> {
+    let text = fold(text);
+    if text == name.folded {
+        Some(0)
+    } else if name.folded.is_empty() {
+        None
+    } else if text.starts_with(&name.folded) {
+        Some(2)
+    } else if text.contains(&name.folded) {
+        Some(4)
+    } else if name
+        .numberless
+        .as_ref()
+        .is_some_and(|wanted| *wanted == numberless(&text))
+    {
+        Some(9)
+    } else {
+        None
+    }
+}
+
+/// How well the text that a field holds says a name. A field in a list has no name of its own
+/// that tells it from the fields of the other rows: a person calls it by what it shows.
+fn tier_of_value(node: &Node, name: &Name) -> Option<u8> {
+    let value = node
+        .value_text()
+        .filter(|_| node.takes_text() && !node.is_secure())?;
+    tier_of_text(&value, name).filter(|tier| *tier < 9)
+}
+
+/// The place of an element among those of its kind, as a line that names the kind alone counts
+/// them: `click button #3`.
+pub fn place_in_kind(nodes: &[Node], index: usize) -> Option<usize> {
+    let selector = Selector {
+        role: Some(role_word(&nodes[index])),
+        name: String::new(),
+        index: None,
+        within: None,
+    };
+    targets(nodes, &selector, Purpose::Click)
+        .iter()
+        .position(|(at, _)| *at == index)
+        .map(|at| at + 1)
+}
+
+/// Whether an element is the app's own, and not a part of a web page.
+pub fn in_app(nodes: &[Node], index: usize) -> bool {
+    std::iter::successors(nodes[index].parent, |&at| nodes[at].parent)
+        .all(|at| !nodes[at].is("AXWebArea"))
+}
+
+/// Whether an element stands in a row of an app's own table, and not in one of a web page.
+fn in_row_of_app(nodes: &[Node], index: usize) -> bool {
+    in_app(nodes, index)
+        && std::iter::successors(nodes[index].parent, |&at| nodes[at].parent)
+            .any(|at| nodes[at].is("AXRow"))
+}
+
+/// What a row of a table shows, as the outline writes it in one line: the texts and the values
+/// of the fields in its cells, with commas between. A line may name the row by all of it.
+fn row_tier(nodes: &[Node], index: usize, name: &Name) -> Option<u8> {
+    if !nodes[index].is("AXRow") || !name.folded.contains(", ") {
+        return None;
+    }
+    tier_of_text(&row_cells(nodes, index).join(", "), name).filter(|tier| *tier < 9)
+}
+
+/// What the cells of a row show: its texts and the values of its fields, in their order.
+pub fn row_cells(nodes: &[Node], row: usize) -> Vec<String> {
+    let shown = |node: &Node| match node.role.as_str() {
+        "AXStaticText" => node.value_text(),
+        "AXTextField" if !node.is_secure() => node.value_text(),
+        _ => None,
+    };
+    nodes[row + 1..nodes[row].end.max(row + 1)]
+        .iter()
+        .filter_map(shown)
+        .filter(|text| !text.trim().is_empty())
+        .collect()
+}
+
+/// Whether a list still has a row whose cells show exactly these texts.
+pub fn shows_row(nodes: &[Node], cells: &[String]) -> bool {
+    (1..nodes.len()).any(|at| nodes[at].is("AXRow") && row_cells(nodes, at) == cells)
+}
+
+/// The elements that stand in the part of the window that a text names: the row, box, group or
+/// section that shows the text. An element is in the smallest such part around it, and of all
+/// candidates those in the smallest part are meant: of two boxes "Sync" and "Notifications" in
+/// one pane, the checkbox in the box "Sync" is in a smaller part that says "Sync" than the other.
+fn scoped(
+    nodes: &[Node],
+    candidates: Vec<(usize, u8)>,
+    part: &str,
+    name: &Name,
+) -> Vec<(usize, u8)> {
+    let folded = fold(part);
+    let part = Name {
+        numberless: None,
+        squashed: squash(part),
+        folded,
+    };
+    if part.folded.is_empty() {
+        return candidates;
+    }
+    let says: Vec<Option<u8>> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            let named = visible_texts(node)
+                .filter_map(|text| tier_of_text(&text, &part))
+                .min();
+            [
+                named,
+                tier_of_value(node, &part),
+                row_tier(nodes, index, &part),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        })
+        .collect();
+    // An exact text names a part before one that only starts with the words or holds them.
+    for loosest in [0, 4] {
+        let mut before = vec![0usize; nodes.len() + 1];
+        for (index, tier) in says.iter().enumerate() {
+            before[index + 1] =
+                before[index] + usize::from(tier.is_some_and(|tier| tier <= loosest));
+        }
+        let said_in = |from: usize, to: usize| before[to] - before[from];
+        let size_of_part = |index: usize| {
+            let own = said_in(index, nodes[index].end.max(index + 1));
+            // An element that says the text itself is the smallest part that says it. What it
+            // holds is in a part of the same size, so a row whose name ends in the words of a
+            // text in it does not win over that text.
+            // Not so a title: the heading "Delete row" is not the "Delete" in "Delete row". One
+            // text gives it the name and names the part, so it stands in the part around it that
+            // holds more than the title, as the button below it does.
+            let node = &nodes[index];
+            let title = !name.folded.is_empty()
+                && says[index].is_some_and(|tier| tier <= loosest)
+                && tier_of_value(node, &part).is_none()
+                && row_tier(nodes, index, &part).is_none()
+                && visible_texts(node)
+                    .filter(|text| tier_of_text(text, &part).is_some_and(|tier| tier <= loosest))
+                    .all(|text| tier_of_text(&text, name).is_some());
+            if own > 0 && !title {
+                return Some(nodes[index].end.max(index + 1) - index);
+            }
+            let mut at = nodes[index].parent;
+            while let Some(parent) = at {
+                let said = said_in(parent, nodes[parent].end);
+                let size = nodes[parent].end - parent;
+                if if title { said < size } else { said > own } {
+                    return Some(size);
+                }
+                at = nodes[parent].parent;
+            }
+            None
+        };
+        let sized: Vec<((usize, u8), usize)> = candidates
+            .iter()
+            .filter_map(|&candidate| Some((candidate, size_of_part(candidate.0)?)))
+            .collect();
+        if let Some(smallest) = sized.iter().map(|(_, size)| *size).min() {
+            return sized
+                .into_iter()
+                .filter(|(_, size)| *size == smallest)
+                .map(|(candidate, _)| candidate)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// What a click finds that names a button or a link when no element of that kind has the name:
+/// the element of another kind that has the name whole. A page may make a button from a plain
+/// element, which says no kind, and the outline then calls it a text.
+pub fn find_of_other_kind(nodes: &[Node], selector: &Selector) -> Found {
+    if !matches!(selector.role.as_deref(), Some("button" | "link"))
+        || selector.name.trim().is_empty()
+    {
+        return Found::Nothing;
+    }
+    let name = fold(&selector.name);
+    let whole = |index: usize| {
+        (index..nodes[index].end.max(index + 1))
+            .any(|at| visible_texts(&nodes[at]).any(|text| fold(&text) == name))
+    };
+    // A page makes a button from a plain element, not from an option: the option that carries
+    // the words of a button beside it, as Buy over a button Buy, is not what the line names.
+    let option =
+        |index: usize| nodes[index].is("AXRadioButton") && nodes[index].subrole != "AXTabButton";
+    let any = find(
+        nodes,
+        &Selector {
+            role: None,
+            ..selector.clone()
+        },
+        Purpose::Click,
+    );
+    // Of an option and a text with the same words, a search for any kind gives the option.
+    let found = match any {
+        Found::One { index, .. } if option(index) => find(
+            nodes,
+            &Selector {
+                role: Some("text".into()),
+                ..selector.clone()
+            },
+            Purpose::Click,
+        ),
+        other => other,
+    };
+    match found {
+        Found::One { index, control } if whole(index) && !option(index) => {
+            Found::One { index, control }
+        }
+        Found::Many(candidates) if candidates.iter().all(|&index| whole(index)) => {
+            let rest: Vec<usize> = candidates
+                .into_iter()
+                .filter(|&index| !option(index))
+                .collect();
+            match rest[..] {
+                [] => Found::Nothing,
+                [index] => Found::One {
+                    index,
+                    control: false,
+                },
+                _ => Found::Many(rest),
+            }
+        }
+        _ => Found::Nothing,
+    }
+}
+
+/// What a click means that names a button or a link, when what `found` of that kind has the
+/// name only as a part of its own and an element of another kind has it whole: that element. A
+/// page makes its button from a text, the outline calls it a text, and a button beside it whose
+/// name begins with the same words is not the one that the line names.
+pub fn whole_of_other_kind(nodes: &[Node], selector: &Selector, found: &Found) -> Option<Found> {
+    let whole = |index: usize| has_whole_name(&nodes[index], &selector.name);
+    let partial = match found {
+        Found::One { index, .. } => !whole(*index),
+        Found::Many(candidates) => !candidates.iter().any(|&index| whole(index)),
+        Found::Nothing => false,
+    };
+    Some(find_of_other_kind(nodes, selector)).filter(|other| partial && *other != Found::Nothing)
+}
+
+/// Whether the element is called just `name`, or shows just that.
+pub fn has_whole_name(node: &Node, name: &str) -> bool {
+    let name = fold(name);
+    fold(node.name()) == name || node.value_text().is_some_and(|value| fold(&value) == name)
 }
 
 /// The element a click on `index` presses: itself when it is a control, else the control or row
@@ -223,14 +473,28 @@ fn pressed_by_click(nodes: &[Node], index: usize) -> Option<usize> {
     if control(&nodes[index]) {
         return Some(index);
     }
+    // A row of a page's table is not a thing to press: the page listens on the cell or on a
+    // plain element in it, so the click goes to the very element that was named.
+    let native = in_app(nodes, index);
+    // A cell of a page is pressed where its one control or its one text is: the middle of the
+    // cell may be beside a small button, and a plain element takes the click only on itself.
+    if !native && nodes[index].is("AXCell") {
+        let inside = index + 1..nodes[index].end.max(index + 1);
+        let controls: Vec<usize> = inside.clone().filter(|&at| control(&nodes[at])).collect();
+        let leaves: Vec<usize> = inside.filter(|&at| nodes[at].end <= at + 1).collect();
+        match (&controls[..], &leaves[..]) {
+            (&[only], _) | (&[], &[only]) => return Some(only),
+            _ => {}
+        }
+    }
     let mut cell = nodes[index].is("AXCell").then_some(index);
     let mut at = nodes[index].parent;
     for _ in 0..5 {
         let Some(parent) = at else { break };
-        if control(&nodes[parent]) {
+        if control(&nodes[parent]) && (native || !nodes[parent].is("AXRow")) {
             return Some(parent);
         }
-        if nodes[parent].is("AXCell") {
+        if native && nodes[parent].is("AXCell") {
             cell = cell.or(Some(parent));
         }
         at = nodes[parent].parent;
@@ -251,7 +515,12 @@ fn named_by_content(
     };
     let mut found: Vec<(usize, u8)> = Vec::new();
     for node in nodes.iter().skip(1) {
-        let Some(tier) = tier(node, name, id_uses[node.id.as_str()] > 1) else {
+        let named = tier(node, name, id_uses[node.id.as_str()] > 1);
+        let Some(tier) = [named, tier_of_value(node, name)]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
             continue;
         };
         let mut at = node.parent;
@@ -286,12 +555,29 @@ fn captioned(nodes: &[Node], index: usize, name: &Name) -> Option<usize> {
                 .trim_end()
                 .ends_with(name.folded.as_str())
     };
+    // A term of a page's list of terms names the definition after it, wherever the page draws that.
+    let term = Some(index)
+        .filter(|_| node.subrole == "AXTerm")
+        .or_else(|| {
+            node.parent
+                .filter(|&parent| nodes[parent].subrole == "AXTerm")
+        });
+    if let Some(defined) = term
+        .map(|term| nodes[term].end)
+        .filter(|&next| next < nodes.len() && nodes[next].subrole == "AXDefinition")
+        && ends_with_the_name(super::tree::read_value(nodes, index))
+    {
+        return Some(defined);
+    }
     let says_the_name = matches!(node.role.as_str(), "AXStaticText" | "AXHeading")
         && node
             .value_text()
             .or_else(|| Some(node.name().to_owned()))
             .is_some_and(ends_with_the_name);
-    if !says_the_name {
+    // A price or a number is a value and labels nothing: a read by its own text means itself.
+    let is_number = name.folded.chars().any(|c| c.is_ascii_digit())
+        && !name.folded.chars().any(char::is_alphabetic);
+    if !says_the_name || is_number {
         return None;
     }
     let after = &nodes[node.end..];
@@ -361,8 +647,12 @@ pub fn find(nodes: &[Node], selector: &Selector, purpose: Purpose) -> Found {
             None => Found::Nothing,
         };
     }
+    // A row of an app's list is selected in view or out of it, so a row in view does not win
+    // over one of the same name further down another list.
+    let reachable =
+        |index: usize| nodes[index].on_screen || nodes[index].is("AXRow") && in_app(nodes, index);
     let rank =
-        |&(index, control): &(usize, bool)| (control, nodes[index].enabled, nodes[index].on_screen);
+        |&(index, control): &(usize, bool)| (control, nodes[index].enabled, reachable(index));
     let top = targets.iter().map(rank).max();
     targets.retain(|target| Some(rank(target)) == top);
     match targets[..] {
@@ -417,13 +707,53 @@ fn targets(nodes: &[Node], selector: &Selector, purpose: Purpose) -> Vec<(usize,
             // An empty name with a role means any element of that role.
             let any = name.folded.is_empty().then_some(0);
             any.or_else(|| tier(node, &name, id_uses[node.id.as_str()] > 1))
+                .or_else(|| row_tier(nodes, index, &name))
                 .map(|tier| (index, tier))
         })
         .collect();
+    let of_kind = |node: &Node| match &selector.role {
+        Some(role) => has_role(node, role),
+        None => true,
+    };
+    // A field that no name finds goes by the text it holds, as the outline shows it.
+    let by_value = || {
+        nodes
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, node)| of_kind(node))
+            .filter_map(|(index, node)| Some((index, tier_of_value(node, &name)?)))
+            .collect::<Vec<_>>()
+    };
+    // So does a click, when nothing with the name can be pressed: the name of a file stands in
+    // its row as a field, and beside the list as a plain text.
+    let unpressable = purpose == Purpose::Click
+        && ranked
+            .iter()
+            .all(|&(index, _)| in_app(nodes, index) && pressed_by_click(nodes, index).is_none());
+    let mut ranked = ranked;
+    if !name.folded.is_empty() && (ranked.is_empty() || unpressable) {
+        let held = by_value();
+        if !held.is_empty() {
+            ranked = held;
+        }
+    } else if !name.folded.is_empty() && purpose == Purpose::Click {
+        // A folder may stand in a sidebar by its name and in the list of files as a field: both
+        // are what the line may mean, and the line must say which.
+        for (index, tier) in by_value() {
+            if in_row_of_app(nodes, index) && !ranked.iter().any(|(other, _)| *other == index) {
+                ranked.push((index, tier));
+            }
+        }
+    }
     let ranked = if ranked.is_empty() {
         named_by_content(nodes, selector, &name, &id_uses)
     } else {
         ranked
+    };
+    let ranked = match &selector.within {
+        Some(part) => scoped(nodes, ranked, part, &name),
+        None => ranked,
     };
     let Some(best) = ranked.iter().map(|(_, tier)| *tier).min() else {
         return Vec::new();
@@ -505,6 +835,34 @@ mod tests {
         nodes
     }
 
+    #[test]
+    fn a_row_is_known_again_by_what_its_cells_show() {
+        let nodes = tree(&[
+            (0, "AXWindow", "Files", ""),
+            (1, "AXTable", "Files", ""),
+            (2, "AXRow", "", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXStaticText", "todo.txt", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXStaticText", "2 KB", ""),
+            (2, "AXRow", "", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXStaticText", "todo copy.txt", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXStaticText", "2 KB", ""),
+        ]);
+        assert_eq!(row_cells(&nodes, 2), ["todo.txt", "2 KB"]);
+        assert!(shows_row(
+            &nodes,
+            &["todo.txt".to_owned(), "2 KB".to_owned()]
+        ));
+        assert!(!shows_row(&nodes, &["todo.txt".to_owned()]));
+        assert!(!shows_row(
+            &nodes,
+            &["notes.md".to_owned(), "2 KB".to_owned()]
+        ));
+    }
+
     fn pick(nodes: &[Node], line: &str, purpose: Purpose) -> Found {
         let (role, name) = line
             .split_once('|')
@@ -512,12 +870,16 @@ mod tests {
         let (name, index) = name
             .split_once('#')
             .map_or((name, None), |(name, n)| (name, n.parse().ok()));
+        let (name, within) = name
+            .split_once('@')
+            .map_or((name, None), |(name, part)| (name, Some(part.to_owned())));
         find(
             nodes,
             &Selector {
                 role,
                 name: name.into(),
                 index,
+                within,
             },
             purpose,
         )
@@ -607,6 +969,45 @@ mod tests {
     }
 
     #[test]
+    fn reading_a_term_of_a_page_gives_its_definition() {
+        let mut nodes = tree(&[
+            (0, "AXWebArea", "Quote", ""),
+            (1, "AXGroup", "52-week low", ""),
+            (2, "AXStaticText", "52-week low", ""),
+            (1, "AXGroup", "", ""),
+            (2, "AXStaticText", "39.55", ""),
+            (1, "AXGroup", "52-week high", ""),
+            (2, "AXStaticText", "52-week high", ""),
+            (1, "AXGroup", "", ""),
+            (2, "AXStaticText", "47.55", ""),
+        ]);
+        for (at, subrole) in [
+            (1, "AXTerm"),
+            (3, "AXDefinition"),
+            (5, "AXTerm"),
+            (7, "AXDefinition"),
+        ] {
+            nodes[at].subrole = subrole.into();
+        }
+        let read = |role: Option<&str>, name: &str| match find(
+            &nodes,
+            &Selector {
+                role: role.map(str::to_owned),
+                name: name.into(),
+                index: None,
+                within: None,
+            },
+            Purpose::Read,
+        ) {
+            Found::One { index, .. } => crate::macos::tree::read_value(&nodes, index),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(read(Some("group"), "52-week low"), "39.55");
+        assert_eq!(read(None, "52-week high"), "47.55");
+        assert_eq!(read(Some("text"), "52-week low"), "39.55");
+    }
+
+    #[test]
     fn reading_a_caption_gives_what_it_labels() {
         let nodes = tree(&[
             (0, "AXWindow", "", ""),
@@ -632,6 +1033,13 @@ mod tests {
             (1, "AXStaticText", "¥268", ""),
         ]);
         assert_eq!(pick(&total, "合计", Purpose::Read), one(2));
+        // A price is a value: read by its own text, it is itself and not what stands after it.
+        let priced = tree(&[
+            (0, "AXWindow", "", ""),
+            (1, "AXStaticText", "¥708", ""),
+            (1, "AXStaticText", "Seller Dou · Bao'an", ""),
+        ]);
+        assert_eq!(pick(&priced, "¥708", Purpose::Read), one(1));
         assert_eq!(
             pick(&nodes, "芯片", Purpose::Click),
             Found::One {
@@ -668,7 +1076,8 @@ mod tests {
                 &Selector {
                     role: Some("text".into()),
                     name: "外观".into(),
-                    index: None
+                    index: None,
+                    within: None
                 }
             ),
             [6]
@@ -709,6 +1118,336 @@ mod tests {
         assert_eq!(
             pick(&nodes, "赞 13", Purpose::Click),
             Found::Many(vec![2, 3])
+        );
+    }
+
+    fn form() -> Vec<Node> {
+        let mut nodes = tree(&[
+            (0, "AXWindow", "Form", ""),
+            (1, "AXTable", "", ""),
+            (2, "AXRow", "", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXTextField", "", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXTextField", "", ""),
+            (2, "AXRow", "", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXTextField", "", ""),
+            (3, "AXCell", "", ""),
+            (4, "AXTextField", "", ""),
+            (1, "AXGroup", "", ""),
+            (2, "AXGroup", "", ""),
+            (3, "AXStaticText", "Sync", ""),
+            (3, "AXCheckBox", "Enable", ""),
+            (2, "AXGroup", "", ""),
+            (3, "AXStaticText", "Notifications", ""),
+            (3, "AXCheckBox", "Enable", ""),
+            (1, "AXTextField", "Search", ""),
+        ]);
+        for (index, label, value) in [
+            (4, "Item", "Paper"),
+            (6, "Qty", "3"),
+            (9, "Item", "Folders"),
+            (11, "Qty", "4"),
+        ] {
+            nodes[index].label = label.into();
+            nodes[index].value = Some(Value::Text(value.into()));
+        }
+        nodes[19].value = Some(Value::Text("Folders".into()));
+        nodes
+    }
+
+    #[test]
+    fn a_field_goes_by_the_text_it_holds_when_no_name_finds_one() {
+        let nodes = form();
+        assert_eq!(pick(&nodes, "Paper", Purpose::Click), one(4));
+        assert_eq!(pick(&nodes, "field|paper", Purpose::Type), one(4));
+        // A row goes by what its fields hold, and a click on it presses the row.
+        assert_eq!(pick(&nodes, "row|Paper", Purpose::Click), one(2));
+        // A name comes before a value: the field "Search" holds "Folders" too.
+        assert_eq!(pick(&nodes, "Search", Purpose::Type), one(19));
+        assert_eq!(
+            pick(&nodes, "Folders", Purpose::Click),
+            Found::Many(vec![9, 19])
+        );
+        assert_eq!(pick(&nodes, "row|Folders", Purpose::Click), one(7));
+        // A row of a sidebar with the name of a field in the table: the line must say which.
+        let mut with_sidebar = nodes.clone();
+        with_sidebar[0].end += 2;
+        with_sidebar.push(Node {
+            role: "AXRow".into(),
+            enabled: true,
+            on_screen: true,
+            parent: Some(0),
+            end: 22,
+            ..Node::default()
+        });
+        with_sidebar.push(Node {
+            role: "AXStaticText".into(),
+            value: Some(Value::Text("Paper".into())),
+            enabled: true,
+            on_screen: true,
+            parent: Some(20),
+            end: 22,
+            ..Node::default()
+        });
+        assert_eq!(
+            pick(&with_sidebar, "Paper", Purpose::Click),
+            Found::Many(vec![20, 4])
+        );
+        assert_eq!(
+            pick(&with_sidebar, "row|Paper", Purpose::Click),
+            Found::Many(vec![2, 20])
+        );
+        assert_eq!(pick(&with_sidebar, "field|Paper", Purpose::Click), one(4));
+        // The row of the table may be out of view: it is as much a row of that name.
+        let mut out_of_view = with_sidebar.clone();
+        (2..7).for_each(|at| out_of_view[at].on_screen = false);
+        assert_eq!(
+            pick(&out_of_view, "row|Paper", Purpose::Click),
+            Found::Many(vec![2, 20])
+        );
+        // A plain text that says the name too, as a preview does, cannot be pressed: the field can.
+        let mut with_preview = nodes.clone();
+        with_preview[0].end += 1;
+        with_preview.push(Node {
+            role: "AXStaticText".into(),
+            value: Some(Value::Text("Paper".into())),
+            enabled: true,
+            on_screen: true,
+            parent: Some(0),
+            end: 21,
+            ..Node::default()
+        });
+        assert_eq!(pick(&with_preview, "Paper", Purpose::Click), one(4));
+    }
+
+    #[test]
+    fn an_element_is_found_in_the_part_of_the_window_that_a_text_names() {
+        let nodes = form();
+        assert_eq!(
+            pick(&nodes, "Enable", Purpose::Click),
+            Found::Many(vec![15, 18])
+        );
+        assert_eq!(pick(&nodes, "Enable@Sync", Purpose::Click), one(15));
+        assert_eq!(
+            pick(&nodes, "checkbox|Enable@notifications", Purpose::Click),
+            one(18)
+        );
+        assert_eq!(pick(&nodes, "Qty@Folders", Purpose::Type), one(11));
+        // The part may be the row as the outline writes it, and so may the name of a row.
+        assert_eq!(pick(&nodes, "Qty@Folders, 4", Purpose::Type), one(11));
+        assert_eq!(pick(&nodes, "row|Paper, 3", Purpose::Click), one(2));
+        assert_eq!(pick(&nodes, "Folders, 4", Purpose::Click), one(7));
+        // The part may be the element itself: the field "Item" that holds "Folders".
+        assert_eq!(pick(&nodes, "Item@Folders", Purpose::Type), one(9));
+        assert_eq!(pick(&nodes, "field|Qty@Paper", Purpose::Type), one(6));
+        // A kind alone, in a part.
+        assert_eq!(pick(&nodes, "checkbox|@Sync", Purpose::Click), one(15));
+        // The whole window is a part too, and the smallest part that says the text wins.
+        assert_eq!(pick(&nodes, "Search@Form", Purpose::Type), one(19));
+        assert_eq!(
+            pick(&nodes, "Enable@Nowhere", Purpose::Click),
+            Found::Nothing
+        );
+        // A part that only starts with the words is taken when none says them exactly.
+        assert_eq!(pick(&nodes, "Enable@Notif", Purpose::Click), one(18));
+    }
+
+    #[test]
+    fn a_click_on_a_button_that_the_page_made_from_a_text_finds_the_text() {
+        let nodes = tree(&[
+            (0, "AXWindow", "Booking", ""),
+            (1, "AXButton", "Back", ""),
+            (1, "AXStaticText", "Next", ""),
+            (1, "AXStaticText", "Next steps are below", ""),
+        ]);
+        let button = |name: &str| Selector {
+            role: Some("button".into()),
+            name: name.into(),
+            index: None,
+            within: None,
+        };
+        assert_eq!(
+            find(&nodes, &button("Next"), Purpose::Click),
+            Found::Nothing
+        );
+        assert_eq!(
+            find_of_other_kind(&nodes, &button("Next")),
+            Found::One {
+                index: 2,
+                control: false
+            }
+        );
+        // An option with the words of the button is not the button: Sell over a button that
+        // still says Buy, or beside the text that the page made the button from.
+        let ticket = tree(&[
+            (0, "AXWindow", "Ticket", ""),
+            (1, "AXRadioButton", "Buy", ""),
+            (1, "AXRadioButton", "Sell", ""),
+            (1, "AXStaticText", "Buy", ""),
+        ]);
+        assert_eq!(find_of_other_kind(&ticket, &button("Sell")), Found::Nothing);
+        assert_eq!(
+            find_of_other_kind(&ticket, &button("Buy")),
+            Found::One {
+                index: 3,
+                control: false
+            }
+        );
+        // A button whose name only begins with the words is not the one that the line names.
+        let send = tree(&[
+            (0, "AXWindow", "Chat", ""),
+            (1, "AXButton", "Send a file", ""),
+            (1, "AXTextArea", "Message", ""),
+            (1, "AXStaticText", "Send", ""),
+        ]);
+        let found = find(&send, &button("Send"), Purpose::Click);
+        assert_eq!(
+            found,
+            Found::One {
+                index: 1,
+                control: true
+            }
+        );
+        assert_eq!(
+            whole_of_other_kind(&send, &button("Send"), &found),
+            Some(Found::One {
+                index: 3,
+                control: false
+            })
+        );
+        assert!(has_whole_name(&send[3], "send") && !has_whole_name(&send[1], "Send"));
+        let found = find(&send, &button("Send a file"), Purpose::Click);
+        assert_eq!(
+            whole_of_other_kind(&send, &button("Send a file"), &found),
+            None
+        );
+        // Only the whole name counts, and only for a kind that a page fakes.
+        assert_eq!(
+            find_of_other_kind(&nodes, &button("Next steps")),
+            Found::Nothing
+        );
+        assert_eq!(
+            find_of_other_kind(
+                &nodes,
+                &Selector {
+                    role: Some("checkbox".into()),
+                    ..button("Next")
+                }
+            ),
+            Found::Nothing
+        );
+    }
+
+    #[test]
+    fn a_click_in_a_table_of_a_page_presses_the_named_element_and_in_a_native_table_the_row() {
+        let table = |outer: &'static str| {
+            tree(&[
+                (0, "AXWindow", "Sheet", ""),
+                (1, outer, "", ""),
+                (2, "AXTable", "", ""),
+                (3, "AXRow", "", ""),
+                (4, "AXCell", "", ""),
+                (5, "AXStaticText", "R-7", ""),
+                (4, "AXCell", "", ""),
+                (5, "AXStaticText", "Delete", ""),
+            ])
+        };
+        let mut page = table("AXWebArea");
+        // A browser names a row by the names of its cells.
+        page[3].title = "R-7 Delete".into();
+        let text = |name: &str| Selector {
+            role: Some("text".into()),
+            name: name.into(),
+            index: None,
+            within: None,
+        };
+        assert_eq!(
+            find(&page, &text("Delete"), Purpose::Click),
+            Found::One {
+                index: 7,
+                control: false
+            }
+        );
+        assert_eq!(
+            find(
+                &page,
+                &Selector {
+                    role: Some("button".into()),
+                    within: Some("R-7".into()),
+                    ..text("Delete")
+                },
+                Purpose::Click
+            ),
+            Found::Nothing
+        );
+        assert_eq!(
+            find_of_other_kind(
+                &page,
+                &Selector {
+                    role: Some("button".into()),
+                    within: Some("R-7".into()),
+                    ..text("Delete")
+                }
+            ),
+            Found::One {
+                index: 7,
+                control: false
+            }
+        );
+        // A cell is pressed on the one thing in it.
+        assert_eq!(
+            find(
+                &page,
+                &Selector {
+                    role: Some("cell".into()),
+                    ..text("Delete")
+                },
+                Purpose::Click
+            ),
+            Found::One {
+                index: 7,
+                control: true
+            }
+        );
+        // The title of a dialog is not the button that has a word of it.
+        let dialog = tree(&[
+            (0, "AXWindow", "Sheet", ""),
+            (1, "AXWebArea", "", ""),
+            (2, "AXGroup", "Delete row", ""),
+            (3, "AXHeading", "Delete row", ""),
+            (4, "AXStaticText", "Delete row", ""),
+            (3, "AXStaticText", "Delete R-7? This cannot be undone.", ""),
+            (3, "AXButton", "Cancel", ""),
+            (3, "AXStaticText", "Delete", ""),
+        ]);
+        let in_dialog = |role: &str| Selector {
+            role: Some(role.into()),
+            within: Some("Delete row".into()),
+            ..text("Delete")
+        };
+        assert_eq!(
+            find(&dialog, &in_dialog("text"), Purpose::Click),
+            Found::One {
+                index: 7,
+                control: false
+            }
+        );
+        assert_eq!(
+            find_of_other_kind(&dialog, &in_dialog("button")),
+            Found::One {
+                index: 7,
+                control: false
+            }
+        );
+        let native = table("AXScrollArea");
+        assert_eq!(
+            find(&native, &text("Delete"), Purpose::Click),
+            Found::One {
+                index: 3,
+                control: true
+            }
         );
     }
 

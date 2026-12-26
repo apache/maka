@@ -108,6 +108,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
             role: Some(role_word(node)),
             name: node.name().trim().to_owned(),
             index: None,
+            within: None,
         };
         if usable(&selector.name) && finds(nodes, &selector, member) {
             return Ok(selector);
@@ -129,6 +130,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
                 role: Some("text".into()),
                 name: words,
                 index: None,
+                within: None,
             };
             if finds(nodes, &selector, member) {
                 return Ok(selector);
@@ -145,6 +147,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
             role: Some(role_word(node)),
             name: id.to_owned(),
             index: None,
+            within: None,
         };
         if finds(nodes, &selector, member) {
             return Ok(selector);
@@ -160,6 +163,7 @@ fn name(nodes: &[Node], members: &[usize], text: &str) -> Result<Selector, Strin
             role: Some("textarea".into()),
             name: String::new(),
             index: None,
+            within: None,
         };
         if finds(nodes, &selector, member) {
             return Ok(selector);

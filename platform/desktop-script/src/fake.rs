@@ -35,6 +35,8 @@ pub struct FakeDesktop {
     pub prepared: Vec<String>,
     open: bool,
     display: String,
+    /// A dialog that is open over the window, as its outline.
+    pub dialog: Option<String>,
 }
 
 impl FakeDesktop {
@@ -44,6 +46,7 @@ impl FakeDesktop {
             prepared: Vec::new(),
             open: false,
             display: "0".into(),
+            dialog: None,
         }
     }
 
@@ -83,6 +86,10 @@ impl FakeDesktop {
 }
 
 impl Desktop for FakeDesktop {
+    fn open_dialog(&mut self) -> Option<String> {
+        self.dialog.clone()
+    }
+
     fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
         if let Some(reason) = self.reach(command).and_then(|reach| gate(&reach)) {
             return Outcome::Withheld { reason };
@@ -118,8 +125,9 @@ impl Desktop for FakeDesktop {
             Command::Click { target } if target.name == "7" => Outcome::Done,
             Command::Read {
                 target: Some(target),
+                ..
             } if target.name == "Display" => Outcome::Value(self.display.clone()),
-            Command::Read { target: None } => Outcome::Outline(self.outline()),
+            Command::Read { target: None, .. } => Outcome::Outline(self.outline()),
             Command::Wait { text, .. } if *text == self.display => Outcome::Done,
             Command::Key { .. } => Outcome::Done,
             other => Outcome::Failed {

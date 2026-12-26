@@ -23,7 +23,7 @@ use super::{failed, steps};
 use crate::{Completion, Decision, Evidence, Prompt, Safety, Turn};
 use maka_agent_facts::{model::ModelFinishReason, tools::ToolError};
 use maka_desktop_script::{
-    desktop::{Act, Desktop, Gate, Outcome, Reach, Stopped},
+    desktop::{Act, Desktop, Gate, Outcome, Reach, Stopped, Wall},
     driver::{Driver, GaveUp, Line},
     macos::MacDesktop,
     model::{MAX_TOKENS, Message, Model, ModelError, Piece, Pieces, Role},
@@ -300,6 +300,45 @@ impl Desktop for Halting<'_> {
     fn obstacle(&mut self) -> Option<String> {
         self.desktop.obstacle()
     }
+    fn open_dialog(&mut self) -> Option<String> {
+        self.desktop.open_dialog()
+    }
+    fn unseen(&mut self) -> Option<String> {
+        self.desktop.unseen()
+    }
+    fn settle(&mut self) {
+        if !(self.halted)() {
+            self.desktop.settle();
+        }
+    }
+    fn cells_of_read(&mut self) -> Vec<String> {
+        self.desktop.cells_of_read()
+    }
+    fn left_of_every(&mut self, goal: &str) -> Option<(String, Vec<String>)> {
+        self.desktop.left_of_every(goal)
+    }
+    fn left_out(&mut self, goal: &str) -> Option<String> {
+        self.desktop.left_out(goal)
+    }
+    fn kept(&mut self) -> Vec<String> {
+        self.desktop.kept()
+    }
+    fn wall(&mut self) -> Option<Wall> {
+        if (self.halted)() {
+            return None;
+        }
+        self.desktop.wall()
+    }
+    fn pause(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while !(self.halted)() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            self.desktop.pause(left.min(POLL));
+        }
+    }
     fn personal(&mut self) -> Vec<String> {
         self.desktop.personal()
     }
@@ -456,8 +495,10 @@ fn run(job: &Job, desktop: &mut dyn Desktop, emergency: Stopped) -> Result<Value
     let stopped = end.get().map(End::reason).or(match &report.outcome {
         Ok(_) => None,
         Err(GaveUp::Withheld { .. }) => Some("denied"),
-        Err(GaveUp::Stopped { .. }) => Some("user_input"),
-        Err(GaveUp::OutOfRounds | GaveUp::Model(_)) => Some("step_failed"),
+        Err(GaveUp::Stopped { .. } | GaveUp::Verification { .. }) => Some("user_input"),
+        Err(GaveUp::OutOfRounds | GaveUp::Model(_) | GaveUp::Declined { .. }) => {
+            Some("step_failed")
+        }
     });
     Ok(json!({
         "executed": executed,
@@ -492,6 +533,9 @@ mod tests {
         during_act: Option<Arc<AtomicBool>>,
         heeds: Option<Stopped>,
         panics: bool,
+        wall: Option<Wall>,
+        pauses: usize,
+        during_pause: Option<Arc<AtomicBool>>,
     }
 
     impl Desktop for Scene {
@@ -556,6 +600,15 @@ mod tests {
         }
         fn halted(&mut self) -> Option<String> {
             self.halted.take()
+        }
+        fn wall(&mut self) -> Option<Wall> {
+            self.wall.clone()
+        }
+        fn pause(&mut self, _: Duration) {
+            self.pauses += 1;
+            if let Some(escape) = &self.during_pause {
+                escape.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -849,6 +902,21 @@ mod tests {
         // The desktop was given the question that ends a text between two keys.
         assert!(goal.scene.heeds.as_ref().is_some_and(|stopped| stopped()));
         // An emergency ends the whole call: Safety and the model watch this token.
+        assert!(goal.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_double_escape_while_the_goal_waits_at_a_check_ends_the_wait_and_the_goal() {
+        let mut goal = Goal::new(Decision::Allow, false);
+        goal.scene.wall = Some(Wall {
+            what: "Verify you are human".into(),
+            app: "Notes".into(),
+            tab: String::new(),
+        });
+        goal.scene.during_pause = Some(goal.escape.clone());
+        let result = goal.run();
+        assert_eq!(result["stop"]["reason"], "emergency");
+        assert_eq!(goal.scene.pauses, 1);
         assert!(goal.cancel.is_cancelled());
     }
 

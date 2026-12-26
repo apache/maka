@@ -41,6 +41,32 @@ pub enum Outcome {
     /// The command must not run on a model's word: it would commit what the person did not ask
     /// for, or it needs what only the person may give, such as a password. The goal ends here.
     Withheld { reason: String },
+    /// The command would commit what the person's own words rule out, as a payment for "do not
+    /// pay". It did not run. What the goal asks for may be done all the same, so the script may
+    /// still look, read and answer; no later line of it acts.
+    RuledOut { reason: String },
+}
+
+/// A check that only the person can pass and that stands in the way now: a CAPTCHA, a slider, a
+/// page that asks whether one is human. A desktop does nothing to it and nothing behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wall {
+    /// What the window calls it.
+    pub what: String,
+    pub app: String,
+    /// The tab or window that shows it; empty when it has no name.
+    pub tab: String,
+}
+
+impl Wall {
+    /// Where it is, as one says it to the person.
+    pub fn place(&self) -> String {
+        if self.tab.is_empty() {
+            self.app.clone()
+        } else {
+            format!("{}, in the tab {:?}", self.app, self.tab)
+        }
+    }
 }
 
 /// What a command is about to do.
@@ -181,6 +207,10 @@ pub trait Desktop {
     /// outcome `Withheld`, with nothing done.
     fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome;
 
+    /// Runs before a script answers or ends: a desktop that put off a step of a line, such as
+    /// the choice of a window, takes it now.
+    fn settle(&mut self) {}
+
     /// What a model should know before it writes the first line for `goal`: the apps that are
     /// open, and an outline of the window the goal most likely concerns. Cheap enough to call
     /// before every model request.
@@ -198,6 +228,60 @@ pub trait Desktop {
     /// outline of it. A script that ends while one is up may not have done what it says.
     fn obstacle(&mut self) -> Option<String> {
         None
+    }
+
+    /// A dialog inside the window that was not there when the goal began and that is open now,
+    /// once the app has finished with the commands so far: an outline of it. An answer that says
+    /// the goal is done while such a dialog waits for its own answer may say what has not happened.
+    fn open_dialog(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The window as it is now, when the last command pressed a control, or typed into one whose
+    /// value cannot be read, and nothing showed an effect once the app had its time: no element
+    /// came, went or changed. `None` when an effect was seen, and when the last command was of
+    /// another kind. An answer that says the command did its work is then held back once.
+    fn unseen(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The cells of the row that the last read took, when it took a row. A line that types such
+    /// a read types every cell.
+    fn cells_of_read(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// For a goal that asks for every thing of a kind: the rows that the lists of the window still
+    /// show, in view or out of it, that say the word of the goal which every row that the lines
+    /// gave a command for says, and that the lines did not choose. An answer is then held back
+    /// once. The first text is that word. Nothing for any other goal, at no cost.
+    fn left_of_every(&mut self, _goal: &str) -> Option<(String, Vec<String>)> {
+        None
+    }
+
+    /// A window of the app that `goal` names, when lines ran for the goal and none of them ran in
+    /// a window that the goal names: what the goal asks for there has not happened. An answer is
+    /// then held back once.
+    fn left_out(&mut self, _goal: &str) -> Option<String> {
+        None
+    }
+
+    /// The rows of lists that the lines chose and then gave a command for, and that the window
+    /// still shows once the app has had its time, each by what its cells say. Each is told once.
+    /// An answer that says such a row was deleted is held back: the command did something else.
+    fn kept(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The check that only the person can pass, if the window shows one now. A command that would
+    /// act on it or behind it fails and does nothing.
+    fn wall(&mut self) -> Option<Wall> {
+        None
+    }
+
+    /// Lets this much time pass while the goal waits for the person.
+    fn pause(&mut self, time: Duration) {
+        std::thread::sleep(time);
     }
 
     /// Whether this desktop itself withholds a click that commits what the goal does not ask for.

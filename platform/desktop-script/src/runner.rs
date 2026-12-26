@@ -22,6 +22,7 @@
 
 use std::time::Duration;
 
+use crate::compute::{self, Mark};
 use crate::desktop::{Desktop, Gate, Outcome};
 use crate::script::{Command, parse_line};
 
@@ -39,6 +40,8 @@ pub enum Step {
     Outline(String),
     /// `say`: the script is over and this is the answer, with `{n}` filled in.
     Said(String),
+    /// Not a line of the script: what the engine tells the person while the goal runs.
+    Notice(String),
     /// The script stops here. Lines after it do not run.
     Failed {
         line: String,
@@ -54,8 +57,11 @@ pub struct Runner {
     answer: Option<String>,
     failed: bool,
     withheld: Option<String>,
+    declined: Option<String>,
     ran: usize,
     held: Option<Duration>,
+    /// Why a line was refused that the person's words rule out. After it no line acts.
+    ruled_out: Option<String>,
 }
 
 impl Runner {
@@ -86,6 +92,11 @@ impl Runner {
         self.withheld.take()
     }
 
+    /// Why the script said that the goal is not done, once.
+    pub fn take_declined(&mut self) -> Option<String> {
+        self.declined.take()
+    }
+
     /// The number of commands that ran.
     pub fn ran(&self) -> usize {
         self.ran
@@ -112,14 +123,45 @@ impl Runner {
             Ok(Some(command)) => command,
             Err(error) => return self.fail(line, error.to_string(), String::new()),
         };
+        if let Command::Type { text, .. } = &command
+            && let Some(n) = self.empty_read_in(text)
+        {
+            // A field that gets the text of an empty read gets nothing, and the line would count as typed.
+            let reason = format!(
+                "{{{n}}} is empty: the read found no text there, so nothing was typed. Read the element that shows the value, and not the field that is to be filled. A read of a row gives every cell of the row: where one cell is wanted, type its text as the row shows it"
+            );
+            return self.fail(line, reason, String::new());
+        }
         if let Command::Say { text } = &command {
+            // An answer around a value that is empty tells the person nothing, whatever its words.
+            if let Some(n) = self.empty_read_in(text) {
+                let reason = format!(
+                    "{{{n}}} is empty: the read found no text there, so this is no answer. If the goal asks to do something, do what is still needed and say that it is done; if it asks for a value, read the element that shows it"
+                );
+                return self.fail(line, reason, String::new());
+            }
             let answer = match self.fill(text) {
                 Ok(answer) => answer,
                 Err(reason) => return self.fail(line, reason, String::new()),
             };
+            desktop.settle();
             self.transcript.push(format!("said: {answer}"));
             self.answer = Some(answer.clone());
             return Step::Said(answer);
+        }
+        if let Command::Stop { reason } = &command {
+            let reason = match self.fill(reason) {
+                Ok(reason) => reason,
+                Err(reason) => return self.fail(line, reason, String::new()),
+            };
+            desktop.settle();
+            self.declined = Some(reason.clone());
+            return self.fail(line, reason, String::new());
+        }
+        if let Some(reason) = self.ruled_out.clone().filter(|_| !command.is_read_only()) {
+            let reason = format!("{reason}. After that refusal no line acts for this goal");
+            self.withheld = Some(reason.clone());
+            return self.fail(line, reason, String::new());
         }
         let command = match command {
             Command::Type { field, text } => match self.fill(&text) {
@@ -158,6 +200,13 @@ impl Runner {
             Outcome::Withheld { reason } => {
                 self.withheld = Some(reason.clone());
                 self.fail(line, reason, String::new())
+            }
+            Outcome::RuledOut { reason } => {
+                self.ruled_out = Some(reason.clone());
+                let told = format!(
+                    "{reason}. It was not pressed, and no further line acts for this goal. If what the goal asks for is done without this press, write the say line and tell what was left undone on purpose; if it is not, end with stop"
+                );
+                self.fail(line, told, String::new())
             }
         }
     }
@@ -205,33 +254,58 @@ impl Runner {
         }
     }
 
-    /// Puts read values in the places of `{1}`, `{2}`, ... A number without a read is an error:
-    /// the text would reach the person or the app with the braces in it.
+    /// The first `{n}` in a text whose read found nothing.
+    fn empty_read_in(&self, text: &str) -> Option<usize> {
+        (1..=self.reads.len())
+            .find(|n| self.reads[n - 1].trim().is_empty() && text.contains(&format!("{{{n}}}")))
+    }
+
+    /// A text with the read values in the places of its `{n}`, when it has such places and each
+    /// has its read.
+    pub fn with_reads(&self, text: &str) -> Option<String> {
+        text.contains('{').then(|| self.fill(text).ok()).flatten()
+    }
+
+    /// The first `{n}` in a text whose read took a text of several lines, with their count.
+    pub fn whole_text_in(&self, text: &str) -> Option<(usize, usize)> {
+        let lines = |n: usize| {
+            self.reads[n - 1]
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        };
+        (1..=self.reads.len())
+            .find(|&n| lines(n) > 1 && text.contains(&format!("{{{n}}}")))
+            .map(|n| (n, lines(n)))
+    }
+
+    /// Puts read values in the places of `{1}`, `{2}`, ..., and the result in the place of an
+    /// expression over them, as `{1+2}`. A number without a read is an error: the text would
+    /// reach the person or the app with the braces in it.
     fn fill(&self, text: &str) -> Result<String, String> {
         let mut out = String::new();
         let mut rest = text;
         while let Some(open) = rest.find('{') {
             let after = &rest[open + 1..];
-            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-            if digits == 0 || !after[digits..].starts_with('}') {
+            let Some((mark, length)) = compute::mark(after) else {
                 out.push_str(&rest[..=open]);
                 rest = after;
                 continue;
-            }
-            let slot = &after[..digits];
-            let value = slot
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| self.reads.get(n.checked_sub(1)?));
-            let Some(value) = value else {
-                return Err(format!(
-                    "there is no {{{slot}}}: {} values were read so far. Read the value first, or leave {{{slot}}} out",
-                    self.reads.len()
-                ));
             };
             out.push_str(&rest[..open]);
-            out.push_str(value);
-            rest = &after[digits + 1..];
+            match mark {
+                Mark::Slot(slot) => {
+                    let Some(value) = slot.checked_sub(1).and_then(|at| self.reads.get(at)) else {
+                        return Err(format!(
+                            "there is no {{{slot}}}: {} values were read so far. Read the value first, or leave {{{slot}}} out",
+                            self.reads.len()
+                        ));
+                    };
+                    out.push_str(value);
+                }
+                Mark::Sum(expression) => out.push_str(&compute::evaluate(expression, &self.reads)?),
+            }
+            rest = &after[length..];
         }
         out.push_str(rest);
         Ok(out)
@@ -262,6 +336,23 @@ mod tests {
     }
 
     #[test]
+    fn a_script_that_says_the_goal_is_not_done_ends_without_an_answer() {
+        let mut desktop = FakeDesktop::calculator();
+        let mut runner = Runner::new();
+        let steps = runner.script(&mut desktop, "open \"Calculator\"\nread \"Display\"\nstop \"It shows {1}, and no key changes it\"\nsay \"Done\"");
+        assert!(
+            matches!(&steps[2], Step::Failed { reason, .. } if reason == "It shows 0, and no key changes it")
+        );
+        assert_eq!(steps[3], Step::Skipped);
+        assert_eq!(runner.answer(), None);
+        assert_eq!(
+            runner.take_declined().as_deref(),
+            Some("It shows 0, and no key changes it")
+        );
+        assert_eq!(runner.take_declined(), None);
+    }
+
+    #[test]
     fn a_number_without_a_read_stops_the_script() {
         let mut desktop = FakeDesktop::calculator();
         let mut runner = Runner::new();
@@ -274,6 +365,157 @@ mod tests {
         let mut runner = Runner::new();
         runner.script(&mut desktop, "read \"Display\"\nsay \"{1}{1} {x} {\"");
         assert_eq!(runner.answer(), Some("00 {x} {"));
+    }
+
+    #[test]
+    fn a_line_computes_with_read_values_and_types_or_says_the_result() {
+        let mut desktop = FakeDesktop::calculator();
+        let mut runner = Runner::new();
+        runner
+            .reads
+            .extend(["12".to_owned(), "36".to_owned(), "58".to_owned()]);
+        let steps = runner.script(&mut desktop, "open \"Calculator\"\ntype \"{1+2+3}\"\nsay \"The sum of {1}, {2} and {3} is {1+2+3}.\"");
+        assert_eq!(
+            desktop.commands.last(),
+            Some(&Command::Type {
+                field: None,
+                text: "106".into()
+            })
+        );
+        assert_eq!(
+            steps[2],
+            Step::Said("The sum of 12, 36 and 58 is 106.".into())
+        );
+        // A constant without a decimal point is taken for a read, and the line says so.
+        let mut runner = Runner::new();
+        runner.reads.push("12".to_owned());
+        let steps = runner.script(&mut desktop, "type \"{1*6}\"");
+        assert!(
+            matches!(&steps[0], Step::Failed { reason, .. } if reason.contains("there is no {6}") && reason.contains("6.0")),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn after_a_press_that_the_persons_words_rule_out_the_script_may_answer_and_no_line_acts() {
+        struct Ruling(FakeDesktop);
+        impl Desktop for Ruling {
+            fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
+                match command {
+                    Command::Click { target } if target.name == "Pay" => Outcome::RuledOut {
+                        reason: "button \"Pay\": the request says not to pay".into(),
+                    },
+                    _ => self.0.run(command, gate),
+                }
+            }
+            fn context(&mut self, goal: &str) -> String {
+                self.0.context(goal)
+            }
+        }
+        // The answer still counts: the lines before the refusal may have reached the goal.
+        let mut desktop = Ruling(FakeDesktop::calculator());
+        let mut runner = Runner::new();
+        runner.line(&mut desktop, "open \"Calculator\"", &mut |_| None);
+        let step = runner.line(&mut desktop, "click button \"Pay\"", &mut |_| None);
+        assert!(
+            matches!(&step, Step::Failed { reason, .. } if reason.contains("says not to pay") && reason.contains("no further line acts")),
+            "{step:?}"
+        );
+        assert_eq!(runner.take_withheld(), None);
+        runner.resume();
+        assert!(matches!(
+            runner.line(&mut desktop, "read \"Display\"", &mut |_| None),
+            Step::Read { .. }
+        ));
+        assert_eq!(
+            runner.line(
+                &mut desktop,
+                "say \"Cancelled, and nothing was paid.\"",
+                &mut |_| None
+            ),
+            Step::Said("Cancelled, and nothing was paid.".into())
+        );
+        // A line that acts after the refusal ends the goal, whatever it presses.
+        let mut desktop = Ruling(FakeDesktop::calculator());
+        let mut runner = Runner::new();
+        runner.line(&mut desktop, "open \"Calculator\"", &mut |_| None);
+        runner.line(&mut desktop, "click button \"Pay\"", &mut |_| None);
+        runner.resume();
+        let before = desktop.0.commands.len();
+        assert!(matches!(
+            runner.line(&mut desktop, "type \"1\"", &mut |_| None),
+            Step::Failed { .. }
+        ));
+        assert_eq!(desktop.0.commands.len(), before);
+        assert!(
+            runner
+                .take_withheld()
+                .is_some_and(|reason| reason.contains("says not to pay"))
+        );
+    }
+
+    #[test]
+    fn a_desktop_takes_the_steps_that_it_put_off_before_the_script_answers_or_stops() {
+        struct Putting(FakeDesktop, usize);
+        impl Desktop for Putting {
+            fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
+                self.0.run(command, gate)
+            }
+            fn context(&mut self, goal: &str) -> String {
+                self.0.context(goal)
+            }
+            fn settle(&mut self) {
+                self.1 += 1;
+            }
+        }
+        let mut desktop = Putting(FakeDesktop::calculator(), 0);
+        let mut runner = Runner::new();
+        runner.line(&mut desktop, "open \"Calculator\"", &mut |_| None);
+        runner.line(&mut desktop, "read \"Display\"", &mut |_| None);
+        assert_eq!(desktop.1, 0);
+        runner.line(&mut desktop, "say \"It shows {1}\"", &mut |_| None);
+        assert_eq!(desktop.1, 1);
+        let mut runner = Runner::new();
+        runner.line(&mut desktop, "stop \"no more\"", &mut |_| None);
+        assert_eq!(desktop.1, 2);
+    }
+
+    #[test]
+    fn the_text_of_an_empty_read_is_not_typed_and_a_read_of_several_lines_is_known() {
+        let mut runner = Runner::new();
+        runner.reads = vec![
+            String::new(),
+            "first line\nsecond line\n".to_owned(),
+            "one line\n".to_owned(),
+        ];
+        let mut desktop = FakeDesktop::calculator();
+        runner.line(&mut desktop, "open \"Calculator\"", &mut |_| None);
+        let Step::Failed { reason, .. } = runner.line(&mut desktop, "type \"{1}\"", &mut |_| None)
+        else {
+            panic!("the empty read was typed")
+        };
+        assert!(
+            reason.contains("{1} is empty") && reason.contains("nothing was typed"),
+            "{reason}"
+        );
+        assert_eq!(runner.whole_text_in("{2}"), Some((2, 2)));
+        assert_eq!(runner.whole_text_in("{3} and {1}"), None);
+    }
+
+    #[test]
+    fn an_answer_around_an_empty_read_is_no_answer() {
+        let mut desktop = FakeDesktop::calculator();
+        let mut runner = Runner::new();
+        runner.reads.push("  ".into());
+        let steps = runner.script(&mut desktop, "say \"The next value I read is {1}.\"");
+        assert!(
+            matches!(&steps[0], Step::Failed { reason, .. } if reason.contains("{1} is empty"))
+        );
+        assert_eq!(runner.answer(), None);
+        let mut runner = Runner::new();
+        runner.reads.push(String::new());
+        runner.script(&mut desktop, "say \"Done\"");
+        assert_eq!(runner.answer(), Some("Done"));
     }
 
     #[test]

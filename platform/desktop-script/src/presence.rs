@@ -27,6 +27,37 @@ pub const QUIET: Duration = Duration::from_millis(1000);
 /// How long one line waits for the person before the goal stops.
 pub const PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long a goal waits for the person to pass a check that only they can pass.
+pub const WALL_PATIENCE: Duration = Duration::from_secs(120);
+/// How often the goal looks whether the check is still there.
+const WALL_LOOK: Duration = Duration::from_millis(500);
+
+/// Waits while the desktop shows a check that only the person can pass. `Ok` is the time until it
+/// was gone, which it is once two looks in a row do not find it: a check that loads a new puzzle
+/// is away for a moment. `Err` is the time after which the wait gave up. Nothing is done to the
+/// desktop but to look at it.
+pub fn wait_out(
+    desktop: &mut dyn crate::desktop::Desktop,
+    bound: Duration,
+) -> Result<Duration, Duration> {
+    let mut waited = Duration::ZERO;
+    let mut gone = 0;
+    while waited < bound {
+        let pause = WALL_LOOK.min(bound - waited);
+        desktop.pause(pause);
+        waited += pause;
+        gone = if desktop.wall().is_some() {
+            0
+        } else {
+            gone + 1
+        };
+        if gone == 2 {
+            return Ok(waited);
+        }
+    }
+    Err(waited)
+}
+
 /// What is known about the person at one moment. Times count back from that moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Senses {
