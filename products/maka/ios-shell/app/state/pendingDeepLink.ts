@@ -92,3 +92,12 @@ export function followNewChatLink<TLink>(options: NewChatLinkWaitOptions<TLink>)
     untracked(open);
   });
 }
+
+export function followScanLink(
+  ready: () => boolean,
+  currentLink: () => { target: string } | null,
+  paired: () => boolean,
+  openModal: () => void,
+) {
+  if (ready() && currentLink()?.target === 'scan' && paired()) openModal();
+}

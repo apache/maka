@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   followNewChatLink,
+  followScanLink,
   isPendingDeepLink,
   NEW_CHAT_CONNECT_TIMEOUT_MS,
 } from '../app/state/pendingDeepLink.ts';
@@ -427,3 +428,29 @@ test('isPendingDeepLink matches session and newChat only', () => {
   assert.equal(isPendingDeepLink(null), false);
   assert.equal(isPendingDeepLink(undefined), false);
 });
+
+for (const scanFirst of [true, false]) {
+  for (const paired of [true, false]) {
+    test(`Scan ${scanFirst ? 'before' : 'after'} bootstrap on ${paired ? 'paired' : 'fresh'} install`, () => {
+      const { signal, effect } = createReactive();
+      const ready = signal(false);
+      const saved = signal(false);
+      const link = signal<{ target: string } | null>(null);
+      let modal = false;
+      effect(() =>
+        followScanLink(ready, link, saved, () => {
+          modal = true;
+        }),
+      );
+
+      if (scanFirst) link.set({ target: 'scan' });
+      saved.set(paired);
+      assert.equal(modal, false);
+      ready.set(true);
+      if (!scanFirst) link.set({ target: 'scan' });
+
+      assert.equal(modal, paired);
+      assert.equal(link()?.target, 'scan');
+    });
+  }
+}
