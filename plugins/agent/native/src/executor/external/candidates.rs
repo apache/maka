@@ -18,16 +18,18 @@
  */
 
 use super::*;
-use futures_util::{
-    future::{BoxFuture, FutureExt, Shared},
-    stream::{self, StreamExt},
-};
+use futures_util::stream::{self, StreamExt};
 use maka_agent_api::{executor::CustomAcpAgent, external::ExternalAcpCandidate};
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+use tokio::sync::{Mutex, watch};
 
 const PROBE_CONCURRENCY: usize = 4;
 
@@ -130,22 +132,126 @@ impl Detected {
 pub(crate) struct AcpProbeOutcome {
     pub(crate) candidates: Vec<ExternalAcpCandidate>,
     pub(crate) cleanup_unconfirmed: bool,
-    pub(crate) cancelled: bool,
+    pub(crate) error: Option<String>,
 }
 
-pub(crate) type AcpProbeFlight = Shared<BoxFuture<'static, Result<AcpProbeOutcome, String>>>;
+pub(crate) type AcpProbeSlot = Arc<Mutex<Option<Arc<AcpProbe>>>>;
 
-pub(crate) fn verified_candidates_flight(
-    cwd: String,
+pub(crate) struct AcpProbe {
+    generation: u64,
     cancellation: CancellationToken,
-) -> AcpProbeFlight {
-    async move {
-        verified_candidates(cwd, cancellation)
-            .await
-            .map_err(|error| error.to_string())
+    waiters: AtomicUsize,
+    result: watch::Receiver<Option<AcpProbeOutcome>>,
+}
+
+impl AcpProbe {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
     }
-    .boxed()
-    .shared()
+}
+
+async fn wait_probe_result(
+    result: &mut watch::Receiver<Option<AcpProbeOutcome>>,
+) -> AcpProbeOutcome {
+    loop {
+        if let Some(outcome) = result.borrow_and_update().clone() {
+            return outcome;
+        }
+        if result.changed().await.is_err() {
+            return AcpProbeOutcome {
+                error: Some("ACP candidate verification stopped".into()),
+                ..Default::default()
+            };
+        }
+    }
+}
+
+struct AcpProbeWaiter {
+    probe: Arc<AcpProbe>,
+    waiting: bool,
+}
+
+impl AcpProbeWaiter {
+    fn join(probe: Arc<AcpProbe>) -> Self {
+        probe.waiters.fetch_add(1, Ordering::AcqRel);
+        Self {
+            probe,
+            waiting: true,
+        }
+    }
+
+    fn release(&mut self) -> bool {
+        if !self.waiting {
+            return false;
+        }
+        self.waiting = false;
+        if self.probe.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.probe.cancellation.cancel();
+            return true;
+        }
+        false
+    }
+
+    async fn wait(mut self, cancellation: &CancellationToken) -> Result<AcpProbeOutcome, String> {
+        let mut result = self.probe.result.clone();
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                if self.release() {
+                    // The last waiter owns the shared run's cleanup: wait for
+                    // its outcome so an unconfirmed cleanup still reaches the
+                    // host's resource ticket instead of being detached.
+                    let outcome = wait_probe_result(&mut result).await;
+                    if outcome.cleanup_unconfirmed {
+                        return Ok(outcome);
+                    }
+                }
+                Err(Error::Cancelled.to_string())
+            }
+            outcome = wait_probe_result(&mut result) => Ok(outcome),
+        }
+    }
+}
+
+impl Drop for AcpProbeWaiter {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The task clears its own slot on completion so a dropped waiter cannot
+/// leave a stale flight behind.
+pub(crate) fn start_acp_probe(slot: &AcpProbeSlot, generation: u64, cwd: String) -> Arc<AcpProbe> {
+    let cancellation = CancellationToken::new();
+    let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+    let probe = Arc::new(AcpProbe {
+        generation,
+        cancellation: cancellation.clone(),
+        waiters: AtomicUsize::new(0),
+        result,
+    });
+    let slot = slot.clone();
+    tokio::spawn(async move {
+        let outcome = verified_candidates(cwd, cancellation).await;
+        {
+            let mut current = slot.lock().await;
+            if current
+                .as_ref()
+                .is_some_and(|active| active.generation == generation)
+            {
+                *current = None;
+            }
+        }
+        let _ = sender.send(Some(outcome));
+    });
+    probe
+}
+
+pub(crate) async fn wait_acp_probe(
+    probe: Arc<AcpProbe>,
+    cancellation: &CancellationToken,
+) -> Result<AcpProbeOutcome, String> {
+    AcpProbeWaiter::join(probe).wait(cancellation).await
 }
 
 pub(crate) async fn acp_candidates(
@@ -153,13 +259,13 @@ pub(crate) async fn acp_candidates(
     cancellation: CancellationToken,
 ) -> Result<Vec<ExternalAcpCandidate>, Error> {
     let search = search_paths().await.0;
-    discover_in(KNOWN_AGENTS, &cwd, &search, cancellation).await
+    discover_in(KNOWN_AGENTS, &cwd, &search, &cancellation).await
 }
 
 pub(crate) async fn verified_candidates(
     cwd: String,
     cancellation: CancellationToken,
-) -> Result<AcpProbeOutcome, Error> {
+) -> AcpProbeOutcome {
     let (search_path, runtime_path) = search_paths().await;
     verify_in(
         KNOWN_AGENTS,
@@ -206,24 +312,18 @@ fn same_configured_executable(candidate: &str, configured: &str) -> bool {
     if name == configured {
         return true;
     }
-    #[cfg(windows)]
-    {
-        Path::new(name)
+    cfg!(windows)
+        && Path::new(name)
             .file_stem()
             .and_then(OsStr::to_str)
             .is_some_and(|stem| stem == configured)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 async fn detect_all(
     catalog: &[KnownAgent],
     cwd: &str,
     search_path: &OsStr,
-    cancellation: CancellationToken,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<Detected>, Error> {
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
@@ -247,7 +347,7 @@ async fn discover_in(
     catalog: &[KnownAgent],
     cwd: &str,
     search_path: &OsStr,
-    cancellation: CancellationToken,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<ExternalAcpCandidate>, Error> {
     Ok(detect_all(catalog, cwd, search_path, cancellation)
         .await?
@@ -262,8 +362,16 @@ async fn verify_in(
     search_path: &OsStr,
     runtime_path: &OsStr,
     cancellation: CancellationToken,
-) -> Result<AcpProbeOutcome, Error> {
-    let detected = detect_all(catalog, cwd, search_path, cancellation).await?;
+) -> AcpProbeOutcome {
+    let detected = match detect_all(catalog, cwd, search_path, &cancellation).await {
+        Ok(detected) => detected,
+        Err(error) => {
+            return AcpProbeOutcome {
+                error: Some(error.to_string()),
+                ..Default::default()
+            };
+        }
+    };
     let results = stream::iter(detected.into_iter().enumerate())
         .map(|(index, entry)| {
             let cancellation = cancellation.clone();
@@ -281,12 +389,11 @@ async fn verify_in(
     collect_probe_results(results)
 }
 
-fn collect_probe_results(
-    results: Vec<(usize, Detected, Result<bool, Error>)>,
-) -> Result<AcpProbeOutcome, Error> {
+fn collect_probe_results(results: Vec<(usize, Detected, Result<bool, Error>)>) -> AcpProbeOutcome {
     let mut results = results;
     results.sort_by_key(|(index, _, _)| *index);
     let mut outcome = AcpProbeOutcome::default();
+    let mut cancelled = false;
     for (_, entry, verified) in results {
         match verified {
             Ok(true) => outcome.candidates.push(entry.candidate()),
@@ -295,14 +402,18 @@ fn collect_probe_results(
                 tracing::warn!(agent = %entry.name, "ACP candidate probe cleanup is unconfirmed");
                 outcome.cleanup_unconfirmed = true;
             }
-            Err(Error::Cancelled) => outcome.cancelled = true,
-            Err(error) => return Err(error),
+            Err(Error::Cancelled) => cancelled = true,
+            Err(error) => {
+                if outcome.error.is_none() {
+                    outcome.error = Some(error.to_string());
+                }
+            }
         }
     }
-    if outcome.cancelled && !outcome.cleanup_unconfirmed {
-        return Err(Error::Cancelled);
+    if outcome.error.is_none() && cancelled {
+        outcome.error = Some(Error::Cancelled.to_string());
     }
-    Ok(outcome)
+    outcome
 }
 
 async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<Detected> {
@@ -334,18 +445,13 @@ async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<De
 }
 
 fn probe_config(entry: &Detected, runtime_path: &OsStr) -> NativeCommand {
-    let env = if runtime_path.is_empty() {
-        BTreeMap::new()
-    } else {
-        BTreeMap::from([(
-            "PATH".to_owned(),
-            runtime_path.to_string_lossy().into_owned(),
-        )])
-    };
     NativeCommand {
         executable: entry.executable.clone(),
         args: entry.args.clone(),
-        env,
+        env: BTreeMap::from([(
+            "PATH".to_owned(),
+            runtime_path.to_string_lossy().into_owned(),
+        )]),
     }
 }
 
@@ -503,38 +609,87 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_unconfirmed_keeps_healthy_candidates() {
+    fn cleanup_unconfirmed_is_reported_alongside_healthy_candidates() {
         let results = vec![
             (1, detected("broken"), Err(Error::CleanupUnconfirmed)),
             (0, detected("healthy"), Ok(true)),
             (2, detected("plain"), Ok(false)),
         ];
-        let outcome = collect_probe_results(results).expect("outcome");
+        let outcome = collect_probe_results(results);
         assert_eq!(outcome.candidates, vec![detected("healthy").candidate()]);
         assert!(outcome.cleanup_unconfirmed);
-        assert!(!outcome.cancelled);
+        assert!(outcome.error.is_none());
     }
 
     #[test]
-    fn cleanup_unconfirmed_is_not_masked_by_cancellation() {
+    fn cleanup_unconfirmed_is_not_lost_to_another_error_or_cancellation() {
         let results = vec![
             (0, detected("healthy"), Ok(true)),
             (1, detected("broken"), Err(Error::CleanupUnconfirmed)),
-            (2, detected("cancelled"), Err(Error::Cancelled)),
+            (2, detected("failed"), Err(Error::Provider("boom".into()))),
+            (3, detected("cancelled"), Err(Error::Cancelled)),
         ];
-        let outcome = collect_probe_results(results).expect("outcome");
+        let outcome = collect_probe_results(results);
         assert_eq!(outcome.candidates, vec![detected("healthy").candidate()]);
         assert!(outcome.cleanup_unconfirmed);
-        assert!(outcome.cancelled);
+        assert!(outcome.error.is_some());
     }
 
     #[test]
-    fn cancellation_without_cleanup_failure_cancels_discovery() {
-        let results = vec![(0, detected("cancelled"), Err(Error::Cancelled))];
-        assert!(matches!(
-            collect_probe_results(results),
-            Err(Error::Cancelled)
-        ));
+    fn cancellation_without_cleanup_failure_fails_discovery() {
+        let results = vec![
+            (0, detected("healthy"), Ok(true)),
+            (1, detected("cancelled"), Err(Error::Cancelled)),
+        ];
+        let outcome = collect_probe_results(results);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("execution cancelled by caller")
+        );
+    }
+
+    #[test]
+    fn probe_config_sets_the_filtered_runtime_path_even_when_empty() {
+        let entry = detected("probe");
+        let config = probe_config(&entry, OsStr::new(""));
+        assert_eq!(config.env.get("PATH").map(String::as_str), Some(""));
+    }
+
+    #[tokio::test]
+    async fn shared_probe_cancels_only_when_its_last_waiter_leaves() {
+        let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+        let probe = Arc::new(AcpProbe {
+            generation: 1,
+            cancellation: CancellationToken::new(),
+            waiters: AtomicUsize::new(0),
+            result,
+        });
+        let first_cancel = CancellationToken::new();
+        let second_cancel = CancellationToken::new();
+        let first = {
+            let probe = probe.clone();
+            let cancellation = first_cancel.clone();
+            tokio::spawn(async move { wait_acp_probe(probe, &cancellation).await })
+        };
+        let second = {
+            let probe = probe.clone();
+            let cancellation = second_cancel.clone();
+            tokio::spawn(async move { wait_acp_probe(probe, &cancellation).await })
+        };
+        while probe.waiters.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+        first_cancel.cancel();
+        assert!(first.await.expect("joined").is_err());
+        assert!(!probe.cancellation.is_cancelled());
+        second_cancel.cancel();
+        while !probe.cancellation.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+        sender
+            .send(Some(AcpProbeOutcome::default()))
+            .expect("send outcome");
+        assert!(second.await.expect("joined").is_err());
     }
 
     #[test]
@@ -645,7 +800,7 @@ mod tests {
             &catalog,
             dir.path().to_str().expect("cwd"),
             &search,
-            CancellationToken::new(),
+            &CancellationToken::new(),
         )
         .await
         .expect("discover candidates");
@@ -698,7 +853,7 @@ rl.on('line', (line) => {
             &catalog,
             &cwd,
             &test_search_path(&bin),
-            CancellationToken::new(),
+            &CancellationToken::new(),
         )
         .await
         .expect("discover candidates");
@@ -800,9 +955,7 @@ rl.on('line', (line) => {
         ];
         let cwd = dir.path().to_string_lossy().into_owned();
         let search = test_search_path(&bin);
-        let outcome = verify_in(&catalog, &cwd, &search, &search, CancellationToken::new())
-            .await
-            .expect("discover candidates");
+        let outcome = verify_in(&catalog, &cwd, &search, &search, CancellationToken::new()).await;
         assert_eq!(
             outcome.candidates,
             vec![ExternalAcpCandidate {
@@ -813,6 +966,6 @@ rl.on('line', (line) => {
             }]
         );
         assert!(!outcome.cleanup_unconfirmed);
-        assert!(!outcome.cancelled);
+        assert!(outcome.error.is_none());
     }
 }

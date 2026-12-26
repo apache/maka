@@ -393,7 +393,7 @@ pub(crate) struct Owner {
     recoverable_close: std::sync::atomic::AtomicBool,
     stop: CancellationToken,
     pub(crate) retiring: CancellationToken,
-    acp_probe: tokio::sync::Mutex<Option<(u64, crate::executor::external::AcpProbeFlight)>>,
+    acp_probe: crate::executor::external::AcpProbeSlot,
     acp_probe_next: std::sync::atomic::AtomicU64,
 }
 impl Owner {
@@ -923,7 +923,7 @@ impl Owner {
             recoverable_close: std::sync::atomic::AtomicBool::new(false),
             stop,
             retiring: CancellationToken::new(),
-            acp_probe: tokio::sync::Mutex::new(None),
+            acp_probe: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
             acp_probe_next: std::sync::atomic::AtomicU64::new(0),
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {

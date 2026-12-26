@@ -174,19 +174,20 @@ impl Owner {
             Err(_) => false,
         };
         let response = match outcome {
+            Ok(outcome) if outcome.cleanup_unconfirmed => {
+                Err("ACP candidate probe cleanup is unconfirmed".into())
+            }
             Ok(mut outcome) => {
-                crate::executor::external::mark_configured(
-                    &mut outcome.candidates,
-                    self.settings
-                        .external
-                        .iter()
-                        .flat_map(|configuration| configuration.acp_agents.values()),
-                );
-                if outcome.cleanup_unconfirmed && outcome.candidates.is_empty() {
-                    Err(maka_agent_ports::executor::Error::CleanupUnconfirmed.to_string())
-                } else if outcome.cancelled && !outcome.cleanup_unconfirmed {
-                    Err(maka_agent_ports::executor::Error::Cancelled.to_string())
+                if let Some(error) = outcome.error {
+                    Err(error)
                 } else {
+                    crate::executor::external::mark_configured(
+                        &mut outcome.candidates,
+                        self.settings
+                            .external
+                            .iter()
+                            .flat_map(|configuration| configuration.acp_agents.values()),
+                    );
                     Ok(maka_agent_api::external::ExternalAcpCandidates {
                         candidates: outcome.candidates,
                     })
@@ -207,31 +208,25 @@ impl Owner {
         cwd: String,
         cancellation: CancellationToken,
     ) -> Result<crate::executor::external::AcpProbeOutcome, String> {
-        let (generation, flight) = {
+        let probe = {
             let mut slot = self.acp_probe.lock().await;
-            if let Some((generation, flight)) = slot.as_ref() {
-                (*generation, flight.clone())
-            } else {
-                let generation = self
-                    .acp_probe_next
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    + 1;
-                let flight =
-                    crate::executor::external::verified_candidates_flight(cwd, cancellation);
-                *slot = Some((generation, flight.clone()));
-                (generation, flight)
+            match slot.as_ref() {
+                Some(probe) if !probe.is_cancelled() => probe.clone(),
+                _ => {
+                    let generation = self
+                        .acp_probe_next
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    let probe = crate::executor::external::start_acp_probe(
+                        &self.acp_probe,
+                        generation,
+                        cwd,
+                    );
+                    *slot = Some(probe.clone());
+                    probe
+                }
             }
         };
-        let result = flight.await;
-        {
-            let mut slot = self.acp_probe.lock().await;
-            if slot
-                .as_ref()
-                .is_some_and(|(current, _)| *current == generation)
-            {
-                *slot = None;
-            }
-        }
-        result
+        crate::executor::external::wait_acp_probe(probe, &cancellation).await
     }
 }
