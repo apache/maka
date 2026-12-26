@@ -482,9 +482,10 @@ pub(crate) fn insert_cells(
 /// A paste in a table (prosemirror-tables' `handlePaste`): over a cell
 /// selection, the pasted cells (or the content, as one cell) fill it;
 /// cells pasted with the caret in a cell go in from that cell. Anything
-/// else is left to the default paste.
+/// else is left to the default paste. A paste with nothing in it is too,
+/// where prosemirror-tables empties the selected cells.
 pub(crate) fn paste_in_table(state: &EditorState, slice: &Slice) -> Option<Transaction> {
-    if !is_in_table(state) {
+    if slice.content.size() == 0 || !is_in_table(state) {
         return None;
     }
     let cells = pasted_cells(slice);
@@ -605,6 +606,11 @@ mod tests {
                 fix_tables_plugin(),
             ],
         );
+
+        // Nothing on the clipboard leaves the selected cells as they are.
+        assert!(!editing.handle_paste(&state, &Slice::empty(), &mut |_| {
+            panic!("an empty paste changes no cell")
+        }));
 
         let slice = copied(&source, "L", "r3", &state);
         let mut pasted_tr = None;

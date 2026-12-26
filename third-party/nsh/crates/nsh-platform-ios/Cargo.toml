@@ -95,3 +95,5 @@ libc.workspace = true
 [target.'cfg(target_os = "ios")'.dev-dependencies]
 # A renderer for the GPU views' test (`gpu.rs`).
 nsh-gpu.workspace = true
+# The texture of the tests' layer tree (`test_tree.rs`).
+objc2-metal.workspace = true

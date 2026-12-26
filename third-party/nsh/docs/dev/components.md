@@ -98,7 +98,7 @@ Visual rules are changed in the shared layer; `nsh-base` supplies the components
 - **System UI**: `nsh_base::alert_dialog().title(..).cancel(..).destructive(..).show()` (TSX's `AlertDialog.show({ … })`:
   await an `AlertDialogResult`, whose `action` is the chosen action's id, `None` when closed without one, and `value`
   the text of an alert's `.input(..)`: the system's own text field where the platform's alert has one, iOS, Android,
-  macOS and the web; elsewhere the alert shows without it), `dismiss_keyboard()`, a screen's
+  macOS, Windows and the web; elsewhere the alert shows without it), `dismiss_keyboard()`, a screen's
   or modal's `.status_bar(..)` (as a view controller's `preferredStatusBarStyle`; a `StatusBarStyle` alone, a
   `StatusBarSetting` or a closure of one), `ModuleCx::set_status_bar(patch)`
   for the default under them; `.inset_padding(..)` / `.inset_margin(..)` on an element; the safe area and the keyboard as styles: `.pt_safe_area()`, `.pb_keyboard()` (`styles.md` "Environment variables").
@@ -755,7 +755,8 @@ it changes, and they are resolved again when the tokens change (`Components::app
   appearance (`Decl::Adaptive`): the platform's appearance switch restyles natively, without a binding, and the app's
   plain classes still win over it. The appearance is the app's own when it set one (`nsh.json` `"appearance"`, TS
   `setColorScheme`, `set_color_scheme`): the core keeps the system's and resolves `dark` for classes and `dark()`
-  from both (`Core::set_appearance`), and tells the platform (`MountItem::Appearance`: iOS
+  from both (`Core::set_appearance`), so a platform reports the system's in its environment while the app forces another
+  (reporting the forced one, following the system again would show it until the platform reports once more, #7999); it tells the platform (`MountItem::Appearance`: iOS
   `overrideUserInterfaceStyle` on the root view, presented modals and alerts, the status bar's default style; Android
   the status bar's default style and alert themes; native widgets elsewhere keep the system's).
 - `.active(|s| ..)`, `.hover(..)`, `.focus(..)`, `.disabled_style(..)`, `.selected(..)`, `.checked(..)` lower into
@@ -1285,8 +1286,8 @@ never gone, so neither `onClose` nor `onOpen` fires. A spring timing (`ease-spri
 exit on a spring, whose settling time `transition_time` reports. On its way out it takes no keys either: the keyboard focus inside
 goes back to the trigger as it closes, not once it is gone (`PopupPresence::focus_back_on_close`, `Popover`'s and a
 desktop menu's; a dropdown's `Presence::back`, a combobox's to its input), unless the choice that closed it moved the
-focus out of the popup in the same turn (`ElementRef::focus_back` yields to a `focus()` outside the popup in its
-commit, so an item or an `onChange` that focuses the next field keeps it there), and a menu's items neither move the focus nor choose while their level is closed, so a key pressed
+focus out of the popup in the same turn (`ElementRef::focus_back` yields to a `focus()` outside the popup, or to an
+input made there with `autoFocus`, in its commit, so an item or an `onChange` that focuses the next field keeps it there), and a menu's items neither move the focus nor choose while their level is closed, so a key pressed
 during the exit is the trigger's (Return opens it again, taking it back). Without a look for a state, or while the user asks for less
 motion, it skips that state: a popup with no ending look is gone in the turn that closed it, and nothing more is sent
 for one with no looks. The state's classes are important (`!`) over the part's `class` and `style`, as a toast's; its

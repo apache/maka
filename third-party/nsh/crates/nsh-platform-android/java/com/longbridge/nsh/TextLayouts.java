@@ -122,11 +122,42 @@ final class TextLayouts {
     private static final android.util.LruCache<String, Typeface> VARIED = new android.util.LruCache<>(64);
 
     /**
-     * {@link #typeface(String, int, boolean)} with variable font axes set, in
+     * How much heavier the user wants text ("Bold text",
+     * {@link #weightAdjustment}), 0 for as it is: added to every weight
+     * NSH's own text is laid out and drawn in. The system's, so one for the
+     * process.
+     */
+    static volatile int weightAdjustment;
+
+    /** What Android 12 and later adds to a {@code TextView}'s weights as {@code config} has it, 0 for nothing. */
+    static int weightAdjustment(android.content.res.Configuration config) {
+        if (android.os.Build.VERSION.SDK_INT < 31) return 0;
+        int adjustment = config.fontWeightAdjustment;
+        return adjustment == android.content.res.Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED ? 0 : adjustment;
+    }
+
+    /** {@code weight} as it is drawn: with {@link #weightAdjustment}. */
+    private static int adjusted(int weight) {
+        int adjustment = weightAdjustment;
+        return adjustment == 0 ? weight : clamp(weight + adjustment);
+    }
+
+    /** The typeface NSH's own text of a style is drawn with: {@link #plainTypeface}, as heavy as the user wants text. */
+    static Typeface typeface(String family, int weight, boolean italic, String axes) {
+        return plainTypeface(family, adjusted(weight), italic, axes);
+    }
+
+    /** {@link #typeface(String, int, boolean, String)} without variable font axes. */
+    static Typeface typeface(String family, int weight, boolean italic) {
+        return plainTypeface(family, adjusted(weight), italic);
+    }
+
+    /**
+     * {@link #plainTypeface(String, int, boolean)} with variable font axes set, in
      * Android's syntax ({@code 'GRAD' 150, 'wdth' 75}); null for none.
      */
-    static Typeface typeface(String family, int weight, boolean italic, String axes) {
-        if (axes == null) return typeface(family, weight, italic);
+    static Typeface plainTypeface(String family, int weight, boolean italic, String axes) {
+        if (axes == null) return plainTypeface(family, weight, italic);
         String key = family + '/' + weight + (italic ? "i" : "") + '/' + axes;
         int generation;
         synchronized (RESOLVED) {
@@ -141,8 +172,12 @@ final class TextLayouts {
         return resolved;
     }
 
-    /** The typeface of a family (registered, system or default) at a weight. */
-    static Typeface typeface(String family, int weight, boolean italic) {
+    /**
+     * The typeface of a family (registered, system or default) at a weight,
+     * whatever the user's bold text: what a {@code TextView}, which makes its
+     * typeface heavier itself, is given.
+     */
+    static Typeface plainTypeface(String family, int weight, boolean italic) {
         String key = family + '/' + weight + (italic ? "i" : "");
         synchronized (RESOLVED) {
             Typeface cached = RESOLVED.get(key);
@@ -412,7 +447,7 @@ final class TextLayouts {
 
     /** The axes a paint itself has to be given for `axes` ({@link PaintAxes}); null when the typeface has them. */
     static String paintAxes(int weight, String axes) {
-        return axes != null && PaintAxes.HELD ? settings(weight, axes) : null;
+        return axes != null && PaintAxes.HELD ? settings(adjusted(weight), axes) : null;
     }
 
     /** The axes of a font at `weight`: `axes` (may be null), whose own `wght` wins, as in CSS. */

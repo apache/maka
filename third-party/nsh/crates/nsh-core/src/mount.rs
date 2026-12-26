@@ -244,6 +244,8 @@ pub struct ScrollBehavior {
     pub scrolls_to_top: bool,
     /// A mouse wheel's notches glide (`smoothWheel`).
     pub smooth_wheel: bool,
+    /// They scroll with momentum instead (`wheelMomentum`).
+    pub wheel_momentum: bool,
     /// Points a mouse wheel's line scrolls; 0 for the platform's own
     /// (`wheelLineHeight`).
     pub wheel_line_height: Points,
@@ -299,6 +301,7 @@ impl Default for ScrollBehavior {
             bounces: true,
             scrolls_to_top: true,
             smooth_wheel: false,
+            wheel_momentum: false,
             wheel_line_height: Points::ZERO,
             content_inset: EdgeInsets::default(),
             scrollbar_inset: EdgeInsets::default(),
@@ -343,6 +346,15 @@ impl ScrollBehavior {
     /// Whether flings end at snap points.
     pub fn snaps(&self) -> bool {
         self.snap_interval.0 > 0.0 || !self.snap_offsets.is_empty()
+    }
+
+    /// Whether a touchpad scroll can move the view together with one that
+    /// scrolls across it ([`crate::input::touchpad_target`]): it stays where
+    /// the scroll leaves it, unlike one that snaps or pages, and has one
+    /// axis, unlike one that zooms.
+    #[doc(hidden)]
+    pub fn pans_freely(&self) -> bool {
+        !self.snaps() && !self.paging && !self.zooms()
     }
 
     /// The snap point a fling ends at, as in React Native: `offset` is

@@ -139,7 +139,7 @@ irm https://huacnlee.github.io/cargo/install.ps1 | iex
 
 ## Updating
 
-Update `nsh` and its installed components with:
+Upgrade `nsh` and its installed components with:
 
 ```sh
 nsh upgrade

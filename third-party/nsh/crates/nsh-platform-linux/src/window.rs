@@ -726,6 +726,8 @@ fn connect(
     crate::file_drop::attach(surface, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
+    // Its overlays' popups show and hide with it.
+    crate::popup::watch(surface, view);
     // The mouse's back button goes back in it, as Escape does.
     let back = gtk::GestureClick::new();
     back.set_button(8);
@@ -857,7 +859,8 @@ fn connect(
         });
     });
     let weak = Rc::downgrade(surface);
-    window.connect_unmap(move |_| {
+    window.connect_unmap(move |window| {
+        crate::popup::close_menus(window.upcast_ref());
         crate::system::lifecycle_changed();
         // Its clock stops: frames move to a window that still shows.
         if let Some(surface) = weak.upgrade() {
@@ -1204,7 +1207,7 @@ pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
 
 /// Whether the app's content is dark (its appearance).
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == nsh_core::platform::ColorScheme::Dark
+    crate::system::dark(surface)
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -2116,7 +2119,7 @@ fn with_x11_window<T>(
             })
             .as_ref()
             .ok()?;
-        f(connection, xid, surface.scale() as f64)
+        f(connection, xid, surface.scale())
     })
 }
 
@@ -2168,9 +2171,7 @@ fn state_of(
         )
     });
     let gdk_surface = window.surface();
-    let scale = gdk_surface
-        .as_ref()
-        .map_or(1.0, |surface| surface.scale() as f64);
+    let scale = gdk_surface.as_ref().map_or(1.0, |surface| surface.scale());
     let native = native_content_bounds(window, content);
     if let Some(native) = native {
         let x = (f64::from(native.x.0) / scale) as f32;

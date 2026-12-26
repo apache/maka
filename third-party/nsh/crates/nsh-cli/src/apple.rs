@@ -108,6 +108,10 @@ impl AppleMinimums {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppleConfig {
+    /// The app's own asset catalog (`ios/Assets.xcassets` next to
+    /// `nsh.json`), when it has one: `read_config` looks for it.
+    #[serde(skip)]
+    pub(crate) asset_catalog: Option<PathBuf>,
     /// Keys added to the app's `Info.plist`.
     #[serde(default)]
     pub(crate) info_plist: serde_json::Map<String, serde_json::Value>,

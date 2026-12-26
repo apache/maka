@@ -4120,7 +4120,8 @@ fn insert_effect(
 /// The insert of an array holding functions (`items`, borrowed): each
 /// function gets a memo of its own, so a change in one runs only that one
 /// and the others' nodes stay (not made again), and one render effect
-/// shows them all.
+/// shows them all. A function alone in it is inserted as it would be
+/// outside an array ([`insert_run`]).
 fn insert_items(
     cx: *mut JsContext,
     parent: JsValue,
@@ -4128,6 +4129,11 @@ fn insert_items(
     items: JsValue,
     shown: JsValue,
 ) -> Result<(), JsValue> {
+    if let Some(func) = lone_function(cx, items) {
+        let r = insert_effect(cx, insert_run, [parent, marker, func, shown]);
+        unsafe { qjs::JS_FreeValue(cx, func) };
+        return r;
+    }
     let memos = memoize_run(cx, items);
     let r = insert_effect(
         cx,
@@ -4138,6 +4144,37 @@ fn insert_items(
         unsafe { qjs::JS_FreeValue(cx, memos) };
     }
     r
+}
+
+/// The function (owned) that is all array `items` holds, in arrays of its
+/// own or not: what a component gives that shows only its children
+/// (`<>{props.children}</>`). The effect of an array would call the
+/// functions of an array it gives itself, and so make them all again when
+/// any one changes. Not an `<Each>`, whose rows the array's effect shows.
+fn lone_function(cx: *mut JsContext, items: JsValue) -> Option<JsValue> {
+    // SAFETY: reads of live values; `at` is owned.
+    unsafe {
+        let mut at = qjs::JS_DupValue(cx, items);
+        for _ in 0..=MAX_DEPTH {
+            if qjs::JS_IsFunction(cx, at)
+                && node_ptr(cx, at).is_null()
+                && each_handle(cx, at).is_null()
+            {
+                return Some(at);
+            }
+            let mut len: i64 = 0;
+            if !qjs::JS_IsArray(at) || qjs::JS_GetLength(cx, at, &mut len) != 0 || len != 1 {
+                break;
+            }
+            let only = qjs::JS_GetPropertyUint32(cx, at, 0);
+            qjs::JS_FreeValue(cx, at);
+            at = only;
+        }
+        qjs::JS_FreeValue(cx, at);
+        // What reading it threw, if anything: rendering it reports that.
+        qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+    }
+    None
 }
 
 /// Whether `v` is a function that [`memoize_run`] should wrap in an
@@ -6563,10 +6600,10 @@ unsafe extern "C" fn provider_run(
 }
 
 /// A memo of `props.children` (owned), made under the owner that set a
-/// context for them (an `ErrorBoundary`, a `Loading`, a provider): it reads
-/// them, so that owner does not run again, which would set the context
-/// again on top of itself.
-fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider, a
+/// `<Window>` off the desktops): it reads them, so that owner does not run
+/// again, which would set the context again on top of itself.
+pub(crate) fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
     let mut data = [props];
     // SAFETY: the function keeps a dup of the props; the memo takes it.
     let func =
@@ -9030,6 +9067,99 @@ mod tests {
             reported(&host).last().map(String::as_str),
             Some(r#"["drop plain","drop given","drop nested"]"#)
         );
+    }
+
+    /// So do the children of a component that shows only them
+    /// (`<>{props.children}</>`): the `children` getter is alone in its
+    /// fragment, but what it gives has siblings of its own.
+    #[test]
+    fn dynamic_children_of_a_lone_getter_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Group = (props) => [() => props.children];
+            const Field = () => {{
+                log.push("make");
+                cleanup(() => log.push("drop"));
+                return text("field");
+            }};
+            mount(() => {{
+                const v = element("view");
+                insert(v, component(Group, {{
+                    get children() {{
+                        return [
+                            () => cond(() => shown(), () => text("card")),
+                            () => cond(() => open(), () => component(Field, {{}})),
+                        ];
+                    }},
+                }}));
+                return v;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // It still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop"]"#)
+        );
+    }
+
+    /// A function alone in a fragment is shown as one outside it: an array it
+    /// gives again, changed in place, shows the change, and one that throws
+    /// runs once.
+    #[test]
+    fn a_function_alone_in_a_fragment_runs_as_a_bare_one() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{BOUNDARY}
+            const items = signal(["a"], {{ equals: false }});
+            let runs = 0;
+            globalThis.push = () => {{
+                const list = items();
+                list.push("b");
+                items.set(list);
+            }};
+            const Bad = () => {{
+                const t = element("text");
+                insert(t, [() => {{
+                    runs++;
+                    throw new Error("bad");
+                }}]);
+                return t;
+            }};
+            mount(() => {{
+                const v = element("view");
+                const t = element("text");
+                insert(t, [[() => items()]]);
+                insert(v, t);
+                insert(v, boundary(() => component(Bad, {{}}), "outer"));
+                insert(v, text("runs " + runs));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(texts(&host), ["a", "outer caught bad", "runs 1"]);
+        host.eval_script("push.js", "push()").unwrap();
+        assert_eq!(texts(&host), ["a", "b"]);
     }
 
     /// Children too deep or too many to read are an error, not a hang, with

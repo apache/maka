@@ -19,7 +19,7 @@ use std::{
     ffi::c_void,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use gtk4::{self as gtk, gio, glib, glib::translate::ToGlibPtr, graphene, gsk, prelude::*};
@@ -399,6 +399,9 @@ struct Line {
     /// Its baseline: where its runs are drawn (`info.ascender` is from its
     /// logical top, which a `lineHeight` moves off the line's top).
     baseline: f32,
+    /// See [`LinuxLayout::edges`]; empty until the first caret or hit test
+    /// on the line.
+    edges: OnceLock<Box<[(f32, u32)]>>,
 }
 
 /// A final layout: plain data, drawn on the main thread.
@@ -2190,6 +2193,7 @@ impl TextEngine for PangoTextEngine {
                     },
                     runs: first..out.runs.len(),
                     baseline,
+                    edges: OnceLock::new(),
                 });
                 top += height;
             }
@@ -2312,6 +2316,7 @@ impl TextEngine for PangoTextEngine {
                 },
                 runs: first..out.runs.len(),
                 baseline,
+                edges: OnceLock::new(),
             });
         }
         if let Some((strut_up, strut_size)) = prepared.strut {
@@ -4071,6 +4076,22 @@ impl LinuxLayout {
         }
     }
 
+    /// The places the caret has on `line`: the x and the text offset of its
+    /// clusters' edges, from the leftmost cluster to the rightmost. Kept
+    /// with the line: moving the caret through right-to-left text asks for
+    /// every caret of a line.
+    fn edges<'a>(&self, line: &'a Line) -> &'a [(f32, u32)] {
+        line.edges.get_or_init(|| {
+            let mut clusters = Vec::new();
+            self.line_clusters(line, &mut clusters);
+            Self::set_ends(line, &mut clusters);
+            clusters
+                .iter()
+                .flat_map(|c| [(c.x0, c.left_offset()), (c.x1, c.right_offset())])
+                .collect()
+        })
+    }
+
     /// The caret position nearest `(x, y)` in content coordinates: on the
     /// line at that height (the first above the text, the last below it), at
     /// the cluster edge nearest x. The end of a wrapped line is
@@ -4088,19 +4109,14 @@ impl LinuxLayout {
         let Some(line) = self.lines.get(i) else {
             return TextPosition::default();
         };
-        let mut clusters = Vec::new();
-        self.line_clusters(line, &mut clusters);
-        Self::set_ends(line, &mut clusters);
         // Distance and offset of the nearest edge; a tie goes to the later
         // edge, so that where a wrapped line's trailing space has no width
         // the caret lands after it.
         let mut best: Option<(f32, u32)> = None;
-        for c in &clusters {
-            for (edge, offset) in [(c.x0, c.left_offset()), (c.x1, c.right_offset())] {
-                let d = (x - edge).abs();
-                if best.is_none_or(|b| d <= b.0) {
-                    best = Some((d, offset));
-                }
+        for &(edge, offset) in self.edges(line) {
+            let d = (x - edge).abs();
+            if best.is_none_or(|b| d <= b.0) {
+                best = Some((d, offset));
             }
         }
         let offset = best.map_or(line.info.start, |b| b.1);
@@ -4129,16 +4145,11 @@ impl LinuxLayout {
     /// offset is not an edge). `None` without lines.
     pub(crate) fn caret_rect(&self, position: TextPosition) -> Option<Bounds<Points>> {
         let line = self.lines.get(self.line_of(position)?)?;
-        let mut clusters = Vec::new();
-        self.line_clusters(line, &mut clusters);
-        Self::set_ends(line, &mut clusters);
         let mut best: Option<(u32, f32)> = None;
-        for c in &clusters {
-            for (edge, offset) in [(c.x0, c.left_offset()), (c.x1, c.right_offset())] {
-                let d = offset.abs_diff(position.offset);
-                if best.is_none_or(|b| d < b.0) {
-                    best = Some((d, edge));
-                }
+        for &(edge, offset) in self.edges(line) {
+            let d = offset.abs_diff(position.offset);
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, edge));
             }
         }
         let x = best.map_or(line.info.x.0, |b| b.1);

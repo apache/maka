@@ -342,14 +342,14 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
     }
     let mdx = parser.options.mdx;
-    let read = to_mdast(text, &options(parser, first, mdx)).or_else(|error| {
+    let read = to_mdast(text, options(parser, first, mdx)).or_else(|error| {
         if !mdx {
             return Err(error);
         }
         // JSX not closed yet or a stray `{`: the text is then read as
         // Markdown.
         log::debug!("TextView: MDX not read ({error}), read as Markdown");
-        to_mdast(text, &options(parser, first, false))
+        to_mdast(text, options(parser, first, false))
     });
     read.unwrap_or_else(|error| {
         log::warn!("TextView: Markdown shown as its source: {error}");

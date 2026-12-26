@@ -14,8 +14,9 @@
 //!
 //! The environment follows, re-read on every `WM_SETTINGCHANGE` (and
 //! theme, color and DWM colorization changes, [`settings_changed`]):
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws):
 //!   `AppsUseLightTheme` (Settings > Personalization > Colors), live;
 //! - the locale (`Intl`'s default): the user's regional format
 //!   (`GetUserDefaultLocaleName`), what number and date formats follow on
@@ -91,11 +92,12 @@ use std::{
 };
 
 use nsh_core::{
-    AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
-    PayloadValue, Points, ROOT_ID,
+    AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, DialogInput, EventKind,
+    EventPayload, NodeId, PayloadValue, Points, ROOT_ID, dialog_default_button,
     element::AdaptiveColor,
     geometry::px,
     platform::{Appearance, clipboard},
+    text_edit::pasted,
 };
 use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Languages, Lifecycle, Locale, LocaleSettings,
@@ -103,20 +105,26 @@ use nsh_engine::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Globalization::{
             GetLocaleInfoEx, GetUserDefaultLocaleName, GetUserDefaultUILanguage,
             GetUserPreferredUILanguages, LCIDToLocaleName, LOCALE_IFIRSTDAYOFWEEK, LOCALE_IMEASURE,
             LOCALE_IREADINGLAYOUT, LOCALE_SSHORTDATE, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
         },
         Graphics::{
-            Direct2D::{D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT},
+            Direct2D::{
+                Common::D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_ROUNDED_RECT, ID2D1CommandList,
+            },
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+                DWRITE_LINE_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout,
             },
+            Gdi::{ANSI_CHARSET, ClientToScreen},
         },
         System::{
             LibraryLoader::{
@@ -132,23 +140,36 @@ use windows::{
             },
         },
         UI::{
+            Controls::RichEdit::{
+                CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_LCID, CFM_SIZE, CFM_WEIGHT, EM_CANREDO,
+                EM_REDO, PFA_LEFT, PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA,
+                TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
+                TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
+                TXTBIT_PARAFORMATCHANGE, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
+            },
+            Input::Ime::{CPS_CANCEL, CPS_COMPLETE, ISC_SHOWUICOMPOSITIONWINDOW, NOTIFY_IME_INDEX},
             Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW},
             WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-                IsWindowVisible, PostMessageW, SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES,
-                SPI_GETSCREENREADER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE,
+                DefWindowProcW, GA_ROOT, GetAncestor, GetForegroundWindow,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+                SPI_GETCLIENTAREAANIMATION, SPI_GETKEYBOARDCUES, SPI_GETSCREENREADER,
+                SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SystemParametersInfoW, WM_CLEAR, WM_CLOSE, WM_IME_COMPOSITION,
+                WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+                WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
             },
         },
     },
-    core::{BOOL, HSTRING, PCWSTR, PWSTR, s, w},
+    core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, s, w},
 };
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     geom::{Mat4, rect},
     input::{Cursor, KeyEvent, PointerKind},
     render::{DrawCx, rect_f},
-    surface::Surface,
+    richedit::{self, Editor, LineMetrics, Props},
+    surface::{Next, Surface},
     view::{Hosted, ItemPointer, NshView},
 };
 
@@ -157,14 +178,35 @@ const FADE_IN: f64 = 0.167;
 const FADE_OUT: f64 = 0.12;
 
 /// Virtual keys a dialog answers.
+const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
 const VK_RETURN: u16 = 0x0D;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_SPACE: u16 = 0x20;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
 const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
+const VK_INSERT: u16 = 0x2D;
+const VK_DELETE: u16 = 0x2E;
+const VK_APPS: u16 = 0x5D;
+const VK_F10: u16 = 0x79;
+
+/// RichEdit messages and scroll flags used by [`DialogField`].
+#[cfg(feature = "dev")]
+const EM_SETSEL: u32 = 0x00B1;
+const EM_REPLACESEL: u32 = 0x00C2;
+const EM_CANUNDO: u32 = 0x00C6;
+const EM_UNDO: u32 = 0x00C7;
+const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const MK_LBUTTON: usize = 0x0001;
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
+const DIALOG_FIELD_BITS: u32 =
+    TXTBIT_D2DDWRITE | TXTBIT_RICHTEXT | TXTBIT_HIDESELECTION | TXTBIT_DISABLEDRAG;
 
 thread_local! {
     /// The system appearance a test switched to (`nsh test --target`).
@@ -227,10 +269,12 @@ pub(crate) fn taskbar_dark() -> bool {
     ) != Some(1)
 }
 
-/// True when the surface draws in its dark appearance. The environment is
-/// kept current by this module, so drawing never reads the registry.
+/// True when the surface draws in its dark appearance: the app's, else the
+/// system's. The environment is kept current by this module, so drawing
+/// never reads the registry.
 pub(crate) fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
 }
 
 /// The color behind the app's views (the default theme's background).
@@ -295,8 +339,14 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// `MountItem::Appearance`: the app forces light or dark (or follows the
 /// system again).
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    let changed = surface.appearance.replace(appearance) != appearance;
+    if changed || first {
         update(surface, settings());
+    }
+    if changed {
+        // What the backend draws follows it, though the system's stayed.
+        environment_applied(surface);
     }
 }
 
@@ -546,7 +596,12 @@ fn update(surface: &Surface, settings: Settings) {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.accent_color = ACCENT
         .with(Cell::get)
         .map(|(light, dark)| AdaptiveColor::new(light, dark));
@@ -873,7 +928,7 @@ fn clipboard_written(surface: &Rc<Surface>, written: bool) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
@@ -948,7 +1003,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             *format,
         ),
         Command::OpenUrl { id, url } => open_url_later(surface, *id, url),
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch, so the message
@@ -1007,12 +1062,17 @@ fn clipboard_answer(id: u32, has: bool, text: Option<String>) -> EventPayload {
     EventPayload::Map(fields)
 }
 
-/// The answer to dialog `id`: the button's index, -1 when dismissed.
-fn dialog_answer(id: u32, index: i32) -> EventPayload {
-    EventPayload::Map(vec![
+/// The answer to dialog `id`: the button's index (-1 when dismissed), and
+/// the text field's `value` when the dialog had one.
+fn dialog_answer(id: u32, index: i32, value: Option<String>) -> EventPayload {
+    let mut fields = vec![
         ("id", PayloadValue::Number(id as f64)),
         ("index", PayloadValue::Number(index as f64)),
-    ])
+    ];
+    if let Some(value) = value {
+        fields.push(("value", PayloadValue::Str(value)));
+    }
+    EventPayload::Map(fields)
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,6 +1172,21 @@ pub(crate) fn surface_resized(surface: &Surface, width: f32, height: f32) {
 
 /// The app stopped: its dialogs go too.
 pub(crate) fn clear(surface: &Surface) {
+    let active: Vec<Rc<DialogItem>> = OVERLAYS.with(|o| {
+        o.borrow()
+            .iter()
+            .rev()
+            .filter_map(|o| match &o.kind {
+                OverlayKind::Dialog(d) if o.key == surface.key() && !d.closing.get() => {
+                    Some(d.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    for dialog in active {
+        dialog.deactivate_field(surface);
+    }
     let removed: Vec<Overlay> = OVERLAYS.with(|o| {
         let mut o = o.borrow_mut();
         let (removed, kept) = std::mem::take(&mut *o)
@@ -1122,11 +1197,15 @@ pub(crate) fn clear(surface: &Surface) {
     });
     let had_removed = !removed.is_empty();
     for overlay in removed {
+        let OverlayKind::Dialog(d) = &overlay.kind;
+        d.deactivate_field(surface);
         if let Some(root) = overlay_root(surface, &overlay.kind) {
             root.remove_native(&overlay.kind.item());
         }
     }
     if had_removed {
+        crate::text_input::update_ime(surface);
+        crate::text_input::update_blink();
         crate::access::system_dialog_cleared(surface);
     }
 }
@@ -1196,6 +1275,9 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
     let OverlayKind::Dialog(d) = &kind;
     let window = d.window;
     let env = surface.environment.get();
+    if let Some(prev) = topmost_dialog_in(surface.key(), window) {
+        prev.deactivate_field(surface);
+    }
     place(surface, &kind, env.window.width.0, env.window.height.0);
     OVERLAYS.with(|o| {
         o.borrow_mut().push(Overlay {
@@ -1204,8 +1286,14 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Suspend any focused background text field so RichEdit/TSF has one active
+    // editor in `window` while the modal dialog shows.
+    crate::text_input::suspend_for_dialog(surface, window);
     // Its keys (Return, Escape) are the window's, not a page's.
     crate::native::take_keyboard(surface, window);
+    d.activate_field(surface);
+    crate::text_input::update_ime(surface);
+    crate::text_input::update_blink();
     crate::access::system_dialog_shown(surface, serial, d.focus.get());
     if env.reduce_motion {
         kind.opacity().set(1.0);
@@ -1259,14 +1347,24 @@ fn remove_overlay(surface: &Rc<Surface>, serial: u64) {
     };
     let OverlayKind::Dialog(d) = &kind;
     let window = d.window;
+    if !d.closing.get() {
+        d.deactivate_field(surface);
+    }
     d.closing.set(true);
     if surface.environment.get().reduce_motion {
         drop_overlay(surface, serial);
     } else {
         fade(surface, serial, 0.0, FADE_OUT, true);
     }
-    if crate::text_input::window_active_in(surface, window) {
-        crate::keyboard::complete_activation(surface, window);
+    if let Some(next) = topmost_dialog_in(surface.key(), window) {
+        next.activate_field(surface);
+        crate::text_input::update_ime(surface);
+        crate::text_input::update_blink();
+    } else {
+        crate::text_input::resume_after_dialog(surface, window);
+        if crate::text_input::window_active_in(surface, window) {
+            crate::keyboard::complete_activation(surface, window);
+        }
     }
     crate::access::system_dialog_closed(surface, window);
 }
@@ -1293,9 +1391,9 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
     };
     let from = kind.opacity().get();
     let mut start = None;
-    surface.on_draw_frame(move |surface, now| {
+    surface.on_frame(move |surface, now| {
         let Some((_, kind)) = find(serial) else {
-            return false;
+            return Next::Done;
         };
         let t0 = *start.get_or_insert(now);
         let t = ((now - t0) / secs).clamp(0.0, 1.0) as f32;
@@ -1306,12 +1404,15 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
         }
         if t < 1.0 {
             // A newer fade took over (a dialog answered while fading in).
-            return !matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove);
+            if matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove) {
+                return Next::Done;
+            }
+            return Next::At(t0 + secs + 0.001);
         }
         if remove {
             drop_overlay(surface, serial);
         }
-        false
+        Next::Done
     });
 }
 
@@ -1481,6 +1582,17 @@ struct Palette {
     button_hover: Color,
     button_pressed: Color,
     button_stroke: Color,
+    button_disabled: Color,
+    button_disabled_stroke: Color,
+    button_disabled_text: Color,
+    button_disabled_filled: Color,
+    button_disabled_filled_text: Color,
+    input_bg: Color,
+    input_bg_hover: Color,
+    input_bg_focused: Color,
+    input_stroke: Color,
+    input_bottom_stroke: Color,
+    input_placeholder: Color,
     accent: Color,
     accent_text: Color,
     critical: Color,
@@ -1503,6 +1615,17 @@ impl Palette {
                 button_hover: Color(0x3d3d_3dff),
                 button_pressed: Color(0x3030_30ff),
                 button_stroke: Color(0x4444_44ff),
+                button_disabled: Color(0x2929_29ff),
+                button_disabled_stroke: Color(0x3636_36ff),
+                button_disabled_text: Color(0x7878_78ff),
+                button_disabled_filled: Color(0x4343_43ff),
+                button_disabled_filled_text: Color(0x9b9b_9bff),
+                input_bg: Color(0x3333_33ff),
+                input_bg_hover: Color(0x3a3a_3aff),
+                input_bg_focused: Color(0x1e1e_1eff),
+                input_stroke: Color(0x4545_45ff),
+                input_bottom_stroke: Color(0x9a9a_9aff),
+                input_placeholder: Color(0xa6a6_a6ff),
                 accent: accent(true),
                 accent_text: Color(0x0000_00ff),
                 critical: Color(0xd134_38ff),
@@ -1522,6 +1645,17 @@ impl Palette {
                 button_hover: Color(0xf6f6_f6ff),
                 button_pressed: Color(0xf0f0_f0ff),
                 button_stroke: Color(0xe0e0_e0ff),
+                button_disabled: Color(0xf5f5_f5ff),
+                button_disabled_stroke: Color(0xe5e5_e5ff),
+                button_disabled_text: Color(0x9e9e_9eff),
+                button_disabled_filled: Color(0xc5c5_c5ff),
+                button_disabled_filled_text: Color(0xffff_ffff),
+                input_bg: Color(0xfcfc_fcff),
+                input_bg_hover: Color(0xf6f6_f6ff),
+                input_bg_focused: Color(0xffff_ffff),
+                input_stroke: Color(0xe0e0_e0ff),
+                input_bottom_stroke: Color(0x8686_86ff),
+                input_placeholder: Color(0x5d5d_5dff),
                 accent: accent(false),
                 accent_text: Color(0xffff_ffff),
                 critical: Color(0xc42b_1cff),
@@ -1543,6 +1677,10 @@ mod metrics {
     pub(super) const MIN_WIDTH: f32 = 320.0;
     pub(super) const MAX_WIDTH: f32 = 548.0;
     pub(super) const TITLE_GAP: f32 = 12.0;
+    pub(super) const INPUT_GAP: f32 = 12.0;
+    pub(super) const INPUT_HEIGHT: f32 = 32.0;
+    pub(super) const INPUT_PAD_X: f32 = 10.0;
+    pub(super) const INPUT_PAD_Y: f32 = 5.0;
     pub(super) const BUTTON_HEIGHT: f32 = 32.0;
     pub(super) const BUTTON_PAD: f32 = 12.0;
     pub(super) const BUTTON_GAP: f32 = 8.0;
@@ -1559,6 +1697,7 @@ mod metrics {
 enum Part {
     Title,
     Message,
+    Input,
     Button(usize),
 }
 
@@ -1573,6 +1712,8 @@ struct Geometry {
     separator: Option<Bounds<Points>>,
     title: Option<Bounds<Points>>,
     message: Option<Bounds<Points>>,
+    /// An alert's text input box, below the title and message.
+    input: Option<Bounds<Points>>,
     /// The buttons, by index.
     buttons: Vec<Bounds<Points>>,
     /// An alert's buttons are in one row (else a column).
@@ -1581,11 +1722,12 @@ struct Geometry {
 
 /// Lays out an alert in a surface of `view` size. `measure(part, width)`
 /// gives the size of a part's text at most `width` wide (unbounded with
-/// `f32::INFINITY`); `title` / `message` say which parts exist.
+/// `f32::INFINITY`); `title` / `message` / `input` say which parts exist.
 fn layout_alert(
     view: (f32, f32),
     title: bool,
     message: bool,
+    input: bool,
     buttons: usize,
     measure: &dyn Fn(Part, f32) -> (f32, f32),
 ) -> Geometry {
@@ -1623,7 +1765,17 @@ fn layout_alert(
         0.0
     };
     let gap = if title && message { TITLE_GAP } else { 0.0 };
-    let body = PAD + title_h + gap + message_h + PAD;
+    let input_h = if input {
+        measure(Part::Input, inner).1.max(INPUT_HEIGHT)
+    } else {
+        0.0
+    };
+    let input_gap = if input && (title || message) {
+        INPUT_GAP
+    } else {
+        0.0
+    };
+    let body = PAD + title_h + gap + message_h + input_gap + input_h + PAD;
     let buttons_h = if row {
         BUTTON_HEIGHT
     } else {
@@ -1661,6 +1813,14 @@ fn layout_alert(
         separator: None,
         title: title.then(|| rect(x + PAD, y + PAD, inner, title_h)),
         message: message.then(|| rect(x + PAD, y + PAD + title_h + gap, inner, message_h)),
+        input: input.then(|| {
+            rect(
+                x + PAD,
+                y + PAD + title_h + gap + message_h + input_gap,
+                inner,
+                input_h,
+            )
+        }),
         buttons,
         row,
     }
@@ -1763,6 +1923,7 @@ fn layout_sheet(
                 message_h,
             )
         }),
+        input: None,
         buttons,
         row: false,
     }
@@ -1797,9 +1958,9 @@ fn focus_order(count: usize, cancel: Option<usize>, sheet: bool) -> Vec<usize> {
     order
 }
 
-/// The button after (`step` 1) or before (-1) `current` in `order`,
+/// The target after (`step` 1) or before (-1) `current` in `order`,
 /// wrapping around.
-fn step_focus(order: &[usize], current: Option<usize>, step: isize) -> Option<usize> {
+fn step_focus<T: Copy + PartialEq>(order: &[T], current: Option<T>, step: isize) -> Option<T> {
     let n = order.len() as isize;
     if n == 0 {
         return None;
@@ -1816,9 +1977,17 @@ fn step_focus(order: &[usize], current: Option<usize>, step: isize) -> Option<us
 // ---------------------------------------------------------------------------
 // Dialogs
 
+/// Where keyboard focus sits inside an active drawn dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialogFocus {
+    Input,
+    Button(usize),
+}
+
 /// What a press on a dialog started on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
+    Input,
     Button(usize),
     Card,
     Outside,
@@ -1837,6 +2006,703 @@ struct DialogLayout {
     geometry: Geometry,
 }
 
+/// Inputs that invalidate a cached [`DialogField`] RichEdit recording.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DialogFieldDrawnKey {
+    gfx_gen: u64,
+    font_gen: u64,
+    params_gen: u64,
+    text_params_ptr: usize,
+    scale_bits: u32,
+    size_px: (i32, i32),
+    inset_y_px: i32,
+    dark: bool,
+    focused_origin: Option<(i32, i32)>,
+}
+
+struct DialogFieldDrawn {
+    key: DialogFieldDrawnKey,
+    list: ID2D1CommandList,
+}
+
+/// Measures single-line DirectWrite font metrics `(height, baseline)` in points
+/// for the UI font at `font_size`.
+fn measure_ui_font_line(font_size: f32) -> (f32, f32) {
+    let factory = crate::gfx::dwrite();
+    let family = HSTRING::from(&*crate::text::ui_family());
+    let mut line = DWRITE_LINE_METRICS::default();
+    let mut count = 0;
+    // SAFETY: COM calls with valid strings and writable local out parameters.
+    unsafe {
+        if let Ok(format) = factory.CreateTextFormat(
+            &family,
+            None,
+            DWRITE_FONT_WEIGHT(400),
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            font_size.max(1.0),
+            &HSTRING::new(),
+        ) && let Ok(layout) = factory.CreateTextLayout(&[], &format, 1.0e6, 1.0e6)
+        {
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = layout.GetLineMetrics(Some(std::slice::from_mut(&mut line)), &mut count);
+        }
+    }
+    if count > 0 && line.height > 0.0 {
+        (line.height, line.baseline)
+    } else {
+        (font_size * 1.3, font_size)
+    }
+}
+
+/// Inner content rectangle of the alert dialog's text input box (full box
+/// height so single-line vertical centering matches `InputState`).
+fn input_content_rect(r: Bounds<Points>) -> Bounds<Points> {
+    rect(
+        r.origin.x.0 + metrics::INPUT_PAD_X,
+        r.origin.y.0,
+        (r.size.width.0 - 2.0 * metrics::INPUT_PAD_X).max(1.0),
+        r.size.height.0.max(1.0),
+    )
+}
+
+/// Packs window client pixels `(x, y)` into a Win32 mouse message `LPARAM`.
+fn mouse_lparam(x: i32, y: i32) -> isize {
+    ((x as u16 as u32) | ((y as u16 as u32) << 16)) as i32 as isize
+}
+
+/// Cached single-line DirectWrite layout for an alert dialog input's placeholder.
+struct PlaceholderLayout {
+    width: f32,
+    font_gen: u64,
+    rtl: bool,
+    layout: IDWriteTextLayout,
+    height: f32,
+}
+
+/// The windowless RichEdit text field inside an alert dialog (`AlertDialogInput`).
+struct DialogField {
+    window: NodeId,
+    editor: Option<Editor>,
+    /// Fallback text if `msftedit.dll` could not create `editor`.
+    fallback_text: RefCell<String>,
+    placeholder_text: Option<String>,
+    placeholder: RefCell<Option<PlaceholderLayout>>,
+    font_size: f32,
+    font_line: Cell<(f32, f32)>,
+    native_line: Cell<Option<LineMetrics>>,
+    font_generation: Cell<u64>,
+    required: bool,
+    origin: Cell<(i32, i32)>,
+    size: Cell<(f32, f32)>,
+    scale: Cell<f32>,
+    dark: Cell<Option<bool>>,
+    rtl: Cell<bool>,
+    focused: Cell<bool>,
+    active: Cell<bool>,
+    caret_on: Cell<bool>,
+    dragging: Cell<bool>,
+    drawn: RefCell<Option<DialogFieldDrawn>>,
+    last_text: RefCell<String>,
+    last_selection: Cell<(u32, u32)>,
+    #[cfg(feature = "dev")]
+    test_composing: Cell<bool>,
+    #[cfg(feature = "dev")]
+    test_comp_range: Cell<Option<(u32, u32)>>,
+}
+
+impl DialogField {
+    fn new(
+        surface: &Surface,
+        window: NodeId,
+        serial: u64,
+        spec: &DialogInput,
+        font_size: f32,
+    ) -> DialogField {
+        let surface_key = surface.key();
+        let redraw = move || {
+            if let Some(surface) = Surface::by_key(surface_key)
+                && let Some(root) = window_root(&surface, window)
+            {
+                root.changed();
+            }
+        };
+        let after_timer = move || {
+            if let Some(surface) = Surface::by_key(surface_key)
+                && let Some((_, OverlayKind::Dialog(dialog))) = find(serial)
+                && !dialog.closing.get()
+            {
+                dialog.sync_field(&surface);
+            }
+        };
+        let editor = Editor::new(
+            surface.hwnd(),
+            Props {
+                bits: DIALOG_FIELD_BITS,
+                scroll: ES_AUTOHSCROLL,
+                ..Props::default()
+            },
+            Box::new(redraw),
+            Box::new(after_timer),
+        );
+        if let Some(e) = &editor {
+            crate::text_input::configure_editor(e);
+            e.show_in(shown_hwnd(surface, window));
+        } else {
+            log::error!("windows: no RichEdit for alert dialog input");
+        }
+        let font_line = measure_ui_font_line(font_size);
+        let initial = pasted(&spec.text, false);
+        let field = DialogField {
+            window,
+            editor,
+            fallback_text: RefCell::new(initial.clone()),
+            placeholder_text: spec.placeholder.clone(),
+            placeholder: RefCell::new(None),
+            font_size,
+            font_line: Cell::new(font_line),
+            native_line: Cell::new(None),
+            font_generation: Cell::new(crate::text::font_generation()),
+            required: spec.required,
+            origin: Cell::new((0, 0)),
+            size: Cell::new((0.0, 0.0)),
+            scale: Cell::new(0.0),
+            dark: Cell::new(None),
+            rtl: Cell::new(surface.environment.get().rtl),
+            focused: Cell::new(true),
+            active: Cell::new(false),
+            caret_on: Cell::new(true),
+            dragging: Cell::new(false),
+            drawn: RefCell::new(None),
+            last_text: RefCell::new(initial.clone()),
+            last_selection: Cell::new((0, 0)),
+            #[cfg(feature = "dev")]
+            test_composing: Cell::new(false),
+            #[cfg(feature = "dev")]
+            test_comp_range: Cell::new(None),
+        };
+        let scale = window_scale(surface, window);
+        let is_dark = dark(surface);
+        field.apply_formats(surface, scale, is_dark);
+        if let Some(e) = &field.editor {
+            let _drawing = e.drawing();
+            if !initial.is_empty() {
+                let _ = e.try_set_text(&initial);
+                let _ = e.send(EM_EMPTYUNDOBUFFER, 0, 0);
+            }
+            if spec.select_all {
+                e.select_all();
+            } else {
+                let len = field.utf16().len().min(i32::MAX as usize) as u32;
+                let _ = e.try_set_selection(len, len);
+            }
+            e.clamp_selection();
+            e.take_notes();
+        }
+        field.last_selection.set(field.selection());
+        field
+    }
+
+    fn box_height(&self) -> f32 {
+        metrics::INPUT_HEIGHT
+            .max(self.font_line.get().0 + 2.0 * metrics::INPUT_PAD_Y)
+            .ceil()
+    }
+
+    fn utf16(&self) -> Vec<u16> {
+        let Some(e) = &self.editor else {
+            return self.fallback_text.borrow().encode_utf16().collect();
+        };
+        let mut units = e.text_units();
+        for u in &mut units {
+            if *u == u16::from(b'\r') {
+                *u = u16::from(b'\n');
+            }
+        }
+        units
+    }
+
+    fn text(&self) -> String {
+        String::from_utf16_lossy(&self.utf16())
+    }
+
+    fn is_empty(&self) -> bool {
+        match &self.editor {
+            Some(e) => e.is_empty(),
+            None => self.fallback_text.borrow().is_empty(),
+        }
+    }
+
+    fn is_composing(&self) -> bool {
+        #[cfg(feature = "dev")]
+        if self.test_composing.get() {
+            return true;
+        }
+        self.editor.as_ref().is_some_and(Editor::is_composing)
+    }
+
+    fn selection(&self) -> (u32, u32) {
+        let Some(e) = &self.editor else {
+            let len = self.fallback_text.borrow().encode_utf16().count() as u32;
+            return (len, len);
+        };
+        let (a, b) = e.selection();
+        (a.min(b), a.max(b))
+    }
+
+    fn select_all(&self) {
+        if let Some(e) = &self.editor {
+            e.select_all();
+            e.clamp_selection();
+        }
+    }
+
+    fn set_selection(&self, start: u32, end: u32) {
+        if let Some(e) = &self.editor {
+            let _ = e.try_set_selection(start, end);
+            e.clamp_selection();
+        }
+    }
+
+    fn set_text(&self, text: &str) {
+        let clean = pasted(text, false);
+        if let Some(e) = &self.editor {
+            let _ = e.try_set_text(&clean);
+            let len = clean.encode_utf16().count().min(i32::MAX as usize) as u32;
+            let _ = e.try_set_selection(len, len);
+            e.clamp_selection();
+        } else {
+            *self.fallback_text.borrow_mut() = clean;
+        }
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection();
+        let (start, end) = (start as usize, end as usize);
+        if start >= end {
+            return None;
+        }
+        let units = self.utf16();
+        let start = start.min(units.len());
+        let end = end.min(units.len());
+        (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+    }
+
+    fn replace_selection(&self, text: &str) {
+        if let Some(e) = &self.editor {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            e.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        } else {
+            self.fallback_text.borrow_mut().push_str(text);
+        }
+    }
+
+    fn wake_caret(&self) {
+        self.caret_on.set(true);
+        crate::text_input::restart_blink();
+    }
+
+    fn client(&self) -> RECT {
+        let (ox, oy) = self.origin.get();
+        let s = self.scale.get().max(0.01);
+        let (w, h) = self.size.get();
+        let rw = (w * s).round().clamp(0.0, 32_000.0) as i32;
+        let height = (h * s).round().clamp(0.0, 32_000.0) as i32;
+        let (line_h, baseline) = self.font_line.get();
+        let center_px = (((h - line_h) / 2.0) * s).round() as i64;
+        let mut top = i64::from(oy).saturating_add(center_px);
+        let extent = if let Some(native) = self.native_line.get() {
+            let base_px = (baseline * s).round() as i64;
+            top = top
+                .saturating_add(base_px)
+                .saturating_sub(i64::from(native.ascent));
+            height.max(native.height.clamp(0, 32_000))
+        } else {
+            height
+        };
+        let top = top.clamp(-32_000, 32_000) as i32;
+        RECT {
+            left: ox,
+            top,
+            right: ox.saturating_add(rw),
+            bottom: top.saturating_add(extent.clamp(0, 32_000)),
+        }
+    }
+
+    fn apply_formats(&self, surface: &Surface, scale: f32, is_dark: bool) {
+        let Some(e) = &self.editor else {
+            return;
+        };
+        let s = scale.max(0.01);
+        let twips = 1440.0 / richedit::dpi(surface.hwnd());
+        let p = Palette::new(is_dark);
+        let rtl = surface.environment.get().rtl;
+        let generation = crate::text::font_generation();
+        if self.font_generation.replace(generation) != generation {
+            self.font_line.set(measure_ui_font_line(self.font_size));
+            self.placeholder.borrow_mut().take();
+        }
+        self.scale.set(s);
+        self.dark.set(Some(is_dark));
+        self.rtl.set(rtl);
+        self.native_line.set(None);
+        let family = crate::text::ui_family();
+        let line_h = self.font_line.get().0;
+        e.update(
+            |props| {
+                let cf = &mut props.char_format;
+                cf.Base.dwMask =
+                    CFM_FACE | CFM_CHARSET | CFM_SIZE | CFM_WEIGHT | CFM_COLOR | CFM_LCID;
+                cf.Base.yHeight = (self.font_size * s * twips).round() as i32;
+                cf.wWeight = 400;
+                cf.Base.dwEffects = Default::default();
+                cf.Base.crTextColor = crate::text_input::colorref(p.text);
+                crate::text_input::copy_face_name(&mut cf.Base.szFaceName, &family);
+                cf.Base.bCharSet = ANSI_CHARSET;
+                cf.lcid = 0;
+                let pf = &mut props.para_format;
+                pf.Base.dwMask = PFM_ALIGNMENT | PFM_LINESPACING | PFM_RTLPARA;
+                pf.Base.wAlignment = PFA_LEFT;
+                pf.Base.Anonymous.wEffects = if rtl { 0x0001 } else { 0 };
+                pf.bLineSpacingRule = 4;
+                pf.dyLineSpacing = (line_h * s * twips).round() as i32;
+                props.bits = DIALOG_FIELD_BITS;
+                props.scroll = ES_AUTOHSCROLL;
+                props.highlight = None;
+            },
+            TXTBIT_CHARFORMATCHANGE | TXTBIT_PARAFORMATCHANGE | TXTBIT_SCROLLBARCHANGE,
+        );
+    }
+
+    fn update_client(&self, surface: &Surface, content: Bounds<Points>, scale: f32) {
+        let Some(e) = &self.editor else {
+            return;
+        };
+        let s = scale.max(0.01);
+        let ox = (content.origin.x.0 * s).round().clamp(-32_000.0, 32_000.0) as i32;
+        let oy = (content.origin.y.0 * s).round().clamp(-32_000.0, 32_000.0) as i32;
+        self.origin.set((ox, oy));
+        self.size.set((content.size.width.0, content.size.height.0));
+        e.show_in(shown_hwnd(surface, self.window));
+        if self.native_line.get().is_none() && !self.is_composing() {
+            let width = (content.size.width.0 * s).round().clamp(0.0, 32_000.0) as i32;
+            let height = (content.size.height.0 * s).round().clamp(0.0, 32_000.0) as i32;
+            if width > 0
+                && height > 0
+                && let Ok(line) = e.line_metrics(width, height)
+                && line.height > 0
+            {
+                self.native_line.set(Some(line));
+            }
+        }
+        let client = self.client();
+        let old = e.props().client;
+        if old != client {
+            let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+            let resized = if size(old) != size(client) {
+                TXTBIT_EXTENTCHANGE
+            } else {
+                0
+            };
+            if old != RECT::default() {
+                e.shift_caret(client.left - old.left, client.top - old.top);
+            }
+            e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
+        }
+    }
+
+    fn placeholder_layout(&self, width: f32, rtl: bool) -> Option<(IDWriteTextLayout, f32)> {
+        let text = self.placeholder_text.as_deref().filter(|t| !t.is_empty())?;
+        let font_gen = crate::text::font_generation();
+        if let Some(cached) = &*self.placeholder.borrow()
+            && (cached.width - width).abs() < 0.25
+            && cached.font_gen == font_gen
+            && cached.rtl == rtl
+        {
+            return Some((cached.layout.clone(), cached.height));
+        }
+        let factory = crate::gfx::dwrite();
+        let family = HSTRING::from(&*crate::text::ui_family());
+        let units: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: COM calls with valid strings and live DirectWrite objects.
+        let built = unsafe {
+            let format = factory
+                .CreateTextFormat(
+                    &family,
+                    None,
+                    DWRITE_FONT_WEIGHT(400),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    self.font_size.max(1.0),
+                    &HSTRING::new(),
+                )
+                .ok()?;
+            let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = format.SetReadingDirection(if rtl {
+                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT
+            } else {
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+            });
+            let layout = factory
+                .CreateTextLayout(&units, &format, width.max(1.0), 1.0e6)
+                .ok()?;
+            if let Ok(ellipsis) = factory.CreateEllipsisTrimmingSign(&format) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = layout.SetTrimming(&trim, Some(&ellipsis));
+            }
+            crate::text::apply_variation_selectors_for_family(&layout, &units, None, 400, false);
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let _ = layout.GetMetrics(&mut m);
+            Some((layout, m.height))
+        }?;
+        *self.placeholder.borrow_mut() = Some(PlaceholderLayout {
+            width,
+            font_gen,
+            rtl,
+            layout: built.0.clone(),
+            height: built.1,
+        });
+        Some(built)
+    }
+
+    fn record(
+        &self,
+        cx: &DrawCx<'_>,
+        surface: &Surface,
+        e: &Editor,
+        bounds: RECT,
+        key: DialogFieldDrawnKey,
+    ) {
+        let (ox, oy) = self.origin.get();
+        let s = cx.scale.max(0.01);
+        let list = crate::decor::layer::with_context(cx.gfx, |dc| {
+            // SAFETY: COM calls on a command-list context nobody else draws with;
+            // `EndDraw` follows `BeginDraw`, and the list is closed before use.
+            unsafe {
+                let list = dc.CreateCommandList().ok()?;
+                dc.SetTarget(&list);
+                dc.SetDpi(96.0 * s, 96.0 * s);
+                let params = cx.dc.GetTextRenderingParams().ok();
+                dc.SetTextRenderingParams(params.as_ref());
+                dc.BeginDraw();
+                let k = richedit::target_scale(surface.hwnd(), s);
+                dc.SetTransform(&Matrix3x2 {
+                    M11: k,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: k,
+                    M31: -ox as f32 / s,
+                    M32: -oy as f32 / s,
+                });
+                let drawn = e.draw(dc.as_raw(), bounds);
+                let ended = dc.EndDraw(None, None);
+                dc.SetTarget(None);
+                (drawn && ended.is_ok() && list.Close().is_ok()).then_some(list)
+            }
+        })
+        .flatten();
+        if let Some(list) = list {
+            *self.drawn.borrow_mut() = Some(DialogFieldDrawn { key, list });
+            e.clear_visual_dirty();
+        }
+    }
+
+    fn draw(&self, cx: &mut DrawCx<'_>, surface: &Surface, content: Bounds<Points>, p: &Palette) {
+        let Some(e) = &self.editor else {
+            return;
+        };
+        let _drawing = e.drawing();
+        let fonts_changed = self.font_generation.get() != crate::text::font_generation();
+        let scale_changed = self.scale.get() != cx.scale;
+        let dark_changed = self.dark.get() != Some(cx.dark);
+        let rtl = surface.environment.get().rtl;
+        let rtl_changed = self.rtl.get() != rtl;
+        if fonts_changed || scale_changed || dark_changed || rtl_changed {
+            self.apply_formats(surface, cx.scale, cx.dark);
+        }
+        self.update_client(surface, content, cx.scale);
+        let bounds = self.client();
+        let key = DialogFieldDrawnKey {
+            gfx_gen: crate::gfx::generation(),
+            font_gen: self.font_generation.get(),
+            params_gen: crate::text::rendering_params_generation(),
+            text_params_ptr: cx.text_params.as_ref().map_or(0, |p| p.as_raw() as usize),
+            scale_bits: cx.scale.to_bits(),
+            size_px: (
+                (bounds.right - bounds.left).max(0),
+                (bounds.bottom - bounds.top).max(0),
+            ),
+            inset_y_px: bounds.top - self.origin.get().1,
+            dark: cx.dark,
+            focused_origin: self.focused.get().then(|| self.origin.get()),
+        };
+        {
+            let mut drawn = self.drawn.borrow_mut();
+            if drawn.as_ref().is_some_and(|d| d.key.gfx_gen != key.gfx_gen) {
+                *drawn = None;
+            }
+        }
+        if e.is_visual_dirty() || self.drawn.borrow().as_ref().is_none_or(|d| d.key != key) {
+            self.record(cx, surface, e, bounds, key);
+        }
+        let world = cx.transform;
+        cx.set_transform(
+            Mat4::new()
+                .translate(content.origin.x.0, content.origin.y.0)
+                .then(&world),
+        );
+        cx.push_clip_rect(
+            0.0,
+            1.0,
+            content.size.width.0,
+            (content.size.height.0 - 3.0).max(1.0),
+        );
+        if e.is_empty()
+            && let Some((placeholder, ph_h)) = self.placeholder_layout(content.size.width.0, rtl)
+        {
+            let y = (content.size.height.0 - ph_h) / 2.0;
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc.DrawTextLayout(
+                    Vector2 { X: 0.0, Y: y },
+                    &placeholder,
+                    cx.solid(p.input_placeholder),
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                );
+            }
+        }
+        if let Some(drawn) = &*self.drawn.borrow() {
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc.DrawImage(
+                    &drawn.list,
+                    None,
+                    None,
+                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                );
+            }
+        }
+        let caret = e.caret();
+        if self.focused.get() && self.active.get() && self.caret_on.get() && caret.shown {
+            let (ox, oy) = self.origin.get();
+            let s = self.scale.get().max(0.01);
+            let x = caret.x.saturating_sub(ox) as f32 / s;
+            let y = caret.y.saturating_sub(oy) as f32 / s;
+            let cw = (caret.width as f32 / s).max(1.0 / s);
+            let ch = caret.height as f32 / s;
+            let snap = (x * s).round() / s;
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc
+                    .FillRectangle(&rect_f(snap, y, cw, ch), cx.solid(p.text));
+            }
+        }
+        cx.pop();
+        cx.set_transform(world);
+    }
+
+    fn set_editor_active(&self, active: bool) {
+        if self.active.replace(active) != active {
+            self.dragging.set(false);
+            self.caret_on.set(true);
+            if let Some(e) = &self.editor {
+                let sel = (active && !self.is_composing()).then(|| self.selection());
+                e.set_focus(active);
+                if let Some((start, end)) = sel {
+                    // Re-assert selection after WM_SETFOCUS so RichEdit UI
+                    // activation never drops `select_all` or a prior selection.
+                    self.set_selection(start, end);
+                }
+            }
+            if active {
+                self.wake_caret();
+            }
+        }
+    }
+
+    fn notify_composition(&self, surface: &Surface, action: NOTIFY_IME_INDEX) {
+        #[cfg(feature = "dev")]
+        if self.end_test_composition(action == CPS_CANCEL) {
+            return;
+        }
+        let hwnd = shown_hwnd(surface, self.window);
+        if hwnd.is_invalid() {
+            return;
+        }
+        let dispatch_end = crate::text_input::notify_ime_hwnd(hwnd, action);
+        #[cfg(test)]
+        if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
+            // Mirror `window.rs` synchronously dispatching WM_IME_ENDCOMPOSITION
+            // while ImmNotifyIME is on the stack (`system::ime` before `text_input::ime`).
+            if ime(
+                &surface_rc,
+                hwnd,
+                WM_IME_ENDCOMPOSITION,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .is_none()
+            {
+                let _ = crate::text_input::ime(
+                    &surface_rc,
+                    hwnd,
+                    WM_IME_ENDCOMPOSITION,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        let _ = dispatch_end;
+    }
+
+    #[cfg(feature = "dev")]
+    fn end_test_composition(&self, cancel: bool) -> bool {
+        if !self.test_composing.replace(false) {
+            return false;
+        }
+        let Some(e) = &self.editor else {
+            self.test_comp_range.set(None);
+            return true;
+        };
+        if cancel && let Some((start, from_end)) = self.test_comp_range.get() {
+            let len = self.utf16().len() as u32;
+            let end = len.saturating_sub(from_end).max(start);
+            e.send(EM_SETSEL, start as usize, end as isize);
+            let empty = [0u16];
+            e.send(EM_REPLACESEL, 0, empty.as_ptr() as isize);
+        }
+        self.test_comp_range.set(None);
+        e.end_composition();
+        true
+    }
+}
+
+/// The native window currently showing dialog window `window`.
+fn shown_hwnd(surface: &Surface, window: NodeId) -> HWND {
+    if window != ROOT_ID {
+        crate::app_window::hwnd_of(surface, window).unwrap_or_else(|| surface.hwnd())
+    } else {
+        surface.hwnd()
+    }
+}
+
+/// DPI scale of `window` (points to device pixels).
+fn window_scale(surface: &Surface, window: NodeId) -> f32 {
+    if window != ROOT_ID
+        && let Some(hwnd) = crate::app_window::hwnd_of(surface, window)
+        && !hwnd.is_invalid()
+    {
+        return crate::window::dpi(hwnd) as f32 / 96.0;
+    }
+    surface.scale().max(0.01)
+}
+
 /// An alert or action sheet, hosted by the root over the whole surface
 /// (it takes every pointer event: the dialog is modal).
 struct DialogItem {
@@ -1852,13 +2718,18 @@ struct DialogItem {
     cancel: Option<usize>,
     /// The accent button (an alert's default action).
     default: Option<usize>,
+    /// The button Return chooses from the text field (`dialog_default_button`:
+    /// last `DialogButtonStyle::Default`, `None` when the alert has none).
+    return_button: Option<usize>,
     styles: Vec<DialogButtonStyle>,
     texts: DialogTexts,
+    /// Optional single-line text field (`AlertDialogInput`, alerts only).
+    field: Option<DialogField>,
     layout: RefCell<Option<DialogLayout>>,
-    hover: Cell<Option<usize>>,
+    hover: Cell<Option<Target>>,
     pressed: Cell<Option<Target>>,
-    focus: Cell<Option<usize>>,
-    /// The focus was moved with the keyboard: its ring shows.
+    focus: Cell<Option<DialogFocus>>,
+    /// The focus was moved with the keyboard: a button's focus ring shows.
     keyboard: Cell<bool>,
     opacity: Cell<f32>,
     /// Answered: fading out, no more input.
@@ -1872,6 +2743,37 @@ struct DialogItem {
 }
 
 impl DialogItem {
+    fn button_enabled(&self, index: usize) -> bool {
+        let Some(&style) = self.styles.get(index) else {
+            return false;
+        };
+        let Some(field) = &self.field else {
+            return true;
+        };
+        !field.required || style == DialogButtonStyle::Cancel || !field.is_empty()
+    }
+
+    fn focus_stops(&self) -> Vec<DialogFocus> {
+        let mut stops = Vec::with_capacity(self.styles.len() + usize::from(self.field.is_some()));
+        if self.field.is_some() {
+            stops.push(DialogFocus::Input);
+        }
+        for index in focus_order(self.styles.len(), self.cancel, self.sheet) {
+            if self.button_enabled(index) {
+                stops.push(DialogFocus::Button(index));
+            }
+        }
+        stops
+    }
+
+    fn button_stops(&self) -> Vec<DialogFocus> {
+        focus_order(self.styles.len(), self.cancel, self.sheet)
+            .into_iter()
+            .filter(|&index| self.button_enabled(index))
+            .map(DialogFocus::Button)
+            .collect()
+    }
+
     fn geometry(&self, size: (f32, f32)) -> Geometry {
         let mut layout = self.layout.borrow_mut();
         if let Some(l) = &*layout
@@ -1880,13 +2782,12 @@ impl DialogItem {
             return l.geometry.clone();
         }
         let t = &self.texts;
-        let measure = |part: Part, width: f32| {
-            let label = match part {
-                Part::Title => t.title.as_ref(),
-                Part::Message => t.message.as_ref(),
-                Part::Button(i) => t.buttons.get(i),
-            };
-            label.map_or((0.0, 0.0), |l| l.measure(width))
+        let input_h = self.field.as_ref().map_or(0.0, DialogField::box_height);
+        let measure = |part: Part, width: f32| match part {
+            Part::Title => t.title.as_ref().map_or((0.0, 0.0), |l| l.measure(width)),
+            Part::Message => t.message.as_ref().map_or((0.0, 0.0), |l| l.measure(width)),
+            Part::Input => (0.0, input_h),
+            Part::Button(i) => t.buttons.get(i).map_or((0.0, 0.0), |l| l.measure(width)),
         };
         let geometry = if self.sheet {
             layout_sheet(
@@ -1902,6 +2803,7 @@ impl DialogItem {
                 size,
                 t.title.is_some(),
                 t.message.is_some(),
+                self.field.is_some(),
                 t.buttons.len(),
                 &measure,
             )
@@ -1927,6 +2829,173 @@ impl DialogItem {
         geometry
     }
 
+    fn current_size(&self, surface: &Surface) -> (f32, f32) {
+        let root_size = window_root(surface, self.window)
+            .and_then(|r| {
+                r.try_state()
+                    .map(|s| (s.frame.size.width.0, s.frame.size.height.0))
+            })
+            .unwrap_or((0.0, 0.0));
+        if root_size.0 > 0.0 && root_size.1 > 0.0 {
+            root_size
+        } else {
+            let env = surface.environment.get();
+            (env.window.width.0, env.window.height.0)
+        }
+    }
+
+    fn sync_field_geometry(&self, surface: &Surface) -> Option<Bounds<Points>> {
+        let field = self.field.as_ref()?;
+        let size = self.current_size(surface);
+        let input_rect = if size.0 > 0.0 && size.1 > 0.0 {
+            self.geometry(size).input?
+        } else {
+            self.layout.borrow().as_ref()?.geometry.input?
+        };
+        let content = input_content_rect(input_rect);
+        let scale = window_scale(surface, self.window);
+        if let Some(e) = &field.editor {
+            let _drawing = e.drawing();
+            field.update_client(surface, content, scale);
+        }
+        Some(content)
+    }
+
+    fn activate_field(&self, surface: &Surface) {
+        let Some(field) = &self.field else {
+            return;
+        };
+        let _ = self.sync_field_geometry(surface);
+        let focused = self.focus.get() == Some(DialogFocus::Input);
+        field.focused.set(focused);
+        let active = focused && crate::text_input::window_active_in(surface, self.window);
+        field.set_editor_active(active);
+    }
+
+    fn deactivate_field(&self, surface: &Surface) {
+        let Some(field) = &self.field else {
+            return;
+        };
+        if field.is_composing() {
+            field.notify_composition(surface, CPS_COMPLETE);
+        }
+        field.set_editor_active(false);
+    }
+
+    fn set_focus(
+        &self,
+        surface: &Rc<Surface>,
+        next: Option<DialogFocus>,
+        keyboard: bool,
+        select_all_on_enter: bool,
+    ) {
+        let prev = self.focus.get();
+        let was_input = prev == Some(DialogFocus::Input);
+        let now_input = next == Some(DialogFocus::Input);
+        if let Some(field) = &self.field
+            && was_input
+            && !now_input
+        {
+            if field.is_composing() {
+                field.notify_composition(surface, CPS_COMPLETE);
+                self.sync_field(surface);
+            }
+            field.focused.set(false);
+            field.set_editor_active(false);
+        }
+        self.focus.set(next);
+        self.keyboard.set(keyboard);
+        if let Some(field) = &self.field {
+            if was_input && !now_input {
+                crate::text_input::update_ime(surface);
+                crate::text_input::update_blink();
+            } else if !was_input && now_input {
+                let _ = self.sync_field_geometry(surface);
+                field.focused.set(true);
+                let active = crate::text_input::window_active_in(surface, self.window);
+                field.set_editor_active(active);
+                if select_all_on_enter {
+                    field.select_all();
+                }
+                field.wake_caret();
+                self.sync_field(surface);
+                crate::text_input::update_ime(surface);
+                crate::text_input::update_blink();
+            }
+        }
+        self.invalidate();
+        if prev != next {
+            crate::access::system_dialog_focus_changed(surface, self.serial, next);
+        }
+    }
+
+    /// Reconciles RichEdit edits/selection changes with required-button state
+    /// and UI Automation notifications.
+    fn sync_field(&self, surface: &Rc<Surface>) {
+        let Some(field) = &self.field else {
+            return;
+        };
+        if let Some(e) = &field.editor {
+            let _ = e.take_notes();
+            if !field.is_composing() {
+                e.clamp_selection();
+            }
+        }
+        let new_text = field.text();
+        let new_sel = field.selection();
+        let (text_changed, old_empty) = {
+            let mut last = field.last_text.borrow_mut();
+            let changed = *last != new_text;
+            let was_empty = last.is_empty();
+            if changed {
+                *last = new_text.clone();
+            }
+            (changed, was_empty)
+        };
+        let sel_changed = field.last_selection.replace(new_sel) != new_sel;
+        let mut enabled_changes = Vec::new();
+        let mut move_focus_to_input = false;
+        if text_changed && field.required {
+            let now_empty = new_text.is_empty();
+            if old_empty != now_empty {
+                for (i, &style) in self.styles.iter().enumerate() {
+                    if style != DialogButtonStyle::Cancel {
+                        enabled_changes.push((i, !now_empty));
+                    }
+                }
+                if let Some(Target::Button(i)) = self.hover.get()
+                    && !self.button_enabled(i)
+                {
+                    self.hover.set(None);
+                }
+                if let Some(DialogFocus::Button(i)) = self.focus.get()
+                    && !self.button_enabled(i)
+                {
+                    move_focus_to_input = true;
+                }
+            }
+        }
+        if text_changed || sel_changed || !enabled_changes.is_empty() {
+            crate::access::system_dialog_input_changed(
+                surface,
+                self.serial,
+                text_changed.then_some(new_text.as_str()),
+                sel_changed,
+                &enabled_changes,
+            );
+        }
+        if move_focus_to_input {
+            self.set_focus(
+                surface,
+                Some(DialogFocus::Input),
+                self.keyboard.get(),
+                false,
+            );
+        } else {
+            self.invalidate();
+        }
+    }
+
     fn target(&self, x: f32, y: f32) -> Target {
         let Some(g) = self.layout.borrow().as_ref().map(|l| l.geometry.clone()) else {
             return Target::Outside;
@@ -1937,7 +3006,9 @@ impl DialogItem {
                 && x < r.origin.x.0 + r.size.width.0
                 && y < r.origin.y.0 + r.size.height.0
         };
-        if let Some(i) = g.buttons.iter().position(inside) {
+        if g.input.as_ref().is_some_and(inside) {
+            Target::Input
+        } else if let Some(i) = g.buttons.iter().position(inside) {
             Target::Button(i)
         } else if g.cards.iter().any(inside) {
             Target::Card
@@ -1957,9 +3028,16 @@ impl DialogItem {
     /// Answers with button `index` (-1: dismissed), once; after the
     /// current event, as answering removes the item.
     fn answer(&self, index: i32) {
+        if self.closing.get() {
+            return;
+        }
+        if let Some(surface) = Surface::by_key(self.key) {
+            self.deactivate_field(&surface);
+        }
         if self.closing.replace(true) {
             return;
         }
+        let value = self.field.as_ref().map(DialogField::text);
         crate::access::clear_sibling_cache();
         let (key, serial, id) = (self.key, self.serial, self.id);
         self.ui.invoke(move || {
@@ -1967,7 +3045,7 @@ impl DialogItem {
                 return;
             };
             remove_overlay(&surface, serial);
-            surface.event(ROOT_ID, EventKind::Dialog, dialog_answer(id, index));
+            surface.event(ROOT_ID, EventKind::Dialog, dialog_answer(id, index, value));
         });
     }
 
@@ -1980,17 +3058,281 @@ impl DialogItem {
         }
     }
 
-    fn key(&self, event: &KeyEvent) {
+    fn copy_field(&self, surface: &Surface) {
+        if let Some(field) = &self.field
+            && let Some(text) = field.selected_text()
+        {
+            let _ = write_dialog_clipboard_text(shown_hwnd(surface, self.window), &text);
+        }
+    }
+
+    fn cut_field(&self, surface: &Rc<Surface>) {
+        let Some(field) = &self.field else {
+            return;
+        };
+        if field.is_composing() {
+            return;
+        }
+        if let Some(text) = field.selected_text()
+            && write_dialog_clipboard_text(shown_hwnd(surface, self.window), &text)
+        {
+            field.replace_selection("");
+            field.wake_caret();
+            self.sync_field(surface);
+        }
+    }
+
+    fn paste_field(&self, surface: &Rc<Surface>) {
+        let Some(field) = &self.field else {
+            return;
+        };
+        if field.is_composing() {
+            return;
+        }
+        let Some(text) = read_dialog_clipboard_text() else {
+            return;
+        };
+        let clean = pasted(&text, false);
+        if !clean.is_empty() {
+            field.replace_selection(&clean);
+            field.wake_caret();
+            self.sync_field(surface);
+        }
+    }
+
+    fn open_field_context_menu(&self, surface: &Rc<Surface>, at: Option<POINT>) {
+        use nsh_core::desktop::MenuRole;
+
+        use crate::chrome::{Action, LocalItem};
+        let Some(field) = &self.field else {
+            return;
+        };
+        if self.focus.get() != Some(DialogFocus::Input) {
+            self.set_focus(surface, Some(DialogFocus::Input), false, false);
+        }
+        let (start, end) = field.selection();
+        let len = field.utf16().len() as u32;
+        let selected = start != end;
+        let can_undo = field
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.send(EM_CANUNDO, 0, 0).0.0 != 0);
+        let composing = field.is_composing();
+        let serial = self.serial;
+        let action = move |f: fn(&DialogItem, &Rc<Surface>)| -> Action {
+            Rc::new(move |s: &Rc<Surface>| {
+                if let Some(d) = dialog_if_active(s.key(), serial) {
+                    f(&d, s);
+                }
+            })
+        };
+        let delete = surface.chrome.labels.borrow().delete.clone();
+        let item =
+            |role: Option<MenuRole>, label: &str, enabled: bool, action: Action| LocalItem::Item {
+                role,
+                label: label.to_owned(),
+                enabled,
+                action,
+            };
+        let items = vec![
+            item(
+                Some(MenuRole::Undo),
+                "",
+                can_undo,
+                action(|d, s| {
+                    if let Some(field) = &d.field
+                        && let Some(e) = &field.editor
+                    {
+                        e.send(EM_UNDO, 0, 0);
+                        field.wake_caret();
+                        d.sync_field(s);
+                    }
+                }),
+            ),
+            LocalItem::Separator,
+            item(
+                Some(MenuRole::Cut),
+                "",
+                !composing && selected,
+                action(DialogItem::cut_field),
+            ),
+            item(
+                Some(MenuRole::Copy),
+                "",
+                selected,
+                action(|d, s| d.copy_field(s)),
+            ),
+            item(
+                Some(MenuRole::Paste),
+                "",
+                !composing && dialog_clipboard_has_text(),
+                action(DialogItem::paste_field),
+            ),
+            item(
+                None,
+                delete.as_deref().unwrap_or("Delete"),
+                selected,
+                action(|d, s| {
+                    if let Some(field) = &d.field
+                        && let Some(e) = &field.editor
+                    {
+                        e.send(WM_CLEAR, 0, 0);
+                        field.wake_caret();
+                        d.sync_field(s);
+                    }
+                }),
+            ),
+            LocalItem::Separator,
+            item(
+                Some(MenuRole::SelectAll),
+                "",
+                len > 0 && !(start == 0 && end >= len),
+                action(|d, s| {
+                    if let Some(field) = &d.field {
+                        field.select_all();
+                        field.wake_caret();
+                        d.sync_field(s);
+                    }
+                }),
+            ),
+        ];
+        crate::chrome::popup_actions_at(
+            surface,
+            items,
+            at,
+            at.is_some() && surface.environment.get().rtl,
+        );
+    }
+
+    fn field_menu_anchor(&self, surface: &Surface) -> Option<POINT> {
+        let r = self.layout.borrow().as_ref()?.geometry.input?;
+        let scale = window_scale(surface, self.window);
+        let rtl = surface.environment.get().rtl;
+        let x = if rtl {
+            r.origin.x.0 + r.size.width.0
+        } else {
+            r.origin.x.0
+        };
+        let mut p = POINT {
+            x: (x * scale).round() as i32,
+            y: ((r.origin.y.0 + r.size.height.0) * scale).round() as i32,
+        };
+        let hwnd = shown_hwnd(surface, self.window);
+        if hwnd.is_invalid() {
+            return None;
+        }
+        // SAFETY: `hwnd` is a live window handle and `p` is a writable local point.
+        unsafe { ClientToScreen(hwnd, &mut p).as_bool().then_some(p) }
+    }
+
+    fn key(&self, surface: &Rc<Surface>, event: &KeyEvent) {
         if !event.down || self.closing.get() {
             return;
         }
-        let order = focus_order(self.styles.len(), self.cancel, self.sheet);
-        let step = match event.vk {
-            VK_TAB if event.modifiers.shift => -1,
-            VK_TAB | VK_RIGHT | VK_DOWN => 1,
-            VK_LEFT | VK_UP => -1,
+        let m = event.modifiers;
+        if self.focus.get() == Some(DialogFocus::Input)
+            && let Some(field) = &self.field
+        {
+            let _ = self.sync_field_geometry(surface);
+            match event.vk {
+                VK_TAB if !m.ctrl && !m.alt && !m.meta => {
+                    if field.is_composing() {
+                        field.notify_composition(surface, CPS_COMPLETE);
+                        self.sync_field(surface);
+                    }
+                    let stops = self.focus_stops();
+                    let next = step_focus(&stops, self.focus.get(), if m.shift { -1 } else { 1 });
+                    self.set_focus(surface, next, true, next == Some(DialogFocus::Input));
+                }
+                VK_RETURN if !m.ctrl && !m.alt && !m.meta => {
+                    if field.is_composing() {
+                        field.notify_composition(surface, CPS_COMPLETE);
+                        self.sync_field(surface);
+                    } else if let Some(i) = self.return_button
+                        && self.button_enabled(i)
+                    {
+                        self.answer(i as i32);
+                    }
+                }
+                VK_ESCAPE => {
+                    if field.is_composing() {
+                        field.notify_composition(surface, CPS_CANCEL);
+                        self.sync_field(surface);
+                    } else {
+                        self.escape();
+                    }
+                }
+                VK_LEFT | VK_RIGHT | VK_HOME | VK_END if !m.alt => {
+                    if let Some(e) = &field.editor {
+                        crate::text_input::send_key_to(e, event.vk, m);
+                        field.wake_caret();
+                        self.sync_field(surface);
+                    }
+                }
+                VK_BACK | VK_DELETE => {
+                    if event.vk == VK_DELETE && m.shift && !m.ctrl && m.alt {
+                        return;
+                    }
+                    if event.vk == VK_DELETE && m.shift && !m.ctrl {
+                        self.cut_field(surface);
+                    } else if let Some(e) = &field.editor {
+                        crate::text_input::send_key_to(e, event.vk, m);
+                        field.wake_caret();
+                        self.sync_field(surface);
+                    }
+                }
+                _ if m.ctrl && !m.alt => match event.vk {
+                    0x41 if !m.shift => {
+                        field.select_all();
+                        field.wake_caret();
+                        self.sync_field(surface);
+                    }
+                    0x43 | VK_INSERT if !m.shift => self.copy_field(surface),
+                    0x58 if !m.shift => self.cut_field(surface),
+                    0x56 => self.paste_field(surface),
+                    0x5A if !m.shift => {
+                        if let Some(e) = &field.editor {
+                            e.send(EM_UNDO, 0, 0);
+                            field.wake_caret();
+                            self.sync_field(surface);
+                        }
+                    }
+                    0x59 | 0x5A => {
+                        if let Some(e) = &field.editor
+                            && e.send(EM_CANREDO, 0, 0).0.0 != 0
+                        {
+                            e.send(EM_REDO, 0, 0);
+                            field.wake_caret();
+                            self.sync_field(surface);
+                        }
+                    }
+                    _ => {}
+                },
+                VK_INSERT if m.shift && !m.ctrl && !m.alt => self.paste_field(surface),
+                VK_APPS if !m.ctrl && !m.alt && !m.shift => {
+                    let at = self.field_menu_anchor(surface);
+                    self.open_field_context_menu(surface, at);
+                    crate::input::mark_keyboard_context_menu_opened(surface);
+                }
+                VK_F10 if m.shift && !m.ctrl && !m.alt => {
+                    let at = self.field_menu_anchor(surface);
+                    self.open_field_context_menu(surface, at);
+                    crate::input::mark_keyboard_context_menu_opened(surface);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let (stops, step) = match event.vk {
+            VK_TAB if !m.ctrl && !m.alt && !m.meta => {
+                (self.focus_stops(), if m.shift { -1 } else { 1 })
+            }
+            VK_RIGHT | VK_DOWN => (self.button_stops(), 1),
+            VK_LEFT | VK_UP => (self.button_stops(), -1),
             VK_RETURN | VK_SPACE => {
-                if let Some(i) = self.focus.get() {
+                if let Some(DialogFocus::Button(i)) = self.focus.get()
+                    && self.button_enabled(i)
+                {
                     self.answer(i as i32);
                 }
                 return;
@@ -1998,15 +3340,140 @@ impl DialogItem {
             VK_ESCAPE => return self.escape(),
             _ => return,
         };
-        let next = step_focus(&order, self.focus.get(), step);
-        let prev = self.focus.replace(next);
-        self.keyboard.set(true);
-        self.invalidate();
-        if prev != next
-            && let Some(surface) = Surface::by_key(self.key)
-        {
-            crate::access::system_dialog_focus_changed(&surface, self.serial, next);
+        let next = step_focus(&stops, self.focus.get(), step);
+        self.set_focus(surface, next, true, next == Some(DialogFocus::Input));
+    }
+
+    fn char_input(&self, surface: &Rc<Surface>, text: &str) {
+        if self.closing.get() || self.focus.get() != Some(DialogFocus::Input) {
+            return;
         }
+        let Some(field) = &self.field else {
+            return;
+        };
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        let _ = self.sync_field_geometry(surface);
+        if let Some(e) = &field.editor {
+            crate::text_input::type_text_to(e, &text);
+        } else {
+            field.fallback_text.borrow_mut().push_str(&text);
+        }
+        field.wake_caret();
+        self.sync_field(surface);
+    }
+
+    fn ime(
+        &self,
+        surface: &Rc<Surface>,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        if self.closing.get() || self.focus.get() != Some(DialogFocus::Input) {
+            return None;
+        }
+        let field = self.field.as_ref()?;
+        let e = field.editor.as_ref()?;
+        let lparam = if msg == WM_IME_SETCONTEXT {
+            // The composition is drawn inside the field, not in the IME's own window.
+            LPARAM(lparam.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize))
+        } else {
+            lparam
+        };
+        if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
+            let _ = self.sync_field_geometry(surface);
+        }
+        let (result, handled) = e.send(msg, wparam.0, lparam.0);
+        if matches!(
+            msg,
+            WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION
+        ) {
+            field.wake_caret();
+            self.sync_field(surface);
+        }
+        if handled {
+            Some(result)
+        } else {
+            // SAFETY: default handling of the window's IME message.
+            Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+        }
+    }
+
+    fn pointer_in_field(&self, surface: &Rc<Surface>, event: &ItemPointer) -> bool {
+        let Some(field) = &self.field else {
+            return false;
+        };
+        let Some(content) = self.sync_field_geometry(surface) else {
+            return false;
+        };
+        let (ox, oy) = field.origin.get();
+        let s = field.scale.get().max(0.01);
+        let dx = (event.x - content.origin.x.0) * s;
+        let dy = (event.y - content.origin.y.0) * s;
+        let x = i64::from(ox)
+            .saturating_add(if dx.is_finite() { dx.round() as i64 } else { 0 })
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+        let y = i64::from(oy)
+            .saturating_add(if dy.is_finite() { dy.round() as i64 } else { 0 })
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i32;
+        let mut keys = 0;
+        if event.modifiers.shift {
+            keys |= MK_SHIFT;
+        }
+        if event.modifiers.ctrl {
+            keys |= MK_CONTROL;
+        }
+        let msg = match event.kind {
+            PointerKind::Down => {
+                if self.focus.get() != Some(DialogFocus::Input) {
+                    self.set_focus(surface, Some(DialogFocus::Input), false, false);
+                } else if self.keyboard.replace(false) {
+                    self.invalidate();
+                }
+                if field.is_composing() {
+                    field.notify_composition(surface, CPS_COMPLETE);
+                }
+                if event.clicks >= 3 {
+                    field.select_all();
+                    field.wake_caret();
+                    self.sync_field(surface);
+                    return true;
+                }
+                field.dragging.set(true);
+                keys |= MK_LBUTTON;
+                if event.clicks == 2 {
+                    WM_LBUTTONDBLCLK
+                } else {
+                    WM_LBUTTONDOWN
+                }
+            }
+            PointerKind::Move => {
+                if !field.dragging.get() {
+                    return false;
+                }
+                keys |= MK_LBUTTON;
+                WM_MOUSEMOVE
+            }
+            PointerKind::Up | PointerKind::Cancel => {
+                if !field.dragging.replace(false) {
+                    return false;
+                }
+                WM_LBUTTONUP
+            }
+            PointerKind::Leave => return false,
+        };
+        if let Some(e) = &field.editor {
+            crate::text_input::with_modifiers(event.modifiers, || {
+                e.send(msg, keys, mouse_lparam(x, y));
+            });
+            field.wake_caret();
+        }
+        self.sync_field(surface);
+        true
     }
 }
 
@@ -2102,13 +3569,57 @@ impl Hosted for DialogItem {
             );
         }
         let hover = self.hover.get();
+        if let (Some(field), Some(r)) = (&self.field, g.input) {
+            let is_focused = self.focus.get() == Some(DialogFocus::Input);
+            let fill = if is_focused {
+                p.input_bg_focused
+            } else if hover == Some(Target::Input) {
+                p.input_bg_hover
+            } else {
+                p.input_bg
+            };
+            fill_rounded(cx, r, BUTTON_RADIUS, fill);
+            stroke_rounded(cx, r, BUTTON_RADIUS, p.input_stroke, 1.0);
+            // Windows 11 TextBox bottom border: 2 pt accent when focused, 1 pt strong stroke otherwise.
+            cx.push_clip_rounded_shapes(r, nsh_core::CornerRadii::all(Points(BUTTON_RADIUS)));
+            let bar_h = if is_focused { 2.0 } else { 1.0 };
+            let bar_color = if is_focused {
+                p.accent
+            } else {
+                p.input_bottom_stroke
+            };
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc.FillRectangle(
+                    &rect_f(
+                        r.origin.x.0,
+                        r.origin.y.0 + r.size.height.0 - bar_h,
+                        r.size.width.0,
+                        bar_h,
+                    ),
+                    cx.solid(bar_color),
+                );
+            }
+            cx.pop();
+            if let Some(surface) = Surface::by_key(self.key) {
+                field.draw(cx, &surface, input_content_rect(r), &p);
+            }
+        }
+        let hover_button = match hover {
+            Some(Target::Button(i)) => Some(i),
+            _ => None,
+        };
         let pressed = match self.pressed.get() {
             Some(Target::Button(i)) => Some(i),
             _ => None,
         };
         for (i, (label, r)) in t.buttons.iter().zip(&g.buttons).enumerate() {
             let style = self.styles[i];
-            let (is_hover, is_pressed) = (hover == Some(i), pressed == Some(i) && hover == Some(i));
+            let enabled = self.button_enabled(i);
+            let (is_hover, is_pressed) = (
+                enabled && hover_button == Some(i),
+                enabled && pressed == Some(i) && hover_button == Some(i),
+            );
             let text = if self.sheet {
                 if is_hover || is_pressed {
                     let a = if is_pressed { 2.0 } else { 1.0 };
@@ -2126,27 +3637,40 @@ impl Hosted for DialogItem {
                 }
             } else {
                 let accent = Some(i) == self.default;
-                let (fill, text) = match style {
-                    DialogButtonStyle::Destructive => (p.critical, Color(0xffff_ffff)),
-                    _ if accent => (p.accent, p.accent_text),
-                    _ => (p.button, p.text),
-                };
                 let filled = accent || style == DialogButtonStyle::Destructive;
-                let fill = match (filled, is_pressed, is_hover) {
-                    (true, true, _) => mix(fill, p.card, 0.2),
-                    (true, false, true) => mix(fill, p.card, 0.1),
-                    (false, true, _) => p.button_pressed,
-                    (false, false, true) => p.button_hover,
-                    _ => fill,
-                };
-                fill_rounded(cx, *r, BUTTON_RADIUS, fill);
-                if !filled {
-                    stroke_rounded(cx, *r, BUTTON_RADIUS, p.button_stroke, 1.0);
-                }
-                if is_pressed && !filled {
-                    p.secondary
-                } else {
+                if !enabled {
+                    let (fill, text) = if filled {
+                        (p.button_disabled_filled, p.button_disabled_filled_text)
+                    } else {
+                        (p.button_disabled, p.button_disabled_text)
+                    };
+                    fill_rounded(cx, *r, BUTTON_RADIUS, fill);
+                    if !filled {
+                        stroke_rounded(cx, *r, BUTTON_RADIUS, p.button_disabled_stroke, 1.0);
+                    }
                     text
+                } else {
+                    let (fill, text) = match style {
+                        DialogButtonStyle::Destructive => (p.critical, Color(0xffff_ffff)),
+                        _ if accent => (p.accent, p.accent_text),
+                        _ => (p.button, p.text),
+                    };
+                    let fill = match (filled, is_pressed, is_hover) {
+                        (true, true, _) => mix(fill, p.card, 0.2),
+                        (true, false, true) => mix(fill, p.card, 0.1),
+                        (false, true, _) => p.button_pressed,
+                        (false, false, true) => p.button_hover,
+                        _ => fill,
+                    };
+                    fill_rounded(cx, *r, BUTTON_RADIUS, fill);
+                    if !filled {
+                        stroke_rounded(cx, *r, BUTTON_RADIUS, p.button_stroke, 1.0);
+                    }
+                    if is_pressed && !filled {
+                        p.secondary
+                    } else {
+                        text
+                    }
                 }
             };
             let pad = if self.sheet {
@@ -2155,7 +3679,7 @@ impl Hosted for DialogItem {
                 BUTTON_PAD
             };
             label.draw(cx, r.origin.x.0 + pad, r.origin.y.0, text);
-            if self.keyboard.get() && self.focus.get() == Some(i) {
+            if self.keyboard.get() && self.focus.get() == Some(DialogFocus::Button(i)) {
                 let ring = rect(
                     r.origin.x.0 - 3.0,
                     r.origin.y.0 - 3.0,
@@ -2186,15 +3710,37 @@ impl Hosted for DialogItem {
         }
         let target = self.target(event.x, event.y);
         let over = match target {
-            Target::Button(i) => Some(i),
+            Target::Input => Some(Target::Input),
+            Target::Button(i) if self.button_enabled(i) => Some(Target::Button(i)),
             _ => None,
         };
+        let dragging_field = self.field.as_ref().is_some_and(|f| f.dragging.get());
+        if dragging_field || (matches!(event.kind, PointerKind::Down) && target == Target::Input) {
+            if let Some(surface) = Surface::by_key(self.key) {
+                let _ = self.pointer_in_field(&surface, event);
+            }
+            let next_hover = if matches!(event.kind, PointerKind::Leave) {
+                None
+            } else if self.field.as_ref().is_some_and(|f| f.dragging.get()) {
+                self.hover.get()
+            } else {
+                over
+            };
+            if self.hover.replace(next_hover) != next_hover {
+                self.invalidate();
+            }
+            return true;
+        }
         if self.hover.replace(over) != over {
             self.invalidate();
         }
         match event.kind {
             PointerKind::Down => {
-                self.pressed.set(Some(target));
+                let press_target = match target {
+                    Target::Button(i) if !self.button_enabled(i) => Target::Card,
+                    other => other,
+                };
+                self.pressed.set(Some(press_target));
                 // Pointer input hides the keyboard focus ring.
                 if self.keyboard.replace(false) {
                     self.invalidate();
@@ -2206,7 +3752,11 @@ impl Hosted for DialogItem {
             PointerKind::Up => {
                 let pressed = self.pressed.take();
                 match (pressed, target) {
-                    (Some(Target::Button(a)), Target::Button(b)) if a == b => self.answer(a as i32),
+                    (Some(Target::Button(a)), Target::Button(b))
+                        if a == b && self.button_enabled(a) =>
+                    {
+                        self.answer(a as i32)
+                    }
                     (Some(Target::Outside), Target::Outside) if self.cancelable => self.answer(-1),
                     _ => {}
                 }
@@ -2222,8 +3772,12 @@ impl Hosted for DialogItem {
         true
     }
 
-    fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
-        Some(Cursor::Arrow)
+    fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        if self.target(x, y) == Target::Input {
+            Some(Cursor::Text)
+        } else {
+            Some(Cursor::Arrow)
+        }
     }
 }
 
@@ -2278,10 +3832,30 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
     };
     if texts.buttons.len() != buttons.len() {
         log::error!("windows: cannot lay out the dialog's text");
-        return surface.event(ROOT_ID, EventKind::Dialog, dialog_answer(dialog.id, -1));
+        let value = dialog
+            .input
+            .as_ref()
+            .filter(|_| !sheet)
+            .map(|input| input.text.clone());
+        return surface.event(
+            ROOT_ID,
+            EventKind::Dialog,
+            dialog_answer(dialog.id, -1, value),
+        );
     }
     let default = default_button(&styles, sheet);
+    let return_button = (!sheet).then(|| dialog_default_button(buttons)).flatten();
     let serial = next_serial();
+    let field = dialog
+        .input
+        .as_ref()
+        .filter(|_| !sheet)
+        .map(|spec| DialogField::new(surface, window, serial, spec, 14.0 * fs));
+    let initial_focus = if field.is_some() {
+        Some(DialogFocus::Input)
+    } else {
+        default.map(DialogFocus::Button)
+    };
     let item = Rc::new(DialogItem {
         window,
         key: surface.key(),
@@ -2292,12 +3866,14 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
         cancelable: dialog.cancelable,
         cancel,
         default: if sheet { None } else { default },
+        return_button,
         styles,
         texts,
+        field,
         layout: RefCell::new(None),
         hover: Cell::new(None),
         pressed: Cell::new(None),
-        focus: Cell::new(default),
+        focus: Cell::new(initial_focus),
         keyboard: Cell::new(false),
         opacity: Cell::new(0.0),
         closing: Cell::new(false),
@@ -2306,6 +3882,20 @@ pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertD
         labels: buttons.iter().map(|b| b.text.clone()).collect(),
     });
     add_overlay(surface, serial, OverlayKind::Dialog(item));
+}
+
+/// Snapshot of an active drawn alert dialog's text input field, for UI Automation.
+pub(crate) struct DialogInputAccess {
+    /// Accessible name (placeholder when non-empty, else dialog title/message).
+    pub(crate) name: Option<String>,
+    /// Current UTF-16 text in the field.
+    pub(crate) utf16: Vec<u16>,
+    /// Current UTF-16 selection `(start, end)`.
+    pub(crate) selection: (u32, u32),
+    /// Laid-out input box rectangle in window root points.
+    pub(crate) rect: Option<Bounds<Points>>,
+    /// Whether the field is required (`AlertDialogInput::required`).
+    pub(crate) required: bool,
 }
 
 /// Snapshot of an active drawn alert dialog or action sheet, for UI Automation.
@@ -2320,10 +3910,14 @@ pub(crate) struct DialogAccess {
     pub(crate) title: Option<String>,
     /// Dialog description/message text.
     pub(crate) message: Option<String>,
+    /// Optional alert text field state.
+    pub(crate) input: Option<DialogInputAccess>,
     /// Button labels, indexed by button index.
     pub(crate) labels: Vec<String>,
-    /// Currently focused button index, if any.
-    pub(crate) focus: Option<usize>,
+    /// Whether each button is currently enabled, indexed by button index.
+    pub(crate) enabled: Vec<bool>,
+    /// Currently focused dialog part (text field or button index), if any.
+    pub(crate) focus: Option<DialogFocus>,
     /// Button indices in visual / keyboard focus order.
     pub(crate) order: Vec<usize>,
     /// Laid-out card rectangles in window root points.
@@ -2334,6 +3928,12 @@ pub(crate) struct DialogAccess {
     pub(crate) message_rect: Option<Bounds<Points>>,
     /// Laid-out button rectangles in window root points, indexed by button index.
     pub(crate) buttons: Vec<Bounds<Points>>,
+}
+
+impl DialogAccess {
+    pub(crate) fn button_enabled(&self, index: usize) -> bool {
+        self.enabled.get(index).copied().unwrap_or(false)
+    }
 }
 
 fn topmost_dialog_in(key: u64, window: NodeId) -> Option<Rc<DialogItem>> {
@@ -2360,20 +3960,7 @@ fn dialog_if_active(key: u64, serial: u64) -> Option<Rc<DialogItem>> {
 }
 
 fn dialog_snapshot(surface: &Surface, d: &DialogItem) -> DialogAccess {
-    let size = {
-        let root_size = window_root(surface, d.window)
-            .and_then(|r| {
-                r.try_state()
-                    .map(|s| (s.frame.size.width.0, s.frame.size.height.0))
-            })
-            .unwrap_or((0.0, 0.0));
-        if root_size.0 > 0.0 && root_size.1 > 0.0 {
-            root_size
-        } else {
-            let env = surface.environment.get();
-            (env.window.width.0, env.window.height.0)
-        }
-    };
+    let size = d.current_size(surface);
     let geometry = if size.0 > 0.0 && size.1 > 0.0 {
         d.geometry(size)
     } else {
@@ -2383,13 +3970,32 @@ fn dialog_snapshot(surface: &Surface, d: &DialogItem) -> DialogAccess {
             .map(|l| l.geometry.clone())
             .unwrap_or_default()
     };
+    let input = d.field.as_ref().map(|field| {
+        let name = field
+            .placeholder_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| d.title.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| d.message.as_deref().filter(|s| !s.is_empty()))
+            .map(str::to_owned);
+        DialogInputAccess {
+            name,
+            utf16: field.utf16(),
+            selection: field.selection(),
+            rect: geometry.input,
+            required: field.required,
+        }
+    });
+    let enabled = (0..d.labels.len()).map(|i| d.button_enabled(i)).collect();
     DialogAccess {
         window: d.window,
         serial: d.serial,
         sheet: d.sheet,
         title: d.title.clone(),
         message: d.message.clone(),
+        input,
         labels: d.labels.clone(),
+        enabled,
         focus: d.focus.get(),
         order: focus_order(d.styles.len(), d.cancel, d.sheet),
         cards: geometry.cards,
@@ -2412,33 +4018,301 @@ pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAcce
     Some(dialog_snapshot(surface, &d))
 }
 
-/// Moves focus to button `index` of active drawn dialog `serial` (UIA `SetFocus`).
+/// Moves focus to the text field of active drawn dialog `serial` (UIA `SetFocus`).
+pub(crate) fn focus_dialog_input(surface: &Rc<Surface>, serial: u64) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    if d.field.is_none() {
+        return false;
+    }
+    d.set_focus(surface, Some(DialogFocus::Input), true, false);
+    true
+}
+
+/// Moves focus to enabled button `index` of active drawn dialog `serial` (UIA `SetFocus`).
 pub(crate) fn focus_dialog_button(surface: &Rc<Surface>, serial: u64, index: usize) -> bool {
     let Some(d) = dialog_if_active(surface.key(), serial) else {
         return false;
     };
-    if index >= d.labels.len() {
+    if !d.button_enabled(index) {
         return false;
     }
-    let prev = d.focus.replace(Some(index));
-    d.keyboard.set(true);
-    d.invalidate();
-    if prev != Some(index) {
-        crate::access::system_dialog_focus_changed(surface, serial, Some(index));
-    }
+    d.set_focus(surface, Some(DialogFocus::Button(index)), true, false);
     true
 }
 
-/// Invokes button `index` of active drawn dialog `serial` (UIA `IInvokeProvider`).
+/// Sets the text of active drawn dialog `serial`'s input field (UIA `IValueProvider::SetValue`).
+pub(crate) fn set_dialog_input_value(surface: &Rc<Surface>, serial: u64, text: &str) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    let Some(field) = &d.field else {
+        return false;
+    };
+    if field.is_composing() {
+        field.notify_composition(surface, CPS_CANCEL);
+    }
+    field.set_text(text);
+    field.wake_caret();
+    d.sync_field(surface);
+    true
+}
+
+/// Sets the UTF-16 selection of active drawn dialog `serial`'s input field (UIA `ITextRangeProvider::Select`).
+pub(crate) fn set_dialog_input_selection(
+    surface: &Rc<Surface>,
+    serial: u64,
+    start: u32,
+    end: u32,
+) -> bool {
+    let Some(d) = dialog_if_active(surface.key(), serial) else {
+        return false;
+    };
+    let Some(field) = &d.field else {
+        return false;
+    };
+    field.set_selection(start, end);
+    if d.focus.get() == Some(DialogFocus::Input) {
+        field.wake_caret();
+    }
+    d.sync_field(surface);
+    true
+}
+
+/// Invokes enabled button `index` of active drawn dialog `serial` (UIA `IInvokeProvider`).
 pub(crate) fn invoke_dialog_button(surface: &Surface, serial: u64, index: usize) -> bool {
     let Some(d) = dialog_if_active(surface.key(), serial) else {
         return false;
     };
-    if index >= d.labels.len() {
+    if !d.button_enabled(index) {
         return false;
     }
     d.answer(index as i32);
     true
+}
+
+/// Native windows on `surface` whose topmost active drawn dialog currently has
+/// focus in its text field, so `text_input::update_ime` keeps their IME enabled.
+pub(crate) fn ime_hwnds(surface: &Surface) -> Vec<HWND> {
+    let mut windows: Vec<NodeId> = Vec::new();
+    let mut hwnds = Vec::new();
+    OVERLAYS.with(|overlays| {
+        for overlay in overlays.borrow().iter().rev() {
+            if overlay.key != surface.key() {
+                continue;
+            }
+            let OverlayKind::Dialog(d) = &overlay.kind;
+            if d.closing.get() || windows.contains(&d.window) {
+                continue;
+            }
+            windows.push(d.window);
+            if d.field.is_some() && d.focus.get() == Some(DialogFocus::Input) {
+                let hwnd = shown_hwnd(surface, d.window);
+                if !hwnd.is_invalid() && !hwnds.contains(&hwnd) {
+                    hwnds.push(hwnd);
+                }
+            }
+        }
+    });
+    hwnds
+}
+
+/// Updates RichEdit activation for active drawn dialogs on `surface` after a
+/// Win32 window focus change (`WM_SETFOCUS` / `WM_KILLFOCUS`).
+pub(crate) fn window_focus_changed(surface: &Surface) {
+    let dialogs: Vec<Rc<DialogItem>> = {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        OVERLAYS.with(|overlays| {
+            for overlay in overlays.borrow().iter().rev() {
+                if overlay.key != surface.key() {
+                    continue;
+                }
+                let OverlayKind::Dialog(d) = &overlay.kind;
+                if d.closing.get() || seen.contains(&d.window) {
+                    continue;
+                }
+                seen.push(d.window);
+                if d.field.is_some() {
+                    out.push(d.clone());
+                }
+            }
+        });
+        out
+    };
+    for d in dialogs {
+        if let Some(field) = &d.field {
+            let active = d.focus.get() == Some(DialogFocus::Input)
+                && crate::text_input::window_active_in(surface, d.window);
+            field.set_editor_active(active);
+            d.invalidate();
+        }
+    }
+}
+
+/// Whether any topmost active drawn dialog on this thread currently has a
+/// blinking caret in its text field.
+pub(crate) fn has_blinking_caret() -> bool {
+    let mut seen: Vec<(u64, NodeId)> = Vec::new();
+    OVERLAYS.with(|overlays| {
+        for overlay in overlays.borrow().iter().rev() {
+            let OverlayKind::Dialog(d) = &overlay.kind;
+            if d.closing.get() || seen.contains(&(overlay.key, d.window)) {
+                continue;
+            }
+            seen.push((overlay.key, d.window));
+            if let Some(field) = &d.field
+                && d.focus.get() == Some(DialogFocus::Input)
+                && field.active.get()
+                && let Some(surface) = Surface::by_key(overlay.key)
+                && surface.composing()
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Toggles the caret blink phase on every active drawn dialog text field.
+pub(crate) fn toggle_caret_phase() {
+    let dialogs: Vec<Rc<DialogItem>> = {
+        let mut seen: Vec<(u64, NodeId)> = Vec::new();
+        let mut out = Vec::new();
+        OVERLAYS.with(|overlays| {
+            for overlay in overlays.borrow().iter().rev() {
+                let OverlayKind::Dialog(d) = &overlay.kind;
+                if d.closing.get() || seen.contains(&(overlay.key, d.window)) {
+                    continue;
+                }
+                seen.push((overlay.key, d.window));
+                if let Some(field) = &d.field
+                    && d.focus.get() == Some(DialogFocus::Input)
+                    && field.active.get()
+                    && let Some(surface) = Surface::by_key(overlay.key)
+                    && surface.composing()
+                {
+                    out.push(d.clone());
+                }
+            }
+        });
+        out
+    };
+    for d in dialogs {
+        if let Some(field) = &d.field {
+            field.caret_on.set(!field.caret_on.get());
+            d.invalidate();
+        }
+    }
+}
+
+/// Secondary click at `(x, y)` (input-root points): opens the edit context
+/// menu when over an active dialog's text field, and swallows right-clicks
+/// elsewhere while a modal dialog covers the window.
+pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
+    let Some(dialog) = topmost_dialog_in(surface.key(), surface.input_root().id()) else {
+        return false;
+    };
+    if dialog.target(x, y) == Target::Input {
+        dialog.open_field_context_menu(surface, None);
+    }
+    true
+}
+
+/// Characters typed (`WM_CHAR`, test agent `type_text`): routes into an active
+/// drawn dialog's focused text field and swallows typing while any modal dialog
+/// covers the window so background inputs never receive it.
+pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) -> bool {
+    let Some(dialog) = topmost_dialog_in(surface.key(), surface.input_root().id()) else {
+        return false;
+    };
+    dialog.char_input(surface, text);
+    true
+}
+
+/// IME messages for `hwnd`: `None` when no modal dialog covers that window;
+/// `Some(result)` when a modal dialog owns the window (routing to its focused
+/// text field or falling through to `DefWindowProcW`, never to background views).
+pub(crate) fn ime(
+    surface: &Rc<Surface>,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<Option<LRESULT>> {
+    let window = crate::window::app_window_root(hwnd).unwrap_or(ROOT_ID);
+    let dialog = topmost_dialog_in(surface.key(), window)?;
+    Some(dialog.ime(surface, hwnd, msg, wparam, lparam))
+}
+
+/// Test agent paste into a focused alert dialog text field.
+#[cfg(feature = "dev")]
+pub(crate) fn paste_focused(
+    surface: &Surface,
+    content: nsh_core::PasteEvent,
+) -> Result<(), String> {
+    let dialog =
+        topmost_dialog_in(surface.key(), surface.input_root().id()).ok_or("no dialog is shown")?;
+    let field = dialog
+        .field
+        .as_ref()
+        .filter(|_| dialog.focus.get() == Some(DialogFocus::Input))
+        .ok_or("no focused dialog input to paste into")?;
+    if field.is_composing() {
+        return Ok(());
+    }
+    let clean = pasted(&content.text, false);
+    if !clean.is_empty() {
+        field.replace_selection(&clean);
+        field.wake_caret();
+        if let Some(surface) = Surface::by_key(surface.key()) {
+            dialog.sync_field(&surface);
+        }
+    }
+    Ok(())
+}
+
+/// Test agent IME composition in a focused alert dialog text field.
+#[cfg(feature = "dev")]
+pub(crate) fn compose_focused(surface: &Surface, text: &str) -> Result<(), String> {
+    let dialog =
+        topmost_dialog_in(surface.key(), surface.input_root().id()).ok_or("no dialog is shown")?;
+    let field = dialog
+        .field
+        .as_ref()
+        .filter(|_| dialog.focus.get() == Some(DialogFocus::Input))
+        .ok_or("no focused dialog input to compose into")?;
+    let e = field.editor.as_ref().ok_or("dialog input has no editor")?;
+    if field.is_composing() && !field.test_composing.get() {
+        return Err("an input method composes in the field already".into());
+    }
+    if !field.test_composing.get() && text.is_empty() {
+        return Ok(());
+    }
+    if !field.test_composing.replace(true) {
+        let (start, end) = field.selection();
+        let len = field.utf16().len() as u32;
+        field
+            .test_comp_range
+            .set(Some((start, len.saturating_sub(end))));
+        e.start_composition();
+    } else if let Some((start, from_end)) = field.test_comp_range.get() {
+        let len = field.utf16().len() as u32;
+        let end = len.saturating_sub(from_end).max(start);
+        e.send(EM_SETSEL, start as usize, end as isize);
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    e.send(EM_REPLACESEL, 0, wide.as_ptr() as isize);
+    if text.is_empty() {
+        field.test_composing.set(false);
+        field.test_comp_range.set(None);
+        e.end_composition();
+    }
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        dialog.sync_field(&surface);
+    }
+    Ok(())
 }
 
 /// Where a user presses to answer the newest dialog on `surface` (root
@@ -2522,7 +4396,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     });
     match top {
         Some(dialog) => {
-            dialog.key(event);
+            dialog.key(surface, event);
             true
         }
         None => false,
@@ -2531,25 +4405,6 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 
 // ---------------------------------------------------------------------------
 // The clipboard
-
-/// Puts `text` (Unicode text) and, when given, `html` (`HTML Format`) on
-/// the clipboard together, owned by `owner`.
-pub(crate) fn set_clipboard_item(owner: HWND, text: &str, html: Option<&str>) -> bool {
-    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-    let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
-    let mut formats = vec![(unicode, text)];
-    if let Some(html) = html {
-        let mut html = clipboard::cf_html(html).into_bytes();
-        html.push(0);
-        formats.push((html_format(), html));
-    }
-    let formats: Vec<(u32, &[u8])> = formats
-        .iter()
-        .map(|(kind, bytes)| (*kind, bytes.as_slice()))
-        .collect();
-    set_clipboard_formats(owner, &formats)
-}
 
 /// Bounded retry count for transient `OpenClipboard` contention.
 const CLIPBOARD_OPEN_ATTEMPTS: usize = 6;
@@ -2572,6 +4427,25 @@ fn open_clipboard(owner: Option<HWND>) -> bool {
     false
 }
 
+/// Puts `text` (Unicode text) and, when given, `html` (`HTML Format`) on
+/// the clipboard together, owned by `owner`.
+pub(crate) fn set_clipboard_item(owner: HWND, text: &str, html: Option<&str>) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
+    let mut formats = vec![(unicode, text)];
+    if let Some(html) = html {
+        let mut html = clipboard::cf_html(html).into_bytes();
+        html.push(0);
+        formats.push((html_format(), html));
+    }
+    let formats: Vec<(u32, &[u8])> = formats
+        .iter()
+        .map(|(kind, bytes)| (*kind, bytes.as_slice()))
+        .collect();
+    set_clipboard_formats(owner, &formats)
+}
+
 /// Puts `text` on the clipboard (Unicode text), owned by `owner`.
 pub(crate) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
     #[cfg(feature = "terminal")]
@@ -2585,6 +4459,30 @@ pub(crate) fn set_clipboard_text(owner: HWND, text: &str) -> bool {
         .flat_map(u16::to_le_bytes)
         .collect();
     set_clipboard_formats(owner, &[(unicode, &bytes)])
+}
+
+fn write_dialog_clipboard_text(owner: HWND, text: &str) -> bool {
+    #[cfg(test)]
+    if let Some(written) = tests::try_write_dialog_clipboard(owner, text) {
+        return written;
+    }
+    set_clipboard_text(owner, text)
+}
+
+fn read_dialog_clipboard_text() -> Option<String> {
+    #[cfg(test)]
+    if let Some(text) = tests::try_read_dialog_clipboard() {
+        return text;
+    }
+    clipboard_text()
+}
+
+fn dialog_clipboard_has_text() -> bool {
+    #[cfg(test)]
+    if let Some(text) = tests::try_read_dialog_clipboard() {
+        return text.is_some();
+    }
+    clipboard_has_text()
 }
 
 /// The clipboard's text, if it has some.
@@ -3689,6 +5587,7 @@ mod tests {
             let text = match part {
                 Part::Title => "Title",
                 Part::Message => "A message that is quite long, long enough to wrap twice or more",
+                Part::Input => return (0.0, metrics::INPUT_HEIGHT),
                 Part::Button(i) => texts[i],
             };
             let natural = text.len() as f32 * 8.0;
@@ -3699,7 +5598,14 @@ mod tests {
 
     #[test]
     fn alert_layout() {
-        let g = layout_alert((1000.0, 800.0), true, true, 2, &measure(&["Cancel", "OK"]));
+        let g = layout_alert(
+            (1000.0, 800.0),
+            true,
+            true,
+            false,
+            2,
+            &measure(&["Cancel", "OK"]),
+        );
         let card = g.cards[0];
         // As wide as the message, up to the maximum, centered.
         assert_eq!(card.size.width.0, metrics::MAX_WIDTH);
@@ -3737,6 +5643,7 @@ mod tests {
             (1000.0, 800.0),
             true,
             false,
+            false,
             4,
             &measure(&["A", "B", "C", "D"]),
         );
@@ -3750,6 +5657,7 @@ mod tests {
         let g = layout_alert(
             (360.0, 800.0),
             true,
+            false,
             false,
             2,
             &measure(&["A rather long button label", "OK"]),
@@ -3864,7 +5772,7 @@ mod tests {
         assert_eq!(step_focus(&order, Some(1), -1), Some(0));
         assert_eq!(step_focus(&order, None, -1), Some(0));
         assert_eq!(step_focus(&order, None, 1), Some(1));
-        assert_eq!(step_focus(&[], None, 1), None);
+        assert_eq!(step_focus::<usize>(&[], None, 1), None);
     }
 
     #[test]
@@ -3876,9 +5784,17 @@ mod tests {
                 .map(|(_, v)| v.clone()),
             _ => None,
         };
-        let a = dialog_answer(7, -1);
+        let a = dialog_answer(7, -1, None);
         assert_eq!(field(&a, "id"), Some(PayloadValue::Number(7.0)));
         assert_eq!(field(&a, "index"), Some(PayloadValue::Number(-1.0)));
+        assert_eq!(field(&a, "value"), None);
+        let a_with_val = dialog_answer(7, 1, Some("Renamed".into()));
+        assert_eq!(field(&a_with_val, "id"), Some(PayloadValue::Number(7.0)));
+        assert_eq!(field(&a_with_val, "index"), Some(PayloadValue::Number(1.0)));
+        assert_eq!(
+            field(&a_with_val, "value"),
+            Some(PayloadValue::Str("Renamed".into()))
+        );
         let c = clipboard_answer(3, true, Some("hi".into()));
         assert_eq!(field(&c, "has"), Some(PayloadValue::Bool(true)));
         assert_eq!(field(&c, "text"), Some(PayloadValue::Str("hi".into())));
@@ -4569,6 +6485,901 @@ mod tests {
         // SAFETY: destroys this test's own windows.
         unsafe {
             let _ = DestroyWindow(app_hwnd);
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    fn key_down(vk: u16, modifiers: crate::input::Modifiers) -> KeyEvent {
+        KeyEvent {
+            vk,
+            scan: 0,
+            extended: false,
+            down: true,
+            repeat: false,
+            modifiers,
+            sys: false,
+            translated: false,
+            time: None,
+        }
+    }
+
+    fn pump_ui_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: pumps messages queued for this test thread's windows.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: dispatches the retrieved message to its window procedure.
+            unsafe {
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn test_app_surface() -> (Rc<crate::AppView>, Rc<Surface>) {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = nsh_core::Size::new(px(640.0), px(480.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 640.0, 480.0);
+        (app, surface)
+    }
+
+    #[test]
+    fn alert_layout_with_input_places_field_and_scales_height() {
+        let without = layout_alert(
+            (1000.0, 800.0),
+            true,
+            true,
+            false,
+            2,
+            &measure(&["Cancel", "Rename"]),
+        );
+        let with_input = layout_alert(
+            (1000.0, 800.0),
+            true,
+            true,
+            true,
+            2,
+            &measure(&["Cancel", "Rename"]),
+        );
+        assert!(without.input.is_none());
+        let input = with_input.input.expect("input rect");
+        let message = with_input.message.expect("message rect");
+        assert_eq!(
+            input.origin.y.0,
+            message.origin.y.0 + message.size.height.0 + metrics::INPUT_GAP
+        );
+        assert_eq!(input.size.width.0, message.size.width.0);
+        assert_eq!(input.size.height.0, metrics::INPUT_HEIGHT);
+        assert_eq!(
+            with_input.cards[0].size.height.0,
+            without.cards[0].size.height.0 + metrics::INPUT_GAP + metrics::INPUT_HEIGHT
+        );
+
+        // Tall font scales grow the input box above INPUT_HEIGHT.
+        let scaled = layout_alert((1000.0, 800.0), true, false, true, 2, &|part, width| {
+            if part == Part::Input {
+                (0.0, 44.0)
+            } else {
+                measure(&["Cancel", "Rename"])(part, width)
+            }
+        });
+        assert_eq!(scaled.input.unwrap().size.height.0, 44.0);
+
+        // Input without title or message sits directly at the top padding.
+        let bare = layout_alert((1000.0, 800.0), false, false, true, 1, &measure(&["OK"]));
+        assert_eq!(
+            bare.input.unwrap().origin.y.0,
+            bare.cards[0].origin.y.0 + metrics::PAD
+        );
+    }
+
+    #[test]
+    fn alert_input_initial_focus_select_all_typing_and_return_target() {
+        use nsh_core::{DialogButton, DialogInput};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (app, surface) = test_app_surface();
+        let plain = crate::input::Modifiers::default();
+
+        // select_all: true selects initial text so typing replaces it.
+        show_dialog(
+            &surface,
+            ROOT_ID,
+            &AlertDialogRequest {
+                id: 1,
+                title: Some("Rename".into()),
+                message: None,
+                buttons: vec![
+                    DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    DialogButton {
+                        text: "Save".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                    DialogButton {
+                        text: "Rename".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(
+                    DialogInput::new("Draft")
+                        .placeholder("Name")
+                        .select_all(true),
+                ),
+            },
+        );
+        let d = topmost_dialog_in(surface.key(), ROOT_ID).unwrap();
+        assert_eq!(d.focus.get(), Some(DialogFocus::Input));
+        assert_eq!(d.return_button, Some(2));
+        assert_eq!(d.field.as_ref().unwrap().selection(), (0, 5));
+        assert!(char_input(&surface, "Final"));
+        assert_eq!(d.field.as_ref().unwrap().text(), "Final");
+        assert!(key(&surface, &key_down(VK_RETURN, plain)));
+        assert!(d.closing.get());
+        pump_ui_messages();
+        assert!(!dialog_shown(&surface));
+
+        // select_all: false places caret at end so typing appends;
+        // without any Default button, Return in the field does not submit.
+        show_dialog(
+            &surface,
+            ROOT_ID,
+            &AlertDialogRequest {
+                id: 2,
+                title: Some("Delete?".into()),
+                message: None,
+                buttons: vec![
+                    DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    DialogButton {
+                        text: "Delete".into(),
+                        style: DialogButtonStyle::Destructive,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(DialogInput::new("Draft")),
+            },
+        );
+        let d = topmost_dialog_in(surface.key(), ROOT_ID).unwrap();
+        assert_eq!(d.focus.get(), Some(DialogFocus::Input));
+        assert_eq!(d.return_button, None);
+        assert_eq!(d.field.as_ref().unwrap().selection(), (5, 5));
+        assert!(char_input(&surface, " 2"));
+        assert_eq!(d.field.as_ref().unwrap().text(), "Draft 2");
+        assert!(key(&surface, &key_down(VK_RETURN, plain)));
+        assert!(
+            !d.closing.get(),
+            "Return must not activate Cancel or Destructive when no Default action exists"
+        );
+        assert!(key(&surface, &key_down(VK_ESCAPE, plain)));
+        assert!(d.closing.get());
+        pump_ui_messages();
+        assert!(!dialog_shown(&surface));
+
+        clear(&surface);
+        // SAFETY: destroys this test's own window.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[test]
+    fn alert_input_required_disables_non_cancel_actions_and_skips_in_tab() {
+        use nsh_core::{DialogButton, DialogInput};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (app, surface) = test_app_surface();
+        let plain = crate::input::Modifiers::default();
+
+        show_dialog(
+            &surface,
+            ROOT_ID,
+            &AlertDialogRequest {
+                id: 3,
+                title: Some("New folder".into()),
+                message: None,
+                buttons: vec![
+                    DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    DialogButton {
+                        text: "Create".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                    DialogButton {
+                        text: "Replace".into(),
+                        style: DialogButtonStyle::Destructive,
+                    },
+                ],
+                cancelable: false,
+                sheet: false,
+                input: Some(
+                    DialogInput::new("")
+                        .placeholder("Folder name")
+                        .required(true),
+                ),
+            },
+        );
+        let d = topmost_dialog_in(surface.key(), ROOT_ID).unwrap();
+        assert!(d.button_enabled(0));
+        assert!(!d.button_enabled(1));
+        assert!(!d.button_enabled(2));
+
+        // Return while empty must not submit.
+        assert!(key(&surface, &key_down(VK_RETURN, plain)));
+        assert!(!d.closing.get());
+
+        // Clicking a disabled button must not answer the dialog.
+        let g = d.geometry((640.0, 480.0));
+        let create_btn = g.buttons[1];
+        let mut click = ItemPointer {
+            kind: PointerKind::Down,
+            x: create_btn.origin.x.0 + create_btn.size.width.0 / 2.0,
+            y: create_btn.origin.y.0 + create_btn.size.height.0 / 2.0,
+            button: 0,
+            modifiers: plain,
+            clicks: 1,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        assert!(d.pointer(&click));
+        click.kind = PointerKind::Up;
+        assert!(d.pointer(&click));
+        assert!(!d.closing.get());
+
+        // Tab skips disabled buttons: Input -> Cancel -> Input.
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Button(0)));
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Input));
+
+        // Typing enables non-cancel buttons and restores full Tab cycle.
+        assert!(char_input(&surface, "Docs"));
+        assert!(d.button_enabled(1));
+        assert!(d.button_enabled(2));
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Button(0)));
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Button(1)));
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Button(2)));
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Input));
+        // Tabbing back into the input selects all text as in Windows dialogs.
+        assert_eq!(d.field.as_ref().unwrap().selection(), (0, 4));
+
+        // Deleting all text disables non-cancel actions again.
+        assert!(key(&surface, &key_down(VK_BACK, plain)));
+        assert!(d.field.as_ref().unwrap().text().is_empty());
+        assert!(!d.button_enabled(1));
+        assert!(!d.button_enabled(2));
+        assert!(key(&surface, &key_down(VK_RETURN, plain)));
+        assert!(!d.closing.get());
+
+        // Escape still invokes Cancel while required field is empty.
+        assert!(key(&surface, &key_down(VK_ESCAPE, plain)));
+        assert!(d.closing.get());
+        pump_ui_messages();
+        assert!(!dialog_shown(&surface));
+
+        clear(&surface);
+        // SAFETY: destroys this test's own window.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    #[derive(Default)]
+    struct TestDialogClipboardState {
+        writable: bool,
+        last_owner: Option<HWND>,
+        text: Option<String>,
+    }
+
+    thread_local! {
+        static TEST_DIALOG_CLIPBOARD: RefCell<Option<Rc<RefCell<TestDialogClipboardState>>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn try_write_dialog_clipboard(owner: HWND, text: &str) -> Option<bool> {
+        let sink = TEST_DIALOG_CLIPBOARD.with(|slot| slot.borrow().clone())?;
+        let mut s = sink.borrow_mut();
+        s.last_owner = Some(owner);
+        if s.writable {
+            s.text = Some(text.to_owned());
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    pub(super) fn try_read_dialog_clipboard() -> Option<Option<String>> {
+        let sink = TEST_DIALOG_CLIPBOARD.with(|slot| slot.borrow().clone())?;
+        Some(sink.borrow().text.clone())
+    }
+
+    struct TestDialogClipboard {
+        state: Rc<RefCell<TestDialogClipboardState>>,
+    }
+
+    impl TestDialogClipboard {
+        fn install() -> Self {
+            let state = Rc::new(RefCell::new(TestDialogClipboardState {
+                writable: true,
+                ..Default::default()
+            }));
+            TEST_DIALOG_CLIPBOARD.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+            Self { state }
+        }
+
+        fn set_writable(&self, writable: bool) {
+            self.state.borrow_mut().writable = writable;
+        }
+
+        fn set_text(&self, text: Option<&str>) {
+            self.state.borrow_mut().text = text.map(str::to_owned);
+        }
+
+        fn last_owner(&self) -> Option<HWND> {
+            self.state.borrow().last_owner
+        }
+
+        fn text(&self) -> Option<String> {
+            self.state.borrow().text.clone()
+        }
+    }
+
+    impl Drop for TestDialogClipboard {
+        fn drop(&mut self) {
+            TEST_DIALOG_CLIPBOARD.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn alert_input_editing_ime_modal_isolation_and_font_scale() {
+        use nsh_core::{DialogButton, DialogInput, InputConfig, MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let clip = TestDialogClipboard::install();
+        let (app, surface) = test_app_surface();
+        let mut env = surface.environment.get();
+        env.font_scale = 1.5;
+        surface.environment.set(env);
+
+        // Mount and focus a background text input to verify modal isolation.
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 42,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 42,
+                    before: None,
+                },
+                MountItem::Input {
+                    id: 42,
+                    config: Box::new(InputConfig::default()),
+                },
+                MountItem::InputValue {
+                    id: 42,
+                    text: "bg".into(),
+                    count: 0,
+                },
+            ] {
+                m.apply(&surface, &item);
+            }
+        }
+        let bg_input = surface.view(42).unwrap();
+        bg_input.state_mut().frame = rect(10.0, 10.0, 200.0, 32.0);
+        crate::text_input::focus(&bg_input);
+        assert_eq!(
+            crate::text_input::focused_in(&surface, ROOT_ID).map(|v| v.id()),
+            Some(42)
+        );
+
+        show_dialog(
+            &surface,
+            ROOT_ID,
+            &AlertDialogRequest {
+                id: 4,
+                title: Some("Edit".into()),
+                message: None,
+                buttons: vec![
+                    DialogButton {
+                        text: "Cancel".into(),
+                        style: DialogButtonStyle::Cancel,
+                    },
+                    DialogButton {
+                        text: "OK".into(),
+                        style: DialogButtonStyle::Default,
+                    },
+                ],
+                cancelable: true,
+                sheet: false,
+                input: Some(DialogInput::new("Hello")),
+            },
+        );
+        let d = topmost_dialog_in(surface.key(), ROOT_ID).unwrap();
+        let field = d.field.as_ref().unwrap();
+        assert_eq!(field.font_size, 14.0 * 1.5);
+        assert_eq!(ime_hwnds(&surface), vec![surface.hwnd()]);
+
+        let plain = crate::input::Modifiers::default();
+        let ctrl = crate::input::Modifiers {
+            ctrl: true,
+            ..plain
+        };
+        let shift = crate::input::Modifiers {
+            shift: true,
+            ..plain
+        };
+
+        // Typing reaches the dialog field and leaves the background input untouched
+        // and suspended while the modal dialog owns RichEdit focus.
+        assert!(!crate::text_input::is_active_for_test(&bg_input));
+        assert!(char_input(&surface, " World"));
+        assert_eq!(field.text(), "Hello World");
+        assert_eq!(
+            crate::text_input::current_text(&bg_input).as_deref(),
+            Some("bg")
+        );
+
+        // Ctrl+A / Ctrl+C / failed Ctrl+X preserves text / Ctrl+X / Ctrl+V / Ctrl+Z / Ctrl+Y.
+        assert!(key(&surface, &key_down(0x41, ctrl)));
+        assert_eq!(field.selection(), (0, 11));
+        assert!(key(&surface, &key_down(0x43, ctrl)));
+        assert_eq!(clip.text().as_deref(), Some("Hello World"));
+        assert_eq!(clip.last_owner(), Some(surface.hwnd()));
+
+        clip.set_writable(false);
+        assert!(key(&surface, &key_down(0x58, ctrl)));
+        assert_eq!(
+            field.text(),
+            "Hello World",
+            "cut must not delete text when clipboard write fails"
+        );
+        clip.set_writable(true);
+
+        assert!(key(&surface, &key_down(0x58, ctrl)));
+        assert_eq!(field.text(), "");
+        assert_eq!(clip.text().as_deref(), Some("Hello World"));
+        assert!(key(&surface, &key_down(0x56, ctrl)));
+        assert_eq!(field.text(), "Hello World");
+        assert!(key(&surface, &key_down(0x5A, ctrl)));
+        assert_eq!(field.text(), "");
+        assert!(key(&surface, &key_down(0x59, ctrl)));
+        assert_eq!(field.text(), "Hello World");
+
+        // Single-line paste collapses line breaks.
+        clip.set_text(Some("Line1\r\nLine2"));
+        assert!(key(&surface, &key_down(0x41, ctrl)));
+        assert!(key(&surface, &key_down(0x56, ctrl)));
+        assert_eq!(field.text(), "Line1 Line2");
+
+        // Tabbing to a button turns off dialog IME; Shift+Tab restores it.
+        assert!(key(&surface, &key_down(VK_TAB, plain)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Button(0)));
+        assert!(ime_hwnds(&surface).is_empty());
+        assert!(key(&surface, &key_down(VK_TAB, shift)));
+        assert_eq!(d.focus.get(), Some(DialogFocus::Input));
+        assert_eq!(ime_hwnds(&surface), vec![surface.hwnd()]);
+
+        // Active IME composition prevents Return and Escape from dismissing the dialog.
+        if let Some(editor) = &field.editor {
+            editor.start_composition();
+            assert!(field.is_composing());
+            assert!(key(&surface, &key_down(VK_RETURN, plain)));
+            assert!(
+                !d.closing.get(),
+                "Return during composition must not submit"
+            );
+            assert!(key(&surface, &key_down(VK_ESCAPE, plain)));
+            assert!(
+                !d.closing.get(),
+                "Escape during composition must not dismiss"
+            );
+            editor.end_composition();
+        }
+
+        // Programmatic CloseDialog removes the overlay without sending an answer.
+        close_dialog(&surface, 4);
+        assert!(!dialog_shown(&surface));
+
+        clear(&surface);
+        // SAFETY: destroys this test's own window.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+    }
+
+    static ALERT_ANSWER_TX: std::sync::Mutex<
+        Option<crossbeam_channel::Sender<Result<nsh_base::AlertDialogResult, String>>>,
+    > = std::sync::Mutex::new(None);
+
+    #[nsh_core::prelude::component]
+    fn AlertInputAnswerApp() -> impl nsh_core::prelude::IntoElement {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nsh_core::prelude::*;
+
+        let closer: Rc<RefCell<Option<DialogCloser>>> = Rc::default();
+        let shown = nsh_base::alert_dialog()
+            .title("Rename")
+            .input(
+                nsh_base::AlertDialogInput::new()
+                    .default_value("Old")
+                    .placeholder("Name")
+                    .select_text_on_focus(true)
+                    .required(true),
+            )
+            .cancel("cancel", "Cancel")
+            .action("rename", "Rename")
+            .show();
+        *closer.borrow_mut() = shown.closer();
+        spawn(async move {
+            let reply = shown.await;
+            if let Some(tx) = ALERT_ANSWER_TX.lock().unwrap().take() {
+                let _ = tx.send(reply);
+            }
+        });
+        view().child(view().test_id("close-dialog").on_press(move || {
+            if let Some(c) = closer.borrow().as_ref() {
+                c.close();
+            }
+        }))
+    }
+
+    #[test]
+    fn alert_input_end_to_end_reports_edited_value_and_none_on_close_dialog() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let flush = |surface: &Rc<Surface>| {
+            let (ftx, frx) = crossbeam_channel::bounded(1);
+            surface.control(|c| c.flush(move |_| ftx.send(()).unwrap()));
+            frx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            surface.drain();
+            pump_ui_messages();
+        };
+
+        // 1. User replaces selected text and presses Return -> Some("New").
+        let (app, surface) = test_app_surface();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        *ALERT_ANSWER_TX.lock().unwrap() = Some(tx);
+        surface.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<AlertInputAnswerApp>(|| ()),
+        ));
+        for _ in 0..3 {
+            flush(&surface);
+            if dialog_shown(&surface) {
+                break;
+            }
+        }
+        assert!(dialog_shown(&surface));
+        assert!(char_input(&surface, "New"));
+        assert!(key(
+            &surface,
+            &key_down(VK_RETURN, crate::input::Modifiers::default())
+        ));
+        pump_ui_messages();
+        let answer = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.action.as_deref(), Some("rename"));
+        assert_eq!(answer.value.as_deref(), Some("New"));
+        surface.stop();
+        // SAFETY: destroys this test's own window.
+        unsafe {
+            let _ = DestroyWindow(app.hwnd());
+        }
+
+        // 2. CloseDialog cancels programmatically -> action: None, value: None.
+        let (app2, surface2) = test_app_surface();
+        let (tx2, rx2) = crossbeam_channel::bounded(1);
+        *ALERT_ANSWER_TX.lock().unwrap() = Some(tx2);
+        surface2.start(nsh_engine::EngineConfig::new(
+            nsh_core::element::Root::new::<AlertInputAnswerApp>(|| ()),
+        ));
+        for _ in 0..3 {
+            flush(&surface2);
+            if dialog_shown(&surface2) {
+                break;
+            }
+        }
+        assert!(dialog_shown(&surface2));
+        let close_btn = surface2
+            .root
+            .child_views()
+            .into_iter()
+            .flat_map(|v| {
+                let mut kids = v.child_views();
+                kids.push(v);
+                kids
+            })
+            .find(|v| {
+                v.try_state()
+                    .is_some_and(|s| s.props.test_id.as_deref() == Some("close-dialog"))
+            })
+            .expect("close-dialog view");
+        surface2.event(close_btn.id(), EventKind::Press, EventPayload::None);
+        for _ in 0..3 {
+            flush(&surface2);
+            if !dialog_shown(&surface2) {
+                break;
+            }
+        }
+        assert!(!dialog_shown(&surface2));
+        let answer2 = rx2
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer2.action, None);
+        assert_eq!(answer2.value, None);
+        surface2.stop();
+        // SAFETY: destroys this test's own window.
+        unsafe {
+            let _ = DestroyWindow(app2.hwnd());
+        }
+    }
+
+    #[test]
+    fn alert_input_sync_ime_commit_focus_hover_and_reactivation() {
+        use nsh_core::{DialogButton, DialogInput, InputConfig, MountItem, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        let (app, surface) = test_app_surface();
+        let hwnd = surface.hwnd();
+        let plain = crate::input::Modifiers::default();
+
+        // Mount two background inputs and focus the first one.
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, value) in [(51, "bg1"), (52, "bg2")] {
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Input {
+                        id,
+                        config: Box::new(InputConfig::default()),
+                    },
+                    MountItem::InputValue {
+                        id,
+                        text: value.into(),
+                        count: 0,
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let bg1 = surface.view(51).unwrap();
+        let bg2 = surface.view(52).unwrap();
+        bg1.state_mut().frame = rect(10.0, 10.0, 200.0, 32.0);
+        bg2.state_mut().frame = rect(10.0, 50.0, 200.0, 32.0);
+        crate::text_input::focus(&bg1);
+        surface.record_events();
+
+        let open_alert = |id: u32, text: &str, required: bool| {
+            show_dialog(
+                &surface,
+                ROOT_ID,
+                &AlertDialogRequest {
+                    id,
+                    title: Some("Rename".into()),
+                    message: None,
+                    buttons: vec![
+                        DialogButton {
+                            text: "Cancel".into(),
+                            style: DialogButtonStyle::Cancel,
+                        },
+                        DialogButton {
+                            text: "Rename".into(),
+                            style: DialogButtonStyle::Default,
+                        },
+                    ],
+                    cancelable: true,
+                    sheet: false,
+                    input: Some(DialogInput::new(text).required(required)),
+                },
+            );
+            topmost_dialog_in(surface.key(), ROOT_ID).unwrap()
+        };
+
+        // 1. Tab while composing commits synchronously into the dialog field (never
+        // leaking to the suspended background `<Input>`) before computing focus stops.
+        let d1 = open_alert(10, "Alpha", false);
+        let field1 = d1.field.as_ref().unwrap();
+        assert!(
+            ime(
+                &surface,
+                hwnd,
+                WM_IME_STARTCOMPOSITION,
+                WPARAM(0),
+                LPARAM(0)
+            )
+            .is_some()
+        );
+        assert!(field1.is_composing());
+        let ((), notes) =
+            crate::text_input::record_composition_notifications_for_test(true, || {
+                assert!(key(&surface, &key_down(VK_TAB, plain)));
+            });
+        assert_eq!(notes, vec![(hwnd, CPS_COMPLETE)]);
+        assert!(!field1.is_composing());
+        assert_eq!(d1.focus.get(), Some(DialogFocus::Button(0)));
+        assert!(surface.take_events().is_empty());
+
+        // 2. Answering with a button while composing commits into the dialog field
+        // before marking it closing, so WM_IME_ENDCOMPOSITION never leaks to `bg1`.
+        assert!(key(
+            &surface,
+            &key_down(
+                VK_TAB,
+                crate::input::Modifiers {
+                    shift: true,
+                    ..plain
+                }
+            )
+        ));
+        assert_eq!(d1.focus.get(), Some(DialogFocus::Input));
+        assert!(
+            ime(
+                &surface,
+                hwnd,
+                WM_IME_STARTCOMPOSITION,
+                WPARAM(0),
+                LPARAM(0)
+            )
+            .is_some()
+        );
+        assert!(field1.is_composing());
+        let ((), notes) =
+            crate::text_input::record_composition_notifications_for_test(true, || {
+                d1.answer(1);
+            });
+        assert_eq!(notes, vec![(hwnd, CPS_COMPLETE)]);
+        assert!(!field1.is_composing());
+        pump_ui_messages();
+        let events = surface.take_events();
+        assert!(
+            events
+                .iter()
+                .all(|(id, kind, _)| *id == ROOT_ID && *kind == EventKind::Dialog),
+            "no IME/text event may leak to background inputs: {events:?}"
+        );
+
+        // 3. Programmatic `text_input::focus` while a modal dialog is open must not
+        // activate the background input's RichEdit; `CloseDialog` commits composition
+        // cleanly without leaking to `bg2`.
+        let d2 = open_alert(11, "Beta", false);
+        let field2 = d2.field.as_ref().unwrap();
+        crate::text_input::focus(&bg2);
+        assert!(
+            !crate::text_input::is_active_for_test(&bg2),
+            "background input must stay inactive while a modal dialog is shown"
+        );
+        let _ = surface.take_events();
+        assert!(
+            ime(
+                &surface,
+                hwnd,
+                WM_IME_STARTCOMPOSITION,
+                WPARAM(0),
+                LPARAM(0)
+            )
+            .is_some()
+        );
+        assert!(field2.is_composing());
+        let ((), notes) =
+            crate::text_input::record_composition_notifications_for_test(true, || {
+                close_dialog(&surface, 11);
+            });
+        assert_eq!(notes, vec![(hwnd, CPS_COMPLETE)]);
+        assert!(!field2.is_composing());
+        assert!(!dialog_shown(&surface));
+        assert!(surface.take_events().is_empty());
+
+        // 4. Dragging inside the input and releasing outside refreshes hover state,
+        // and deactivating/reactivating the editor preserves selection and wakes caret.
+        let d3 = open_alert(12, "Gamma", false);
+        let field3 = d3.field.as_ref().unwrap();
+        let g = d3.geometry((640.0, 480.0));
+        let input_r = g.input.unwrap();
+        let btn0 = g.buttons[0];
+        let pt = |kind: PointerKind, x: f32, y: f32| ItemPointer {
+            kind,
+            x,
+            y,
+            button: 0,
+            modifiers: plain,
+            clicks: 1,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        assert!(d3.pointer(&pt(
+            PointerKind::Move,
+            input_r.origin.x.0 + 8.0,
+            input_r.origin.y.0 + 8.0,
+        )));
+        assert_eq!(d3.hover.get(), Some(Target::Input));
+        assert!(d3.pointer(&pt(
+            PointerKind::Down,
+            input_r.origin.x.0 + 8.0,
+            input_r.origin.y.0 + 8.0,
+        )));
+        assert!(field3.dragging.get());
+        // Release over scrim/outside clears stale input hover.
+        assert!(d3.pointer(&pt(PointerKind::Up, 2.0, 2.0)));
+        assert!(!field3.dragging.get());
+        assert_eq!(d3.hover.get(), None);
+        // Release over an enabled button updates hover to that button.
+        assert!(d3.pointer(&pt(
+            PointerKind::Down,
+            input_r.origin.x.0 + 8.0,
+            input_r.origin.y.0 + 8.0,
+        )));
+        assert!(d3.pointer(&pt(
+            PointerKind::Up,
+            btn0.origin.x.0 + btn0.size.width.0 / 2.0,
+            btn0.origin.y.0 + btn0.size.height.0 / 2.0,
+        )));
+        assert_eq!(d3.hover.get(), Some(Target::Button(0)));
+
+        // Deactivating and reactivating preserves selection and wakes caret.
+        field3.set_selection(1, 4);
+        assert_eq!(field3.selection(), (1, 4));
+        field3.caret_on.set(false);
+        field3.set_editor_active(false);
+        field3.set_editor_active(true);
+        assert_eq!(field3.selection(), (1, 4));
+        assert!(field3.caret_on.get());
+
+        // `clear` also commits active composition while the dialog is still topmost.
+        assert!(
+            ime(
+                &surface,
+                hwnd,
+                WM_IME_STARTCOMPOSITION,
+                WPARAM(0),
+                LPARAM(0)
+            )
+            .is_some()
+        );
+        assert!(field3.is_composing());
+        let ((), notes) =
+            crate::text_input::record_composition_notifications_for_test(true, || {
+                clear(&surface);
+            });
+        assert_eq!(notes, vec![(hwnd, CPS_COMPLETE)]);
+        assert!(!field3.is_composing());
+
+        // SAFETY: destroys this test's own window.
+        unsafe {
             let _ = DestroyWindow(app.hwnd());
         }
     }

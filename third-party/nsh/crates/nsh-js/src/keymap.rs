@@ -293,21 +293,24 @@ native! {
             (vec![(text, V::dup(cx, args.get(1)))], args.get(2))
         };
         let options = parse_options(cx, options)?;
-        let current = crate::window::current_node(cx);
-        let window = match options.scope {
-            Some(Scope::App) => None,
+        let current = crate::window::keymap_window(cx);
+        let window = match (options.scope, current) {
+            (Some(Scope::App), _) => None,
+            (Some(Scope::Window), crate::window::KeymapWindow::Window(id)) => Some(id),
+            (Some(Scope::Window), crate::window::KeymapWindow::Surface) => None,
             // The app root is not a window: an explicit window scope there
             // is a mistake, not an app-wide binding.
-            Some(Scope::Window) => match current {
-                Some(id) => Some(id),
-                None => {
-                    return Err(type_error(
-                        cx,
-                        "keymap.bind: scope \"window\" needs a window: bind it in a component inside <Window>, or use scope \"app\"",
-                    ));
-                }
-            },
-            None => current,
+            (Some(Scope::Window), crate::window::KeymapWindow::None) => {
+                return Err(type_error(
+                    cx,
+                    "keymap.bind: scope \"window\" needs a window: bind it in a component inside <Window>, or use scope \"app\"",
+                ));
+            }
+            (None, crate::window::KeymapWindow::Window(id)) => Some(id),
+            (
+                None,
+                crate::window::KeymapWindow::Surface | crate::window::KeymapWindow::None,
+            ) => None,
         };
         let (os, apple) = (os(cx), apple(cx));
         // Every binding is checked before any is made.

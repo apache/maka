@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.os.Build;
 import android.text.InputType;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -230,7 +231,53 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     @Override
     public ViewParent getParentForAccessibility() {
-        return mounter.animating == this ? null : super.getParentForAccessibility();
+        if (mounter.animating == this) return null;
+        ScrollBox scroll = rowsScroll();
+        return scroll != null ? scroll.scroller() : super.getParentForAccessibility();
+    }
+
+    /**
+     * It draws a table's rows and takes no pointer: a scroll view over it takes the presses and scrolls them
+     * ({@code DataTable}'s body). For services the rows are in that scroll view ({@link #rowsScroll}): TalkBack scrolls
+     * a scroll view to its end before it goes on to what is beside it, so it reached none but the last rows.
+     */
+    boolean rowsLayer;
+
+    /** It is dragged sideways where the system would go back (a slider's thumb at the edge of the screen). */
+    private boolean keepsEdgeSwipe;
+
+    void setKeepsEdgeSwipe(boolean keeps) {
+        if (keeps == keepsEdgeSwipe) return;
+        keepsEdgeSwipe = keeps;
+        excludeEdgeSwipe();
+    }
+
+    /**
+     * Has the system's back gesture leave the touches on this box to it, as {@code SeekBar} does for its thumb. The
+     * system follows the box as it moves; it has to know before the finger goes down, so a responder's grant is late.
+     */
+    private void excludeEdgeSwipe() {
+        if (Build.VERSION.SDK_INT < 29) return;
+        setSystemGestureExclusionRects(keepsEdgeSwipe
+                ? java.util.Collections.singletonList(new Rect(0, 0, getWidth(), getHeight()))
+                : java.util.Collections.emptyList());
+    }
+
+    /** The scroll view beside this box that scrolls its rows, or null. */
+    ScrollBox rowsScroll() {
+        if (!rowsLayer || !(getParent() instanceof ViewGroup)) return null;
+        ViewGroup parent = (ViewGroup) getParent();
+        for (int i = parent.indexOfChild(this) + 1; i < parent.getChildCount(); i++) {
+            View v = parent.getChildAt(i);
+            if (v instanceof ScrollBox && !((ScrollBox) v).horizontal()) return (ScrollBox) v;
+        }
+        return null;
+    }
+
+    /** Whether hover {@code e} is a finger's: a screen reader's touch exploration, no mouse or pen. */
+    static boolean explores(MotionEvent e) {
+        return e.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
     }
 
     boolean clip;
@@ -384,7 +431,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
             }
         }
+        int first = out.size();
         super.addChildrenForAccessibility(out);
+        // Read in the scroll view that scrolls them, not beside it.
+        for (int i = out.size() - 1; i >= first; i--) {
+            View v = out.get(i);
+            if (v instanceof Box && v.getParent() == container() && ((Box) v).rowsScroll() != null) out.remove(i);
+        }
     }
 
     /** Frame of a child, in px, relative to its parent. Margin layout params,
@@ -415,7 +468,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         f.width = w;
         f.height = h;
         v.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
-        v.layout(f.left, f.top, f.right, f.bottom);
+        layOut(v, f);
     }
 
     @Override
@@ -461,8 +514,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 child.layout(-m, -m, r - l + m, b - t + m);
                 continue;
             }
-            Frame f = frame(child);
-            child.layout(f.left, f.top, f.right, f.bottom);
+            layOut(child, frame(child));
         }
         // A layout under it may have put drawing in a piece a child was left out of, reporting nothing on the way
         // (an empty box, or views not in a window yet, invalidate nothing): its pieces record anew.
@@ -472,6 +524,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        if (keepsEdgeSwipe) excludeEdgeSwipe();
         invalidateOutline();
         decor.applyPivot(this);
         if (content != null) content.layout(0, 0, w, h);
@@ -673,7 +726,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
         if (child != shaderTexture && child != gpuTexture && child != content) {
             Box owner = scaling();
-            if (owner == null) return super.drawChild(canvas, child, drawingTime);
+            if (owner == null) {
+                if (BACKDROPS && Backdrop.recording && Backdrop.drawKept(canvas, this, child)) return false;
+                return super.drawChild(canvas, child, drawingTime);
+            }
             // A shared element's move scales the children it laid out at their size to its current one,
             // inside the clip, computed per frame as the frame moves.
             float k = owner.getWidth() / owner.followWidth;
@@ -693,6 +749,26 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         boolean more = super.drawChild(canvas, child, drawingTime);
         canvas.restore();
         return more;
+    }
+
+    /** {@code child} drawn as it is, for the picture {@link Backdrop#drawKept} keeps of it. */
+    void drawChildAnew(Canvas canvas, View child) {
+        super.drawChild(canvas, child, getDrawingTime());
+    }
+
+    /** Whether a child has a picture ({@link Backdrop#drawKept}), or one is being drawn. */
+    boolean keepsPictures;
+
+    /** The last recording of a backdrop that does not reach it ({@link Backdrop#drawKept}). */
+    int outOfReach;
+
+    /**
+     * Whether its children draw only inside its bounds, and nothing but its {@link Decor} outside them; and it draws
+     * the same until an invalidation in it, or of it, is reported.
+     */
+    boolean contained() {
+        return getClass() == Box.class && getVisibility() == VISIBLE && !Effects.layered(this) && !hasShader() && !screen()
+                && gpuTexture == null && getAnimation() == null && (clip && content == null || spilling == 0);
     }
 
     /** Its node is deleted: its shader goes, with its pictures and the surface it drew over. */
@@ -812,11 +888,29 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     public void onViewRemoved(View child) {
         super.onViewRemoved(child);
+        if (keepsPictures) Backdrop.forget(child);
         if (child.getTag(R_SPILLS) != null) {
             child.setTag(R_SPILLS, null);
             spilling--;
         }
         clipChildren();
+    }
+
+    /**
+     * {@code v} moved, or a view in it was hidden or shown: an empty view (a 0 × 0 box of views placed outside it)
+     * invalidates nothing itself, so the pictures kept of the boxes around it ({@link Backdrop#drawKept}) are told
+     * here. A view added to it or taken out of it reports itself.
+     */
+    static void changedEmpty(View v) {
+        if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof Box)) return;
+        if (BACKDROPS && Backdrop.keepsAny()) ((Box) v.getParent()).onDescendantInvalidated(v, v);
+    }
+
+    /** Lays {@code v} out, telling the boxes around it when it is empty and moved. */
+    private static void layOut(View v, Frame f) {
+        boolean moved = v.getLeft() != f.left || v.getTop() != f.top;
+        v.layout(f.left, f.top, f.right, f.bottom);
+        if (moved) changedEmpty(v);
     }
 
     /** Counts every child again ({@link #recheck}): what they report can miss changes made out of a window. */
@@ -909,6 +1003,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
+        if (keepsPictures) Backdrop.forget(child);
         // A child's own change (a move, a transform, a style, its children's clipping), not a deeper one's.
         if (child == target && child.getParent() == this) recheck(child);
         if (skippedAny && child.getParent() == this) recheckPieces(child, target);
@@ -1053,6 +1148,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         pictures = backdropPictures = null;
         stale = true;
         super.onDetachedFromWindow();
+        // Out of a window, nothing reports what changes under it.
+        if (keepsPictures) {
+            for (int i = 0; i < getChildCount(); i++) Backdrop.forget(getChildAt(i));
+            keepsPictures = false;
+        }
     }
 
     /**
@@ -1257,6 +1357,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private Box scaling() {
         Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
         return owner.followScale ? owner : null;
+    }
+
+    /** Whether a shared element's move scales its children. */
+    boolean scalesChildren() {
+        return followScale;
     }
 
     /** Applies clipping after a style change. */
@@ -1750,6 +1855,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * only pointerEvents changes: a box that turns inert while hovered stays
      * its parent's hover target, with no exit until the pointer leaves its
      * area (a full-screen overlay's never), so it sends itself the exit.
+     *
+     * A table's rows are read where a finger explores them, though they
+     * take no pointer: the scroll view over them lets that hover through
+     * (ScrollBox.dispatchHoverEvent), and rowsLayer passes it to them.
      */
 
     /** The last hover this box passed on, to its children or itself, was not an exit. */
@@ -1864,7 +1973,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 1) {
+        if (pointerEvents == 1 && !(rowsLayer && explores(e))) {
             if (!hoverPassed) return false;
             hoverPassed = false;
             if (exit) return super.dispatchHoverEvent(e);

@@ -58,6 +58,12 @@ marks and keeps schema order for ties. Closing both and reopening bold would wri
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
 
+The Markdown writer moves leading and trailing Unicode spaces outside emphasis and strikethrough
+delimiters, as it does for spaces and tabs. The delimiters then touch the text, and adjacent words
+stay searchable in the Markdown source. If a delimiter would touch a soft break, a character
+reference keeps the space next to the break inside the mark. A link whose label consists of
+Unicode spaces moves with its label when the enclosing mark has to close before it.
+
 ## Steps and transactions
 
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
@@ -89,7 +95,11 @@ leaves its letter too. They are counted in the textblock's text before the caret
 text deleted, since the sink can start inside a cluster of it, and in the sink's text otherwise, as for
 a range iOS announces away from the caret; the last of them takes the rest of a cluster that goes whole.
 A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
-line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
+line wrap or a bidi boundary the caret shows. Left and Right (with
+Shift too) go through the text in its stored order, except on Linux in a textblock with right-to-left text:
+there the caret goes the way the key points on screen, as in `GtkTextView` (`Geometry::visual_step`, from the
+painted carets), and leaves a line at the side its paragraph reads to. Deleting and moving by words keep the
+stored order. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.
 
@@ -331,8 +341,12 @@ start stays on that line. Left or Right onto a selectable inline atom a node vie
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
-a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
+a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it, and elsewhere it
+passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`), so the app's Escape shortcut
+runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
+back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
+platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
+Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -366,6 +380,8 @@ other HTML is fitted to the selection (`parse_with_context`); else text through 
 `clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
 selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
 only the latter); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
+A paste with nothing in it (a terminal's, with only an image on the clipboard) asks `handle_paste` alone, with an empty
+slice, as ProseMirror does; unhandled, it changes nothing.
 A JS plugin's paste hooks (`RichEditorPlugin.transformPasted` / `handlePaste`; `PluginSpec::__js_hooks` hands them
 to the view) cannot run in the paste event, where JS is not running: when a plugin has one, pastes queue
 (`Rv::pastes`) and one task (`drain_pastes`) takes them in order through the same steps, awaiting each JS hook

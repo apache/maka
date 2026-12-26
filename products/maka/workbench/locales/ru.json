@@ -5055,5 +5055,9 @@
   "Hold input to dictate": "Удерживайте поле ввода для диктовки",
   "Press and hold in any text field to record, then release to insert.": "Нажмите и удерживайте в любом текстовом поле для записи, затем отпустите для вставки.",
   "Release to insert · Esc to cancel": "Отпустите для вставки · Esc для отмены",
-  "Used for permission checks and quick automatic decisions.": "Используется для проверок разрешений и быстрых автоматических решений."
+  "Used for permission checks and quick automatic decisions.": "Используется для проверок разрешений и быстрых автоматических решений.",
+  "Configured": "Настроено",
+  "Verify ACP support": "Проверить поддержку ACP",
+  "Verifying local ACP agents…": "Проверка локальных ACP-агентов…",
+  "Verification starts each detected agent locally to complete the ACP handshake.": "При проверке каждый обнаруженный агент запускается локально для завершения рукопожатия ACP."
 }

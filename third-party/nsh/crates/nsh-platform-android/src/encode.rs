@@ -259,13 +259,14 @@ pub(crate) fn encode(
                     e.float(v);
                 }
                 // Pressable spans: start, end, node, events (four ints,
-                // lowest first).
+                // lowest first), whether it is a stop of Tab.
                 e.int(text.links.len() as i32);
                 for l in &text.links {
                     e.int(l.start as i32);
                     e.int(l.end as i32);
                     e.int(l.node as i32);
                     mask(&mut e, l.events);
+                    e.bool(l.focus_stop);
                 }
                 // `selectable`: 1 asked for, 0 refused (`false`: out of
                 // selectable views too), 2 unset.
@@ -1933,8 +1934,19 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
         }
         None => e.int(0),
     }
+    // Beside the accessibility state's: that one is also set by an
+    // `accessibilityState` alone, which keeps no focus from an input.
+    e.bool(p.disabled);
+    // A slider's thumb, dragged sideways: `Box.java` `keepsEdgeSwipe`.
+    e.bool(
+        a.role == AccessibilityRole::Adjustable
+            && a.orientation == Some(nsh_core::geometry::Axis::Horizontal)
+            && !p.disabled,
+    );
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
+    e.float(p.selection_margins.0.0);
+    e.float(p.selection_margins.1.0);
     // A selectable view's document (0 none) and the line of it a text
     // shows (-1 none): `SelectableView.java` hands both back.
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
@@ -3081,6 +3093,32 @@ mod tests {
                 Some(&i32::to_le_bytes(expected)),
             );
         }
+    }
+
+    #[test]
+    fn only_an_enabled_horizontal_slider_keeps_the_edge_swipe() {
+        use nsh_core::geometry::Axis;
+
+        let encoded = |role, orientation, disabled| {
+            let mut props = ViewProps {
+                disabled,
+                ..ViewProps::default()
+            };
+            props.accessibility.role = role;
+            props.accessibility.orientation = orientation;
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            // Nine words follow it by default.
+            let ints = encoded.bytes.as_chunks::<4>().0;
+            i32::from_le_bytes(ints[ints.len() - 10])
+        };
+        let (slider, tabs) = (AccessibilityRole::Adjustable, AccessibilityRole::Tablist);
+        let (sideways, upright) = (Some(Axis::Horizontal), Some(Axis::Vertical));
+        assert_eq!(encoded(slider, sideways, false), 1);
+        assert_eq!(encoded(slider, sideways, true), 0);
+        assert_eq!(encoded(slider, upright, false), 0);
+        assert_eq!(encoded(slider, None, false), 0);
+        assert_eq!(encoded(tabs, sideways, false), 0);
     }
 
     #[test]

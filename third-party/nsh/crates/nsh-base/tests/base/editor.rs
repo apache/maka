@@ -13,8 +13,8 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorEvent, EditorFoldRange, EditorPosition, EditorSearch,
-    EditorSearchResult, EditorSelection, editor,
+    Editor, EditorApi, EditorChange, EditorCommand, EditorEdit, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorSearch, EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
     AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
@@ -109,8 +109,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 scrolls.update(|n| *n += 1);
             }
         })
-        .on_change(move |text: &SharedString| {
-            value.set(text.to_string());
+        .on_change(move |e: &EditorChange| {
+            value.set(e.value.to_string());
             changes.update(|n| *n += 1);
         })
         .on_selection_change(move |all: &Vec<EditorSelection>| selections.set(selections_text(all)))
@@ -728,9 +728,9 @@ fn LaggingParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(value.get()))
-                    .on_change(move |text: &SharedString| {
-                        last.set(text.to_string());
-                        queue.update(|q| q.push_back(text.to_string()));
+                    .on_change(move |e: &EditorChange| {
+                        last.set(e.value.to_string());
+                        queue.update(|q| q.push_back(e.value.to_string()));
                     })
                     .size_full(),
             ),
@@ -775,6 +775,57 @@ fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
     see(&mut app, &value(&format!("x{long}!")));
 }
 
+/// Typing two or more keys before the very first `onChange` report comes
+/// back still recognizes that oldest report as an echo rather than
+/// replacing the text and moving the caret back.
+#[test]
+fn late_echoes_of_initial_typing_keep_the_caret_at_the_end() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 1");
+    see(&mut app, "ab");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    see(&mut app, "ab");
+    app.type_text("id:editor", "g").unwrap();
+    see(&mut app, &value("abg"));
+    see(&mut app, "abg");
+
+    // Typing again after only the first report echoed (while the second is
+    // still in flight) keeps every keystroke in order once the queue drains.
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 1");
+    app.type_text("id:editor", "g").unwrap();
+    see(&mut app, &value("abg"));
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    see(&mut app, "abg");
+}
+
+/// A long burst typed right after mount (with no prior warm-up echo) keeps
+/// every keystroke in order as the late echoes replay.
+#[test]
+fn late_echoes_of_an_initial_long_burst_keep_it_in_order() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    let long = "the quick brown fox jumps over the lazy dog, ".repeat(4);
+    app.type_text("id:editor", &long).unwrap();
+    let n = long.chars().count();
+    see(&mut app, &format!("Queued {n}"));
+    for _ in 0..n {
+        app.press("id:echo").unwrap();
+    }
+    see(&mut app, "Queued 0");
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value(&format!("{long}!")));
+}
+
 /// An app that binds `value` to its own draft signal (never echoing `onChange`
 /// back) can still write an earlier typed text such as a revert/history state.
 #[component]
@@ -787,7 +838,7 @@ fn NonEchoingDraftParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(draft.get()))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .component_ref(&ed)
                     .size_full(),
             ),
@@ -823,6 +874,70 @@ fn non_echoing_app_can_write_back_an_earlier_typed_text() {
     see(&mut app, &value("ab"));
 }
 
+#[component]
+fn NonEchoingInitialDraftParent() -> impl IntoElement {
+    let draft = signal(String::from("init"));
+    let last = signal(String::from("init"));
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(draft.get()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(
+            view()
+                .test_id("revert-initxy")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("initxy".into())),
+        )
+        .child(
+            view()
+                .test_id("reset-init")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("init".into())),
+        )
+        .child(
+            view()
+                .test_id("read-api")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        last.set(api.value());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn non_echoing_app_can_reset_to_its_initial_value() {
+    let mut app = start_component::<NonEchoingInitialDraftParent>("Value \"init\"");
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    app.type_text("id:editor", "xyz").unwrap();
+    see(&mut app, &value("initxyz"));
+    app.press("id:revert-initxy").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("initxy"));
+
+    focus(&mut app);
+    keys(&mut app, &["backspace", "backspace"]);
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value("init!"));
+    app.press("id:reset-init").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("init"));
+    see(&mut app, "init");
+}
+
 /// Imperative `set_value` clears pending unechoed history on a controlled
 /// editor so a subsequent `value` update back to an earlier text is applied
 /// rather than swallowed as a stale echo.
@@ -836,7 +951,7 @@ fn ResetAfterBurstParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(value.get()))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .component_ref(&ed)
                     .size_full(),
             ),
@@ -1346,8 +1461,8 @@ fn ReplaceHarness(props: ReplaceProps) -> impl IntoElement {
                     .default_value(props.text)
                     .read_only(read_only)
                     .search(move || search.get())
-                    .on_change(move |text: &SharedString| {
-                        value.set(text.to_string());
+                    .on_change(move |e: &EditorChange| {
+                        value.set(e.value.to_string());
                         changes.update(|n| *n += 1);
                     })
                     .on_selection_change(move |all: &Vec<EditorSelection>| {
@@ -2013,7 +2128,7 @@ fn auto_focus_focuses_the_caret_sink_on_mount() {
                     .auto_focus(true)
                     .default_value("")
                     .on_focus(move || focused.update(|n| *n += 1))
-                    .on_change(move |text: &SharedString| value.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
                     .size_full(),
             )
             .child(text(move || format!("Focused {}", focused.get())))
@@ -2059,7 +2174,7 @@ fn auto_focus_cancelled_before_mount_does_not_focus() {
         let ed = editor()
             .auto_focus(move || auto.get())
             .default_value("")
-            .on_change(move |text: &SharedString| value.set(text.to_string()))
+            .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
             .size_full();
         auto.set(false);
         view()
@@ -3788,6 +3903,88 @@ fn offset_now(app: &mut Headless) -> f32 {
         .expect("the offset reads")
 }
 
+/// An editor of `lines` long lines in a page that scrolls. The text says how
+/// far the page and the editor are.
+#[derive(Clone, PartialEq, Props)]
+struct InPageProps {
+    lines: usize,
+}
+
+#[component]
+fn InPage(props: InPageProps) -> impl IntoElement {
+    let (page, at) = (signal(0.0), signal((0.0, 0.0)));
+    let lines: Vec<String> = (0..props.lines)
+        .map(|i| format!("line {i} {}", "word ".repeat(40)))
+        .collect();
+    view()
+        .h(px(300.0))
+        .child(text(move || {
+            let (x, y) = at.get();
+            format!("Page {} editor {x}, {y};", page.get())
+        }))
+        .child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |e: &ScrollEvent| page.set(e.offset.y.0))
+                .child(
+                    editor()
+                        .test_id("editor")
+                        .h(px(200.0))
+                        .default_value(lines.join("\n"))
+                        .scroll_beyond_last_line(false)
+                        .on_scroll(move |e: &EditorEvent| {
+                            if let EditorEvent::Scroll(offset, ..) = e {
+                                at.set((offset.x.0, offset.y.0));
+                            }
+                        }),
+                )
+                .child(view().test_id("below").h(px(900.0))),
+        )
+}
+
+/// The page's offset and the editor's.
+fn offsets_in_page(app: &mut Headless) -> (f32, f32, f32) {
+    app.wait(Duration::from_millis(50)).unwrap();
+    let texts = app.screen().texts();
+    let said = texts.iter().find(|t| t.starts_with("Page ")).unwrap();
+    let n: Vec<f32> = said
+        .split([' ', ',', ';'])
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    (n[0], n[1], n[2])
+}
+
+/// A diagonal wheel moves the text both ways; at the last line, or where
+/// all the lines show, the page around the editor scrolls instead.
+#[test]
+fn wheels_over_an_editor_move_both_axes_and_pass_on_to_the_page() {
+    let shown = |app: &mut Headless| {
+        app.wait_for("Page 0 editor 0, 0;").unwrap();
+        app.wait_for("text:1").unwrap();
+    };
+    let mut app = start_sized::<InPage>(InPageProps { lines: 80 }, 600.0, 300.0);
+    shown(&mut app);
+    assert_eq!(offsets_in_page(&mut app), (0.0, 0.0, 0.0));
+    app.wheel("id:editor", point(px(100.0), px(120.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (0.0, 100.0, 120.0));
+    app.wheel("id:editor", point(px(0.0), px(9000.0))).unwrap();
+    let (page, x, end) = offsets_in_page(&mut app);
+    assert!(
+        page == 0.0 && x == 100.0 && end > 1000.0,
+        "{page} {x} {end}"
+    );
+    app.wheel("id:editor", point(px(30.0), px(40.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (40.0, 130.0, end));
+    // A drift to the side leaves the text where it is.
+    app.wheel("id:editor", point(px(5.0), px(40.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (80.0, 130.0, end));
+
+    let mut app = start_sized::<InPage>(InPageProps { lines: 2 }, 600.0, 300.0);
+    shown(&mut app);
+    app.wheel("id:editor", point(px(0.0), px(40.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (40.0, 0.0, 0.0));
+}
+
 /// The line at the top stays there while the rows wrap to a new width,
 /// until the reader scrolls or the app edits the text.
 #[test]
@@ -4251,7 +4448,7 @@ fn TypedThenView() -> impl IntoElement {
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
                     .line_height(px(20.0))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .size_full(),
             ),
         )
@@ -5100,7 +5297,7 @@ fn FoldReplaceHarness(props: FoldReplaceProps) -> impl IntoElement {
     let folds = signal(String::from("-"));
     let ed = component_ref::<Editor>();
     let mut el = editor()
-        .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
         .on_fold_change(move |all: &Vec<nsh_base::editor::EditorFoldRange>| {
             let text = all
                 .iter()
@@ -5205,14 +5402,14 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
                 e.text, e.html, e.uris
             ));
         })
-        .on_change(move |text: &SharedString| {
+        .on_change(move |e: &EditorChange| {
             events.update(|log| {
                 if !log.is_empty() {
                     log.push(',');
                 }
                 log.push_str("change");
             });
-            value.set(text.to_string());
+            value.set(e.value.to_string());
         })
         .component_ref(&ed)
         .size_full();
@@ -5343,7 +5540,7 @@ fn FoldThenEdit() -> impl IntoElement {
                 .on_fold_change(move |folds: &Vec<EditorFoldRange>| {
                     reported.update(|events| events.push(fold_text(folds)));
                 })
-                .on_change(move |_: &SharedString| {
+                .on_change(move |_: &EditorChange| {
                     reported.update(|events| events.push("edit".into()));
                 }),
         )
@@ -5445,4 +5642,136 @@ fn offset_at_follows_an_ancestor_scroll_without_pointer_events() {
     app.scroll("id:scroll", px(60.0)).unwrap();
     app.press("id:query").unwrap();
     see(&mut app, "Api Some(30)");
+}
+
+/// `onChange`'s `edits` as text: `start-end "text"` each, in their order.
+fn edits_text(edits: &[EditorEdit]) -> String {
+    let at = |p: EditorPosition| format!("{}:{}", p.line, p.column);
+    edits
+        .iter()
+        .map(|e| {
+            let (start, end) = (at(e.range.start), at(e.range.end));
+            format!("{start}-{end} {:?}", e.text.as_ref())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Applies `edits` one after another to an ASCII `text`, as an app keeping
+/// its own copy does.
+fn apply_edits(text: &mut String, edits: &[EditorEdit]) {
+    for edit in edits {
+        let offset = |p: EditorPosition| {
+            let line: usize = text
+                .split_inclusive('\n')
+                .take(p.line as usize)
+                .map(str::len)
+                .sum();
+            line + p.column as usize
+        };
+        let range = offset(edit.range.start)..offset(edit.range.end);
+        text.replace_range(range, &edit.text);
+    }
+}
+
+/// An app that keeps its own copy of the text from `edits` alone, and sets
+/// `value` itself: every way to edit reports the separate edits, in the
+/// text before them.
+#[test]
+fn changes_report_their_separate_edits() {
+    const TEXT: &str = "foo one\nmiddle\nfoo two";
+
+    #[component]
+    fn Copying() -> impl IntoElement {
+        let value = signal(SharedString::from(TEXT));
+        let copy = signal(String::from(TEXT));
+        let edits = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let button = move |id: &str, f: fn(&EditorApi)| {
+            view()
+                .test_id(id)
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        f(&api);
+                    }
+                })
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .value(move || value.get())
+                        .search(EditorSearch::new("foo"))
+                        .on_change(move |e: &EditorChange| {
+                            copy.update(|copy| {
+                                apply_edits(copy, &e.edits);
+                                assert_eq!(copy.as_str(), e.value.as_ref());
+                            });
+                            edits.set(edits_text(&e.edits));
+                            // Turned down: the app's text stays.
+                            if e.value.contains('!') {
+                                copy.set("reset".into());
+                                value.set("reset".into());
+                            }
+                        })
+                        .component_ref(&ed)
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Edits {}", edits.get())))
+            .child(
+                view()
+                    .flex_row()
+                    .child(button("carets", |api| {
+                        api.set_selections(vec![
+                            EditorSelection::caret(EditorPosition::new(0, 7)),
+                            EditorSelection::caret(EditorPosition::new(2, 7)),
+                        ]);
+                    }))
+                    .child(button("undo", |api| api.run(EditorCommand::Undo)))
+                    .child(button("redo", |api| api.run(EditorCommand::Redo)))
+                    .child(button("replace-all", |api| {
+                        api.replace_all("bar".into());
+                    }))
+                    .child(button("set", |api| {
+                        api.set_value("bar one\nmid\nbar two".into());
+                    })),
+            )
+    }
+
+    let mut app = start_component::<Copying>("Edits -");
+    // Every caret, and what was typed at them undone at once.
+    app.press("id:carets").unwrap();
+    app.type_text("id:editor", "a").unwrap();
+    see(&mut app, r#"Edits 2:7-2:7 "a", 0:7-0:7 "a""#);
+    app.type_text("id:editor", "b").unwrap();
+    see(&mut app, r#"Edits 2:8-2:8 "b", 0:8-0:8 "b""#);
+    app.press("id:undo").unwrap();
+    see(&mut app, r#"Edits 2:7-2:9 "", 0:7-0:9 """#);
+    app.press("id:redo").unwrap();
+    see(&mut app, r#"Edits 2:7-2:7 "ab", 0:7-0:7 "ab""#);
+    app.press("id:undo").unwrap();
+    see(&mut app, r#"Edits 2:7-2:9 "", 0:7-0:9 """#);
+    // Every match replaced, and the difference of a text set.
+    app.press("id:replace-all").unwrap();
+    see(&mut app, r#"Edits 2:0-2:3 "bar", 0:0-0:3 "bar""#);
+    app.press("id:set").unwrap();
+    see(&mut app, r#"Edits 1:3-1:6 """#);
+    // What an input method composes is no edit until it is committed.
+    app.press_at("text:mid", point(px(500.0), px(5.0))).unwrap();
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, r#"Edits 1:3-1:6 """#);
+    app.press_at("text:bar two", point(px(1.0), px(5.0)))
+        .unwrap();
+    see(&mut app, r#"Edits 1:3-1:3 "ni""#);
+    // A `value` the app sets instead is not reported; the next edit is one
+    // of that text.
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, r#"Edits 2:0-2:0 "!""#);
+    app.press_at("text:reset", point(px(500.0), px(5.0)))
+        .unwrap();
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, r#"Edits 0:5-0:5 "x""#);
 }

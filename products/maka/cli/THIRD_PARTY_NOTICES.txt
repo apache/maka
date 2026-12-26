@@ -29439,6 +29439,7 @@ nsh-platform-windows@0.11.0 (Apache-2.0)
 nsh-updater@0.11.0 (Apache-2.0)
 
 https://raw.githubusercontent.com/longbridge/nsh/3f8ecd8b3c55ad6274c6babbf7ee55c4cd4ae359/LICENSE-APACHE
+https://raw.githubusercontent.com/longbridge/nsh/af88005afc83fb56b51770b6c8011ab61f58f3ec/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/ca5e3ec5a5375f62b813e8cdd7d6c81964353b03/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d0b7aff3f29c5b11fe50768da7b8a1e170b57d79/LICENSE-APACHE
 https://raw.githubusercontent.com/longbridge/nsh/d5c9c3c45999f83fd8c6673f4c96cc2fc0f86d63/LICENSE-APACHE

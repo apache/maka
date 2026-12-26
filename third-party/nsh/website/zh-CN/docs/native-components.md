@@ -679,9 +679,21 @@ fn register(app: &AppView) {
 
 `draw` 在窗口的每一帧都会调用，坐标为视图自身的坐标（点），并裁剪到视图边界；显示的内容变化时调用 `ComponentContext::redraw`。
 绘制出来的组件会像普通视图一样被遮挡、裁剪和变换，触摸由它的容器接收。通过 `window` 返回子窗口的组件会随视图移动、裁剪和隐藏，
-自己接收输入，并位于 NSH 绘制的所有内容之上（绘制在它上方的 NSH 内容会被遮住，和 Web 视图一样）。`ComponentContext::emit`、
-`set_size`（单位为点）和 `redraw` 可以在任意线程调用。请在 `AppView::load` 之前注册；注册表属于一个 `AppView`（以及用同一个
-`AppOptions` 创建的视图）。
+自己接收输入，并位于 NSH 绘制的所有内容之上（绘制在它上方的 NSH 内容会被遮住，和 Web 视图一样）。`ComponentContext::emit`、`set_size`（单位为点）和 `redraw` 可以在任意线程调用。请在 `AppView::load` 之前注册；注册表属于一个 `AppView`（以及用同一个 `AppOptions` 创建的视图）。
+
+提供合成 visual 的组件（`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`）收到的 `Placement::size`、`clip` 和 `radii` 已经是物理像素，无需再乘缩放比即可确定 swap chain 尺寸。如果组件需要所在窗口的逻辑点到物理像素的缩放比（用于文字、线宽或把 `Pointer` 的点坐标换算成像素），可以通过 `currentWindow()` 搭配 `pixelRatio()` 兜底作为 prop 传入（Rust 侧对应 `current_window().state()` 的 `scale_factor`，回退到 `pixel_ratio()`），或在传给 `run_on_main_thread` 的回调中用应用传入的元素 `ref` 节点读取 `nsh_platform_windows::element_bounds(node)`：
+
+```tsx
+import { pixelRatio } from "nsh";
+import { currentWindow } from "nsh/desktop";
+
+function Preview() {
+  const win = currentWindow(); // 渲染期间读取当前窗口
+  return <MyComponent scale={win.state()?.scaleFactor ?? pixelRatio()} />;
+}
+```
+
+`currentWindow()` 会跟随视图树返回各自所在窗口的缩放比，窗口跨屏改变 DPI 时 `state()` 会响应式更新。在嵌入宿主应用的 `AppView` 中（以及窗口首次显示之前），`state()` 为 `null`，此时由 `pixelRatio()` 提供视图缩放比；如果宿主应用设置了界面缩放（`set_ui_scale`），`pixelRatio()` 会包含该缩放，而 `element_bounds` 返回不含界面缩放的缩放比。由于该 prop 可能比 `placed` 早一帧或晚一帧到达，组件应在 `set_prop("scale", ..)` 更新时触发重绘。
 
 组件还可以通过 `wheel` 接收落在它上面的鼠标滚轮和触控板滚动（比如图片查看器用它来缩放）。它收到的 `Wheel` 包含指针位置
 （`x`、`y`，组件自身坐标，单位为点）、以点为单位的距离（`dx`、`dy`，向右、向下为正，和滚动视图移动内容的方向一致）、以滚轮刻度
@@ -893,6 +905,8 @@ nsh-platform-android = { version = "0.6", default-features = false }
 ```
 
 宿主在创建每个视图时注册 crate 的组件，早于持有该视图的代码自己的注册：之后在视图上注册的同名组件（`AppView::register_component`）会替换 crate 的。
+
+如果 nshm 用到另一个 nshm 的原生组件，要在自己的 `nsh.json` 里列出那个 nshm，这样每个应用都会注册该组件（[依赖](./nshm.md#依赖)）。
 
 在[终端](./tui.md)里（`nsh run --target tui`、`nsh test --target tui`、`nsh package --target tui`），平台是 `tui`，组件来自
 `nsh_platform_tui`：`NativeComponent` 把一个 ratatui 组件绘制到它所在区域的 Cell 中。终端在 Linux、macOS 和 Windows 上运行，

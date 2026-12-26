@@ -2395,6 +2395,13 @@ pub enum ScrollProp {
     /// they do when the system reduces motion.
     #[prop(js = "smoothWheel", on = SCROLLING)]
     SmoothWheel(bool),
+    /// `wheelMomentum`: a mouse wheel scrolls with momentum: a notch moves
+    /// at once and eases to rest, a fast run goes farther by the notch and
+    /// coasts on a little once it stops, and turning back stops it (default
+    /// false). In place of `smoothWheel`'s glide, on the same platforms and
+    /// likewise not while the system reduces motion.
+    #[prop(js = "wheelMomentum", on = SCROLLING)]
+    WheelMomentum(bool),
     /// `wheelLineHeight`: how far a mouse wheel's line scrolls, in points (0,
     /// the default: the platform's own, 10 on macOS, 16 on Windows, a
     /// notch's length after the view's on Linux). A line is the platform's:
@@ -3316,7 +3323,9 @@ pub enum Command {
     PushAppUrl(String),
     /// What the back button does when none of the app's listeners took
     /// it: the innermost stack pops (or asks, with `popOnBack` false); with
-    /// none, the app leaves on Android (on the root).
+    /// none, the app leaves on Android (on the root). On the root of a
+    /// window of the app's own, a desktop goes back in that window: an
+    /// Escape in its newest dialog that a view passed on and nothing took.
     Back,
     /// Reload a web view.
     Reload,

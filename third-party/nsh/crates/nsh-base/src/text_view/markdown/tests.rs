@@ -1042,6 +1042,22 @@ fn frontmatter() {
     assert_eq!(blocks(source)[0], Block::Rule);
 }
 
+/// Front matter that nothing closes is a rule and the Markdown after it, as
+/// without the option.
+#[test]
+fn frontmatter_that_nothing_closes() {
+    for source in ["---\n   1. item\n> # Head", "---\ntext\n- a\n- b"] {
+        let doc = Parser::new()
+            .options(MarkdownOptions {
+                frontmatter: true,
+                ..options()
+            })
+            .markdown(source);
+        assert_eq!(doc.blocks[0], Block::Rule, "{source:?}");
+        assert_eq!(doc.blocks, blocks(source), "{source:?}");
+    }
+}
+
 #[test]
 fn html_in_markdown() {
     let doc = md("Press <kbd>Ctrl</kbd> + <b>x</b>, E=mc<sup>2</sup><br>next");

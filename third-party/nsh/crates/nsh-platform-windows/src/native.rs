@@ -230,11 +230,21 @@ pub trait NativeComponent {
     }
 
     /// Where the frame just shown put the view of a composed component
-    /// (`None`: it was not drawn, and its visual is out of the window's
-    /// tree): the component sets its visual to it (its transform, clip,
-    /// corners and opacity), and the window commits its composition after.
-    /// A window that closes while the component lives does not call it with
-    /// `None`; the component drops with its view.
+    /// (`None`: it was not drawn — including when its window is hidden or
+    /// minimized — and its visual is out of the window's tree): the component
+    /// sets its visual to it (its transform, clip, corners and opacity), and
+    /// the window commits its composition after. [`crate::Placement::size`],
+    /// `clip` and `radii` are in physical pixels already; a component that
+    /// needs the window's points-to-pixels scale (for logical drawing metrics
+    /// or [`Pointer`] positions) can take it as a prop from
+    /// `currentWindow().state()?.scaleFactor ?? pixelRatio()` (in Rust:
+    /// `current_window().state()` falling back to `pixel_ratio()`, since
+    /// `state()` is `None` in an embedded view), or read
+    /// [`crate::element_bounds`] inside a function passed to
+    /// `run_on_main_thread` using the element's `ref` node passed in by the
+    /// app. A secondary window that closes while the component lives does not
+    /// call it with `None`; a main or embedded window destroyed by its host may
+    /// call it with `None` once before the component drops with its view.
     fn placed(&mut self, at: Option<crate::Placement>) {
         let _ = at;
     }
@@ -705,24 +715,13 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         }
         #[cfg(not(feature = "webview"))]
         nsh_core::ViewKind::WebView => Host::Web(WebUnavailable::new()),
-        _ => Host::Component(Rc::new(ComponentItem {
-            surface: Rc::downgrade(surface),
-            id,
-            view: view.downgrade(),
-            component: RefCell::new(None),
-            window: Cell::new(None),
-            focus_watch: Cell::new(None),
-            parent: Cell::new(None),
-            placement: Placement::default(),
-            composes: Cell::new(false),
-            closed: Cell::new(false),
-            fallback_owners: RefCell::new(Vec::new()),
-            last_visual_origin: RefCell::new(None),
-            composed: RefCell::new(None),
-        })),
+        _ => Host::Component(ComponentItem::new(surface, id, view)),
     };
     fill(view, &host.item());
-    surface.native.hosts.borrow_mut().insert(id, host);
+    // Dropped outside the borrow: the replaced host's close reaches the
+    // hosts map (`note_host_closed`).
+    let replaced = surface.native.hosts.borrow_mut().insert(id, host);
+    drop(replaced);
 }
 
 /// A view was deleted: its control stops (a removal animation may keep
@@ -804,6 +803,88 @@ pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
     let _ = (surface, view);
 }
 
+/// Whether a hosted item in `surface`'s root window needs its
+/// composition (a web view or a composed component): leaving an
+/// embedding restores a composition only then, or when the surface
+/// had one before.
+pub(crate) fn has_composed_hosts(surface: &Surface) -> bool {
+    // Borrowed (a host is being replaced): assume one remains.
+    let Ok(hosts) = surface.native.hosts.try_borrow() else {
+        return true;
+    };
+    hosts.values().any(|host| {
+        if !host.item().composed() {
+            return false;
+        }
+        let view = match host {
+            #[cfg(feature = "webview")]
+            Host::Web(w) => w.view(surface),
+            Host::Component(c) => c.view.upgrade().or_else(|| surface.view(c.id)),
+            _ => None,
+        };
+        view.is_some_and(|view| crate::app_window::is_root_window(surface, &view))
+    })
+}
+
+/// `surface`'s composition became `composition` (its tree was nested
+/// under a host window's portal, or put back on its own window,
+/// [`Surface::embed_under`](crate::Surface::embed_under)): its web
+/// views take portals on it, and its composed components bind anew on
+/// it at their next frame.
+pub(crate) fn composition_rebound(surface: &Rc<Surface>, composition: &Rc<Composition>) {
+    #[cfg(not(feature = "webview"))]
+    let _ = composition;
+    #[cfg(feature = "webview")]
+    let webs: Vec<_> = {
+        let hosts = surface.native.hosts.borrow();
+        hosts
+            .values()
+            .filter_map(|host| match host {
+                Host::Web(w) => Some(w.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let components: Vec<_> = {
+        let hosts = surface.native.hosts.borrow();
+        hosts.values().filter_map(Host::component).collect()
+    };
+    #[cfg(feature = "webview")]
+    for web in &webs {
+        // Only the root window's composition changed: a web view in one
+        // of the surface's own windows keeps its portal there.
+        let in_root = web
+            .view(surface)
+            .is_some_and(|view| crate::app_window::is_root_window(surface, &view));
+        if in_root {
+            web.rebind_to(composition.clone());
+        }
+    }
+    for item in &components {
+        // Likewise only items bound to the root window's composition
+        // rebind here. An unbound item rebinds when its view is in the
+        // root window or it fell back there before.
+        let bound_here = match item.composed.borrow().as_ref() {
+            Some((owner, _, _)) => *owner == surface.hwnd(),
+            None => {
+                item.is_fallback(surface.hwnd())
+                    || item
+                        .view
+                        .upgrade()
+                        .and_then(|view| surface.view(view.id()))
+                        .is_some_and(|view| crate::app_window::is_root_window(surface, &view))
+            }
+        };
+        if !bound_here {
+            continue;
+        }
+        item.clear_binding();
+        item.fallback_owners
+            .borrow_mut()
+            .retain(|owner| *owner != surface.hwnd());
+    }
+}
+
 /// The view's frame changed: its item fills it again.
 pub(crate) fn resized(view: &NshView) {
     let mut s = view.state_mut();
@@ -873,6 +954,26 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
     if item.closed.get() {
         return;
     }
+    // The previous component's embedded surface, if any, goes back onto
+    // its own window whether or not this component brings a window —
+    // unless it brings the same window again, which keeps its binding.
+    let incoming = made.window();
+    let same_window = item
+        .embedded
+        .borrow()
+        .as_ref()
+        .is_some_and(|old| incoming == Some(old.hwnd()));
+    if !same_window && let Some(old) = item.embedded.borrow_mut().take() {
+        item.clear_binding();
+        if old
+            .embedded_in()
+            .is_some_and(|(host, _)| host.upgrade().is_some_and(|h| Rc::ptr_eq(&h, surface)))
+            && !old.leave_embedded()
+        {
+            // Still nested: keep tracking it rather than strand it.
+            *item.embedded.borrow_mut() = Some(old);
+        }
+    }
     if let Some(hwnd) = made.window() {
         // A child of the window its view shows in (it moves with the view
         // to another window, [`ComponentItem::placed_in`]).
@@ -883,8 +984,36 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
         if adopt(parent, hwnd) {
             item.parent.set(Some(parent));
         }
+        // An `AppView`'s window behind `window()`: its tree stacks in
+        // this window's composition like a web view's page, its window
+        // kept for input alone ([`ComponentItem::bind_embedded`]). One
+        // embedded surface has one host view: a window already nested
+        // under another stays a plain child window here.
+        if let Some(child) = crate::window::embedded_surface(hwnd)
+            && !Rc::ptr_eq(&child, surface)
+        {
+            let tracked = item
+                .embedded
+                .borrow()
+                .as_ref()
+                .is_some_and(|e| Rc::ptr_eq(e, &child));
+            if tracked {
+                // Same window brought again: its binding stands.
+            } else {
+                if child.is_embedded() {
+                    // Shown under another view right now: tracked here
+                    // so nesting takes over when that view lets go
+                    // (bind retries, then falls back for this owner).
+                    log::warn!(
+                        "native: an embedded AppView's window is already shown in another view"
+                    );
+                }
+                *item.embedded.borrow_mut() = Some(child);
+            }
+        }
     }
-    item.composes.set(made.composed());
+    item.composes
+        .set(made.composed() || item.embedded.borrow().is_some());
     *item.component.borrow_mut() = Some(made);
     view.changed();
 }
@@ -1199,6 +1328,9 @@ fn view_of(surface: &Surface, id: NodeId) -> Option<NshView> {
     surface.view(id)
 }
 
+/// Nesting retries asked for with a redraw before falling back.
+const EMBED_RETRIES: u32 = 3;
+
 /// A registered component in its container.
 struct ComponentItem {
     surface: Weak<Surface>,
@@ -1234,9 +1366,54 @@ struct ComponentItem {
     /// Its owning HWND, composition, and visual once drawn in a window
     /// (kept: the window composes while it holds it).
     composed: RefCell<Option<(HWND, Rc<Composition>, IDCompositionVisual2)>>,
+    /// The embedded surface its window is ([`crate::window::embedded_surface`]),
+    /// when the component brings an `AppView`'s window: its tree is then
+    /// nested in this window's composition under `portal`.
+    embedded: RefCell<Option<Rc<Surface>>>,
+    /// The portal its embedded surface's tree hangs under, while bound.
+    portal: RefCell<Option<Rc<crate::compose::Portal>>>,
+    /// Nesting retries already asked for with a redraw (see `bind`).
+    embed_retries: Cell<u32>,
 }
 
 impl ComponentItem {
+    fn new(surface: &Rc<Surface>, id: NodeId, view: &NshView) -> Rc<ComponentItem> {
+        Rc::new(ComponentItem {
+            surface: Rc::downgrade(surface),
+            id,
+            view: view.downgrade(),
+            component: RefCell::new(None),
+            window: Cell::new(None),
+            focus_watch: Cell::new(None),
+            parent: Cell::new(None),
+            placement: Placement::default(),
+            composes: Cell::new(false),
+            closed: Cell::new(false),
+            fallback_owners: RefCell::new(Vec::new()),
+            last_visual_origin: RefCell::new(None),
+            composed: RefCell::new(None),
+            embedded: RefCell::default(),
+            portal: RefCell::default(),
+            embed_retries: Cell::new(0),
+        })
+    }
+
+    /// Drops the composed binding (visual, portal, origin record):
+    /// fallback owners are each caller's to retain or clear.
+    fn clear_binding(&self) {
+        self.composed.borrow_mut().take();
+        self.portal.borrow_mut().take();
+        self.last_visual_origin.borrow_mut().take();
+    }
+
+    /// Whether `child` is nested under this item's surface and view.
+    fn nested_here(&self, child: &Surface, surface: &Rc<Surface>) -> bool {
+        child.is_embedded()
+            && child.embedded_in().is_some_and(|(host, id)| {
+                id == self.id && host.upgrade().is_some_and(|h| Rc::ptr_eq(&h, surface))
+            })
+    }
+
     /// Takes the component out while `f` runs so re-entrant callbacks cannot
     /// double-borrow `self.component`; drops it on return if [`Self::close`]
     /// ran meanwhile.
@@ -1270,7 +1447,7 @@ impl ComponentItem {
     /// window its view is in); rebinds if previously bound to another window.
     /// False while it is in none, or when it has no visual (then it is drawn
     /// instead).
-    fn bind(&self, surface: &Surface, owner: HWND) -> bool {
+    fn bind(&self, surface: &Rc<Surface>, owner: HWND) -> bool {
         if self.closed.get() {
             return false;
         }
@@ -1280,7 +1457,20 @@ impl ComponentItem {
             .as_ref()
             .is_some_and(|(h, _, _)| *h == owner)
         {
-            return true;
+            // An embedded surface detached by another path (its host
+            // window closing, a second embedder) must be nested again
+            // rather than trusted as still bound: bound means nested
+            // under this surface and view specifically.
+            let nested = self
+                .embedded
+                .borrow()
+                .as_ref()
+                .is_none_or(|child| self.nested_here(child, surface));
+            if nested {
+                return true;
+            }
+            self.clear_binding();
+            self.fallback_owners.borrow_mut().retain(|h| *h != owner);
         }
         let Some(view) = self
             .view
@@ -1308,28 +1498,78 @@ impl ComponentItem {
                 return false;
             }
         };
-        let Some(visual) = self.with_component(|component| component.visual(composition.device()))
-        else {
-            return false;
+        let embedded_child = self.embedded.borrow().clone();
+        let visual: Option<IDCompositionVisual2> = if let Some(child) = &embedded_child {
+            match self.bind_embedded(child, surface, &composition) {
+                Ok(portal) => {
+                    let visual = portal.visual().clone();
+                    if !self.closed.get() {
+                        *self.portal.borrow_mut() = Some(portal);
+                    }
+                    Some(visual)
+                }
+                // Another view holds the child: not this owner's failure
+                // to retry boundedly or fall back from — register as
+                // waiting (its let-go wakes this surface) and stay
+                // hidden until then.
+                Err(crate::surface::EmbedRefusal::HeldByOther) => {
+                    if !self.closed.get() {
+                        child.note_host_waiting(surface);
+                    }
+                    return false;
+                }
+                Err(crate::surface::EmbedRefusal::Cycle) => {
+                    log::warn!("native: an embedded AppView would nest in a cycle");
+                    if !self.closed.get() {
+                        self.mark_fallback_owner(owner);
+                        view.changed();
+                    }
+                    return false;
+                }
+                Err(
+                    crate::surface::EmbedRefusal::Busy | crate::surface::EmbedRefusal::Failed(_),
+                ) => None,
+            }
+        } else {
+            match self.with_component(|component| component.visual(composition.device())) {
+                Some(visual) => visual,
+                // Component not made yet: the next frame binds again.
+                None => return false,
+            }
         };
+        if embedded_child.is_some() && visual.is_none() {
+            // Nesting failed transiently (logged in `bind_embedded`):
+            // ask for a redraw to retry, bounded; then fall back to the
+            // plain window placement for this owner.
+            if self.embed_retries.get() < EMBED_RETRIES {
+                if !self.closed.get() {
+                    self.embed_retries.set(self.embed_retries.get() + 1);
+                    view.changed();
+                }
+            } else if !self.closed.get() {
+                self.mark_fallback_owner(owner);
+                view.changed();
+            }
+            return false;
+        }
         if self.closed.get() {
             return false;
         }
         let target_id = composition.id();
-        let foreign_visual = if let Some(ref visual) = visual {
-            let raw = visual.as_raw();
-            let foreign = self
-                .last_visual_origin
-                .borrow()
-                .as_ref()
-                .is_some_and(|(origin_id, prev)| prev.as_raw() == raw && *origin_id != target_id);
-            if !foreign {
-                *self.last_visual_origin.borrow_mut() = Some((target_id, visual.clone()));
-            }
-            foreign
-        } else {
-            false
-        };
+        // An embedded portal's visual is made here on `composition`'s
+        // device: never foreign.
+        let foreign_visual =
+            embedded_child.is_none()
+                && visual.as_ref().is_some_and(|visual| {
+                    let raw = visual.as_raw();
+                    let foreign = self.last_visual_origin.borrow().as_ref().is_some_and(
+                        |(origin_id, prev)| prev.as_raw() == raw && *origin_id != target_id,
+                    );
+                    if !foreign {
+                        *self.last_visual_origin.borrow_mut() = Some((target_id, visual.clone()));
+                    }
+                    foreign
+                });
         let Some(visual) = visual else {
             self.composed.borrow_mut().take();
             self.mark_fallback_owner(owner);
@@ -1344,11 +1584,38 @@ impl ComponentItem {
             view.changed();
             return false;
         }
+        self.embed_retries.set(0);
         self.fallback_owners.borrow_mut().retain(|&h| h != owner);
         *self.composed.borrow_mut() = Some((owner, composition, visual));
         // The window draws again with it in its composition.
         view.changed();
         true
+    }
+
+    /// Nests `child`'s tree under a new portal on `composition`
+    /// ([`Surface::embed_under`](crate::Surface::embed_under)). The
+    /// child's tree is untouched on failure.
+    fn bind_embedded(
+        &self,
+        child: &Rc<Surface>,
+        surface: &Rc<Surface>,
+        composition: &Rc<Composition>,
+    ) -> Result<Rc<crate::compose::Portal>, crate::surface::EmbedRefusal> {
+        let portal = Rc::new(
+            crate::compose::Portal::new(composition.clone()).map_err(|err| {
+                log::warn!("native: no portal for an embedded AppView: {err}");
+                crate::surface::EmbedRefusal::Failed(err)
+            })?,
+        );
+        match child.embed_under(surface, self.id, composition, &portal) {
+            Ok(()) => Ok(portal),
+            Err(err) => {
+                if let crate::surface::EmbedRefusal::Failed(inner) = &err {
+                    log::warn!("native: an embedded AppView cannot nest in this window: {inner}");
+                }
+                Err(err)
+            }
+        }
     }
 
     fn notify_placement(&self) {
@@ -1359,6 +1626,11 @@ impl ComponentItem {
         if self.placement.last.take().is_some() {
             self.notify_placement();
         }
+    }
+
+    /// Whether composition fell back to drawing for `owner`.
+    fn is_fallback(&self, owner: HWND) -> bool {
+        self.fallback_owners.borrow().contains(&owner)
     }
 
     fn mark_fallback_owner(&self, owner: HWND) {
@@ -1372,8 +1644,16 @@ impl ComponentItem {
         if self.closed.replace(true) {
             return;
         }
-        self.composed.borrow_mut().take();
-        self.last_visual_origin.borrow_mut().take();
+        self.clear_binding();
+        if let Some(surface) = self.surface.upgrade() {
+            surface.note_host_closed();
+        }
+        if let Some(child) = self.embedded.take() {
+            // Detached without drawing: this window is hidden below and
+            // the component dropped, so a frame on the child's own
+            // window would only flash.
+            child.detach_embedded();
+        }
         self.fallback_owners.borrow_mut().clear();
         drop(self.focus_watch.take());
         let was_focused = self
@@ -1455,19 +1735,33 @@ impl Hosted for ComponentItem {
     }
 
     fn composed(&self) -> bool {
-        self.composes.get()
+        self.composes.get() && !self.closed.get()
     }
 
     fn composed_in(&self, owner: HWND) -> bool {
         self.composes.get()
-            && (owner.is_invalid() || !self.fallback_owners.borrow().contains(&owner))
+            && !self.closed.get()
+            && (owner.is_invalid() || !self.is_fallback(owner))
     }
 
     fn visual(&self) -> Option<IDCompositionVisual2> {
         self.composed.borrow().as_ref().map(|(_, _, v)| v.clone())
     }
 
-    fn compose_at_in(&self, owner: HWND, at: Option<&crate::compose::Placement>) -> bool {
+    fn keeps_child_window(&self) -> bool {
+        self.embedded.borrow().is_some()
+    }
+
+    fn wants_clips(&self) -> bool {
+        self.embedded.borrow().is_some()
+    }
+
+    fn compose_at_in(
+        &self,
+        owner: HWND,
+        at: Option<&crate::compose::Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) -> bool {
         if at.is_none() {
             if self
                 .composed
@@ -1477,14 +1771,37 @@ impl Hosted for ComponentItem {
             {
                 return false;
             }
+            if let Some(portal) = self.portal.borrow().clone() {
+                portal.hidden();
+            }
             self.with_component(|component| component.placed(None));
             return false;
         }
         let Some(surface) = self.surface.upgrade() else {
             return false;
         };
+        // The embedded surface lays out at the placement's size from
+        // its first nested frame, not merely once its window is sized
+        // by the next placement.
+        if let Some(at) = at {
+            let child = self.embedded.borrow().clone();
+            if let Some(child) = child {
+                let pixels = (at.size.0.max(1) as u32, at.size.1.max(1) as u32);
+                let child_scale = crate::window::dpi(child.hwnd()) as f32 / 96.0;
+                if child.pixel_size() != pixels || child.scale() != child_scale {
+                    // Every frame: `sync_size` skips embedded surfaces, so
+                    // scale drift is corrected only here, at the child's DPI.
+                    child.resized(pixels, child_scale);
+                }
+            }
+        }
         if !self.bind(&surface, owner) {
             return false;
+        }
+        if let Some(portal) = self.portal.borrow().clone()
+            && let Some(at) = at
+        {
+            portal.place(at, clips);
         }
         self.with_component(|component| component.placed(at.copied()));
         self.composed
@@ -1493,7 +1810,11 @@ impl Hosted for ComponentItem {
             .is_some_and(|(bound, _, _)| *bound == owner)
     }
 
-    fn compose_at(&self, at: Option<&crate::compose::Placement>) {
+    fn compose_at(
+        &self,
+        at: Option<&crate::compose::Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) {
         let owner = self
             .surface
             .upgrade()
@@ -1504,7 +1825,7 @@ impl Hosted for ComponentItem {
                     .map(|v| crate::app_window::hwnd_showing(&s, &v))
             })
             .unwrap_or_default();
-        let _ = self.compose_at_in(owner, at);
+        let _ = self.compose_at_in(owner, at, clips);
     }
 
     fn placed_in(&self, owner: HWND, rect: Option<RECT>) {
@@ -1537,6 +1858,22 @@ impl Hosted for ComponentItem {
         };
         let parent = crate::app_window::hwnd_showing(&surface, &view);
         if parent != owner {
+            return;
+        }
+        // An embedded surface not nested under this item shows nothing
+        // on its own window here: its picture comes through the portal
+        // once bound, and a frame of its own target would cover the
+        // host until then. Checked before adopting, so a window nested
+        // under another view is never stolen by this placement. An
+        // owner that fell back after bounded retries instead places the
+        // window plainly (its child is nested nowhere then).
+        let pending_embed = self.embedded.borrow().as_ref().is_some_and(|child| {
+            !self.nested_here(child, &surface) && (!self.is_fallback(owner) || child.is_embedded())
+        });
+        if pending_embed {
+            if self.placement.apply(&surface, owner, None, hwnd, None) {
+                self.notify_placement();
+            }
             return;
         }
         if self.parent.get() != Some(parent) {
@@ -1644,10 +1981,25 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
             .as_ref()
             .is_some_and(|(bound, _, _)| *bound == hwnd)
         {
+            // The origin record stays: it is what rejects this window's
+            // cached visual when the view returns elsewhere.
             item.composed.borrow_mut().take();
+            item.portal.borrow_mut().take();
         }
         if item.parent.get() != Some(hwnd) {
             continue;
+        }
+        // Its tree leaves the dying window's composition before its
+        // window is reparented and hidden below — unless it already
+        // rebound into the destination window's composition (bound
+        // there, `composed` taken above only for the dying window).
+        let bound_elsewhere = item
+            .composed
+            .borrow()
+            .as_ref()
+            .is_some_and(|(bound, _, _)| *bound != hwnd);
+        if !bound_elsewhere && let Some(child) = item.embedded.borrow().clone() {
+            child.detach_embedded();
         }
         let reparented = if let Some(child) = item.window.get()
             && !main.is_invalid()
@@ -2496,7 +2848,22 @@ mod tests {
             fallback_owners: RefCell::new(Vec::new()),
             last_visual_origin: RefCell::new(None),
             composed: RefCell::new(None),
+            embedded: RefCell::default(),
+            portal: RefCell::default(),
+            embed_retries: Cell::new(0),
         }
+    }
+
+    /// A live composed-component item for `view` on `surface`.
+    fn live_item(
+        surface: &Rc<Surface>,
+        view: &NshView,
+        component: Box<dyn NativeComponent>,
+    ) -> Rc<ComponentItem> {
+        let item = ComponentItem::new(surface, view.id(), view);
+        *item.component.borrow_mut() = Some(component);
+        item.composes.set(true);
+        item
     }
 
     fn event(kind: crate::input::PointerKind, x: f32) -> crate::view::ItemPointer {
@@ -2763,25 +3130,15 @@ mod tests {
         view.insert_before(&app_a.surface().root, None);
 
         let draws = Rc::new(Cell::new(0));
-        let comp = Rc::new(ComponentItem {
-            surface: Rc::downgrade(app_c.surface()),
-            id: 42,
-            view: view.downgrade(),
-            component: RefCell::new(Some(Box::new(OnceVisual {
+        let comp = live_item(
+            app_c.surface(),
+            &view,
+            Box::new(OnceVisual {
                 cached: None,
                 return_none_once: true,
                 draws: draws.clone(),
-            }))),
-            window: Cell::new(None),
-            focus_watch: Cell::new(None),
-            parent: Cell::new(None),
-            placement: Placement::default(),
-            composes: Cell::new(true),
-            closed: Cell::new(false),
-            fallback_owners: RefCell::new(Vec::new()),
-            last_visual_origin: RefCell::new(None),
-            composed: RefCell::new(None),
-        });
+            }),
+        );
         view.state_mut().natives.push(crate::view::Native {
             item: comp.clone(),
             rect: nsh_core::geometry::Bounds {
@@ -3004,7 +3361,7 @@ mod tests {
                 assert_eq!(item.cursor(0.0, 0.0), None);
                 assert!(!item.focus(FocusDirection::Forward));
                 item.blur();
-                assert!(!item.compose_at_in(HWND::default(), None));
+                assert!(!item.compose_at_in(HWND::default(), None, &[]));
                 if self.close_on_placed.get() {
                     item.close();
                 }
@@ -3029,13 +3386,13 @@ mod tests {
         }))));
         *slot.borrow_mut() = Some(Rc::downgrade(&it));
 
-        assert!(!it.compose_at_in(HWND::default(), None));
+        assert!(!it.compose_at_in(HWND::default(), None, &[]));
         assert!(saw_unborrowed.get());
         assert!(it.component.borrow().is_some());
         assert!(!dropped.get());
 
         close_on_placed.set(true);
-        assert!(!it.compose_at_in(HWND::default(), None));
+        assert!(!it.compose_at_in(HWND::default(), None, &[]));
         assert!(it.component.borrow().is_none());
         assert!(dropped.get());
     }
@@ -3087,7 +3444,7 @@ mod tests {
                 assert_eq!(item.cursor(0.0, 0.0), None);
                 assert!(!item.focus(FocusDirection::Forward));
                 item.blur();
-                assert!(!item.compose_at_in(self.owner, None));
+                assert!(!item.compose_at_in(self.owner, None, &[]));
                 if self.close_on_placed.get() {
                     item.close();
                 }
@@ -3121,27 +3478,17 @@ mod tests {
         let close_on_placed = Rc::new(Cell::new(false));
         let saw_unborrowed = Rc::new(Cell::new(false));
         let dropped = Rc::new(Cell::new(false));
-        let comp = Rc::new(ComponentItem {
-            surface: Rc::downgrade(app.surface()),
-            id: 42,
-            view: view.downgrade(),
-            component: RefCell::new(Some(Box::new(ReentrantComposed {
+        let comp = live_item(
+            app.surface(),
+            &view,
+            Box::new(ReentrantComposed {
                 item: slot.clone(),
                 owner: hwnd,
                 close_on_placed: close_on_placed.clone(),
                 saw_unborrowed: saw_unborrowed.clone(),
                 dropped: dropped.clone(),
-            }))),
-            window: Cell::new(None),
-            focus_watch: Cell::new(None),
-            parent: Cell::new(None),
-            placement: Placement::default(),
-            composes: Cell::new(true),
-            closed: Cell::new(false),
-            fallback_owners: RefCell::new(Vec::new()),
-            last_visual_origin: RefCell::new(None),
-            composed: RefCell::new(None),
-        });
+            }),
+        );
         *slot.borrow_mut() = Some(Rc::downgrade(&comp));
 
         let at = crate::compose::Placement {
@@ -3158,13 +3505,13 @@ mod tests {
             alpha: 1.0,
         };
 
-        assert!(comp.compose_at_in(hwnd, Some(&at)));
+        assert!(comp.compose_at_in(hwnd, Some(&at), &[]));
         assert!(saw_unborrowed.get());
         assert!(comp.component.borrow().is_some());
         assert!(!dropped.get());
 
         close_on_placed.set(true);
-        assert!(!comp.compose_at_in(hwnd, Some(&at)));
+        assert!(!comp.compose_at_in(hwnd, Some(&at), &[]));
         assert!(comp.component.borrow().is_none());
         assert!(dropped.get());
 
@@ -3662,5 +4009,889 @@ mod tests {
             items: vec![MountItem::Delete { id: 2 }],
         });
         assert!(!surface.native.hosts.borrow().contains_key(&2));
+    }
+
+    /// A component whose window is an embedded `AppView`'s.
+    struct EmbeddedWindow(HWND);
+    impl NativeComponent for EmbeddedWindow {
+        fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+        fn window(&self) -> Option<HWND> {
+            Some(self.0)
+        }
+    }
+
+    #[nsh_core::prelude::component]
+    fn EmptyHost() -> impl nsh_core::prelude::IntoElement {
+        nsh_core::prelude::view()
+    }
+
+    /// The placement the embedded tests bind a panel at.
+    fn panel_placement() -> crate::compose::Placement {
+        crate::compose::Placement {
+            matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
+            size: (120, 80),
+            clip: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 300.0,
+                bottom: 200.0,
+            },
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        }
+    }
+
+    /// A host window with a `demo.panel`-style component (node 60 at
+    /// 20,20,120x80) returning a child `AppView`'s window, not yet
+    /// painted: `(host, child surface, item, child window)`.
+    type EmbeddedSetup = (
+        Rc<crate::app::AppView>,
+        Rc<Surface>,
+        Rc<ComponentItem>,
+        HWND,
+    );
+
+    fn embedded_setup(name: &'static str) -> Option<EmbeddedSetup> {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        if crate::gfx::get().is_err() {
+            return None;
+        }
+        let host = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child = crate::app::AppView::new(
+            Some(host.hwnd()),
+            crate::app::AppOptions {
+                size: (120, 80),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child_surface = child.surface().clone();
+        let hwnd = child.hwnd();
+        host.register_component(name, Rc::new(move |_| Box::new(EmbeddedWindow(hwnd))));
+        let host_surface = host.surface();
+        host_surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = host_surface.size();
+        host_surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        host_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 60,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 60,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 60,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id: 60,
+                    name: name.into(),
+                },
+            ],
+        });
+        let item = component_item(host_surface, 60).unwrap();
+        Some((host, child_surface, item, hwnd))
+    }
+
+    /// A component returning an embedded `AppView`'s window is composed in
+    /// the host window's tree: the child surface's tree hangs under the
+    /// host's panel portal, its window stays for input, and deleting the
+    /// component puts its tree back on its own window.
+    #[test]
+    fn an_embedded_app_view_stacks_in_its_hosts_composition() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{SendMessageW, WM_NCHITTEST},
+        };
+
+        let Some((host, child_surface, item, child_hwnd)) = embedded_setup("test/embedded") else {
+            return;
+        };
+        let host_surface = host.surface();
+        assert!(
+            child_surface.base.borrow().is_some(),
+            "an embedded window draws into composition from its first frame"
+        );
+        assert!(crate::window::embedded_surface(child_hwnd).is_some());
+        assert!(!child_surface.is_embedded());
+        assert!(item.embedded.borrow().is_some());
+        assert!(item.keeps_child_window());
+
+        // A sibling drawn after the panel covers the pointer there, not
+        // where the panel alone is.
+        host_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 61,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 61,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 61,
+                    frame: crate::geom::rect(90.0, 20.0, 60.0, 80.0),
+                },
+            ],
+        });
+        let panel_view = host_surface.view(60).expect("panel view");
+        assert!(crate::input::is_covered(
+            &host_surface.root,
+            &panel_view,
+            100.0,
+            40.0
+        ));
+        assert!(!crate::input::is_covered(
+            &host_surface.root,
+            &panel_view,
+            40.0,
+            40.0
+        ));
+
+        host_surface.paint();
+        assert!(item.composed.borrow().is_some());
+        assert!(item.portal.borrow().is_some());
+        assert!(child_surface.is_embedded());
+        assert!(
+            child_surface
+                .base
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.nested())
+        );
+
+        // The child window passes the pointer to the host where the
+        // sibling covers the panel, and keeps it where the panel alone is.
+        host_surface.paint();
+        let scale = host_surface.scale();
+        let hit_test = |x: i32, y: i32| {
+            let mut at = POINT {
+                x: (x as f32 * scale).round() as i32,
+                y: (y as f32 * scale).round() as i32,
+            };
+            // SAFETY: plain call on this test's own host window.
+            unsafe {
+                let _ = ClientToScreen(host.hwnd(), &mut at);
+                SendMessageW(
+                    child_hwnd,
+                    WM_NCHITTEST,
+                    None,
+                    Some(LPARAM(
+                        (((at.y as u16 as i32) << 16) | (at.x as u16 as i32)) as isize,
+                    )),
+                )
+                .0
+            }
+        };
+        assert_eq!(hit_test(100, 40), -1, "HTTRANSPARENT under the sibling");
+        assert_ne!(hit_test(40, 40), -1, "the panel keeps its own pointer");
+
+        host_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(!child_surface.is_embedded());
+        assert!(
+            child_surface
+                .base
+                .borrow()
+                .as_ref()
+                .is_none_or(|c| !c.nested())
+        );
+        assert!(
+            child_surface.composition().is_none(),
+            "no composition is restored after leaving (none was had)"
+        );
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// Moving the component's view to another window of the host surface
+    /// rebinds the embedded tree under a new portal there, and the old
+    /// window closing afterwards leaves the new binding alone.
+    #[test]
+    fn an_embedded_app_view_moves_with_its_view_to_another_window() {
+        let Some((host, child_surface, item, _child_hwnd)) = embedded_setup("test/embedded-move")
+        else {
+            return;
+        };
+        let host_surface = host.surface();
+        host_surface.paint();
+        let first_portal = item.portal.borrow().clone().expect("a portal");
+        assert!(
+            child_surface
+                .base
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.nested())
+        );
+
+        let owner_b = crate::app_window::tests::open_test_window(host_surface, 7, None);
+        crate::window::fit_content(owner_b, (300, 200));
+        let root_b = crate::app_window::root_view(host_surface, 7).expect("window B root");
+        let view = host_surface.view(60).expect("component view");
+        view.insert_before(&root_b, None);
+
+        let at = panel_placement();
+        assert!(item.compose_at_in(owner_b, Some(&at), &[]));
+        let (_, composition_b) =
+            crate::app_window::compose(host_surface, 7).expect("B composition");
+        assert!(child_surface.is_embedded());
+        assert!(child_surface.base.borrow().as_ref().is_some_and(|c| {
+            c.nested() && c.device().as_raw() == composition_b.device().as_raw()
+        }));
+        assert!(
+            item.portal
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.visual().as_raw() != first_portal.visual().as_raw())
+        );
+        // One host view per embedded surface: a second view's embed is
+        // refused, and the standing binding is untouched.
+        let rival = crate::compose::Portal::new(composition_b.clone()).unwrap();
+        assert!(matches!(
+            child_surface.embed_under(host_surface, 61, &composition_b, &rival),
+            Err(crate::surface::EmbedRefusal::HeldByOther)
+        ));
+        assert!(item.compose_at_in(owner_b, Some(&at), &[]));
+
+        window_closing(host_surface, host.hwnd());
+        assert!(item.compose_at_in(owner_b, Some(&at), &[]));
+        assert!(
+            child_surface
+                .base
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.nested())
+        );
+
+        crate::app_window::close_all(host_surface);
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// Deleting the last composed component releases the host surface's
+    /// composition (installed by `compose` for it): partial frames resume.
+    #[test]
+    fn deleting_the_component_releases_the_hosts_composition() {
+        use nsh_core::MountItem;
+
+        let Some((host, _child, _item, _hwnd)) = embedded_setup("test/embedded-release") else {
+            return;
+        };
+        let host_surface = host.surface();
+        host_surface.paint();
+        assert!(
+            host_surface.composition().is_some(),
+            "bound for the embedded component"
+        );
+        host_surface.apply(&nsh_core::MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(
+            host_surface.composition().is_none(),
+            "no hosted item remains"
+        );
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// A second host's view of the same child waits while the first holds
+    /// it; when the first lets go, the letting-go transplant wakes the
+    /// waiting host (damage posted) and its bind then nests the child
+    /// there.
+    #[test]
+    fn a_waiting_view_nests_when_the_holder_lets_go() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        let Some((host_a, child_surface, _item_a, child_hwnd)) =
+            embedded_setup("test/embedded-wake-a")
+        else {
+            return;
+        };
+        let surface_a = host_a.surface();
+        surface_a.paint();
+        assert!(child_surface.is_embedded(), "nested under the first host");
+
+        let host_b = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd_b = host_b.hwnd();
+        host_b.register_component(
+            "test/embedded-wake-b",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let surface_b = host_b.surface();
+        surface_b.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = surface_b.size();
+        surface_b.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        surface_b.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 61,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 61,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 61,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id: 61,
+                    name: "test/embedded-wake-b".into(),
+                },
+            ],
+        });
+        let item_b = component_item(surface_b, 61).unwrap();
+        surface_b.paint();
+        assert!(
+            item_b.portal.borrow().is_none(),
+            "held by the first host: not nested here yet"
+        );
+        assert!(
+            child_surface
+                .embedded_in()
+                .is_some_and(|(h, _)| h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface_a)))
+        );
+        assert!(surface_b.paint_until(|| !surface_b.has_damage()));
+
+        surface_a.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(!child_surface.is_embedded(), "let go");
+        assert!(
+            surface_b.has_damage(),
+            "the letting-go transplant woke the waiting host"
+        );
+        // Its bind nests it (driven at the seam, as in the move test:
+        // after the failed bind created and dropped a composition, the
+        // hidden window's frame target can sit in retry).
+        let at = panel_placement();
+        assert!(
+            item_b.compose_at_in(hwnd_b, Some(&at), &[]),
+            "binds after the holder let go"
+        );
+        assert!(
+            child_surface
+                .embedded_in()
+                .is_some_and(|(h, _)| h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface_b))),
+            "nested under the waiting host"
+        );
+        assert!(item_b.portal.borrow().is_some());
+
+        surface_b.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host_b.stop();
+        host_a.stop();
+        // SAFETY: destroying this test's own windows; the child window's
+        // parent is the second host's by now.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_a.hwnd());
+        }
+    }
+
+    /// A waiting second host takes over a panel holding a web view: on
+    /// the holder letting go it is woken, its bind nests the panel, and
+    /// the web portal is arranged in the nested tree (the remount path
+    /// through the waiting registration).
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_waiting_host_takes_over_a_panel_with_a_web_view() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let host_a = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child = crate::app::AppView::new(
+            Some(host_a.hwnd()),
+            crate::app::AppOptions {
+                size: (120, 80),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child_surface = child.surface().clone();
+        let child_hwnd = child.hwnd();
+        child_surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        crate::window::fit_content(child_hwnd, (120, 80));
+        let (w, h) = child_surface.size();
+        child_surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        child_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 70,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 70,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 70,
+                    frame: crate::geom::rect(0.0, 0.0, 120.0, 80.0),
+                },
+            ],
+        });
+        child_surface.paint();
+        assert!(child_surface.composition().is_some(), "the web view bound");
+
+        let mount = |id, name: &str| MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id,
+                    name: name.into(),
+                },
+            ],
+        };
+        let at = panel_placement();
+
+        host_a.register_component(
+            "test/waitweb-a",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let surface_a = host_a.surface();
+        surface_a.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = surface_a.size();
+        surface_a.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        surface_a.apply(&mount(60, "test/waitweb-a"));
+        assert!(
+            component_item(surface_a, 60)
+                .unwrap()
+                .compose_at_in(host_a.hwnd(), Some(&at), &[]),
+            "the first host binds"
+        );
+        assert!(child_surface.is_embedded());
+
+        let host_b = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd_b = host_b.hwnd();
+        host_b.register_component(
+            "test/waitweb-b",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let surface_b = host_b.surface();
+        surface_b.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = surface_b.size();
+        surface_b.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        surface_b.apply(&mount(61, "test/waitweb-b"));
+        let item_b = component_item(surface_b, 61).unwrap();
+        assert!(
+            !item_b.compose_at_in(hwnd_b, Some(&at), &[]),
+            "held by the first host"
+        );
+        assert!(surface_b.paint_until(|| !surface_b.has_damage()));
+
+        surface_a.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(!child_surface.is_embedded(), "let go");
+        assert!(
+            surface_b.has_damage(),
+            "the letting-go transplant woke the waiting host"
+        );
+        assert!(
+            item_b.compose_at_in(hwnd_b, Some(&at), &[]),
+            "the waiting host binds"
+        );
+        assert!(child_surface.is_embedded());
+        assert!(
+            child_surface.composition().is_some(),
+            "restored for the web view at takeover"
+        );
+        assert!(
+            child_surface.paint_until(|| {
+                let nested = child_surface.base.borrow().clone();
+                nested.expect("the nested tree").arranged_count() >= 1
+            }),
+            "the web portal is arranged in the nested tree"
+        );
+
+        surface_b.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host_b.stop();
+        host_a.stop();
+        child.stop();
+        // SAFETY: destroying this test's own windows; the child window's
+        // parent is the second host's by now.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_a.hwnd());
+        }
+    }
+
+    /// Same batch, create-first: a new view takes the same child in the
+    /// batch that deletes the old view. The old view's detach lets the
+    /// child go, and the new view's bind nests it (not stranded as a
+    /// plain child window until remounted).
+    #[test]
+    fn a_same_batch_takeover_nests_the_new_view() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        let Some((host, child_surface, _item, _hwnd)) = embedded_setup("test/embedded-same-batch")
+        else {
+            return;
+        };
+        let host_surface = host.surface();
+        host_surface.paint();
+        assert!(child_surface.is_embedded(), "nested under view 60");
+
+        host_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 61,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 61,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 61,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id: 61,
+                    name: "test/embedded-same-batch".into(),
+                },
+                MountItem::Delete { id: 60 },
+            ],
+        });
+        assert!(!child_surface.is_embedded(), "the old view let go");
+        let item_b = component_item(host_surface, 61).unwrap();
+        // Frames until the bind lands: the same-batch transplant churn
+        // can leave the hidden window's frame target retrying, and the
+        // retry timer fires only when messages are pumped.
+        assert!(
+            host_surface.paint_until(|| item_b.portal.borrow().is_some()),
+            "the new view bound"
+        );
+        assert!(
+            child_surface.embedded_in().is_some_and(
+                |(h, id)| id == 61 && h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host_surface))
+            ),
+            "nested under the new view"
+        );
+
+        host_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// A panel holding a web view, detached and remounted, keeps a
+    /// composition at the remount's embed: the web view counts as bound
+    /// and never re-asks for one, so without it its portal is never
+    /// arranged into the tree.
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_remounted_panel_keeps_its_composition_for_its_web_view() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let host = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child = crate::app::AppView::new(
+            Some(host.hwnd()),
+            crate::app::AppOptions {
+                size: (120, 80),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child_surface = child.surface().clone();
+        let child_hwnd = child.hwnd();
+        child_surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        crate::window::fit_content(child_hwnd, (120, 80));
+        let (w, h) = child_surface.size();
+        child_surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        child_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 70,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 70,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 70,
+                    frame: crate::geom::rect(0.0, 0.0, 120.0, 80.0),
+                },
+            ],
+        });
+        child_surface.paint();
+        assert!(
+            child_surface.composition().is_some(),
+            "the web view bound the panel's own composition"
+        );
+
+        host.register_component(
+            "test/remount-panel",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let host_surface = host.surface();
+        host_surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = host_surface.size();
+        host_surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        let mount = |id| MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id,
+                    name: "test/remount-panel".into(),
+                },
+            ],
+        };
+        // Driven at the bind seam: a hidden test window's frame can sit
+        // in target retry for several paints.
+        let at = panel_placement();
+        host_surface.apply(&mount(60));
+        assert!(
+            component_item(host_surface, 60)
+                .unwrap()
+                .compose_at_in(host.hwnd(), Some(&at), &[]),
+            "binds and nests"
+        );
+        assert!(child_surface.is_embedded());
+        host_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(!child_surface.is_embedded());
+        assert!(child_surface.composition().is_none(), "detach cleared it");
+
+        host_surface.apply(&mount(61));
+        assert!(
+            component_item(host_surface, 61)
+                .unwrap()
+                .compose_at_in(host.hwnd(), Some(&at), &[]),
+            "binds and nests again"
+        );
+        assert!(child_surface.is_embedded());
+        assert!(
+            child_surface.composition().is_some(),
+            "restored at the remount's embed: the web view never re-asks"
+        );
+        assert!(
+            child_surface.paint_until(|| {
+                let nested = child_surface.base.borrow().clone();
+                nested.expect("the nested tree").arranged_count() >= 1
+            }),
+            "the web portal is arranged in the nested tree"
+        );
+
+        // Closing the web view releases the composition on the
+        // remounted panel: it was restored for the web view, not pinned.
+        child_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 70 }],
+        });
+        assert!(
+            child_surface.paint_until(|| child_surface.composition().is_none()),
+            "released with the web view"
+        );
+
+        host_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host.stop();
+        child.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// While embedded, the panel window taking a new size (the host sizes
+    /// it to the placement's bounds, e.g. a rotation's AABB) does not
+    /// resize the surface: it lays out at its placement size.
+    #[test]
+    fn an_embedded_surface_ignores_its_windows_size() {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SetWindowPos};
+
+        let Some((host, child_surface, _item, child_hwnd)) = embedded_setup("test/embedded-size")
+        else {
+            return;
+        };
+        let host_surface = host.surface();
+        host_surface.paint();
+        assert!(child_surface.is_embedded());
+        let before = child_surface.pixel_size();
+        // SAFETY: resizing this test's own child window.
+        unsafe {
+            let _ = SetWindowPos(child_hwnd, None, 0, 0, 400, 300, SWP_NOMOVE);
+        }
+        crate::window::sync_size_now(&child_surface, child_hwnd);
+        assert_eq!(
+            child_surface.pixel_size(),
+            before,
+            "the placement size stands"
+        );
+        // A scale-only drift (same pixels) is likewise corrected at the
+        // bind seam, at the child's own DPI.
+        child_surface.resized(before, 2.0);
+        let item = component_item(host_surface, 60).unwrap();
+        assert!(item.compose_at_in(host.hwnd(), Some(&panel_placement()), &[]));
+        assert_eq!(
+            child_surface.scale(),
+            crate::window::dpi(child_hwnd) as f32 / 96.0,
+            "the child's own DPI scale is restored"
+        );
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// A plain Win32 parent's child is not composition-shown at creation:
+    /// it keeps the HWND swap chain and opaque background.
+    #[test]
+    fn a_plain_win32_parents_child_keeps_its_hwnd_swap_chain() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP, WS_VISIBLE,
+            },
+            core::w,
+        };
+
+        // SAFETY: this test's own top-level window.
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("plain parent"),
+                WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0),
+                0,
+                0,
+                300,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let child = crate::app::AppView::new(
+            Some(parent),
+            crate::app::AppOptions {
+                size: (120, 80),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(child.surface().base.borrow().is_none());
+        assert!(!child.surface().own_composition.get());
+        assert!(crate::window::embedded_surface(child.hwnd()).is_none());
+        child.surface().paint();
+        assert!(
+            child
+                .surface()
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|swap| !swap.premultiplied()),
+            "a plain child draws into its opaque HWND swap chain"
+        );
+        // SAFETY: destroying the parent destroys its child too.
+        let _ = unsafe { DestroyWindow(parent) };
     }
 }

@@ -1,4 +1,4 @@
-//! Markdown text read into a tree by `markdown-rs`, around two of its faults.
+//! Markdown text read into a tree by `markdown-rs`, around its faults.
 
 use markdown::{ParseOptions, mdast::Node};
 
@@ -7,17 +7,25 @@ use crate::{
     text_view::markdown::container::{fence_closes, fence_opens, strip_containers},
 };
 
-/// `text` parsed by `markdown-rs`, without two of its faults:
+/// `text` parsed by `markdown-rs`, without three of its faults:
 ///
 /// - A list item ends the fenced code, the math or the HTML left open in it.
 ///   `markdown-rs` 1.0.0 ends them one line late, and panics when that line
 ///   starts a list of another kind (`` - ```\n1. a ``, wooorm/markdown-rs#299).
 ///   So the text is read in parts, split before such lines ([`list_breaks`]).
 ///   A reference and its definition on two sides of a split do not meet.
+/// - After front matter that nothing closes (`---\n- a\n- b`) it reads lists
+///   and quotes as text, or panics on them (wooorm/markdown-rs#284). So the
+///   text is read without front matter unless a line closes it.
 /// - It panics on a few more inputs. They are an `Err`, as is MDX that cannot
 ///   be read, where panics unwind; on the web, where they do not, they still
 ///   end the app.
-pub(crate) fn to_mdast(text: &str, options: &ParseOptions) -> Result<Node, String> {
+pub(crate) fn to_mdast(text: &str, mut options: ParseOptions) -> Result<Node, String> {
+    if options.constructs.frontmatter {
+        let start = text.strip_prefix('\u{feff}').unwrap_or(text);
+        options.constructs.frontmatter = frontmatter(start) > 0;
+    }
+    let options = &options;
     let breaks = list_breaks(text, options);
     if breaks.is_empty() {
         return read(text, options);
@@ -297,6 +305,8 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                     bare = true;
                     apart = true;
                 } else if now.column - base < 4 {
+                    // No paragraph goes on after a rule or a heading's `---`.
+                    apart = now.is_thematic_break();
                     open = Open::new(now.rest, options).map(|block| (block, base));
                     html = open.is_none() && now.rest.starts_with('<');
                     certain = !html;
@@ -314,11 +324,12 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
     breaks
 }
 
-/// Where the front matter `text` starts with ends (0 without one).
+/// Where the front matter `text` starts with ends (0 without one, or with
+/// one that nothing closes).
 fn frontmatter(text: &str) -> usize {
     let mut at = 0;
     let mut fence = None;
-    for full in text.split_inclusive('\n') {
+    for full in text.split_inclusive(['\n', '\r']) {
         at += full.len();
         let line = full.trim_end_matches([' ', '\t', '\r', '\n']);
         match fence {
@@ -375,7 +386,7 @@ mod tests {
 
     /// The top-level blocks of `text`: each one's kind and source.
     fn blocks(text: &str) -> Vec<(&'static str, &str)> {
-        let root = to_mdast(text, &options()).unwrap();
+        let root = to_mdast(text, options()).unwrap();
         root.children()
             .unwrap()
             .iter()
@@ -479,6 +490,11 @@ mod tests {
             let text = format!("{before}- ```\n1. a");
             assert_eq!(list_breaks(&text, &options()), [text.len() - 4], "{text:?}");
         }
+        // No paragraph goes on after a rule or a heading's `---`.
+        for before in ["***\n", "Heading\n---\n"] {
+            let text = format!("{before}2. ```\n- a");
+            assert_eq!(list_breaks(&text, &options()), [text.len() - 3], "{text:?}");
+        }
     }
 
     /// Front matter and a byte-order mark are not Markdown.
@@ -493,9 +509,51 @@ mod tests {
         }
     }
 
+    /// The line that opens front matter nothing closes is a rule or text, and
+    /// what follows it is read as in any text (`markdown-rs` panics on it, or
+    /// reads its lists and quotes as text).
+    #[test]
+    fn front_matter_that_nothing_closes() {
+        let with = || {
+            let mut options = options();
+            options.constructs.frontmatter = true;
+            options
+        };
+        for text in [
+            "---\n   1. item\n> # Head",
+            "---\n\n-",
+            "---\n- a\n- b",
+            "---\na\n- b\n\n> c",
+            "--- \n- ```\n1. a",
+            "---\n2. ```\n- a",
+            "+++\n- a\n---",
+            "---\r\n- a\r\n> b",
+            "---\r- a\r> b",
+            "\u{feff}---\n- a\n> b",
+        ] {
+            let read = to_mdast(text, with());
+            assert!(read.is_ok(), "{text:?}: {read:?}");
+            assert_eq!(read, to_mdast(text, options()), "{text:?}");
+        }
+        // Closed, it is front matter, however its lines end.
+        for text in [
+            "---\na: b\n---\n- c",
+            "---\n---",
+            "---\t\r\na: b\r\n--- \r\n- c",
+            "---\ra: b\r---\r- c",
+            "\u{feff}---\na: b\n---\n- c",
+        ] {
+            let root = to_mdast(text, with()).unwrap();
+            assert!(
+                matches!(root.children().unwrap()[0], Node::Yaml(_)),
+                "{text:?}: {root:?}"
+            );
+        }
+    }
+
     /// What `markdown-rs` still panics on is an error.
     #[test]
     fn a_text_the_parser_fails_on_is_an_error() {
-        assert!(to_mdast("- | a |\n  | --- |\n- <", &options()).is_err());
+        assert!(to_mdast("- | a |\n  | --- |\n- <", options()).is_err());
     }
 }

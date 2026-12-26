@@ -56,6 +56,7 @@ struct Text {
     id: NodeId,
     text: Arc<AttributedText>,
     frame: Bounds<Points>,
+    hit_frame: Bounds<Points>,
     advance: f32,
     line: f32,
     /// Its lines: where each starts (UTF-16 units) and its characters'
@@ -109,6 +110,7 @@ impl Text {
             id,
             text,
             frame,
+            hit_frame: frame,
             advance,
             line: line.0,
             lines,
@@ -143,6 +145,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.0[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.0[i].hit_frame
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {
@@ -203,7 +209,8 @@ impl Headless {
             self.screen
                 .area_texts(area)
                 .into_iter()
-                .map(|(id, text, frame, marker)| Text {
+                .map(|(id, text, frame, hit_frame, marker)| Text {
+                    hit_frame,
                     marker,
                     continues: self.screen.continues_text(id),
                     shows: self.screen.document_line(id),

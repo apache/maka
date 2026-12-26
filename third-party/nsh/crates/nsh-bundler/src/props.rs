@@ -12,7 +12,7 @@ use oxc::{
     span::GetSpan,
 };
 
-use crate::hot::{expression_has_jsx, function_has_jsx, is_component_name};
+use crate::hot::{is_component_arrow, is_component_function, is_component_name};
 
 /// A component destructuring its props.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +80,7 @@ struct Finder<'s> {
 impl Finder<'_> {
     fn function_declaration(&mut self, f: &Function<'_>) {
         if let Some(id) = &f.id {
-            self.component(&id.name, &f.params, || function_has_jsx(f));
+            self.component(&id.name, &f.params, || is_component_function(f));
         }
     }
 
@@ -92,10 +92,10 @@ impl Finder<'_> {
             };
             match init {
                 Expression::ArrowFunctionExpression(f) => {
-                    self.component(&id.name, &f.params, || expression_has_jsx(init));
+                    self.component(&id.name, &f.params, || is_component_arrow(f));
                 }
                 Expression::FunctionExpression(f) => {
-                    self.component(&id.name, &f.params, || function_has_jsx(f));
+                    self.component(&id.name, &f.params, || is_component_function(f));
                 }
                 _ => {}
             }
@@ -210,6 +210,40 @@ const Plain = ({ a }: { a: number }) => a + 1;
             "Title takes its props apart (`{ text, size }`): each is read once, when Title runs, \
              and does not follow changes; take `props` and read `props.text` where it is used \
              (`split(props, [...])` to pass the rest on)"
+        );
+    }
+
+    #[test]
+    fn component_factories_are_not_checked_as_components() {
+        let source = r#"import { Text } from "nsh";
+function Speaker({ name }: { name: string }) {
+  return (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+}
+export const ArrowSpeaker = ({ name }: { name: string }) => (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+function LocalSpeaker({ name }: { name: string }) {
+  const Inner = (props: { line: string }) => <Text>{`${name}: ${props.line}`}</Text>;
+  return Inner;
+}
+function EachItems({ xs }: { xs: string[] }) {
+  return <Each of={xs}>{(x) => <Text>{x}</Text>}</Each>;
+}
+function MappedItems({ xs }: { xs: string[] }) {
+  return xs.map((x) => <Text>{x}</Text>);
+}
+"#;
+        let found = found(source);
+        let summary: Vec<(&str, Vec<&str>)> = found
+            .iter()
+            .map(|d| {
+                (
+                    d.component.as_str(),
+                    d.names.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [("EachItems", vec!["xs"]), ("MappedItems", vec!["xs"]),]
         );
     }
 }

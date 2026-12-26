@@ -271,7 +271,9 @@ pipe. An iOS app embedding `NativeShell.xcframework` logs the same lines under i
 console shows them while Xcode runs it, also with `OS_ACTIVITY_MODE=disable` in the scheme.
 
 Android apps log to logcat (`adb logcat -s nsh`), Windows apps to the debugger's output (`OutputDebugString`, which
-DebugView and Visual Studio show) and Linux apps to their standard error.
+DebugView and Visual Studio show) and Linux apps to their standard error. On Android a panic of Rust code is logged
+too, as an error starting with `panic:` with the thread, the place and the message, also when the app has a logger of
+its own.
 
 An app can collect these lines itself: a `log` logger its own crate installs in its `#[native_module]` entry
 (`log::set_logger`) takes the place of NSH's in the app, with the level it sets, and also gets the app's uncaught

@@ -6997,7 +6997,9 @@ export interface AgentExternalRuntime {
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
 }
-export interface AgentExternalAcpCandidatesRead {}
+export interface AgentExternalAcpCandidatesRead {
+  probe?: boolean;
+}
 export interface AgentExternalAcpCandidates {
   candidates: AgentExternalAcpCandidate[];
 }
@@ -7005,6 +7007,7 @@ export interface AgentExternalAcpCandidate {
   name: string;
   executable: string;
   args: string[];
+  configured: boolean;
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.

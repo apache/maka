@@ -12,6 +12,10 @@ for (const name of ["line", "area", "inside"]) {
     await app.wait(300);
     expect(app.value(`id:${name}`)).toBe("ax");
     expect(app.shows(`text:log: +${name} -${name}`)).toBe(true);
+    // Nor does a tap give the focus back. By a drag: a press by the id is refused, as the field is disabled.
+    await app.drag(`id:${name}`, { x: 2, y: 0 });
+    await app.wait(500);
+    expect(app.shows(`text:log: +${name} -${name}`)).toBe(true);
   });
 }
 
@@ -32,4 +36,13 @@ test("a disabled field takes no focus from autoFocus or focus()", async () => {
   await app.press("id:ask");
   await app.wait(500);
   expect(app.shows("text:/^log:$/")).toBe(true);
+});
+
+test("a field that only accessibilityState calls disabled takes the focus", async () => {
+  const app = await open("./DisabledFocus.tsx");
+  await app.press("id:ask-said");
+  await app.waitFor("text:log: +said");
+  await app.keyboard.press("b");
+  await app.wait(300);
+  expect(app.value("id:said")).toBe("b");
 });

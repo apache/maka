@@ -1026,7 +1026,7 @@ const rows = [
 | `labelPlacement` | `.label_placement(..)` | `"outside" \| "inside"` | `"outside"` | 标签的位置：在边的外侧、应用在 plot 周围留出的空间里，与图形互不遮挡；或在 plot 上沿边内侧排列，plot 保持完整的尺寸（在左边或右边时，每个标签位于自己网格线的上方）。 |
 | `ticks` | `.ticks(..)` | `number` | `linear` 比例尺上为 `10`（对齐的比例尺上为每一步），其他比例尺上为每一行 | 大约取多少个刻度：`linear` 比例尺上是定义域内的整齐数值，大约这么多个；`point` 或 `band` 比例尺上是从第一行到最后一行均匀分布的这么多行。 |
 | `tickValues` | `.tick_values(..)` | `number[]` | 无 | 刻度的数值，代替 `ticks`：比例尺上的值，`point` 或 `band` 比例尺上是行的序号（`[0, 3, 6]` 每三行标一次）。定义域内的每个值各有一个刻度。 |
-| `format` | `.format(..)` | `(value: number, index: number) => string` | 在有类别的 band 比例尺上是条带的类别，其余为数值本身，带上刻度间距所需的小数位，千位分组 | 每个刻度的文字：应用以刻度的数值（`point` 或 `band` 比例尺上是行的序号）和它在坐标轴刻度中的序号为参数的函数。 |
+| `format` | `.format(..)` | `(value: number, index: number) => string` | 在有类别的 band 比例尺上是条带的类别，其余为数值本身，按千位分组，保留刻度间距所需的小数位 | 应用提供的函数，参数为刻度值（在 `point` 或 `band` 比例尺上为行号）和刻度序号。在线性比例尺上指定 `tickValues` 时，若不同数值显示为相同标签，默认格式会尝试增加小数位，最多试到六位。若仍无法区分，或刻度间距本身需要更多小数位，则保留刻度间距所需的精度。 |
 | `labelClass`、`labelStyle` | `.label_class(..)`、`.label_style(..)` | `string`、`StyleProp<TextStyle>` | 无 | `label` 部件：每个刻度一段文字，字体、颜色和内边距由应用决定；朝向 plot 一侧的内边距就是它与边的距离（底部坐标轴用 `pt-2`）。 |
 | `tickClass`、`tickStyle` | `.tick_class(..)`、`.tick_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | `tick` 部件：每个刻度在边上一个视图，以刻度为中心，朝标签一侧延伸（底部坐标轴用 `h-1 w-px bg-border`）；设置样式后显示。 |
 | `lineClass`、`lineStyle` | `.line_class(..)`、`.line_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | `line` 部件：沿整条边、位于标签一侧的视图（底部坐标轴用 `h-px bg-border`）；设置样式后显示。 |

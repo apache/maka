@@ -5055,5 +5055,9 @@
   "Hold input to dictate": "按住输入框语音输入",
   "Press and hold in any text field to record, then release to insert.": "在任意输入框中按住不放开始录音，松开后自动转写并插入光标处。",
   "Release to insert · Esc to cancel": "松开插入 · Esc 取消",
-  "Used for permission checks and quick automatic decisions.": "用于权限校验与快速自动判断。"
+  "Used for permission checks and quick automatic decisions.": "用于权限校验与快速自动判断。",
+  "Configured": "已配置",
+  "Verify ACP support": "验证 ACP 支持",
+  "Verifying local ACP agents…": "正在验证本机 ACP Agent…",
+  "Verification starts each detected agent locally to complete the ACP handshake.": "验证会在本机启动每个检测到的 Agent，以完成 ACP 握手。"
 }

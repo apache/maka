@@ -507,6 +507,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => {
+            if crate::app_window::deferred(surface, ROOT_ID, hwnd, request) {
+                return;
+            }
             // SAFETY: a plain query on the surface's live window.
             let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
             match request {
