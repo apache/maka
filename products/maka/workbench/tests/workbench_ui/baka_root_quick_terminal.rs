@@ -87,8 +87,8 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     let mut app = quick_terminal_app("en", ColorScheme::Light);
 
     // 1. Baka Launchpad inside real ResourcePane: Quick terminal visible, workspace tools hidden.
-    app.wait_for("role:button[Quick terminal · Local only]")
-        .unwrap();
+    app.wait_for("role:button[Quick terminal]").unwrap();
+    assert!(!app.shows("Local only"));
     assert!(app.shows("Notes"));
     assert!(app.shows("Product Studio"));
     assert!(!app.shows("Files"));
@@ -99,10 +99,8 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     //    Quick terminal is reachable, launches real PersonalTerminals -> Terminal with humanOnly: true and no cwd,
     //    accepts real keyboard input over a validated control receipt, and hides model-visible PTYs on the same session.
     app.press("role:button[mode:root]").unwrap();
-    app.wait_for("role:button[Quick terminal · Local only]")
-        .unwrap();
-    app.press("role:button[Quick terminal · Local only]")
-        .unwrap();
+    app.wait_for("role:button[Quick terminal]").unwrap();
+    app.press("role:button[Quick terminal]").unwrap();
     app.wait_for("text:start:bot-session-1:human=true:cwd=none")
         .unwrap();
     app.wait_for("text:watch:bot-session-1:true").unwrap();
@@ -138,8 +136,7 @@ fn baka_and_root_resource_pane_open_interact_and_close_isolated_quick_terminal()
     app.press("role:button[action:toggleRootTerminal]").unwrap();
     assert!(app.shows("sections:launchpad"));
     app.press("role:button[toggle:localHost]").unwrap();
-    app.wait_for("role:button[Quick terminal · Local only]")
-        .unwrap();
+    app.wait_for("role:button[Quick terminal]").unwrap();
 
     // 6. Root scope without any Bot session: never borrows a regular session.
     app.press("role:button[mode:root-no-bot]").unwrap();
@@ -204,8 +201,8 @@ fn remote_host_collapses_open_terminal_and_stops_watching_when_session_resolves_
 fn baka_launchpad_quick_terminal_renders_localized_zh_cn_copy() {
     let mut app = quick_terminal_app("zh-CN", ColorScheme::Dark);
 
-    app.wait_for("role:button[快捷终端 · 仅本机用户可见]")
-        .unwrap();
+    app.wait_for("role:button[快捷终端]").unwrap();
+    assert!(!app.shows("仅本机用户可见"));
     assert!(app.shows("Notes"));
     assert!(!app.shows("Files"));
     assert!(!app.shows("Changes"));
