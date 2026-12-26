@@ -3353,18 +3353,18 @@ export function ChatScreen(
           if (child.activity === 'working') running.push(child);
         }
         working = running.length;
-        items.push({
-          id: 'family',
-          zoomSource: familySource,
-          title: tr('Subagents') + ' (' + formatCount(children.length) + ')',
-          detail:
-            [
+        if (waiting || working)
+          items.push({
+            id: 'family',
+            zoomSource: familySource,
+            title: tr('Subagents'),
+            detail: [
               waiting && tr('{count} waiting', { count: waiting }),
               working && tr('{count} running', { count: working }),
             ]
               .filter(Boolean)
-              .join(' · ') || children[0].title,
-        });
+              .join(' · '),
+          });
         for (const [index, child] of running.entries()) {
           items.push({
             id: `child:${child.id}`,

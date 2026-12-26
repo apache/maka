@@ -152,9 +152,7 @@ const projectPreviewLimit = 6;
 const categories = [
   { id: 'all', label: 'All' },
   { id: 'attention', label: 'Pending' },
-  { id: 'working', label: 'Running' },
   { id: 'unread', label: 'Unread' },
-  { id: 'agent', label: 'Chats' },
   { id: 'room', label: 'Rooms' },
 ] as const;
 type Category = (typeof categories)[number]['id'];
@@ -1385,12 +1383,12 @@ export function ChatListScreen(props: {
     const grouped = projects.grouped();
     const byProject = new Map<string, { group: LogicalProjectGroup; items: ScopedSession[] }>();
     const selected = category();
-    const counts = { attention: 0, working: 0, unread: 0 };
+    const counts = { attention: 0, unread: 0 };
     for (const item of filtered()) {
       const group = grouped || project ? projects.projectFor(item.session) : undefined;
       if (project && group?.key !== project.key) continue;
       const section = chatSection(item);
-      if (section === 'attention' || section === 'working') counts[section]++;
+      if (section === 'attention') counts.attention++;
       if (item.session.hasUnread) counts.unread++;
       if (
         selected !== 'all' &&
@@ -1545,7 +1543,9 @@ export function ChatListScreen(props: {
   };
   const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const listStatus = computed(() => hostListStatus(scopedHosts()));
-  const offlineMirroredHosts = computed(() => scopedHosts().filter(hasOfflineMirror));
+  const offlineMirroredHosts = computed(() =>
+    serverConfigured() ? scopedHosts().filter(hasOfflineMirror) : [],
+  );
   const openBot = async (rootId: string, hostName: string) => {
     selection.dismiss();
     if (props.onBaka) return props.onBaka(rootId);
@@ -1763,16 +1763,23 @@ export function ChatListScreen(props: {
       id: 'archive',
       label: showingArchivedSessions() ? tr('Show active chats') : tr('Show archived chats'),
     },
-    ...(serverConfigured()
-      ? [
-          {
-            id: 'mirror',
-            label: tr('Search across computers'),
-            icon: 'magnifyingglass',
-            disabled: joinedServer()?.sync === 'accessDenied',
-          },
-        ]
-      : []),
+    ...(platform.os === 'ios'
+      ? offlineMirroredHosts().map(({ rootId, hostName }) => ({
+          id: 'offline:' + rootId,
+          label: tr('Offline chats') + ' · ' + hostName,
+          icon: 'laptopcomputer',
+          disabled: joinedServer()?.sync === 'accessDenied',
+        }))
+      : serverConfigured()
+        ? [
+            {
+              id: 'mirror',
+              label: tr('Search across computers'),
+              icon: 'magnifyingglass',
+              disabled: joinedServer()?.sync === 'accessDenied',
+            },
+          ]
+        : []),
     { id: 'add-computer', label: tr('Add Computer…') },
     { id: 'join-room', label: tr('Join Room…'), icon: 'person.2.badge.plus' },
   ];
@@ -1780,7 +1787,10 @@ export function ChatListScreen(props: {
     if (id === 'select') beginSelection();
     else if (id === 'archive') setShowingArchivedSessions(!showingArchivedSessions());
     else if (id === 'mirror') props.onOpenMirror();
-    else if (id === 'add-computer') addComputer();
+    else if (id.startsWith('offline:')) {
+      const host = offlineMirroredHosts().find((host) => 'offline:' + host.rootId === id);
+      if (host && joinedServer()?.sync !== 'accessDenied') props.onOpenMirror(host.rootId);
+    } else if (id === 'add-computer') addComputer();
     else if (id === 'join-room') void openJoinRoom();
   };
   effect(() => {
@@ -2016,7 +2026,7 @@ export function ChatListScreen(props: {
               (props.onBaka
                 ? scopedBots().some((bot) => !!botReadTarget(bot))
                 : scopedBots().length > 0) &&
-              (category() === 'all' || category() === 'agent')
+              category() === 'all'
             }
           >
             <If
@@ -2148,6 +2158,7 @@ export function ChatListScreen(props: {
 
           <If
             when={
+              platform.os !== 'ios' &&
               !selection.editingLayout() &&
               serverConfigured() &&
               (sessionSearchQuery().trim() ||
@@ -2352,7 +2363,7 @@ export function ChatListScreen(props: {
               !refreshingEmptyList() &&
               !scopedSessionLoad().failed &&
               listStatus() === 'offline' &&
-              offlineMirroredHosts().length === 0
+              (platform.os === 'ios' || offlineMirroredHosts().length === 0)
             }
           >
             <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
