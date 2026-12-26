@@ -224,6 +224,12 @@ pub trait Desktop {
         None
     }
 
+    /// The app that `goal` asks to be opened, under the name that the goal and `open` know it by,
+    /// when it asks for nothing more. Such a goal is reached without a model.
+    fn only_opens(&mut self, _goal: &str) -> Option<String> {
+        None
+    }
+
     /// A sheet or dialog that is in front once the app has finished with the commands so far: an
     /// outline of it. A script that ends while one is up may not have done what it says.
     fn obstacle(&mut self) -> Option<String> {
@@ -310,6 +316,12 @@ pub trait Desktop {
     /// The app that the lines of the script act in now, as `open` names it, when the script can
     /// have meant no other: the one app that this desktop has shown or worked in for the goal.
     fn app(&mut self) -> Option<String> {
+        None
+    }
+
+    /// The app and the window that commands act in now, by the name that the person knows the app
+    /// by and the number that the system gives the window. For a host that shows them.
+    fn place(&mut self) -> Option<(String, Option<u32>)> {
         None
     }
 

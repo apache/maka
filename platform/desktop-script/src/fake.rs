@@ -27,6 +27,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::desktop::{Act, Desktop, Gate, Outcome, Reach};
+use crate::guard;
 use crate::model::{Message, Model, ModelError, Piece, Pieces};
 use crate::script::Command;
 
@@ -135,6 +136,10 @@ impl Desktop for FakeDesktop {
                 nearby: self.outline(),
             },
         }
+    }
+
+    fn only_opens(&mut self, goal: &str) -> Option<String> {
+        guard::only_opens(goal, &["Calculator", "计算器"]).then(|| "Calculator".into())
     }
 
     fn context(&mut self, _goal: &str) -> String {

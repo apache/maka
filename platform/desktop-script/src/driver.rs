@@ -396,9 +396,36 @@ impl<'a> Driver<'a> {
     }
 
     pub(crate) fn finish(mut self, model: &dyn Model) -> Report {
+        if self.opened_all() {
+            return self.report(None);
+        }
         model.warm();
         let gave_up = self.converse(model).err();
         self.report(gave_up)
+    }
+
+    /// Reaches a goal that only asks for an app to be opened, and returns whether it did. A model
+    /// that is asked goes on where the goal ends: it pressed the button of a window that asks to
+    /// log in, and then quit the app to start it anew.
+    pub(crate) fn opened_all(&mut self) -> bool {
+        if self.withheld.is_some() {
+            return false;
+        }
+        let Some(app) = self.desktop.only_opens(self.goal) else {
+            return false;
+        };
+        if self.line(&format!("open {app:?}"), 0, Instant::now()) != Step::Ran {
+            return false;
+        }
+        // The app may greet the person with a dialog. It is theirs, and holds no answer back.
+        let latin = self.goal.is_ascii();
+        let answer = if latin {
+            format!("say \"{app} is open.\"")
+        } else {
+            format!("say \"已打开{app}。\"")
+        };
+        self.runner.line(self.desktop, &answer, self.gate);
+        self.runner.answer().is_some()
     }
 
     pub(crate) fn converse(&mut self, model: &dyn Model) -> Result<(), GaveUp> {
@@ -1282,6 +1309,23 @@ mod tests {
                 ModelError::Reply("the connection closed before the reply was complete".into());
             Box::new(pieces.take(1).chain(std::iter::once(Err(broke))))
         }
+    }
+
+    #[test]
+    fn a_goal_that_only_opens_an_app_is_reached_without_the_model() {
+        let quits = ["open \"Calculator\"\nclick \"7\"\nsay \"Done\""];
+        let run = |goal: &str| {
+            let (model, mut desktop) = (ScriptedModel::new(&[&quits]), FakeDesktop::calculator());
+            let outcome = Driver::run(goal, &mut desktop, &model).outcome.unwrap();
+            (
+                outcome,
+                desktop.commands.len(),
+                model.requests.borrow().len(),
+            )
+        };
+        assert_eq!(run("Open Calculator"), ("Calculator is open.".into(), 1, 0));
+        assert_eq!(run("帮我打开计算器"), ("已打开Calculator。".into(), 1, 0));
+        assert_eq!(run("Open Calculator and press 7"), ("Done".into(), 2, 1));
     }
 
     #[test]

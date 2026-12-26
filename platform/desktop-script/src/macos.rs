@@ -3679,6 +3679,12 @@ impl MacDesktop {
         }
     }
 
+    fn quits(&self, title: &str) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| guard::quits(title, &[&target.app.name, &target.app.localized]))
+    }
+
     /// Stops a press that commits what the goal does not ask for. Only a control that says what it
     /// does in a few words is held to them: a row or a link that quotes a whole message is content.
     fn check_press(&self, snapshot: &Snapshot, index: usize) -> Result<(), Stop> {
@@ -3756,6 +3762,17 @@ impl MacDesktop {
         }
         if chooses || !button && says.chars().count() > 24 {
             return Ok(());
+        }
+        if button
+            && snapshot.page_of(index).is_none()
+            && self.quits(&says)
+            && guard::quit_unasked(&self.said().unwrap_or_default())
+        {
+            return Err(Stop::new(format!(
+                "{} {says:?}: {}",
+                role_word(node),
+                guard::QUIT
+            )));
         }
         // A password that the goal gives stays untyped, so the form is not as the person described
         // it, and sending it is theirs to do.
@@ -3919,6 +3936,9 @@ impl MacDesktop {
                 "the goal does not ask to save, so nothing was saved: the document is as your lines left it. Go on without saving, and do not say that it was saved",
             ));
         }
+        if guard::quits_by(name) && self.said().is_some_and(|said| guard::quit_unasked(&said)) {
+            return Err(Stop::new(guard::QUIT));
+        }
         if self
             .said()
             .is_some_and(|said| guard::clipboard_unasked(&said, name))
@@ -4037,6 +4057,16 @@ impl MacDesktop {
                         .and_then(|leaves| self.leaving_page(leaves));
                     if let Some(reason) = leaves.or_else(|| self.nothing_selected()) {
                         return Err(Stop::new(reason));
+                    }
+                    let ends = self.quits(&item.title)
+                        || item.shortcut().is_some_and(|(key, modifiers)| {
+                            key.eq_ignore_ascii_case("q") && modifiers & 8 == 0
+                        });
+                    if ends
+                        && !guard::lists_windows(path)
+                        && self.said().is_some_and(|said| guard::quit_unasked(&said))
+                    {
+                        return Err(Stop::new(guard::QUIT));
                     }
                     if let Some(reason) =
                         self.menu_refused(path, &item.title, menu::is_on(&item.element), to)
@@ -5519,11 +5549,30 @@ impl Desktop for MacDesktop {
             .then(|| target.app.name.clone())
     }
 
+    fn place(&mut self) -> Option<(String, Option<u32>)> {
+        let app = &self.target.as_ref()?.app;
+        let name = if app.localized.is_empty() {
+            &app.name
+        } else {
+            &app.localized
+        };
+        Some((
+            name.clone(),
+            self.front()
+                .ok()
+                .and_then(|(window, _)| input::window_number(&window?)),
+        ))
+    }
+
     fn name_of(&mut self, text: &str, goal: &str) -> Result<Selector, String> {
         self.catch_up();
         let snapshot = self.snapshot(false, COPY).map_err(|stop| stop.reason)?;
         let snapshot = snapshot.ok_or_else(|| format!("{} has no window", self.app_name()))?;
         bind::name_of(&snapshot.nodes, text, goal)
+    }
+
+    fn only_opens(&mut self, goal: &str) -> Option<String> {
+        apps::only_opened(goal)
     }
 
     fn prepare(&mut self, goal: &str, gate: &mut Gate) -> Option<String> {

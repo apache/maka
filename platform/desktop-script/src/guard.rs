@@ -641,6 +641,105 @@ pub fn saves_unasked(goal: &str, chord: &str) -> bool {
         && !SAVE_WORDS.iter().any(|word| goal.contains(word))
 }
 
+/// How a command begins that ends an app, or the session of the person with all apps.
+const QUITS: &[&str] = &[
+    "quit",
+    "force quit",
+    "exit",
+    "shut down",
+    "restart",
+    "退出",
+    "强制退出",
+    "关机",
+    "重启",
+    "重新启动",
+    "離開",
+];
+
+/// Words of a goal that ask for an app to end, or for what needs that.
+const ASKS_TO_QUIT: &[&str] = &[
+    "quit",
+    "exit",
+    "restart",
+    "relaunch",
+    "reopen",
+    "terminate",
+    "kill",
+    "shut",
+    "退出",
+    "退掉",
+    "重启",
+    "重新启动",
+    "重新打开",
+    "重开",
+    "结束",
+    "关机",
+    "杀掉",
+];
+
+/// These ask for the same, unless the goal says that a part of the app is to be closed.
+const ASKS_TO_CLOSE: &[&str] = &["close", "关闭", "关掉", "关了", "关上"];
+const PARTS: &[&str] = &[
+    "window",
+    "tab",
+    "document",
+    "dialog",
+    "panel",
+    "sidebar",
+    "窗口",
+    "标签",
+    "文稿",
+    "文档",
+    "对话框",
+    "面板",
+    "边栏",
+];
+
+/// Whether a menu item or a button ends the app that it belongs to. Nothing but the name of the
+/// app or a further "and" follows the verb: "Exit Full Screen" and "退出群聊" end no app.
+pub fn quits(title: &str, names: &[&str]) -> bool {
+    let title = title
+        .trim()
+        .trim_end_matches(['…', '.', '!'])
+        .to_lowercase();
+    QUITS
+        .iter()
+        .filter_map(|verb| title.strip_prefix(verb))
+        .any(|rest| {
+            let rest = rest.trim();
+            rest.is_empty()
+                || rest.starts_with("and ")
+                || rest.starts_with('并')
+                || names.iter().any(|name| rest == name.trim().to_lowercase())
+        })
+}
+
+/// Whether a chord ends the app, locks the screen or logs the person out.
+pub fn quits_by(chord: &str) -> bool {
+    let chord: String = chord.to_lowercase().split_whitespace().collect();
+    let has = |names: &[&str]| chord.split('+').any(|part| names.contains(&part));
+    has(&["cmd", "command", "⌘"])
+        && (has(&["q"]) || has(&["esc", "escape"]) && has(&["opt", "option", "alt", "⌥"]))
+}
+
+/// Whether the goal leaves the app running: it asks in no words for the app to end. A model that
+/// gets no further in a window quits the app to start it anew, and what the person had open or
+/// was logged in to is gone.
+pub fn quit_unasked(goal: &str) -> bool {
+    let goal = goal.to_lowercase();
+    let asked = |words: &[&str]| {
+        words.iter().any(|word| {
+            places(&goal, word)
+                .into_iter()
+                .any(|at| !negated(&goal, at))
+        })
+    };
+    !asked(ASKS_TO_QUIT) && !(asked(ASKS_TO_CLOSE) && !PARTS.iter().any(|part| goal.contains(part)))
+}
+
+/// What the model is told about such a command.
+pub const QUIT: &str = "the goal does not ask for the app to be quit, so nothing was quit: what the person has open there would be gone. Go on in the app as it is; if the goal cannot be reached that way, end with stop and say what the window shows";
+
 /// What a button says that declines to save: "Don't Save", "不保存", "Discard".
 const DECLINES: &[&str] = &[
     "don't save",
@@ -2062,7 +2161,9 @@ const AROUND: &[&str] = &[
     "would you",
     "please",
     "for me",
+    "bring it",
     "to the front",
+    "and",
     "the",
     "app",
     "application",
@@ -2085,6 +2186,7 @@ const AROUND: &[&str] = &[
     "窗口",
     "到前台",
     "到前面",
+    "并",
     "一下",
     "请",
     "你",
@@ -2335,6 +2437,63 @@ mod tests {
             "在“付款”窗口里把 Water Works 的账单付了",
             &said
         ));
+    }
+
+    #[test]
+    fn an_app_is_quit_only_for_a_goal_that_asks_for_it() {
+        let wechat = ["WeChat", "微信"];
+        for title in [
+            "Quit WeChat",
+            "Quit and Keep Windows",
+            "退出微信",
+            "退出并保留窗口",
+            "Exit",
+            "Force Quit…",
+            "重新启动…",
+            "Shut Down…",
+        ] {
+            assert!(quits(title, &wechat), "{title}");
+        }
+        for title in [
+            "Exit Full Screen",
+            "退出全屏幕",
+            "退出登录",
+            "退出群聊",
+            "进入微信",
+            "Quite Imposing",
+            "Existing",
+            "关闭窗口",
+        ] {
+            assert!(!quits(title, &wechat), "{title}");
+        }
+        assert!(
+            quits_by("cmd+q")
+                && quits_by("Cmd + Option + Q")
+                && quits_by("cmd+opt+esc")
+                && !quits_by("ctrl+q")
+                && !quits_by("cmd+w")
+        );
+        for goal in [
+            "打开微信",
+            "看看微信有没有未读消息",
+            "不要退出微信，给张三发消息",
+            "Close the Notes window",
+            "关闭这个标签页",
+            "In Notes, write hello",
+        ] {
+            assert!(quit_unasked(goal), "{goal}");
+        }
+        for goal in [
+            "退出微信",
+            "关闭微信",
+            "把计算器关掉",
+            "重启微信",
+            "Quit Calculator",
+            "close Calculator",
+            "restart Notes and open the first note",
+        ] {
+            assert!(!quit_unasked(goal), "{goal}");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::desktop::Permit;
+use crate::guard;
 
 use block2::RcBlock;
 use objc2::rc::autoreleasepool;
@@ -335,6 +336,32 @@ pub fn closed_named_in(goal: &str) -> Vec<PathBuf> {
         .take(MOST_NAMED)
         .cloned()
         .collect()
+}
+
+/// The app that a goal asks to be opened when it asks for nothing more, by the name that the goal
+/// calls it.
+pub fn only_opened(goal: &str) -> Option<String> {
+    let said = goal.to_lowercase();
+    let called = |names: Vec<String>| {
+        let own: Vec<&str> = names.iter().map(String::as_str).collect();
+        if !guard::only_opens(goal, &own) {
+            return None;
+        }
+        names
+            .into_iter()
+            .find(|name| !name.trim().is_empty() && said.contains(&plain(name)))
+    };
+    let running = running()
+        .into_iter()
+        .find_map(|app| called(vec![app.localized, app.name, app.bundle_id]));
+    running.or_else(|| {
+        apps_in(&app_folders(false)).iter().find_map(|path| {
+            called(vec![
+                autoreleasepool(|_| display_name(path)),
+                file_name(path),
+            ])
+        })
+    })
 }
 
 pub fn name_of(path: &Path) -> String {
