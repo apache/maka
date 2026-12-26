@@ -150,6 +150,31 @@ mod tests {
             Path::new(&policy)
         );
     }
+
+    #[test]
+    fn uppercase_ascii_fast_path_matches_win32_lcmapstringex() {
+        for byte in 0x00u8..=0x7Fu8 {
+            let input = (byte as char).to_string();
+            assert_eq!(
+                uppercase(&input).unwrap(),
+                uppercase_win32(&input).unwrap(),
+                "LCMapStringEx mismatch for ASCII 0x{byte:02X}"
+            );
+        }
+        for sample in [
+            r"C:\Repo\Sub\MiXeD-01.Pem",
+            r"C:\Repo\straße.pem",
+            r"C:\Repo\café.env",
+            r"C:\Repo\子目录\file.txt",
+            r"C:\Repo\𐐨.pem",
+        ] {
+            assert_eq!(
+                uppercase(sample).unwrap(),
+                uppercase_win32(sample).unwrap(),
+                "LCMapStringEx mismatch for {sample:?}"
+            );
+        }
+    }
 }
 
 pub(crate) fn validate(path: &Path) -> Result<(), Error> {
@@ -302,18 +327,16 @@ fn ordinal_compare(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> Ordering {
 /// Normalize separators for glob matching just as path components do for rules.
 /// Windows case mapping uses the OS filesystem table, not regex ASCII folding.
 pub(crate) fn glob_text(text: &str) -> Result<String, Error> {
-    let mut normalized = String::new();
-    if cfg!(windows)
-        && text.starts_with(['/', '\\'])
-        && text.chars().nth(1).is_some_and(std::path::is_separator)
-    {
+    let mut normalized = String::with_capacity(text.len());
+    let leading_sep = text.starts_with(std::path::is_separator);
+    if cfg!(windows) && leading_sep && text.chars().nth(1).is_some_and(std::path::is_separator) {
         normalized.push('/');
     }
     for part in text
         .split(std::path::is_separator)
         .filter(|part| !part.is_empty())
     {
-        if !normalized.is_empty() || text.starts_with(std::path::is_separator) {
+        if !normalized.is_empty() || leading_sep {
             normalized.push('/');
         }
         normalized.push_str(part);
@@ -323,7 +346,12 @@ pub(crate) fn glob_text(text: &str) -> Result<String, Error> {
     }
     #[cfg(windows)]
     {
-        uppercase(&normalized)
+        if normalized.is_ascii() {
+            normalized.make_ascii_uppercase();
+            Ok(normalized)
+        } else {
+            uppercase(&normalized)
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -339,6 +367,14 @@ pub(crate) fn glob_text(text: &str) -> Result<String, Error> {
 
 #[cfg(windows)]
 fn uppercase(text: &str) -> Result<String, Error> {
+    if text.is_ascii() {
+        return Ok(text.to_ascii_uppercase());
+    }
+    uppercase_win32(text)
+}
+
+#[cfg(windows)]
+fn uppercase_win32(text: &str) -> Result<String, Error> {
     use windows_sys::Win32::Globalization::{LCMAP_UPPERCASE, LCMapStringEx};
     let input: Vec<_> = text.encode_utf16().collect();
     let invariant = [0u16];
