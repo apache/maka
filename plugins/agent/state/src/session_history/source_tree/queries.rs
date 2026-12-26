@@ -315,6 +315,24 @@ impl Query for RequestAt {
         sql::request_preparation(c, &self.0, &self.1, self.2, self.3).map(|(request, _)| request)
     }
 }
+pub(super) struct AllContentsAvailableAt(
+    pub(super) HistoryNamespace,
+    pub(super) HistoryCut,
+    pub(super) RunId,
+    pub(super) Vec<ContentRef>,
+);
+impl Query for AllContentsAvailableAt {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let mut content = sql::RunContentAtCut::new(c, &self.0, &self.1, self.2)?;
+        for reference in &self.3 {
+            if !content.has_content(reference)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
 
 pub(super) struct LiveToolPositions(
     pub(super) HistoryNamespace,

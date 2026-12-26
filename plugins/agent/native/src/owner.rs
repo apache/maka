@@ -69,7 +69,7 @@ mod cleanup_driver;
 mod cleanup_source;
 mod driver;
 mod driver_cleanup;
-mod driver_model;
+pub(crate) mod driver_model;
 mod external_setup;
 mod files;
 mod fork;
@@ -102,7 +102,7 @@ pub(crate) mod sample;
 mod scheduler;
 mod session_groups;
 #[cfg(test)]
-pub(in crate::owner) mod settings_test_support;
+pub(crate) mod settings_test_support;
 pub(crate) mod settings_tools;
 pub(crate) mod setup;
 mod skills;

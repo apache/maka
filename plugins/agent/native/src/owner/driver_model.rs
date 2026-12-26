@@ -50,12 +50,12 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 pub(super) mod auxiliary;
 mod codex_switch;
 mod compacted;
-mod history_source;
+pub(crate) mod history_source;
 mod imported;
 mod materialize;
 mod original;
-mod recovered;
-mod replay;
+pub(crate) mod recovered;
+pub(crate) mod replay;
 mod replay_admission;
 mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
@@ -321,63 +321,63 @@ pub(super) struct PreparedContinuation {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenInput {
-    continuing: Option<AcceptedModel>,
-    accepted: AcceptedModel,
-    adapter: SourceRevision,
-    item_acceptance: bool,
-    route_identity: String,
-    operation: ModelOperation,
-    language: maka_agent_facts::language::Language,
-    prompt: ContentRef,
+pub(crate) struct FrozenInput {
+    pub(crate) continuing: Option<AcceptedModel>,
+    pub(crate) accepted: AcceptedModel,
+    pub(crate) adapter: SourceRevision,
+    pub(crate) item_acceptance: bool,
+    pub(crate) route_identity: String,
+    pub(crate) operation: ModelOperation,
+    pub(crate) language: maka_agent_facts::language::Language,
+    pub(crate) prompt: ContentRef,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prompt_chunks: Vec<ContentRef>,
+    pub(crate) prompt_chunks: Vec<ContentRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    prompt_media: Vec<ContentRef>,
-    layout: preparation::FrozenPromptLayout,
+    pub(crate) prompt_media: Vec<ContentRef>,
+    pub(crate) layout: preparation::FrozenPromptLayout,
     covered_prefix: Option<CoveredPrefix>,
-    normalization: Option<maka_model::ProviderKind>,
-    wire: FrozenWire,
-    notifications: Vec<FrozenNotification>,
-    recovered_cells: Vec<FrozenCellKnowledge>,
+    pub(crate) normalization: Option<maka_model::ProviderKind>,
+    pub(crate) wire: FrozenWire,
+    pub(crate) notifications: Vec<FrozenNotification>,
+    pub(crate) recovered_cells: Vec<FrozenCellKnowledge>,
     #[serde(skip)]
-    instructions: Option<String>,
+    pub(crate) instructions: Option<String>,
     #[serde(skip)]
-    system: Option<SystemPrompt>,
-    tool_choice: ToolChoiceMode,
+    pub(crate) system: Option<SystemPrompt>,
+    pub(crate) tool_choice: ToolChoiceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    instructions_text: Option<ContentRef>,
+    pub(crate) instructions_text: Option<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    system_text: Option<FrozenSystem>,
+    pub(crate) system_text: Option<FrozenSystem>,
 }
 
 /// Each Step repeats the same system text; storing it as content keeps one copy.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenSystem {
-    text: ContentRef,
-    policy_revision: u64,
+pub(crate) struct FrozenSystem {
+    pub(crate) text: ContentRef,
+    pub(crate) policy_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sources: Vec<SourceRevision>,
+    pub(crate) sources: Vec<SourceRevision>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenNotification {
-    cell: maka_agent_facts::cells::CellId,
-    id: FactId,
-    through: u64,
-    content: ContentRef,
-    dependencies: Vec<ContentRef>,
+pub(crate) struct FrozenNotification {
+    pub(crate) cell: maka_agent_facts::cells::CellId,
+    pub(crate) id: FactId,
+    pub(crate) through: u64,
+    pub(crate) content: ContentRef,
+    pub(crate) dependencies: Vec<ContentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    knowledge: Option<FrozenCellKnowledge>,
+    pub(crate) knowledge: Option<FrozenCellKnowledge>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenCellKnowledge {
-    cell: maka_agent_facts::cells::CellId,
-    through: u64,
-    children: std::collections::BTreeMap<uuid::Uuid, maka_agent_facts::cells::CellChild>,
+pub(crate) struct FrozenCellKnowledge {
+    pub(crate) cell: maka_agent_facts::cells::CellId,
+    pub(crate) through: u64,
+    pub(crate) children: std::collections::BTreeMap<uuid::Uuid, maka_agent_facts::cells::CellChild>,
 }
 impl FrozenCellKnowledge {
     fn capture(view: &RunView, cell: maka_agent_facts::cells::CellId) -> Result<Self, RunError> {
@@ -554,10 +554,10 @@ fn shared_text(text: &str, blobs: &mut Vec<ContentBlob>) -> Result<ContentRef, R
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FrozenWire {
-    format: maka_model::prompt::WireFormat,
-    codec: String,
-    identity: String,
+pub(crate) struct FrozenWire {
+    pub(crate) format: maka_model::prompt::WireFormat,
+    pub(crate) codec: String,
+    pub(crate) identity: String,
 }
 impl FrozenWire {
     fn capture(prompt: &maka_model::prompt::Prompt) -> Result<Self, RunError> {

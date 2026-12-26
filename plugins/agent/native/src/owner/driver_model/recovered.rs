@@ -26,7 +26,7 @@ use maka_agent_facts::model::ModelPart;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default)]
-pub(super) struct RecordedInputs {
+pub(crate) struct RecordedInputs {
     pub unfinished_provider_calls: BTreeSet<ToolKey>,
     pub cells: BTreeMap<CellId, FrozenCellKnowledge>,
     pub active_cells: BTreeMap<CellId, CellView>,
@@ -37,7 +37,7 @@ pub(super) struct RecordedInputs {
     pub seen_tool_calls: BTreeSet<ToolKey>,
 }
 
-pub(super) fn fold_recorded_fact(
+pub(crate) fn fold_recorded_fact(
     fact: &maka_agent_facts::durable::RecordedFact,
     original: &mut RecordedInputs,
     recovered: &mut BTreeMap<CellId, FrozenCellKnowledge>,

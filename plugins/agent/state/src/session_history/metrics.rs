@@ -242,6 +242,24 @@ impl HistoryDataSource {
             Self::Snapshot(snapshot) => snapshot.query_request_traces(query, stop).await,
         }
     }
+
+    pub async fn model_request_trace_by_attempt(
+        &self,
+        run: RunId,
+        attempt: ModelAttemptId,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Option<ModelRequestTrace>, StoreError> {
+        let query = ReadRequestTraceByAttempt(self.clone(), run, attempt);
+        match self {
+            Self::Live { history, .. } => match history.query_hot(query).await? {
+                IndexedRead::Ready(trace) => Ok(trace),
+                IndexedRead::NeedsRebuild(_) => Err(invalid(
+                    "live request trace lookup unexpectedly requested snapshot rebuild",
+                )),
+            },
+            Self::Snapshot(snapshot) => snapshot.query_request_trace_by_attempt(query, stop).await,
+        }
+    }
 }
 
 struct MainModelUsageAccumulator {
@@ -710,6 +728,211 @@ impl Query for ReadRequestTraces {
             requests: traces,
             run_terminated: end.terminated(),
         }))
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReadRequestTraceByAttempt(HistoryDataSource, RunId, ModelAttemptId);
+impl Query for ReadRequestTraceByAttempt {
+    type Output = IndexedRead<Option<ModelRequestTrace>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Self(source, run, target_attempt) = self;
+        let through = match &source {
+            HistoryDataSource::Live { history, cut } => {
+                sql::validate_cut(c, &history.namespace.owner, &history.namespace.session, cut)?;
+                cut.through_sequence
+            }
+            HistoryDataSource::Snapshot(snapshot) => match snapshot_bound(c, snapshot) {
+                Ok(bound) => bound,
+                Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                    return Ok(IndexedRead::NeedsRebuild(snapshots));
+                }
+                Err(IndexedReadError::Store(error)) => return Err(error),
+            },
+        };
+        let end = request_outcome::run_end(c, &source, run, through)?;
+        let trace = match &source {
+            HistoryDataSource::Live { history, cut } => {
+                let Some(namespace_id) = crate::namespace::find_owner_id(
+                    c,
+                    &history.namespace.owner,
+                    &history.namespace.session,
+                )?
+                else {
+                    return Ok(IndexedRead::Ready(None));
+                };
+                let mut statement = c.prepare_cached(
+                    "SELECT h.sequence,h.step,h.attempt,u.request,u.model_id,u.purpose
+                     FROM agent_session_history h INDEXED BY agent_session_history_run
+                     JOIN agent_usage_calls u ON u.request='model:'||h.run||':'||h.attempt
+                          AND u.source='fact' AND u.namespace_id=h.namespace_id
+                          AND u.run=h.run AND u.admission_sequence=h.sequence
+                     WHERE h.namespace_id=?1 AND h.run=?2 AND h.attempt=?3
+                       AND h.kind IN ('model_attempt_prepared','proactive_summary_prepared')
+                       AND h.kind NOT IN ('cell','external_task_observed','external_effect')
+                       AND h.sequence<=?4 ORDER BY h.sequence LIMIT 1",
+                )?;
+                let mut rows = statement.query(params![
+                    namespace_id,
+                    run.to_string(),
+                    target_attempt.to_string(),
+                    sql::bind_u64(cut.through_sequence)?,
+                ])?;
+                if let Some(row) = rows.next()? {
+                    let step = sql::identity(row.get(1)?)?;
+                    let attempt = sql::identity(row.get(2)?)?;
+                    let request: String = row.get(3)?;
+                    let (spec, _) =
+                        sql::request_preparation(c, &history.namespace, cut, run, step)?;
+                    let context = metadata(c, &source, run, &spec.provenance)?;
+                    let finished = live_closed(c, history, cut, run, step, attempt, &request)?
+                        .map(|closed| {
+                            let diagnostic = if closed.outcome == Outcome::Success {
+                                None
+                            } else {
+                                let item = sql::item(c, &history.namespace, cut, closed.sequence)?
+                                    .ok_or_else(|| invalid("request trace closure is absent"))?;
+                                trace_diagnostic(item.recorded, attempt)?
+                            };
+                            Ok::<_, StoreError>(ModelRequestTraceFinished {
+                                at: closed.at,
+                                outcome: closed.outcome,
+                                usage: closed.usage,
+                                model_time_ms: closed.model_time_ms,
+                                diagnostic,
+                            })
+                        })
+                        .transpose()?;
+                    let (finished, retry) =
+                        request_outcome::read(c, &source, run, step, attempt, finished, &end)?;
+                    Some(ModelRequestTrace {
+                        sequence: sql::read_u64(row, 0)?,
+                        step,
+                        attempt,
+                        model_id: row.get(4)?,
+                        purpose: serde_json::from_str(&row.get::<_, String>(5)?)?,
+                        started_at: live_time(c, history, cut, run, step, attempt)?,
+                        first_token_at: live_model_time(
+                            c,
+                            history,
+                            cut,
+                            run,
+                            step,
+                            attempt,
+                            "model_first_token_observed",
+                        )?,
+                        finished,
+                        retry,
+                        context,
+                    })
+                } else {
+                    None
+                }
+            }
+            HistoryDataSource::Snapshot(snapshot) => {
+                let bound = through;
+                let mut statement = c.prepare_cached(
+                    "SELECT entry_json FROM agent_history_snapshot_entries
+                     WHERE snapshot=? AND kind='fact' AND run=?
+                       AND fact_kind IN ('model_attempt_prepared','proactive_summary_prepared')
+                       AND json_extract(entry_json,'$.attempt')=?
+                       AND sequence<=? ORDER BY sequence LIMIT 1",
+                )?;
+                let mut rows = statement.query(params![
+                    snapshot.id().to_string(),
+                    run.to_string(),
+                    target_attempt.to_string(),
+                    sql::bind_u64(bound)?,
+                ])?;
+                if let Some(row) = rows.next()? {
+                    let original = copied_fact(c, snapshot, &row.get::<_, String>(0)?, bound)?;
+                    let step = original
+                        .step
+                        .ok_or_else(|| invalid("request trace missing Step"))?;
+                    let attempt = original
+                        .attempt
+                        .ok_or_else(|| invalid("request trace missing attempt"))?;
+                    let raw: String = c.query_row(
+                        "SELECT model_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_step
+                         WHERE snapshot=? AND kind='fact' AND run=? AND json_extract(entry_json,'$.step')=?
+                           AND fact_kind IN ('step_prepared','proactive_summary_prepared')
+                           AND sequence<=? ORDER BY sequence LIMIT 1",
+                        params![
+                            snapshot.id().to_string(),
+                            run.to_string(),
+                            step.to_string(),
+                            sql::bind_u64(original.sequence)?
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    let ModelMetadata::Prepared {
+                        accounting,
+                        provenance,
+                    } = serde_json::from_str(&raw)?
+                    else {
+                        return Err(invalid("request trace missing copied preparation"));
+                    };
+                    let context = metadata(c, &source, run, &provenance)?;
+                    let started_at =
+                        copied_closed(c, snapshot, bound, &original, "model_attempt_admitted")?
+                            .map(|(_, metadata)| match metadata {
+                                ModelMetadata::Admitted { at } => Ok(at),
+                                _ => Err(invalid("request trace invalid copied admission")),
+                            })
+                            .transpose()?;
+                    let first_token_at =
+                        copied_closed(c, snapshot, bound, &original, "model_first_token_observed")?
+                            .map(|(_, metadata)| match metadata {
+                                ModelMetadata::FirstToken { at } => Ok(at),
+                                _ => Err(invalid("request trace invalid copied first token")),
+                            })
+                            .transpose()?;
+                    let finished = copied_closed(c, snapshot, bound, &original, "model_closed")?
+                        .map(|(closed, evidence)| {
+                            let ModelMetadata::Closed {
+                                at,
+                                outcome,
+                                usage,
+                                model_time_ms,
+                                ..
+                            } = evidence
+                            else {
+                                return Err(invalid("request trace invalid copied closure"));
+                            };
+                            let diagnostic = if outcome == Outcome::Success {
+                                None
+                            } else {
+                                trace_diagnostic(metadata(c, &source, run, &closed.body)?, attempt)?
+                            };
+                            Ok(ModelRequestTraceFinished {
+                                at,
+                                outcome,
+                                usage,
+                                model_time_ms,
+                                diagnostic,
+                            })
+                        })
+                        .transpose()?;
+                    let (finished, retry) =
+                        request_outcome::read(c, &source, run, step, attempt, finished, &end)?;
+                    Some(ModelRequestTrace {
+                        sequence: original.sequence,
+                        step,
+                        attempt,
+                        model_id: accounting.model_id,
+                        purpose: accounting.purpose,
+                        started_at,
+                        first_token_at,
+                        finished,
+                        retry,
+                        context,
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        Ok(IndexedRead::Ready(trace))
     }
 }
 

@@ -24400,6 +24400,1009 @@ export const contracts: {
           },
           resources: {},
         },
+        historyRequestContext: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryRequestContextRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              through: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+              },
+              position: {
+                description: 'Any original row in the Run being inspected.',
+                $ref: '#/$defs/HistoryRowAddress',
+              },
+              attemptId: {
+                $ref: '#/$defs/ModelAttemptId',
+              },
+              section: {
+                $ref: '#/$defs/AgentHistoryRequestContextSection',
+              },
+              cursor: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'through', 'position', 'attemptId', 'section'],
+            $defs: {
+              HistoryRowAddress: {
+                description:
+                  'An original row within the actual read capability supplied by the caller.\nMarker paths are relative to that capability; none of these fields grants access.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'live',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'snapshot',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      sequence: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      fact: {
+                        $ref: '#/$defs/FactId',
+                      },
+                      itemIndex: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'sequence', 'fact', 'itemIndex'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'imported',
+                      },
+                      path: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/RunId',
+                        },
+                      },
+                      snapshot: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      messageOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                      partOrdinal: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path', 'snapshot', 'messageOrdinal', 'partOrdinal'],
+                  },
+                ],
+              },
+              FactId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              RunId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelAttemptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              AgentHistoryRequestContextSection: {
+                type: 'string',
+                enum: ['overview', 'messages', 'tools'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentHistoryRequestContext',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'overview',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  stepId: {
+                    $ref: '#/$defs/StepId',
+                  },
+                  attemptId: {
+                    $ref: '#/$defs/ModelAttemptId',
+                  },
+                  purpose: {
+                    $ref: '#/$defs/ModelPurpose',
+                  },
+                  parameters: {
+                    $ref: '#/$defs/AgentHistoryRequestContextParameters',
+                  },
+                  breakdown: {
+                    $ref: '#/$defs/PreparedContextBreakdown',
+                  },
+                  estimatedInputTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  contextWindow: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  inputLimit: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  declaredWindow: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  messageCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  systemEstimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  systemPrompt: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestSystemPrompt',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  compaction: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestCompactionInfo',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  usage: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelUsage',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  outcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/UsageOutcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                required: [
+                  'section',
+                  'fidelity',
+                  'stepId',
+                  'attemptId',
+                  'purpose',
+                  'parameters',
+                  'breakdown',
+                  'estimatedInputTokens',
+                  'messageCount',
+                  'toolCount',
+                  'systemEstimatedTokens',
+                ],
+              },
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'messages',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  totalCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  messages: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextMessage',
+                    },
+                  },
+                  nextCursor: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['section', 'fidelity', 'totalCount', 'messages'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  section: {
+                    type: 'string',
+                    const: 'tools',
+                  },
+                  fidelity: {
+                    $ref: '#/$defs/AgentHistoryRequestContextFidelity',
+                  },
+                  totalCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCatalogDigest: {
+                    type: 'string',
+                  },
+                  tools: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextTool',
+                    },
+                  },
+                  nextCursor: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['section', 'fidelity', 'totalCount', 'toolCatalogDigest', 'tools'],
+              },
+            ],
+            $defs: {
+              AgentHistoryRequestContextFidelity: {
+                type: 'string',
+                enum: ['exact', 'reconstructed'],
+              },
+              StepId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelAttemptId: {
+                type: 'string',
+                format: 'uuid',
+              },
+              ModelPurpose: {
+                type: 'string',
+                enum: ['main', 'summary'],
+              },
+              AgentHistoryRequestContextParameters: {
+                description:
+                  'Sanitized model request parameters for display only. Never exposes\nprovider credentials, HTTP headers, endpoint URLs, or raw body_overlay.',
+                type: 'object',
+                properties: {
+                  modelId: {
+                    type: 'string',
+                  },
+                  providerId: {
+                    type: ['string', 'null'],
+                  },
+                  connectionSlug: {
+                    type: 'string',
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ThinkingLevel',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  toolMode: {
+                    type: ['string', 'null'],
+                  },
+                  toolChoice: {
+                    type: ['string', 'null'],
+                  },
+                  maxOutputTokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  protocol: {
+                    type: 'string',
+                  },
+                  wireFormat: {
+                    type: ['string', 'null'],
+                  },
+                  operation: {
+                    type: ['string', 'null'],
+                  },
+                  requestCompression: {
+                    type: ['string', 'null'],
+                  },
+                },
+                required: ['modelId', 'connectionSlug', 'protocol'],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              PreparedContextBreakdown: {
+                description:
+                  'Host-prepared adapter input, not provider tokenization or HTTP wire bytes.',
+                type: 'object',
+                properties: {
+                  system: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  user: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  assistant: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  tool: {
+                    description:
+                      'Messages with the tool role; assistant-embedded results stay in assistant.',
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  toolSchemas: {
+                    $ref: '#/$defs/ContextBucket',
+                  },
+                  counts: {
+                    $ref: '#/$defs/ContextCounts',
+                  },
+                },
+                additionalProperties: false,
+                required: ['system', 'user', 'assistant', 'tool', 'toolSchemas', 'counts'],
+              },
+              ContextBucket: {
+                type: 'object',
+                properties: {
+                  contentBytes: {
+                    description:
+                      'UTF-8 text and compact JSON payload bytes counted by the Host heuristic.\nExcludes file encodings, message metadata, request-level provider options\nand synthetic framing overhead. Tool definitions are counted in full.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  estimatedTokens: {
+                    description:
+                      'Heuristic: separately rounded text/JSON bytes / 3, plus message/tool\nframing and 1024 per media part. Never provider-measured tokens.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['contentBytes', 'estimatedTokens'],
+              },
+              ContextCounts: {
+                type: 'object',
+                properties: {
+                  messages: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  media: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolCalls: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  toolResults: {
+                    description: 'Result parts across both tool and assistant roles.',
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  tools: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: ['messages', 'media', 'toolCalls', 'toolResults', 'tools'],
+              },
+              AgentHistoryRequestSystemPrompt: {
+                type: 'object',
+                properties: {
+                  rendered: {
+                    type: 'string',
+                  },
+                  blocks: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestSystemBlock',
+                    },
+                  },
+                  sources: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestSourceRevision',
+                    },
+                  },
+                },
+                required: ['rendered', 'blocks', 'sources'],
+              },
+              AgentHistoryRequestSystemBlock: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    $ref: '#/$defs/AgentHistoryRequestSystemBlockKind',
+                  },
+                  label: {
+                    type: 'string',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  estimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                required: ['kind', 'label', 'text', 'bytes', 'estimatedTokens'],
+              },
+              AgentHistoryRequestSystemBlockKind: {
+                type: 'string',
+                enum: [
+                  'base_instructions',
+                  'global_instructions',
+                  'workspace_instructions',
+                  'skills',
+                  'role',
+                  'session_instructions',
+                  'available_roles',
+                  'dynamic_context',
+                  'other',
+                ],
+              },
+              AgentHistoryRequestSourceRevision: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  packageId: {
+                    type: 'string',
+                  },
+                  entryId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'name', 'packageId', 'entryId', 'revision'],
+              },
+              AgentHistoryRequestCompactionInfo: {
+                type: 'object',
+                properties: {
+                  previousCheckpointId: {
+                    type: ['string', 'null'],
+                  },
+                  compactionRecoveryOf: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  summaryRepairOf: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ModelAttemptId',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  isCompactionRequest: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['isCompactionRequest'],
+              },
+              ModelUsage: {
+                type: 'object',
+                properties: {
+                  input_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  output_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_read_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_write_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reasoning_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+              },
+              UsageOutcome: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['success', 'error', 'aborted'],
+                  },
+                  {
+                    description: 'The admission ended without a recorded provider outcome.',
+                    type: 'string',
+                    const: 'unknown',
+                  },
+                ],
+              },
+              AgentHistoryRequestContextMessage: {
+                type: 'object',
+                properties: {
+                  index: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  role: {
+                    $ref: '#/$defs/AgentHistoryRequestContextRole',
+                  },
+                  isPinnedMemory: {
+                    type: 'boolean',
+                  },
+                  isNativeCheckpoint: {
+                    type: 'boolean',
+                  },
+                  parts: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/AgentHistoryRequestContextPart',
+                    },
+                  },
+                },
+                required: ['index', 'role', 'parts'],
+              },
+              AgentHistoryRequestContextRole: {
+                type: 'string',
+                enum: ['system', 'user', 'assistant', 'tool'],
+              },
+              AgentHistoryRequestContextPart: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    required: ['kind', 'text', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'reasoning',
+                      },
+                      text: {
+                        type: ['string', 'null'],
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      opaque: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/AgentHistoryRequestOpaqueMetadata',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    required: ['kind', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'opaque_compaction',
+                      },
+                      metadata: {
+                        $ref: '#/$defs/AgentHistoryRequestOpaqueMetadata',
+                      },
+                    },
+                    required: ['kind', 'metadata'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      media: {
+                        $ref: '#/$defs/AgentHistoryRequestMediaDescriptor',
+                      },
+                    },
+                    required: ['kind', 'media'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_call',
+                      },
+                      toolCallId: {
+                        type: 'string',
+                      },
+                      toolName: {
+                        type: 'string',
+                      },
+                      input: {
+                        type: 'string',
+                      },
+                      inputIsJson: {
+                        type: 'boolean',
+                      },
+                      inputTruncated: {
+                        type: 'boolean',
+                      },
+                      inputTotalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      providerExecuted: {
+                        type: ['boolean', 'null'],
+                      },
+                    },
+                    required: ['kind', 'toolCallId', 'toolName', 'input', 'inputTotalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'tool_result',
+                      },
+                      toolCallId: {
+                        type: 'string',
+                      },
+                      toolName: {
+                        type: 'string',
+                      },
+                      isError: {
+                        type: 'boolean',
+                      },
+                      isNotification: {
+                        type: 'boolean',
+                      },
+                      parts: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/AgentHistoryRequestContextToolOutputPart',
+                        },
+                      },
+                    },
+                    required: ['kind', 'toolCallId', 'toolName', 'parts'],
+                  },
+                ],
+              },
+              AgentHistoryRequestOpaqueMetadata: {
+                type: 'object',
+                properties: {
+                  opaqueType: {
+                    type: 'string',
+                  },
+                  origin: {
+                    type: ['string', 'null'],
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  replayable: {
+                    type: 'boolean',
+                  },
+                },
+                required: ['opaqueType', 'digest', 'bytes', 'replayable'],
+              },
+              AgentHistoryRequestMediaDescriptor: {
+                type: 'object',
+                properties: {
+                  mediaType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  width: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  height: {
+                    type: ['integer', 'null'],
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  handling: {
+                    type: 'string',
+                  },
+                  detail: {
+                    type: ['string', 'null'],
+                  },
+                  mediaRef: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentHistoryRequestMediaRef',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                required: ['mediaType', 'handling'],
+              },
+              AgentHistoryRequestMediaRef: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'content',
+                      },
+                      digest: {
+                        type: 'string',
+                      },
+                      bytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                    },
+                    required: ['kind', 'digest', 'bytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'attachment',
+                      },
+                      id: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['kind', 'id'],
+                  },
+                ],
+              },
+              AgentHistoryRequestContextToolOutputPart: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'text',
+                      },
+                      text: {
+                        type: 'string',
+                      },
+                      truncated: {
+                        type: 'boolean',
+                      },
+                      totalBytes: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                        maximum: 9007199254740991,
+                      },
+                      isJson: {
+                        type: 'boolean',
+                      },
+                    },
+                    required: ['kind', 'text', 'totalBytes'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'media',
+                      },
+                      media: {
+                        $ref: '#/$defs/AgentHistoryRequestMediaDescriptor',
+                      },
+                    },
+                    required: ['kind', 'media'],
+                  },
+                ],
+              },
+              AgentHistoryRequestContextTool: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  inputSchema: true,
+                  contractDigest: {
+                    type: ['string', 'null'],
+                  },
+                  estimatedTokens: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                required: ['name', 'description', 'inputSchema', 'estimatedTokens'],
+              },
+            },
+          },
+          resources: {},
+        },
         historyRequests: {
           mode: 'query',
           input: {

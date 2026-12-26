@@ -491,6 +491,22 @@ impl Snapshot {
     ) -> Result<super::metrics::ModelRequestTracePage, StoreError> {
         run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
     }
+    pub(super) async fn query_request_trace_by_attempt(
+        &self,
+        query: super::metrics::ReadRequestTraceByAttempt,
+        stop: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<super::metrics::ModelRequestTrace>, StoreError> {
+        run_with_snapshot_rebuild(stop, || self.data.query(query.clone())).await
+    }
+    pub async fn all_contents_available(
+        &self,
+        run: RunId,
+        references: Vec<ContentRef>,
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(read::AllContentsAvailable(self.clone(), run, references))
+            .await
+    }
     pub async fn view_at(&self, run: RunId) -> Result<crate::fold::RunView, StoreError> {
         self.data.query(read::View(self.clone(), run)).await
     }

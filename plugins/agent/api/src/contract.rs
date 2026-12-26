@@ -73,6 +73,8 @@ mod execution;
 pub use execution::*;
 mod compaction;
 pub use compaction::*;
+mod request_context;
+pub use request_context::*;
 mod system_prompt;
 pub use system_prompt::*;
 mod room_invites;
@@ -2892,6 +2894,10 @@ pub fn contract() -> Contract {
                 (
                     "historyRequests".into(),
                     method::<HistoryRequestsRead, HistoryRequests>(MethodMode::Query),
+                ),
+                (
+                    "historyRequestContext".into(),
+                    method::<HistoryRequestContextRead, HistoryRequestContext>(MethodMode::Query),
                 ),
                 (
                     "historyTranscript".into(),

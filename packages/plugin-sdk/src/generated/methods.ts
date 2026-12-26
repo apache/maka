@@ -999,6 +999,144 @@ export type AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceCons
 export type AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
 export type AgentHistoryImagesInput_HistoryRowAddress = Runtime.HistoryRowAddress;
+/**
+ * An original row within the actual read capability supplied by the caller.
+ * Marker paths are relative to that capability; none of these fields grants access.
+ */
+export type AgentHistoryRequestContextInput_HistoryRowAddress =
+  | {
+      kind: 'live';
+      sequence: number;
+      fact: AgentHistoryRequestContextInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'snapshot';
+      path: AgentHistoryRequestContextInput_RunId[];
+      snapshot: string;
+      sequence: number;
+      fact: AgentHistoryRequestContextInput_FactId;
+      itemIndex: number;
+    }
+  | {
+      kind: 'imported';
+      path: AgentHistoryRequestContextInput_RunId[];
+      snapshot: string;
+      messageOrdinal: number;
+      partOrdinal: number;
+    };
+export type AgentHistoryRequestContextInput_FactId = string;
+export type AgentHistoryRequestContextInput_RunId = string;
+export type AgentHistoryRequestContextInput_ModelAttemptId = string;
+export type AgentHistoryRequestContextInput_AgentHistoryRequestContextSection =
+  | 'overview'
+  | 'messages'
+  | 'tools';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity =
+  | 'exact'
+  | 'reconstructed';
+export type AgentHistoryRequestContextOutput_StepId = string;
+export type AgentHistoryRequestContextOutput_ModelAttemptId = string;
+export type AgentHistoryRequestContextOutput_ModelPurpose = 'main' | 'summary';
+export type AgentHistoryRequestContextOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlockKind =
+  | 'base_instructions'
+  | 'global_instructions'
+  | 'workspace_instructions'
+  | 'skills'
+  | 'role'
+  | 'session_instructions'
+  | 'available_roles'
+  | 'dynamic_context'
+  | 'other';
+export type AgentHistoryRequestContextOutput_UsageOutcome =
+  | ('success' | 'error' | 'aborted')
+  | 'unknown';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextRole =
+  | 'system'
+  | 'user'
+  | 'assistant'
+  | 'tool';
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextPart =
+  | {
+      kind: 'text';
+      text: string;
+      truncated?: boolean;
+      totalBytes: number;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'reasoning';
+      text?: string | null;
+      truncated?: boolean;
+      totalBytes: number;
+      opaque?: AgentHistoryRequestContextOutput_AgentHistoryRequestOpaqueMetadata | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'opaque_compaction';
+      metadata: AgentHistoryRequestContextOutput_AgentHistoryRequestOpaqueMetadata;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'media';
+      media: AgentHistoryRequestContextOutput_AgentHistoryRequestMediaDescriptor;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'tool_call';
+      toolCallId: string;
+      toolName: string;
+      input: string;
+      inputIsJson?: boolean;
+      inputTruncated?: boolean;
+      inputTotalBytes: number;
+      providerExecuted?: boolean | null;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'tool_result';
+      toolCallId: string;
+      toolName: string;
+      isError?: boolean;
+      isNotification?: boolean;
+      parts: AgentHistoryRequestContextOutput_AgentHistoryRequestContextToolOutputPart[];
+      [k: string]: unknown | undefined;
+    };
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestMediaRef =
+  | {
+      kind: 'content';
+      digest: string;
+      bytes: number;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'attachment';
+      id: string;
+      [k: string]: unknown | undefined;
+    };
+export type AgentHistoryRequestContextOutput_AgentHistoryRequestContextToolOutputPart =
+  | {
+      kind: 'text';
+      text: string;
+      truncated?: boolean;
+      totalBytes: number;
+      isJson?: boolean;
+      [k: string]: unknown | undefined;
+    }
+  | {
+      kind: 'media';
+      media: AgentHistoryRequestContextOutput_AgentHistoryRequestMediaDescriptor;
+      [k: string]: unknown | undefined;
+    };
 export type AgentHistoryRequestsInput_HistoryRowAddress = Runtime.HistoryRowAddress;
 export type AgentHistoryRequestsOutput_StepId = string;
 export type AgentHistoryRequestsOutput_ModelAttemptId = string;
@@ -5834,6 +5972,59 @@ export interface ServiceMethods {
       mode: 'query';
       input: Runtime.AgentHistoryPromptRead;
       output: Runtime.AgentHistoryPrompt | null;
+    };
+    historyRequestContext: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        /**
+         * Any original row in the Run being inspected.
+         */
+        position: AgentHistoryRequestContextInput_HistoryRowAddress;
+        attemptId: AgentHistoryRequestContextInput_ModelAttemptId;
+        section: AgentHistoryRequestContextInput_AgentHistoryRequestContextSection;
+        cursor?: string | null;
+      };
+      output:
+        | {
+            section: 'overview';
+            fidelity: AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity;
+            stepId: AgentHistoryRequestContextOutput_StepId;
+            attemptId: AgentHistoryRequestContextOutput_ModelAttemptId;
+            purpose: AgentHistoryRequestContextOutput_ModelPurpose;
+            parameters: AgentHistoryRequestContextOutput_AgentHistoryRequestContextParameters;
+            breakdown: AgentHistoryRequestContextOutput_PreparedContextBreakdown;
+            estimatedInputTokens: number;
+            contextWindow?: number | null;
+            inputLimit?: number | null;
+            declaredWindow?: number | null;
+            messageCount: number;
+            toolCount: number;
+            systemEstimatedTokens: number;
+            systemPrompt?: AgentHistoryRequestContextOutput_AgentHistoryRequestSystemPrompt | null;
+            compaction?: AgentHistoryRequestContextOutput_AgentHistoryRequestCompactionInfo | null;
+            usage?: AgentHistoryRequestContextOutput_ModelUsage | null;
+            outcome?: AgentHistoryRequestContextOutput_UsageOutcome | null;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            section: 'messages';
+            fidelity: AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity;
+            totalCount: number;
+            messages: AgentHistoryRequestContextOutput_AgentHistoryRequestContextMessage[];
+            nextCursor?: string | null;
+            [k: string]: unknown | undefined;
+          }
+        | {
+            section: 'tools';
+            fidelity: AgentHistoryRequestContextOutput_AgentHistoryRequestContextFidelity;
+            totalCount: number;
+            toolCatalogDigest: string;
+            tools: AgentHistoryRequestContextOutput_AgentHistoryRequestContextTool[];
+            nextCursor?: string | null;
+            [k: string]: unknown | undefined;
+          };
     };
     historyRequests: {
       mode: 'query';
@@ -10686,6 +10877,133 @@ export interface AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspac
   consistency: AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceConsistency;
   warning: AgentHistoryCheckpointLoadReceiptOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentHistoryCheckpointLoadReceiptOutput_AgentHistoryCheckpointObject;
+}
+/**
+ * Sanitized model request parameters for display only. Never exposes
+ * provider credentials, HTTP headers, endpoint URLs, or raw body_overlay.
+ */
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestContextParameters {
+  modelId: string;
+  providerId?: string | null;
+  connectionSlug: string;
+  serviceTier?: string | null;
+  thinkingLevel?: AgentHistoryRequestContextOutput_ThinkingLevel | null;
+  toolMode?: string | null;
+  toolChoice?: string | null;
+  maxOutputTokens?: number | null;
+  protocol: string;
+  wireFormat?: string | null;
+  operation?: string | null;
+  requestCompression?: string | null;
+  [k: string]: unknown | undefined;
+}
+/**
+ * Host-prepared adapter input, not provider tokenization or HTTP wire bytes.
+ */
+export interface AgentHistoryRequestContextOutput_PreparedContextBreakdown {
+  system: AgentHistoryRequestContextOutput_ContextBucket;
+  user: AgentHistoryRequestContextOutput_ContextBucket;
+  assistant: AgentHistoryRequestContextOutput_ContextBucket;
+  /**
+   * Messages with the tool role; assistant-embedded results stay in assistant.
+   */
+  tool: AgentHistoryRequestContextOutput_ContextBucket;
+  toolSchemas: AgentHistoryRequestContextOutput_ContextBucket;
+  counts: AgentHistoryRequestContextOutput_ContextCounts;
+}
+export interface AgentHistoryRequestContextOutput_ContextBucket {
+  /**
+   * UTF-8 text and compact JSON payload bytes counted by the Host heuristic.
+   * Excludes file encodings, message metadata, request-level provider options
+   * and synthetic framing overhead. Tool definitions are counted in full.
+   */
+  contentBytes: number;
+  /**
+   * Heuristic: separately rounded text/JSON bytes / 3, plus message/tool
+   * framing and 1024 per media part. Never provider-measured tokens.
+   */
+  estimatedTokens: number;
+}
+export interface AgentHistoryRequestContextOutput_ContextCounts {
+  messages: number;
+  media: number;
+  toolCalls: number;
+  /**
+   * Result parts across both tool and assistant roles.
+   */
+  toolResults: number;
+  tools: number;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestSystemPrompt {
+  rendered: string;
+  blocks: AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlock[];
+  sources: AgentHistoryRequestContextOutput_AgentHistoryRequestSourceRevision[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlock {
+  kind: AgentHistoryRequestContextOutput_AgentHistoryRequestSystemBlockKind;
+  label: string;
+  text: string;
+  bytes: number;
+  estimatedTokens: number;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestSourceRevision {
+  kind: string;
+  name: string;
+  packageId: string;
+  entryId: string;
+  revision: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestCompactionInfo {
+  previousCheckpointId?: string | null;
+  compactionRecoveryOf?: AgentHistoryRequestContextOutput_ModelAttemptId | null;
+  summaryRepairOf?: AgentHistoryRequestContextOutput_ModelAttemptId | null;
+  isCompactionRequest: boolean;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_ModelUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestContextMessage {
+  index: number;
+  role: AgentHistoryRequestContextOutput_AgentHistoryRequestContextRole;
+  isPinnedMemory?: boolean;
+  isNativeCheckpoint?: boolean;
+  parts: AgentHistoryRequestContextOutput_AgentHistoryRequestContextPart[];
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestOpaqueMetadata {
+  opaqueType: string;
+  origin?: string | null;
+  digest: string;
+  bytes: number;
+  replayable: boolean;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestMediaDescriptor {
+  mediaType: string;
+  bytes?: number | null;
+  width?: number | null;
+  height?: number | null;
+  handling: string;
+  detail?: string | null;
+  mediaRef?: AgentHistoryRequestContextOutput_AgentHistoryRequestMediaRef | null;
+  [k: string]: unknown | undefined;
+}
+export interface AgentHistoryRequestContextOutput_AgentHistoryRequestContextTool {
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  contractDigest?: string | null;
+  estimatedTokens: number;
+  [k: string]: unknown | undefined;
 }
 export interface AgentHistoryRequestsOutput_AgentHistoryRequest {
   order: AgentHistoryRequestsOutput_HistoryOrder;

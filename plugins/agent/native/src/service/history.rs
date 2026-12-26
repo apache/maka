@@ -38,9 +38,12 @@ pub(super) use navigation::{landmarks, search};
 mod data;
 mod imported;
 mod projection;
+mod request_context;
 mod session_source;
 mod source;
 mod stream;
+
+pub(super) use request_context::read as request_context;
 
 pub(crate) use media::{
     AttachmentReadMode, AttachmentReadOutcome, attachment_chunk, read_attachment_bytes,

@@ -549,6 +549,7 @@ pub fn prepare_request(
 
 mod snapshot;
 pub use crate::history::canonical_prompt::Layout as FrozenPromptLayout;
+pub use crate::history::canonical_prompt::inspect as prompt_inspect;
 pub use snapshot::{
     ContentSource, FrozenPrompt, SharedSnapshot, restore_prompt, restore_prompt_from,
     snapshot_prompt,

@@ -150,7 +150,7 @@ pub(super) fn projection_from_snapshot(
 }
 
 impl Owner {
-    pub(super) fn is_baka_memory_session(&self, session_id: &str) -> bool {
+    pub(crate) fn is_baka_memory_session(&self, session_id: &str) -> bool {
         self.settings.bot && self.bot.is(session_id)
     }
 
