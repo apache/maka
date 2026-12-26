@@ -243,6 +243,23 @@ impl Projects {
             .get(session)
             .is_some_and(|client| client.generation == generation)
     }
+    pub fn ready_client(&self, session: &str) -> Option<ClientGeneration> {
+        self.snapshots
+            .read()
+            .expect("MCP snapshots")
+            .clients
+            .get(session)
+            .filter(|client| matches!(client.state, State::Ready(_)))
+            .map(|client| client.generation)
+    }
+    pub fn client_closing(&self, session: &str) -> bool {
+        self.snapshots
+            .read()
+            .expect("MCP snapshots")
+            .clients
+            .get(session)
+            .is_some_and(|client| matches!(client.state, State::Closing(_)))
+    }
     pub fn has_any_client(&self, session: &str) -> bool {
         self.snapshots
             .read()

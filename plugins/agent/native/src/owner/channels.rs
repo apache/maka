@@ -7916,6 +7916,7 @@ mod tests {
                     session.clone(),
                     crate::owner::PreparingRun {
                         run: maka_agent_facts::durable::RunId::new(),
+                        client_mcp: None,
                         cancellation: CancellationToken::new(),
                         completion,
                     },
