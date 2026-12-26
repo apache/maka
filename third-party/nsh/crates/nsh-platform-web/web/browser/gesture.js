@@ -14,7 +14,7 @@ export function createGestures(invoke, values, reactive, dom, live, wake) {
   const update=(holder,event,reset=false)=>call(701,[holder.id,event,reset]);
   const node=id=>values.nodes.get(id)?.deref();
   const handler=(id,name)=>handlers.get(node(id))?.get(name);
-  const run=(id,name,...args)=>{const fn=handler(id,name);if(fn)return reactive.runWithOwner(owners.get(node(id)),()=>reactive.protect(()=>fn(...args)));};
+  const run=(id,name,...args)=>{const fn=handler(id,name);if(fn)return reactive.listen(owners.get(node(id)),()=>fn(...args));};
   const command=(id,name,value)=>call(314,[id,name,value]);
   const release=()=>{if(responder!==null){responder=null;command(1,"clearJsResponder");}};
   const takeOver=(id,event)=>{

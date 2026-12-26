@@ -24,7 +24,7 @@ import {
   buildShareScope,
   createShareDraft,
   editShareDraft,
-  extractUriDelivery,
+  runInviteWithProgress,
   isPlausibleModelShareUri,
   isShareDraftValid,
   normalizeModelShareUri,
@@ -80,30 +80,7 @@ const INITIAL_RECONNECT_MS = 1_000;
 const MAX_RECONNECT_MS = 15_000;
 const PREVIEW_DEBOUNCE_MS = 220;
 
-export async function runInviteWithProgress<
-  M extends 'createModelShareInvite' | 'reissueModelShareInvite',
->(
-  host: Host,
-  method: M,
-  input: Input<'settings', M>,
-): Promise<{ summary: ModelShareSummary; delivery: ModelShareUriDelivery | null }> {
-  const mutation = await host.beginSetting('settings', method, input, null);
-  let delivery: ModelShareUriDelivery | null = null;
-  for (;;) {
-    const event = await mutation.next();
-    if (!event) throw new ActionPending();
-    if (event.kind === 'not_dispatched') {
-      throw new Error(tr('The share request was cancelled before it started.'));
-    }
-    if (event.kind === 'progress') {
-      const parsed = extractUriDelivery(event.value);
-      if (parsed) delivery = parsed;
-      continue;
-    }
-    const summary = settingsValue(event.reply) as ModelShareSummary;
-    return { summary, delivery };
-  }
-}
+export { runInviteWithProgress } from './modelShareCore.ts';
 
 export function createModelShareSettings(
   host: Host,

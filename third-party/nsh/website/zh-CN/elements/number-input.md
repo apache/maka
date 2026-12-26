@@ -81,6 +81,8 @@ setter（`.value(..)`、`.input_style(..)`），每个事件一个监听方法�
 值是一个数字，或表示空输入框的 `null`。和 `nsh/base` 的所有控件一样，应用用 `value` 持有它，并把 `onChange` 报告的值设回去；也可以用 `defaultValue` 把值交给输入框自己保存，
 变化照样会报告。
 
+一开始传入 `null` 与不传 `value` 相同：在应用传入数字之前，输入框会从 `defaultValue` 起自行保存它的值；传入过数字之后，`null` 会清空输入框。
+
 输入框的文本和值在需要时分开保存，让用户可以自由输入：
 
 - 输入框读出的数字变化时，`onChange` 报告这个数字：文本读不出数字时（空、`-`、`.`）报告 `null`；在 `1` 后面输入成 `1.`，或在 `1.5` 后面输入成 `1.50`，不会报告。
@@ -115,7 +117,7 @@ const price = signal<number | null>(19.95);
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `value` | `.value(..)` | `number \| null` | 无 | 值（受控）：一个数字，或表示空输入框的 `null`。应用把 `onChange` 报告的值设回去。 |
+| `value` | `.value(..)` | `number \| null` | 无 | 值（受控）：一个数字，或在传入过数字后用于清空输入框的 `null`（一开始传入 `null` 与未设置 `value` 相同，保留 `defaultValue`）。应用把 `onChange` 报告的值设回去。 |
 | `defaultValue` | `.default_value(..)` | `number \| null` | 无 | 未设置 `value` 时的初始值；之后由输入框自己保存。 |
 | `min` | `.min(..)` | `number` | 无 | 最小值：步进止于它，离开输入框时低于它的输入值会被限制为它。 |
 | `max` | `.max(..)` | `number` | 无 | 最大值，与 `min` 相对；小于 `min` 时取 `min`。 |

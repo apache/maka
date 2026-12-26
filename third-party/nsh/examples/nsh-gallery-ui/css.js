@@ -18,7 +18,7 @@ export function galleryUiCss(theme, finishes) {
     for (const surface of surfaces) {
       for (const property of properties[surface]) {
         const value = finishes[mode][surface][property];
-        declarations.push(`${prefix}finish-${surface}-${kebab(property)}: ${value ? references(value) : 'initial'};`);
+        declarations.push(`${prefix}finish-${kebab(surface)}-${kebab(property)}: ${value ? references(value) : 'initial'};`);
       }
     }
     return `${selector} {\n  ${declarations.join('\n  ')}\n}`;

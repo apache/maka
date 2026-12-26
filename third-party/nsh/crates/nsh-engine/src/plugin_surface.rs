@@ -99,10 +99,10 @@ mod imp {
             if size > MAX_CACHE_BYTES {
                 return;
             }
-            if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
-                if let Some(old) = self.entries.remove(pos) {
-                    self.total_bytes = self.total_bytes.saturating_sub(old.bytecode.len());
-                }
+            if let Some(pos) = self.entries.iter().position(|e| e.key == key)
+                && let Some(old) = self.entries.remove(pos)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytecode.len());
             }
             while self.entries.len() >= MAX_CACHE_ENTRIES
                 || self.total_bytes.saturating_add(size) > MAX_CACHE_BYTES

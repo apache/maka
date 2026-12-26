@@ -110,7 +110,7 @@ shows until then.
 | `groupLabels` | `.group_labels(..)` | `EmojiGroupLabels` | `{}` | The groups' headings by group (`{ recent, smileysEmotion, ... }`): a group without one shows no header (unless `renderGroup` draws one). |
 | `annotations` | `.annotations(..)` | `EmojiAnnotation[]` | `[]` | The emoji's names and keywords in the app's language (`{ emoji, label, keywords }`). |
 | `emojiVersion` | `.emoji_version(..)` | `string` | none | The newest Emoji version shown (`"15.1"`). |
-| `searchable` | `.searchable(..)` | `boolean` | `true` | A search field above the grid. Without it the picker is one stop of the keyboard focus whose arrows move the highlight. |
+| `searchable` | `.searchable(..)` | `boolean` | `true` | A search field above the grid with autocorrection off. Without it the picker is one stop of the keyboard focus whose arrows move the highlight. |
 | `placeholder` | `.placeholder(..)` | `string` | none | The search field's placeholder. |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | The search field takes the keyboard focus once shown: on a desktop. On a phone the keyboard would cover the emoji. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call the grid ("Emoji"), and the search field while `searchAccessibilityLabel` is not set. |

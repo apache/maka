@@ -40,6 +40,7 @@ impl Parsed {
         let mut parser = Parser {
             source: &source,
             at: 0,
+            depth: 0,
             text: String::new(),
             placeholders: Vec::new(),
         };
@@ -87,9 +88,15 @@ impl Parsed {
     }
 }
 
+/// How deep placeholders nest in the defaults of others: reading one
+/// recurses. Deeper ones go in as they were written.
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     source: &'a str,
     at: usize,
+    /// How many defaults are being read.
+    depth: usize,
     text: String,
     placeholders: Vec<Placeholder>,
 }
@@ -133,8 +140,10 @@ impl Parser<'_> {
             self.at = after;
             let number = self.number();
             self.placeholder(number, self.text.len());
-        } else if next == b'{' {
+        } else if next == b'{' && self.depth < MAX_DEPTH {
+            self.depth += 1;
             self.braced();
+            self.depth -= 1;
         } else if next.is_ascii_alphabetic() || next == b'_' {
             self.at = after;
             self.variable();
@@ -317,6 +326,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// Defaults nested past the depth read stay as written, on the stack of
+    /// a small thread too.
+    #[test]
+    fn deeply_nested_placeholders_stay_as_written() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let nested = |n: usize| format!("{}x{}", "${1:".repeat(n), "}".repeat(n));
+                assert_eq!(text(&nested(MAX_DEPTH)), "x");
+                assert!(text(&nested(MAX_DEPTH + 1)).starts_with("${1:x"));
+                assert!(text(&"${1:".repeat(50_000)).starts_with("${1:"));
+                assert!(text(&"${VAR:".repeat(50_000)).starts_with("${VAR:"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

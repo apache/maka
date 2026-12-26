@@ -437,3 +437,63 @@ test('downloadFeishuMessageResource refreshes token when Feishu returns HTTP 400
   assert.equal(out.mimeType, 'image/png');
   assert.equal(Buffer.from(out.dataBase64, 'base64').toString('utf8'), 'PNG-OK');
 });
+
+test('addFeishuMessageReaction and deleteFeishuMessageReaction use OnIt and reaction_id', async () => {
+  const calls = [];
+  const http = {
+    async fetch(req) {
+      calls.push({
+        method: req.method,
+        url: req.url,
+        body: req.body ? JSON.parse(req.body) : null,
+      });
+      if (req.url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, tenant_access_token: 'tok-rx', expire: 7200 }),
+        };
+      }
+      if (req.method === 'POST' && req.url.endsWith('/open-apis/im/v1/messages/om_1/reactions')) {
+        return {
+          status: 200,
+          ok: true,
+          headers: {},
+          body: JSON.stringify({ code: 0, data: { reaction_id: 'rx_99' } }),
+        };
+      }
+      if (
+        req.method === 'DELETE' &&
+        req.url.endsWith('/open-apis/im/v1/messages/om_1/reactions/rx_99')
+      ) {
+        return { status: 200, ok: true, headers: {}, body: JSON.stringify({ code: 0, data: {} }) };
+      }
+      throw new Error(`unexpected ${req.method} ${req.url}`);
+    },
+  };
+  const tokenManager = new protocol.TenantTokenManager(
+    http,
+    'https://open.feishu.cn',
+    'cli_1',
+    'sec_1',
+  );
+  const rxId = await protocol.addFeishuMessageReaction(
+    http,
+    'https://open.feishu.cn',
+    tokenManager,
+    'om_1',
+  );
+  assert.equal(rxId, 'rx_99');
+  await protocol.deleteFeishuMessageReaction(
+    http,
+    'https://open.feishu.cn',
+    tokenManager,
+    'om_1',
+    'rx_99',
+  );
+
+  const postCall = calls.find((c) => c.url.endsWith('/reactions'));
+  assert.deepEqual(postCall.body, { reaction_type: { emoji_type: 'OnIt' } });
+  assert.ok(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/reactions/rx_99')));
+});

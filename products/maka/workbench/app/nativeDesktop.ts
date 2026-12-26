@@ -18,9 +18,11 @@
  */
 
 import { cleanup, computed, effect, host, platform, untracked } from 'nsh';
-import { Application, currentWindow, isAvailable, Tray, type MenuItem } from 'nsh/desktop';
+import { Application, currentWindow, isAvailable, Menu, Tray, type MenuItem } from 'nsh/desktop';
 import { appearance } from './appearance';
 import { appUpdater } from './appUpdater';
+import { canRestartDesktop, restartDesktop } from './chrome';
+import { buildDockMenuItems } from './desktopMenuCore';
 import { currentLocale, tr } from './locale';
 import {
   activateTrayMainWindow,
@@ -49,6 +51,8 @@ function traySystemLabel(id: TraySystemActionId): string {
         : `${tr('Customize tray menu')}…`;
     case 'check-updates':
       return tr('Check for updates…');
+    case 'restart':
+      return tr('Restart Maka');
     case 'quit':
       return tr('Quit Maka');
   }
@@ -154,6 +158,9 @@ export function nativeDesktop() {
             actions?.checkForUpdates();
           }
           return;
+        case 'restart':
+          restartDesktop();
+          return;
         case 'quit':
           host.post('desktop.quit');
           return;
@@ -163,6 +170,7 @@ export function nativeDesktop() {
     const menu: MenuItem[] = buildNativeTrayMenu(config.items, {
       os: platform.os,
       appReady: actions !== null,
+      canRestart: canRestartDesktop(),
       quickToolsEnabled,
       launcherShortcut,
       updateState,
@@ -205,4 +213,19 @@ export function nativeDesktop() {
       menu,
     });
   });
+
+  if (platform.os === 'macos') {
+    cleanup(() => Menu.setDockMenu(null));
+    effect(() => {
+      currentLocale();
+      Menu.setDockMenu(
+        buildDockMenuItems({
+          canRestart: canRestartDesktop(),
+          installing: updateMenuState() === 'installing',
+          restartLabel: tr('Restart Maka'),
+          onRestart: restartDesktop,
+        }),
+      );
+    });
+  }
 }

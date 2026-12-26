@@ -339,3 +339,171 @@ async fn responses_wire_empty_text_checks_preserve_plaintext_reasoning_and_repla
         .err(vec![rsn(j(b"ab"), opts)], "lacks opening quote")
         .await;
 }
+
+#[tokio::test]
+async fn responses_wire_replay_preserves_encrypted_content_in_standard_and_raw_text_messages() {
+    let j = |raw| text_src(raw, Src::Json(true)).0;
+    let wire = Wire::new(ProviderKind::OpenaiResponses);
+
+    let text_part = |raw: &'static [u8], opts: serde_json::Value| Part::Text {
+        text: j(raw),
+        provider_options: Some(JsonSource::new(SourceBytes::Inline(Bytes::from(
+            serde_json::to_vec(&opts).unwrap(),
+        )))),
+    };
+
+    // 1. Standard multi-block assistant message with encrypted_content does not disturb offset slicing.
+    let standard_item = json!({
+        "type": "message",
+        "id": "msg_std",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {"type": "output_text", "text": "Hello "},
+            {"type": "encrypted_content", "encrypted_content": "opaque-cipher-1"},
+            {"type": "output_text", "text": "world"}
+        ]
+    });
+    let standard_replay =
+        maka_provider_protocol::responses::replay::capture(&standard_item).unwrap();
+    let standard_rendered = wire
+        .render(vec![text_part(
+            br#""Hello world""#,
+            json!({"openai": {"responsesReplay": standard_replay}}),
+        )])
+        .await;
+    assert_eq!(standard_rendered, vec![standard_item]);
+
+    // 2. Mixed rawText (citation markers) + encrypted_content preserves raw_mode and emits opaque block verbatim.
+    let cited_item = json!({
+        "type": "message",
+        "id": "msg_cited",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {"type": "output_text", "text": "See \u{e200}cite\u{e202}turn0search0\u{e201}"},
+            {"type": "encrypted_content", "encrypted_content": "opaque-cipher-2"},
+            {"type": "output_text", "text": " done"}
+        ]
+    });
+    let cited_replay = maka_provider_protocol::responses::replay::capture(&cited_item).unwrap();
+    let cited_rendered = wire
+        .render(vec![text_part(
+            br#""See  done""#,
+            json!({"openai": {"responsesReplay": cited_replay}}),
+        )])
+        .await;
+    assert_eq!(cited_rendered, vec![cited_item]);
+
+    // 3. Fail-closed checks on malformed encrypted_content replay metadata.
+    let bad_nonzero_bytes = json!({
+        "openai": {
+            "responsesReplay": {
+                "version": 1,
+                "fields": {"type": "message", "role": "assistant"},
+                "textField": "content",
+                "parts": [
+                    {
+                        "bytes": 3,
+                        "key": "encrypted_content",
+                        "fields": {"type": "encrypted_content", "encrypted_content": "abc"}
+                    }
+                ]
+            }
+        }
+    });
+    wire.err(
+        vec![text_part(br#""abc""#, bad_nonzero_bytes)],
+        "invalid accepted Responses encrypted content length",
+    )
+    .await;
+
+    let bad_missing_field = json!({
+        "openai": {
+            "responsesReplay": {
+                "version": 1,
+                "fields": {"type": "message", "role": "assistant"},
+                "textField": "content",
+                "parts": [
+                    {
+                        "bytes": 0,
+                        "key": "encrypted_content",
+                        "fields": {"type": "encrypted_content"}
+                    }
+                ]
+            }
+        }
+    });
+    wire.err(
+        vec![text_part(br#""""#, bad_missing_field)],
+        "accepted Responses encrypted content missing",
+    )
+    .await;
+
+    let bad_non_string = json!({
+        "openai": {
+            "responsesReplay": {
+                "version": 1,
+                "fields": {"type": "message", "role": "assistant"},
+                "textField": "content",
+                "parts": [
+                    {
+                        "bytes": 0,
+                        "key": "encrypted_content",
+                        "fields": {"type": "encrypted_content", "encrypted_content": 123}
+                    }
+                ]
+            }
+        }
+    });
+    wire.err(vec![text_part(br#""""#, bad_non_string)], "string")
+        .await;
+
+    let bad_with_raw_text = json!({
+        "openai": {
+            "responsesReplay": {
+                "version": 1,
+                "fields": {"type": "message", "role": "assistant"},
+                "textField": "content",
+                "parts": [
+                    {
+                        "bytes": 0,
+                        "key": "encrypted_content",
+                        "fields": {"type": "encrypted_content", "encrypted_content": "abc"},
+                        "rawText": ""
+                    }
+                ]
+            }
+        }
+    });
+    wire.err(
+        vec![text_part(br#""""#, bad_with_raw_text)],
+        "invalid accepted Responses encrypted content metadata",
+    )
+    .await;
+
+    let bad_in_reasoning = Some(JsonSource::new(SourceBytes::Inline(Bytes::from(
+        serde_json::to_vec(&json!({
+            "openai": {
+                "responsesReplay": {
+                    "version": 1,
+                    "fields": {"type": "reasoning"},
+                    "textField": "summary",
+                    "parts": [
+                        {
+                            "bytes": 0,
+                            "key": "encrypted_content",
+                            "fields": {"type": "encrypted_content", "encrypted_content": "abc"}
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    ))));
+    wire.err(
+        vec![rsn(j(br#""""#), bad_in_reasoning)],
+        "invalid accepted Responses encrypted content metadata",
+    )
+    .await;
+}

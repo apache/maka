@@ -52,7 +52,7 @@ async fn focus_room(desktop: &Desktop) {
             || desktop.platform.text_input_target().is_some(),
             || {
                 if let [mention] = desktop.controls("Mention a session").as_slice() {
-                    desktop.press_at(point(mention.center().x, mention.top() - px(32.)));
+                    desktop.press_at(point(mention.center().x, mention.top() - px(18.)));
                 }
             },
         )
@@ -209,7 +209,7 @@ pub(super) async fn desktop_room_mention_keys_preserve_editor_focus() {
     desktop.target_after(Some(editor)).await;
     desktop.replace_text("Focus").await;
     desktop.control(candidates[0].0).await;
-    desktop.press_at(point(button.center().x, button.top() - px(32.)));
+    desktop.press_at(point(button.center().x, button.top() - px(18.)));
     desktop
         .until(
             "clicking back did not focus the room editor and close mention search",
@@ -296,13 +296,29 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     assert!(desktop.controls("Rooms").is_empty());
     desktop.press("More features").await;
     desktop.press("Rooms").await;
-    let create = desktop
-        .until("New room missing", || {
-            desktop.controls("New room").first().copied()
+    let before = desktop
+        .until("New room buttons missing", || {
+            let found = desktop.controls("New room");
+            (found.len() == 2).then_some(found)
         })
         .await;
+    let trigger = before
+        .iter()
+        .copied()
+        .min_by(|a, b| a.top().partial_cmp(&b.top()).unwrap())
+        .unwrap();
     let previous = desktop.platform.text_input_target();
-    desktop.press_at(create.center());
+    desktop.press_at(trigger.center());
+    let join = desktop.control("Join room").await;
+    let menu_item = desktop
+        .until("New room menu item missing", || {
+            desktop.controls("New room").into_iter().find(|bounds| {
+                (f32::from(bounds.left()) - f32::from(join.left())).abs() < 4.0
+                    && bounds.top() < join.top()
+            })
+        })
+        .await;
+    desktop.press_at(menu_item.center());
     desktop.target_after(previous).await;
     desktop.type_text("Release review").await;
     desktop.key("enter", false);

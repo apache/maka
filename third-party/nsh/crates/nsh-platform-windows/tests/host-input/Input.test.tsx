@@ -2,7 +2,7 @@
 // (`nsh test crates/nsh-platform-windows/tests/host-input/Input.test.tsx --target windows`).
 import { expect, open, test } from "nsh/test";
 
-const desktop = { width: 500, height: 400, platform: "windows" } as const;
+const desktop = { width: 500, height: 560, platform: "windows" } as const;
 
 test("a composition shows without changing the value, and Enter commits it without submitting", async () => {
   const app = await open("./App.tsx", desktop);
@@ -57,4 +57,34 @@ test("held keys go with the click", async () => {
   await app.waitFor("text:Pressed [control=false shift=true alt=false]");
   await app.press("id:row");
   await app.waitFor("text:Pressed [control=false shift=false alt=false]");
+});
+
+test("maxLength keeps an active composition whole and clips on commit", async () => {
+  const app = await open("./App.tsx", desktop);
+  await app.compose("id:limited", "nihao");
+  await app.waitFor("text:Limited Composing [nihao]");
+  expect(app.shows("text:Limited Value []")).toBe(true);
+  await app.compose("id:limited", "你好");
+  await app.waitFor("text:Limited Composing [你好]");
+  expect(app.shows("text:Limited Value []")).toBe(true);
+  await app.keyboard.press("enter");
+  await app.waitFor("text:Limited Composing []");
+  await app.waitFor("text:Limited Value [你好]");
+
+  await app.compose("id:limited", "mama");
+  await app.waitFor("text:Limited Composing [mama]");
+  expect(app.shows("text:Limited Value [你好]")).toBe(true);
+  await app.compose("id:limited", "妈妈");
+  await app.waitFor("text:Limited Composing [妈妈]");
+  expect(app.shows("text:Limited Value [你好]")).toBe(true);
+  await app.keyboard.press("enter");
+  await app.waitFor("text:Limited Composing []");
+  await app.waitFor("text:Limited Value [你好妈]");
+
+  await app.compose("id:limited-area", "nihao");
+  await app.waitFor("text:Limited Area Composing [nihao]");
+  expect(app.shows("text:Limited Area Value []")).toBe(true);
+  await app.keyboard.press("enter");
+  await app.waitFor("text:Limited Area Composing []");
+  await app.waitFor("text:Limited Area Value [nih]");
 });

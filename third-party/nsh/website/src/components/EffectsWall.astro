@@ -1,0 +1,64 @@
+---
+// The Effects wall: the page's head, then the tiles in a mosaic
+// (`lib/mosaic.ts`), laid out when the page is built.
+import Button from './ui/Button.astro';
+import EffectsPages from './EffectsPages.astro';
+import EffectTile from './EffectTile.astro';
+import { hasEffectsPlayer, RUNTIME, type Effect } from '../lib/effects';
+import { mosaic } from '../lib/mosaic';
+import { EFFECTS_URL, type Lang } from '../lib/site';
+
+export interface Props {
+  effects: Effect[];
+  lang?: Lang;
+}
+
+const { effects, lang = 'en' } = Astro.props;
+const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
+const tiles = mosaic(effects.length);
+---
+
+<EffectsPages />
+<div class="effects" lang="en" data-runtime={hasEffectsPlayer() ? JSON.stringify(RUNTIME) : undefined}>
+  <div class="effects__head page-head">
+    <h1>Effects</h1>
+    <p class="page-head__lead" lang={lang}>{lang === 'zh-CN' ? '卡片、玻璃与文字的动效，点开即可试用并查看源代码。' : 'Cards, glass and type in motion. Open one to try it and read its source.'}</p>
+    <div class="effects__actions">
+      <Button href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">Submit an effect</Button>
+    </div>
+  </div>
+  <div class="effects__columns">
+    <div class="effects__wall">
+      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 2} data-tile={tiles[i]} />)}
+    </div>
+  </div>
+</div>
+
+<style is:global>
+  .effects {
+    width: min(100% - 3rem, var(--layout-max-width));
+    margin-inline: auto;
+    padding-block: 3rem 5rem;
+  }
+  .effects__head { margin-bottom: 2.5rem; }
+  .effects__head p { margin: 1rem 0 0; }
+  .effects__actions { margin-top: 1.25rem; }
+
+  .effects__columns { container-type: inline-size; }
+  .effects__wall { display: grid; gap: 1.25rem; }
+  /* Every tile in the shape its picture has. */
+  .effects__wall > .effect-tile { --picture: 847 / 494; }
+  .effects__wall > [data-tile="tall"] { --picture: 413 / 494; }
+  /* The big tile gives the row its height and the tall one fills it, so
+     pictures and names end on the same lines. */
+  @container (min-width: 568px) {
+    .effects__wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .effects__wall > [data-tile="big"] { grid-column: span 2; }
+    .effects__wall > [data-tile="tall"] { --picture: auto; }
+    .effects__wall > [data-tile="full"] { --picture: 1280 / 494; grid-column: 1 / -1; }
+  }
+
+  @media (max-width: 640px) {
+    .effects { width: calc(100% - 2rem); }
+  }
+</style>

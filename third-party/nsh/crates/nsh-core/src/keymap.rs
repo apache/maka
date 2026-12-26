@@ -794,7 +794,9 @@ pub struct KeyBinding {
     /// The window it belongs to, as its root node (a dialog root for a
     /// window of the app's own): it fires only for keys pressed there.
     /// `None`: in any window. [`crate::ROOT_ID`] is the app root, which is
-    /// app-wide in window model v2 (it is not a user window).
+    /// app-wide in window model v2 (it is not a user window): its bindings
+    /// carry `None`, except the keys of its focus ([`Self::for_focus`]) on a
+    /// desktop, which carry its id and fire only in the main window.
     pub window: Option<crate::NodeId>,
     /// It is the keys of the view with the keyboard focus (a component's,
     /// bound while its part has the focus or its popup is open): Return
@@ -975,13 +977,15 @@ impl Keymap {
     /// key types on the layout in use, in their case (the DOM's `key` of a
     /// printable key, AppKit's `characters`, `WM_CHAR`, the GDK keyval's
     /// character), with `modifiers` held. The newest binding of typed
-    /// characters of `window` (or of no window) takes it while no text
-    /// input edits, when it is text: printable characters, not Space
-    /// alone (it presses the focused control, and its bindings are keys'),
-    /// typed without Command, and without Control or Alt unless AltGr typed
-    /// it ([`Modifiers::alt_graph`]) or `apple` (Option types characters
-    /// on Apple platforms). Keys an input method composes are never text
-    /// here: the platform does not ask while one composes.
+    /// characters of `window` (or of no window) takes it when it is text:
+    /// printable characters, not Space alone (it presses the focused
+    /// control, and its bindings are keys'), typed without Command, and
+    /// without Control or Alt unless AltGr typed it
+    /// ([`Modifiers::alt_graph`]) or `apple` (Option types characters on
+    /// Apple platforms). While a text input edits, only a binding that
+    /// fires in text ([`KeyBinding::in_text`]: [`When::Always`]) takes it,
+    /// as [`Self::find_with`] matches keys. Keys an input method composes
+    /// are never text here: the platform does not ask while one composes.
     #[doc(hidden)]
     pub fn find_typed(
         &self,
@@ -992,14 +996,14 @@ impl Keymap {
         repeat: bool,
         apple: bool,
     ) -> KeyMatch {
-        if self.typed.is_empty() || focus.editing || !is_typed_text(text, modifiers, apple) {
+        if self.typed.is_empty() || !is_typed_text(text, modifiers, apple) {
             return KeyMatch::None;
         }
         let found = self
             .typed
             .iter()
             .rev()
-            .find(|b| b.window.is_none_or(|w| w == window));
+            .find(|b| b.window.is_none_or(|w| w == window) && (b.in_text || !focus.editing));
         match found {
             None => KeyMatch::None,
             Some(b) if repeat && !b.repeat => KeyMatch::Held,
@@ -1134,6 +1138,31 @@ impl Keymap {
         focus: KeyFocus,
         repeat: bool,
     ) -> KeyMatch {
+        self.find_among(&self.bindings, window, keystroke, focus, repeat)
+    }
+
+    /// [`Self::find_with`] among the bindings older than binding `id`: what a
+    /// key it passes on does. Nothing for an unknown id.
+    pub(crate) fn find_below(
+        &self,
+        id: u32,
+        window: crate::NodeId,
+        keystroke: Keystroke,
+        focus: KeyFocus,
+        repeat: bool,
+    ) -> KeyMatch {
+        let end = self.bindings.iter().position(|b| b.id == id).unwrap_or(0);
+        self.find_among(&self.bindings[..end], window, keystroke, focus, repeat)
+    }
+
+    fn find_among(
+        &self,
+        bindings: &[KeyBinding],
+        window: crate::NodeId,
+        keystroke: Keystroke,
+        focus: KeyFocus,
+        repeat: bool,
+    ) -> KeyMatch {
         let KeyFocus {
             editing,
             control,
@@ -1143,7 +1172,7 @@ impl Keymap {
             && !editing
             && crate::input::presses_focused_control(keystroke.key, keystroke.modifiers);
         let mut found = None;
-        for binding in self.bindings.iter().rev() {
+        for binding in bindings.iter().rev() {
             if binding.keystroke != keystroke
                 || (editing && !binding.in_text)
                 || binding.window.is_some_and(|w| w != window)
@@ -1242,6 +1271,33 @@ mod tests {
         assert_eq!(
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
+        );
+    }
+
+    #[test]
+    fn typed_text_reaches_a_binding_that_fires_in_text_while_an_input_edits() {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        // The newest binding does not fire in text; an older one does.
+        let table = Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(1, any, When::Always, false),
+            KeyBinding::new(2, any, When::NotEditing, false),
+        ]);
+        let none = Modifiers::default();
+        let editing = KeyFocus {
+            editing: true,
+            ..KeyFocus::default()
+        };
+        assert_eq!(
+            table.find_typed(7, "s", none, editing, false, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_typed(7, "s", none, KeyFocus::default(), false, false),
+            KeyMatch::Fire(2)
+        );
+        assert_eq!(
+            table.find_typed(7, "s", none, editing, true, false),
+            KeyMatch::Held
         );
     }
 

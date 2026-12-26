@@ -357,6 +357,41 @@ mod tests {
     }
 
     #[test]
+    fn a_spanning_cell_takes_the_width_of_each_of_its_columns() {
+        let parse = |html: &str| {
+            let doc = DomParser::from_schema(&schema()).parse(html, &ParseOptions::default());
+            first_table(&doc)
+        };
+        let colwidth =
+            |t: &crate::rich_editor::model::Node, row: usize, cell: usize| -> serde_json::Value {
+                t.child(row).child(cell).attrs()["colwidth"].clone()
+            };
+        let t = parse(
+            r#"<table><colgroup><col width="100"><col width="200"><col width="300"></colgroup><tbody><tr><td colspan="2">a</td><td>b</td></tr><tr><td>c</td><td>d</td><td>e</td></tr></tbody></table>"#,
+        );
+        assert!(super::super::TableMap::compute(&t).problems.is_empty());
+        assert_eq!(colwidth(&t, 0, 0), json!([100, 200]));
+        assert_eq!(colwidth(&t, 0, 1), json!([300]));
+        assert_eq!(colwidth(&t, 1, 1), json!([200]));
+
+        // A column without a width, or past the last `<col>`, counts as 0.
+        let t = parse(
+            r#"<table><colgroup><col><col width="200"></colgroup><tbody><tr><td colspan="3">a</td><td>b</td></tr></tbody></table>"#,
+        );
+        assert_eq!(colwidth(&t, 0, 0), json!([0, 200, 0]));
+        assert_eq!(colwidth(&t, 0, 1), json!(null));
+
+        // Only a number is a width, however long what is written is.
+        let t = parse(&format!(
+            r#"<table><colgroup><col width=" 64.5 "><col width="{}"><col width="0"><col width="50%"><col width="{}7"></colgroup><tbody><tr><td>a</td><td>b</td><td>c</td><td>d</td><td>e</td></tr></tbody></table>"#,
+            "x".repeat(10_000),
+            "0".repeat(10_000),
+        ));
+        let widths: Vec<_> = (0..5).map(|i| colwidth(&t, 0, i)).collect();
+        assert_eq!(json!(widths), json!([[64.5], null, null, null, [7]]));
+    }
+
+    #[test]
     fn colwidth_colgroup_align_and_empty_cells_follow_tiptap() {
         let s = schema();
         let parser = DomParser::from_schema(&s);

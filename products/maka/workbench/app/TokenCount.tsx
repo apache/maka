@@ -37,7 +37,12 @@ export function TokenCount(props: {
       (props.prefix ?? '') + (exact() ? formatCount(props.value) : formatCompactCount(props.value));
     return props.format?.(count) ?? count;
   };
-  const textStyle = () => ({ ...bodyTextStyle, color: C.text, ...props.style });
+  const textStyle = () => ({
+    ...bodyTextStyle,
+    color: C.text,
+    fontVariant: ['tabular-nums'] as TextStyle['fontVariant'],
+    ...props.style,
+  });
   const name = () => (props.label ? `${props.label}: ${text()}` : text());
   const action = () => tr(exact() ? 'Show compact token count' : 'Show exact token count');
   return (

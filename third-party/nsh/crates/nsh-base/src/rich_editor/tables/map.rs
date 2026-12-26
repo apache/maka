@@ -131,6 +131,13 @@ impl TableMap {
     /// JSON), and allocating it could exhaust memory.
     pub const MAX_SLOTS: usize = 1 << 20;
 
+    /// Whether a grid of `width` × `height` slots can be mapped.
+    pub(crate) fn fits(width: usize, height: usize) -> bool {
+        width
+            .checked_mul(height)
+            .is_some_and(|slots| slots <= Self::MAX_SLOTS)
+    }
+
     /// The map of `table` (a node whose type's `tableRole` is `table`).
     ///
     /// Computes the map on every call so no table subtrees or schemas are
@@ -157,10 +164,7 @@ impl TableMap {
         COMPUTED.with(|n| n.set(n.get() + 1));
         let width = find_width(table);
         let height = table.child_count();
-        let Some(slots) = width
-            .checked_mul(height)
-            .filter(|slots| *slots <= Self::MAX_SLOTS)
-        else {
+        if !Self::fits(width, height) {
             return TableMap {
                 width: 0,
                 height: 0,
@@ -169,8 +173,8 @@ impl TableMap {
                 rects: Vec::new(),
                 col_widths: Vec::new(),
             };
-        };
-        let mut map = vec![0usize; slots];
+        }
+        let mut map = vec![0usize; width * height];
         // Which slots are filled: a cell at relative position 0 is
         // impossible (the first row starts there), but the map keeps 0
         // for an empty slot as prosemirror-tables does.
@@ -300,7 +304,8 @@ impl TableMap {
         let mut found = Vec::new();
         for i in 0..self.map.len() {
             let pos = self.map[i];
-            if !seen.insert(pos) {
+            // 0 is an empty slot: there is no cell to give a width.
+            if pos == 0 || !seen.insert(pos) {
                 continue;
             }
             let Some(node) = table.node_at(pos) else {
@@ -315,8 +320,11 @@ impl TableMap {
                     continue;
                 };
                 if current.as_ref().and_then(|c| c.get(j)) != Some(&width) {
+                    // A cell can have fewer widths than columns.
                     updated.get_or_insert_with(|| {
-                        current.clone().unwrap_or_else(|| vec![0.0; span])
+                        let mut widths = current.clone().unwrap_or_default();
+                        widths.resize(widths.len().max(span), 0.0);
+                        widths
                     })[j] = width;
                 }
             }
@@ -455,7 +463,7 @@ impl TableMap {
                 while index < row_end_index && self.map[index] < row_start {
                     index += 1;
                 }
-                return if index == row_end_index {
+                return if index >= row_end_index {
                     row_end - 1
                 } else {
                     self.map[index]
@@ -570,7 +578,7 @@ fn find_width(table: &Node) -> usize {
 // HTML's bounds for `colspan` and `rowspan`: a larger value counts as
 // the bound, as browsers read it. Documents can come from untrusted JSON,
 // where a span like 1e300 would otherwise size the grid.
-const MAX_COLSPAN: usize = 1000;
+pub(crate) const MAX_COLSPAN: usize = 1000;
 const MAX_ROWSPAN: usize = 65534;
 
 /// A cell's `colspan` (1 when missing or invalid, at most 1000 as in
@@ -682,6 +690,51 @@ mod tests {
         let config = EditorStateConfig::new(schema()).doc(doc(vec![wide]));
         let state = EditorState::create(config).unwrap();
         assert!(super::super::fix_tables(&state, None).is_none());
+    }
+
+    #[test]
+    fn a_cell_with_fewer_widths_than_columns_is_reported_whole() {
+        let mut attrs = Attrs::new();
+        attrs.insert("colspan".into(), Value::from(2));
+        attrs.insert("colwidth".into(), serde_json::json!([100]));
+        let short = schema()
+            .node(
+                "tableCell",
+                Some(attrs.clone()),
+                Fragment::from(vec![p("a")]),
+                vec![],
+            )
+            .unwrap();
+        attrs.insert("colspan".into(), Value::from(1));
+        attrs.insert("colwidth".into(), serde_json::json!([200]));
+        let second = schema()
+            .node(
+                "tableCell",
+                Some(attrs),
+                Fragment::from(vec![p("c")]),
+                vec![],
+            )
+            .unwrap();
+        // The last row misses a cell: its empty slot has no width to fix.
+        let t = table(vec![
+            tr(vec![short]),
+            tr(vec![td("b"), second]),
+            tr(vec![td("d")]),
+        ]);
+        let problems = TableMap::compute(&t).problems;
+        assert!(
+            problems.contains(&TableProblem::ColwidthMismatch {
+                pos: 1,
+                colwidth: vec![px(100.0), px(200.0)],
+            }),
+            "{problems:?}"
+        );
+        assert!(
+            !problems
+                .iter()
+                .any(|p| matches!(p, TableProblem::ColwidthMismatch { pos: 0, .. })),
+            "{problems:?}"
+        );
     }
 
     #[test]

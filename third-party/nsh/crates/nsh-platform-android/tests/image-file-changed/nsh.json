@@ -1,0 +1,5 @@
+{
+  "name": "Android changed image file test",
+  "id": "com.longbridge.nsh.android.imagefile.tests",
+  "capabilities": { "fs": { "read": ["${dataDir}"], "write": ["${dataDir}"] } }
+}

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use nsh_package::{
     App, Certificate, Contents, PublicKey, Revocations, SecretKey, TrustStore, build, certify,
-    revoke, verify_signature,
+    identity, revoke, verify_signature,
 };
 
 fn read_secret(path: &Path) -> anyhow::Result<SecretKey> {
@@ -272,13 +272,7 @@ fn write_package(
     let out = out.unwrap_or_else(|| default_out(id, build_number));
     write(&out, &bytes)?;
     if let Some(map) = &separate_map {
-        let path = map_path(&out);
-        write(&path, map.as_bytes())?;
-        crate::ui::done(format!(
-            "wrote the source map to {} ({})",
-            crate::ui::path(&path),
-            crate::ui::bytes(map.len())
-        ));
+        write_source_map(&map_path(&out), map)?;
     }
     println!(
         "{}: {}{} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
@@ -363,6 +357,17 @@ pub(crate) fn resign(
     Ok(())
 }
 
+/// Writes a bundle's source map to `path`, for [`symbolicate`].
+pub(crate) fn write_source_map(path: &Path, map: &str) -> anyhow::Result<()> {
+    write(path, map.as_bytes())?;
+    crate::ui::done(format!(
+        "wrote the source map to {} ({})",
+        crate::ui::path(path),
+        crate::ui::bytes(map.len())
+    ));
+    Ok(())
+}
+
 /// `<package>.map`: where `nsh publish --source-map file` writes the map.
 fn map_path(package: &Path) -> PathBuf {
     let mut name = package.as_os_str().to_owned();
@@ -410,11 +415,12 @@ pub(crate) fn verify(
         let header = verify_signature(&bytes)?;
         let app = header.app();
         println!(
-            "signature valid: {}{} {} (build {}), for runtime {} or newer; the certificate was not checked (pass --root)",
+            "signature valid: {}{} {} (build {}), sha256 {}, for runtime {} or newer; the certificate was not checked (pass --root)",
             app.id,
             header.extension().map(extension_text).unwrap_or_default(),
             app.version,
             app.build,
+            identity(&bytes)?,
             header.min_runtime()
         );
         return Ok(());

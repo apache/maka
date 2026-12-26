@@ -18,6 +18,9 @@ export const DISCORD_URL = 'https://discord.gg/TZ6pvjYaR';
 /** The App Stories catalog, where apps are submitted. */
 export const SHOWCASES_URL = 'https://github.com/longbridge/nsh-showcases';
 
+/** The Effects catalog, where effects are submitted. */
+export const EFFECTS_URL = 'https://github.com/longbridge/nsh-effects';
+
 export const GPUI_KIT_URL = 'https://gpui-kit.com';
 
 /**

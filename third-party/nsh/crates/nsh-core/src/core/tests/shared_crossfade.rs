@@ -1213,3 +1213,131 @@ fn an_old_view_goes_under_the_new_view_of_one_that_started_inside_it() {
         batch.items
     );
 }
+
+/// The native views of `tree` in the order they draw, from the root: each
+/// view before what is in it, siblings lowest first.
+fn drawn(tree: &rustc_hash::FxHashMap<NodeId, Vec<NodeId>>) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut pending = vec![1];
+    while let Some(v) = pending.pop() {
+        out.push(v);
+        pending.extend(tree.get(&v).into_iter().flatten().rev());
+    }
+    out
+}
+
+/// Card a (10) and card b (11) cross between the panes, the left one a
+/// `left`: a ends 40×40 in the right one, b `b_width`×`b_height` in the
+/// left one, a's old view held by a view of its own there (12) when
+/// `wrapped`. The batch that moves them, and the native views in the order
+/// they draw once it plays.
+fn two_cards_crossing(
+    left: Tag,
+    wrapped: bool,
+    b_width: f32,
+    b_height: f32,
+) -> (MountBatch, Vec<NodeId>) {
+    let mut c = core();
+    let mut tree = rustc_hash::FxHashMap::default();
+    let mut setup = Vec::new();
+    let a_in = if wrapped {
+        setup.extend(wrapper(12, 3));
+        12
+    } else {
+        3
+    };
+    setup.extend(keyed_card(10, a_in, "a", 60.0, 40.0, &[]));
+    setup.extend(keyed_card(11, 4, "b", 60.0, 40.0, &[]));
+    play(&mut tree, &pane_scene(&mut c, left, Tag::View, setup));
+    let mut ops = Vec::new();
+    for (parent, id) in [(a_in, 10), (4, 11)] {
+        ops.extend([Op::Remove { parent, child: id }, Op::Release { id }]);
+    }
+    ops.extend(keyed_card(20, 4, "a", 40.0, 40.0, &[]));
+    ops.extend(keyed_card(21, 3, "b", b_width, b_height, &[]));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play(&mut tree, &batch);
+    (batch, drawn(&tree))
+}
+
+/// The larger pair (b) goes over the smaller one at both ends: the old
+/// view of a, kept in the pane it was in (b's move lifts that pane above
+/// a's), goes under b's new view there, whether or not a view of its own
+/// holds it in the pane.
+#[test]
+fn an_old_view_kept_where_it_was_goes_under_a_larger_move_s_new_view() {
+    for wrapped in [false, true] {
+        let (batch, drawn) = two_cards_crossing(Tag::View, wrapped, 140.0, 100.0);
+        assert!(fades_in(&batch, 20), "{wrapped} {:?}", batch.items);
+        let at = |v: NodeId| drawn.iter().position(|&d| d == v);
+        assert!(at(10) < at(21), "{wrapped} {drawn:?} {:?}", batch.items);
+        assert!(at(11) > at(21), "{wrapped} {drawn:?}");
+    }
+}
+
+/// Two pairs ending the same size stack whole in the order of their new
+/// views in the tree: b's (in the left pane) under a's, so b's old view
+/// stays under a's new one (whose move lifts the pane b's old view was
+/// in), and a's old view goes over all of it.
+#[test]
+fn pairs_ending_the_same_size_stack_whole_in_tree_order() {
+    let (batch, drawn) = two_cards_crossing(Tag::View, false, 40.0, 40.0);
+    let at = |v: NodeId| drawn.iter().position(|&d| d == v).unwrap();
+    assert!(at(21) < at(20), "{drawn:?}");
+    assert!(at(11) < at(20), "{drawn:?} {:?}", batch.items);
+    assert!(at(10) > at(20), "{drawn:?} {:?}", batch.items);
+    assert_eq!(fade_holder(&batch, 10), Some(2), "{:?}", batch.items);
+    assert!(!fades_in(&batch, 20), "{:?}", batch.items);
+}
+
+/// Two cards of the same size go over into the right pane, the first one's
+/// new view deeper there (in a view of its own) yet first in the tree:
+/// their old views stack as the new ones do, in tree order, not in the
+/// order of their depths.
+#[test]
+fn old_views_of_pairs_ending_the_same_size_stack_in_tree_order() {
+    let mut c = core();
+    let mut tree = rustc_hash::FxHashMap::default();
+    let mut setup = keyed_card(10, 3, "a", 60.0, 40.0, &[]);
+    setup.extend(keyed_card(11, 3, "b", 60.0, 40.0, &[]));
+    play(&mut tree, &pane_scene(&mut c, Tag::View, Tag::View, setup));
+    let mut ops = Vec::new();
+    for id in [10, 11] {
+        ops.extend([
+            Op::Remove {
+                parent: 3,
+                child: id,
+            },
+            Op::Release { id },
+        ]);
+    }
+    ops.extend(wrapper(22, 4));
+    ops.extend(keyed_card(20, 22, "a", 40.0, 40.0, &[]));
+    ops.extend(keyed_card(21, 4, "b", 40.0, 40.0, &[]));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play(&mut tree, &batch);
+    assert_eq!(fade_holder(&batch, 10), Some(2), "{:?}", batch.items);
+    assert_eq!(fade_holder(&batch, 11), Some(2), "{:?}", batch.items);
+    let drawn = drawn(&tree);
+    let at = |v: NodeId| drawn.iter().position(|&d| d == v).unwrap();
+    assert!(at(20) < at(21), "{drawn:?}");
+    assert!(at(10) < at(11), "{drawn:?} {:?}", batch.items);
+}
+
+/// The old view of a, kept in a pane that keeps what it holds apart (a
+/// scroll view), goes on top there as before: such a view places its
+/// children on its own.
+#[test]
+fn an_old_view_kept_in_a_view_keeping_it_apart_goes_on_top_there() {
+    let (batch, _) = two_cards_crossing(Tag::Scroll, false, 140.0, 100.0);
+    assert_eq!(fade_holder(&batch, 10), Some(3), "{:?}", batch.items);
+    let before = batch.items.iter().find_map(|m| match *m {
+        MountItem::Insert {
+            child: 10, before, ..
+        } => Some(before),
+        _ => None,
+    });
+    assert_eq!(before, Some(None), "{:?}", batch.items);
+}

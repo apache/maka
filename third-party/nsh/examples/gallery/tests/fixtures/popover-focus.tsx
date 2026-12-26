@@ -4,13 +4,14 @@ import { Popover } from "nsh/base";
 
 // A popover that takes the keyboard focus when it opens, as a non-modal
 // dialog does: `onOpen` comes once its content is there, so the panel's
-// ref focuses it.
+// ref focuses it. The outer view hears key releases: the release of the
+// Enter that opens the popover comes in the same turn as the press.
 function App() {
   const log = signal("focus");
   const note = (what: string) => log.set(`${log()} ${what}`);
   let panel!: ViewRef;
   return (
-    <View style={{ flex: 1, paddingTop: 100, paddingLeft: 40 }}>
+    <View onKeyUp={() => {}} style={{ flex: 1, paddingTop: 100, paddingLeft: 40 }}>
       <Popover
         onOpen={() => panel.focus()}
         trigger={

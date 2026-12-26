@@ -30,6 +30,7 @@ import {
   quickToolGroups,
   quickToolToggleTargets,
   resolveQuickToolPage,
+  standaloneQuickTools,
 } from '../app/quick-tools-state.ts';
 import { migrateChoices } from '../app/quick-commands.ts';
 import {
@@ -222,6 +223,37 @@ test('groupQuickTools preserves single-tool keys and collapses multi-tool instan
     ['lib/links', 'lib/snippets', 'lib/notes'],
   );
   assert.equal(groups[2].key, 'sym/tool');
+});
+
+test('tools with their own titled settings pages stand alone, whether or not their plugin is on', () => {
+  const tool = { kind: 'view', contract: 'maka.quick-launcher.tool' };
+  const page = (fallback) => ({ kind: 'settings', title: { fallback } });
+  const library = {
+    links: tool,
+    linksSettings: page('Quick Links'),
+    snippets: tool,
+    snippetsSettings: page('Text Snippets'),
+  };
+  for (const disabled of [false, true])
+    assert.deepEqual(
+      standaloneQuickTools(
+        makeManaged({ path: ['quick-library-ui'], disabled, contributions: library }),
+      ),
+      [
+        { id: 'links', title: { fallback: 'Quick Links' } },
+        { id: 'snippets', title: { fallback: 'Text Snippets' } },
+      ],
+    );
+
+  for (const contributions of [
+    // Two tools without pages of their own, as Quick Notes has.
+    { tool, todos: tool },
+    { links: tool, linksSettings: page('Quick Links'), snippets: tool },
+    { tool, preferences: page('Preferences') },
+    { tool, toolSettings: page('Only tool') },
+    {},
+  ])
+    assert.deepEqual(standaloneQuickTools(makeManaged({ path: ['other-ui'], contributions })), []);
 });
 
 test('quickToolToggleTargets toggles dedicated built-in and community host+UI groups while protecting hybrid/root instances', () => {

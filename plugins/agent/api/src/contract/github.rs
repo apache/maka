@@ -225,6 +225,10 @@ pub struct GitHubPullDetail {
     pub state: String,
     pub draft: bool,
     pub merged: bool,
+    #[schemars(with = "RequiredNullable<String>")]
+    pub merged_at: Option<String>,
+    #[schemars(with = "RequiredNullable<String>")]
+    pub merged_by: Option<String>,
     pub author: String,
     pub head_ref: String,
     pub head_sha: String,

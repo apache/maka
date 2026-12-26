@@ -73,6 +73,12 @@ pub(crate) fn init(verbose: bool) {
         libc::sigemptyset(&mut action.sa_mask);
         libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        // The terminal closed. `nohup` has it ignored, which stays.
+        let mut hangup: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut hangup);
+        if hangup.sa_sigaction != libc::SIG_IGN {
+            libc::sigaction(libc::SIGHUP, &action, std::ptr::null_mut());
+        }
     }
 }
 
@@ -94,7 +100,7 @@ static STOPPABLE: AtomicUsize = AtomicUsize::new(0);
 /// The signal that asked a [`Stoppable`] command to stop (0: none).
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Until dropped, Ctrl-C (SIGINT) and SIGTERM ask the command to stop
+/// Until dropped, Ctrl-C (SIGINT), SIGTERM and SIGHUP ask the command to stop
 /// ([`stop_requested`]) instead of ending the process, so that it undoes
 /// what it set up outside it on its way out (`nsh run`'s `adb reverse`);
 /// a second one ends the process. [`crate::main`] then ends it as the

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::{Bridge, HostBridge};
+use maka_mobile_core::bridge::{Bridge, HostBridge};
 use nsh_core::element::{Callback, Instance, JsError, Later, Registry, System};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -31,7 +31,7 @@ struct IosDictation {
 
 pub(crate) fn registry(bridge: Option<&HostBridge>) -> Registry {
     let mut registry = Registry::ui_set("maka/ios");
-    let host = bridge.map(|bridge| bridge.bridge.clone());
+    let host = bridge.map(|bridge| bridge.bridge().clone());
     registry.value("iosDictation", move || {
         Instance::new(IosDictation { host: host.clone() })
     });
@@ -106,7 +106,7 @@ impl DictationSession {
         let abort = self.abort.clone();
         Later::new(async move {
             let target = target.ok_or("unavailable")?;
-            let runtime = target.host.runtime.clone();
+            let runtime = target.host.runtime().clone();
             let (send, listening) = tokio::sync::oneshot::channel();
             let task = runtime.spawn(async move {
                 tokio::select! {
@@ -133,31 +133,22 @@ impl Target {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use serde_json::json;
         use std::time::Duration;
-        let (calls, retired) = {
-            let _edit = self.host.profile_edits.lock().await;
-            let state = self.host.state.lock().await;
-            let active = state.dictation_target(
-                &self.root,
-                self.generation,
-                &self.connection,
-                self.revision,
-            )?;
-            let root = self.root.parse().map_err(|_| "unavailable")?;
-            (
-                self.host
-                    .fleet
-                    .remote_calls(&root)
-                    .map_err(|_| "unavailable")?,
-                active.dictation.clone(),
-            )
-        };
+        let (calls, retired) = self
+            .host
+            .open_dictation_target(&self.root, self.generation, &self.connection, self.revision)
+            .await?;
         let request = async {
             let wav = microphone::record(started, stop, abort.clone(), retired.clone()).await?;
             let audio = tokio::task::spawn_blocking(move || STANDARD.encode(wav))
                 .await
                 .map_err(|_| "failed")?;
             self.host
-                .verify_dictation(&self.root, self.generation, &self.connection, self.revision)
+                .verify_dictation_target(
+                    &self.root,
+                    self.generation,
+                    &self.connection,
+                    self.revision,
+                )
                 .await?;
             let mut input = json!({
                 "connection": { "connectionId": self.connection, "revision": self.revision }
@@ -179,7 +170,7 @@ impl Target {
             result = request => result,
         }?;
         self.host
-            .check_active(&self.root, self.generation)
+            .check_active_generation(&self.root, self.generation)
             .await
             .map_err(|_| "unavailable")?;
         Ok(text)

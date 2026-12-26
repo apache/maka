@@ -336,7 +336,12 @@ impl Hosted for PluginSurfaceHost {
         Some(self.child()?.portal.get()?.visual().clone())
     }
 
-    fn compose_at_in(&self, owner: HWND, at: Option<&Placement>) -> bool {
+    fn compose_at_in(
+        &self,
+        owner: HWND,
+        at: Option<&Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) -> bool {
         let Some(child) = self.child() else {
             return false;
         };
@@ -363,7 +368,7 @@ impl Hosted for PluginSurfaceHost {
         if window != owner {
             return false;
         }
-        portal.place(at);
+        portal.place(at, clips);
         self.apply_size(&child, scale);
         if previous.is_none() {
             child.visibility_changed();
