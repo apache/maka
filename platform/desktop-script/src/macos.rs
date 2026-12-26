@@ -1810,6 +1810,7 @@ impl MacDesktop {
     ) -> Result<Outcome, Stop> {
         if let Some(app) = apps::find_running(name) {
             self.aim(app, PATIENCE)?;
+            self.present_if_asked(gate)?;
             return Ok(Outcome::Done);
         }
         let path = apps::find_installed(name).ok_or_else(|| {
@@ -1846,7 +1847,34 @@ impl MacDesktop {
         self.aim(app, limit)?;
         self.await_window()?;
         self.pending = Some(Pending::new(Kind::Change, Instant::now()));
+        self.present_if_asked(gate)?;
         Ok(Outcome::Done)
+    }
+
+    /// Brings the target app to the front when the goal is to open it and nothing else. This is
+    /// the one case in which a goal takes the front from the person.
+    fn present_if_asked(&mut self, gate: &mut Gate) -> Result<(), Stop> {
+        let app = &self.target()?.app;
+        let names = [
+            app.name.as_str(),
+            app.localized.as_str(),
+            app.bundle_id.as_str(),
+        ];
+        if !self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| guard::only_opens(goal, &names))
+        {
+            return Ok(());
+        }
+        let app = app.clone();
+        let permit = Permit::to_open(gate, &app.localized).map_err(Stop::for_person)?;
+        apps::present(&app, &permit).map_err(|error| {
+            Stop::new(format!(
+                "{} did not come to the front: {error}",
+                app.localized
+            ))
+        })
     }
 
     /// Waits until the target app shows a window with something in it. Some apps, TextEdit among
