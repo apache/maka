@@ -2832,3 +2832,169 @@ async fn prompt_handoffs_retains_over_64_sessions_and_sweeps_evicted_handles() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn responses_flushes_completed_text_during_continuous_tool_input() {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let count = turns.clone();
+    let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+    let start_tx = StdMutex::new(Some(start_tx));
+    let mock = MockAiBuilder::new()
+        .control(ControlPlaneConfig {
+            models: vec![ModelEntry::simple("fixture-default")],
+            ..Default::default()
+        })
+        .handler_fn(move |req: &NormalizedRequest, _ctx| {
+            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesWs);
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                start_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                TurnPlan::new()
+                    .push_text("accepted prefix")
+                    .push_flush()
+                    .push(
+                        maka_mock_ai::ToolCallSpec::new(
+                            "call_1",
+                            "lookup",
+                            json!({"query": "a".repeat(1024)}),
+                        )
+                        .with_chunk_chars(1),
+                    )
+                    .with_chunk_delay_ms(5)
+            } else {
+                TurnPlan::text("continued after restart")
+            }
+        })
+        .start()
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let ws_path = workspace.path();
+    let dir = tempfile::tempdir().unwrap();
+    let conn_ids = setup_protocol_connections(
+        dir.path(),
+        &mock.base_url(),
+        &[ProtocolConnectionSpec {
+            slug: "openai-responses",
+            provider: "openai-responses-compatible",
+            default_model: "fixture-default",
+            models: vec![(
+                "fixture-default",
+                json!({
+                    "contextWindow": 128_000,
+                    "codeMode": false,
+                    "apiProtocol": "openai-responses",
+                }),
+            )],
+        }],
+    )
+    .await;
+    let conn_id = conn_ids[0].clone();
+
+    let (opened, deployment) = open_host(dir.path(), ws_path, None).await;
+    let created = mutate(
+        &opened.services,
+        "create",
+        json!({
+            "title": "Recover interrupted text",
+            "automaticTitle": false,
+            "labels": [],
+            "tools": [],
+            "workspace": { "kind": "directory", "path": ws_path.to_string_lossy() },
+            "backend": {
+                "kind": "model",
+                "connectionId": conn_id,
+                "modelId": "fixture-default"
+            }
+        }),
+    )
+    .await;
+    let session_id = created["session"]["id"].as_str().unwrap().to_owned();
+
+    let sent = mutate(
+        &opened.services,
+        "send",
+        json!({"sessionId": session_id, "message": "continue this"}),
+    )
+    .await;
+    let read_state = |opened: &OpenedHost| {
+        let data = opened.store.data_writer().unwrap();
+        Store::new(data.clone(), DriverDomain::new(data).unwrap()).unwrap()
+    };
+    let state = read_state(&opened);
+    tokio::time::timeout(Duration::from_secs(30), start_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    // Allow scheduler and SQLite overhead around the 25 ms deadline, but not the
+    // five seconds needed to deliver all of the tool input at 5 ms per character.
+    let (run, attempt) = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(run) = state.latest_run(session_id.clone()).await.unwrap()
+                && let Some(view) = state.find_run(run).await.unwrap()
+                && let Some((id, _)) = view
+                    .attempts
+                    .iter()
+                    .find(|(_, a)| a.observed == 1 && a.closed.is_none() && !a.has_tools)
+            {
+                return (run, *id);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("completed text must be durable while tool arguments are still arriving");
+    drop(state);
+    // Capture the committed prefix before graceful shutdown can flush or
+    // annotate the attempt. Reopen that crash image in the original test root.
+    let db = dir
+        .path()
+        .join("root")
+        .join(maka_event_log::root::ROOT_DATABASE);
+    let image = dir.path().join("interrupted.sqlite");
+    {
+        let snapshot = rusqlite::Connection::open(&db).unwrap();
+        snapshot.busy_timeout(Duration::from_secs(5)).unwrap();
+        snapshot
+            .execute("VACUUM INTO ?1", [image.to_str().unwrap()])
+            .unwrap();
+    }
+    close_opened_host(opened).await;
+    std::fs::copy(image, db).unwrap();
+    let (reopened, _) = open_host(dir.path(), ws_path, Some(deployment)).await;
+    let state = read_state(&reopened);
+    wait_run(
+        &reopened.services,
+        &session_id,
+        sent["messageId"].as_str().unwrap(),
+    )
+    .await;
+    let facts = state.history(run, 0, 128).await.unwrap();
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::ProjectPrefixSafe { .. },
+        } if *recovered == attempt
+    )));
+    assert!(!facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::Blocked { .. },
+        } if *recovered == attempt
+    )));
+    // The immediate follow-up response should complete in one attempt.
+    let mut replies = facts.iter().filter_map(|recorded| match &recorded.fact {
+        Fact::ModelObserved { attempt: id, .. } if *id != attempt => Some(*id),
+        _ => None,
+    });
+    let reply = replies.next().expect("missing follow-up text");
+    assert!(replies.next().is_none());
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::ModelClosed { attempt: id, .. } if *id == reply
+    )));
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    drop(state);
+    close_opened_host(reopened).await;
+}
