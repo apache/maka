@@ -367,15 +367,21 @@ unsafe extern "system" fn link_proc(
     match msg {
         WM_COPYDATA => {
             // SAFETY: for `WM_COPYDATA`, `lparam` is a COPYDATASTRUCT the
-            // sender keeps valid for the call.
-            let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            // sender keeps valid for the call. Any process of the desktop
+            // can send one, so it may also be null.
+            let Some(data) = (unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() }) else {
+                return LRESULT(0);
+            };
             if data.dwData == COPY_LINK && !data.lpData.is_null() {
-                // SAFETY: `cbData` bytes of UTF-16 at `lpData`, as
-                // `forward` sends them.
-                let units = unsafe {
-                    std::slice::from_raw_parts(data.lpData as *const u16, data.cbData as usize / 2)
+                // SAFETY: `cbData` bytes at `lpData`: UTF-16, as `forward`
+                // sends it, but read as bytes since another sender's may
+                // not be aligned.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize)
                 };
-                let url = String::from_utf16_lossy(units);
+                let (units, _) = bytes.as_chunks::<2>();
+                let units: Vec<u16> = units.iter().map(|&u| u16::from_ne_bytes(u)).collect();
+                let url = String::from_utf16_lossy(&units);
                 received(hwnd, |surface| send(surface, url));
                 return LRESULT(1);
             }

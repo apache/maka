@@ -577,6 +577,13 @@
   "Settings": "Настройки",
   "Shadowed": "Перекрыто",
   "Share or export full reply…": "Поделиться ответом целиком или экспортировать…",
+  "Select file": "Выбрать файл",
+  "Deselect file": "Снять выделение файла",
+  "Select first line": "Выбрать первую строку",
+  "Previous line": "Предыдущая строка",
+  "Next line": "Следующая строка",
+  "Original, {line}: {text}": "До изменений, {line}: {text}",
+  "Updated, {line}: {text}": "После изменений, {line}: {text}",
   "Select files": "Выбрать файлы",
   "Extend selection up": "Расширить выделение вверх",
   "Extend selection down": "Расширить выделение вниз",
@@ -1077,5 +1084,10 @@
   "Running {detail}": "Выполняется {detail}",
   "Editing {detail}": "Редактируется {detail}",
   "Reading {detail}": "Читается {detail}",
-  "Worker running": "В работе"
+  "Worker running": "В работе",
+  "Expired": "Истёк срок",
+  "Join Room…": "Войти в комнату…",
+  "Invite to Room…": "Пригласить в комнату…",
+  "Invite to Room": "Пригласить в комнату",
+  "Enter a valid Room invitation link.": "Введите действительную ссылку-приглашение в комнату."
 }

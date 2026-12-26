@@ -130,6 +130,112 @@ test('scrollbarInset keeps the bar clear of bars floating over the view', () => 
   assert.equal(player.barEdge(h), 180);
 });
 
+test('a nested horizontal bar sits on the visible part of its view', () => {
+  const outer = {
+    clientWidth: 300, clientHeight: 200,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 300, bottom: 200 }),
+  };
+  const inner = {
+    _horizontal: true, clientWidth: 300, clientHeight: 1000,
+    parentElement: outer,
+    getBoundingClientRect: () => ({ left: 0, top: -80, right: 300, bottom: 920 }),
+  };
+  const style = { overflow: 'auto', overflowX: 'auto', overflowY: 'auto', zoom: '' };
+  const previous = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => style;
+  try {
+    assert.deepEqual(player.barVisible(inner), { top: 80, left: 0, bottom: 280, right: 300 });
+    assert.equal(player.barEdge(inner), 280);
+  } finally {
+    if (previous) globalThis.getComputedStyle = previous;
+    else delete globalThis.getComputedStyle;
+  }
+});
+
+test('unnested scroll skips layout reads and nested scroll batches reads before writes without querySelectorAll', () => {
+  const p = Object.create(Player.prototype);
+  p.idiom = 'desktop';
+  p.scrolls = new Set();
+  p.schedule = () => {};
+  p.fadeEdges = () => {};
+  p.wasm = { nsh_scroll: () => {} };
+  const root = { _id: 0, _clips: false, parentElement: null };
+  p.root = root;
+
+  // Unnested scroll view: zero getBoundingClientRect / getComputedStyle / querySelectorAll.
+  let styleReads = 0;
+  const previous = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = () => { styleReads++; return { overflow: 'visible', zoom: '' }; };
+  try {
+    const plainWrap = { _id: 1, _clips: false, parentElement: root };
+    const topScroll = {
+      _id: 2, _kind: 'scroll', _clips: true, _indicator: true, _applied: 0,
+      parentElement: plainWrap, isConnected: true,
+      clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 1000,
+      scrollLeft: 0, scrollTop: 40,
+      getBoundingClientRect() { throw new Error('unnested scroll must not read layout'); },
+      querySelectorAll() { throw new Error('scroll must not call querySelectorAll'); },
+    };
+    p.scrolls.add(topScroll);
+    assert.equal(p.barVisible(topScroll), null);
+    assert.equal(p.barEdge(topScroll), 300);
+    assert.equal(styleReads, 0);
+
+    // Nested scroll inside outer: reads happen before any DOM style writes,
+    // and NSH _clips avoids getComputedStyle altogether.
+    const ops = [];
+    const outerThumb = { style: { display: '', set cssText(v) { ops.push(['write', 'outer', v]); } } };
+    const innerThumb = { style: { display: '', set cssText(v) { ops.push(['write', 'inner', v]); } } };
+    const builtInCell = { style: { set translate(v) { ops.push(['write', 'builtin', v]); }, get translate() { return ''; } } };
+    const inner = {
+      _id: 3, _kind: 'scroll', _clips: true, _horizontal: true, _indicator: true, _hasPinned: true,
+      isConnected: true, currentCSSZoom: 1,
+      clientWidth: 300, clientHeight: 1000, scrollWidth: 900, scrollHeight: 1000,
+      scrollLeft: 0, scrollTop: 0,
+      _bar: { firstChild: innerThumb },
+      children: [{ _pinned: true, _anchor: { firstElementChild: builtInCell } }],
+      getBoundingClientRect() {
+        ops.push(['read', 'inner']);
+        return { left: 0, top: -80, right: 300, bottom: 920 };
+      },
+    };
+    const outer = {
+      _id: 4, _kind: 'scroll', _clips: true, _indicator: true, _applied: 0,
+      parentElement: root, isConnected: true, currentCSSZoom: 1,
+      clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 1000,
+      scrollLeft: 0, scrollTop: 80,
+      _bar: { firstChild: outerThumb },
+      contains: (node) => node === inner,
+      getBoundingClientRect() {
+        ops.push(['read', 'outer']);
+        return { left: 0, top: 0, right: 300, bottom: 200 };
+      },
+      querySelectorAll() { throw new Error('nested scroll must not call querySelectorAll'); },
+    };
+    inner.parentElement = outer;
+    p.scrolls.add(outer);
+    p.scrolls.add(inner);
+
+    p.scrolled(outer);
+    clearTimeout(outer._barTimer);
+    assert.equal(styleReads, 0);
+    const firstWrite = ops.findIndex(([kind]) => kind === 'write');
+    const lastRead = ops.findLastIndex(([kind]) => kind === 'read');
+    assert.ok(firstWrite > lastRead && lastRead >= 0, `expected all reads before writes: ${JSON.stringify(ops)}`);
+    assert.ok(ops.some(([k, t, v]) => k === 'write' && t === 'builtin' && v === '0px -720px'));
+
+    // Completely scrolled out of sight: barEdge is null and built-in bar does not shift.
+    inner.getBoundingClientRect = () => ({ left: 0, top: 300, right: 300, bottom: 1300 });
+    const hidden = p.barVisible(inner);
+    assert.equal(p.barEdge(inner, hidden), null);
+    assert.deepEqual(p.builtInBarShift(inner, hidden), [0, 0]);
+    assert.equal(p.barHit(inner, { clientX: 20, clientY: 195 }), false);
+  } finally {
+    if (previous) globalThis.getComputedStyle = previous;
+    else delete globalThis.getComputedStyle;
+  }
+});
+
 // Sticky list cells: the few DOM operations their tracks use.
 class Node {
   constructor(props) {
@@ -200,7 +306,13 @@ globalThis.getSelection = () => ({ rangeCount: 0 });
 function list(horizontal = false) {
   const p = Object.create(Player.prototype);
   p.views = new Map();
-  const el = new Node({ _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll' });
+  const el = new Node({
+    _id: 0, _kind: 'scroll', _horizontal: horizontal, _spacer: new Node(), className: 'nsh-v nsh-scroll',
+    clientWidth: 300, clientHeight: 200,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight };
+    },
+  });
   el.append(el._spacer);
   p.views.set(0, el);
   for (const [id, at] of [[1, 0], [3, 40], [5, 500]]) {
@@ -328,15 +440,13 @@ test('a pinned horizontal bar stays inside the viewport right to left', () => {
   el.clientWidth = 300;
   p.op_scs(['scs', 0, 1000, 200]);
   p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
-  let track = cell(1).parentNode.parentNode;
-  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
-  p.op_dir(['dir', true]);
-  track = cell(1).parentNode.parentNode;
-  assert.equal(track.parentNode, el);
-  assert.equal(track._anchor.style.marginRight, 'auto');
-  assert.deepEqual([track.style.left, track.style.width], ['-700px', '5096px']);
-  p.op_dir(['dir', false]);
-  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  // Offsets count from the left either way: so does the track.
+  for (const rtl of [false, true]) {
+    p.op_dir(['dir', rtl]);
+    const track = cell(1).parentNode.parentNode;
+    assert.equal(track.parentNode, el);
+    assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  }
 });
 
 test('ordering a selectable scroll view skips its pinned bar', () => {
@@ -472,26 +582,23 @@ test('fading edges follow a resize, a pull and the browser', () => {
 });
 
 test('a horizontal view fades its left and right, right to left too', () => {
-  const { p, el } = faded(true);
-  p.root = { dir: 'ltr' };
-  p.op_sbh(['sbh', 0, behavior([10, 10])]);
-  const layer = el._layer;
-  // Left to right: at 0, the right fades.
-  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
-  assert.equal(layer.style.maskPosition, `-1300px -400px`);
-  // Right to left the content runs left from 0: at 0 it is at its right
-  // end, and the left fades.
-  p.root.dir = 'rtl';
-  p.op_sbh(['sbh', 0, behavior([10, 10])]);
-  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,0\) 1300px, .* rgba\(0,0,0,1\) 1600px\)$/);
-  p.wasm = { nsh_scroll: () => undefined };
-  el.scrollLeft = -700;
-  el.scrollTop = 0;
-  p.scrolled(el);
-  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
-  assert.equal(layer.style.maskPosition, `${-700 - 1300}px -400px`);
-  // Its box reaches back only to the content's start, which scrolls.
-  assert.deepEqual([layer.style.left, layer.style.width], ['-700px', '1300px']);
+  // The offset counts from the left in both.
+  for (const dir of ['ltr', 'rtl']) {
+    const { p, el } = faded(true);
+    p.root = { dir };
+    p.op_sbh(['sbh', 0, behavior([10, 10])]);
+    const layer = el._layer;
+    // At 0, the right fades.
+    assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
+    assert.equal(layer.style.maskPosition, `-1300px -400px`);
+    // At the right end, the left.
+    p.wasm = { nsh_scroll: () => undefined };
+    el.scrollLeft = 700;
+    el.scrollTop = 0;
+    p.scrolled(el);
+    assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,0\) 1300px, .* rgba\(0,0,0,1\) 1600px\)$/);
+    assert.equal(layer.style.maskPosition, `${700 - 1300}px -400px`);
+  }
 });
 
 // Wheel and key glides (`scrollSmoothly`): their animation frames run one
@@ -518,6 +625,7 @@ function scroller() {
   const p = Object.create(Player.prototype);
   p.root = { parentNode: null };
   p.size = [300, 200];
+  p.shaderViews = new Set();
   // A scroll that ends and a scroll key tell the engine (`nsh_scroll_ended`,
   // `nsh_key_scroll`), which these players run without; -1: the engine is
   // not due again (`schedule`).
@@ -530,6 +638,9 @@ function scroller() {
   const el = new Node({
     _id: 1, _kind: 'scroll', _events: new Set(), _applied: 0, parentNode: p.root,
     clientWidth: 300, clientHeight: 200, scrollWidth: 300, scrollHeight: 5000, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect() {
+      return { left: 0, top: 0, right: this.clientWidth, bottom: this.clientHeight };
+    },
     scrollTo({ left, top }) {
       this.scrollLeft = Math.min(Math.max(left, 0), this.scrollWidth - this.clientWidth);
       this.scrollTop = Math.min(Math.max(top, 0), this.scrollHeight - this.clientHeight);
@@ -572,6 +683,42 @@ test('scroll commands win over a wheel or key glide', (t) => {
       assert.equal(el._applied, 1);
     }
   }
+});
+
+test('a command the ends of the content hold in place reports where the view is', () => {
+  const { p, el } = scroller();
+  const reports = [];
+  p.wasm.nsh_scroll = (...report) => (reports.push(report), -1);
+  // Within the content: the browser's scroll event reports a move, and one
+  // that leaves the view where it was asked to be changes nothing.
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40, false]);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 40, false]);
+  runFrames(1);
+  assert.deepEqual(reports, []);
+  // Content that fits stays at its start, and no scroll event says so.
+  el.scrollTop = 0;
+  el.scrollHeight = 48;
+  el.clientHeight = 48;
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, false]);
+  runFrames(1);
+  assert.deepEqual(reports, [[1, 0, 0, 3]]);
+  // An `onScroll` that scrolls there again runs once a frame, not in itself.
+  p.wasm.nsh_scroll = (...report) => {
+    reports.push(report);
+    p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, false]);
+    return -1;
+  };
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, false]);
+  p.op_cmd(['cmd', 1, 'scrollTo', 0, 300, false]);
+  assert.equal(reports.length, 1);
+  runFrames(1);
+  assert.equal(reports.length, 2);
+  runFrames(1);
+  assert.equal(reports.length, 3);
+  // A view that is gone reports nothing.
+  p.views.delete(1);
+  runFrames(1);
+  assert.equal(reports.length, 3);
 });
 
 test('scroll keys tell the engine, End as End', (t) => {

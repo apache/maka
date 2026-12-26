@@ -25,6 +25,8 @@ tokio = { workspace = true, features = ["rt", "time"] }
 log.workspace = true
 ordered-float.workspace = true
 resvg = { workspace = true, optional = true }
+# How many buffers an SVG filter takes (`svg/layers.rs`).
+filtra = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 url.workspace = true
 percent-encoding.workspace = true
@@ -46,7 +48,7 @@ skrifa.workspace = true
 [features]
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with
 # resvg). The web runtime leaves it off: the browser draws SVG itself.
-svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
+svg = ["dep:resvg", "dep:filtra", "dep:flate2", "dep:gif", "dep:simplecss"]
 # Animated GIF and WebP for the native backends that decode with the
 # `image` crate (`image::animation`: frames kept decoded, or streamed when
 # too large to keep).
@@ -153,14 +155,16 @@ nsh-updater = { workspace = true, optional = true }
 # initializes it over JNI (nsh-platform-android).
 rustls-platform-verifier = { workspace = true, optional = true }
 
-[target.'cfg(any(not(target_arch = "wasm32"), target_os = "emscripten"))'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 # `process`'s children on Windows: their jobs (`runtime/process.rs`); the
-# machine's memory for the image budget (`image/memory.rs`).
+# machine's memory for the image budget (`image/memory.rs`); Windows OS error
+# names (`element/system.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_Networking_WinSock",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
@@ -175,6 +179,10 @@ slab.workspace = true
 nsh-core = { path = ".", features = ["shader"] }
 # The tests use `futures_util` directly.
 futures-util.workspace = true
+# The updater's tests patch real signed packages, one signed again as a
+# newer `nsh` would.
+nsh-package.workspace = true
+ed25519-dalek.workspace = true
 # The `unit_types` check reads the crate's public API.
 syn = { workspace = true, features = ["visit"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }

@@ -14,7 +14,7 @@ use nsh_core::{element::PropError, js::host::HostInput};
 #[cfg(feature = "std-crypto")]
 use sha2::Digest;
 
-use super::values::Value;
+use super::values::{Args, Value};
 #[derive(Default)]
 pub(super) struct Standard {
     #[cfg(feature = "std-crypto")]
@@ -109,7 +109,7 @@ impl HashState {
     }
 }
 impl Standard {
-    pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    pub(super) fn call(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         if op == 902 {
             let Some(url) = URL.with(|u| u.get()) else {
                 return Err(PropError("url is not linked into this runtime".into()));
@@ -128,7 +128,7 @@ impl Standard {
 
     /// `crypto`'s hashes and HMACs (`nsh_std_crypto`).
     #[cfg(feature = "std-crypto")]
-    fn crypto(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    fn crypto(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         if matches!(op, 903..=905) {
             let id = args.index(0)?.as_number().unwrap_or(0.0) as u32;
             if op == 905 {
@@ -230,7 +230,7 @@ impl Standard {
     }
 
     /// `zlib`'s operations (`nsh_std_zlib`).
-    fn compress(&self, op: u32, args: &Value) -> Result<Value, PropError> {
+    fn compress(&self, op: u32, args: &Args) -> Result<Value, PropError> {
         #[cfg(not(feature = "std-zlib"))]
         {
             let _ = (op, args);
@@ -249,10 +249,10 @@ impl Standard {
     }
 }
 
-type Url = fn(&Value) -> Result<Value, PropError>;
+type Url = fn(&Args) -> Result<Value, PropError>;
 
 #[cfg(feature = "std-crypto")]
-type Crypto = fn(&Standard, u32, &Value) -> Result<Value, PropError>;
+type Crypto = fn(&Standard, u32, &Args) -> Result<Value, PropError>;
 
 thread_local! {
     /// `url`'s operations, once the page asked for them (`nsh_std_url`).
@@ -279,7 +279,7 @@ pub(crate) extern "C" fn nsh_std_url() {
     URL.with(|u| u.set(Some(std::hint::black_box(domain as Url))));
 }
 
-fn domain(args: &Value) -> Result<Value, PropError> {
+fn domain(args: &Args) -> Result<Value, PropError> {
     let name = args.index(0)?.as_string().unwrap_or_default();
     let input = args.index(1)?.as_string().unwrap_or_default();
     Value::string(&match name.as_str() {
@@ -300,7 +300,7 @@ pub(crate) extern "C" fn nsh_std_crypto() {
 }
 
 #[cfg(feature = "std-zlib")]
-type Compress = fn(u32, &str, &Value) -> Result<Value, PropError>;
+type Compress = fn(u32, &str, &Args) -> Result<Value, PropError>;
 
 #[cfg(feature = "std-zlib")]
 thread_local! {
@@ -318,7 +318,7 @@ pub(crate) extern "C" fn nsh_std_zlib() {
 }
 
 #[cfg(feature = "std-zlib")]
-fn compress(op: u32, name: &str, args: &Value) -> Result<Value, PropError> {
+fn compress(op: u32, name: &str, args: &Args) -> Result<Value, PropError> {
     {
         let bytes = args
             .index(1)?

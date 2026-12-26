@@ -577,6 +577,13 @@
   "Settings": "設定",
   "Shadowed": "上書き済み",
   "Share or export full reply…": "返信全体を共有または書き出す…",
+  "Select file": "ファイルを選択",
+  "Deselect file": "ファイルの選択を解除",
+  "Select first line": "先頭行を選択",
+  "Previous line": "前の行",
+  "Next line": "次の行",
+  "Original, {line}: {text}": "変更前、{line} 行目：{text}",
+  "Updated, {line}: {text}": "変更後、{line} 行目：{text}",
   "Select files": "ファイルを選択",
   "Extend selection up": "選択範囲を上に広げる",
   "Extend selection down": "選択範囲を下に広げる",
@@ -1077,5 +1084,10 @@
   "Running {detail}": "{detail} を実行中",
   "Editing {detail}": "{detail} を編集中",
   "Reading {detail}": "{detail} を読み取り中",
-  "Worker running": "処理中"
+  "Worker running": "処理中",
+  "Expired": "期限切れ",
+  "Join Room…": "ルームに参加…",
+  "Invite to Room…": "ルームに招待…",
+  "Invite to Room": "ルームに招待",
+  "Enter a valid Room invitation link.": "有効なルームの招待リンクを入力してください。"
 }

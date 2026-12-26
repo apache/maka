@@ -77,9 +77,11 @@ pub enum MessageOrigin {
         goal_id: String,
         objective: String,
     },
-    /// A worker conversation created by the Bot finished a run.
+    /// A worker conversation created by the Bot finished a run or needs attention.
     BotWorker {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<crate::durable::RunId>,
     },
     /// A scheduled investigation submitted findings for the Bot to review.
     DiscoveryReport {
@@ -291,7 +293,7 @@ impl MessageOrigin {
                 }
                 Ok(())
             }
-            Self::BotWorker { session_id } | Self::DiscoveryReport { session_id } => {
+            Self::BotWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
                 crate::interaction::entity_id(session_id)
             }
         }

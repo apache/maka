@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, Clipboard, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
+import { cleanup, reduceMotion, Scroll, signal, Text, token, View } from 'nsh';
 import { iosAttachments } from 'maka/host';
 import { Dialog } from 'nsh/base';
 import { tr } from '../../locale';
@@ -35,7 +35,7 @@ export function ReplyImagePreview(props: {
   zoomSource: string;
   close(): void;
 }) {
-  const image = signal<{ url: string; png: Blob; aspect: number; accessible: string } | null>(null);
+  const image = signal<{ url: string; aspect: number; accessible: string } | null>(null);
   const width = signal(0);
   const zoomed = signal(false);
   const phase = signal<'idle' | 'copying' | 'sharing' | 'shareFailed'>('idle');
@@ -66,7 +66,7 @@ export function ReplyImagePreview(props: {
       if (!alive) return;
       if (!result) return finish(tr('No text to share.'));
       const { png, width, height, accessible } = result;
-      image.set({ png, url: URL.createObjectURL(png), aspect: height / width, accessible });
+      image.set({ url: URL.createObjectURL(png), aspect: height / width, accessible });
     } catch (error) {
       finish(
         error instanceof ImageTooLarge
@@ -101,21 +101,23 @@ export function ReplyImagePreview(props: {
     if (!current || !ready()) return;
     phase.set('copying');
     try {
-      const bytes = await current.png.arrayBuffer();
-      if (!alive) return;
-      await Clipboard.writeImage('data:image/png;base64,' + Buffer.from(bytes).toString('base64'));
+      await iosAttachments.copyPng(current.url);
       finish(tr('Copied'));
     } catch {
       finish(tr('Could not copy to the clipboard.'));
     }
   };
 
+  const pageSheet = () => reduceMotion();
+
   return (
     <Dialog
-      presentation="fullScreen"
-      ios={{ zoomTransition: reduceMotion() ? undefined : props.zoomSource }}
+      presentation={pageSheet() ? 'pageSheet' : 'fullScreen'}
+      detents={pageSheet() ? ['large'] : undefined}
+      grabber={pageSheet()}
+      ios={{ zoomTransition: pageSheet() ? undefined : props.zoomSource }}
       closeOnSwipe={!zoomed()}
-      animation={reduceMotion() ? 'none' : 'fade'}
+      animation={pageSheet() ? 'none' : 'fade'}
       accessibilityLabel={tr('Image preview')}
       onOpenChange={({ open }) => {
         if (!open) close();
@@ -125,7 +127,9 @@ export function ReplyImagePreview(props: {
       <View
         style={{
           flex: 1,
-          paddingTop: 'env(safe-area-inset-top)',
+          paddingTop: pageSheet()
+            ? 'calc(env(safe-area-inset-top) + 12px)'
+            : 'env(safe-area-inset-top)',
           paddingBottom: 'calc(env(safe-area-inset-bottom) + 8px)',
           paddingLeft: 'env(safe-area-inset-left)',
           paddingRight: 'env(safe-area-inset-right)',

@@ -56,6 +56,7 @@ pub struct MountLease {
     roots: Vec<PathBuf>,
     directory: PathBuf,
     lock: Option<File>,
+    empty: bool,
 }
 
 impl MountLease {
@@ -68,7 +69,16 @@ impl MountLease {
         // bubblewrap's outer monitor can report exit just before its namespace
         // reaper closes --sync-fd. A concurrent fork may also briefly inherit a
         // CLOEXEC copy. Observe the kernel lease, not merely the root's exit.
-        acquire(&released)?;
+        acquire(&released, std::time::Duration::from_millis(10))?;
+        if self.empty {
+            let _gate = gate(&self.roots[0])?;
+            // A collector can unlink our lease between dropping the inherited
+            // lock and acquiring the independent descriptor above.
+            if released.metadata()?.nlink() != 0 {
+                fs::remove_dir_all(&self.directory)?;
+            }
+            return Ok(());
+        }
         drop(released);
         let _gate = gate(&self.roots[0])?;
         collect(&self.roots).map(|_| ())
@@ -81,7 +91,8 @@ pub(super) struct Registry {
     directory: PathBuf,
     lock: File,
     targets: Vec<Target>,
-    known: BTreeSet<Target>,
+    persisted_targets: usize,
+    known: Vec<Target>,
     _gate: File,
 }
 
@@ -106,6 +117,10 @@ impl Registry {
             .into_iter()
             .map(private_root)
             .collect::<Result<_, _>>()?;
+        Self::open_in(cwd, roots)
+    }
+
+    fn open_in(cwd: &Path, roots: Vec<PathBuf>) -> Result<Self, Error> {
         let device = cwd.metadata()?.dev();
         let root = roots
             .iter()
@@ -128,7 +143,8 @@ impl Registry {
             directory,
             lock,
             targets: Vec::new(),
-            known,
+            persisted_targets: 0,
+            known: known.into_iter().collect(),
             _gate: gate,
         })
     }
@@ -141,10 +157,15 @@ impl Registry {
     /// our reference before releasing the registry gate, so its cleanup cannot
     /// remove a target while this command is being prepared or running.
     pub fn retain(&mut self, path: &Path) -> Result<(), Error> {
-        for target in self.known.iter().filter(|target| target.path == path) {
+        let start = self
+            .known
+            .partition_point(|target| target.path.as_path() < path);
+        for target in self.known[start..]
+            .iter()
+            .take_while(|target| target.path == path)
+        {
             if matches(target)? && !self.targets.contains(target) {
                 self.targets.push(target.clone());
-                self.persist()?;
                 break;
             }
         }
@@ -253,7 +274,10 @@ impl Registry {
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), Error> {
+    fn persist(&mut self) -> Result<(), Error> {
+        if self.persisted_targets == self.targets.len() {
+            return Ok(());
+        }
         let pending = self.directory.join("pending.json");
         let mut file = options()
             .write(true)
@@ -266,6 +290,7 @@ impl Registry {
         fs::rename(pending, self.directory.join(RECORD))?;
         File::open(&self.directory)?.sync_all()?;
         File::open(&self.root)?.sync_all()?;
+        self.persisted_targets = self.targets.len();
         Ok(())
     }
 
@@ -274,12 +299,13 @@ impl Registry {
             roots: self.roots,
             directory: self.directory,
             lock: Some(self.lock),
+            empty: false,
         };
         drop(self._gate);
         lease.finish()
     }
 
-    pub fn finish(self) -> Result<(MountLease, File), Error> {
+    pub fn finish(mut self) -> Result<(MountLease, File), Error> {
         let prepared = (|| {
             self.persist()?;
             self.lock.try_clone().map_err(Error::from)
@@ -300,6 +326,7 @@ impl Registry {
                 roots: self.roots,
                 directory: self.directory,
                 lock: Some(self.lock),
+                empty: self.targets.is_empty(),
             },
             inherited,
         ))
@@ -342,17 +369,19 @@ fn gate(root: &Path) -> Result<File, Error> {
         .create(true)
         .truncate(false)
         .open(root.join("lock"))?;
-    acquire(&file)?;
+    acquire(&file, std::time::Duration::from_millis(1))?;
     Ok(file)
 }
 
-fn acquire(file: &File) -> Result<(), Error> {
+fn acquire(file: &File, max_delay: std::time::Duration) -> Result<(), Error> {
+    let mut delay = std::time::Duration::from_micros(50);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(max_delay);
             }
             Err(error) => return Err(io::Error::from(error).into()),
         }
@@ -523,4 +552,339 @@ fn home() -> Result<Option<PathBuf>, Error> {
     }
     let directory = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }.to_bytes();
     Ok((!directory.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(directory))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn open(dir: &Path) -> Registry {
+        Registry::open_in(dir, vec![private_root(dir.to_owned()).unwrap()]).unwrap()
+    }
+
+    fn finish(registry: Registry) -> MountLease {
+        let (lease, sync) = registry.finish().unwrap();
+        drop(sync);
+        lease
+    }
+
+    #[test]
+    fn empty_lease_needs_no_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let lease = finish(open(temp.path()));
+        assert!(!lease.directory.join(RECORD).try_exists().unwrap());
+        assert!(read(&lease.directory).unwrap().is_empty());
+        let directory = lease.directory.clone();
+        lease.finish().unwrap();
+        assert!(!directory.try_exists().unwrap());
+    }
+
+    #[test]
+    fn published_targets_are_recoverable_before_finish() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let parent = dir.join("parent");
+        let file = parent.join("file");
+        let mut registry = open(dir);
+        registry.create(&parent, true).unwrap();
+        assert_eq!(read(&registry.directory).unwrap().len(), 1);
+        registry.create(&file, false).unwrap();
+        assert_eq!(read(&registry.directory).unwrap().len(), 2);
+        drop(registry);
+        open(dir).abort().unwrap();
+        assert!(!parent.try_exists().unwrap());
+    }
+
+    #[test]
+    fn finish_keeps_the_last_published_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut registry = open(temp.path());
+        let path = temp.path().join("target");
+        registry.create(&path, true).unwrap();
+        let journal = File::open(registry.directory.join(RECORD)).unwrap();
+        let lease = finish(registry);
+        assert_eq!(
+            journal.metadata().unwrap().ino(),
+            lease.directory.join(RECORD).metadata().unwrap().ino()
+        );
+        lease.finish().unwrap();
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn shared_targets_survive_the_original_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let first = dir.join("first");
+        let last = dir.join("last");
+        let own = dir.join("own");
+        let mut owner = open(dir);
+        owner.create(&first, true).unwrap();
+        owner.create(&last, false).unwrap();
+        let owner = finish(owner);
+
+        let mut borrower = open(dir);
+        borrower.retain(&first).unwrap();
+        assert!(read(&borrower.directory).unwrap().is_empty());
+        borrower.create(&own, true).unwrap();
+        assert_eq!(read(&borrower.directory).unwrap().len(), 2);
+        borrower.retain(&last).unwrap();
+        borrower.retain(&last).unwrap();
+        let borrower = finish(borrower);
+        assert_eq!(read(&borrower.directory).unwrap().len(), 3);
+        owner.finish().unwrap();
+        assert!(first.is_dir() && last.is_file() && own.is_dir());
+        borrower.finish().unwrap();
+        for path in [first, last, own] {
+            assert!(!path.try_exists().unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_final_write_aborts_without_losing_the_original_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let shared = dir.join("shared");
+        let mut owner = open(dir);
+        owner.create(&shared, true).unwrap();
+        let owner = finish(owner);
+        let mut borrower = open(dir);
+        borrower.retain(&shared).unwrap();
+        let directory = borrower.directory.clone();
+        fs::create_dir(directory.join("pending.json")).unwrap();
+        assert!(matches!(borrower.finish(), Err(Error::Io(_))));
+        assert!(!directory.try_exists().unwrap());
+        assert!(shared.is_dir());
+        owner.finish().unwrap();
+        assert!(!shared.try_exists().unwrap());
+    }
+
+    #[test]
+    #[ignore = "manual Linux mount journal benchmark; run in release mode"]
+    fn benchmark_mount_journal() {
+        for (created, retained) in [(0, 0), (1, 0), (8, 0), (0, 1), (0, 8), (1, 8)] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let shared: Vec<_> = (0..retained)
+                .map(|i| dir.join(format!("shared-{i}")))
+                .collect();
+            let fresh: Vec<_> = (0..created)
+                .map(|i| dir.join(format!("fresh-{i}")))
+                .collect();
+            let owner = if shared.is_empty() {
+                None
+            } else {
+                let mut owner = open(dir);
+                for path in &shared {
+                    owner.create(path, true).unwrap();
+                }
+                Some(finish(owner))
+            };
+            let measure = || {
+                let start = Instant::now();
+                let mut registry = open(dir);
+                for path in &shared {
+                    registry.retain(path).unwrap();
+                }
+                for path in &fresh {
+                    registry.create(path, true).unwrap();
+                }
+                let lease = finish(registry);
+                let elapsed = start.elapsed();
+                assert_eq!(
+                    read(&lease.directory).unwrap().len(),
+                    shared.len() + fresh.len()
+                );
+                lease.finish().unwrap();
+                elapsed.as_nanos()
+            };
+            measure();
+            let mut times = [0; 21];
+            for sample in &mut times {
+                *sample = measure();
+            }
+            times.sort_unstable();
+            println!(
+                "created={created} retained={retained} median_ns={}",
+                times[times.len() / 2]
+            );
+            if let Some(owner) = owner {
+                owner.finish().unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod contention {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        time::Instant,
+    };
+
+    fn open(dir: &Path) -> Registry {
+        Registry::open_in(dir, vec![private_root(dir.to_owned()).unwrap()]).unwrap()
+    }
+
+    fn handoff(registry: Registry) -> MountLease {
+        let (lease, sync) = registry.finish().unwrap();
+        drop(sync);
+        lease
+    }
+
+    #[test]
+    fn empty_and_shared_leases_preserve_live_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let shared = dir.join("shared");
+        let mut owner = open(dir);
+        owner.create(&shared, true).unwrap();
+        let owner = handoff(owner);
+        let empty = handoff(open(dir));
+        let mut other = open(dir);
+        other.retain(&shared).unwrap();
+        let other = handoff(other);
+        let directory = empty.directory.clone();
+        empty.finish().unwrap();
+        assert!(!directory.try_exists().unwrap());
+        owner.finish().unwrap();
+        assert!(shared.is_dir());
+        other.finish().unwrap();
+        assert!(!shared.try_exists().unwrap());
+    }
+
+    #[test]
+    fn abandoned_targets_are_recovered_on_next_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let empty = handoff(open(dir));
+        let path = dir.join("abandoned");
+        let mut owner = open(dir);
+        owner.create(&path, true).unwrap();
+        drop(handoff(owner));
+        empty.finish().unwrap();
+        let next = open(dir);
+        assert!(!path.try_exists().unwrap());
+        next.abort().unwrap();
+    }
+
+    #[test]
+    fn concurrent_collection_preserves_the_current_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("target");
+        let moved = dir.join("moved");
+        let mut first = open(dir);
+        first.create(&path, true).unwrap();
+        let first = handoff(first);
+        fs::rename(&path, &moved).unwrap();
+        let mut second = open(dir);
+        second.create(&path, true).unwrap();
+        let second = handoff(second);
+        let mut borrower = open(dir);
+        borrower.retain(&path).unwrap();
+        let borrower = handoff(borrower);
+        let empty = handoff(open(dir));
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for lease in [first, second, empty] {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    lease.finish().unwrap();
+                });
+            }
+        });
+        assert!(path.is_dir());
+        borrower.finish().unwrap();
+        assert!(!path.try_exists().unwrap());
+        assert!(moved.is_dir());
+    }
+
+    const WORKER: &str = "MAKA_MOUNT_BENCH_ROOT";
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_contention() {
+        if let Some(dir) = std::env::var_os(WORKER) {
+            let dir = PathBuf::from(dir);
+            println!("\nready");
+            for line in io::stdin().lock().lines() {
+                let shared = line.unwrap() == "shared";
+                let start = Instant::now();
+                let mut registry = open(&dir);
+                if shared {
+                    registry.retain(&dir.join("target-0")).unwrap();
+                }
+                handoff(registry).finish().unwrap();
+                println!("{}", start.elapsed().as_nanos());
+            }
+            return;
+        }
+
+        for (active, request) in [(0, "empty"), (64, "empty"), (64, "shared")] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut owners = Vec::new();
+            for i in 0..active {
+                let mut registry = open(dir);
+                registry
+                    .create(&dir.join(format!("target-{i}")), true)
+                    .unwrap();
+                owners.push(handoff(registry));
+            }
+            for workers in [1, 2, 4, 8, 16] {
+                let mut pool = Vec::new();
+                for _ in 0..workers {
+                    let mut child = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--ignored",
+                            "--exact",
+                            "linux::mounts::contention::benchmark_contention",
+                            "--nocapture",
+                        ])
+                        .env(WORKER, dir)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+                    assert!(lines.any(|line| line.unwrap() == "ready"));
+                    pool.push((child, lines));
+                }
+                let mut samples = Vec::new();
+                let start = Instant::now();
+                for _ in 0..20 {
+                    for (child, _) in &mut pool {
+                        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+                    }
+                    for (_, lines) in &mut pool {
+                        let ns = lines.next().unwrap().unwrap().parse::<u64>().unwrap();
+                        samples.push(ns);
+                    }
+                }
+                let rate = samples.len() as f64 / start.elapsed().as_secs_f64();
+                samples.sort_unstable();
+                let p95 = samples[samples.len() * 95 / 100 - 1] as f64 / 1e6;
+                println!(
+                    "\nactive={active} request={request} workers={workers} ops={rate:.2} p95_ms={p95:.4}"
+                );
+                for (mut child, _lines) in pool {
+                    assert!(child.wait().unwrap().success());
+                }
+            }
+            for lease in owners {
+                lease.finish().unwrap();
+            }
+            assert_eq!(
+                fs::read_dir(private_root(dir.to_owned()).unwrap())
+                    .unwrap()
+                    .count(),
+                1
+            );
+        }
+    }
 }

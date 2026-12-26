@@ -30,7 +30,7 @@ import {
   View,
   type JSX,
 } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
 import {

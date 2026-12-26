@@ -107,12 +107,14 @@ fn input_measures_its_placeholder_and_reports_its_content_box() {
 #[test]
 fn input_font_features_follow_the_native_editor_capability() {
     let features = crate::FontFeatureSettings::parse("'pnum' 1").unwrap();
+    let axes = crate::FontVariationSettings::parse("'wdth' 75").unwrap();
     for native in [false, true] {
         let mut c = input_core();
         c.text_engine.native_input.set(native);
         c.apply(style_op(
             2,
             &[
+                ("fontVariationSettings", StyleValue::Str("'wdth' 75")),
                 ("fontFeatureSettings", StyleValue::Str("'pnum' 1")),
                 ("fontVariant", StyleValue::Str("tabular-nums")),
             ],
@@ -120,12 +122,14 @@ fn input_font_features_follow_the_native_editor_capability() {
         .unwrap();
         let batch = c.commit().unwrap();
         assert!(batch.items.iter().any(|i| matches!(i,
-            MountItem::Input { id: 2, config } if config.style.font_feature_settings == features)));
+            MountItem::Input { id: 2, config } if config.style.font_feature_settings == features
+                && config.style.font_variation_settings == axes)));
         let key = c.key(2).unwrap();
         let layout = c.nodes[key as usize].layout.unwrap();
         let body_features = if native { Default::default() } else { features };
         let cx = c.text_cx(layout);
         assert_eq!(cx.text.spans[0].style.font_feature_settings, features);
+        assert_eq!(cx.text.spans[0].style.font_variation_settings, axes);
         assert_eq!(
             cx.field.as_ref().unwrap().text.spans[0]
                 .style
@@ -137,6 +141,10 @@ fn input_font_features_follow_the_native_editor_capability() {
         c.commit();
         let cx = c.text_cx(layout);
         assert_eq!(cx.text.spans[0].style.font_feature_settings, body_features);
+        assert_eq!(
+            cx.text.spans[0].style.font_variation_settings,
+            if native { Default::default() } else { axes }
+        );
         assert!(
             cx.text.spans[0]
                 .style
@@ -834,4 +842,745 @@ fn an_input_far_off_screen_through_a_resize_is_not_mounted_as_text() {
     if let Some(batch) = c.commit() {
         assert_eq!(texts(&batch), 0, "after the burst");
     }
+}
+
+/// Configurable engine for testing input relayout-skipping invariants:
+/// tracks live `Prepared` handles, supports non-uniform line height and
+/// per-character baseline shifts (simulating CJK / emoji font fallback).
+struct InputMetricsEngine {
+    uniform: bool,
+    tall_char: Option<(char, f32)>,
+    baseline_shift_char: Option<(char, f32)>,
+    measures: Cell<u32>,
+    prepares: Cell<u32>,
+    live: std::rc::Rc<Cell<usize>>,
+}
+
+struct TrackedInputPrepared {
+    text: String,
+    font_size: f32,
+    max_lines: u32,
+    live: std::rc::Rc<Cell<usize>>,
+}
+
+impl Drop for TrackedInputPrepared {
+    fn drop(&mut self) {
+        self.live.set(self.live.get() - 1);
+    }
+}
+
+impl InputMetricsEngine {
+    fn new(uniform: bool) -> Self {
+        Self {
+            uniform,
+            tall_char: None,
+            baseline_shift_char: None,
+            measures: Cell::new(0),
+            prepares: Cell::new(0),
+            live: std::rc::Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn line_height_of(&self, prepared: &TrackedInputPrepared) -> f32 {
+        let base = if prepared.font_size > 0.0 {
+            (prepared.font_size * 1.25).round()
+        } else {
+            16.0
+        };
+        if let Some((ch, extra)) = self.tall_char
+            && prepared.text.contains(ch)
+        {
+            base + extra
+        } else {
+            base
+        }
+    }
+}
+
+impl TextEngine for InputMetricsEngine {
+    type Prepared = TrackedInputPrepared;
+
+    fn uniform_input_line_height(&self) -> bool {
+        self.uniform
+    }
+
+    fn prepare(&self, text: &AttributedText) -> TrackedInputPrepared {
+        self.prepares.set(self.prepares.get() + 1);
+        self.live.set(self.live.get() + 1);
+        let font_size = text
+            .paragraph_strut
+            .map(|s| s.font_size.0)
+            .or_else(|| text.spans.first().map(|s| s.style.font_size.0))
+            .unwrap_or(14.0);
+        TrackedInputPrepared {
+            text: text.text.clone(),
+            font_size,
+            max_lines: text.max_lines,
+            live: self.live.clone(),
+        }
+    }
+
+    fn measure(&self, prepared: &TrackedInputPrepared, max_width: Option<Points>) -> Size<Points> {
+        self.measures.set(self.measures.get() + 1);
+        const CHAR_W: f32 = 8.0;
+        let line_h = self.line_height_of(prepared);
+        let mut max_w = 0.0f32;
+        let mut lines = 0u32;
+        for para in prepared.text.split('\n') {
+            let chars = para.chars().count().max(1) as f32;
+            let w = chars * CHAR_W;
+            match max_width.map(|m| m.0) {
+                Some(max) if max > 0.0 && w > max && prepared.max_lines != 1 => {
+                    let per_line = (max / CHAR_W).floor().max(1.0);
+                    lines += (chars / per_line).ceil().max(1.0) as u32;
+                    max_w = max_w.max(max);
+                }
+                _ => {
+                    lines += 1;
+                    max_w = max_w.max(w);
+                }
+            }
+        }
+        if prepared.max_lines > 0 {
+            lines = lines.min(prepared.max_lines);
+        }
+        size_pt(max_w, lines as f32 * line_h)
+    }
+
+    fn first_baseline(&self, prepared: &TrackedInputPrepared, _width: Points) -> Option<Points> {
+        let base = self.line_height_of(prepared) * 0.75;
+        let shift = self
+            .baseline_shift_char
+            .filter(|(ch, _)| prepared.text.contains(*ch))
+            .map_or(0.0, |(_, s)| s);
+        Some(Points(base + shift))
+    }
+
+    fn layout(&self, _: &TrackedInputPrepared, _: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new(()))
+    }
+}
+
+fn assert_no_prepared_handles(c: &Core<InputMetricsEngine>) {
+    assert_eq!(
+        c.text_engine.live.get(),
+        0,
+        "all TextContext::prepared handles must be released after commit"
+    );
+    for (_, node) in c.nodes.iter() {
+        if let Some(layout) = node.layout
+            && let Some(LeafContext::Text(cx)) = c.layout.get_node_context(layout)
+        {
+            assert!(
+                cx.prepared.is_none(),
+                "cx.prepared leaked on node {}",
+                node.id
+            );
+            assert!(
+                cx.field.as_ref().is_none_or(|f| f.prepared.is_none()),
+                "cx.field.prepared leaked on node {}",
+                node.id
+            );
+        }
+    }
+}
+
+#[test]
+fn single_line_input_typing_skips_relayout_across_sizing_modes() {
+    use StyleValue::Number;
+    struct Case<'a> {
+        label: &'a str,
+        uniform: bool,
+        style: &'a [(&'a str, StyleValue<'a>)],
+        zero_measure: bool,
+    }
+    let cases = [
+        Case {
+            label: "fixed_height_non_uniform",
+            uniform: false,
+            style: &[("width", Number(200.0)), ("height", Number(36.0))],
+            zero_measure: true,
+        },
+        Case {
+            label: "min_height_non_uniform",
+            uniform: false,
+            style: &[("width", Number(200.0)), ("minHeight", Number(36.0))],
+            zero_measure: false,
+        },
+        Case {
+            label: "auto_height_non_uniform",
+            uniform: false,
+            style: &[("width", Number(200.0)), ("padding", Number(6.0))],
+            zero_measure: false,
+        },
+        Case {
+            label: "auto_height_uniform",
+            uniform: true,
+            style: &[("width", Number(200.0)), ("padding", Number(6.0))],
+            zero_measure: true,
+        },
+    ];
+
+    for Case {
+        label,
+        uniform,
+        style: style_pairs,
+        zero_measure,
+    } in cases
+    {
+        let mut c = Core::new(InputMetricsEngine::new(uniform), size_pt(320.0, 200.0));
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Input,
+                },
+                style_op(2, style_pairs),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        assert_no_prepared_handles(&c);
+
+        let root_layout = c.nodes[c.root as usize].layout.unwrap();
+        for (i, text) in ["a", "ab", "abc", "abcd"].into_iter().enumerate() {
+            let layouts_before = c.work_counts().layouts;
+            let measures_before = c.text_engine.measures.get();
+            let cull_epoch_before = c.cull_epoch;
+
+            c.input_changed(2, text, i as u32 + 1);
+            assert!(
+                !c.needs_layout && !c.layout.dirty(root_layout),
+                "{label}: typing {text:?} should not dirty layout"
+            );
+            assert!(
+                c.commit().is_none(),
+                "{label}: typing {text:?} should emit no mount batch"
+            );
+            assert_eq!(
+                c.work_counts().layouts,
+                layouts_before,
+                "{label}: typing {text:?} should run 0 layouts"
+            );
+            assert_eq!(
+                c.cull_epoch, cull_epoch_before,
+                "{label}: typing {text:?} should not bump cull_epoch"
+            );
+            if zero_measure {
+                assert_eq!(
+                    c.text_engine.measures.get(),
+                    measures_before,
+                    "{label}: typing {text:?} should avoid measuring value text"
+                );
+            }
+            assert_no_prepared_handles(&c);
+        }
+    }
+}
+
+#[test]
+fn single_line_input_relayouts_when_non_uniform_line_height_grows() {
+    use StyleValue::Number;
+    let mut engine = InputMetricsEngine::new(false);
+    // Simulate a fallback CJK / emoji glyph making the line 8pt taller.
+    engine.tall_char = Some(('漢', 8.0));
+    let mut c = Core::new(engine, size_pt(320.0, 200.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            style_op(2, &[("padding", Number(6.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Input,
+            },
+            style_op(3, &[("padding", Number(6.0)), ("minHeight", Number(40.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Input,
+            },
+            style_op(4, &[("padding", Number(6.0)), ("height", Number(40.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let first = c.commit().unwrap();
+    // Base line height at 14pt is 18pt + 12pt padding = 30pt; node 3 clamped to minHeight 40pt.
+    assert_eq!(frame_of(&first, 2).map(|f| f.size.height.0), Some(30.0));
+    assert_eq!(frame_of(&first, 3).map(|f| f.size.height.0), Some(40.0));
+    assert_eq!(frame_of(&first, 4).map(|f| f.size.height.0), Some(40.0));
+
+    // ASCII keeps height 30pt: skips relayout.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(2, "hello", 1);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+
+    // Fallback glyph grows auto-height input from 30pt to 38pt: must relayout.
+    c.input_changed(2, "hello漢", 2);
+    assert!(c.needs_layout);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(38.0));
+    assert_no_prepared_handles(&c);
+
+    // On minHeight 40pt input, ASCII skips relayout; fallback glyph stays clamped
+    // at 40pt (no frame change) even if Taffy's ContentSize basis changed.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(3, "hello", 1);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    c.input_changed(3, "hello漢", 2);
+    assert!(c.commit().is_none_or(|b| frame_of(&b, 3).is_none()));
+    assert_no_prepared_handles(&c);
+
+    // On fixed height 40pt input (default minHeight: 0), even a taller fallback
+    // glyph skips both measurement and relayout.
+    let layouts_before = c.work_counts().layouts;
+    let measures_before = c.text_engine.measures.get();
+    c.input_changed(4, "hello漢", 1);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_eq!(c.text_engine.measures.get(), measures_before);
+    assert_no_prepared_handles(&c);
+
+    // Deleting the fallback glyph shrinks node 2 back to 30pt: must relayout.
+    c.input_changed(2, "hello", 3);
+    assert!(c.needs_layout);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(30.0));
+    assert_no_prepared_handles(&c);
+}
+
+#[test]
+fn multiline_input_skips_unchanged_and_max_height_relayouts_and_grows_or_shrinks_on_wrap() {
+    use StyleValue::Number;
+    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(200.0, 400.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+            style_op(
+                2,
+                &[
+                    ("width", Number(172.0)),
+                    ("padding", Number(6.0)),
+                    ("maxHeight", Number(66.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    // Content width = 160pt (20 chars/line), line height = 18pt, padding = 12pt.
+    // 1 line = 30pt, 2 lines = 48pt, 3 lines = 66pt (maxHeight), 4+ lines = 66pt.
+    let first = c.commit().unwrap();
+    assert_eq!(frame_of(&first, 2).map(|f| f.size.height.0), Some(30.0));
+
+    // Typing on the same line: skips relayout.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(2, "hello world", 1);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_no_prepared_handles(&c);
+
+    // Wrapping to line 2: must relayout and grow to 48pt.
+    c.input_changed(2, &"x".repeat(25), 2);
+    assert!(c.needs_layout);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(48.0));
+
+    // Continuing on line 2: skips relayout.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(2, &"x".repeat(30), 3);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+
+    // Growing to 3 lines (hits maxHeight = 66pt): must relayout.
+    c.input_changed(2, &"x".repeat(50), 4);
+    assert!(c.needs_layout);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(66.0));
+
+    // Continuing past maxHeight (4 lines, 8 lines): clamped at 66pt, skips relayout.
+    for (count, len) in [(5, 70), (6, 150), (7, 90)] {
+        let layouts_before = c.work_counts().layouts;
+        c.input_changed(2, &"x".repeat(len), count);
+        assert!(
+            !c.needs_layout,
+            "len={len} should stay clamped at maxHeight"
+        );
+        assert!(c.commit().is_none());
+        assert_eq!(c.work_counts().layouts, layouts_before);
+        assert_no_prepared_handles(&c);
+    }
+
+    // Deleting back below maxHeight (2 lines = 48pt): must relayout and shrink.
+    c.input_changed(2, &"x".repeat(25), 8);
+    assert!(c.needs_layout);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(48.0));
+    assert_no_prepared_handles(&c);
+}
+
+#[test]
+fn skipped_relayout_still_reports_content_size_change_and_ime_settle() {
+    use StyleValue::Number;
+    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(320.0, 200.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Placeholder("Placeholder".into()),
+            },
+            style_op(2, &[("width", Number(200.0)), ("height", Number(40.0))]),
+            Op::Listen {
+                id: 2,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Multiline(true),
+            },
+            style_op(3, &[("width", Number(100.0)), ("height", Number(80.0))]),
+            Op::Listen {
+                id: 3,
+                event: EventKind::ContentSizeChange,
+                enabled: true,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let content_sizes = |c: &mut Core<InputMetricsEngine>, target: NodeId| {
+        js_events(c)
+            .into_iter()
+            .filter(|(id, kind, _)| *id == target && *kind == EventKind::ContentSizeChange)
+            .map(|(_, _, p)| match p {
+                EventPayload::Map(fields) => {
+                    let mut w = 0.0;
+                    let mut h = 0.0;
+                    for (k, v) in fields {
+                        if let ("width", PayloadValue::Number(n)) = (k, &v) {
+                            w = *n;
+                        } else if let ("height", PayloadValue::Number(n)) = (k, &v) {
+                            h = *n;
+                        }
+                    }
+                    (w, h)
+                }
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    c.commit().unwrap();
+    let _ = js_events(&mut c);
+
+    // Single-line fixed-height input: typing skips relayout & emits no Frame,
+    // yet accurately reports width changes via ContentSizeChange.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(2, "abc", 1);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_eq!(content_sizes(&mut c, 2), vec![(24.0, 18.0)]);
+    assert_no_prepared_handles(&c);
+
+    // Typing text equal to the placeholder flips `placeholder_measured` without
+    // relayout and still reports the value's content size; clearing reports empty line.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(2, "Placeholder", 2);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_eq!(content_sizes(&mut c, 2), vec![(88.0, 18.0)]);
+    c.input_changed(2, "", 3);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_eq!(content_sizes(&mut c, 2), vec![(8.0, 18.0)]);
+
+    // Multiline fixed-height input: IME composition wrapping across lines skips
+    // relayout (height fixed at 80pt) while reporting composition size and
+    // re-reporting the settled size on commit without relayout.
+    let layouts_before = c.work_counts().layouts;
+    let two_lines = "x".repeat(20);
+    c.input_composing(3, Some(&two_lines));
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_eq!(content_sizes(&mut c, 3), vec![(100.0, 36.0)]);
+
+    c.input_changed(3, &two_lines, 1);
+    c.input_composing(3, None);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+    assert_eq!(content_sizes(&mut c, 3), vec![(100.0, 36.0)]);
+    assert_no_prepared_handles(&c);
+}
+
+#[test]
+fn baseline_aligned_input_relayouts_when_baseline_changes_and_skips_when_unchanged() {
+    use StyleValue::{Number, Str};
+    for uniform in [false, true] {
+        let mut engine = InputMetricsEngine::new(uniform);
+        engine.baseline_shift_char = Some(('g', 4.0));
+        let mut c = Core::new(engine, size_pt(320.0, 200.0));
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                style_op(
+                    2,
+                    &[
+                        ("flexDirection", Str("row")),
+                        ("alignItems", Str("baseline")),
+                    ],
+                ),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Input,
+                },
+                style_op(3, &[("width", Number(120.0)), ("height", Number(36.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 5,
+                    text: "Label".into(),
+                },
+                Op::Insert {
+                    parent: 4,
+                    child: 5,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        let first = c.commit().unwrap();
+        let label_y0 = frame_of(&first, 4).unwrap().origin.y.0;
+
+        // Typing without baseline change skips relayout.
+        let layouts_before = c.work_counts().layouts;
+        c.input_changed(3, "aaa", 1);
+        assert!(
+            !c.needs_layout,
+            "uniform={uniform}: unchanged baseline should skip relayout"
+        );
+        assert!(c.commit().is_none());
+        assert_eq!(c.work_counts().layouts, layouts_before);
+
+        // Typing a character that shifts first_baseline must trigger relayout and shift sibling.
+        c.input_changed(3, "aaag", 2);
+        assert!(
+            c.needs_layout,
+            "uniform={uniform}: shifted baseline must trigger relayout"
+        );
+        let batch = c.commit().unwrap();
+        let label_y1 = frame_of(&batch, 4).unwrap().origin.y.0;
+        assert!(
+            (label_y1 - label_y0 - 4.0).abs() < 0.01,
+            "uniform={uniform}: sibling should shift by +4pt ({label_y0} -> {label_y1})"
+        );
+        assert_no_prepared_handles(&c);
+    }
+}
+
+#[test]
+fn input_font_placeholder_and_multiline_prop_changes_still_relayout() {
+    use StyleValue::Number;
+    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(200.0, 400.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Placeholder("short".into()),
+            },
+            style_op(2, &[("width", Number(100.0)), ("fontSize", Number(14.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let first = c.commit().unwrap();
+    assert_eq!(frame_of(&first, 2).map(|f| f.size.height.0), Some(18.0));
+
+    // Font size change alters `field` and must relayout to the new line height.
+    c.apply(style_op(
+        2,
+        &[("width", Number(100.0)), ("fontSize", Number(24.0))],
+    ))
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(30.0));
+
+    // Enabling multiline with a long value must relayout and wrap.
+    c.input_changed(2, &"x".repeat(30), 1);
+    c.commit();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Multiline(true),
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(
+        frame_of(&batch, 2).unwrap().size.height.0 > 30.0,
+        "switching to multiline must grow wrapped input"
+    );
+
+    // Clearing value and changing placeholder to a multi-line string must relayout.
+    c.input_changed(2, "", 2);
+    c.commit();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Placeholder("line1\nline2\nline3".into()),
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(90.0));
+    assert_no_prepared_handles(&c);
+}
+
+#[test]
+fn shrinking_fixed_height_input_relayouts_when_auto_min_size_grows() {
+    use StyleValue::{Number, Str};
+    // A 60pt-tall multiline input with `flexShrink: 1` and explicit
+    // `minHeight: auto` inside a 30pt column shrinks down to its content's
+    // automatic min-size (18pt -> clamped to container 30pt) on 1 line, then
+    // must grow to 54pt when 3 lines push its CSS Flexbox §4.5 automatic
+    // min-size above 30pt.
+    let mut c = Core::new(InputMetricsEngine::new(false), size_pt(200.0, 200.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("width", Number(100.0)), ("height", Number(30.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 2,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Multiline(true),
+            },
+            style_op(
+                2,
+                &[
+                    ("width", Number(100.0)),
+                    ("height", Number(60.0)),
+                    ("minHeight", Str("auto")),
+                    ("flexShrink", Number(1.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let first = c.commit().unwrap();
+    assert_eq!(frame_of(&first, 2).map(|f| f.size.height.0), Some(30.0));
+
+    // Staying on 1 line keeps automatic min-size at 18pt: skips relayout.
+    let layouts_before = c.work_counts().layouts;
+    c.input_changed(2, "abc", 1);
+    assert!(!c.needs_layout);
+    assert!(c.commit().is_none());
+    assert_eq!(c.work_counts().layouts, layouts_before);
+
+    // Typing 3 lines raises automatic min-size to 54pt: must relayout and grow.
+    c.input_changed(2, "a\nb\nc", 2);
+    assert!(c.needs_layout);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2).map(|f| f.size.height.0), Some(54.0));
+    assert_no_prepared_handles(&c);
 }

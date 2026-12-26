@@ -52,9 +52,7 @@ mount(() => {
         valueCount={count()}
         sourceOffset={0}
         pasteFiles={true}
-        tokenColor="#ffffff"
-        tokenBackgroundColor="#000000"
-        tokenIcon=""
+        linkColor="#ffffff"
         style={{ height: 80 }}
         onFocus={() => focused.set(true)}
         onChange={(event) => {

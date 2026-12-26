@@ -43,6 +43,8 @@ on:
       - "tests/compat/rust/generic-maps/**"
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
+      - "tests/web/set-shader/**"
+      - "tests/web/tree/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -211,6 +213,8 @@ jobs:
         run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked -- --nocapture
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
+      - name: Test Tree row disposal in Chrome
+        run: ./target/debug/nsh test tests/web/tree --target web
       - name: Publish the Rust gallery for the web
         run: |
           # nsh.json "root": a Rust app, mounted with no QuickJS.

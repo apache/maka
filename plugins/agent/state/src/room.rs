@@ -1451,10 +1451,10 @@ impl Statement for SetHomeAvatarStatement {
     fn execute(&self, c: &Connection) -> Result<Prepared<Self::Value>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         ensure_room_writable(c, &owner, &self.session)?;
-        if let Some(id) = &self.avatar_id {
-            if !is_valid_room_avatar_id(id) {
-                return Err(invalid("Invalid Room avatar identifier"));
-            }
+        if let Some(id) = &self.avatar_id
+            && !is_valid_room_avatar_id(id)
+        {
+            return Err(invalid("Invalid Room avatar identifier"));
         }
         if self.avatar_id.is_some() != self.upload.is_some() {
             return Err(invalid(
@@ -1972,16 +1972,26 @@ fn load_remote_members(
     Ok(members)
 }
 
-fn push_guest_membership_members(
-    members: &mut Vec<RoomMember>,
-    id: &str,
+struct GuestMembershipRow<'a> {
+    id: &'a str,
     human_name: String,
     agent_title: Option<String>,
     at: Option<u64>,
     human_avatar: Option<String>,
     agent_avatar: Option<String>,
     active: bool,
-) {
+}
+
+fn push_guest_membership_members(members: &mut Vec<RoomMember>, row: GuestMembershipRow<'_>) {
+    let GuestMembershipRow {
+        id,
+        human_name,
+        agent_title,
+        at,
+        human_avatar,
+        agent_avatar,
+        active,
+    } = row;
     let owner_name = invite::non_empty_name(&human_name);
     let mut human = RoomMember::projected(format!("guest_human_{id}"), human_name, at)
         .with_avatar_id(human_avatar);
@@ -2020,13 +2030,15 @@ fn load_page_guests(
         active_ids.insert(id.clone());
         push_guest_membership_members(
             &mut members,
-            &id,
-            human_name,
-            agent_title,
-            at,
-            human_avatar,
-            agent_avatar,
-            true,
+            GuestMembershipRow {
+                id: &id,
+                human_name,
+                agent_title,
+                at,
+                human_avatar,
+                agent_avatar,
+                active: true,
+            },
         );
     }
     let missing: Vec<&str> = referenced
@@ -2054,13 +2066,15 @@ fn load_page_guests(
             {
                 push_guest_membership_members(
                     &mut members,
-                    id,
-                    human_name,
-                    agent_title,
-                    Some(unsigned(at)?),
-                    human_avatar,
-                    agent_avatar,
-                    false,
+                    GuestMembershipRow {
+                        id,
+                        human_name,
+                        agent_title,
+                        at: Some(unsigned(at)?),
+                        human_avatar,
+                        agent_avatar,
+                        active: false,
+                    },
                 );
             }
         }

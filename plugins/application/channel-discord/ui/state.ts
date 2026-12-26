@@ -315,6 +315,7 @@ export function createDiscordSettingsStore(
     clearError();
   };
 
+  let loadedOnce = false;
   const load = async (silent = false): Promise<void> => {
     if (disposed) return;
     if (!settings) {
@@ -338,6 +339,7 @@ export function createDiscordSettingsStore(
       const own = filterDiscordAccounts(snapshot.channels);
       accounts.set(own);
       installations.set(snapshot.installations ?? []);
+      loadedOnce = true;
       const validIds = new Set(own.map((ch) => ch.id));
       const nextProfiles: Record<string, BotProfileMeta> = {};
       for (const [id, profile] of Object.entries(profiles())) {
@@ -365,7 +367,7 @@ export function createDiscordSettingsStore(
       if (editingAccountId() !== null && !validIds.has(editingAccountId()!)) {
         discardDraft();
       }
-      if (!silent) clearError();
+      if (!silent || errorKey() === 'error.loadFailed') clearError();
     } catch {
       if (!disposed && !silent) errorKey.set('error.loadFailed');
     } finally {
@@ -714,7 +716,8 @@ export function createDiscordSettingsStore(
         }
       }, REFRESH_INTERVAL_MS);
     }
-    void load(false);
+    if (loadedOnce) clearError();
+    void load(loadedOnce);
   };
 
   const unmount = () => {

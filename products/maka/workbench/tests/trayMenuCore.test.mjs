@@ -542,3 +542,42 @@ test('shouldSuppressTrayLauncherReopen prevents immediate reopen after blur-dism
   // Wall-clock moving backwards never falsely suppresses
   assert.equal(shouldSuppressTrayLauncherReopen(1000, 999), false);
 });
+
+test('default tray menu includes restart above quit and gates it by canRestart and update installation', () => {
+  const defaults = defaultTrayMenuConfig('macos').items;
+  const restartIndex = defaults.findIndex(
+    (item) => item.kind === 'system' && item.id === 'restart',
+  );
+  const quitIndex = defaults.findIndex((item) => item.kind === 'system' && item.id === 'quit');
+  assert.ok(restartIndex >= 0);
+  assert.equal(restartIndex, quitIndex - 1);
+
+  // Available even before appReady when host supports restart
+  const preReady = makeContext({ appReady: false, canRestart: true });
+  const preReadyMenu = buildNativeTrayMenu(defaults, preReady.ctx);
+  assert.deepEqual(
+    preReadyMenu.map((item) => ('type' in item ? '---' : item.label)),
+    ['label:open-maka', '---', 'label:restart', 'label:quit'],
+  );
+  preReadyMenu[2].onSelect();
+  assert.deepEqual(preReady.ranSystem, ['restart']);
+
+  // Disabled while an update installation is in flight
+  const installing = makeContext({ canRestart: true, updateState: 'installing' });
+  const installingMenu = buildNativeTrayMenu(defaults, installing.ctx);
+  const restartItem = installingMenu.find(
+    (item) => 'label' in item && item.label === 'label:restart',
+  );
+  assert.deepEqual(restartItem, { label: 'label:restart', disabled: true });
+
+  // Preserved by normalizeTrayMenuItems and removable/reorderable like other non-protected items
+  const normalized = normalizeTrayMenuItems([
+    { kind: 'system', id: 'restart' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  assert.deepEqual(normalized, [
+    { kind: 'system', id: 'restart' },
+    { kind: 'system', id: 'quit' },
+  ]);
+  assert.deepEqual(removeTrayMenuItem(normalized, 0), [{ kind: 'system', id: 'quit' }]);
+});

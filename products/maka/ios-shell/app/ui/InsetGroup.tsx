@@ -136,6 +136,8 @@ export function GroupRow(props: {
   dividerInset?: number;
   accessible?: boolean;
   accessibilityLabel?: string;
+  accessibilityActions?: { name: string; label: string }[];
+  onAccessibilityAction?: (event: { actionName: string }) => void;
   testID?: string;
   onPress?: () => void;
 }) {
@@ -245,6 +247,8 @@ export function GroupRow(props: {
           <View
             testID={props.testID}
             accessible={props.accessible}
+            accessibilityActions={props.accessibilityActions}
+            onAccessibilityAction={props.onAccessibilityAction}
             accessibilityState={{ selected: props.selected, disabled: props.disabled }}
             accessibilityValue={props.accessible === false ? undefined : value()}
             accessibilityLabel={
@@ -260,6 +264,8 @@ export function GroupRow(props: {
           testID={props.testID}
           accessibilityLabel={props.accessibilityLabel ?? props.title}
           accessibilityState={{ selected: props.selected }}
+          accessibilityActions={props.accessibilityActions}
+          onAccessibilityAction={props.onAccessibilityAction}
           accessibilityValue={value()}
           onPress={props.onPress}
           class={`active:bg-row-pressed transition-colors duration-${motion.release} motion-reduce:transition-none`}

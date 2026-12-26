@@ -491,6 +491,20 @@ mod tests {
         assert_eq!(m.name, "acme-gauge");
         assert_eq!(m.module.as_deref(), Some("acme-gauge"));
         assert!(m.dependencies.is_empty());
+        // Nor are the demo's dependencies its own; an empty `"exports"` says
+        // the file is the nshm's, and keeps it a Rust nshm.
+        let dependencies = r#""dependencies": { "acme-camera": "^1" }"#;
+        fs::write(d.join("nsh.json"), format!("{{ {dependencies} }}")).unwrap();
+        let m = Manifest::read(&d, "acme-gauge").unwrap();
+        assert!(m.dependencies.is_empty());
+        fs::write(
+            d.join("nsh.json"),
+            format!(r#"{{ "exports": {{}}, {dependencies} }}"#),
+        )
+        .unwrap();
+        let m = Manifest::read(&d, "acme-gauge").unwrap();
+        assert_eq!(m.module.as_deref(), Some("acme-gauge"));
+        assert_eq!(m.dependencies[0].name, "acme-camera");
         // A platform nshm.
         fs::write(
             d.join("nsh.json"),

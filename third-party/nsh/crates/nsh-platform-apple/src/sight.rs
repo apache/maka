@@ -119,6 +119,16 @@ fn within(r: Span) -> Sight {
     }
 }
 
+/// The smallest rectangle holding `a` and `b`.
+fn union(a: Span, b: Span) -> Span {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+/// `r` (in a view's own space) in its parent's, where `frame` places it.
+fn moved(r: Span, frame: Span) -> Span {
+    (r.0 + frame.0, r.1 + frame.1, r.2 + frame.0, r.3 + frame.1)
+}
+
 /// Whether any of `rect` (in the content space `sight` is of) can be seen.
 pub fn admits(sight: Sight, rect: Span) -> bool {
     match sight {
@@ -155,6 +165,13 @@ pub trait Tree {
     /// The point its content shows from, the zoom it shows it at and
     /// whether it clips its children.
     fn content(&self, node: &Self::Node) -> ((f32, f32), f32, bool);
+
+    /// The area its descendants cover outside its frame, in its own space
+    /// (from its frame's top left), when they overflow it: read by
+    /// [`Sights::tree_shows`]. `None` by default.
+    fn overflow(&self, _node: &Self::Node) -> Option<Span> {
+        None
+    }
 }
 
 /// The ancestors resolved in one pass: each one's [`Sight`], shared by
@@ -186,6 +203,18 @@ impl<N> Sights<N> {
     /// entirely clipped away by its ancestors that clip (the top one, the
     /// root, always does: the window shows only it).
     pub fn shows<T: Tree<Node = N>>(&mut self, tree: &T, node: &N) -> bool {
+        self.sees(tree, node, false)
+    }
+
+    /// Whether any of `node` or of what overflows it ([`Tree::overflow`])
+    /// can be seen: what moves with it. A view with no area (a label's
+    /// zero-width anchor) or out of sight itself can still hold content
+    /// that shows, as in CSS.
+    pub fn tree_shows<T: Tree<Node = N>>(&mut self, tree: &T, node: &N) -> bool {
+        self.sees(tree, node, true)
+    }
+
+    fn sees<T: Tree<Node = N>>(&mut self, tree: &T, node: &N, overflow: bool) -> bool {
         match tree.parent(node) {
             None => tree.top_shown(node),
             Some(parent) => match self.sight(tree, parent) {
@@ -195,12 +224,20 @@ impl<N> Sights<N> {
                         return false;
                     }
                     let frame = tree.frame(node);
-                    match tree.transform(node) {
-                        None => admits(sight, frame),
-                        transform => {
-                            // Clip the inverse-mapped sight to the local box:
-                            // a nonempty box conservatively admits the frame.
-                            inner(sight, frame, ((0.0, 0.0), 1.0), true, transform) != Sight::Hidden
+                    let overflow = overflow.then(|| tree.overflow(node)).flatten();
+                    match (tree.transform(node), overflow) {
+                        (None, None) => admits(sight, frame),
+                        (None, Some(o)) => admits(sight, union(frame, moved(o, frame))),
+                        (transform, overflow) => {
+                            // The sight mapped back into its own space (a
+                            // conservative box), against its own box.
+                            let own = (0.0, 0.0, frame.2 - frame.0, frame.3 - frame.1);
+                            let area = overflow.map_or(own, |o| union(own, o));
+                            if area.2 <= area.0 || area.3 <= area.1 {
+                                return false;
+                            }
+                            let local = inner(sight, frame, ((0.0, 0.0), 1.0), false, transform);
+                            admits(local, area)
                         }
                     }
                 }
@@ -388,6 +425,7 @@ mod tests {
         zoom: Vec<f32>,
         clips: Vec<bool>,
         hidden: Vec<bool>,
+        overflow: Vec<Option<Span>>,
         top_shown: bool,
         reads: Cell<usize>,
     }
@@ -407,6 +445,7 @@ mod tests {
             self.zoom.push(1.0);
             self.clips.push(clips);
             self.hidden.push(false);
+            self.overflow.push(None);
             self.parent.len() - 1
         }
 
@@ -449,6 +488,52 @@ mod tests {
         fn transform(&self, node: &usize) -> Option<Matrix> {
             self.transform[*node]
         }
+
+        fn overflow(&self, node: &usize) -> Option<Span> {
+            self.overflow[*node]
+        }
+    }
+
+    /// What overflows a view moves with it: a view out of sight itself (a
+    /// label's zero-width anchor, a view left of its clipping parent)
+    /// holds content that shows.
+    #[test]
+    fn what_overflows_a_view_shows_with_it() {
+        let mut t = Fake {
+            top_shown: true,
+            ..Fake::default()
+        };
+        let root = t.add(None, (0.0, 0.0, 400.0, 300.0), (0.0, 0.0), true);
+        let clip = t.add(Some(root), (0.0, 0.0, 400.0, 300.0), (0.0, 0.0), true);
+        // A label centered on a zero-width anchor overflows it both ways.
+        let anchor = t.add(Some(clip), (50.0, 240.0, 50.0, 280.0), (0.0, 0.0), false);
+        t.overflow[anchor] = Some((-22.0, 0.0, 22.0, 40.0));
+        // Left of the clip, holding a box that reaches into it.
+        let outside = t.add(Some(clip), (-30.0, 240.0, -20.0, 280.0), (0.0, 0.0), false);
+        t.overflow[outside] = Some((0.0, 0.0, 130.0, 40.0));
+        // The same without content: nothing of it shows.
+        let bare = t.add(Some(clip), (50.0, 240.0, 50.0, 280.0), (0.0, 0.0), false);
+        let mut sights = Sights::default();
+        for view in [anchor, outside] {
+            assert!(!sights.shows(&t, &view));
+            assert!(sights.tree_shows(&t, &view));
+        }
+        assert!(!sights.tree_shows(&t, &bare));
+        // With a transform of its own (a label gliding).
+        let glide = Some(Matrix::of(nsh_core::TransformKind::TranslateX, 1.0));
+        t.transform[anchor] = glide;
+        t.transform[bare] = glide;
+        let mut sights = Sights::default();
+        assert!(!sights.shows(&t, &anchor));
+        assert!(sights.tree_shows(&t, &anchor));
+        assert!(!sights.tree_shows(&t, &bare));
+        // What overflows is still clipped: below the window, none shows.
+        t.frame[anchor] = (50.0, 400.0, 50.0, 440.0);
+        assert!(!Sights::default().tree_shows(&t, &anchor));
+        t.transform[anchor] = None;
+        assert!(!Sights::default().tree_shows(&t, &anchor));
+        t.frame[outside] = (-30.0, 400.0, -20.0, 440.0);
+        assert!(!Sights::default().tree_shows(&t, &outside));
     }
 
     #[test]

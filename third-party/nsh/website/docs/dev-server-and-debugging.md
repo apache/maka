@@ -163,6 +163,10 @@ What happens to your app:
   instances render again with the new code; components whose code did not change keep their instances, and with them
   their signals and state. Edit a button's style and the
   screen stays where it was, with the same input text and scroll position.
+- **The field you type in keeps the focus.** When its component renders again, the field stays focused with the caret
+  where it was, and a phone's keyboard stays up. Text kept in a signal outside the component stays too. An `Editor` or
+  `RichEditor` keeps the focus but not the caret, and in a browser the field keeps the focus only while the browser's
+  window is the active one.
 - **Modules that changed run again**, and so do the modules importing a changed module that cannot take the update
   by itself, up to the entry. Module-level code therefore runs again, except for what keeps its state:
 - **Top-level signals and navigation stacks keep their state**: a `const` made by `signal(…)` or `createNavStack(…)` at the
@@ -170,6 +174,9 @@ What happens to your app:
   change the initializer (`signal(0)` to `signal(10)`) to start afresh.
 - **Top-level `context()` objects keep their identity**, taking the new default value, so providers and consumers in
   different modules keep matching.
+- **Top-level effects, computeds and resources are made again.** An old `effect` ends before its module runs again. An
+  old `computed` or `resource` keeps running only while something reads it, such as a component you did not edit. On
+  the web, the old ones keep running until you reload the page.
 - **Editing the entry keeps the app mounted.** `mount(App)` (or `mount(() => <App />)`) run again with the same
   component keeps what it mounted: only the components you edited render again. Edit `App` itself and it renders
   again, with what it renders (their own state starts afresh), but a navigator made at the top of the module keeps its
@@ -264,7 +271,13 @@ pipe. An iOS app embedding `NativeShell.xcframework` logs the same lines under i
 console shows them while Xcode runs it, also with `OS_ACTIVITY_MODE=disable` in the scheme.
 
 Android apps log to logcat (`adb logcat -s nsh`), Windows apps to the debugger's output (`OutputDebugString`, which
-DebugView and Visual Studio show) and Linux apps to their standard error.
+DebugView and Visual Studio show) and Linux apps to their standard error. On Android a panic of Rust code is logged
+too, as an error starting with `panic:` with the thread, the place and the message, also when the app has a logger of
+its own.
+
+An app can collect these lines itself: a `log` logger its own crate installs in its `#[native_module]` entry
+(`log::set_logger`) takes the place of NSH's in the app, with the level it sets, and also gets the app's uncaught
+exceptions and unhandled rejections. This works on macOS, iOS, Windows, Linux and Android.
 
 #### Log files and levels on the desktop
 
@@ -363,6 +376,32 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 `nsh build` writes the map as `bundle.js.map`; an embedding app that loads a bundle from a folder reads it from next to
 the bundle, and [signed packages](./signed-packages.md) carry it too, unless it is kept next to the package and applied
 with `nsh symbolicate` ([Errors from published packages](./signed-packages.md#errors-from-published-packages)).
+
+### Errors from a packaged app
+
+`nsh package` writes the map next to the package and leaves it out of the app, so what you hand out does not contain
+your sources:
+
+```text
+✓ Wrote the source map to .nsh/out/Notes-macos.map (6.1 KB)
+```
+
+The packaged app logs positions in the bundle. `nsh symbolicate` turns them into yours, in one stack or a whole log
+file:
+
+```sh
+nsh symbolicate .nsh/out/Notes-macos.map app.log
+```
+
+```text
+2026-12-23T11:01:06.399Z ERROR js: uncaught exception: Error: boom
+    at a (App.tsx:4:3)
+```
+
+The file is named `<Name>-<target>.map`, and the next `nsh package` for that target replaces it. A map fits only the
+build it was written with, so keep it with each release, and leave it out when you upload the packages: it holds your
+app's original sources. A Rust app has no bundle and gets no map; neither does the web, where the browser reports
+positions in the site's own files.
 
 ## Debugging tips
 

@@ -33,7 +33,8 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef, TextStyle, ViewRef } from 'nsh';
-import { Checkbox, Input, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { Checkbox, Select, Switch, Tab, Tabs } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
@@ -68,6 +69,7 @@ import {
   menuRowStyle,
   motion,
   PILL,
+  prettyTextClass,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
@@ -502,6 +504,7 @@ export function SettingsTabs<K extends string = string>(props: SettingsTabsProps
 export function SettingsLede(props: { children: string }) {
   return (
     <Text
+      class={prettyTextClass}
       style={{
         ...descriptionStyle,
         color: C.muted,
@@ -578,6 +581,7 @@ export function SettingsSection(props: {
             </If>
             <If when={props.subtitle}>
               <Text
+                class={prettyTextClass}
                 style={{
                   ...descriptionStyle,
                   color: C.muted,
@@ -607,6 +611,7 @@ export function SettingsSection(props: {
       </View>
       <If when={props.note}>
         <Text
+          class={prettyTextClass}
           style={{
             ...descriptionStyle,
             color: props.noteWarns ? C.warning : C.muted,
@@ -688,7 +693,9 @@ function renderSettingsRow(
         {props.label}
       </Text>
       <If when={props.description}>
-        <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+        <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+          {props.description}
+        </Text>
       </If>
       {props.detail}
     </View>
@@ -914,7 +921,9 @@ export function SettingsSelect(props: {
       <View style={[{ flex: 1, minWidth: 0, gap: textGap }, { pointerEvents: 'none' }]}>
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.description}
+          </Text>
         </If>
       </View>
       <Select
@@ -1476,7 +1485,9 @@ export function SettingsInput(props: {
       >
         <Text style={{ ...labelStyle, color: C.text }}>{props.label}</Text>
         <If when={props.description}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.description}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.description}
+          </Text>
         </If>
       </View>
       <View
@@ -1557,6 +1568,7 @@ export function SettingsInput(props: {
                 props.commit?.();
               }}
               masked={isMasked()}
+              holdToDictate={!props.masked}
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1626,7 +1638,9 @@ export function SettingsInput(props: {
           <Text style={{ ...descriptionStyle, color: C.danger }}>{props.error}</Text>
         </If>
         <If when={!props.error && props.note}>
-          <Text style={{ ...descriptionStyle, color: C.muted }}>{props.note}</Text>
+          <Text class={prettyTextClass} style={{ ...descriptionStyle, color: C.muted }}>
+            {props.note}
+          </Text>
         </If>
         <If when={!props.error && props.action}>
           <View style={{ flexDirection: 'row', alignItems: 'center' }}>

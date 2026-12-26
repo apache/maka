@@ -488,6 +488,26 @@ fn bounds(config: FieldConfig) -> (Option<NaiveTime>, Option<NaiveTime>) {
     }
 }
 
+/// How many texts the native field may hold are kept: the user's last
+/// edit's and the last ones sent after it.
+const HELD: usize = 16;
+
+/// The user's edit that left the field with `text`, made on the one of the
+/// texts it may have `held` that it changes least (the last sent of those):
+/// what it took off the end (characters) and what it put there. Never on
+/// `text` itself, as an edit changes the text: a text the field may hold
+/// sent again is no edit.
+fn edit_of<'a>(held: &[String], text: &'a str) -> (usize, &'a str) {
+    if held.iter().any(|before| before == text) {
+        return (0, "");
+    }
+    held.iter()
+        .rev()
+        .map(|before| diff(before, text))
+        .min_by_key(|(deleted, inserted)| deleted + inserted.chars().count())
+        .unwrap_or((0, ""))
+}
+
 /// A time field's content: its segments over its native field, showing
 /// `time` (tracked; the app's) and reporting the user's edits to
 /// `changed`.
@@ -506,6 +526,12 @@ pub(crate) fn field(
     // What the native field holds: the time as it shows, or what the user
     // just typed until it is taken back to that.
     let text_now = signal(untracked(shown));
+    // What the native field may hold: the text of the user's last edit,
+    // then each text sent to it since. A platform drops a text from the app
+    // based on fewer edits than the user made (`InputValue`'s `count`)
+    // without telling it, so the next edit was made on one of these, not
+    // surely on the last one sent.
+    let held = stored(vec![untracked(shown)]);
     let correction = stored(None::<Spawned<()>>);
     // While the user's typed text waits for its `correction`: the field's
     // text is the correction's to set.
@@ -540,6 +566,18 @@ pub(crate) fn field(
         untracked(|| {
             if !typing.get() && text_now.get() != now {
                 text_now.set(now);
+            }
+        });
+    });
+
+    effect(move || {
+        let text = text_now.get();
+        held.with(|held| {
+            if held.last() != Some(&text) {
+                if held.len() == HELD {
+                    held.remove(1);
+                }
+                held.push(text);
             }
         });
     });
@@ -603,8 +641,8 @@ pub(crate) fn field(
             // From here the field's text is the correction's (below), also
             // when the app's answer to an edit runs the effects early.
             typing.replace(true);
-            let before = text_now.get_untracked();
-            let (deleted, inserted) = diff(&before, text);
+            let (deleted, inserted) = held.with(|held| edit_of(held, text));
+            held.replace(vec![text.to_owned()]);
             if inserted.is_empty() && deleted > 0 {
                 edit(&SegmentEditor::clear_segment);
             }
@@ -729,8 +767,13 @@ pub(crate) fn field(
             if config.disabled.get_untracked() {
                 return;
             }
+            // The caret stays at the end: nothing is edited in the middle. A
+            // collapsed caret past the end belongs to an edit not reported yet
+            // (AppKit and UIKit report the selection before the text): taking
+            // it back would place the next key before this one.
             let end = utf16_len(&text_now.get_untracked());
-            if (selection.start, selection.end) != (end, end) {
+            let ahead = selection.start == selection.end && selection.start > end;
+            if !ahead && (selection.start, selection.end) != (end, end) {
                 field_ref.set_selection(end, end);
             }
         })
@@ -974,5 +1017,25 @@ mod tests {
         assert!(!e.move_segment(2));
         assert!(e.move_segment(1));
         assert!(!e.move_segment(1));
+    }
+
+    #[test]
+    fn an_edit_is_read_on_the_held_text_it_changes_least() {
+        let held = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        // The correction arrived: the key is read on it.
+        assert_eq!(
+            edit_of(&held(&["12:00 AM0", "00:00 AM"]), "00:00 AM9"),
+            (0, "9")
+        );
+        // It was dropped: the key is read on the typed text, not the sent one.
+        assert_eq!(
+            edit_of(&held(&["12:00 AM09", "09:00 AM"]), "12:00 AM090"),
+            (0, "0")
+        );
+        // A text the field may hold, sent again, is no edit.
+        assert_eq!(
+            edit_of(&held(&["12:00 AM09", "09:00 AM"]), "09:00 AM"),
+            (0, "")
+        );
     }
 }

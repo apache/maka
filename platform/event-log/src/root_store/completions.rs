@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 const PACKAGE: &str = "maka.agent.completions";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Completion {
     #[serde(skip)]
     pub key: String,

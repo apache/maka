@@ -577,6 +577,13 @@
   "Settings": "Configurações",
   "Shadowed": "Sobreposto",
   "Share or export full reply…": "Compartilhar ou exportar a resposta inteira…",
+  "Select file": "Selecionar arquivo",
+  "Deselect file": "Desmarcar arquivo",
+  "Select first line": "Selecionar primeira linha",
+  "Previous line": "Linha anterior",
+  "Next line": "Próxima linha",
+  "Original, {line}: {text}": "Original, {line}: {text}",
+  "Updated, {line}: {text}": "Atualizado, {line}: {text}",
   "Select files": "Selecionar arquivos",
   "Extend selection up": "Estender seleção para cima",
   "Extend selection down": "Estender seleção para baixo",
@@ -1077,5 +1084,10 @@
   "Running {detail}": "Executando {detail}",
   "Editing {detail}": "Editando {detail}",
   "Reading {detail}": "Lendo {detail}",
-  "Worker running": "Em andamento"
+  "Worker running": "Em andamento",
+  "Expired": "Expirado",
+  "Join Room…": "Entrar na sala…",
+  "Invite to Room…": "Convidar para a sala…",
+  "Invite to Room": "Convidar para a sala",
+  "Enter a valid Room invitation link.": "Insira um link de convite válido para a sala."
 }

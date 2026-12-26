@@ -1087,6 +1087,7 @@ mod tests {
             classify_turn_messages(
                 &[TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
                     session_id: "worker-1".into(),
+                    run_id: None,
                 })],
                 SettingsMutationPolicy::RequireApproval
             ),
@@ -1115,6 +1116,7 @@ mod tests {
                 &[
                     TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
                         session_id: "worker-1".into(),
+                        run_id: None,
                     }),
                     TurnMessageProvenance::Channel,
                 ],
@@ -1127,6 +1129,7 @@ mod tests {
                 &[
                     TurnMessageProvenance::NonHuman(MessageOrigin::BotWorker {
                         session_id: "worker-1".into(),
+                        run_id: None,
                     }),
                     TurnMessageProvenance::LocalInteractiveHuman,
                 ],

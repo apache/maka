@@ -68,7 +68,7 @@ fn bench_gallery_scroll() {
                 host.bind_list(b.list, &b.binds);
             }
             js += t.elapsed();
-            host.take_ops(&mut ops);
+            ops.extend(host.take_ops().ops);
             for op in ops.drain(..) {
                 core.apply(op).unwrap();
             }

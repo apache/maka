@@ -388,16 +388,6 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
     if (!s.rows().length) return;
     cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
     cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
-    cleanup(
-      keymap.bind(
-        'tab',
-        () => {
-          const row = s.rows()[s.highlight() ? s.index() : 0];
-          if (row) s.choose(row);
-        },
-        { when: 'always' },
-      ),
-    );
   });
   effect(() => {
     const selected = s.rows()[s.index()];

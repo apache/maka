@@ -381,6 +381,10 @@ struct PropAttr {
     lazy: bool,
     /// A `JsObject`'s `Option` field left out of the object when `None`.
     skip_none: bool,
+    /// A `JsObject`'s `Option` field emitted as required-but-nullable (`field: T | null`).
+    nullable: bool,
+    /// A `JsObject` field's TypeScript type override (`#[prop(ts = "…")]`).
+    ts: Option<String>,
 }
 
 fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
@@ -409,14 +413,68 @@ fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
             } else if meta.path.is_ident("skip_none") {
                 out.skip_none = true;
                 Ok(())
+            } else if meta.path.is_ident("nullable") {
+                out.nullable = true;
+                Ok(())
+            } else if meta.path.is_ident("ts") {
+                if out.ts.is_some() {
+                    return Err(meta.error("duplicate `ts`"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                let val = lit.value();
+                if val.trim().is_empty() {
+                    return Err(syn::Error::new(lit.span(), "`ts` cannot be empty"));
+                }
+                out.ts = Some(val);
+                Ok(())
             } else {
                 Err(meta.error(
-                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy` or `skip_none`",
+                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy`, `skip_none`, `nullable` or `ts = \"…\"`",
                 ))
             }
         })?;
     }
     Ok(out)
+}
+
+/// TypeScript built-in / contextual type keywords that cannot be used as an
+/// exported `interface` or `type` alias name.
+const RESERVED_TS_TYPES: &[&str] = &[
+    "any",
+    "bigint",
+    "boolean",
+    "intrinsic",
+    "never",
+    "null",
+    "number",
+    "object",
+    "string",
+    "symbol",
+    "undefined",
+    "unknown",
+    "void",
+];
+
+fn validate_ts_type_name(lit: &LitStr) -> syn::Result<String> {
+    let value = lit.value();
+    if value.is_empty() {
+        return Err(syn::Error::new(lit.span(), "`rename` cannot be empty"));
+    }
+    let mut chars = value.chars();
+    let valid_ident = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if !valid_ident
+        || RESERVED_PARAMS.contains(&value.as_str())
+        || RESERVED_TS_TYPES.contains(&value.as_str())
+    {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("`rename = {value:?}` must be a valid TypeScript type identifier"),
+        ));
+    }
+    Ok(value)
 }
 
 /// Whether field `ident` is not the `Children` field found so far.
@@ -545,6 +603,18 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
             });
         }
         let attr = prop_attr(&field.attrs)?;
+        if attr.nullable {
+            return Err(syn::Error::new(
+                field.span(),
+                "`nullable` is not valid on a `Props` field",
+            ));
+        }
+        if attr.ts.is_some() {
+            return Err(syn::Error::new(
+                field.span(),
+                "`ts` is not valid on a `Props` field",
+            ));
+        }
         let js = attr
             .rename
             .clone()
@@ -1007,7 +1077,8 @@ pub fn derive_host_props(input: TokenStream) -> TokenStream {
 /// `#[derive(PropEnum)]`: an enum of unit variants as a string union in JS,
 /// each variant in camel case (`SemiBold` is `"semiBold"`;
 /// `#[prop(rename = "…")]` sets it, `#[prop(alias = "…")]` adds names it
-/// is read from). It is a `JsValue` for components' props and a
+/// is read from). Container-level `#[prop(rename = "…")]` sets the exported
+/// TypeScript type name. It is a `JsValue` for components' props and a
 /// `HostValue` for host props.
 #[proc_macro_derive(PropEnum, attributes(prop))]
 pub fn derive_prop_enum(input: TokenStream) -> TokenStream {
@@ -1026,6 +1097,21 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
         ));
     };
     let ui = quote!(::nsh_core::element);
+    let mut rename: Option<String> = None;
+    for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` on a `PropEnum`"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                rename = Some(validate_ts_type_name(&lit)?);
+                Ok(())
+            } else {
+                Err(meta.error("expected `rename = \"…\"` on a `PropEnum`"))
+            }
+        })?;
+    }
     let mut names = Vec::new();
     let mut idents = Vec::new();
     // Every name a variant is read from (its own, then its aliases).
@@ -1040,6 +1126,18 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
             ));
         }
         let attr = prop_attr(&v.attrs)?;
+        if attr.nullable {
+            return Err(syn::Error::new(
+                v.span(),
+                "`nullable` is not valid on a `PropEnum` variant",
+            ));
+        }
+        if attr.ts.is_some() {
+            return Err(syn::Error::new(
+                v.span(),
+                "`ts` is not valid on a `PropEnum` variant",
+            ));
+        }
         let own = attr.rename.unwrap_or_else(|| camel(&v.ident.to_string()));
         let mut all = vec![own.clone()];
         all.extend(attr.aliases);
@@ -1057,7 +1155,7 @@ fn prop_enum(input: DeriveInput) -> syn::Result<TokenStream2> {
         .collect::<Vec<_>>()
         .join(" | ");
     let expected = format!("one of {ts}");
-    let type_name = name.to_string();
+    let type_name = rename.unwrap_or_else(|| name.to_string());
     let doc = docs(&input.attrs);
     let declaration = if doc.is_empty() {
         format!("export type {type_name} = {ts};")
@@ -2001,17 +2099,27 @@ fn methods_impl(mut item: ItemImpl) -> syn::Result<TokenStream2> {
 /// has `#[prop(default)]` / `#[prop(default = expr)]`; missing, it takes its
 /// default. Doc comments document the fields. `#[prop(exact)]` on the struct
 /// refuses an object with other own enumerable keys (options where a typo
-/// must not pass unnoticed); `#[prop(skip_none)]` on an `Option` field
-/// leaves it out of the object when it is `None` (`"error" in exit` is
-/// false), instead of `null`.
+/// must not pass unnoticed); `#[prop(rename = "…")]` on the struct sets the
+/// exported TypeScript interface name; `#[prop(skip_none)]` on an `Option`
+/// field leaves it out of the object when it is `None` (`"error" in exit` is
+/// false), instead of `null`; `#[prop(nullable)]` on an `Option` field emits
+/// a required nullable TypeScript property (`field: T | null`) instead of an
+/// optional one (`field?: T | null`); `#[prop(ts = "…")]` on a field overrides
+/// only its emitted TypeScript type.
 ///
 /// On an enum, `#[prop(tag = "…")]` derives an internally tagged union for
-/// unit and named-field variants (`{ kind: "update"; id: number }`). Variant
+/// unit and named-field variants (`{ kind: "update"; id: number }`). Adding
+/// `content = "…"` derives an adjacently tagged union that also supports
+/// newtype (`{ type: "int"; value: number }`), tuple
+/// (`{ type: "range"; value: [number, number] }`), and nested named-field
+/// variants (`{ type: "error"; value: { code: number } }`), while unit
+/// variants omit the `content` key (`{ type: "null" }`). Container
+/// `#[prop(rename = "…")]` sets the exported TypeScript type name. Variant
 /// tags default to camel case and support `#[prop(rename = "…")]` /
 /// `#[prop(alias = "…")]`; fields support `rename`, `default`, `skip_none`,
-/// and container-level `#[prop(exact)]` rejects unknown own enumerable keys
-/// per matched variant. Variant field doc comments are omitted in the compact
-/// single-line union arms.
+/// `nullable`, `ts`, and container-level `#[prop(exact)]` rejects unknown own
+/// enumerable keys per matched variant. Variant field doc comments are omitted
+/// in the compact single-line union arms.
 #[proc_macro_derive(JsObject, attributes(prop))]
 pub fn derive_js_object(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -2031,6 +2139,33 @@ fn js_object(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
 }
 
+fn js_object_field_optional(
+    span: proc_macro2::Span,
+    is_option: bool,
+    attr: &PropAttr,
+) -> syn::Result<bool> {
+    if attr.nullable && !is_option {
+        return Err(syn::Error::new(span, "`nullable` is for an `Option` field"));
+    }
+    if attr.nullable && attr.skip_none {
+        return Err(syn::Error::new(
+            span,
+            "`nullable` cannot be combined with `skip_none`",
+        ));
+    }
+    if attr.nullable && attr.default.is_some() {
+        return Err(syn::Error::new(
+            span,
+            "`nullable` cannot be combined with `default`",
+        ));
+    }
+    Ok(if is_option {
+        !attr.nullable
+    } else {
+        attr.default.is_some()
+    })
+}
+
 fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<TokenStream2> {
     let name = &input.ident;
     let Fields::Named(fields) = &data.fields else {
@@ -2041,13 +2176,21 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
     };
     let ui = quote!(::nsh_core::element);
     let mut exact = false;
+    let mut rename: Option<String> = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("exact") {
                 exact = true;
                 Ok(())
+            } else if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` on a `JsObject` struct"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                rename = Some(validate_ts_type_name(&lit)?);
+                Ok(())
             } else {
-                Err(meta.error("expected `exact` on a `JsObject` struct"))
+                Err(meta.error("expected `exact` or `rename = \"…\"` on a `JsObject` struct"))
             }
         })?;
     }
@@ -2076,16 +2219,22 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         let doc = docs(&field.attrs);
         keys.push(js.clone());
         let is_option = matches!(last_segment(ty), Some((id, _)) if id == "Option");
-        let optional = is_option || attr.default.is_some();
+        let optional = js_object_field_optional(field.span(), is_option, &attr)?;
         let mark = if optional { "?" } else { "" };
         let doc_ts = if doc.is_empty() {
             String::new()
         } else {
             format!("/** {doc} */\n  ")
         };
-        ts.push(quote!(
-            ::std::format!("  {}{}{}: {};", #doc_ts, #js, #mark, <#ty as #ui::JsValue>::ts_type(types))
-        ));
+        if let Some(ref ts_override) = attr.ts {
+            ts.push(quote!(
+                ::std::format!("  {}{}{}: {};", #doc_ts, #js, #mark, #ts_override)
+            ));
+        } else {
+            ts.push(quote!(
+                ::std::format!("  {}{}{}: {};", #doc_ts, #js, #mark, <#ty as #ui::JsValue>::ts_type(types))
+            ));
+        }
         let missing = match (&attr.default, is_option) {
             (Some(Some(expr)), _) => quote!(#expr),
             (Some(None), _) | (None, true) => quote!(::core::default::Default::default()),
@@ -2203,7 +2352,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
         }
     });
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let type_name = name.to_string();
+    let type_name = rename.unwrap_or_else(|| name.to_string());
     let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
         format!("export interface {type_name} {{")
@@ -2215,6 +2364,7 @@ fn js_object_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<
             fn ts_type(types: &mut #ui::TsTypes) -> ::std::string::String {
                 if #ui::DECLARATIONS {
                     types.declare(#type_name, |types| {
+                        let _ = types;
                         let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#ts),*];
                         ::std::format!("{}\n{}\n}}", #head, fields.join("\n"))
                     })
@@ -2274,7 +2424,9 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     let name = &input.ident;
     let ui = quote!(::nsh_core::element);
     let mut tag: Option<String> = None;
+    let mut content: Option<String> = None;
     let mut exact = false;
+    let mut rename: Option<String> = None;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("prop")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("tag") {
@@ -2288,11 +2440,31 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                 }
                 tag = Some(value);
                 Ok(())
+            } else if meta.path.is_ident("content") {
+                if content.is_some() {
+                    return Err(meta.error("duplicate `content` on a `JsObject` enum"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                let value = lit.value();
+                if value.is_empty() {
+                    return Err(syn::Error::new(lit.span(), "`content` cannot be empty"));
+                }
+                content = Some(value);
+                Ok(())
             } else if meta.path.is_ident("exact") {
                 exact = true;
                 Ok(())
+            } else if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` on a `JsObject` enum"));
+                }
+                let lit: LitStr = meta.value()?.parse()?;
+                rename = Some(validate_ts_type_name(&lit)?);
+                Ok(())
             } else {
-                Err(meta.error("expected `tag = \"…\"` or `exact` on a `JsObject` enum"))
+                Err(meta.error(
+                    "expected `tag = \"…\"`, `content = \"…\"`, `exact` or `rename = \"…\"` on a `JsObject` enum",
+                ))
             }
         })?;
     }
@@ -2302,6 +2474,14 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             "`JsObject` on an enum requires `#[prop(tag = \"…\")]`",
         ));
     };
+    if let Some(ref content_key) = content
+        && content_key == &tag_key
+    {
+        return Err(syn::Error::new(
+            input.span(),
+            "`content` cannot equal `tag` on a `JsObject` enum",
+        ));
+    }
     if data.variants.is_empty() {
         return Err(syn::Error::new(
             input.span(),
@@ -2310,6 +2490,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     }
 
     let tag_ts_key = ts_prop_key(&tag_key);
+    let content_ts_key = content.as_deref().map(ts_prop_key);
     let mut seen_tags = std::collections::HashSet::new();
     let mut accepted = Vec::new();
     let mut ts_arms = Vec::new();
@@ -2319,7 +2500,12 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
     for variant in &data.variants {
         let v_ident = &variant.ident;
         let v_attr = prop_attr(&variant.attrs)?;
-        if v_attr.default.is_some() || v_attr.lazy || v_attr.skip_none {
+        if v_attr.default.is_some()
+            || v_attr.lazy
+            || v_attr.skip_none
+            || v_attr.nullable
+            || v_attr.ts.is_some()
+        {
             return Err(syn::Error::new(
                 variant.span(),
                 "only `rename = \"…\"` and `alias = \"…\"` are valid on a `JsObject` enum variant",
@@ -2388,13 +2574,28 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             }
 
             Fields::Named(fields) => {
+                let is_adjacent = content.is_some();
                 let mut field_ts = Vec::new();
-                let mut field_keys = vec![tag_key.clone()];
+                let mut field_keys = if is_adjacent {
+                    Vec::new()
+                } else {
+                    vec![tag_key.clone()]
+                };
                 let mut seen_fields = std::collections::HashSet::new();
                 let mut field_reads = Vec::new();
                 let mut field_inits = Vec::new();
                 let mut field_writes = Vec::new();
                 let mut pat_bindings = Vec::new();
+                let source_val = if is_adjacent {
+                    quote!(__content_val)
+                } else {
+                    quote!(__value)
+                };
+                let target_obj = if is_adjacent {
+                    quote!(__inner)
+                } else {
+                    quote!(__object)
+                };
 
                 for (i, field) in fields.named.iter().enumerate() {
                     let f_ident = field.ident.as_ref().expect("named");
@@ -2415,7 +2616,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                         .rename
                         .clone()
                         .unwrap_or_else(|| camel(&f_ident.to_string()));
-                    if js == tag_key {
+                    if !is_adjacent && js == tag_key {
                         return Err(syn::Error::new(
                             field.span(),
                             format!("field `{js}` collides with tag `{tag_key}`"),
@@ -2434,12 +2635,18 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                             "`skip_none` is for an `Option` field",
                         ));
                     }
-                    let optional = is_option || f_attr.default.is_some();
+                    let optional = js_object_field_optional(field.span(), is_option, &f_attr)?;
                     let mark = if optional { "?" } else { "" };
                     let field_ts_key = ts_prop_key(&js);
-                    field_ts.push(quote! {
-                        ::std::format!("{}{}: {}", #field_ts_key, #mark, <#ty as #ui::JsValue>::ts_type(types))
-                    });
+                    if let Some(ref ts_override) = f_attr.ts {
+                        field_ts.push(quote! {
+                            ::std::format!("{}{}: {}", #field_ts_key, #mark, #ts_override)
+                        });
+                    } else {
+                        field_ts.push(quote! {
+                            ::std::format!("{}{}: {}", #field_ts_key, #mark, <#ty as #ui::JsValue>::ts_type(types))
+                        });
+                    }
                     field_keys.push(js.clone());
                     let local = format_ident!("__field{i}");
                     let missing = match (&f_attr.default, is_option) {
@@ -2447,14 +2654,34 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                         (Some(None), _) | (None, true) => {
                             quote!(::core::default::Default::default())
                         }
-                        (None, false) => quote! {
-                            return ::core::result::Result::Err(#ui::PropError(
-                                ::std::format!("`{}` is missing", #js),
-                            ))
-                        },
+                        (None, false) => {
+                            if let Some(ref content_key) = content {
+                                quote! {
+                                    return ::core::result::Result::Err(#ui::PropError(
+                                        ::std::format!("`{}`: `{}` is missing", #content_key, #js),
+                                    ))
+                                }
+                            } else {
+                                quote! {
+                                    return ::core::result::Result::Err(#ui::PropError(
+                                        ::std::format!("`{}` is missing", #js),
+                                    ))
+                                }
+                            }
+                        }
+                    };
+                    let read_expr = if let Some(ref content_key) = content {
+                        quote! {
+                            #ui::__private::object_field::<#ty>(#source_val, #js, #is_option)
+                                .map_err(|__e| #ui::PropError(::std::format!("`{}`: {__e}", #content_key)))?
+                        }
+                    } else {
+                        quote! {
+                            #ui::__private::object_field::<#ty>(#source_val, #js, #is_option)?
+                        }
                     };
                     field_reads.push(quote! {
-                        let #local: #ty = match #ui::__private::object_field::<#ty>(__value, #js, #is_option)? {
+                        let #local: #ty = match #read_expr {
                             ::core::option::Option::Some(v) => v,
                             ::core::option::Option::None => { #missing }
                         };
@@ -2464,20 +2691,150 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                     if f_attr.skip_none {
                         field_writes.push(quote! {
                             if let ::core::option::Option::Some(__v) = #local {
-                                __host.set_field(__object, #js, #ui::JsValue::to_js(__v, __host)?.into_raw())?;
+                                __host.set_field(#target_obj, #js, #ui::JsValue::to_js(__v, __host)?.into_raw())?;
                             }
                         });
                     } else {
                         field_writes.push(quote! {
-                            __host.set_field(__object, #js, #ui::JsValue::to_js(#local, __host)?.into_raw())?;
+                            __host.set_field(#target_obj, #js, #ui::JsValue::to_js(#local, __host)?.into_raw())?;
                         });
                     }
                 }
 
-                let exact_check = exact.then(|| {
+                if let (Some(content_key), Some(content_ts_key)) = (&content, &content_ts_key) {
+                    let outer_exact = exact.then(|| {
+                        quote! {
+                            for __key in __value.keys()? {
+                                if __key.as_str() != #tag_key && __key.as_str() != #content_key {
+                                    return ::core::result::Result::Err(#ui::PropError(
+                                        ::std::format!("unknown field `{__key}`"),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                    let inner_exact = exact.then(|| {
+                        quote! {
+                            for __key in __content_val.keys()? {
+                                if ![#(#field_keys),*].contains(&__key.as_str()) {
+                                    return ::core::result::Result::Err(#ui::PropError(
+                                        ::std::format!("`{}`: unknown field `{__key}`", #content_key),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                    ts_arms.push(quote! {
+                        {
+                            let inner_parts: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#field_ts),*];
+                            let inner = if inner_parts.is_empty() {
+                                ::std::string::String::from("{}")
+                            } else {
+                                ::std::format!("{{ {} }}", inner_parts.join("; "))
+                            };
+                            ::std::format!(
+                                "{}  | {{ {}: {}; {}: {} }}",
+                                #v_doc_prefix,
+                                #tag_ts_key,
+                                #tag_ts,
+                                #content_ts_key,
+                                inner,
+                            )
+                        }
+                    });
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#tag_pat) => {
+                            #outer_exact
+                            let __content_owned = __value.field(#content_key)?;
+                            let __content_val = __content_owned.get();
+                            if __content_val.is_nullish() {
+                                return ::core::result::Result::Err(#ui::PropError(
+                                    ::std::format!("`{}` is missing", #content_key),
+                                ));
+                            }
+                            if __content_val.kind() != #ui::JsKind::Object {
+                                return ::core::result::Result::Err(#ui::PropError(
+                                    ::std::format!(
+                                        "`{}`: {}",
+                                        #content_key,
+                                        __content_val.expected("an object"),
+                                    ),
+                                ));
+                            }
+                            #inner_exact
+                            #(#field_reads)*
+                            ::core::result::Result::Ok(Self::#v_ident { #(#field_inits),* })
+                        }
+                    });
+                    to_arms.push(quote! {
+                        Self::#v_ident { #(#pat_bindings),* } => {
+                            __host.set_field(__object, #tag_key, __host.new_string(#own)?)?;
+                            let __inner_owned = #ui::JsOwned::new(__host, __host.new_object()?);
+                            let __inner = __inner_owned.get().raw();
+                            #(#field_writes)*
+                            __host.set_field(__object, #content_key, __inner_owned.into_raw())?;
+                        }
+                    });
+                } else {
+                    let exact_check = exact.then(|| {
+                        quote! {
+                            for __key in __value.keys()? {
+                                if ![#(#field_keys),*].contains(&__key.as_str()) {
+                                    return ::core::result::Result::Err(#ui::PropError(
+                                        ::std::format!("unknown field `{__key}`"),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                    ts_arms.push(quote! {
+                        {
+                            let parts: ::std::vec::Vec<::std::string::String> = ::std::vec![
+                                ::std::format!("{}: {}", #tag_ts_key, #tag_ts),
+                                #(#field_ts),*
+                            ];
+                            ::std::format!("{}  | {{ {} }}", #v_doc_prefix, parts.join("; "))
+                        }
+                    });
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#tag_pat) => {
+                            #exact_check
+                            #(#field_reads)*
+                            ::core::result::Result::Ok(Self::#v_ident { #(#field_inits),* })
+                        }
+                    });
+                    to_arms.push(quote! {
+                        Self::#v_ident { #(#pat_bindings),* } => {
+                            __host.set_field(__object, #tag_key, __host.new_string(#own)?)?;
+                            #(#field_writes)*
+                        }
+                    });
+                }
+            }
+
+            Fields::Unnamed(fields) => {
+                let (Some(content_key), Some(content_ts_key)) = (&content, &content_ts_key) else {
+                    return Err(syn::Error::new(
+                        variant.span(),
+                        format!(
+                            "tuple variant `{v_ident}` is not supported in internally tagged `#[derive(JsObject)]`; \
+                             add `content = \"…\"` for an adjacently tagged enum or use named fields (e.g. `{v_ident} {{ value: ... }}`)"
+                        ),
+                    ));
+                };
+                if fields.unnamed.is_empty() {
+                    return Err(syn::Error::new(
+                        variant.span(),
+                        format!(
+                            "empty tuple variant `{v_ident}()` is not supported in `#[derive(JsObject)]`; \
+                             use a unit variant `{v_ident}`"
+                        ),
+                    ));
+                }
+                let outer_exact = exact.then(|| {
                     quote! {
                         for __key in __value.keys()? {
-                            if ![#(#field_keys),*].contains(&__key.as_str()) {
+                            if __key.as_str() != #tag_key && __key.as_str() != #content_key {
                                 return ::core::result::Result::Err(#ui::PropError(
                                     ::std::format!("unknown field `{__key}`"),
                                 ));
@@ -2485,38 +2842,162 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
                         }
                     }
                 });
-                ts_arms.push(quote! {
-                    {
-                        let parts: ::std::vec::Vec<::std::string::String> = ::std::vec![
-                            ::std::format!("{}: {}", #tag_ts_key, #tag_ts),
-                            #(#field_ts),*
-                        ];
-                        ::std::format!("{}  | {{ {} }}", #v_doc_prefix, parts.join("; "))
-                    }
-                });
-                from_arms.push(quote! {
-                    ::core::option::Option::Some(#tag_pat) => {
-                        #exact_check
-                        #(#field_reads)*
-                        ::core::result::Result::Ok(Self::#v_ident { #(#field_inits),* })
-                    }
-                });
-                to_arms.push(quote! {
-                    Self::#v_ident { #(#pat_bindings),* } => {
-                        __host.set_field(__object, #tag_key, __host.new_string(#own)?)?;
-                        #(#field_writes)*
-                    }
-                });
-            }
 
-            Fields::Unnamed(_) => {
-                return Err(syn::Error::new(
-                    variant.span(),
-                    format!(
-                        "tuple variant `{v_ident}` is not supported in `#[derive(JsObject)]`; \
-                         use named fields (e.g. `{v_ident} {{ value: ... }}`)"
-                    ),
-                ));
+                if fields.unnamed.len() == 1 {
+                    let field = &fields.unnamed[0];
+                    let ty = &field.ty;
+                    let f_attr = prop_attr(&field.attrs)?;
+                    if f_attr.rename.is_some() || !f_attr.aliases.is_empty() || f_attr.lazy {
+                        return Err(syn::Error::new(
+                            field.span(),
+                            "`rename`, `alias` and `lazy` are not valid on a tuple variant field",
+                        ));
+                    }
+                    let is_option = matches!(last_segment(ty), Some((id, _)) if id == "Option");
+                    if f_attr.skip_none && !is_option {
+                        return Err(syn::Error::new(
+                            field.span(),
+                            "`skip_none` is for an `Option` field",
+                        ));
+                    }
+                    let optional = js_object_field_optional(field.span(), is_option, &f_attr)?;
+                    let mark = if optional { "?" } else { "" };
+                    let ts_expr = match &f_attr.ts {
+                        Some(override_ts) => quote!(::std::string::String::from(#override_ts)),
+                        None => quote!(<#ty as #ui::JsValue>::ts_type(types)),
+                    };
+                    let missing = match (&f_attr.default, is_option) {
+                        (Some(Some(expr)), _) => quote!(#expr),
+                        (Some(None), _) | (None, true) => {
+                            quote!(::core::default::Default::default())
+                        }
+                        (None, false) => quote! {
+                            return ::core::result::Result::Err(#ui::PropError(
+                                ::std::format!("`{}` is missing", #content_key),
+                            ))
+                        },
+                    };
+                    ts_arms.push(quote! {
+                        ::std::format!(
+                            "{}  | {{ {}: {}; {}{}: {} }}",
+                            #v_doc_prefix,
+                            #tag_ts_key,
+                            #tag_ts,
+                            #content_ts_key,
+                            #mark,
+                            #ts_expr,
+                        )
+                    });
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#tag_pat) => {
+                            #outer_exact
+                            let __field0: #ty = match #ui::__private::object_field::<#ty>(__value, #content_key, #is_option)? {
+                                ::core::option::Option::Some(v) => v,
+                                ::core::option::Option::None => { #missing }
+                            };
+                            ::core::result::Result::Ok(Self::#v_ident(__field0))
+                        }
+                    });
+                    let write_content = if f_attr.skip_none {
+                        quote! {
+                            if let ::core::option::Option::Some(__v) = __field0 {
+                                __host.set_field(__object, #content_key, #ui::JsValue::to_js(__v, __host)?.into_raw())?;
+                            }
+                        }
+                    } else {
+                        quote! {
+                            __host.set_field(__object, #content_key, #ui::JsValue::to_js(__field0, __host)?.into_raw())?;
+                        }
+                    };
+                    to_arms.push(quote! {
+                        Self::#v_ident(__field0) => {
+                            __host.set_field(__object, #tag_key, __host.new_string(#own)?)?;
+                            #write_content
+                        }
+                    });
+                } else {
+                    let tuple_len = fields.unnamed.len();
+                    let mut elem_ts = Vec::new();
+                    let mut elem_reads = Vec::new();
+                    let mut elem_bindings = Vec::new();
+                    let mut elem_writes = Vec::new();
+                    for (i, field) in fields.unnamed.iter().enumerate() {
+                        if field.attrs.iter().any(|a| a.path().is_ident("prop")) {
+                            return Err(syn::Error::new(
+                                field.span(),
+                                format!(
+                                    "`#[prop(...)]` attributes are not supported on multi-field tuple variant `{v_ident}`"
+                                ),
+                            ));
+                        }
+                        let ty = &field.ty;
+                        let local = format_ident!("__field{i}");
+                        elem_ts.push(quote!(<#ty as #ui::JsValue>::ts_type(types)));
+                        elem_reads.push(quote! {
+                            let #local: #ty = {
+                                let __item = __content_val.index(#i)?;
+                                <#ty as #ui::JsValue>::from_js(__item.get()).map_err(|__e| {
+                                    #ui::PropError(::std::format!("`{}`[{}]: {__e}", #content_key, #i))
+                                })?
+                            };
+                        });
+                        elem_bindings.push(local.clone());
+                        elem_writes.push(quote!(#ui::JsValue::to_js(#local, __host)?));
+                    }
+                    ts_arms.push(quote! {
+                        {
+                            let elems: ::std::vec::Vec<::std::string::String> = ::std::vec![#(#elem_ts),*];
+                            ::std::format!(
+                                "{}  | {{ {}: {}; {}: [{}] }}",
+                                #v_doc_prefix,
+                                #tag_ts_key,
+                                #tag_ts,
+                                #content_ts_key,
+                                elems.join(", "),
+                            )
+                        }
+                    });
+                    from_arms.push(quote! {
+                        ::core::option::Option::Some(#tag_pat) => {
+                            #outer_exact
+                            let __content_owned = __value.field(#content_key)?;
+                            let __content_val = __content_owned.get();
+                            if __content_val.is_nullish() {
+                                return ::core::result::Result::Err(#ui::PropError(
+                                    ::std::format!("`{}` is missing", #content_key),
+                                ));
+                            }
+                            let __len = __content_val.array_len()?.ok_or_else(|| {
+                                #ui::PropError(::std::format!(
+                                    "`{}`: {}",
+                                    #content_key,
+                                    __content_val.expected("an array"),
+                                ))
+                            })?;
+                            if __len != #tuple_len {
+                                return ::core::result::Result::Err(#ui::PropError(
+                                    ::std::format!(
+                                        "`{}`: expected an array of length {}, got {}",
+                                        #content_key,
+                                        #tuple_len,
+                                        __len,
+                                    ),
+                                ));
+                            }
+                            #(#elem_reads)*
+                            ::core::result::Result::Ok(Self::#v_ident(#(#elem_bindings),*))
+                        }
+                    });
+                    to_arms.push(quote! {
+                        Self::#v_ident(#(#elem_bindings),*) => {
+                            __host.set_field(__object, #tag_key, __host.new_string(#own)?)?;
+                            let __items: ::std::vec::Vec<#ui::JsOwned<'_>> = ::std::vec![#(#elem_writes),*];
+                            let __raws = __items.into_iter().map(#ui::JsOwned::into_raw).collect();
+                            let __arr = #ui::JsOwned::new(__host, __host.new_array(__raws)?);
+                            __host.set_field(__object, #content_key, __arr.into_raw())?;
+                        }
+                    });
+                }
             }
         }
     }
@@ -2529,7 +3010,7 @@ fn js_object_enum(input: &DeriveInput, data: &syn::DataEnum) -> syn::Result<Toke
             .collect::<Vec<_>>()
             .join(" | ")
     );
-    let type_name = name.to_string();
+    let type_name = rename.unwrap_or_else(|| name.to_string());
     let doc = docs(&input.attrs);
     let head = if doc.is_empty() {
         format!("export type {type_name} =")
@@ -3481,9 +3962,54 @@ mod tests {
             "duplicate tag attr should be rejected"
         );
         assert!(
-            js_object_err(r#"#[prop(tag = "type", content = "value")] enum E { A }"#)
+            js_object_err(r#"#[prop(tag = "type", unknown = "value")] enum E { A }"#)
                 .contains("expected `tag ="),
-            "unsupported content attr should be rejected"
+            "unsupported container attr should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(content = "value")] enum E { A }"#).contains("#[prop(tag ="),
+            "content without tag should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "type", content = "")] enum E { A }"#)
+                .contains("`content` cannot be empty"),
+            "empty content should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "type", content = "a", content = "b")] enum E { A }"#)
+                .contains("duplicate `content`"),
+            "duplicate content should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "type", content = "type")] enum E { A }"#)
+                .contains("`content` cannot equal `tag`"),
+            "content equal to tag should be rejected"
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "type", content = "value")] enum E { A() }"#)
+                .contains("empty tuple variant"),
+            "empty tuple variant should be rejected"
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "type", content = "value")] enum E { A(#[prop(rename = "x")] i64) }"#
+            )
+            .contains("not valid on a tuple variant field"),
+            "rename on tuple variant field should be rejected"
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "type", content = "value")] enum E { A(#[prop(skip_none)] i64) }"#
+            )
+            .contains("`skip_none` is for an `Option` field"),
+            "skip_none on non-Option newtype should be rejected"
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "type", content = "value")] enum E { A(#[prop(default)] i64, i64) }"#
+            )
+            .contains("not supported on multi-field tuple variant"),
+            "prop attr on multi-field tuple variant should be rejected"
         );
         assert!(
             js_object_err(r#"#[prop(tag = "kind")] enum E {}"#).contains("at least one variant"),
@@ -3578,6 +4104,162 @@ mod tests {
             )
             .contains("duplicate tag `x`"),
             "duplicate alias on same variant should be rejected"
+        );
+    }
+
+    fn prop_enum_err(code: &str) -> String {
+        let input: super::DeriveInput = syn::parse_str(code).expect("valid Rust syntax");
+        super::prop_enum(input)
+            .expect_err("expected compile error")
+            .to_string()
+    }
+
+    #[test]
+    fn container_rename_and_field_ts_reject_invalid_configurations() {
+        // Container rename on JsObject struct
+        assert!(
+            js_object_err(r#"#[prop(rename = "")] struct S { a: u32 }"#)
+                .contains("`rename` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "123Bad")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "foo-bar")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "string")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "class")] struct S { a: u32 }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(rename = "A", rename = "B")] struct S { a: u32 }"#)
+                .contains("duplicate `rename`")
+        );
+
+        // Container rename on JsObject enum
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind", rename = "")] enum E { A }"#)
+                .contains("`rename` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind", rename = "number")] enum E { A }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind", rename = "A", rename = "B")] enum E { A }"#)
+                .contains("duplicate `rename`")
+        );
+
+        // Container rename & disallowed variant ts on PropEnum
+        assert!(
+            prop_enum_err(r#"#[prop(rename = "")] enum E { A }"#)
+                .contains("`rename` cannot be empty")
+        );
+        assert!(
+            prop_enum_err(r#"#[prop(rename = "unknown")] enum E { A }"#)
+                .contains("valid TypeScript type identifier")
+        );
+        assert!(
+            prop_enum_err(r#"#[prop(rename = "A", rename = "B")] enum E { A }"#)
+                .contains("duplicate `rename`")
+        );
+        assert!(prop_enum_err(r#"#[prop(exact)] enum E { A }"#).contains("expected `rename ="));
+        assert!(
+            prop_enum_err(r#"enum E { #[prop(ts = "string")] A }"#)
+                .contains("`ts` is not valid on a `PropEnum` variant")
+        );
+
+        // Field ts override validation on JsObject struct & enum
+        assert!(
+            js_object_err(r#"struct S { #[prop(ts = "")] a: String }"#)
+                .contains("`ts` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"struct S { #[prop(ts = "   ")] a: String }"#)
+                .contains("`ts` cannot be empty")
+        );
+        assert!(
+            js_object_err(r#"struct S { #[prop(ts = "string", ts = "number")] a: String }"#)
+                .contains("duplicate `ts`")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { #[prop(ts = "string")] A }"#)
+                .contains("only `rename")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { A { #[prop(ts = "")] x: String } }"#)
+                .contains("`ts` cannot be empty")
+        );
+    }
+
+    #[test]
+    fn nullable_rejects_invalid_configurations() {
+        assert!(
+            js_object_err("struct S { #[prop(nullable)] x: u32 }")
+                .contains("`nullable` is for an `Option` field")
+        );
+        assert!(
+            js_object_err("struct S { #[prop(nullable, skip_none)] x: Option<u32> }")
+                .contains("`nullable` cannot be combined with `skip_none`")
+        );
+        assert!(
+            js_object_err("struct S { #[prop(nullable, default)] x: Option<u32> }")
+                .contains("`nullable` cannot be combined with `default`")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { #[prop(nullable)] A }"#)
+                .contains("only `rename")
+        );
+        assert!(
+            js_object_err(r#"#[prop(tag = "kind")] enum E { A { #[prop(nullable)] x: u32 } }"#)
+                .contains("`nullable` is for an `Option` field")
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "kind")] enum E { A { #[prop(nullable, skip_none)] x: Option<u32> } }"#
+            )
+            .contains("`nullable` cannot be combined with `skip_none`")
+        );
+        assert!(
+            js_object_err(
+                r#"#[prop(tag = "kind")] enum E { A { #[prop(nullable, default)] x: Option<u32> } }"#
+            )
+            .contains("`nullable` cannot be combined with `default`")
+        );
+        let prop_enum_input: super::DeriveInput =
+            syn::parse_str("enum E { #[prop(nullable)] A }").expect("valid Rust syntax");
+        assert!(
+            super::prop_enum(prop_enum_input)
+                .expect_err("expected compile error")
+                .to_string()
+                .contains("`nullable` is not valid on a `PropEnum` variant")
+        );
+        // Container-level `#[prop(nullable)]` is rejected on structs and enums.
+        assert!(
+            super::js_object(syn::parse_quote! {
+                #[prop(nullable)]
+                struct S { a: Option<String> }
+            })
+            .expect_err("expected compile error")
+            .to_string()
+            .contains("expected `exact` or `rename = \"…\"` on a `JsObject` struct")
+        );
+        assert!(
+            super::js_object(syn::parse_quote! {
+                #[prop(tag = "kind", nullable)]
+                enum E { A { a: Option<String> } }
+            })
+            .expect_err("expected compile error")
+            .to_string()
+            .contains(
+                "expected `tag = \"…\"`, `content = \"…\"`, `exact` or `rename = \"…\"` on a `JsObject` enum",
+            )
         );
     }
 }

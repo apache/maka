@@ -64,6 +64,7 @@ declare module 'maka/host' {
       present(blobUrl: string): Promise<File | null>;
       dispose(): void;
     } | null;
+    copyPng(blobUrl: string): Promise<void>;
     share(blobUrl: string, name: string): Promise<void>;
     scanTextAvailable(): Promise<boolean>;
     liveText(image: import('nsh').ViewRef): void;

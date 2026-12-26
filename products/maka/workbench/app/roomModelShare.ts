@@ -24,14 +24,14 @@ import type {
   SpaceShareSource,
   SpaceShareSummary,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import { validateSpaceShareLimits } from '../../../../packages/plugin-sdk/src/space.js';
+import { validateSpaceShareLimits } from '../../../../packages/plugin-sdk/src/space.ts';
 import type { Host, Input, Output } from './host';
 import type { ModelShareSourceSummary, ModelShareSummary } from './modelShareCore';
-import { runInviteWithProgress } from './modelShareState';
+import { runInviteWithProgress } from './modelShareCore.ts';
 import type { RoomModelShareRequest } from './roomSpacesCore';
-import { readSettingsModels } from './settingsModels';
-import { settingsValue } from './settingsOperations';
-import { ActionPending } from './text';
+import { readSettingsModels } from './settingsModels.ts';
+import { settingsValue } from './settingsReply.ts';
+import { ActionPending } from './text-value.ts';
 
 function summary(share: ModelShareSummary): SpaceShareSummary {
   return {

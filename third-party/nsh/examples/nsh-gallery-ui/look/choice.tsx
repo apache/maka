@@ -1,12 +1,12 @@
 // What checkboxes and radios look like, shared by the gallery's control
 // demos and the website's (through `demo.ts`): a box or ring sunk like a
-// field that lights up in the main button's citrus, its mark springing in,
+// field that lights up in the brand's green, its mark springing in,
 // and the choice cards whose whole surface is the control.
 import type { AnimatedValue, ViewStyle } from "nsh";
 import { reduceMotion, View } from "nsh";
 import { Icon } from "../icons";
 import { alpha, colors, finish, focusRing, follow, isDark, radius, terminal, TERMINAL_ROW, tints } from "../theme";
-import { pressSink } from "./press";
+import { pressFade } from "./press";
 import { controlSize } from "./surface";
 
 /** What a checkbox's box shows: a check, a dash (indeterminate) or nothing. */
@@ -48,11 +48,10 @@ export const choiceWell = (o?: { disabled?: boolean }): ViewStyle =>
 const centered = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center" } as const;
 
 /**
- * The press feedback of a box or a ring: it sinks to 90% while its row is
- * pressed (the row is the `group`: give it `class="group"`), and eases back;
- * still with reduced motion.
+ * The press feedback of a box or a ring: it lightens while its row is
+ * pressed (the row is the `group`: give it `class="group"`), and eases back.
  */
-export const choiceSink = "transition-transform duration-150 ease-out group-active:scale-90 motion-reduce:transition-none";
+export const choiceFade = "transition-opacity duration-150 ease-out group-active:opacity-70 motion-reduce:transition-none";
 
 /** The props `checkboxLook` gives a `Checkbox`'s indicator. */
 export interface CheckboxLook {
@@ -70,7 +69,7 @@ export interface CheckboxLook {
 export function checkboxLook(o?: ChoiceOptions): CheckboxLook {
   const d = dims(o?.scale);
   return {
-    indicatorClass: choiceSink,
+    indicatorClass: choiceFade,
     get indicatorStyle(): ViewStyle {
       return {
         width: d.control,
@@ -86,10 +85,8 @@ export function checkboxLook(o?: ChoiceOptions): CheckboxLook {
 }
 
 /**
- * The fill of a box or ring that is on (the main button's citrus finish:
- * its darker olive edge and lit top), over the empty one and covering its
- * edge: it fades in and out as the value changes. Gradients do not
- * interpolate, so the finish fades whole rather than its colors.
+ * The fill of a box or ring that is on (the brand's green, flat), over the empty one and covering its
+ * edge: it fades in and out as the value changes.
  */
 export function ChoiceLight(props: { on: AnimatedValue; radius: number }) {
   return (
@@ -104,7 +101,7 @@ export function ChoiceLight(props: { on: AnimatedValue; radius: number }) {
 export const MARK_WEIGHT = 3.2;
 
 /**
- * What a checkbox's box shows (its `indicator`): citrus with a check or a
+ * What a checkbox's box shows (its `indicator`): green with a check or a
  * dash, drawn with the same bold pen. Each part follows the value on a
  * spring of its own (`motion.control`) and grows in from 75%, so a check
  * turning into a dash crosses over on a fill that stays; at once with
@@ -127,7 +124,7 @@ export function CheckboxMark(props: { mark: CheckboxMarkKind } & ChoiceOptions) 
         transform: [{ scale: t.interpolate({ inputRange: [0, 1], outputRange: [0.75, 1] }) }],
       }}
     >
-      <Icon name={name} size={d.check} tint={colors.onAccent} weight={MARK_WEIGHT} />
+      <Icon name={name} size={d.check} tint={colors.onLight} weight={MARK_WEIGHT} />
     </View>
   );
   // One view as large as the box inside its border holds the layers: the
@@ -144,8 +141,8 @@ export function CheckboxMark(props: { mark: CheckboxMarkKind } & ChoiceOptions) 
 
 /**
  * A radio's ring, among the `Radio`'s children (give the radio
- * `class="group"`, so the ring sinks with it): sunk like a field, citrus
- * once checked, with a dot of the ink on the citrus growing in from half
+ * `class="group"`, so the ring lightens with it): an empty field, green
+ * once checked, with a dot of the ink on the green growing in from half
  * its size; 16 points with a pointer, 22 on a touch screen.
  */
 export function RadioRing(props: { on: boolean; scale?: number; disabled?: boolean }) {
@@ -153,7 +150,7 @@ export function RadioRing(props: { on: boolean; scale?: number; disabled?: boole
   const on = follow(() => (props.on ? 1 : 0));
   return (
     <View
-      class={choiceSink}
+      class={choiceFade}
       style={{ width: d.control, height: d.height, borderRadius: d.control / 2, alignItems: "center", justifyContent: "center", borderWidth: 1, ...choiceWell({ disabled: props.disabled }) }}
     >
       <ChoiceLight on={on} radius={d.control / 2} />
@@ -162,7 +159,7 @@ export function RadioRing(props: { on: boolean; scale?: number; disabled?: boole
           width: d.dot,
           height: d.dot,
           borderRadius: d.dot / 2,
-          backgroundColor: colors.onAccent,
+          backgroundColor: colors.onLight,
           opacity: on,
           transform: [{ scale: on.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] }) }],
         }}
@@ -197,12 +194,11 @@ export interface ChoiceTileLook {
  * A choice card, whose whole surface is the checkbox or radio (spread it:
  * `<Radio {...choiceTileLook(() => on())}>`, the ring or box in its corner;
  * `on` is read where the look is applied, so a spread follows it): raised
- * while off, its edge the faint text color under the pointer; edged in the
- * accent over its tint while on, the change faded. It sinks to 97% while
- * pressed, natively (`pressSink`). Cards share a row (`flex: 1`).
+ * while off, its edge the faint text color under the pointer; a quiet
+ * grey fill while on, the change faded. It lightens while
+ * pressed, natively (`pressFade`). Cards share a row (`flex: 1`).
  */
 export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): ChoiceTileLook {
-  const sink = pressSink(0.97);
   const lit = () => !!read(on);
   return {
     get style(): ViewStyle {
@@ -215,10 +211,10 @@ export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): Choice
         borderRadius: radius.inset,
         borderCurve: "continuous",
         borderWidth: 1,
-        borderColor: on ? colors.accent : colors.border,
-        backgroundColor: on ? tints.accent : colors.raised,
+        borderColor: on ? colors.faint : colors.border,
+        backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
         boxShadow: on ? "none" : finish.raised.boxShadow,
-        transitionProperty: "transform, border-color, background-color, box-shadow",
+        transitionProperty: "opacity, border-color, background-color, box-shadow",
         transitionDuration: reduceMotion() ? 0 : 150,
         transitionTimingFunction: "ease-out",
         ...(read(o?.style) ?? {}),
@@ -227,9 +223,7 @@ export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): Choice
     get hoverStyle(): ViewStyle | undefined {
       return read(o?.disabled) || lit() ? undefined : { borderColor: colors.faint };
     },
-    get activeStyle(): ViewStyle {
-      return sink.activeStyle;
-    },
+    activeStyle: pressFade,
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
     },

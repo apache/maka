@@ -757,13 +757,13 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
         let found = if forward {
             let start = selection.to().max(from);
             search.query.find_next(doc, start, to).or_else(|| {
-                let end = selection.from().clamp(from, to);
+                let end = selection.from().min(to);
                 wrap.then(|| search.query.find_next(doc, from, end))?
             })
         } else {
             let end = selection.from().min(to);
             search.query.find_prev(doc, end, from).or_else(|| {
-                let start = selection.to().clamp(from, to);
+                let start = selection.to().max(from);
                 wrap.then(|| search.query.find_prev(doc, to, start))?
             })
         };
@@ -1293,6 +1293,34 @@ mod tests {
         assert_same_as_full_search(&s);
         assert!(run(&mut s, &undo));
         assert_same_as_full_search(&s);
+    }
+
+    #[test]
+    fn an_inverted_range_finds_nothing() {
+        let options = SearchOptions {
+            initial_query: Some(SearchQuery::new("ab")),
+            initial_range: Some((5, 2)),
+            ..Default::default()
+        };
+        let mut s = state(&["ab ab ab"], options);
+        for command in [
+            find_next(),
+            find_next_no_wrap(),
+            find_prev(),
+            find_prev_no_wrap(),
+            replace_next(),
+            replace_current(),
+            replace_all(),
+        ] {
+            assert!(!run(&mut s, &*command));
+        }
+        // The right way around, wrapping stays in the range.
+        set(&mut s, SearchQuery::new("ab"), Some((3, 9)));
+        select(&mut s, 9);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (4, 6));
+        assert!(run(&mut s, &*find_prev()));
+        assert_eq!(selected(&s), (7, 9));
     }
 
     #[test]

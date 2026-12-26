@@ -54,6 +54,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     },
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
+    botSession: () => input()?.botSession?.() ?? null,
     hideWorkspaceTools: (id) => input()?.hideWorkspaceTools?.(id) ?? false,
     canPrompt: () => input()?.prompt !== undefined,
     selectionAskMode: (id) => input()?.selectionAskMode?.(id) ?? 'draft',
@@ -62,7 +63,10 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
   });
   bindStageShortcuts(context.runtime, resources, {
     active: () => !(input()?.blocked() ?? true),
-    sessionId: () => resources.sessionId() ?? input()?.sessions()[0] ?? null,
+    sessionId: () =>
+      resources.shown()
+        ? resources.sessionId()
+        : (resources.sessionId() ?? input()?.sessions()[0] ?? null),
   });
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,

@@ -80,6 +80,7 @@ mod features;
 mod hack;
 mod patches;
 mod prebuild;
+mod vendor;
 mod workspace;
 
 pub(crate) use build::*;
@@ -87,6 +88,7 @@ pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
 pub(crate) use prebuild::*;
+pub(crate) use vendor::{cargo_command, go_offline};
 pub(crate) use workspace::*;
 
 /// The function `#[native_module]` makes at the root of the app's crate
