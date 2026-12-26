@@ -306,6 +306,8 @@ export function buildBodyImageDescriptors(
  * Resolves the next target key after a boundary history page loads while the
  * viewer is anchored at `currentKey`.
  */
+export type GalleryBoundaryEdge = 'start' | 'end';
+
 export function resolvePendingGalleryStep(
   keys: readonly string[],
   currentKey: string,
@@ -314,4 +316,135 @@ export function resolvePendingGalleryStep(
   const currentIndex = keys.indexOf(currentKey);
   if (currentIndex < 0) return null;
   return keys[currentIndex + pendingStep] ?? null;
+}
+
+export type GalleryStepControllerOptions = {
+  keys: () => readonly string[];
+  currentKey: () => string;
+  select: (key: string) => void;
+  canLoadMore?: (edge: GalleryBoundaryEdge) => boolean;
+  onBoundary?: (edge: GalleryBoundaryEdge) => boolean | Promise<boolean>;
+  onPendingChange?: (step: -1 | 1 | null) => void;
+};
+
+export type GalleryStepController = {
+  step: (direction: -1 | 1) => void;
+  sync: () => void;
+  cancel: () => void;
+  dispose: () => void;
+};
+
+export function createGalleryStepController(
+  options: GalleryStepControllerOptions,
+): GalleryStepController {
+  let active: { step: -1 | 1; token: number; anchorKey: string } | null = null;
+  let nextToken = 0;
+  let disposed = false;
+
+  const setActive = (next: { step: -1 | 1; token: number; anchorKey: string } | null) => {
+    const prevStep = active?.step ?? null;
+    active = next;
+    const nextStep = next?.step ?? null;
+    if (prevStep !== nextStep) options.onPendingChange?.(nextStep);
+  };
+
+  const cancel = () => {
+    nextToken++;
+    setActive(null);
+  };
+
+  const dispose = () => {
+    disposed = true;
+    cancel();
+  };
+
+  const sync = () => {
+    if (disposed || !active) return;
+    const { step, anchorKey } = active;
+    const list = options.keys();
+    if (!list.includes(anchorKey)) {
+      cancel();
+      return;
+    }
+    const nextKey = resolvePendingGalleryStep(list, anchorKey, step);
+    if (nextKey !== null) {
+      cancel();
+      options.select(nextKey);
+      return;
+    }
+    const edge: GalleryBoundaryEdge = step < 0 ? 'start' : 'end';
+    if (!options.canLoadMore?.(edge)) {
+      cancel();
+    }
+  };
+
+  const step = (direction: -1 | 1) => {
+    if (disposed) return;
+    const list = options.keys();
+    if (list.length === 0) {
+      cancel();
+      return;
+    }
+    const current = options.currentKey();
+    const found = list.indexOf(current);
+    const index = found >= 0 ? found : 0;
+    const immediate = list[index + direction];
+    if (immediate !== undefined) {
+      cancel();
+      options.select(immediate);
+      return;
+    }
+    const edge: GalleryBoundaryEdge = direction < 0 ? 'start' : 'end';
+    if (!options.canLoadMore?.(edge) || !options.onBoundary) {
+      cancel();
+      return;
+    }
+    const anchorKey = list[index]!;
+    if (active && active.step === direction && active.anchorKey === anchorKey) return;
+    const token = ++nextToken;
+    setActive({ step: direction, token, anchorKey });
+    void (async () => {
+      while (!disposed && active?.token === token) {
+        const beforeList = options.keys();
+        if (!beforeList.includes(anchorKey)) {
+          cancel();
+          return;
+        }
+        const beforeNext = resolvePendingGalleryStep(beforeList, anchorKey, direction);
+        if (beforeNext !== null) {
+          cancel();
+          options.select(beforeNext);
+          return;
+        }
+        if (!options.canLoadMore?.(edge)) {
+          cancel();
+          return;
+        }
+        let advanced = false;
+        try {
+          advanced = Boolean(await options.onBoundary!(edge));
+        } catch {
+          advanced = false;
+        }
+        if (disposed || active?.token !== token) return;
+        const afterList = options.keys();
+        if (!afterList.includes(anchorKey)) {
+          cancel();
+          return;
+        }
+        const afterNext = resolvePendingGalleryStep(afterList, anchorKey, direction);
+        if (afterNext !== null) {
+          cancel();
+          options.select(afterNext);
+          return;
+        }
+        if (!advanced) {
+          cancel();
+          return;
+        }
+      }
+    })();
+  };
+
+  return { step, sync, cancel, dispose };
 }

@@ -24,6 +24,7 @@ import type { GalleryImage, ResolvedGalleryImage } from './ImageViewer';
 import {
   type BodyImageDescriptor,
   type BodyMarkdownSegmentImages,
+  type GalleryBoundaryEdge,
   extractMarkdownImagesFromDocument,
 } from './bodyImageGalleryCore';
 import { diskFileActions, type FileActions } from './fileActions';
@@ -47,8 +48,8 @@ export type BodyImageGallery = {
   close(): void;
   reportLoaded(id: string, loaded: LoadedBodyImage): void;
   clearLoaded(id: string): void;
-  canLoadMore(edge: 'start' | 'end'): boolean;
-  onBoundary(edge: 'start' | 'end'): void;
+  canLoadMore(edge: GalleryBoundaryEdge): boolean;
+  onBoundary(edge: GalleryBoundaryEdge): Promise<boolean>;
 };
 
 // Shared across bundled plugin boundaries (e.g. Conversation plugin and workbench components).
@@ -148,9 +149,9 @@ export function createBodyImageGallery(options: {
   host: Host;
   entries: () => readonly BodyImageDescriptor[];
   canLoadOlder?: () => boolean;
-  loadOlder?: () => void;
+  loadOlder?: () => boolean | Promise<boolean>;
   canLoadNewer?: () => boolean;
-  loadNewer?: () => void;
+  loadNewer?: () => boolean | Promise<boolean>;
 }): BodyImageGallery {
   const loaded = new Map<string, LoadedBodyImage>();
   const loadedVersion = signal(0);
@@ -229,9 +230,8 @@ export function createBodyImageGallery(options: {
         ? Boolean(options.canLoadOlder?.())
         : Boolean(options.canLoadNewer?.());
     },
-    onBoundary(edge) {
-      if (edge === 'start') options.loadOlder?.();
-      else options.loadNewer?.();
+    async onBoundary(edge) {
+      return Boolean(edge === 'start' ? await options.loadOlder?.() : await options.loadNewer?.());
     },
   };
 }

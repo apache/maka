@@ -1812,9 +1812,9 @@ export function RoomTimeline(props: {
     host: props.host,
     entries: bodyImageEntries,
     canLoadOlder: () => Boolean(before()),
-    loadOlder: () => void earlier(),
+    loadOlder: () => earlier(),
     canLoadNewer: () => Boolean(after()),
-    loadNewer: () => void newer(),
+    loadNewer: () => newer(),
   });
   const membersOpen = signal(false);
   const inspectorOpen = signal(platform.idiom !== 'terminal' && windowSize().width >= 1100);
@@ -2440,11 +2440,16 @@ export function RoomTimeline(props: {
     }
   };
 
-  const earlier = async () => {
-    if (!before() || loadingEarlier()) return;
+  let earlierTask: Promise<boolean> | null = null;
+  let newerTask: Promise<boolean> | null = null;
+
+  const earlier = (): Promise<boolean> => {
+    if (earlierTask) return earlierTask;
+    if (!before()) return Promise.resolve(false);
     cancelRoomRestore();
     loadingEarlier.set(true);
-    try {
+    const task = (async () => {
+      let advanced = false;
       await runTimeline(async () => {
         const cursor = before();
         if (!cursor || !alive) return;
@@ -2452,30 +2457,48 @@ export function RoomTimeline(props: {
         prependAnchor = { height: contentHeight, y: scrollY };
         atEnd.set(false);
         publish(page, 'prepend');
+        advanced = alive && before() !== cursor;
       });
-    } catch (reason) {
-      if (alive) error.set(reasonText(reason));
-    } finally {
-      if (alive) loadingEarlier.set(false);
-    }
+      return advanced;
+    })()
+      .catch((reason) => {
+        if (alive) error.set(reasonText(reason));
+        return false;
+      })
+      .finally(() => {
+        if (earlierTask === task) earlierTask = null;
+        if (alive) loadingEarlier.set(false);
+      });
+    earlierTask = task;
+    return task;
   };
 
-  const newer = async () => {
-    if (!after() || loadingNewer()) return;
+  const newer = (): Promise<boolean> => {
+    if (newerTask) return newerTask;
+    if (!after()) return Promise.resolve(false);
     cancelRoomRestore();
     loadingNewer.set(true);
-    try {
+    const task = (async () => {
+      let advanced = false;
       await runTimeline(async () => {
         const cursor = after();
         if (!cursor || !alive) return;
         const page = await read({ kind: 'after_message', messageId: cursor });
         publish(page, 'append');
+        advanced = alive && after() !== cursor;
       });
-    } catch (reason) {
-      if (alive) error.set(reasonText(reason));
-    } finally {
-      if (alive) loadingNewer.set(false);
-    }
+      return advanced;
+    })()
+      .catch((reason) => {
+        if (alive) error.set(reasonText(reason));
+        return false;
+      })
+      .finally(() => {
+        if (newerTask === task) newerTask = null;
+        if (alive) loadingNewer.set(false);
+      });
+    newerTask = task;
+    return task;
   };
 
   const flashHighlight = (messageId: string) => {

@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   attachmentImageId,
   buildBodyImageDescriptors,
+  createGalleryStepController,
   createOccurrenceClaimer,
   extractMarkdownImagesFromDocument,
   isImageAttachment,
@@ -283,4 +284,177 @@ test('resolvePendingGalleryStep advances across prepended or appended boundary p
   assert.equal(resolvePendingGalleryStep(['img_3', 'img_4'], 'img_4', 1), null);
   assert.equal(resolvePendingGalleryStep(['img_3', 'img_4', 'img_5'], 'img_4', 1), 'img_5');
   assert.equal(resolvePendingGalleryStep(['img_3', 'img_4'], 'missing', -1), null);
+});
+
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+};
+
+test('createGalleryStepController continues paging across text-only pages in both directions', async () => {
+  let keys = ['img_3'];
+  let current = 'img_3';
+  const olderPages = [[], [], ['img_1', 'img_2']];
+  const newerPages = [[], ['img_4', 'img_5']];
+  let olderCalls = 0;
+  let newerCalls = 0;
+  const pendingHistory = [];
+
+  const controller = createGalleryStepController({
+    keys: () => keys,
+    currentKey: () => current,
+    select: (next) => {
+      current = next;
+    },
+    canLoadMore: (edge) => (edge === 'start' ? olderPages.length > 0 : newerPages.length > 0),
+    onBoundary: async (edge) => {
+      await Promise.resolve();
+      if (edge === 'start') {
+        olderCalls++;
+        const next = olderPages.shift();
+        if (!next) return false;
+        keys = [...next, ...keys];
+        return true;
+      }
+      newerCalls++;
+      const next = newerPages.shift();
+      if (!next) return false;
+      keys = [...keys, ...next];
+      return true;
+    },
+    onPendingChange: (step) => pendingHistory.push(step),
+  });
+
+  controller.step(-1);
+  controller.step(-1);
+  await flushMicrotasks();
+  assert.equal(olderCalls, 3);
+  assert.equal(current, 'img_2');
+
+  controller.step(1);
+  assert.equal(current, 'img_3');
+  controller.step(1);
+  await flushMicrotasks();
+  assert.equal(newerCalls, 2);
+  assert.equal(current, 'img_4');
+  assert.deepEqual(pendingHistory, [-1, null, 1, null]);
+});
+
+test('createGalleryStepController stops when text-only pages reach history end or fail to advance', async () => {
+  let remaining = 2;
+  let pending = null;
+  const endController = createGalleryStepController({
+    keys: () => ['img_3'],
+    currentKey: () => 'img_3',
+    select: () => assert.fail('should not select when no image exists'),
+    canLoadMore: () => remaining > 0,
+    onBoundary: async () => {
+      remaining--;
+      return true;
+    },
+    onPendingChange: (step) => {
+      pending = step;
+    },
+  });
+  endController.step(-1);
+  await flushMicrotasks();
+  assert.equal(remaining, 0);
+  assert.equal(pending, null);
+
+  let stalledCalls = 0;
+  let stalledPending = null;
+  const stalledController = createGalleryStepController({
+    keys: () => ['img_3'],
+    currentKey: () => 'img_3',
+    select: () => assert.fail('should not select when cursor does not advance'),
+    canLoadMore: () => true,
+    onBoundary: async () => {
+      stalledCalls++;
+      return false;
+    },
+    onPendingChange: (step) => {
+      stalledPending = step;
+    },
+  });
+  stalledController.step(-1);
+  await flushMicrotasks();
+  assert.equal(stalledCalls, 1);
+  assert.equal(stalledPending, null);
+});
+
+test('createGalleryStepController cancels in-flight paging on opposite step, dispose, or external sync', async () => {
+  let keys = ['img_2', 'img_3'];
+  let current = 'img_2';
+  let resolvePage;
+  let boundaryCalls = 0;
+  const oppositeController = createGalleryStepController({
+    keys: () => keys,
+    currentKey: () => current,
+    select: (next) => {
+      current = next;
+    },
+    canLoadMore: (edge) => edge === 'start',
+    onBoundary: () => {
+      boundaryCalls++;
+      return new Promise((resolve) => {
+        resolvePage = resolve;
+      });
+    },
+  });
+  oppositeController.step(-1);
+  assert.equal(boundaryCalls, 1);
+  oppositeController.step(1);
+  assert.equal(current, 'img_3');
+  keys = ['img_1', ...keys];
+  resolvePage(true);
+  await flushMicrotasks();
+  assert.equal(boundaryCalls, 1);
+  assert.equal(current, 'img_3');
+
+  let resolveDisposed;
+  let disposedCalls = 0;
+  const disposedController = createGalleryStepController({
+    keys: () => ['img_2'],
+    currentKey: () => 'img_2',
+    select: () => assert.fail('should not select after dispose'),
+    canLoadMore: () => true,
+    onBoundary: () => {
+      disposedCalls++;
+      return new Promise((resolve) => {
+        resolveDisposed = resolve;
+      });
+    },
+  });
+  disposedController.step(-1);
+  assert.equal(disposedCalls, 1);
+  disposedController.dispose();
+  resolveDisposed(true);
+  await flushMicrotasks();
+  assert.equal(disposedCalls, 1);
+
+  let syncKeys = ['img_2'];
+  let syncCurrent = 'img_2';
+  let resolveSync;
+  let syncCalls = 0;
+  const syncController = createGalleryStepController({
+    keys: () => syncKeys,
+    currentKey: () => syncCurrent,
+    select: (next) => {
+      syncCurrent = next;
+    },
+    canLoadMore: () => true,
+    onBoundary: () => {
+      syncCalls++;
+      return new Promise((resolve) => {
+        resolveSync = resolve;
+      });
+    },
+  });
+  syncController.step(-1);
+  syncKeys = ['img_1', 'img_2'];
+  syncController.sync();
+  assert.equal(syncCurrent, 'img_1');
+  resolveSync(true);
+  await flushMicrotasks();
+  assert.equal(syncCalls, 1);
+  assert.equal(syncCurrent, 'img_1');
 });

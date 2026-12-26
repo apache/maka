@@ -39,7 +39,7 @@ import { dialogMotionProps, WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
-import { resolvePendingGalleryStep } from './bodyImageGalleryCore';
+import { createGalleryStepController, type GalleryBoundaryEdge } from './bodyImageGalleryCore';
 import {
   Button,
   C,
@@ -440,8 +440,8 @@ export function ImageViewer(props: {
   images: readonly GalleryImage[] | (() => readonly GalleryImage[]);
   /** The gallery key (`id` or `uri`) shown first; the first image when absent. */
   start?: string;
-  canLoadMore?: (edge: 'start' | 'end') => boolean;
-  onBoundary?: (edge: 'start' | 'end') => void;
+  canLoadMore?: (edge: GalleryBoundaryEdge) => boolean;
+  onBoundary?: (edge: GalleryBoundaryEdge) => boolean | Promise<boolean>;
   close(): void;
 }) {
   const given = props.images;
@@ -466,40 +466,31 @@ export function ImageViewer(props: {
   const { Canvas, control, move, size, actions, zoomPercent, resetFit } = createImageCanvas(image, {
     failed: error.set,
   });
-  const selectImage = (nextKey: string) => {
-    pendingStep.set(null);
-    error.set('');
-    current.set(nextKey);
-    if (size()) resetFit();
-  };
+  const stepper = createGalleryStepController({
+    keys: () => images().map(galleryImageKey),
+    currentKey: current,
+    select: (nextKey) => {
+      untracked(() => {
+        error.set('');
+        current.set(nextKey);
+        if (size()) resetFit();
+      });
+    },
+    canLoadMore: props.canLoadMore,
+    onBoundary: props.onBoundary,
+    onPendingChange: (step) => pendingStep.set(step),
+  });
   effect(() => {
-    const step = pendingStep();
-    if (!alive || step === null) return;
-    const list = images();
-    const edge = step < 0 ? 'start' : 'end';
-    const more = Boolean(props.canLoadMore?.(edge));
-    const nextKey = resolvePendingGalleryStep(list.map(galleryImageKey), current(), step);
-    if (nextKey !== null) {
-      selectImage(nextKey);
-    } else if (!more) {
-      pendingStep.set(null);
-    }
+    if (!alive || pendingStep() === null) return;
+    stepper.sync();
   });
   const go = (step: -1 | 1) => {
     if (!alive) return;
-    const next = images()[index() + step];
-    if (!next) {
-      const edge = step < 0 ? 'start' : 'end';
-      if (props.canLoadMore?.(edge)) {
-        pendingStep.set(step);
-        props.onBoundary?.(edge);
-      }
-      return;
-    }
-    selectImage(galleryImageKey(next));
+    stepper.step(step);
   };
   const open = signal(true);
   const dismiss = () => {
+    stepper.cancel();
     if (platform.idiom === 'terminal') {
       props.close();
       return;
@@ -535,6 +526,7 @@ export function ImageViewer(props: {
   );
   cleanup(() => {
     alive = false;
+    stepper.dispose();
     unbind();
   });
   const headerStyle = () =>

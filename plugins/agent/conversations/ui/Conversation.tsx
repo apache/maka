@@ -2749,15 +2749,26 @@ export function Conversation(props: ConversationProps) {
     }
     return buildBodyImageDescriptors(items);
   });
+  const historyCursorKey = (cursor: ConversationHistoryPage['before'] | undefined) =>
+    cursor ? `${historyRowKey(cursor.position, cursor.field)}:${cursor.offset}` : null;
+  const loadBodyGalleryPage = async (direction: 'before' | 'after') => {
+    const prev = historyCursorKey(historyWindow()?.[direction]);
+    const loaded = await (direction === 'before' ? loadOlder() : loadNewer()).catch((reason) => {
+      report(reason);
+      return false;
+    });
+    if (!loaded) return false;
+    return historyCursorKey(historyWindow()?.[direction]) !== prev;
+  };
   const bodyGallery = createBodyImageGallery({
     host,
     entries: bodyImageEntries,
     canLoadOlder: () =>
       historyWindow()?.before != null &&
       !(props.side && historyRows().ordered[0]?.position?.kind !== 'live'),
-    loadOlder: () => void loadOlder().catch(report),
+    loadOlder: () => loadBodyGalleryPage('before'),
     canLoadNewer: () => historyWindow()?.after != null,
-    loadNewer: () => void loadNewer().catch(report),
+    loadNewer: () => loadBodyGalleryPage('after'),
   });
   const navigationItems = computed<TurnNavigationItem[]>(() => {
     const view = botView();
