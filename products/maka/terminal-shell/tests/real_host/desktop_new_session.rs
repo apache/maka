@@ -1902,7 +1902,14 @@ async fn desktop_asks_a_side_question_beside_a_bot_reply() {
     fixture.finish().await;
 }
 
-async fn open_forward_preview(fixture: &mut Fixture, split: bool) -> Desktop {
+enum ForwardDestination {
+    Background,
+    BackgroundTrajectory,
+    Split,
+}
+
+async fn open_forward_preview(fixture: &mut Fixture, destination: ForwardDestination) -> Desktop {
+    let split = matches!(destination, ForwardDestination::Split);
     let client = fixture.client().await;
     let selected = mutate(
         &client,
@@ -1933,6 +1940,14 @@ async fn open_forward_preview(fixture: &mut Fixture, split: bool) -> Desktop {
         },
     )
     .await;
+    if matches!(destination, ForwardDestination::BackgroundTrajectory) {
+        desktop.type_text("Review the previous run").await;
+        desktop.submit().await;
+        let mut reply = desktop.request(fixture).await;
+        reply.delta("Ready for implementation").await;
+        desktop.finish_turn(reply).await;
+        desktop.control("Quote message").await;
+    }
     desktop.type_text("KEEP_EXISTING_DRAFT").await;
     desktop
         .wait(
@@ -1940,6 +1955,11 @@ async fn open_forward_preview(fixture: &mut Fixture, split: bool) -> Desktop {
             super::support::wait_draft(&desktop.client, &fixture.session, "KEEP_EXISTING_DRAFT"),
         )
         .await;
+    if matches!(destination, ForwardDestination::BackgroundTrajectory) {
+        desktop
+            .press_until("Trajectory", "Inspect model request fixture-model")
+            .await;
+    }
     desktop.new_draft().await;
     desktop.type_text("ORIGINAL_REQUIREMENT").await;
     desktop.submit().await;
@@ -2032,7 +2052,7 @@ async fn register_forward_project(fixture: &Fixture) -> Value {
 async fn desktop_forwards_to_a_new_conversation_in_an_empty_project() {
     let mut fixture = Fixture::open().await;
     let project = register_forward_project(&fixture).await;
-    let desktop = open_forward_preview(&mut fixture, false).await;
+    let desktop = open_forward_preview(&mut fixture, ForwardDestination::Background).await;
     let before = desktop.sessions().await;
     desktop.control("Add to draft · NSH real Agent").await;
     forward_dialog_artifact(&desktop, "forward-messages-create").await;
@@ -2141,7 +2161,7 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
         .await
         .unwrap();
     client.close().await.unwrap();
-    let desktop = open_forward_preview(&mut fixture, false).await;
+    let desktop = open_forward_preview(&mut fixture, ForwardDestination::Background).await;
     desktop.control("Add to draft · NSH real Agent").await;
     desktop.control("Add to draft · Implementation").await;
     forward_dialog_artifact(&desktop, "forward-messages-picker").await;
@@ -2198,7 +2218,9 @@ async fn desktop_forwards_to_an_unopened_conversation_by_project() {
 
 async fn desktop_forwards_to_a_hot_conversation_while_typing() {
     let mut fixture = Fixture::open().await;
-    let desktop = open_forward_preview(&mut fixture, false).await;
+    let desktop =
+        open_forward_preview(&mut fixture, ForwardDestination::BackgroundTrajectory).await;
+    assert_eq!(fixture.request_count(), 2);
     desktop.press("Add to draft · NSH real Agent").await;
     desktop.control("Focus message composer").await;
     let edited = "KEEP_EXISTING_DRAFT with instructions";
@@ -2221,14 +2243,14 @@ async fn desktop_forwards_to_a_hot_conversation_while_typing() {
     assert_eq!(card.items[0].text, "ORIGINAL_REQUIREMENT");
     assert_eq!(card.items[1].text, "PROPOSED_SOLUTION");
     desktop.control("Expand 2 messages").await;
-    assert_eq!(fixture.request_count(), 1);
+    assert_eq!(fixture.request_count(), 2);
     desktop.close().await;
     fixture.finish().await;
 }
 
 async fn desktop_retries_forward_after_a_draft_conflict() {
     let mut fixture = Fixture::open().await;
-    let desktop = open_forward_preview(&mut fixture, true).await;
+    let desktop = open_forward_preview(&mut fixture, ForwardDestination::Split).await;
     let editor = super::support::EDITOR;
     let draft = desktop
         .client
@@ -2305,7 +2327,7 @@ async fn forward_dialog_artifact(desktop: &Desktop, name: &str) {
 
 async fn desktop_forwards_selected_messages_to_an_open_draft() {
     let mut fixture = Fixture::open().await;
-    let desktop = open_forward_preview(&mut fixture, true).await;
+    let desktop = open_forward_preview(&mut fixture, ForwardDestination::Split).await;
     if std::env::var_os("MAKA_UI_ARTIFACT_DIR").is_some() {
         desktop.control("Add to draft · NSH real Agent").await;
         desktop

@@ -2140,6 +2140,41 @@ async fn resolve_tool_use_source(
     Err("agent_history_source_missing".into())
 }
 
+async fn source_row(
+    tree: &SourceTree,
+    address: &wire::HistoryRowAddress,
+    field: SourceField,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Selected, String> {
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    let (item, order) = tree
+        .item_with_order(address)
+        .await
+        .map_err(|e| e.to_string())?;
+    if field == SourceField::Body
+        && let SourceItem::Canonical(fact) = &item
+    {
+        let data = tree
+            .source_for_path(address.path(), snapshot_id(address))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(mut row) = projection::message_row(&data, fact, address, stop).await? {
+            row.chunk.order = order;
+            return Ok(Selected {
+                data,
+                item,
+                row,
+                tool_collision: false,
+                tool_superseded: false,
+            });
+        }
+    }
+    project_item(tree, address, order, item, cache, true, stop).await
+}
+
 pub(crate) async fn source(
     owner: &Owner,
     scope: &Scope,
@@ -2153,7 +2188,14 @@ pub(crate) async fn source(
     let mut cache = Cache::default();
     let mut selected = match input.source {
         ui::HistorySourceReference::Row { position } => {
-            unpaired(&tree, &position, None, &mut cache, &scope.cancellation).await?
+            source_row(
+                &tree,
+                &position,
+                input.field,
+                &mut cache,
+                &scope.cancellation,
+            )
+            .await?
         }
         ui::HistorySourceReference::ToolUse { tool_use_id } => {
             resolve_tool_use_source(
@@ -2204,7 +2246,9 @@ pub(crate) async fn snapshot_source(
     let tree = SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    let selected = selected(&tree, &address, &mut Cache::default(), stop).await?;
+    let mut cache = Cache::default();
+    let mut selected = source_row(&tree, &address, field, &mut cache, stop).await?;
+    pair(&tree, &mut selected, &mut cache, stop).await?;
     source_value(&selected, field, path, position, stop).await
 }
 fn canonical_position(address: &wire::HistoryRowAddress) -> Option<(u64, FactId)> {

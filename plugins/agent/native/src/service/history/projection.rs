@@ -523,45 +523,26 @@ pub(super) struct RunProjection<'a> {
 
 type RunViews = std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>;
 
-pub(super) async fn forwarded_row(
+pub(super) async fn message_row(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<Row, String> {
+) -> Result<Option<Row>, String> {
     let run = item.recorded.run;
     let mut views = RunViews::new();
+    let mut final_attempt = None;
     let executor = match &item.recorded.fact {
         Fact::ModelObserved {
-            attempt,
             part:
                 ModelPart::Text {
                     text_kind: TextKind::Text,
-                    text: body,
-                    provider_options,
+                    ..
                 },
             ..
         } => {
-            if input_ordinal(address)? != 0
-                || provider_options
-                    .as_deref()
-                    .and_then(maka_agent_facts::model::responses_message_phase)
-                    == Some("commentary")
-                || reader.final_attempt(run).await.map_err(|e| e.to_string())? != Some(*attempt)
-            {
-                return Err("agent_history_field_invalid".into());
-            }
-            let source = reader.run_source(run).await.map_err(|e| e.to_string())?;
-            let mut row = base(
-                item,
-                source.spec.turn_id.as_str(),
-                0,
-                Role::Assistant,
-                address,
-            )?;
-            row.chunk.final_output = true;
-            text(&mut row, SourceField::Body, body.clone());
-            return Ok(row);
+            final_attempt = reader.final_attempt(run).await.map_err(|e| e.to_string())?;
+            None
         }
         Fact::RunAdmitted { .. }
         | Fact::StepPrepared { .. }
@@ -577,10 +558,10 @@ pub(super) async fn forwarded_row(
             views.insert(run, view);
             Some(transcript)
         }
-        _ => return Err("agent_history_field_invalid".into()),
+        _ => return Ok(None),
     };
     let source = reader.run_source(run).await.map_err(|e| e.to_string())?;
-    project(
+    let rows = project(
         reader,
         item,
         address,
@@ -588,15 +569,16 @@ pub(super) async fn forwarded_row(
         RunProjection {
             source: &source,
             executor: executor.as_deref(),
-            final_attempt: None,
+            final_attempt,
             terminated: false,
         },
         stop,
     )
-    .await?
-    .into_iter()
-    .find(|row| row.chunk.position == *address)
-    .ok_or_else(|| "agent_history_source_missing".into())
+    .await?;
+    rows.into_iter()
+        .find(|row| row.chunk.position == *address)
+        .map(Some)
+        .ok_or_else(|| "agent_history_source_missing".into())
 }
 
 pub(super) async fn project(
@@ -770,53 +752,18 @@ async fn project_model(
             ..
         } => {
             let mut row = base(item, turn, 0, Role::Assistant, address)?;
+            let step = item.scope.step.ok_or("agent_history_step_missing")?;
             row.chunk.model_part = Some(wire::ModelPartIdentity {
-                step_id: item.scope.step.ok_or("agent_history_step_missing")?,
+                step_id: step,
                 attempt_id: *attempt,
                 ordinal: *index,
             });
             row.chunk.message_id = Some(item.recorded.id.to_string());
             if let BackendSpec::Model { binding, .. } = &source.spec.backend {
-                let reported_model_id = if let Some(step) = item.scope.step
-                    && matches!(reader, data::DataSource::Live { .. })
-                {
-                    reader
-                        .reported_model(item.recorded.run, step, *attempt)
-                        .await
-                        .map_err(|error| error.to_string())?
-                } else {
-                    if let std::collections::btree_map::Entry::Vacant(e) =
-                        views.entry(item.recorded.run)
-                    {
-                        e.insert(std::sync::Arc::new(
-                            reader
-                                .view_at(item.recorded.run)
-                                .await
-                                .map_err(|error| error.to_string())?,
-                        ));
-                    }
-                    let original = views[&item.recorded.run]
-                        .attempts
-                        .get(attempt)
-                        .ok_or("agent_history_original_attempt_missing")?;
-                    original
-                        .closed
-                        .as_ref()
-                        .filter(|closed| {
-                            closed.outcome == maka_agent_facts::accounting::Outcome::Success
-                        })
-                        .map(|closed| {
-                            serde::Deserialize::deserialize(&closed.protocol)
-                                .map(
-                                    |protocol: maka_agent_facts::context::ModelClosureProtocol| {
-                                        protocol.model
-                                    },
-                                )
-                                .map_err(|error| error.to_string())
-                        })
-                        .transpose()?
-                        .flatten()
-                };
+                let reported_model_id = reader
+                    .reported_model(item.recorded.run, step, *attempt)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 row.chunk.model = Some(wire::HistoryModel::Native {
                     requested_model_id: binding.model.clone(),
                     reported_model_id,

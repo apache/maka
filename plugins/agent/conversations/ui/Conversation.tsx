@@ -34,6 +34,7 @@ import {
   upsertDraftQuote,
   confirmAfterProjectMcp,
   mergeRestoredIntoHeldDraft,
+  reloadedDraftQuotes,
   restoredDraftQuotes,
   sendReceiptFailure,
   shouldHideAcceptedQueuedStatus,
@@ -8238,11 +8239,11 @@ export function Conversation(props: ConversationProps) {
   });
 
   const exportSelectionActive = () => isMessageExportSupported() && batchExport.active();
-  const canForward = () => platform.desktop && !props.compact && stableBotView() === 'ordinary';
+  const supportsForwarding = () =>
+    platform.desktop && !props.compact && stableBotView() === 'ordinary';
   const canReceiveForward = () =>
     alive &&
-    canForward() &&
-    reading() === 'chat' &&
+    supportsForwarding() &&
     !batchExport.active() &&
     !recovering() &&
     autoSend() === null &&
@@ -9027,14 +9028,19 @@ export function Conversation(props: ConversationProps) {
         if (decision === 'ignore') return;
         if (decision === 'advance') {
           draftRevision = stored.revision;
-          const saved = stored.quotes ?? [];
-          const incoming = saved.filter(
-            (q) =>
-              q.transcript &&
-              !previousQuotes.some((old) => old.transcript?.id === q.transcript?.id),
+          const { quotes: next, limit } = reloadedDraftQuotes(
+            previousQuotes,
+            quotes(),
+            stored.quotes ?? [],
           );
-          const next =
-            quotes() === previousQuotes ? saved : restoredDraftQuotes(quotes(), incoming);
+          if (limit)
+            notice.set(
+              limit === 'full'
+                ? tr('Too many quotes')
+                : tr(
+                    'Forwarded messages exceed the draft limit. Remove a card or select fewer messages.',
+                  ),
+            );
           quotes.set(next);
           changeDraft(draft());
           return;
@@ -10958,7 +10964,7 @@ export function Conversation(props: ConversationProps) {
           </If>
           <ConversationSelectionBar
             controller={batchExport}
-            enabled={canForward()}
+            enabled={supportsForwarding() && reading() === 'chat'}
             sessionId={sessionId}
             title={displayTitle}
             through={() => latestKnown}

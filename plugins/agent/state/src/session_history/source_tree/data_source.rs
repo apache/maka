@@ -191,7 +191,7 @@ impl HistoryDataSource {
                     ))
                     .await
             }
-            Self::Snapshot(_) => Err(invalid("Native model metadata query requires live history")),
+            Self::Snapshot(snapshot) => snapshot.reported_model(run, step, attempt).await,
         }
     }
     pub async fn projected_tool(

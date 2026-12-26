@@ -837,15 +837,17 @@ mod tests {
         app.press("role:button[Forward to conversation]").unwrap();
         app.press("role:button[Add to draft · Offline]").unwrap();
         app.wait_for("text:Could not save the draft.").unwrap();
-        assert!(
-            !app.screen()
-                .matches("role:button[Add to draft · Implementation]")
-                .unwrap()
-        );
+        app.wait_for("role:button[Preview 1 message]").unwrap();
         app.press("role:button[Close]").unwrap();
         app.wait_for("text:1 message selected").unwrap();
-        app.wait_for("role:button[Forward to conversation]")
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Offline]").unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.press("role:button[Add to draft · Implementation]")
             .unwrap();
+        app.wait_for("text:export-state:Implementation:prior,s1/u1|toast:none")
+            .unwrap();
+        app.wait_for("role:button[Expand 1 message]").unwrap();
     }
 
     #[test]

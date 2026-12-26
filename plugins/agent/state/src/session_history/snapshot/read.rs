@@ -1098,6 +1098,48 @@ impl Query for Terminated {
         }
     }
 }
+pub(super) struct ReportedModel(pub Snapshot, pub RunId, pub StepId, pub ModelAttemptId);
+impl Query for ReportedModel {
+    type Output = IndexedRead<Option<String>>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Self(snapshot, run, step, attempt) = self;
+        match super::metrics_metadata::require_ready(c, &snapshot) {
+            Ok(()) => {}
+            Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                return Ok(IndexedRead::NeedsRebuild(snapshots));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        }
+        let raw: Option<String> = c.prepare_cached(
+            "SELECT entry_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_metrics_attempt
+             WHERE snapshot=?1 AND kind='fact' AND run=?2 AND json_extract(entry_json,'$.attempt')=?3
+               AND fact_kind='model_closed'",
+        )?.query_row(params![snapshot.id.to_string(), run.to_string(), attempt.to_string()], |row| row.get(0)).optional()?;
+        let Some(raw) = raw else {
+            return Ok(IndexedRead::Ready(None));
+        };
+        let Entry::Fact {
+            id,
+            body,
+            step: original,
+            revision,
+            ..
+        } = serde_json::from_str(&raw)?
+        else {
+            return Err(invalid("snapshot model closure index kind corrupt"));
+        };
+        let record: RecordedFact = decode_registered(c, snapshot.id, &body, Some(run))?;
+        if original != Some(step)
+            || record.run != run
+            || record.id != id
+            || record.revision != revision
+            || record.schema_version != SCHEMA_VERSION
+        {
+            return Err(invalid("snapshot model closure identity mismatch"));
+        }
+        super::super::reported_model(record.fact, attempt).map(IndexedRead::Ready)
+    }
+}
 pub(super) struct FinalAttempt(pub Snapshot, pub RunId);
 impl Query for FinalAttempt {
     type Output = IndexedRead<Option<ModelAttemptId>>;

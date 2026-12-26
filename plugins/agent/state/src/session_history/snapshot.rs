@@ -524,6 +524,18 @@ impl Snapshot {
         })
         .await
     }
+    pub(super) async fn reported_model(
+        &self,
+        run: RunId,
+        step: StepId,
+        attempt: ModelAttemptId,
+    ) -> Result<Option<String>, StoreError> {
+        run_with_snapshot_rebuild(None, || {
+            self.data
+                .query(read::ReportedModel(self.clone(), run, step, attempt))
+        })
+        .await
+    }
     pub async fn terminated(
         &self,
         run: RunId,

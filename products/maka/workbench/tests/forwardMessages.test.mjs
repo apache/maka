@@ -23,6 +23,7 @@ import { prepareForward } from '../../../../plugins/agent/conversations/ui/forwa
 import {
   appendDistinctDraftQuotes,
   draftQuoteLimit,
+  reloadedDraftQuotes,
   restoredDraftQuotes,
   updateDraftQuoteNote,
   upsertDraftQuote,
@@ -178,6 +179,33 @@ test('a retry preserves a newer card comment while a new forward has its own ide
   const cards = await Promise.all(Array.from({ length: 8 }, make));
   assert.equal(draftQuoteLimit(cards), null);
   assert.equal(appendDistinctDraftQuotes(cards, [first], []), null);
+});
+
+test('draft reload keeps saved forwards when concurrent quote edits exceed either limit', async () => {
+  const card = async (id, text) =>
+    (await prepareForward([item(id, text)], 1, source, assert.fail, current)).quote;
+  const incoming = await card('new', 'B');
+  const old = await card('old', 'A');
+  const saved = [old, incoming];
+  const local = { text: 'added while reloading' };
+  assert.deepEqual(reloadedDraftQuotes([old], [local], saved), {
+    quotes: [local, incoming],
+    limit: null,
+  });
+  assert.deepEqual(reloadedDraftQuotes([old], [local, incoming], saved), {
+    quotes: [local, incoming],
+    limit: null,
+  });
+  const full = Array.from({ length: 16 }, (_, i) => ({ text: String(i) }));
+  assert.deepEqual(reloadedDraftQuotes([], full, [incoming]), {
+    quotes: [incoming],
+    limit: 'full',
+  });
+  const large = await card('large', 'a'.repeat(65536));
+  assert.deepEqual(reloadedDraftQuotes([], [large], [incoming]), {
+    quotes: [incoming],
+    limit: 'oversize',
+  });
 });
 
 test('cancelling while reading cannot expose a partial batch or continue with later rows', async () => {

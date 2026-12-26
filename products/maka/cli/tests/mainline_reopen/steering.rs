@@ -450,6 +450,41 @@ async fn assert_source(
     row: &Value,
     expected: &str,
 ) {
+    for (kind, mut offset, target) in [("after", 0, expected.len()), ("before", expected.len(), 0)]
+    {
+        while offset != target {
+            let page = call(
+                client,
+                "agent",
+                "source",
+                json!({
+                    "sessionId": session, "through": through,
+                    "source": {"kind": "row", "position": row["position"]},
+                    "field": "body", "position": {"kind": kind, "offset": offset}
+                }),
+                Attachments::new(),
+            )
+            .await;
+            let source = &page["source"];
+            assert_eq!(&page["through"], through);
+            assert_eq!(source["position"], row["position"]);
+            assert_eq!(source["role"], row["role"]);
+            assert_eq!(source["model"], row["model"]);
+            assert_eq!(source["totalBytes"], expected.len());
+            let text = source["text"].as_str().unwrap();
+            let start = source["offset"].as_u64().unwrap() as usize;
+            let end = start + text.len();
+            assert!(!text.is_empty());
+            assert_eq!(text, &expected[start..end]);
+            let (anchor, next) = if kind == "before" {
+                (end, start)
+            } else {
+                (start, end)
+            };
+            assert_eq!(anchor, offset);
+            offset = next;
+        }
+    }
     let lookup = json!({"through": through, "position": row["position"], "field": "body"});
     let mut input = json!({"sessionId": session, "row": lookup, "view": "source"});
     let mut offset = 0;

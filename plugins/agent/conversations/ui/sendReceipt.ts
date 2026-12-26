@@ -166,6 +166,16 @@ export function restoredDraftQuotes(current: QuoteRef[], original: readonly Quot
   return quotes;
 }
 
+export function reloadedDraftQuotes(previous: QuoteRef[], current: QuoteRef[], saved: QuoteRef[]) {
+  if (current === previous) return { quotes: saved, limit: null };
+  const incoming = saved.filter(
+    (quote) => quote.transcript && !previous.some((old) => sameDraftQuote(old, quote)),
+  );
+  const next = restoredDraftQuotes(current, incoming);
+  const limit = draftQuoteLimit(next);
+  return { quotes: limit ? saved : next, limit };
+}
+
 /** Whether two quotes identify the same excerpt and source regardless of note. */
 export function sameQuoteSource(left: QuoteRef, right: QuoteRef): boolean {
   if (left.transcript || right.transcript) return left.transcript?.id === right.transcript?.id;

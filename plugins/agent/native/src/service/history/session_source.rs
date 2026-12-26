@@ -100,7 +100,9 @@ pub(crate) async fn session_source(
         .map_err(|e| e.to_string())?;
     let row = match &item {
         SourceItem::Canonical(fact) => {
-            projection::forwarded_row(&data, fact, &input.position, &scope.cancellation).await?
+            projection::message_row(&data, fact, &input.position, &scope.cancellation)
+                .await?
+                .ok_or("agent_history_field_invalid")?
         }
         SourceItem::Imported {
             message,
