@@ -94,8 +94,14 @@ impl Handler for Agent {
                     .ok_or("agent_mutation_required")
                     .map_err(HandlerError::from)?;
                 match context.native_context::<crate::owner::joined_rooms::Ingress>() {
-                    Some(ingress) => owner.room_ingress(input, &context, &ingress).await,
-                    None => owner.send(input, operation, context.scope()).await,
+                    Some(ingress) => {
+                        crate::owner::box_future(|| owner.room_ingress(input, &context, &ingress))
+                            .await
+                    }
+                    None => {
+                        crate::owner::box_future(|| owner.send(input, operation, context.scope()))
+                            .await
+                    }
                 }
                 .map_err(HandlerError::from)?
                 .complete(&context)
@@ -883,8 +889,12 @@ impl Handler for Agent {
                 )
             }),
             "externalAcpCandidates" => json_rpc(&mut args, |owner, input, context| async move {
-                let _: maka_agent_api::external::ExternalAcpCandidatesRead = decode(input)?;
-                encode(owner.external_acp_candidates(context.scope()).await?)
+                let input: maka_agent_api::external::ExternalAcpCandidatesRead = decode(input)?;
+                encode(
+                    owner
+                        .external_acp_candidates(input.probe, context.scope())
+                        .await?,
+                )
             }),
             "externalUsageLimits" => json_rpc(&mut args, |owner, input, context| async move {
                 let input: maka_agent_api::external::ExternalUsageLimitsRead = decode(input)?;
@@ -1754,7 +1764,7 @@ where
     let args = args.take().expect("RPC args consumed once");
     Box::pin(async move {
         execution_admission(&args).await.map_err(handler_error)?;
-        make(args.owner, args.input, args.context).await
+        crate::owner::box_future(|| make(args.owner, args.input, args.context)).await
     })
 }
 #[inline(never)]
@@ -1765,8 +1775,12 @@ fn handler_rpc<Fut>(
 where
     Fut: Future<Output = Result<HandlerValue, String>> + std::marker::Send + 'static,
 {
-    box_rpc(args, |owner, input, context| async move {
-        make(owner, input, context).await.map_err(handler_error)
+    let args = args.take().expect("RPC args consumed once");
+    Box::pin(async move {
+        execution_admission(&args).await.map_err(handler_error)?;
+        crate::owner::box_future(|| make(args.owner, args.input, args.context))
+            .await
+            .map_err(handler_error)
     })
 }
 #[inline(never)]
@@ -1777,8 +1791,10 @@ fn json_rpc<Fut>(
 where
     Fut: Future<Output = Result<Value, String>> + std::marker::Send + 'static,
 {
-    box_rpc(args, |owner, input, context| async move {
-        make(owner, input, context)
+    let args = args.take().expect("RPC args consumed once");
+    Box::pin(async move {
+        execution_admission(&args).await.map_err(handler_error)?;
+        crate::owner::box_future(|| make(args.owner, args.input, args.context))
             .await
             .map(HandlerValue::Json)
             .map_err(handler_error)

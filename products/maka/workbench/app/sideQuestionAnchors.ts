@@ -18,7 +18,7 @@
  */
 
 import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
-import { sameHistoryRow } from './history.ts';
+import { sameHistoryRow, type Row } from './history.ts';
 
 export type SideAnchorRow = {
   position?: HistoryRowAddress;
@@ -99,4 +99,24 @@ export function positionOfQuote(
   }
   if (quote.sourceTurnId) return positionOfTurn(rows, quote.sourceTurnId, runningTurn);
   return null;
+}
+
+export function hasSettledSideAnswer(
+  rows: readonly Pick<Row, 'role' | 'field' | 'tool' | 'work' | 'sourceCitation' | 'position'>[],
+): boolean {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.position?.kind === 'snapshot' || row.position?.kind === 'imported') continue;
+    if (row.role === 'user') return false;
+    if (
+      row.role === 'assistant' &&
+      row.field === 'body' &&
+      !row.tool &&
+      !row.work &&
+      !row.sourceCitation
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

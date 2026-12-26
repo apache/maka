@@ -81,6 +81,13 @@ import {
   stateLayer,
 } from './ui';
 import { createDropSession, DragGhostOverlay } from './dragDrop';
+import {
+  bakaAvatarStatusKey,
+  deriveBakaAvatarState,
+  type BakaSessionSnapshot,
+} from './bakaAvatarState';
+import { BakaSidebarAvatar } from './BakaSidebarAvatar';
+import type { ObservedState } from './botTranscriptCore';
 import { Icon } from './Icon';
 import type {
   Browsing,
@@ -215,6 +222,8 @@ export type WorkspaceBrowserProps = {
   collapse(expectedSessionId: string | null): void;
   /** Resolves whether it opened; a side question opens as its card beside its conversation. */
   selectSession(id: string, expectedSessionId: string | null): Promise<boolean | 'superseded'>;
+  /** Warms a hovered or pressed local session ahead of selection. */
+  prefetchSession?(id: string): void;
   create(
     workspace: BrowserWorkspace,
     expectedSessionId: string | null,
@@ -241,8 +250,14 @@ export type WorkspaceBrowserProps = {
   openAutomations?(): void;
   /** The Bot Session, listed only through its own entry. */
   botSession?(): string | null | undefined;
+  /** Current session snapshot for the local Bot itself (activity / unread / terminal state). */
+  botSelfSession?(): BakaSessionSnapshot | null;
   /** The conversations the Bot created; the running and waiting ones show under its entry. */
   botWorkers?(): readonly AgentSession[];
+  /** Live active direct child sessions of the local Bot (without sticky retained rows). */
+  botActiveWorkers?(): readonly AgentSession[];
+  /** Recent observed worker ending/progress receipts for the local Bot. */
+  botWorkerReceipts?(): ReadonlyMap<string, ObservedState>;
   /** Count of open Bot action items (choices + waiting workers) for the local root. */
   botOpenChoicesCount?(): number;
   /** Waiting (and currently viewed sticky) children eligible to bubble under their parent. */
@@ -557,6 +572,45 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       roots: fleet.roots(),
       botStates: fleet.catalog.botStates(),
       computerFilter: fleet.computerFilter(),
+    });
+  });
+  const bakaAvatarState = computed(() => {
+    const fleet = props.fleet;
+    const localBotSession =
+      props.botSelfSession?.() ??
+      (browser.filter() === 'all'
+        ? (() => {
+            const botId = props.botSession?.() ?? null;
+            return botId ? (browser.sessions().find((s) => s.id === botId) ?? null) : null;
+          })()
+        : null);
+    const localWorkers = props.botActiveWorkers?.() ?? props.botWorkers?.() ?? [];
+    const localReceipts = props.botWorkerReceipts?.()?.values() ?? null;
+    const localBotUnread = unreadSummary().bot !== null;
+    if (!fleet) {
+      return deriveBakaAvatarState({
+        localBotSession,
+        localWorkers,
+        localReceipts,
+        localOpenChoiceCount: props.botOpenChoicesCount?.() ?? 0,
+        localBotUnread,
+        localBotSelected: botSelected(),
+      });
+    }
+    return deriveBakaAvatarState({
+      localBotSession,
+      localWorkers,
+      localReceipts,
+      localOpenChoiceCount: props.botOpenChoicesCount?.(),
+      localBotUnread,
+      fleet: {
+        localRootId: fleet.localRootId,
+        activeRootId: fleet.activeRootId(),
+        roots: fleet.roots(),
+        botStates: fleet.catalog.botStates(),
+        computerFilter: fleet.computerFilter(),
+        excludeUnreadRootId: botSelected() ? fleet.activeRootId() : null,
+      },
     });
   });
   // Running and waiting first-hand work of the Bot across connected computers, waiting first;
@@ -1373,6 +1427,27 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   };
   const showLoadingMore = delayed(() => browser.loading() && rowIds().length > 0, LOADING_DELAY_MS);
   let selectSequence = 0;
+  let hoverPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+  const cancelHoverPrefetch = () => {
+    if (hoverPrefetchTimer !== undefined) {
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = undefined;
+    }
+  };
+  cleanup(cancelHoverPrefetch);
+  const schedulePrefetch = (id: string) => {
+    cancelHoverPrefetch();
+    if (!props.prefetchSession || id === props.selected()) return;
+    hoverPrefetchTimer = setTimeout(() => {
+      hoverPrefetchTimer = undefined;
+      if (alive && id !== props.selected()) props.prefetchSession?.(id);
+    }, 80);
+  };
+  const prefetchNow = (id: string) => {
+    cancelHoverPrefetch();
+    if (!props.prefetchSession || id === props.selected()) return;
+    props.prefetchSession(id);
+  };
   const select = async ({ id }: { id: string; origin: string | null }) => {
     if (!alive) return;
     const sequence = ++selectSequence;
@@ -1552,7 +1627,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       botSelected() ||
       botUnread() ||
       botOpenChoiceCount() > 0 ||
-      activeBotWorkers().length > 0);
+      activeBotWorkers().length > 0 ||
+      bakaAvatarState() !== 'idle');
   const showAutomationsNav = () =>
     (props.openAutomations !== undefined || props.fleet?.openAutomationsOn !== undefined) &&
     (platform.idiom === 'terminal' ||
@@ -1795,8 +1871,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
         <If when={showBotNav()}>
           <Button
-            accessibilityLabel={tr('Baka')}
+            accessibilityLabel={tr(bakaAvatarStatusKey(bakaAvatarState()))}
             accessibilityState={{ current: botSelected() ? 'page' : undefined }}
+            tooltip={
+              platform.idiom === 'terminal'
+                ? undefined
+                : textTooltip(() => tr(bakaAvatarStatusKey(bakaAvatarState())))
+            }
             disabled={props.switching()}
             onPress={inputAction((origin: string | null) => openBotNav(origin), props.selected())}
             style={{
@@ -1820,29 +1901,15 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon
-              name="baka"
-              size={sidebarIconSize()}
-              color={botSelected() ? C.text : C.secondary}
-              filled={botSelected()}
+            <BakaSidebarAvatar
+              state={bakaAvatarState}
+              selected={botSelected}
+              size={sidebarIconSize}
+              cutoutColor={() => (botSelected() && sidebarSelectedUsesSheet() ? C.sheet : C.chrome)}
+              visible={() => props.visible?.() ?? true}
             />
             <Text style={[selectedNavText(botSelected()), { flex: 1 }]}>{tr('Baka')}</Text>
-            <If
-              when={botOpenChoiceCount() > 0}
-              else={
-                <If when={botUnread()}>
-                  <View
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 3,
-                      backgroundColor: C.accent,
-                      flexShrink: 0,
-                    }}
-                  />
-                </If>
-              }
-            >
+            <If when={botOpenChoiceCount() > 0}>
               <View
                 style={{
                   minWidth: 18,
@@ -3849,6 +3916,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                                       : undefined;
                                 })
                           }
+                          onMouseEnter={() => {
+                            if (!isRemote()) schedulePrefetch(key());
+                          }}
+                          onMouseLeave={cancelHoverPrefetch}
+                          onPressDown={() => {
+                            if (!isRemote()) prefetchNow(key());
+                          }}
                           onPress={() => {
                             if (isRemote()) {
                               selectSequence += 1;

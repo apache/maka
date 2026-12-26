@@ -9,7 +9,7 @@ demo: el-select
 
 选择框从一组条目中选出一个值：一项设置、一个筛选条件、一个国家、一个时区。应用提供的触发元素打开列表，并按每种设备的习惯呈现：
 
-- 在桌面平台和桌面浏览器中，它是与触发元素一样宽的弹出层（应用的 `popupStyle` / `popupClass` 设置宽度时用它的，和 `gpui-component` 的 `menu_width` 一样），高度随行数增长，最多占满屏幕上的空间。在 macOS 上它盖在触发元素上打开，已选的行正好叠在触发元素上，所以已选的标题停在原处，和系统的弹出按钮一样（shadcn/ui 的 `item-aligned` 定位）；没有已选条目时它在触发元素下方打开。在 Windows、Linux 和浏览器中它在触发元素下方打开，和这些平台的下拉列表一样；`cover` 让它在每个桌面平台上都按同一种方式打开。键盘可以在条目间移动并选中一个。
+- 在桌面平台和桌面浏览器中，它是一个弹出层，至少和触发元素一样宽，并和标题最长的条目一样宽，高度随行数增长，两个方向都最多占满屏幕上的空间。`popupClass` / `popupStyle` 里的宽度可以改变它：`max-w-*` 限制它比触发元素宽出多少，`w-0` 让它和触发元素一样宽，`min-w-0` 加上一个宽度让它更窄。在 macOS 上它盖在触发元素上打开，已选的行正好叠在触发元素上，所以已选的标题停在原处，和系统的弹出按钮一样（shadcn/ui 的 `item-aligned` 定位）；没有已选条目时它在触发元素下方打开。在 Windows、Linux 和浏览器中它在触发元素下方打开，和这些平台的下拉列表一样；`cover` 让它在每个桌面平台上都按同一种方式打开。键盘可以在条目间移动并选中一个。
 - 在手机和平板上，它是屏幕底部、覆盖在背景层之上的 sheet。
 
 `presentation` 可以在任何设备上指定其中一种，供惯例与设备不同的宿主使用：`"popover"` 在手机和平板上也把列表锚定在触发元素处（例如沿用网页下拉列表习惯的移动网页），`"sheet"` 在桌面平台上也以 sheet 打开。默认的 `"auto"` 就是上面的方式。
@@ -257,6 +257,20 @@ const split = (title: string, q: string) => {
 
 没有 `searchable` 时没有搜索框，也不会有搜索词筛选条目。
 
+<a id="header"></a>
+
+## 头部
+
+`header` 是应用放在搜索框和各行上方的元素：一个说明在选什么的标题，在触摸屏上尤其有用，因为那里的 sheet 会盖住触发元素。各行滚动时它保持不动。头部只放供阅读的内容：在桌面平台上键盘留在列表里，按 Tab 会关闭列表。
+
+```tsx
+<Select
+  items={cities}
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">城市</Text>}
+  trigger={trigger}
+/>
+```
+
 <a id="rows-the-app-draws"></a>
 
 ## 应用绘制的行
@@ -319,6 +333,7 @@ const split = (title: string, q: string) => {
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | 无 | 清除按钮的内容：一个叉号、一个图标。 |
 | `clearButtonAccessibilityLabel` | `.clear_button_accessibility_label(..)` | `string` | 无 | 屏幕阅读器对清除按钮的称呼。 |
 | `trigger` | `.trigger(..)` | `JSX.Element` | 无 | 按下时打开列表的元素；列表依它定位。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在搜索框和各行上方显示的内容：一个标题。 |
 | `empty` | `.empty(..)` | `JSX.Element` | 无 | 没有任何条目显示时（搜索没有匹配项）列表显示的内容。 |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | 无 | 由应用根据条目本身绘制的条目行（状态是行的类）；不提供时显示条目的标题。 |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | 无 | 由应用绘制的分组标题；不提供时显示分组名称。 |
@@ -362,13 +377,14 @@ const split = (title: string, q: string) => {
 | 清除按钮 | 选择框的视图，触发元素之后（`cleanable`，有选中条目时） | `clearButtonClass`、`clearButtonStyle`；内容 `clearButton` |
 | 弹出层或 sheet | 位于所有内容之上，在触发元素处（桌面）或屏幕底部（触摸屏） | `popupClass`、`popupStyle` |
 | 背景层 | sheet 后面（触摸屏） | `backdropClass`、`backdropStyle` |
-| 搜索框 | 弹出层中的第一个（`searchable`） | `searchClass`、`searchStyle`、`searchPlaceholder`、`searchAccessibilityLabel`、`searchTestID` |
+| 头部 | 弹出层中的第一个（`header`） | 应用自己的元素 |
+| 搜索框 | 弹出层中，头部之后（`searchable`） | `searchClass`、`searchStyle`、`searchPlaceholder`、`searchAccessibilityLabel`、`searchTestID` |
 | 列表 | 弹出层中，搜索框之后 | `listClass`、`listStyle` |
 | 分组标题 | 列表中，分组的条目之前 | `groupClass`、`groupStyle`、`renderGroup` |
 | 条目的行 | 列表中 | `itemClass`、`itemStyle`、`renderItem`（其中用 `group-focus:`、`group-selected:`、`group-disabled:`，`itemClass` 里加 `group`） |
 | 空状态 | 弹出层中，没有条目显示时 | 它自己的元素（`empty`） |
 
-弹出层是一列：它的高度随搜索框和各行变化，列表在其中滚动。不加限制时，弹出层受触发器那一侧的空间约束：它开在能完整放下的一侧（两侧都放不下时开在空间更大的一侧），并且不会高过那一侧的空间。在 `popupClass` 上加 `max-h-*` 则改由它来封顶：弹出层在哪一侧都最多这么高，并按这个高度选择开在哪一侧，但不再受那一侧空间的约束，所以封顶的高度要低于小窗口能留出的空间。
+弹出层是一列：它的高度随头部、搜索框和各行变化，列表在其中滚动。不加限制时，弹出层受触发器那一侧的空间约束：它开在能完整放下的一侧（两侧都放不下时开在空间更大的一侧），并且不会高过那一侧的空间。在 `popupClass` 上加 `max-h-*` 则改由它来封顶：弹出层在哪一侧都最多这么高，并按这个高度选择开在哪一侧，但不再受那一侧空间的约束，所以封顶的高度要低于小窗口能留出的空间。
 
 <a id="keyboard"></a>
 
@@ -395,7 +411,7 @@ const split = (title: string, q: string) => {
 
 | | 桌面平台和桌面浏览器 | 手机和平板 |
 | --- | --- | --- |
-| 列表 | 在 macOS 上是盖在触发元素上的弹出层，已选的行在它上面（没有已选条目时在它下方），在 Windows、Linux 和浏览器中在触发元素下方（由 `cover` 选择），与触发元素一样宽，除非 `popupStyle` 设置了宽度，高度随行数增长，最多占满屏幕上的空间 | 屏幕底部、覆盖在背景层之上的 sheet，高度随行数增长，最高到状态栏 |
+| 列表 | 在 macOS 上是盖在触发元素上的弹出层，已选的行在它上面（没有已选条目时在它下方），在 Windows、Linux 和浏览器中在触发元素下方（由 `cover` 选择），至少与触发元素一样宽，并和标题最长的条目一样宽（除非 `popupStyle` / `popupClass` 设置了宽度），高度随行数增长，最多占满屏幕上的空间 | 屏幕底部、覆盖在背景层之上的 sheet，高度随行数增长，最高到状态栏 |
 | 关闭 | 一次选择、Escape、外部按压（按压继续作用于指针下的元素） | 一次选择、背景层、Android 返回键 |
 | 搜索 | 列表打开时搜索框获得键盘焦点 | 按下搜索框时键盘弹出 |
 | 选择 | 鼠标键按下时就选中，搜索框保持键盘焦点 | 轻点 |

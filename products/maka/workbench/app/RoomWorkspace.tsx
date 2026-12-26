@@ -3384,10 +3384,7 @@ export function RoomTimeline(props: {
             </Presence>
           </View>
 
-          <MessageSelectionBar
-            controller={batchExport}
-            style={{ ...roomComposerColumnStyle, marginBottom: 12 }}
-          />
+          <MessageSelectionBar controller={batchExport} style={roomComposerColumnStyle} />
 
           <RoomComposer
             guest={guest}

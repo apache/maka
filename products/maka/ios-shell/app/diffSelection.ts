@@ -53,6 +53,10 @@ export function diffLines(patch: string) {
     return anchor === start ? end : start;
   }
 
+  function headText(range: Selection) {
+    return sides[range.side][headIndex(range)].text;
+  }
+
   function move(current: Selection | null, delta: -1 | 1, extend: boolean) {
     if (!current) return rows[0];
     const { side, anchor } = current;
@@ -92,5 +96,5 @@ export function diffLines(patch: string) {
   function revealLine(selection: Selection) {
     return sides[selection.side][headIndex(selection)].number - 1;
   }
-  return { defaultQuote, move, label, snippet, revealLine };
+  return { defaultQuote, move, label, snippet, revealLine, headText };
 }

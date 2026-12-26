@@ -854,7 +854,10 @@ export type RootBotSummary = {
   readonly unreadThrough?: number | null;
   readonly hasUnreadSessionRow?: boolean;
   readonly openChoiceCount?: number;
+  readonly session?: CatalogSession | null;
+  readonly activeWorkers?: readonly CatalogSession[];
   readonly workers: readonly CatalogSession[];
+  readonly workerReceipts?: ReadonlyMap<string, import('./botTranscriptCore').ObservedState>;
 };
 
 export type FleetMarkReadTarget =

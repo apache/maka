@@ -96,7 +96,7 @@ pub(crate) fn rust_root() -> Built {
         source_map: None,
         chunks: Vec::new(),
         entry_imports: Vec::new(),
-        assets: crate_assets().collect(),
+        assets: sort_assets(crate_assets()),
         asset_root: None,
         watch_files: Vec::new(),
         capabilities: None,
@@ -153,6 +153,19 @@ pub(crate) fn crate_assets() -> impl Iterator<Item = Asset> {
     assets.into_iter()
 }
 
+/// The files the UI sets' crates ship for `target`
+/// (`Registry::assets`, `Registry::assets_for`).
+pub(crate) fn crate_assets_for(target: nsh_core::platform::Os) -> Vec<Asset> {
+    rust_root().assets_for(Some(target)).cloned().collect()
+}
+
+fn sort_assets(assets: impl IntoIterator<Item = Asset>) -> Vec<Asset> {
+    let mut assets: Vec<Asset> = assets.into_iter().collect();
+    assets.sort_by(|a, b| a.path.cmp(&b.path));
+    assets.dedup_by(|a, b| a.path == b.path && a.targets == b.targets);
+    assets
+}
+
 /// The native modules of `natives` that are UI sets (`nsh/base`, an
 /// app's own): what a host must serve besides nsh's own modules, which
 /// every host has.
@@ -167,22 +180,20 @@ fn imported_sets(natives: &[String]) -> Vec<String> {
 /// The app's assets: `imported` (relative to the app's directory `root`,
 /// the bundle's `asset_root`) and the UI sets' ([`crate_assets`]).
 fn assets(root: &Path, imported: &[PathBuf]) -> Vec<Asset> {
-    let mut assets: Vec<Asset> = imported
-        .iter()
-        .map(|rel| Asset {
-            path: rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/"),
-            source: root.join(rel),
-            targets: Vec::new(),
-        })
-        .chain(crate_assets())
-        .collect();
-    assets.sort_by(|a, b| a.path.cmp(&b.path));
-    assets.dedup_by(|a, b| a.path == b.path);
-    assets
+    sort_assets(
+        imported
+            .iter()
+            .map(|rel| Asset {
+                path: rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                source: root.join(rel),
+                targets: Vec::new(),
+            })
+            .chain(crate_assets()),
+    )
 }
 
 impl Built {
@@ -195,8 +206,11 @@ impl Built {
         &self,
         target: Option<nsh_core::platform::Os>,
     ) -> impl Iterator<Item = &Asset> {
+        let mut seen = std::collections::HashSet::new();
         self.assets.iter().filter(move |asset| {
-            asset.targets.is_empty() || target.is_none_or(|target| asset.targets.contains(&target))
+            (asset.targets.is_empty()
+                || target.is_none_or(|target| asset.targets.contains(&target)))
+                && seen.insert(asset.path.as_str())
         })
     }
 
@@ -288,7 +302,9 @@ pub(crate) fn compile_with_id(
 /// as [`compile_split`] does, for web apps), giving it `config`'s version
 /// and build number (`--version`, `--build`). Web packages execute JS source
 /// natively in the browser and skip unused QuickJS bytecode compilation;
-/// native packages and `nsh build --split` keep it.
+/// native packages and `nsh build --split` keep it. A native package's
+/// has its line tables: the errors the app logs have positions, which the
+/// source map `nsh package` writes next to it maps (`nsh symbolicate`).
 pub(crate) fn compile_package(
     entry: &Path,
     split: bool,
@@ -299,7 +315,7 @@ pub(crate) fn compile_package(
         true,
         split,
         split,
-        true.into(),
+        nsh_js::Strip::Source,
         app_info(entry, config),
         asset_root_override(),
     )
@@ -774,6 +790,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A packaged app logs `bundle.js:LINE:COL`, not `<null>:0:1`, and
+    /// there is a map to turn that into the app's sources
+    /// (`published_bytecode_keeps_positions_for_the_source_map` in
+    /// nsh-engine runs such bytecode).
+    #[test]
+    fn a_native_package_keeps_line_tables_and_has_a_source_map() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-package-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { Text, mount } from "nsh";
+function fail() {
+  throw new Error("boom");
+}
+setTimeout(fail, 100);
+mount(() => <Text>errors</Text>);
+"#,
+        )
+        .unwrap();
+        let config = crate::package::AppConfig::default();
+        let built = super::compile_package(&entry, false, &config).unwrap();
+        let compiled =
+            |strip| nsh_js::compile_bytecode_with(&built.code, strip, &crate::ui_sets()).unwrap();
+        assert!(built.bytecode == compiled(nsh_js::Strip::Source));
+        assert!(built.bytecode.len() > compiled(nsh_js::Strip::All).len());
+
+        // `fail`'s throw, as a stack names it: 1-based in the bundle.
+        let throws = built.code.find("Error(").expect("the throw");
+        let before = &built.code[..throws];
+        let line = before.matches('\n').count() + 1;
+        let column = throws - before.rfind('\n').map_or(0, |at| at + 1) + 1;
+        let mapped = nsh_engine::symbolicate(
+            built.source_map.as_deref().expect("a source map"),
+            &format!("at a (bundle.js:{line}:{column})"),
+        );
+        assert!(mapped.contains("App.tsx:3:"), "{mapped}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn web_package_skips_unused_quickjs_bytecode_while_native_and_split_keep_it() {
         let dir = std::env::temp_dir().join(format!("nsh-cli-web-bytecode-{}", std::process::id()));
@@ -926,5 +983,52 @@ mount(() => <Image src={icon} />);
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn target_specific_registrations_for_the_same_path_do_not_shadow_each_other() {
+        use nsh_core::platform::Os;
+        let asset = |path: &str, src: &str, targets: &[Os]| super::Asset {
+            path: path.to_owned(),
+            source: PathBuf::from(src),
+            targets: targets.to_vec(),
+        };
+        let built = super::Built {
+            assets: super::sort_assets([
+                asset("@pkg/data.bin", "web.bin", &[Os::Web]),
+                asset("@pkg/data.bin", "apple.bin", &[Os::Ios, Os::MacOs]),
+                asset("@pkg/data.bin", "apple-dup.bin", &[Os::Ios]),
+                asset("@pkg/shared.txt", "shared.txt", &[]),
+            ]),
+            ..super::rust_root()
+        };
+        let pick = |os| {
+            built
+                .assets_for(Some(os))
+                .map(|a| (a.path.as_str(), a.source.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pick(Os::Web),
+            [
+                ("@pkg/data.bin", "web.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::Ios),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(
+            pick(Os::MacOs),
+            [
+                ("@pkg/data.bin", "apple.bin"),
+                ("@pkg/shared.txt", "shared.txt")
+            ]
+        );
+        assert_eq!(pick(Os::Linux), [("@pkg/shared.txt", "shared.txt")]);
     }
 }

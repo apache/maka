@@ -111,6 +111,8 @@ export type TerminalPaneActions = {
   isZoomed?(): boolean;
   moveFocus?(dir: NavDirection): void;
   onFocusPane?(): void;
+  humanOnly?(): boolean;
+  canAskAgent?(): boolean;
   openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 };
@@ -249,13 +251,18 @@ export function Terminal(props: {
     props.actions?.closePane();
   };
 
+  const isHumanOnly = () => Boolean(props.actions?.humanOnly?.());
+  const canOpenFile = () => Boolean(props.actions?.openFile) && !isHumanOnly();
+  const canAskAgent = () =>
+    Boolean(props.actions?.askAgent) && !isHumanOnly() && (props.actions?.canAskAgent?.() ?? true);
+
   const askAgentWithSelection = (selectedText: string) => {
-    if (!props.actions?.askAgent || !selectedText.trim()) return;
+    if (!canAskAgent() || !selectedText.trim()) return;
     const cwd = model.liveCwd();
     const dir = shortDirName(cwd);
     const label = dir ? `${tr('Terminal')} (${dir})` : tr('Terminal');
     const body = cwd ? `cwd: ${cwd}\n\n${selectedText}` : selectedText;
-    props.actions.askAgent({ label, text: body });
+    props.actions?.askAgent?.({ label, text: body });
   };
 
   const handleOpenLink = (event: TerminalLinkInput) => {
@@ -263,6 +270,7 @@ export function Terminal(props: {
       void openUrl(event.target).catch(() => undefined);
       return;
     }
+    if (!canOpenFile()) return;
     props.actions?.openFile?.(
       event.target,
       model.liveCwd(),
@@ -288,7 +296,7 @@ export function Terminal(props: {
           void writeClipboardText(event.selectedText).catch(reportClipboardError);
         },
       });
-      if (actions?.askAgent) {
+      if (canAskAgent()) {
         items.push({
           label: tr('Ask Agent'),
           onSelect: () => askAgentWithSelection(event.selectedText),

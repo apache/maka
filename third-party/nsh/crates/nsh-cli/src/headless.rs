@@ -875,6 +875,8 @@ impl VirtualDisplay {
             .env("DISPLAY", &self.display)
             .env("XAUTHORITY", &self.cookie)
             .env("GDK_BACKEND", "x11")
+            // Keep headless input deterministic and out of the user's desktop IME.
+            .env("GTK_IM_MODULE", "gtk-im-context-simple")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET");
     }

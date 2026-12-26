@@ -63,11 +63,25 @@ impl ToolIntervals {
         }
         total.checked_sub(self.waited).filter(|ms| *ms > 0)
     }
+
+    pub(crate) fn snapshot_model_ms(&self, now: u64) -> Option<u64> {
+        if self.incomplete {
+            return None;
+        }
+        let waited = if self.open.is_empty() {
+            self.waited
+        } else {
+            let active = now.checked_sub(self.since)?;
+            self.waited.checked_add(active)?
+        };
+        now.checked_sub(waited).filter(|ms| *ms > 0)
+    }
 }
 
 pub(crate) struct ModelTime {
     start: Instant,
     waits: ToolIntervals,
+    finished: BTreeSet<String>,
 }
 
 impl ModelTime {
@@ -75,6 +89,7 @@ impl ModelTime {
         Self {
             start: Instant::now(),
             waits: ToolIntervals::default(),
+            finished: BTreeSet::new(),
         }
     }
     fn now(&self) -> u64 {
@@ -86,10 +101,43 @@ impl ModelTime {
     pub(crate) fn tool_finished(&mut self, id: &str) {
         self.waits.end(id, Some(self.now()));
     }
+    pub(crate) fn observe_tool(&mut self, id: &str, terminal: bool) {
+        if terminal {
+            if self.waits.open.contains(id) {
+                self.tool_finished(id);
+            }
+            self.finished.insert(id.to_owned());
+        } else if !self.finished.contains(id) && !self.waits.open.contains(id) {
+            self.tool_started(id);
+        }
+    }
     pub(crate) fn unmeasured_tool(&mut self) {
         self.waits.unmeasured_tool();
     }
     pub(crate) fn millis(&self) -> Option<u64> {
         self.waits.model_ms(self.now())
+    }
+    pub(crate) fn snapshot_millis(&self) -> Option<u64> {
+        self.waits.snapshot_model_ms(self.now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolIntervals;
+
+    #[test]
+    fn snapshot_deducts_open_tool_window_without_relaxing_terminal_model_ms() {
+        let mut intervals = ToolIntervals::default();
+        intervals.start("t1", Some(30));
+        assert_eq!(intervals.model_ms(80), None);
+        assert_eq!(intervals.snapshot_model_ms(80), Some(30));
+        intervals.end("t1", Some(100));
+        assert_eq!(intervals.model_ms(140), Some(70));
+        intervals.start("t2", Some(140));
+        assert_eq!(intervals.model_ms(190), None);
+        assert_eq!(intervals.snapshot_model_ms(190), Some(70));
+        intervals.unmeasured_tool();
+        assert_eq!(intervals.snapshot_model_ms(220), None);
     }
 }

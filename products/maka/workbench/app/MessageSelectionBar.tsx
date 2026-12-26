@@ -300,7 +300,7 @@ export function MessageSelectionBar(props: {
   const disabled = () => props.controller.selectedCount() === 0 || props.controller.busy();
   return (
     <If when={isMessageExportSupported() && props.controller.active()}>
-      <View style={{ ...composerColumnStyle, flexShrink: 0, ...props.style }}>
+      <View style={{ ...composerColumnStyle, flexShrink: 0, marginBottom: 12, ...props.style }}>
         <View
           style={{
             ...composerFieldStyle(false, true),

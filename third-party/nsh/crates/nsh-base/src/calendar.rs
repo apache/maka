@@ -735,6 +735,16 @@ fn first_shown(month: NaiveDate, first_day: u32) -> NaiveDate {
     month - Days::new(offset as u64)
 }
 
+/// The month of `day` (the first of it), for a page of the calendar. Two
+/// years from either end of the dates there are, so the months and the days
+/// around the page exist too: a value may be any date the app's data holds.
+fn month_of(day: NaiveDate) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(NaiveDate::MIN.year() + 2, 1, 1);
+    let last = NaiveDate::from_ymd_opt(NaiveDate::MAX.year() - 2, 12, 1);
+    let day = day.clamp(first.unwrap_or(day), last.unwrap_or(day));
+    day.with_day(1).unwrap_or(day)
+}
+
 /// How many weeks show `month` (the first of it), starting on `first_day`:
 /// four to six.
 fn week_count(month: NaiveDate, first_day: u32) -> usize {
@@ -816,6 +826,9 @@ pub(crate) struct Grid {
     /// An in-progress half range (`!Date::is_complete`) held locally until
     /// completed or replaced by a change to [`Grid::value`].
     draft: Signal<Option<Date>>,
+    /// The value the user just picked and the day pressed: the value coming
+    /// back shows that day, not the start of its range.
+    picked: Stored<Option<(Date, NaiveDate)>>,
     view: Signal<Mode>,
     /// The first shown month (its first day).
     page: Signal<NaiveDate>,
@@ -865,7 +878,8 @@ pub(crate) struct Grid {
 
 impl Grid {
     /// A grid showing `value` (tracked: a value the app sets turns the
-    /// page to it, as `CalendarState::set_date`).
+    /// page to it, as `CalendarState::set_date`; a day the user picks does
+    /// only when its month is not shown).
     pub(crate) fn new(config: Config, value: impl Fn() -> Date + 'static) -> Self {
         let today = today();
         let value = computed(value);
@@ -876,11 +890,12 @@ impl Grid {
             .start()
             .or_else(|| config.default_month.get_untracked().map(|month| month.0))
             .unwrap_or(today);
-        let shown_month = first.with_day(1).unwrap_or(first);
+        let shown_month = month_of(first);
         let grid = Self {
             config,
             value,
             draft: signal(None),
+            picked: stored(None),
             view: signal(Mode::Day),
             page: signal(shown_month),
             year_page: signal(0),
@@ -909,7 +924,10 @@ impl Grid {
             }
             untracked(|| {
                 grid.draft.set(None);
-                grid.turn_to(date);
+                match grid.picked.replace(None) {
+                    Some((value, day)) if value == date => grid.show(day),
+                    _ => grid.turn_to(date),
+                }
             });
         });
         grid.light_stop();
@@ -968,7 +986,14 @@ impl Grid {
     /// Turns the calendar to `date`'s month when it has one.
     fn turn_to(self, date: Date) {
         if let Some(start) = date.start() {
-            self.page.set(start.with_day(1).unwrap_or(start));
+            self.page.set(month_of(start));
+        }
+    }
+
+    /// Turns the calendar to `day`'s month unless it is shown.
+    fn show(self, day: NaiveDate) {
+        if !self.shows(day) {
+            self.turn_to(day.into());
         }
     }
 
@@ -1060,9 +1085,10 @@ impl Grid {
             return;
         }
         let next = self.shown_untracked().picked(day);
+        self.picked.replace(Some((next, day)));
         if !next.is_complete() {
             self.draft.set(Some(next));
-            self.turn_to(next);
+            self.show(day);
             changed(next);
             return;
         }
@@ -1071,7 +1097,7 @@ impl Grid {
             // `value` unchanged so the value effect does not turn: turn here
             // before `changed` can close and dispose a DatePicker popup.
             if self.value.get_untracked() == next {
-                self.turn_to(next);
+                self.show(day);
             }
             self.draft.set(None);
             changed(next);
@@ -1141,11 +1167,11 @@ impl Grid {
         batch(|| {
             if !self.shows(day) {
                 let first = self.page.get_untracked();
-                let month = day.with_day(1).unwrap_or(day);
+                let month = month_of(day);
                 self.page.set(if day < first {
                     month
                 } else {
-                    month - Months::new(untracked(|| self.months()) - 1)
+                    month_of(month - Months::new(untracked(|| self.months()) - 1))
                 });
             }
             self.cursor.set(Some(day));
@@ -1361,7 +1387,7 @@ impl Grid {
             } else {
                 (value, p.month())
             };
-            *p = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(*p);
+            *p = NaiveDate::from_ymd_opt(year, month, 1).map_or(*p, month_of);
         });
         self.view.set(Mode::Day);
         if refocus {
@@ -1936,11 +1962,11 @@ fn nav(grid: Grid, kind: CalendarItemKind) -> AnyElement {
         }
         let step = |forward: bool| match grid.view.get_untracked() {
             Mode::Day => grid.page.update(|p| {
-                *p = if forward {
+                *p = month_of(if forward {
                     *p + Months::new(1)
                 } else {
                     *p - Months::new(1)
-                }
+                })
             }),
             _ => {
                 let years = untracked(|| grid.years());
@@ -2674,6 +2700,7 @@ mod tests {
             config,
             value: computed(move || shown.get()),
             draft: signal(None),
+            picked: stored(None),
             view: signal(Mode::Day),
             page: signal(page),
             year_page: signal(0),
@@ -2696,6 +2723,22 @@ mod tests {
         };
         grid.light_stop();
         grid
+    }
+
+    #[test]
+    fn any_date_a_text_holds_has_a_page() {
+        for (text, day) in [
+            ("+262142-12-31", NaiveDate::MAX),
+            ("-262143-01-01", NaiveDate::MIN),
+        ] {
+            assert_eq!(parse_date(text), Some(day));
+            assert!((4..=6).contains(&weeks(month_of(day), 1).len()));
+        }
+        assert_eq!(month_of(d(2026, 10, 28)), d(2026, 10, 1));
+        // Turning past an end stays there.
+        let (first, last) = (month_of(NaiveDate::MIN), month_of(NaiveDate::MAX));
+        assert_eq!(month_of(first - Months::new(1)), first);
+        assert_eq!(month_of(last + Months::new(1)), last);
     }
 
     #[test]

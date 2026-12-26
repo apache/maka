@@ -729,7 +729,7 @@ function Compositing() {
           cx.shadowBlur = 16;
           cx.shadowOffsetY = 6;
           const paper = cx.createLinearGradient(c2 - 52, cy - 36, c2 + 52, cy + 36);
-          paper.addColorStop(0, colors.accentFill);
+          paper.addColorStop(0, colors.light);
           paper.addColorStop(1, "#7fbf3a");
           cx.fillStyle = paper;
           cx.beginPath();

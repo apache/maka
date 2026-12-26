@@ -5,6 +5,7 @@ use super::*;
 impl<M: TextEngine> Core<M> {
     pub(super) fn with_engine(text_engine: M, viewport: Size<Points>) -> Self {
         let mut layout = LayoutTree::with_capacity(256);
+        layout.set_replaced(LeafContext::is_image);
         let root_layout = layout.new_leaf(root_style(viewport));
         let mut nodes = Slab::with_capacity(256);
         let base_inherited = Rc::new(Inherited::default());
@@ -65,6 +66,7 @@ impl<M: TextEngine> Core<M> {
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             main_window_options: None,
             launch_defaults_applied: false,
+            launch_window: None,
             first_window_size: None,
             keep_main_placement: false,
             main_shown: false,
@@ -109,6 +111,7 @@ impl<M: TextEngine> Core<M> {
             attachments_resized: false,
             attachments_fitted: Vec::new(),
             containers: Vec::new(),
+            left_containers: 0,
             outer_asked: Vec::new(),
             retracted_list_scroll: false,
             edge_pinned: Vec::new(),
@@ -122,6 +125,8 @@ impl<M: TextEngine> Core<M> {
             measure_ran: Vec::new(),
             measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
+            font_sized_pending: Vec::new(),
+            font_sized_readers: 0,
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
@@ -141,7 +146,8 @@ impl<M: TextEngine> Core<M> {
             modal_count: 0,
             modals_dirty: false,
             accessories: Default::default(),
-            header_heights: (Points(44.0), Points(96.0)),
+            header_heights: std::cell::Cell::new((Points(44.0), Points(96.0))),
+            header_heights_source: std::cell::RefCell::new(None),
             safe_area: EdgeInsets::default(),
             overlay_bounds: Vec::new(),
             snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
@@ -153,6 +159,7 @@ impl<M: TextEngine> Core<M> {
             paced_scratch: Vec::new(),
             events: Vec::new(),
             list_content_changed: Vec::new(),
+            input_content_changed: Vec::new(),
             cells_scratch: Vec::new(),
             awaiting_renders: Vec::new(),
             root,
@@ -172,6 +179,8 @@ impl<M: TextEngine> Core<M> {
             commands: Vec::new(),
             focus_back: None,
             focus_origins: Vec::new(),
+            hot_updates: false,
+            hot_focus: None,
             pointer_focus_back: None,
             layout_animation: None,
             scoped_layout: Vec::new(),
@@ -193,6 +202,8 @@ impl<M: TextEngine> Core<M> {
             focus_scratch: Vec::new(),
             focus_moved: false,
             blur_held: false,
+            disabled_focus: false,
+            blur_told: None,
             focus_within_changed: false,
             modality: None,
             focus_visible: false,
@@ -223,6 +234,7 @@ impl<M: TextEngine> Core<M> {
             shared_passes: None,
             inheriting: Vec::new(),
             queue: Vec::new(),
+            remeasure: Vec::new(),
             position_parents: Vec::new(),
             positional_parents: Default::default(),
             spacing_moved: Vec::new(),
@@ -239,18 +251,43 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            videos: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            audio_players: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            temp_session: None,
         }
     }
 
     /// Sets the height of the platform's screen header bar, normal and with
     /// a large title (status bar excluded).
     pub fn set_header_heights(&mut self, normal: Points, large: Points) {
-        if self.header_heights != (normal, large) {
-            self.header_heights = (normal, large);
+        self.header_heights_source.get_mut().take();
+        if self.header_heights.replace((normal, large)) != (normal, large) {
             // Whether a screen's header slot is a root view of its own.
             self.nodes.invalidate_pages();
             self.needs_layout = true;
         }
+    }
+
+    /// Measures the header bar's heights with `source` once, when a layout
+    /// first places content below a native header, in place of the heights
+    /// set so far. For a platform where measuring is slow: an app whose
+    /// first screen shows no native header starts without waiting for it.
+    /// The heights set so far still say whether the platform has a header
+    /// ([`crate::NO_NATIVE_HEADER`]). Platform plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __set_header_heights_source(&mut self, source: crate::HeaderHeightsSource) {
+        *self.header_heights_source.get_mut() = Some(source);
+    }
+
+    /// The header bar's heights, measured now if they are not known yet.
+    pub(super) fn header_heights(&self) -> (Points, Points) {
+        if let Some(source) = self.header_heights_source.take() {
+            self.header_heights.set(source());
+        }
+        self.header_heights.get()
     }
 
     /// Sets the surface's safe-area insets.
@@ -385,6 +422,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.font_scale = scale;
         self.ch_changed(self.root);
+        self.font_sized_changed(self.root);
         self.relayout_text();
     }
 

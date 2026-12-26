@@ -18,8 +18,8 @@
  */
 
 import { tr, isRtlLayout } from './locale';
-import { Text, View } from 'nsh';
-import type { JSX, TextStyle, ViewRef, ViewStyle } from 'nsh';
+import { Overlay, Text, View } from 'nsh';
+import type { JSX, OverlayProps, TextStyle, ViewRef, ViewStyle } from 'nsh';
 import { Button as BaseButton, Menu, MenuItem, Presence, Tab, Tabs, Tooltip } from 'nsh/base';
 import {
   cleanup,
@@ -463,10 +463,17 @@ function dropdownEnterOffset(placement: DropdownPlacement): string {
   return `-translate-y-[${px}px]`;
 }
 
-/**
- * Shared enter/exit motion props for Popover, Menu, ContextMenu, Select, and HoverCard.
- * Enters from the trigger side (250ms, scale 0.97 + 4px offset); exits quietly (150ms, scale 0.99).
- */
+function dropdownMotion(
+  placement: DropdownPlacement,
+  align: DropdownAlign,
+): { base: string; starting: string; ending: string } {
+  return {
+    base: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
+    starting: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
+    ending: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+  };
+}
+
 export function dropdownMotionProps(
   placement: DropdownPlacement = 'bottom',
   align: DropdownAlign = 'start',
@@ -476,11 +483,131 @@ export function dropdownMotionProps(
   popupEndingClass?: string;
 } {
   if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
   return {
-    popupClass: `${dropdownOrigin(placement, align)} transition-[opacity,transform] duration-${motion.overlayEnter} ${EASE_TW}`,
-    popupStartingClass: `opacity-0 scale-[${motion.scaleDropdownIn}] ${dropdownEnterOffset(placement)}`,
-    popupEndingClass: `opacity-0 scale-[${motion.scaleDropdownOut}] duration-${motion.overlayExit}`,
+    popupClass: m.base,
+    popupStartingClass: m.starting,
+    popupEndingClass: m.ending,
   };
+}
+
+export function overlayMotionProps(
+  placement: DropdownPlacement = 'bottom',
+  align: DropdownAlign = 'start',
+): {
+  class?: string;
+  startingClass?: string;
+  endingClass?: string;
+} {
+  if (platform.idiom === 'terminal') return {};
+  const m = dropdownMotion(placement, align);
+  return {
+    class: m.base,
+    startingClass: m.starting,
+    endingClass: m.ending,
+  };
+}
+
+/** Keeps an anchored `Overlay` mounted on its last valid anchor through exit, freezing input while closing. */
+export function AnimatedOverlay(props: {
+  open: boolean;
+  anchor: OverlayProps['anchor'] | null | undefined;
+  placement?: DropdownPlacement;
+  align?: DropdownAlign;
+  offset?: number;
+  margin?: number;
+  onPosition?: OverlayProps['onPosition'];
+  onPressOutside?: OverlayProps['onPressOutside'];
+  onCancel?: OverlayProps['onCancel'];
+  onClosed?: () => void;
+  accessibilityLabel?: string;
+  style?: ViewStyle;
+  children: JSX.Element;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  if (terminal) {
+    let wasOpen = false;
+    effect(() => {
+      const nowOpen = props.open && props.anchor != null;
+      if (wasOpen && !nowOpen) props.onClosed?.();
+      wasOpen = nowOpen;
+    });
+    return (
+      <If when={props.open && props.anchor != null}>
+        <Overlay
+          anchor={props.anchor!}
+          placement={props.placement}
+          align={props.align}
+          offset={props.offset}
+          margin={props.margin}
+          onPosition={props.onPosition}
+          onPressOutside={props.onPressOutside}
+          onCancel={props.onCancel}
+          accessibilityLabel={props.accessibilityLabel}
+          style={props.style}
+        >
+          {props.children}
+        </Overlay>
+      </If>
+    );
+  }
+  const phase = signal<'open' | 'closing' | 'closed'>('closed');
+  const lastAnchor = signal<OverlayProps['anchor'] | null>(null);
+  effect(() => {
+    if (props.open && props.anchor != null) {
+      lastAnchor.set(props.anchor);
+      phase.set('open');
+    } else if (untracked(phase) === 'open') {
+      phase.set('closing');
+    }
+  });
+  const anim = () => overlayMotionProps(props.placement ?? 'bottom', props.align ?? 'start');
+  return (
+    <If when={phase() !== 'closed' && lastAnchor() != null}>
+      <Overlay
+        anchor={props.anchor ?? lastAnchor()!}
+        closing={phase() === 'closing'}
+        placement={props.placement}
+        align={props.align}
+        offset={props.offset}
+        margin={props.margin}
+        onPosition={props.onPosition}
+        onPressOutside={
+          props.onPressOutside
+            ? (event) => {
+                if (untracked(phase) === 'open') props.onPressOutside?.(event);
+              }
+            : undefined
+        }
+        onCancel={
+          props.onCancel
+            ? () => {
+                if (untracked(phase) === 'open') props.onCancel?.();
+              }
+            : undefined
+        }
+        accessibilityLabel={props.accessibilityLabel}
+        style={{ backgroundColor: 'transparent', pointerEvents: 'box-none' }}
+      >
+        <Presence
+          when={phase() === 'open'}
+          class={anim().class}
+          startingClass={anim().startingClass}
+          endingClass={anim().endingClass}
+          style={[props.style, phase() === 'open' ? undefined : { pointerEvents: 'none' }]}
+          onClose={() => {
+            if (untracked(phase) === 'closing') {
+              phase.set('closed');
+              lastAnchor.set(null);
+              props.onClosed?.();
+            }
+          }}
+        >
+          {props.children}
+        </Presence>
+      </Overlay>
+    </If>
+  );
 }
 
 function tooltipOrigin(placement: TooltipPlacement): string {
@@ -588,6 +715,8 @@ export const sidebarLabelStyle: TextStyle =
       };
 /** Single-line text that truncates with an ellipsis instead of hard-clipping characters. */
 export const singleLineText = { numberOfLines: 1, textOverflow: 'ellipsis' } as const;
+/** Prevents lone trailing words on static multi-line descriptions; omitted on terminal cells. */
+export const prettyTextClass = platform.idiom === 'terminal' ? undefined : 'text-pretty';
 export const codeTextStyle = {
   fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
@@ -1248,6 +1377,7 @@ export function ActionButton(props: {
   iconOnly?: boolean;
   /** Optional base fill for `tone="default"` so hover/active layers match an overridden background. */
   fill?: string;
+  tooltip?: JSX.Element;
   autoFocus?: boolean;
   style?: ViewStyle;
 }) {
@@ -1285,7 +1415,8 @@ export function ActionButton(props: {
       pressScale={segment() ? 'none' : props.iconOnly ? 'icon' : 'default'}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       tooltip={
-        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+        props.tooltip ??
+        (props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined)
       }
       disabled={props.disabled}
       busy={Boolean(props.loading)}
@@ -1724,7 +1855,6 @@ export function Disclosure(props: {
         }}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
       >
         <If when={leading() !== 'none'}>
           <View
@@ -1854,7 +1984,7 @@ export function SidebarToggle(props: {
         platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
       }
       activeStyle={quietActiveStyle()}
-      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : quietFocusStyle()}
+      focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : undefined}
     >
       <View
         accessibilityElementsHidden
@@ -2151,7 +2281,7 @@ export function Header(props: {
             desktop ? { backgroundColor: layered(C.card, 'hover') } : { backgroundColor: C.surface }
           }
           activeStyle={desktop ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 13 : 16} />
           <Text
@@ -2187,7 +2317,7 @@ export function Header(props: {
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="bot" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
           <Text
@@ -2237,7 +2367,6 @@ export function Header(props: {
                   style={iconStyle()}
                   hoverStyle={quietHoverStyle()}
                   activeStyle={quietActiveStyle()}
-                  focusStyle={quietFocusStyle()}
                 >
                   <Icon name="more" size={16} color={C.secondary} />
                 </Button>
@@ -2309,7 +2438,6 @@ export function Header(props: {
                   ? { backgroundColor: layered(C.card, 'press') }
                   : quietActiveStyle()
               }
-              focusStyle={quietFocusStyle()}
             >
               <Icon
                 name="inspector"
@@ -2347,7 +2475,6 @@ export function Header(props: {
           activeStyle={
             props.stage!.open ? { backgroundColor: layered(C.card, 'press') } : quietActiveStyle()
           }
-          focusStyle={quietFocusStyle()}
         >
           <View
             accessibilityElementsHidden
@@ -2386,7 +2513,7 @@ export function Header(props: {
           style={iconStyle(isTouchIdiom() ? 36 : 32)}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           activeStyle={quietActiveStyle()}
-          focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
+          focusStyle={desktop ? undefined : { backgroundColor: C.raised }}
         >
           <Icon name="close" color={desktop ? C.muted : C.secondary} />
         </Button>

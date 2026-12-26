@@ -404,7 +404,8 @@ pub(crate) fn run(
     match target {
         Target::Catalyst => {
             let config = crate::package::read_config(entry)?;
-            let app = package_catalyst(&work, &host, &config)?;
+            let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
+            let app = package_catalyst(&work, &host, &config, &assets)?;
             let exe = app.join("Contents/MacOS/nsh-ios-host");
             // Its own output (AppKit's notes) is kept for when it fails.
             let mut command = Command::new(&exe);
@@ -420,7 +421,9 @@ pub(crate) fn run(
         // bundle around it.
         Target::Linux => {
             let id = crate::package::app_id(entry)?;
-            dev_desktop_entry(&id, &host);
+            // A stop from here on removes the entry.
+            let _stoppable = ui::Stoppable::new();
+            let _entry = dev_desktop_entry(&id, &host);
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
             command
@@ -435,9 +438,9 @@ pub(crate) fn run(
             command.arg("--").args(&app_args);
             run_local(&session, &mut command, "the Linux host")
         }
-        // In place too: the AppKit host makes itself a regular app (menu
-        // bar, Dock icon) without an app bundle around it, or the menu bar
-        // app `nsh.json` `macos.activationPolicy` says, from the start.
+        // In place when crates ship no macOS assets; wrapped in
+        // `<work>/macos/NshDev.app` when crates register macOS assets so
+        // native code finds `Contents/Resources/nsh/assets/` via `NSBundle`.
         Target::Macos => {
             // The menu bar and the window show the app's name; `--name`
             // overrides it (a host run for one of the app's windows can
@@ -446,10 +449,16 @@ pub(crate) fn run(
             let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
             let (app_name, id) = crate::package::name_and_id(&entry, &config);
             let name = window.name.unwrap_or(&app_name);
-            let host = match &sign {
-                Some(identity) => signed_host(&host, &work.join("signed"), identity, &id)?,
-                None => host,
-            };
+            let macos_assets = crate::build::crate_assets_for(nsh_core::platform::Os::MacOs);
+            let host = prepare_macos_dev_host(
+                &work,
+                &work.join("signed"),
+                host,
+                name,
+                &id,
+                sign.as_deref(),
+                &macos_assets,
+            )?;
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
             command
@@ -603,22 +612,59 @@ fn run_web(
 /// outside a sandbox when an `<id>.desktop` entry names it: without one,
 /// global shortcuts (and the portal's other per-app services) are refused
 /// with "App info not found". A package installs its entry; a run in place
-/// gets a hidden one in `$XDG_DATA_HOME/applications`, written once and
-/// left there (`NoDisplay`, so no launcher lists it). An entry the app or
-/// the user installed is never touched.
-fn dev_desktop_entry(id: &str, exec: &Path) {
-    let Some(dir) = std::env::var_os("XDG_DATA_HOME")
+/// gets a hidden one in `$XDG_DATA_HOME/applications` (`NoDisplay`, so no
+/// launcher lists it) while it runs, until the value returned drops: it
+/// comes before the entry of an installed package of the app, which no
+/// launcher would list either. An entry the app or the user installed is
+/// never touched.
+fn dev_desktop_entry(id: &str, exec: &Path) -> Option<DevDesktopEntry> {
+    let dir = std::env::var_os("XDG_DATA_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    else {
-        return;
-    };
-    if let Err(e) = write_dev_desktop_entry(&dir.join("applications"), id, exec) {
-        ui::warn(format!(
-            "could not write {id}.desktop for the desktop portal ({e}): global shortcuts may not register"
-        ));
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    match write_dev_desktop_entry(&dir.join("applications"), &run_lock(id), id, exec) {
+        Ok(entry) => entry,
+        Err(e) => {
+            ui::warn(format!(
+                "could not write {id}.desktop for the desktop portal ({e}): global shortcuts may not register"
+            ));
+            None
+        }
     }
+}
+
+/// The desktop entry of a run in place, which goes with the last run of the
+/// app: each holds a shared lock on the app's [`run_lock`] from before it
+/// writes the entry, and the last one an exclusive one as it removes it.
+struct DevDesktopEntry {
+    path: PathBuf,
+    lock: Option<fs::File>,
+}
+
+impl Drop for DevDesktopEntry {
+    fn drop(&mut self) {
+        // Without a lock (no such directory) nothing tells of another run.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+            if lock.try_lock().is_err() {
+                return;
+            }
+        }
+        // An installer or the user may have put their own there.
+        if fs::read_to_string(&self.path).is_ok_and(|text| text.contains(DEV_DESKTOP_MARK)) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The file the runs of the app `id` lock, which the app looks at too
+/// before it removes an entry a killed run left
+/// (`crates/nsh-platform-linux/src/links.rs`).
+fn run_lock(id: &str) -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join(format!("nsh-run-{id}.lock"))
 }
 
 const DEV_DESKTOP_MARK: &str = "X-NSH-Development=true";
@@ -651,23 +697,38 @@ fn exec_argument(arg: &str) -> String {
     crate::package::desktop_entry_string(&quoted)
 }
 
-fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
+/// The entry in `dir`, `None` where there is one that is not a run's. `lock`
+/// is the app's [`run_lock`].
+fn write_dev_desktop_entry(
+    dir: &Path,
+    lock: &Path,
+    id: &str,
+    exec: &Path,
+) -> anyhow::Result<Option<DevDesktopEntry>> {
     let path = dir.join(format!("{id}.desktop"));
+    // Waits for a run that is removing the entry. Windows, where the tests
+    // run too, locks no file opened only to append.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(lock)
+        .ok()
+        .filter(|file| file.lock_shared().is_ok());
     if let Ok(existing) = fs::read_to_string(&path)
         && !existing.contains(DEV_DESKTOP_MARK)
     {
-        return Ok(());
+        return Ok(None);
     }
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName={id}\nExec={}\nStartupWMClass={id}\nTerminal=false\nNoDisplay=true\n{DEV_DESKTOP_MARK}\n",
         exec_argument(&exec.to_string_lossy())
     );
-    if fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
-        return Ok(());
+    if fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
+        fs::create_dir_all(dir)?;
+        fs::write(&path, entry)?;
     }
-    fs::create_dir_all(dir)?;
-    fs::write(&path, entry)?;
-    Ok(())
+    Ok(Some(DevDesktopEntry { path, lock }))
 }
 
 /// Runs a Rust app (`nsh.json` `"root"`): its own runner, with no JS
@@ -698,7 +759,7 @@ fn run_rust_app(
         if dir.exists() {
             fs::remove_dir_all(dir)?;
         }
-        for asset in &built.assets {
+        for asset in built.assets_for(Some(target.os())) {
             let dest = dir.join("assets").join(&asset.path);
             fs::create_dir_all(dest.parent().context("asset dir")?)?;
             fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
@@ -736,15 +797,33 @@ fn run_rust_app(
     match target {
         Target::Linux | Target::Macos | Target::Windows => {
             let runner = crate::runtime::file(target.platform(), false)?;
-            let runner = match sign {
-                Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
-                None => runner,
+            let runner = if target == Target::Macos {
+                let macos_assets: Vec<_> = built
+                    .assets_for(Some(nsh_core::platform::Os::MacOs))
+                    .cloned()
+                    .collect();
+                prepare_macos_dev_host(
+                    &run,
+                    &work.join("signed"),
+                    runner,
+                    &name,
+                    &id,
+                    sign,
+                    &macos_assets,
+                )?
+            } else {
+                match sign {
+                    Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
+                    None => runner,
+                }
             };
             let dir = run.join("run/nsh");
             resources(&dir)?;
-            if target == Target::Linux {
-                dev_desktop_entry(&id, &runner);
-            }
+            // A stop from here on removes the entry.
+            let _stoppable = ui::Stoppable::new();
+            let _entry = (target == Target::Linux)
+                .then(|| dev_desktop_entry(&id, &runner))
+                .flatten();
             let mut command = Command::new(&runner);
             command.env("NSH_APP_DIR", &dir);
             if cfg!(target_os = "macos") {
@@ -760,7 +839,8 @@ fn run_rust_app(
         }
         Target::Catalyst => {
             let runner = crate::runtime::file(Platform::MacCatalyst, false)?;
-            let bundle = package_catalyst(&run.join("catalyst"), &runner, &config)?;
+            // Its assets go next to the runner (`resources`).
+            let bundle = package_catalyst(&run.join("catalyst"), &runner, &config, &[])?;
             let macos = bundle.join("Contents/MacOS");
             // The iOS runner looks next to itself.
             resources(&macos.join("nsh"))?;
@@ -836,6 +916,7 @@ fn run_rust_app(
             result
         }
         Target::Web => {
+            crate::rust_app::set_rust_kept_features(config.features.clone());
             crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
             let session = DevSession::start(&entry, listen, false, None, None)?;
             session.print_web_url();
@@ -1150,7 +1231,7 @@ fn run_android(
         work,
         &runtime,
         &abis,
-        Some(&AndroidHostConfig {
+        AndroidHost::App(&AndroidHostConfig {
             package,
             label: dev_host_name(&config),
             icon: config
@@ -1165,9 +1246,13 @@ fn run_android(
             uses_cleartext_traffic: config.android.uses_cleartext_traffic,
         }),
     )?;
-    // The device reaches the dev server on its own 127.0.0.1 through
-    // `adb reverse`, until the run ends.
-    let _reverse = android::Reverse::add(sdk, serial, session.port())?;
+    let route = android::DevRoute::for_run(sdk, serial)?;
+    // Hold Stoppable even without an `adb reverse` rule (e.g. `apksim`), so
+    // Ctrl-C / SIGTERM lets us stop the host app before exiting.
+    let _stoppable = ui::Stoppable::new();
+    // The device reaches the dev server on 127.0.0.1 directly (apksim /
+    // droidsim) or through `adb reverse`, until the run ends.
+    let _reverse = route.forward(sdk, serial, session.port())?;
     let url = session.loopback_url();
     let activity = format!("{package}/com.longbridge.nsh.DevActivity");
     let mut start = android::dev_start(&activity);
@@ -1225,13 +1310,30 @@ pub(crate) struct AndroidHostConfig<'a> {
     pub(crate) uses_cleartext_traffic: bool,
 }
 
-/// Whether the Android development host allows cleartext HTTP to any host
-/// (`android:usesCleartextTraffic="true"`). Without an app config (the shared
-/// test host, which connects only to `127.0.0.1` via `adb reverse`) or when
-/// `nsh.json` leaves `android.usesCleartextTraffic` false, cleartext is
-/// limited to `127.0.0.1`.
-fn android_host_cleartext(app: Option<&AndroidHostConfig<'_>>) -> bool {
-    app.is_some_and(|app| app.uses_cleartext_traffic)
+/// A run uses the app's settings. A shared test host has no app settings
+/// and its server address depends on the device.
+#[derive(Clone, Copy)]
+pub(crate) enum AndroidHost<'a> {
+    App(&'a AndroidHostConfig<'a>),
+    Test(crate::android::DevRoute),
+}
+
+impl<'a> AndroidHost<'a> {
+    fn app(self) -> Option<&'a AndroidHostConfig<'a>> {
+        match self {
+            Self::App(config) => Some(config),
+            Self::Test(_) => None,
+        }
+    }
+
+    fn cleartext(self) -> crate::android::Cleartext {
+        use crate::android::{Cleartext, DevRoute};
+        match self {
+            Self::App(config) if config.uses_cleartext_traffic => Cleartext::Any,
+            Self::App(_) => Cleartext::Dev(DevRoute::Reverse),
+            Self::Test(route) => Cleartext::Dev(route),
+        }
+    }
 }
 
 /// Merge once so the build stamp and the APK use the same entries. The
@@ -1242,7 +1344,8 @@ fn android_host_manifest(
 ) -> anyhow::Result<crate::package::AndroidConfig> {
     let mut android = app.cloned().unwrap_or_default();
     android.permissions = android.permissions()?;
-    meta.apply_android(&mut android);
+    android.features = android.features()?;
+    meta.apply_android(&mut android)?;
     Ok(android)
 }
 
@@ -1252,8 +1355,9 @@ fn android_host_manifest(
 fn android_host_version(
     mut version: String,
     android: &crate::package::AndroidConfig,
-    app: Option<&AndroidHostConfig<'_>>,
+    host: AndroidHost<'_>,
 ) -> String {
+    let app = host.app();
     let package = app.map_or(BUNDLE_ID, |app| app.package);
     if package != BUNDLE_ID {
         version.push_str(&format!("\npackage {package}"));
@@ -1265,8 +1369,24 @@ fn android_host_version(
     if let Some(icon) = app.and_then(|app| app.icon) {
         version.push_str(&format!("\nicon {}", android_icon_version(icon)));
     }
+    if !android.permissions.is_empty() {
+        let permissions: Vec<String> = android.permissions.iter().map(|p| p.stamp()).collect();
+        version.push_str(&format!("\npermissions {permissions:?}"));
+    }
+    if !android.features.is_empty() {
+        version.push_str(&format!("\nfeatures {:?}", android.features));
+    }
+    // When libraries are present, app vs crate provenance changes how AAR
+    // `<uses-permission>` entries merge (app wins; crates widen/clash).
+    if !android.libraries.is_empty() && !android.crate_permission_owners.is_empty() {
+        let owners: Vec<&str> = android
+            .crate_permission_owners
+            .keys()
+            .map(String::as_str)
+            .collect();
+        version.push_str(&format!("\ncratePermissions {owners:?}"));
+    }
     for (section, entries) in [
-        ("permissions", &android.permissions),
         ("queries", &android.queries),
         ("application", &android.application),
     ] {
@@ -1304,13 +1424,8 @@ fn android_host_version(
     if !schemes.is_empty() {
         version.push_str(&format!("\nschemes {}", schemes.join(" ")));
     }
-    // Always recorded so toggling `android.usesCleartextTraffic` and upgrading
-    // from an older dev host without this line both rebuild the APK.
-    version.push_str(if android_host_cleartext(app) {
-        "\ncleartext any"
-    } else {
-        "\ncleartext loopback"
-    });
+    version.push_str("\ncleartext ");
+    version.push_str(host.cleartext().stamp());
     version
 }
 
@@ -1369,21 +1484,21 @@ fn android_icon_version(icon: crate::android::Icon<'_>) -> String {
 /// Builds the Android development host (when its runtime changed) into
 /// `work` and installs it on device `serial` (when the device does not have
 /// this build). It takes the runtime's libraries for `abis` (empty: every
-/// one the runtime has), the Java libraries of the app's `nsh.json`
-/// (`app`; `None` for the shared test host, which runs many apps) before
-/// its crates'.
+/// one the runtime has). For a run, the Java libraries of the app's
+/// `nsh.json` precede those of its crates.
 pub(crate) fn install_android_host(
     sdk: &crate::android::Sdk,
     serial: &str,
     work: &Path,
     runtime: &Path,
     abis: &[String],
-    app: Option<&AndroidHostConfig<'_>>,
+    host: AndroidHost<'_>,
 ) -> anyhow::Result<()> {
     use crate::android::{self, Apk, Signing};
     let apk_path = work.join("android/NshDev.apk");
     fs::create_dir_all(apk_path.parent().context("apk dir")?)?;
     let stamp = work.join("android/runtime.stamp");
+    let app = host.app();
     let package = app.map_or(BUNDLE_ID, |app| app.package);
     // Apps can share the same host package on a device. Its install time
     // tells whether the host there is still the one this app installed.
@@ -1391,10 +1506,7 @@ pub(crate) fn install_android_host(
     // What the app's crates declare for the manifest (the apps they start,
     // their components) and the Java libraries they list: part of the
     // build, as the runtime is.
-    let meta = crate::module_meta::for_dev_host(
-        "aarch64-linux-android",
-        crate::module_meta::Platform::Android,
-    );
+    let meta = crate::module_meta::for_android_dev_host("aarch64-linux-android");
     let manifest = android_host_manifest(app.map(|app| app.android), &meta)?;
     // The platform the host compiles against: the app's, when newer, which
     // its libraries may need (`minCompileSdk`).
@@ -1409,8 +1521,7 @@ pub(crate) fn install_android_host(
     let placeholders = app.map(|_| &manifest.manifest_placeholders);
     // The manifest's intent filters: another app's schemes need a new host.
     let schemes = app.map_or(&[][..], |app| app.schemes);
-    let cleartext = android_host_cleartext(app);
-    let version = android_host_version(runtime_version(runtime, abis)?, &manifest, app);
+    let version = android_host_version(runtime_version(runtime, abis)?, &manifest, host);
     let built =
         apk_path.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(version.as_str());
     if !built {
@@ -1428,7 +1539,7 @@ pub(crate) fn install_android_host(
                 screen_orientation,
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
-                cleartext,
+                cleartext: host.cleartext(),
                 backup: true,
                 extract_native_libs,
                 notifications: true,
@@ -1440,6 +1551,8 @@ pub(crate) fn install_android_host(
                 library_cache: &work.join("android/libraries"),
                 manifest_placeholders: placeholders,
                 permissions: &manifest.permissions,
+                permission_owners: Some(&manifest.crate_permission_owners),
+                features: &manifest.features,
                 queries: &manifest.queries,
                 application: &manifest.application,
                 schemes,
@@ -1530,11 +1643,13 @@ fn runtime_version(runtime: &Path, abis: &[String]) -> anyhow::Result<String> {
 
 /// Creates (or refreshes) `<work>/NshDev.app` around the host binary, with
 /// the `ios.infoPlist` keys and languages of the app whose `nsh.json` is
-/// `config` (`locales`, `ios.infoPlistStrings`).
+/// `config` (`locales`, `ios.infoPlistStrings`), and `assets` in
+/// `Contents/Resources/nsh/assets/`.
 fn package_catalyst(
     work: &Path,
     host: &Path,
     config: &crate::package::AppConfig,
+    assets: &[crate::build::Asset],
 ) -> anyhow::Result<PathBuf> {
     let app = work.join(format!("{APP_NAME}.app"));
     let contents = app.join("Contents");
@@ -1556,14 +1671,154 @@ fn package_catalyst(
         &macos.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
+    // Registered crate assets, where `NSBundle` finds them as in a package
+    // (`Contents/Resources/nsh/assets/`). The bundle is not signed.
+    let rel_assets = Path::new(&format!("{APP_NAME}.app")).join("Contents/Resources/nsh/assets");
+    sync_dev_host_assets(work, &rel_assets, assets, || Ok(()))?;
     Ok(app)
+}
+
+/// Wraps the macOS development host in `<work>/macos/NshDev.app` when crates
+/// ship macOS assets so `NSBundle` finds `Contents/Resources/nsh/assets/`;
+/// otherwise cleans any prior bundle and runs the host in place (or signed).
+fn prepare_macos_dev_host(
+    work: &Path,
+    signed_dir: &Path,
+    host: PathBuf,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+    assets: &[crate::build::Asset],
+) -> anyhow::Result<PathBuf> {
+    if !assets.is_empty() {
+        return Ok(package_macos_dev(work, &host, name, id, sign, assets)?.1);
+    }
+    let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
+    ensure_no_symlinks(work, &rel_app.join("Contents/Resources/nsh/assets"))?;
+    let app = work.join(&rel_app);
+    for ext in ["binary", "signing"] {
+        let _ = fs::remove_file(app.with_extension(ext));
+    }
+    if app.symlink_metadata().is_ok() {
+        remove_tree_no_symlinks(&app)?;
+    }
+    match sign {
+        Some(identity) => signed_host(&host, signed_dir, identity, id),
+        None => Ok(host),
+    }
+}
+
+/// Creates (or refreshes) `<work>/macos/NshDev.app` with registered crate
+/// assets in `Contents/Resources/nsh/assets/`, signed before launch. Uses
+/// [`BUNDLE_ID`] when ad-hoc signed and `id` when `--sign` sets an identity.
+fn package_macos_dev(
+    work: &Path,
+    host: &Path,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+    assets: &[crate::build::Asset],
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    package_macos_dev_with(work, host, name, id, sign, assets, |app, sign, id| {
+        let Some(identity) = sign else {
+            return crate::package::codesign(app, "-", None);
+        };
+        let step = ui::Step::start(format!("signing the development host as {identity}"));
+        let out = Command::new("codesign")
+            .args(dev_host_codesign_args(app, identity, id))
+            .stdout(Stdio::null())
+            .output()
+            .context("run codesign")?;
+        if !out.status.success() {
+            bail!(
+                "codesign failed for {}: {}",
+                app.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        step.finish();
+        Ok(())
+    })
+}
+
+fn package_macos_dev_with(
+    work: &Path,
+    host: &Path,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+    assets: &[crate::build::Asset],
+    sign_app: impl FnOnce(&Path, Option<&str>, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let exe_name = host
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("the host's file name")?;
+    let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
+    ensure_no_symlinks(work, &rel_app.join("Contents/MacOS"))?;
+    ensure_no_symlinks(work, &rel_app.join("Contents/Resources"))?;
+    let app = work.join(&rel_app);
+    let contents = app.join("Contents");
+    fs::create_dir_all(contents.join("MacOS"))?;
+    fs::create_dir_all(contents.join("Resources"))?;
+    let unsign = || match fs::remove_dir_all(contents.join("_CodeSignature")) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
+    let bundle_id = sign.map_or(BUNDLE_ID, |_| id);
+    let dict: plist::Dictionary = [
+        ("CFBundleExecutable", exe_name),
+        ("CFBundleIdentifier", bundle_id),
+        ("CFBundleName", name),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleShortVersionString", "0.1.0"),
+        ("CFBundleVersion", "1"),
+    ]
+    .into_iter()
+    .chain(
+        crate::package::WEB_MEDIA_USAGE_DESCRIPTIONS
+            .iter()
+            .map(|(_, k, v)| (*k, *v)),
+    )
+    .map(|(k, v)| (k.to_owned(), plist::Value::String(v.to_owned())))
+    .collect();
+    let mut info = Vec::new();
+    plist::Value::Dictionary(dict).to_writer_xml(&mut info)?;
+    let plist_path = contents.join("Info.plist");
+    let info_changed = fs::read(&plist_path).ok().as_deref() != Some(info.as_slice());
+    if info_changed {
+        unsign()?;
+        fs::write(&plist_path, &info)?;
+    }
+    let exe = contents.join("MacOS").join(exe_name);
+    let installed = install_binary(host, &exe, &app.with_extension("binary"))?;
+    if installed {
+        unsign()?;
+    }
+    let rel_assets = rel_app.join("Contents/Resources/nsh/assets");
+    let assets_changed = sync_dev_host_assets(work, &rel_assets, assets, unsign)?;
+    let stamp_file = app.with_extension("signing");
+    let stamp = format!("{}\n{bundle_id}", sign.unwrap_or("-"));
+    let sign_changed = fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str());
+    if installed
+        || info_changed
+        || assets_changed
+        || sign_changed
+        || !contents.join("_CodeSignature").exists()
+    {
+        let _ = fs::remove_file(&stamp_file);
+        unsign()?;
+        sign_app(&app, sign, bundle_id)?;
+        fs::write(&stamp_file, &stamp)?;
+    }
+    Ok((app, exe))
 }
 
 /// Creates (or refreshes) `<work>/ios/NshDev.app`, a flat iOS app bundle,
 /// signed ad hoc (the simulator requires a signature), with the
 /// `ios.infoPlist` keys and languages of the app whose `nsh.json` is
-/// `config`, as [`package_catalyst`], and its `ios.entitlements` and
-/// `ios.extensions`.
+/// `config`, as [`package_catalyst`], its `ios.entitlements`,
+/// `ios.extensions` and registered crate assets (`nsh/assets/`).
 pub(crate) fn package_ios(
     work: &Path,
     host: &Path,
@@ -1574,6 +1829,7 @@ pub(crate) fn package_ios(
         crate::module_meta::Platform::Ios,
     );
     let embedded_entitlements = crate::rust_app::current().is_some();
+    let assets = crate::build::crate_assets_for(nsh_core::platform::Os::Ios);
     package_ios_with(
         work,
         "ios",
@@ -1583,25 +1839,16 @@ pub(crate) fn package_ios(
         &meta,
         embedded_entitlements,
         &plist::Dictionary::new(),
+        &assets,
         |app, extensions, entitlements_file| {
             // The app's signature seals its extensions': they
             // are signed first.
             crate::app_extensions::sign_ad_hoc(extensions, &work.join("ios"))?;
-            let mut codesign = Command::new("codesign");
-            codesign.args(["--force", "--sign", "-", "--timestamp=none"]);
-            if entitlements_file.exists() {
-                codesign.arg("--entitlements").arg(entitlements_file);
-            }
-            let status = codesign
-                .arg(app)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .context("run codesign")?;
-            if !status.success() {
-                bail!("codesign failed for {}", app.display());
-            }
-            Ok(())
+            crate::package::codesign(
+                app,
+                "-",
+                entitlements_file.exists().then_some(entitlements_file),
+            )
         },
     )
 }
@@ -1622,13 +1869,20 @@ pub(crate) fn package_ios_with(
     meta: &crate::module_meta::ModuleMeta,
     embedded_entitlements: bool,
     keys: &plist::Dictionary,
+    assets: &[crate::build::Asset],
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
-    let app = work.join(dir).join(format!("{APP_NAME}.app"));
+    let rel_app = Path::new(dir).join(format!("{APP_NAME}.app"));
+    ensure_no_symlinks(work, &rel_app)?;
+    let app = work.join(&rel_app);
     fs::create_dir_all(&app)?;
-    // The signature seals the Info.plist and the other languages' strings
-    // too: one changed (nsh.json or the app's crates declare other keys, the
-    // app translates them anew) is signed again, as a new binary is.
+    // The signature seals the Info.plist, localized strings and registered
+    // crate assets: invalidate it before the first change so a failure in
+    // between is always signed again.
+    let unsign = || match fs::remove_dir_all(app.join("_CodeSignature")) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    };
     let plist = app.join("Info.plist");
     let strings = dev_host_strings(config, meta)?;
     let localized = localized_files(&strings);
@@ -1636,6 +1890,7 @@ pub(crate) fn package_ios_with(
     let (info, icon_changed) = as_the_app(info, config, id, keys, &app, &work.join(dir))?;
     let info_changed = fs::read_to_string(&plist).ok().as_deref() != Some(info.as_str());
     if info_changed {
+        unsign()?;
         fs::write(&plist, &info)?;
     }
     let strings_changed = crate::apple::write_localized_info(&app, &localized)?;
@@ -1644,15 +1899,10 @@ pub(crate) fn package_ios_with(
         &app.join("nsh-ios-host"),
         &app.with_extension("binary"),
     )?;
-    // Unsigned from the first change until `sign` succeeds, so that a failure
-    // in between is signed again.
-    let unsign = || match fs::remove_dir_all(app.join("_CodeSignature")) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
-    };
-    if installed || info_changed || icon_changed || strings_changed {
+    if installed || icon_changed || strings_changed {
         unsign()?;
     }
+    let assets_changed = sync_dev_host_assets(work, &rel_app.join("nsh/assets"), assets, unsign)?;
     let (extensions, extensions_changed) = dev_host_extensions(config, &app, &info)?;
     // When the simulator host was built through `RustApp`, it already embeds
     // the unified simulated entitlements in Mach-O `__TEXT,__entitlements`.
@@ -1681,6 +1931,7 @@ pub(crate) fn package_ios_with(
         || info_changed
         || icon_changed
         || strings_changed
+        || assets_changed
         || extensions_changed
         || entitlements_changed
         || !app.join("_CodeSignature").exists()
@@ -1691,13 +1942,186 @@ pub(crate) fn package_ios_with(
     Ok(app)
 }
 
+/// Synchronizes registered crate `assets` into `<base>/<rel_assets>`, checking
+/// every segment under `base` for symlinks, comparing real file bytes to skip
+/// unchanged runs, and calling `before_mutate` before the first write or delete.
+fn sync_dev_host_assets(
+    base: &Path,
+    rel_assets: &Path,
+    assets: &[crate::build::Asset],
+    before_mutate: impl FnOnce() -> std::io::Result<()>,
+) -> anyhow::Result<bool> {
+    ensure_no_symlinks(base, rel_assets)?;
+    let assets_dir = base.join(rel_assets);
+    let mut expected = std::collections::BTreeMap::new();
+    for asset in assets {
+        let rel = relative_asset_path(&asset.path)?;
+        if expected
+            .insert(rel.clone(), asset.source.as_path())
+            .is_some()
+        {
+            bail!(
+                "duplicate asset path in development host: {}",
+                rel.display()
+            );
+        }
+    }
+    if expected.is_empty() {
+        if assets_dir.symlink_metadata().is_err() {
+            return Ok(false);
+        }
+        before_mutate()?;
+        remove_tree_no_symlinks(&assets_dir)?;
+        if let Some(parent) = assets_dir.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        return Ok(true);
+    }
+    if dev_host_assets_equal(&assets_dir, &expected)? {
+        return Ok(false);
+    }
+    before_mutate()?;
+    if assets_dir.symlink_metadata().is_ok() {
+        remove_tree_no_symlinks(&assets_dir)?;
+    }
+    let copy = (|| -> anyhow::Result<()> {
+        fs::create_dir_all(&assets_dir)?;
+        for (rel, source) in &expected {
+            let dest = assets_dir.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut reader = fs::File::open(source)
+                .with_context(|| format!("open asset {} ({})", rel.display(), source.display()))?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .with_context(|| format!("create asset {}", dest.display()))?;
+            std::io::copy(&mut reader, &mut writer)
+                .with_context(|| format!("copy asset {}", rel.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy {
+        let _ = remove_tree_no_symlinks(&assets_dir);
+        return Err(err);
+    }
+    Ok(true)
+}
+
+fn ensure_no_symlinks(base: &Path, rel: &Path) -> anyhow::Result<()> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "refusing symlink in development host path: {}",
+                    cur.display()
+                );
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err).with_context(|| format!("read {}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+fn relative_asset_path(path: &str) -> anyhow::Result<PathBuf> {
+    let mut rel = PathBuf::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            bail!("invalid asset path for development host: {path:?}");
+        }
+        rel.push(seg);
+    }
+    if rel.as_os_str().is_empty()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("invalid asset path for development host: {path:?}");
+    }
+    Ok(rel)
+}
+
+fn dev_host_assets_equal(
+    root: &Path,
+    expected: &std::collections::BTreeMap<PathBuf, &Path>,
+) -> anyhow::Result<bool> {
+    if !root
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Ok(false);
+    }
+    let (mut stack, mut found) = (vec![root.to_path_buf()], 0usize);
+    while let Some(dir) = stack.pop() {
+        let mut saw_any = false;
+        for entry in fs::read_dir(&dir)? {
+            saw_any = true;
+            let path = entry?.path();
+            let ty = fs::symlink_metadata(&path)?.file_type();
+            if ty.is_dir() {
+                stack.push(path);
+            } else if ty.is_file() {
+                let Some(src) = path.strip_prefix(root).ok().and_then(|r| expected.get(r)) else {
+                    return Ok(false);
+                };
+                if !files_equal(src, &path)? {
+                    return Ok(false);
+                }
+                found += 1;
+            } else {
+                return Ok(false);
+            }
+        }
+        if !saw_any && dir != root {
+            return Ok(false);
+        }
+    }
+    Ok(found == expected.len())
+}
+
+fn files_equal(a: &Path, b: &Path) -> anyhow::Result<bool> {
+    use std::io::Read as _;
+    let (mut fa, mut fb) = (fs::File::open(a)?, fs::File::open(b)?);
+    if fa.metadata()?.len() != fb.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut ba, mut bb) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+    loop {
+        let n = fa.read(&mut ba)?;
+        if n == 0 {
+            return Ok(fb.read(&mut bb)? == 0);
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn remove_tree_no_symlinks(path: &Path) -> anyhow::Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
+    if !meta.file_type().is_dir() {
+        return fs::remove_file(path).with_context(|| format!("remove {}", path.display()));
+    }
+    for entry in fs::read_dir(path).with_context(|| format!("read {}", path.display()))? {
+        remove_tree_no_symlinks(&entry?.path())?;
+    }
+    fs::remove_dir(path).with_context(|| format!("remove {}", path.display()))
+}
+
 /// The development host's `Info.plist` (`info`) as the app's (`config`), so
 /// the simulator shows and keeps the host as the app: its id
 /// ([`dev_host_id`]), its name ([`dev_host_name`]) and its iOS icon
-/// (`nsh.json` `icon`), which `actool` compiles into `app` as it does into
-/// a package, again only when the icon changed (`dir` keeps what it was
-/// compiled from and the keys it gave). Returns the `Info.plist` and
-/// whether the icon in `app` changed, which the host's signature seals.
+/// (`nsh.json` `icon`) and asset catalog (`ios/Assets.xcassets`), which
+/// `actool` compiles into `app` as it does into a package, again only when
+/// they changed (`dir` keeps what it was compiled from and the keys it
+/// gave). Returns the `Info.plist` and whether the compiled files in `app`
+/// changed, which the host's signature seals.
 fn as_the_app(
     info: String,
     config: &crate::package::AppConfig,
@@ -1718,7 +2142,8 @@ fn as_the_app(
         }
     };
     let icon = icon.as_deref();
-    if icon.is_none() {
+    let catalog = config.ios.asset_catalog.as_deref();
+    if icon.is_none() && catalog.is_none() {
         let removed = remove_ios_host_icon(app, dir)?;
         if id == BUNDLE_ID && name == APP_NAME && keys.is_empty() {
             return Ok((info, removed));
@@ -1737,13 +2162,14 @@ fn as_the_app(
     dict.insert("CFBundleName".into(), name.into());
     dict.insert("CFBundleDisplayName".into(), name.into());
     let mut icon_changed = false;
-    if let Some(icon) = icon {
+    if icon.is_some() || catalog.is_some() {
         let minimum = crate::package::minimum_os(dict).to_owned();
         let sdk = keys
             .get("DTPlatformName")
             .and_then(plist::Value::as_string)
             .unwrap_or("iphonesimulator");
-        match ios_host_icon(icon, app, dir, sdk, &minimum) {
+        let had = app.join("Assets.car").exists();
+        match ios_host_icon(icon, catalog, app, dir, sdk, &minimum) {
             Ok((keys, changed)) => {
                 dict.extend(keys);
                 icon_changed = changed;
@@ -1751,10 +2177,15 @@ fn as_the_app(
             // As the desktop hosts do: the run goes on (a package refuses
             // it).
             Err(e) => {
+                let what = if catalog.is_some() {
+                    "the app's icon (nsh.json icon) and ios/Assets.xcassets"
+                } else {
+                    "the app's icon (nsh.json icon)"
+                };
                 ui::warn(format!(
-                    "the app's icon (nsh.json icon): {e:#}; the development host keeps its own"
+                    "{what}: {e:#}; the development host keeps its own icon"
                 ));
-                icon_changed = remove_ios_host_icon(app, dir)?;
+                icon_changed = remove_ios_host_icon(app, dir)? || had;
             }
         }
     }
@@ -1763,12 +2194,14 @@ fn as_the_app(
     Ok((String::from_utf8(out)?, icon_changed))
 }
 
-/// Compiles `icon` into the development host `app` (`Assets.car` and the
-/// icon files `actool` writes beside it) for iOS `minimum`, unless `dir`
-/// records that it already did for this very image, and returns the
+/// Compiles `icon` and the app's asset `catalog` into the development host
+/// `app` (`Assets.car` and the icon files `actool` writes beside it) for iOS
+/// `minimum`, unless `dir` records that it already did for these very files,
+/// in place of what it compiled before, and returns the
 /// `Info.plist` keys naming it and whether it compiled anew.
 fn ios_host_icon(
-    icon: &Path,
+    icon: Option<&Path>,
+    catalog: Option<&Path>,
     app: &Path,
     dir: &Path,
     sdk: &str,
@@ -1776,18 +2209,28 @@ fn ios_host_icon(
 ) -> anyhow::Result<(plist::Dictionary, bool)> {
     let stamp = dir.join("icon.stamp");
     let keys_file = dir.join("icon.plist");
-    let sha256 = if crate::package::is_composer_icon(icon) {
-        // Edits to a layer need not touch icon.json.
+    let hash_dir = |path: &Path| -> std::io::Result<String> {
         use sha2::Digest as _;
         let mut hash = sha2::Sha256::new();
-        crate::rust_app::hash_dir(&mut hash, icon)
-            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
-        crate::hex(&hash.finalize())
-    } else {
-        crate::android::file_sha256(icon)
-            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?
+        crate::rust_app::hash_dir(&mut hash, &dunce::canonicalize(path)?)?;
+        Ok(crate::hex(&hash.finalize()))
     };
-    let key = format!("{}\n{sha256}\n{sdk}\n{minimum}", icon.display());
+    let mut key = String::new();
+    if let Some(icon) = icon {
+        let sha256 = if crate::package::is_composer_icon(icon) {
+            // Edits to a layer need not touch icon.json.
+            hash_dir(icon).map_err(anyhow::Error::from)
+        } else {
+            crate::android::file_sha256(icon)
+        }
+        .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
+        key = format!("{}\n{sha256}\n", icon.display());
+    }
+    key += &format!("{sdk}\n{minimum}");
+    if let Some(catalog) = catalog {
+        let sha256 = hash_dir(catalog).with_context(|| format!("read {}", catalog.display()))?;
+        key += &format!("\n{}\n{sha256}", catalog.display());
+    }
     if fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
         && app.join("Assets.car").exists()
         && let Some(keys) = plist::Value::from_file(&keys_file)
@@ -1797,19 +2240,56 @@ fn ios_host_icon(
         return Ok((keys, false));
     }
     let step = ui::Step::start("compiling the app's icon into the development host");
-    let keys = crate::package::compile_host_icon(icon, app, sdk, minimum)?;
+    remove_ios_host_icon(app, dir)?;
+    let keys = crate::package::compile_host_icon(icon, catalog, app, sdk, minimum)?;
     step.finish();
     plist::Value::Dictionary(keys.clone()).to_file_xml(&keys_file)?;
     fs::write(&stamp, key)?;
     Ok((keys, true))
 }
 
-/// Removes an icon [`ios_host_icon`] compiled into the development host
+/// The icon files the `Info.plist` `keys` of `actool` name, the app's own
+/// and its alternates', without their scale and device.
+fn icon_file_names(keys: &plist::Dictionary) -> Vec<String> {
+    let mut names = Vec::new();
+    for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+        let Some(icons) = keys.get(key).and_then(plist::Value::as_dictionary) else {
+            continue;
+        };
+        let alternates = icons
+            .get("CFBundleAlternateIcons")
+            .and_then(plist::Value::as_dictionary);
+        for icon in icons
+            .get("CFBundlePrimaryIcon")
+            .into_iter()
+            .chain(alternates.into_iter().flat_map(plist::Dictionary::values))
+        {
+            let files = icon
+                .as_dictionary()
+                .and_then(|icon| icon.get("CFBundleIconFiles")?.as_array());
+            names.extend(
+                files
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|file| Some(file.as_string()?.to_owned())),
+            );
+        }
+    }
+    names
+}
+
+/// Removes what [`ios_host_icon`] compiled into the development host
 /// `app` (the app's `nsh.json` no longer has one, or another app runs in
 /// it): returns whether there was one.
 fn remove_ios_host_icon(app: &Path, dir: &Path) -> anyhow::Result<bool> {
+    let keys_file = dir.join("icon.plist");
+    let files = plist::Value::from_file(&keys_file)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .map(|keys| icon_file_names(&keys))
+        .unwrap_or_default();
     let _ = fs::remove_file(dir.join("icon.stamp"));
-    let _ = fs::remove_file(dir.join("icon.plist"));
+    let _ = fs::remove_file(keys_file);
     let Ok(entries) = fs::read_dir(app) else {
         return Ok(false);
     };
@@ -1817,7 +2297,13 @@ fn remove_ios_host_icon(app: &Path, dir: &Path) -> anyhow::Result<bool> {
     for entry in entries {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name == "Assets.car" || (name.starts_with("AppIcon") && name.ends_with(".png")) {
+        let icon = name.strip_suffix(".png").is_some_and(|stem| {
+            // `Sunset60x60` names `Sunset60x60@2x.png` and
+            // `Sunset60x60@2x~ipad.png`.
+            let base = stem.split(['@', '~']).next().unwrap_or(stem);
+            stem.starts_with("AppIcon") || files.iter().any(|file| file == base)
+        });
+        if name == "Assets.car" || icon {
             fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             removed = true;
         }
@@ -2664,27 +3150,68 @@ mod tests {
     fn dev_desktop_entry_never_replaces_an_installed_one() {
         let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("com.example.a.desktop");
-        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/x/host"))
-            .unwrap();
+        let write = |exec: &str| {
+            super::write_dev_desktop_entry(
+                &dir,
+                &dir.join("lock"),
+                "com.example.a",
+                std::path::Path::new(exec),
+            )
+            .unwrap()
+        };
+        let first = write("/x/host");
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("NoDisplay=true") && written.contains("Exec=/x/host"));
         // Rewritten for a new host.
-        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/y/host"))
-            .unwrap();
+        let second = write("/y/host");
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
                 .contains("Exec=/y/host")
         );
-        // The app's installed entry stays.
+        // The app's installed entry stays, also when the runs end.
         std::fs::write(&path, "[Desktop Entry]\nName=A\n").unwrap();
-        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/y/host"))
-            .unwrap();
+        assert!(write("/y/host").is_none());
+        drop((first, second));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "[Desktop Entry]\nName=A\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Left behind, it hides the app's installed package from launchers
+    /// (#7724).
+    #[test]
+    fn dev_desktop_entry_goes_with_the_last_run() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("com.example.a.desktop");
+        let write = || {
+            super::write_dev_desktop_entry(
+                &dir,
+                &dir.join("lock"),
+                "com.example.a",
+                std::path::Path::new("/x/host"),
+            )
+            .unwrap()
+        };
+        let (first, second) = (write(), write());
+        // The app replaces the file to add its links.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, format!("{text}MimeType=x-scheme-handler/a;\n")).unwrap();
+        drop(first);
+        assert!(path.exists(), "another run needs it");
+        drop(second);
+        assert!(!path.exists());
+        // One a killed run left goes with the next.
+        std::fs::write(&path, text).unwrap();
+        drop(write());
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2730,8 +3257,13 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for program in programs {
-            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new(program))
-                .unwrap();
+            let _entry = super::write_dev_desktop_entry(
+                &dir,
+                &dir.join("lock"),
+                "com.example.a",
+                std::path::Path::new(program),
+            )
+            .unwrap();
             let path = dir.join("com.example.a.desktop");
             let written = std::fs::read_to_string(&path).unwrap();
             let raw = desktop_value(&written, "Exec")
@@ -2756,8 +3288,9 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("nsh-dev-desktop-quote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        super::write_dev_desktop_entry(
+        let _entry = super::write_dev_desktop_entry(
             &dir,
+            &dir.join("lock"),
             "com.example.a",
             std::path::Path::new("/my apps/host"),
         )
@@ -2770,9 +3303,11 @@ mod tests {
     use clap::ValueEnum as _;
 
     use super::{
+        AndroidHost::{App, Test},
         HostWindow, SimulatorWindow, Target, android_app_env, android_env_extras, open_args,
         shell_quote, simctl_app_env, simctl_child_env,
     };
+    use crate::android::DevRoute;
 
     /// `nsh run` brings the simulators' window to the front; `nsh test`
     /// opens it without activating it (`open -g`), so the keyboard stays
@@ -3456,6 +3991,7 @@ mod tests {
                 &meta,
                 false,
                 &plist::Dictionary::new(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3532,6 +4068,7 @@ mod tests {
                 &meta,
                 false,
                 &plist::Dictionary::new(),
+                &[],
                 |app, _, _| {
                     signs.set(signs.get() + 1);
                     // As codesign: the signature goes in the binary too.
@@ -3653,6 +4190,7 @@ mod tests {
             &meta,
             false,
             &plist::Dictionary::new(),
+            &[],
             |app, _, ent| {
                 saw_entitlements.set(ent.exists());
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3675,6 +4213,7 @@ mod tests {
             &meta,
             true,
             &plist::Dictionary::new(),
+            &[],
             |app, _, ent| {
                 saw_entitlements_after.set(ent.exists());
                 std::fs::create_dir_all(app.join("_CodeSignature"))?;
@@ -3701,7 +4240,7 @@ mod tests {
         let mut app = AndroidConfig::default();
         let stamp = |app: &AndroidConfig| {
             let merged = super::android_host_manifest(Some(app), &meta).unwrap();
-            super::android_host_version("runtime".into(), &merged, None)
+            super::android_host_version("runtime".into(), &merged, Test(DevRoute::Reverse))
         };
         let base = stamp(&app);
         app.permissions.push("WAKE_LOCK".into());
@@ -3717,13 +4256,23 @@ mod tests {
         assert_ne!(permissions, queries);
         app.application
             .push(r#"<receiver android:name=".Widget"/>"#.into());
-        assert_ne!(queries, stamp(&app));
+        let application = stamp(&app);
+        assert_ne!(queries, application);
+        app.features.push(crate::package::AndroidFeature {
+            name: "android.hardware.camera".into(),
+            required: true,
+            owner: None,
+        });
+        let features = stamp(&app);
+        assert_ne!(application, features);
+        app.features[0].required = false;
+        assert_ne!(features, stamp(&app));
         let merged = super::android_host_manifest(Some(&app), &meta).unwrap();
         assert_eq!(
             merged.permissions,
             [
-                "android.permission.WAKE_LOCK",
-                "android.permission.FOREGROUND_SERVICE"
+                crate::package::AndroidPermission::new("android.permission.WAKE_LOCK"),
+                crate::package::AndroidPermission::new("android.permission.FOREGROUND_SERVICE"),
             ]
         );
         assert_eq!(merged.queries, app.queries);
@@ -3733,6 +4282,104 @@ mod tests {
         assert_eq!(shared.application, meta.android_application);
         app.permissions.push("bad permission".into());
         assert!(super::android_host_manifest(Some(&app), &meta).is_err());
+
+        // Structured permission attributes participate in the dev host stamp
+        // so changing `maxSdkVersion` or `usesPermissionFlags` rebuilds the APK.
+        let mut attr_meta = ModuleMeta::default();
+        attr_meta
+            .android_permissions
+            .push(crate::package::AndroidPermission {
+                name: "android.permission.BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        let stamp_attr = |app: &AndroidConfig| {
+            let merged = super::android_host_manifest(Some(app), &attr_meta).unwrap();
+            super::android_host_version("runtime".into(), &merged, Test(DevRoute::Reverse))
+        };
+        let mut attr_app = AndroidConfig::default();
+        let crate_only = stamp_attr(&attr_app);
+        attr_app
+            .permissions
+            .push(crate::package::AndroidPermission {
+                name: "BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        assert_eq!(crate_only, stamp_attr(&attr_app));
+        attr_app.permissions[0].max_sdk_version = Some(34);
+        let with_max_sdk = stamp_attr(&attr_app);
+        assert_ne!(crate_only, with_max_sdk);
+        attr_app.permissions[0].uses_permission_flags = None;
+        let without_flags = stamp_attr(&attr_app);
+        assert_ne!(with_max_sdk, without_flags);
+
+        // Development host enforces the same crate clash / app-override rules
+        // as Android packaging.
+        let clash_json = serde_json::json!({
+            "packages": [
+                {
+                    "id": "ble-a 0.1.0",
+                    "name": "ble-a",
+                    "manifest_path": "/ble-a/Cargo.toml",
+                    "metadata": { "nsh": { "android": { "permissions": [
+                        { "name": "BLUETOOTH_SCAN", "usesPermissionFlags": "neverForLocation" }
+                    ] } } }
+                },
+                {
+                    "id": "ble-b 0.1.0",
+                    "name": "ble-b",
+                    "manifest_path": "/ble-b/Cargo.toml",
+                    "metadata": { "nsh": { "android": { "permissions": ["BLUETOOTH_SCAN"] } } }
+                }
+            ],
+            "resolve": { "nodes": [
+                { "id": "ble-a 0.1.0", "features": [] },
+                { "id": "ble-b 0.1.0", "features": [] }
+            ] }
+        });
+        let (clash_meta, _) = ModuleMeta::from_metadata(&clash_json).unwrap();
+        let err = super::android_host_manifest(Some(&AndroidConfig::default()), &clash_meta)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ble-a") && err.contains("ble-b"), "{err}");
+        assert!(super::android_host_manifest(None, &clash_meta).is_err());
+
+        let mut override_app = AndroidConfig::default();
+        override_app.permissions.push("BLUETOOTH_SCAN".into());
+        let settled = super::android_host_manifest(Some(&override_app), &clash_meta).unwrap();
+        assert_eq!(
+            settled.permissions,
+            [crate::package::AndroidPermission::new(
+                "android.permission.BLUETOOTH_SCAN"
+            )]
+        );
+        assert!(
+            !settled
+                .crate_permission_owners
+                .contains_key("android.permission.BLUETOOTH_SCAN")
+        );
+
+        // When libraries are present, moving a permission from crate-only to an
+        // explicit app declaration changes provenance and updates the stamp.
+        let mut with_lib_crate_only = AndroidConfig::default();
+        with_lib_crate_only.libraries.push(crate::android::Library {
+            path: std::path::PathBuf::from("vendor.aar"),
+            listed: "nsh.json".into(),
+            owner: None,
+        });
+        let mut with_lib_app_override = with_lib_crate_only.clone();
+        with_lib_app_override
+            .permissions
+            .push(crate::package::AndroidPermission {
+                name: "BLUETOOTH_SCAN".into(),
+                max_sdk_version: None,
+                uses_permission_flags: Some("neverForLocation".into()),
+            });
+        assert_ne!(
+            stamp_attr(&with_lib_crate_only),
+            stamp_attr(&with_lib_app_override)
+        );
     }
 
     #[test]
@@ -3753,17 +4400,39 @@ mod tests {
         let loopback_cfg = config(false);
         let any_cfg = config(true);
 
-        assert!(!super::android_host_cleartext(None));
-        assert!(!super::android_host_cleartext(Some(&loopback_cfg)));
-        assert!(super::android_host_cleartext(Some(&any_cfg)));
+        use crate::android::Cleartext;
+        assert_eq!(
+            Test(DevRoute::Reverse).cleartext(),
+            Cleartext::Dev(DevRoute::Reverse)
+        );
+        assert_eq!(
+            Test(DevRoute::HostLoopback).cleartext(),
+            Cleartext::Dev(DevRoute::HostLoopback)
+        );
+        assert_eq!(
+            Test(DevRoute::Emulator).cleartext(),
+            Cleartext::Dev(DevRoute::Emulator)
+        );
+        assert_eq!(
+            App(&loopback_cfg).cleartext(),
+            Cleartext::Dev(DevRoute::Reverse)
+        );
+        assert_eq!(App(&any_cfg).cleartext(), Cleartext::Any);
 
         let base = "classes.dex:100:1";
-        let shared_stamp = super::android_host_version(base.to_owned(), &android, None);
+        let shared_stamp =
+            super::android_host_version(base.to_owned(), &android, Test(DevRoute::Reverse));
+        let host_loopback_stamp =
+            super::android_host_version(base.to_owned(), &android, Test(DevRoute::HostLoopback));
         let loopback_stamp =
-            super::android_host_version(base.to_owned(), &android, Some(&loopback_cfg));
-        let any_stamp = super::android_host_version(base.to_owned(), &android, Some(&any_cfg));
+            super::android_host_version(base.to_owned(), &android, App(&loopback_cfg));
+        let any_stamp = super::android_host_version(base.to_owned(), &android, App(&any_cfg));
 
+        assert_eq!(shared_stamp, host_loopback_stamp);
         assert_eq!(shared_stamp, loopback_stamp);
+        let emulator_stamp =
+            super::android_host_version(base.to_owned(), &android, Test(DevRoute::Emulator));
+        assert_ne!(shared_stamp, emulator_stamp);
         assert_ne!(loopback_stamp, any_stamp);
         // Both differ from an older stamp that recorded no cleartext policy,
         // so upgrading from an older dev host rebuilds the APK.
@@ -3786,21 +4455,22 @@ mod tests {
             schemes: &[],
             uses_cleartext_traffic: false,
         };
-        let shared = super::android_host_version("runtime-v1".to_owned(), &android, None);
+        let shared =
+            super::android_host_version("runtime-v1".to_owned(), &android, Test(DevRoute::Reverse));
         let unset =
-            super::android_host_version("runtime-v1".to_owned(), &android, Some(&host(None)));
+            super::android_host_version("runtime-v1".to_owned(), &android, App(&host(None)));
         assert_eq!(unset, shared);
         assert!(!unset.contains("screenOrientation"), "{unset}");
 
         let landscape = super::android_host_version(
             "runtime-v1".to_owned(),
             &android,
-            Some(&host(Some("landscape"))),
+            App(&host(Some("landscape"))),
         );
         let sensor_landscape = super::android_host_version(
             "runtime-v1".to_owned(),
             &android,
-            Some(&host(Some("sensorLandscape"))),
+            App(&host(Some("sensorLandscape"))),
         );
         assert_ne!(landscape, unset);
         assert_ne!(landscape, sensor_landscape);
@@ -3816,6 +4486,88 @@ mod tests {
 
     /// The host takes the app's name and icon: another of either builds it
     /// again, as does a new image under the same path.
+    #[test]
+    fn removes_the_icon_files_of_alternates() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("nsh-host-icons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("NshDev.app");
+        fs::create_dir_all(&app).unwrap();
+        let info = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIcons~ipad</key><dict>
+<key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict>
+<key>CFBundleAlternateIcons</key><dict><key>Sunset</key><dict><key>CFBundleIconFiles</key><array><string>Sunset60x60</string></array></dict></dict>
+</dict></dict></plist>"#;
+        fs::write(dir.join("icon.plist"), info).unwrap();
+        for file in [
+            "Assets.car",
+            "AppIcon60x60@2x.png",
+            "Sunset60x60@2x.png",
+            "Sunset60x60@2x~ipad.png",
+            "Sunset.png",
+            "logo.png",
+        ] {
+            fs::write(app.join(file), "").unwrap();
+        }
+        assert!(super::remove_ios_host_icon(&app, &dir).unwrap());
+        let mut left: Vec<_> = fs::read_dir(&app)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Sunset.png", "logo.png"]);
+        assert!(!dir.join("icon.plist").exists());
+        assert!(!super::remove_ios_host_icon(&app, &dir).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The development host takes the app's asset catalog, with an `icon`
+    /// or without, and compiles it again only when a file in it changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn ios_host_follows_the_apps_asset_catalog() {
+        use std::{fs, path::Path};
+        let dir = std::env::temp_dir().join(format!("nsh-host-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("NshDev.app");
+        fs::create_dir_all(&app).unwrap();
+        let catalog = dir.join("Assets.xcassets");
+        crate::package::tests::write_icon_set(&catalog, "Sunset", [240, 110, 20]);
+        let icon = dir.join("icon.png");
+        fs::copy(catalog.join("Sunset.appiconset/icon.png"), &icon).unwrap();
+        let compile = |icon: Option<&Path>, catalog: Option<&Path>| {
+            super::ios_host_icon(icon, catalog, &app, &dir, "iphonesimulator", "15.0")
+        };
+        let alternates = |keys: &plist::Dictionary| -> Vec<String> {
+            keys["CFBundleIcons"]
+                .as_dictionary()
+                .and_then(|icons| icons.get("CFBundleAlternateIcons")?.as_dictionary())
+                .map(|icons| icons.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let (keys, changed) = compile(Some(&icon), Some(&catalog)).unwrap();
+        assert!(changed);
+        assert_eq!(alternates(&keys), ["Sunset"]);
+        assert!(!compile(Some(&icon), Some(&catalog)).unwrap().1);
+        fs::copy(&icon, catalog.join("Sunset.appiconset/other.png")).unwrap();
+        assert!(compile(Some(&icon), Some(&catalog)).unwrap().1);
+        let (keys, changed) = compile(Some(&icon), None).unwrap();
+        assert!(changed);
+        assert!(alternates(&keys).is_empty());
+        assert!(compile(None, Some(&catalog)).is_err());
+        fs::remove_dir_all(catalog.join("Sunset.appiconset")).unwrap();
+        fs::create_dir(catalog.join("Brand.colorset")).unwrap();
+        fs::write(
+            catalog.join("Brand.colorset/Contents.json"),
+            r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"1","green":"0","blue":"0","alpha":"1"}}}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        assert!(compile(None, Some(&catalog)).unwrap().1);
+        assert!(!compile(None, Some(&catalog)).unwrap().1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn android_host_stamp_tracks_the_apps_label_and_icon() {
         let dir =
@@ -3838,7 +4590,7 @@ mod tests {
             uses_cleartext_traffic: false,
         };
         let stamp = |config: &super::AndroidHostConfig<'_>| {
-            super::android_host_version("runtime-v1".to_owned(), &android, Some(config))
+            super::android_host_version("runtime-v1".to_owned(), &android, App(config))
         };
         let default = stamp(&host(super::APP_NAME, None));
         assert!(!default.contains("\nlabel "), "{default}");
@@ -3868,10 +4620,10 @@ mod tests {
             uses_cleartext_traffic: false,
         };
         let base = "runtime-v1".to_owned();
-        let shared = super::android_host_version(base.clone(), &android, None);
-        let unset = super::android_host_version(base.clone(), &android, Some(&host(None)));
-        let enabled = super::android_host_version(base.clone(), &android, Some(&host(Some(true))));
-        let disabled = super::android_host_version(base, &android, Some(&host(Some(false))));
+        let shared = super::android_host_version(base.clone(), &android, Test(DevRoute::Reverse));
+        let unset = super::android_host_version(base.clone(), &android, App(&host(None)));
+        let enabled = super::android_host_version(base.clone(), &android, App(&host(Some(true))));
+        let disabled = super::android_host_version(base, &android, App(&host(Some(false))));
         assert_eq!(unset, shared);
         assert!(!unset.contains("extractNativeLibs"), "{unset}");
         assert!(enabled.contains("\nextractNativeLibs true\n"), "{enabled}");
@@ -3881,5 +4633,276 @@ mod tests {
         );
         assert_ne!(enabled, unset);
         assert_ne!(enabled, disabled);
+    }
+
+    #[test]
+    fn catalyst_dev_host_holds_registered_assets() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalyst-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-ios-host");
+        std::fs::write(&host, "host").unwrap();
+        let (probe, nested) = (dir.join("probe.txt"), dir.join("nested.dat"));
+        std::fs::write(&probe, "v1").unwrap();
+        std::fs::write(&nested, "extra").unwrap();
+        let asset = |path: &str, source: &std::path::Path| crate::build::Asset {
+            path: path.to_owned(),
+            source: source.to_path_buf(),
+            targets: Vec::new(),
+        };
+        let work = dir.join("catalyst");
+        let pack = |assets: &[crate::build::Asset]| {
+            super::package_catalyst(&work, &host, &Default::default(), assets).unwrap()
+        };
+        let read = |app: &std::path::Path, path: &str| {
+            std::fs::read_to_string(app.join("Contents/Resources/nsh/assets").join(path)).ok()
+        };
+
+        let app = pack(&[
+            asset("@demo/probe.txt", &probe),
+            asset("@demo/sub/nested.dat", &nested),
+        ]);
+        assert_eq!(read(&app, "@demo/probe.txt").as_deref(), Some("v1"));
+        assert_eq!(read(&app, "@demo/sub/nested.dat").as_deref(), Some("extra"));
+
+        // A changed source is copied again; one no longer registered goes.
+        std::fs::write(&probe, "v2").unwrap();
+        let app = pack(&[asset("@demo/probe.txt", &probe)]);
+        assert_eq!(read(&app, "@demo/probe.txt").as_deref(), Some("v2"));
+        assert_eq!(read(&app, "@demo/sub/nested.dat"), None);
+
+        let app = pack(&[]);
+        assert!(!app.join("Contents/Resources/nsh/assets").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dev_host_assets_sync_before_codesign_and_clean_stale() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ios_host, mac_host) = (dir.join("nsh-ios-host"), dir.join("nsh-macos-host"));
+        std::fs::write(&ios_host, "ios").unwrap();
+        std::fs::write(&mac_host, "mac").unwrap();
+        let (src_a, src_b) = (dir.join("probe.txt"), dir.join("nested.dat"));
+        std::fs::write(&src_a, "v1").unwrap();
+        std::fs::write(&src_b, "extra").unwrap();
+        let work = dir.join("work");
+        let asset = |p: &str, s: &std::path::Path| crate::build::Asset {
+            path: p.to_owned(),
+            source: s.to_path_buf(),
+            targets: Vec::new(),
+        };
+        let both = [
+            asset("@demo/probe.txt", &src_a),
+            asset("@demo/sub/nested.dat", &src_b),
+        ];
+
+        // iOS: staged before sign, skips unchanged, re-copies same-length edit,
+        // invalidates `_CodeSignature` before mid-copy failure, cleans stale files.
+        let (ios_signs, saw_ios) = (std::cell::Cell::new(0usize), std::cell::RefCell::new(None));
+        let pack_ios = |assets: &[crate::build::Asset]| {
+            super::package_ios_with(
+                &work,
+                "ios",
+                &ios_host,
+                &Default::default(),
+                super::BUNDLE_ID,
+                &Default::default(),
+                false,
+                &Default::default(),
+                assets,
+                |app, _, _| {
+                    ios_signs.set(ios_signs.get() + 1);
+                    *saw_ios.borrow_mut() =
+                        std::fs::read_to_string(app.join("nsh/assets/@demo/probe.txt")).ok();
+                    std::fs::create_dir_all(app.join("_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+        };
+        let ios_app = pack_ios(&both).unwrap();
+        assert_eq!(
+            (ios_signs.get(), saw_ios.borrow().as_deref()),
+            (1, Some("v1"))
+        );
+        pack_ios(&both).unwrap();
+        assert_eq!(ios_signs.get(), 1);
+        std::fs::write(&src_a, "v2").unwrap();
+        pack_ios(&both).unwrap();
+        assert_eq!(
+            (ios_signs.get(), saw_ios.borrow().as_deref()),
+            (2, Some("v2"))
+        );
+        assert!(pack_ios(&[asset("@demo/missing.txt", &dir.join("missing"))]).is_err());
+        assert!(!ios_app.join("_CodeSignature").exists());
+        pack_ios(&[asset("@demo/probe.txt", &src_a)]).unwrap();
+        assert_eq!(ios_signs.get(), 3);
+        assert!(!ios_app.join("nsh/assets/@demo/sub").exists());
+        pack_ios(&[]).unwrap();
+        assert!((ios_signs.get() == 4) && !ios_app.join("nsh").exists());
+
+        // macOS: BUNDLE_ID ad-hoc, app id with --sign, cleans bundle when last asset is removed.
+        let (mac_signs, saw_mac) = (std::cell::Cell::new(0usize), std::cell::RefCell::new(None));
+        let pack_mac = |sign: Option<&str>, assets: &[crate::build::Asset]| {
+            super::package_macos_dev_with(
+                &work,
+                &mac_host,
+                "Demo",
+                "com.example.demo",
+                sign,
+                assets,
+                |app, _, _| {
+                    mac_signs.set(mac_signs.get() + 1);
+                    *saw_mac.borrow_mut() = std::fs::read_to_string(
+                        app.join("Contents/Resources/nsh/assets/@demo/probe.txt"),
+                    )
+                    .ok();
+                    std::fs::create_dir_all(app.join("Contents/_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let (mac_app, _) = pack_mac(None, &both);
+        let plist_id = || {
+            plist::Value::from_file(mac_app.join("Contents/Info.plist"))
+                .unwrap()
+                .into_dictionary()
+                .unwrap()["CFBundleIdentifier"]
+                .as_string()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            (
+                mac_signs.get(),
+                saw_mac.borrow().as_deref(),
+                plist_id().as_str()
+            ),
+            (1, Some("v2"), super::BUNDLE_ID)
+        );
+        pack_mac(None, &both);
+        assert_eq!(mac_signs.get(), 1);
+        pack_mac(Some("Apple Development: Test"), &both);
+        assert_eq!(
+            (mac_signs.get(), plist_id().as_str()),
+            (2, "com.example.demo")
+        );
+        let fallback = super::prepare_macos_dev_host(
+            &work,
+            &work.join("signed"),
+            mac_host.clone(),
+            "Demo",
+            "com.example.demo",
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fallback, mac_host);
+        assert!(!mac_app.exists() && !mac_app.with_extension("signing").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_dev_host_assets_rejects_invalid_paths_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("nsh-assets-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("file.txt");
+        std::fs::write(&src, "x").unwrap();
+        let (work, rel) = (
+            dir.join("work"),
+            std::path::Path::new("ios/NshDev.app/nsh/assets"),
+        );
+        for bad in ["", "/abs.txt", "../escape.txt", "@pkg/../a.txt", "a\\b.txt"] {
+            let a = crate::build::Asset {
+                path: bad.into(),
+                source: src.clone(),
+                targets: Vec::new(),
+            };
+            assert!(super::sync_dev_host_assets(&work, rel, &[a], || Ok(())).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside");
+            std::fs::create_dir_all(outside.join("assets")).unwrap();
+            let sentinel = outside.join("assets/keep.txt");
+            std::fs::write(&sentinel, "do not delete").unwrap();
+            std::fs::create_dir_all(work.join("ios/NshDev.app")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("ios/NshDev.app/nsh")).unwrap();
+            assert!(super::sync_dev_host_assets(&work, rel, &[], || Ok(())).is_err());
+            let a = crate::build::Asset {
+                path: "@demo/file.txt".into(),
+                source: src,
+                targets: Vec::new(),
+            };
+            assert!(super::sync_dev_host_assets(&work, rel, &[a], || Ok(())).is_err());
+            std::fs::create_dir_all(work.join("macos")).unwrap();
+            std::os::unix::fs::symlink(&outside, work.join("macos/NshDev.app")).unwrap();
+            assert!(
+                super::prepare_macos_dev_host(
+                    &work,
+                    &work.join("s"),
+                    dir.join("h"),
+                    "D",
+                    "com.e.d",
+                    None,
+                    &[]
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do not delete");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dev_host_bundles_pass_codesign_verify_with_registered_assets() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-codesign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ios_host, mac_host, src) = (
+            dir.join("nsh-ios-host"),
+            dir.join("nsh-macos-host"),
+            dir.join("probe.txt"),
+        );
+        std::fs::copy("/usr/bin/true", &ios_host).unwrap();
+        std::fs::copy("/usr/bin/true", &mac_host).unwrap();
+        let asset = crate::build::Asset {
+            path: "@demo/probe.txt".into(),
+            source: src.clone(),
+            targets: Vec::new(),
+        };
+        let work = dir.join("work");
+        for content in ["sealed v1", "sealed v2"] {
+            std::fs::write(&src, content).unwrap();
+            let ios_app = super::package_ios_with(
+                &work,
+                "ios",
+                &ios_host,
+                &Default::default(),
+                super::BUNDLE_ID,
+                &Default::default(),
+                false,
+                &Default::default(),
+                std::slice::from_ref(&asset),
+                |app, _, _| crate::package::codesign(app, "-", None),
+            )
+            .unwrap();
+            crate::package::codesign_verify(&ios_app).unwrap();
+            let (mac_app, _) = super::package_macos_dev(
+                &work,
+                &mac_host,
+                "Demo",
+                "com.example.demo",
+                None,
+                std::slice::from_ref(&asset),
+            )
+            .unwrap();
+            crate::package::codesign_verify(&mac_app).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

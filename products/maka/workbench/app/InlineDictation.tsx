@@ -18,6 +18,7 @@
  */
 
 import { dictationPreferences } from './dictationPreferences';
+import { hasActiveHoldDictation } from './holdDictationCore';
 import { host } from 'maka/host';
 import { platform, signal, View, Text } from 'nsh';
 import { Icon } from './Icon';
@@ -76,7 +77,14 @@ export function microphonePermissionKey() {
     : 'dictation.error.microphone_permission_denied';
 }
 
-function localizeDictationError(reason: unknown): unknown {
+export function hasActiveInlineDictation(): boolean {
+  for (const session of sessions.values()) {
+    if (session.listening()) return true;
+  }
+  return false;
+}
+
+export function localizeDictationError(reason: unknown): unknown {
   const raw = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : null;
   if (raw === 'dictation.error.microphone_permission_denied') return tr(microphonePermissionKey());
   if (raw && raw in NATIVE_DICTATION_ERROR_KEYS) {
@@ -181,7 +189,12 @@ function controller(id: string, open: () => Recording) {
       }
     },
     startFromComposer() {
-      if (!view || (phase() !== 'idle' && phase() !== 'retry') || view.editor()?.composing())
+      if (
+        !view ||
+        (phase() !== 'idle' && phase() !== 'retry') ||
+        view.editor()?.composing() ||
+        hasActiveHoldDictation()
+      )
         return;
       if (phase() === 'retry') cancel();
       refreshPermission();
@@ -196,7 +209,12 @@ function controller(id: string, open: () => Recording) {
       if (!['upload', 'retry', 'insert'].includes(phase())) cancel();
     },
     async start() {
-      if (!view || (phase() !== 'idle' && phase() !== 'retry') || view.editor()?.composing())
+      if (
+        !view ||
+        (phase() !== 'idle' && phase() !== 'retry') ||
+        view.editor()?.composing() ||
+        hasActiveHoldDictation()
+      )
         return;
       if (phase() === 'retry') cancel();
       let native: Recording;

@@ -554,6 +554,7 @@ impl Desktop {
     }
 
     /// Opens the one folded step group and returns where `step` is in it.
+    #[cfg(target_os = "macos")]
     async fn open_group(&self, step: &str) -> Bounds<nsh_terminal::Pixels> {
         self.press("Process group").await;
         self.control(step).await
@@ -1295,7 +1296,18 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
             .await;
         desktop.finish_turn(reply).await;
     }
-    desktop.control("Copy message").await;
+    desktop
+        .until("the latest reply action bar did not appear", || {
+            let [reply] = desktop.controls("▸ History reply 6")[..] else {
+                return None;
+            };
+            desktop
+                .controls("Copy message")
+                .into_iter()
+                .any(|bounds| bounds.top() >= reply.bottom())
+                .then_some(())
+        })
+        .await;
     desktop.control("Jump to turn: History prompt 6").await;
     desktop.press("Jump to turn: History prompt 2").await;
     let prompt_copy = || {
@@ -3619,9 +3631,7 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
     reply
         .delta("已经核对过 `src/engine.rs` 和 `src/stage.rs` 的改动：\n\n- `Cargo.lock` 默认自动折叠，不会挡住正文代码浏览。\n- 右侧 Stage 支持可搜索、带滚动条的 Git worktree 选择器与严格受限高度的详情面板。")
         .await;
-    desktop
-        .wait("the model response did not finish", reply.finish())
-        .await;
+    desktop.finish_turn(reply).await;
 
     let ws_btn = desktop.control("Browse workspace files").await;
     let add_btn = desktop.control("Add to message").await;
@@ -4462,7 +4472,7 @@ async fn desktop_markdown_toc_follows_active_turn_and_jumps_to_headings() {
     fixture.finish().await;
 }
 
-async fn desktop_spaces_adjacent_folded_bot_turns() {
+async fn desktop_groups_folded_bot_turns_around_the_reply() {
     let mut fixture = Fixture::open().await;
     let client = fixture.client().await;
     let bot = mutate(&client, "openBot", json!({})).await;
@@ -4485,7 +4495,7 @@ async fn desktop_spaces_adjacent_folded_bot_turns() {
     }}})).await;
     assert_eq!(scheduled["kind"], "committed", "{scheduled}");
     for turn in 1..=3 {
-        // The first timed reply gets a day divider. Keep it before the compact pair.
+        // The first timed reply gets a day divider. Keep it before the grouped quiet turns.
         if turn == 1 {
             fixture.next_request().await.tool_call("SendUser", json!({"messageId":"release-status","messages":[{"text":"<details><summary>Release notes</summary>The review is complete.</details>"}]})).await;
         }
@@ -4497,61 +4507,96 @@ async fn desktop_spaces_adjacent_folded_bot_turns() {
     }
     fixture.idle(&client, &fixture.session).await;
     let desktop = Desktop::open(&fixture, &fixture.address).await;
-    let summaries = || {
-        let mut rows = desktop.controls("Turn work details");
-        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
-        <[_; 3]>::try_from(rows).ok()
-    };
-    // Read together once the reply sits between its turn and the next: rows
-    // above it may still be mounting when the reply first shows.
-    let ([first, second, third], reply, copy) = desktop
-        .until("three completed Bot turns around the reply", || {
-            let rows = summaries()?;
-            let [reply] = desktop.controls("▸ Release notes")[..] else {
-                return None;
-            };
-            let [copy] = desktop.controls("Copy message")[..] else {
-                return None;
-            };
-            (rows[0].bottom() <= reply.top()
-                && reply.bottom() <= copy.top()
-                && copy.bottom() <= rows[1].top())
-            .then_some((rows, reply, copy))
-        })
+    // Consecutive silent Bot turns share one grouped `Background work` row;
+    // only the turn that replied keeps its own summary above the reply.
+    let (first, reply, copy, background) = desktop
+        .until(
+            "reply between a folded turn and grouped background work",
+            || {
+                let [first] = desktop.controls("Turn work details")[..] else {
+                    return None;
+                };
+                let [reply] = desktop.controls("▸ Release notes")[..] else {
+                    return None;
+                };
+                let [copy] = desktop.controls("Copy message")[..] else {
+                    return None;
+                };
+                let [background] = desktop.controls("Background work")[..] else {
+                    return None;
+                };
+                (first.bottom() <= reply.top()
+                    && reply.bottom() <= copy.top()
+                    && copy.bottom() <= background.top())
+                .then_some((first, reply, copy, background))
+            },
+        )
         .await;
-    let gap = third.top() - second.bottom();
-    desktop.artifact("adjacent-folded-bot-turns");
+    desktop.artifact("grouped-bot-turns");
     assert_eq!(reply.top() - first.bottom(), px(8.));
     assert_eq!(copy.top() - reply.bottom(), px(8.));
-    assert_eq!(second.top() - copy.bottom(), px(8.));
-    assert_eq!(second.size.height, third.size.height);
-    assert_eq!(gap, px(0.), "adjacent folded summaries");
-    for index in [1, 2] {
-        desktop.press_at(summaries().unwrap()[index].center());
+    assert_eq!(background.top() - copy.bottom(), px(8.));
+    assert_eq!(desktop.controls("Turn work details").len(), 1);
+    assert_eq!(desktop.controls("Background work").len(), 1);
+
+    desktop.press_at(background.center());
+    let (first_update, second_update) = desktop
+        .until("opened background work should reveal its updates", || {
+            let [first] = desktop.controls("Update #1 · 1 tool · 1 agent message")[..] else {
+                return None;
+            };
+            let [second] = desktop.controls("Update #2 · 1 tool · 1 agent message")[..] else {
+                return None;
+            };
+            (first.bottom() <= second.top()).then_some((first, second))
+        })
+        .await;
+    assert_eq!(
         desktop
-            .until("opened turn should reveal its work", || {
-                (!desktop.controls("Process group").is_empty()).then_some(())
-            })
-            .await;
-        if index == 2 {
-            desktop
-                .until("expanded neighbor should regain normal spacing", || {
-                    let [_, second, third] = summaries()?;
-                    (third.top() - second.bottom() == px(8.)).then_some(())
-                })
-                .await;
-            desktop.artifact("third-bot-turn-expanded");
-        }
-        desktop.press_at(summaries().unwrap()[index].center());
+            .controls("Update #1 · 1 tool · 1 agent message")
+            .len(),
+        1
+    );
+    assert_eq!(
         desktop
-            .until("refolding should restore the compact pair", || {
-                let [_, second, third] = summaries()?;
-                (desktop.controls("Process group").is_empty()
-                    && third.top() - second.bottom() == gap)
-                    .then_some(())
-            })
-            .await;
-    }
+            .controls("Update #2 · 1 tool · 1 agent message")
+            .len(),
+        1
+    );
+    desktop.artifact("grouped-bot-turns-expanded");
+
+    desktop.press_at(first_update.center());
+    desktop
+        .until("opened update should reveal its work", || {
+            (!desktop.controls("Process group").is_empty()).then_some(())
+        })
+        .await;
+    desktop.artifact("grouped-bot-turn-work-expanded");
+    desktop.press_at(first_update.center());
+    desktop
+        .until("refolding the update should hide its work", || {
+            desktop.controls("Process group").is_empty().then_some(())
+        })
+        .await;
+
+    desktop.press_at(background.center());
+    desktop
+        .until("refolding background work should hide its updates", || {
+            (desktop
+                .controls("Update #1 · 1 tool · 1 agent message")
+                .is_empty()
+                && desktop
+                    .controls("Update #2 · 1 tool · 1 agent message")
+                    .is_empty())
+            .then_some(())
+        })
+        .await;
+    let [background_again] = desktop.controls("Background work")[..] else {
+        panic!("grouped background work should stay after folding");
+    };
+    assert_eq!(background_again.top(), background.top());
+    assert!(first_update.bottom() <= second_update.top());
+
     desktop.close().await;
     fixture.finish().await;
 }
@@ -5132,7 +5177,7 @@ pub(crate) const CASES: &[&str] = &[
     "desktop_workspace_stage_inspector_worktrees_and_fullscreen_review",
     "desktop_renders_provider_citation_markers_as_clean_inline_chips",
     "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings",
-    "desktop_spaces_adjacent_folded_bot_turns",
+    "desktop_groups_folded_bot_turns_around_the_reply",
     "desktop_copies_individual_bot_reply_blocks",
     "desktop_markdown_toc_loads_an_older_bot_reply",
     "desktop_markdown_toc_tracks_multi_row_turns_and_long_outline",
@@ -5237,8 +5282,8 @@ pub(crate) fn run(name: &str) {
         "desktop_markdown_toc_follows_active_turn_and_jumps_to_headings" => {
             runtime.block_on(desktop_markdown_toc_follows_active_turn_and_jumps_to_headings())
         }
-        "desktop_spaces_adjacent_folded_bot_turns" => {
-            runtime.block_on(desktop_spaces_adjacent_folded_bot_turns())
+        "desktop_groups_folded_bot_turns_around_the_reply" => {
+            runtime.block_on(desktop_groups_folded_bot_turns_around_the_reply())
         }
         "desktop_copies_individual_bot_reply_blocks" => {
             runtime.block_on(desktop_copies_individual_bot_reply_blocks())

@@ -821,7 +821,8 @@ impl Keyboard {
             if takes
                 && nsh_core::input::wheel_along(
                     view.props.pan_activation,
-                    x.abs() > y.abs(),
+                    // As the scroll views take it below.
+                    mouse.modifiers.shift || x.abs() > y.abs(),
                     mouse.modifiers.ctrl,
                 )
             {

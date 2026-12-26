@@ -181,7 +181,7 @@ function Send(props: { size: number; ready: boolean; onPress: () => void }) {
   return (
     <View
       onPress={props.onPress}
-      activeStyle={{ transform: "scale(0.9)" }}
+      activeStyle={{ opacity: 0.7 }}
       style={{ width: props.size, height: props.size, borderRadius: props.size / 2, alignItems: "center", justifyContent: "center", backgroundColor: sys().accent, transitionProperty: "transform", transitionDuration: 160 }}
     >
       <If
@@ -201,7 +201,7 @@ function Send(props: { size: number; ready: boolean; onPress: () => void }) {
 /** A round glass toolbar button, as iOS 26's. */
 function GlassButton(props: { size: number; width?: number; children: JSX.Element }) {
   return (
-    <View activeStyle={{ transform: "scale(0.94)" }} style={{ ...glass(props.size / 2), width: props.width ?? props.size, height: props.size, flexDirection: "row", alignItems: "center", justifyContent: "space-evenly", transitionProperty: "transform", transitionDuration: 160 }}>
+    <View activeStyle={{ opacity: 0.7 }} style={{ ...glass(props.size / 2), width: props.width ?? props.size, height: props.size, flexDirection: "row", alignItems: "center", justifyContent: "space-evenly", transitionProperty: "transform", transitionDuration: 160 }}>
       {props.children}
     </View>
   );

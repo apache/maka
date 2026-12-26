@@ -493,8 +493,6 @@ pub struct ViewProps {
     /// tree for focus, keys, hit testing and accessibility.
     #[doc(hidden)]
     pub beyond_root: bool,
-    #[doc(hidden)]
-    pub overlay_closing: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's
     /// content follows its trigger), not at the end of the root view its
@@ -507,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// The `disabled` prop. `accessibility.state.disabled` says it too, but
+    /// also what the app only tells assistive technologies
+    /// (`accessibilityState`). Set by the core.
+    #[doc(hidden)]
+    pub disabled: bool,
     /// Which touches the view and its subtree receive.
     pub pointer_events: PointerEvents,
     /// Extends the touch area beyond the view's bounds.
@@ -581,18 +584,36 @@ pub struct ViewProps {
     /// selection, from text to text ([`crate::selection`]); an area inside
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
-    /// The app's items of a selectable view's selection menu, after the
-    /// system's (`selectionMenu`): plain items and separators, each
-    /// action's `id` reported as the root's `Menu` event when chosen. The
-    /// selection's menu takes the items of the outermost selectable view
-    /// around it ([`crate::desktop::MenuItem::selection_menu`]).
-    pub selection_menu: Arc<[crate::desktop::MenuItem]>,
+    /// The app's menu of a selectable view's selection menu (`contextMenu`):
+    /// plain items and separators, plus Copy / Select All roles with the
+    /// system's labels and actions on the selection. Each app action's `id`
+    /// is reported as the root's `Menu` event when chosen. `None` keeps the
+    /// platform's own menu; `Some`
+    /// replaces it entirely (an empty list shows no menu). The selection's
+    /// menu takes the value of the outermost selectable view around it
+    /// ([`crate::desktop::MenuItem::context_menu`]).
+    pub context_menu: Option<Arc<[crate::desktop::MenuItem]>>,
     /// The text continues the text before it in document order, as a long
     /// line's next wrapped part (`Element::continues_text`): in a
     /// selectable view a copy joins the two with nothing between them,
     /// and a double or triple click selects across them
     /// ([`crate::selection::SelectionTexts::continues`]).
     pub continues_text: bool,
+    /// Horizontal auto margins `(left, right)` placing a text box inside its
+    /// container, in the view's points: expands the text's hit box for
+    /// selection without stretching its drawn frame
+    /// ([`crate::selection::SelectionTexts::hit_frame`]).
+    #[doc(hidden)]
+    pub selection_margins: (Points, Points),
+    /// Every line of the code a selectable view shows, when it mounts only
+    /// those in view (`Element::__selection_document`): what a selection
+    /// and its copy cover. Hidden: only components set it.
+    #[doc(hidden)]
+    pub selection_document: Option<crate::selection::SelectionDocument>,
+    /// The line of its area's `selection_document` the text shows
+    /// ([`crate::selection::DocumentLine::id`]).
+    #[doc(hidden)]
+    pub document_line: Option<u32>,
     /// `ios={{ scrollEdgeElement }}`: the scroll view the view floats
     /// over and the edge of it the view sits at. Resolved by the core from
     /// the element the app names; `None` when it names none or that element
@@ -968,9 +989,10 @@ pub enum LayoutCurve {
     /// A spring's physics ([`LayoutTransition::spring`]): it times itself,
     /// lasting until it settles ([`Spring::settle_ms`]), and moves the same
     /// on every platform. The transition's `duration_ms` is not used. Its
-    /// `velocity` and `frame_rate` are not either: a layout moves from rest
-    /// at the screen's rate. JS names it with a `type: "spring"` phase's
-    /// `stiffness`, `damping` or `mass`.
+    /// `velocity` and `frame_rate` are not either: a layout moves from rest,
+    /// or at the speed of a spring it interrupts, at the screen's rate. JS
+    /// names it with a `type: "spring"` phase's `stiffness`, `damping` or
+    /// `mass`.
     ///
     /// [`Spring::settle_ms`]: crate::element::Spring::settle_ms
     Spring(crate::element::Spring),

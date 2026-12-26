@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Notifications, Text, untracked, View } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  Notifications,
+  signal,
+  Storage,
+  Text,
+  untracked,
+  View,
+} from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
   RowLine,
@@ -27,12 +37,14 @@ import {
   SettingsSection,
   SettingsProblem,
   SettingsButton,
+  SettingsSwitch,
 } from './SettingsPage';
 import { capabilityTitleKey } from './DesktopLeaseDialog';
 import { desktopLeaseHost, type ActiveDesktopLease } from './desktopLeaseHost';
 import { C, captionTextStyle, fontWeights } from './ui';
 import { SettingsSkeleton } from './Loading';
 import { tr, type MessageKey } from './locale';
+import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
   createNotificationPermissionRow,
   createPermissionSettings,
@@ -41,11 +53,18 @@ import {
   type Grant,
   type Subject,
 } from './permissionSettingsState';
+import {
+  AUTO_COPY_APP_PATH_STORAGE_KEY,
+  parseAutoCopyAppPathPreference,
+  permissionBundlePath,
+} from './systemPermissionsCore';
 
 function NotificationPermissionRow({
   owner,
+  onOpenSettings,
 }: {
   owner: ReturnType<typeof createPermissionSettings>;
+  onOpenSettings(): void;
 }) {
   const row = createNotificationPermissionRow(owner, Notifications);
   effect(() => {
@@ -97,7 +116,10 @@ function NotificationPermissionRow({
                   permission: tr('permissionSettings.notifications'),
                 })}
                 disabled={row.disabled()}
-                onPress={() => void row.openSettings()}
+                onPress={() => {
+                  if (!row.disabled()) onOpenSettings();
+                  void row.openSettings();
+                }}
               />
             </View>
           </If>
@@ -119,11 +141,103 @@ export function SystemPermissionSettings({
       }),
     );
   }
+  const copiedSubject = signal<Subject | null>(null);
+  const autoCopyAppPath = signal(false);
+  const autoCopyError = signal('');
+  let alive = true;
+  let copyGeneration = 0;
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let autoCopyDirty = false;
+  let autoCopySaving: Promise<void> = Promise.resolve();
+
+  const clearCopyReset = () => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+  };
+  cleanup(() => {
+    alive = false;
+    copyGeneration++;
+    clearCopyReset();
+  });
+
+  void Storage.getItem(AUTO_COPY_APP_PATH_STORAGE_KEY)
+    .then((raw) => {
+      if (!alive || autoCopyDirty) return;
+      autoCopyAppPath.set(parseAutoCopyAppPathPreference(raw));
+      autoCopyError.set('');
+    })
+    .catch((reason) => {
+      if (!alive || autoCopyDirty) return;
+      console.warn('Could not read auto-copy app path preference', reason);
+      autoCopyError.set(String(reason));
+    });
+
+  const setAutoCopyAppPath = (next: boolean) => {
+    autoCopyDirty = true;
+    autoCopyAppPath.set(next);
+    autoCopyError.set('');
+    autoCopySaving = autoCopySaving
+      .then(() => Storage.setItem(AUTO_COPY_APP_PATH_STORAGE_KEY, next ? 'true' : 'false'))
+      .catch((reason) => {
+        if (!alive) return;
+        console.warn('Could not persist auto-copy app path preference', reason);
+        autoCopyError.set(String(reason));
+      });
+  };
+
+  const copyBundlePath = async (subject: Subject, path: string | null) => {
+    if (!alive || !path) return;
+    const token = ++copyGeneration;
+    try {
+      await writeClipboardText(path);
+      if (!alive || token !== copyGeneration) return;
+      clearCopyReset();
+      copiedSubject.set(subject);
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        if (alive && token === copyGeneration) copiedSubject.set(null);
+      }, 1500);
+    } catch (reason) {
+      if (alive && token === copyGeneration) {
+        clearCopyReset();
+        copiedSubject.set(null);
+        reportClipboardError(reason);
+      }
+    }
+  };
+
   const desktop = () => {
     const d = owner.desktop();
     return d?.supported ? d : null;
   };
   const host = () => owner.host()?.status;
+  const desktopBundlePath = computed(() =>
+    permissionBundlePath('desktop', owner.desktop(), owner.host()),
+  );
+  const hostBundlePath = computed(() =>
+    permissionBundlePath('host', owner.desktop(), owner.host()),
+  );
+  const hasCopyablePath = computed(() => Boolean(desktopBundlePath() || hostBundlePath()));
+  const maybeAutoCopy = (subject: Subject) => {
+    if (!autoCopyAppPath()) return;
+    const path = subject === 'desktop' ? desktopBundlePath() : hostBundlePath();
+    if (path) void copyBundlePath(subject, path);
+  };
+  const autoCopySwitch = () => (
+    <SettingsSwitch
+      label={tr('permissionSettings.autoCopyPath')}
+      description={tr('permissionSettings.autoCopyPathDescription')}
+      detail={
+        <If when={autoCopyError()}>
+          <SettingsProblem message={autoCopyError()} />
+        </If>
+      }
+      checked={autoCopyAppPath()}
+      onPress={() => setAutoCopyAppPath(!autoCopyAppPath())}
+    />
+  );
   const row = (subject: Subject, grant: Exclude<Grant, 'notifications'>, purpose: MessageKey) => {
     const file = grant === 'files' || grant === 'disk';
     const desktopState = () =>
@@ -238,7 +352,10 @@ export function SystemPermissionSettings({
                     permission: tr(names[grant]),
                   })}
                   disabled={owner.busy()}
-                  onPress={() => void owner.act(subject, 'open', grant)}
+                  onPress={() => {
+                    if (!owner.busy()) maybeAutoCopy(subject);
+                    void owner.act(subject, 'open', grant);
+                  }}
                 />
               </If>
             </View>
@@ -247,6 +364,19 @@ export function SystemPermissionSettings({
       />
     );
   };
+  const copyPath = (subject: Subject, path: () => string | null, sectionTitle: MessageKey) => (
+    <SettingsButton
+      tone="quiet"
+      icon={copiedSubject() === subject ? 'check' : 'copy'}
+      label={copiedSubject() === subject ? tr('Copied') : tr('permissionSettings.copyPath')}
+      accessibilityLabel={
+        (copiedSubject() === subject ? tr('Copied') : tr('permissionSettings.copyPath')) +
+        ' · ' +
+        tr(sectionTitle)
+      }
+      onPress={() => void copyBundlePath(subject, path())}
+    />
+  );
   const finder = (subject: Subject) => (
     <SettingsButton
       tone="quiet"
@@ -272,14 +402,26 @@ export function SystemPermissionSettings({
           titleTag={desktop()?.application}
           title={tr('Desktop features')}
           description={
-            <If when={desktop()?.bundlePath}>
-              <SettingsLede>{desktop()!.bundlePath!}</SettingsLede>
+            <If when={desktopBundlePath()}>
+              <SettingsLede>{desktopBundlePath()!}</SettingsLede>
             </If>
           }
-          trailing={showDesktopFinder() ? finder('desktop') : undefined}
+          trailing={
+            desktopBundlePath() || showDesktopFinder() ? (
+              <>
+                <If when={desktopBundlePath()}>
+                  {copyPath('desktop', desktopBundlePath, 'Desktop features')}
+                </If>
+                <If when={showDesktopFinder()}>{finder('desktop')}</If>
+              </>
+            ) : undefined
+          }
         >
           <If when={desktopAvailable}>
-            <NotificationPermissionRow owner={owner} />
+            <NotificationPermissionRow
+              owner={owner}
+              onOpenSettings={() => maybeAutoCopy('desktop')}
+            />
           </If>
           <If when={owner.desktopError()}>
             <View style={{ paddingVertical: 8 }}>
@@ -301,6 +443,7 @@ export function SystemPermissionSettings({
             <If when={showInputMonitoring()}>
               {row('desktop', 'input_monitoring', 'permissionSettings.inputMonitoringPurpose')}
             </If>
+            <If when={hasCopyablePath()}>{autoCopySwitch()}</If>
           </If>
         </SettingsSection>
       </If>
@@ -317,7 +460,16 @@ export function SystemPermissionSettings({
             </If>
           </>
         }
-        trailing={showHostFinder() ? finder('host') : undefined}
+        trailing={
+          hostBundlePath() || showHostFinder() ? (
+            <>
+              <If when={hostBundlePath()}>
+                {copyPath('host', hostBundlePath, 'Agent computer control')}
+              </If>
+              <If when={showHostFinder()}>{finder('host')}</If>
+            </>
+          ) : undefined
+        }
       >
         <If when={owner.hostError()}>
           <SettingsProblem message={owner.hostError()} retry={owner.refresh} />
@@ -331,6 +483,7 @@ export function SystemPermissionSettings({
         <If when={host()?.supported}>
           {row('host', 'accessibility', 'permissionSetup.accessibilityPurpose')}
           {row('host', 'screen_recording', 'permissionSetup.screenPurpose')}
+          <If when={!desktop() && hostBundlePath()}>{autoCopySwitch()}</If>
         </If>
       </SettingsSection>
       <If when={desktop()}>

@@ -80,14 +80,14 @@ final class BackdropWatch {
         if (Ripple.anyAnimating()) return true;
         view.getLocationInWindow(at);
         return recorded.left != at[0] - margin || recorded.top != at[1] - margin || recorded.width() != width
-                || recorded.height() != height || !recordedMatrix.equals(view.getMatrix());
+                || recorded.height() != height || !recordedMatrix.equals(Skew.matrix(view));
     }
 
     /** A picture of `width` × `height` px (`margin` px beyond each side) was taken now. */
     void taken(int width, int height, int margin) {
         view.getLocationInWindow(at);
         recorded.set(at[0] - margin, at[1] - margin, at[0] - margin + width, at[1] - margin + height);
-        recordedMatrix.set(view.getMatrix());
+        recordedMatrix.set(Skew.matrix(view));
         live = liveBehind(view);
         stale = false;
     }
@@ -166,7 +166,7 @@ final class BackdropWatch {
     private static boolean movesOnly(View view) {
         float[] m = null;
         for (android.view.ViewParent p = view.getParent(); ; p = p.getParent()) {
-            Matrix matrix = view.getMatrix();
+            Matrix matrix = Skew.matrix(view);
             if (!matrix.isIdentity()) {
                 if (m == null) m = new float[9];
                 matrix.getValues(m);

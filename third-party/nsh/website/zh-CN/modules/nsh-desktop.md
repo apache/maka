@@ -199,7 +199,7 @@ let Some(doc) = open_window(
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y? }`）设置隐藏标题栏中 macOS 红绿灯的位置（省略 `y` 时继续在 `height` 中垂直居中）；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
-| 尺寸 | `minSize`、`maxSize` | 用户能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
+| 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
 | | `sizeToContent` | `true`、`"width"` 或 `"height"`：窗口跟随内容布局后的尺寸，原生完成，不经过 JS。 |
 | 行为 | `resizable`、`movable`、`minimizable`、`maximizable`、`closable` | 用户能对它做什么。应用的请求不受它们限制。 |
@@ -214,6 +214,7 @@ let Some(doc) = open_window(
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
 | | `backdrop` | 内容背后的系统材质：`"none"`、`"window"`、`"sidebar"`、`"popover"` 或 `"hud"`。各平台映射到自己的材质（macOS 的视觉效果材质，Windows 11 22H2 的 Mica 和 Acrylic）；更早的 Windows 和 Linux 上，窗口保留自身的背景。 |
 | | `shadow` | 窗口周围的系统阴影。 |
+| | `capture` | 它出现在屏幕截图和录屏中（`true`，默认）。`false` 让它和其中 [`nsh/base`](./nsh-base.md) 的浮层（弹出框、菜单、工具提示）都不出现在截图、录屏和屏幕共享里，适合 HUD 或显示隐私内容的窗口：macOS 上是 `NSWindowSharingNone`，Windows 10 2004 及更高版本上是 `WDA_EXCLUDEFROMCAPTURE`。系统自己的菜单（本模块的 `Menu`）和对话框不沿用这项设置，仍可能出现在截图中。其他平台和更早的 Windows 上，窗口仍会出现在截图中。在 macOS 27.2 上，窗口改回 `true` 之后再设为 `false` 可能不生效：必须保持私密的窗口，应在打开时就设置 `capture: false`。 |
 | 任务栏 | `progress` | `{ value?, state? }` 或 `null`：任务栏按钮或 Dock 图标上的进度；`value` 从 0 到 1，`state` 为 `"normal"`、`"indeterminate"`、`"paused"` 或 `"error"`。 |
 
 做截图选区时，可以设置 `level: "screenSaver"`，并在 [`capabilities.windows.levels`](../docs/sandbox-and-capabilities.md#windows) 中列出 `"screenSaver"`。
@@ -256,7 +257,7 @@ macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果�
 |---|---|
 | macOS（AppKit 与 GPUI 应用） | 视图以外的点击、滚轮和悬停交给下面的窗口或桌面。布局变化立即生效，指针移动随到随跟；一次按下在松开按键之前一直交给它开始时所在的窗口。 |
 | Windows（Win32 与 GPUI 应用） | 与 macOS 相同：视图以外的点击、滚轮和悬停交给下面的窗口或桌面，布局变化立即生效，一次按下在松开按键之前一直交给它开始时所在的窗口。窗口显示期间大约每帧跟随一次指针。 |
-| Linux（GTK 与 GPUI 应用，Wayland 与 X11） | 窗口只在它的视图范围内接收点击，每次布局变化后更新；其余位置交给下面的窗口。旋转或倾斜的视图、圆角的 `clipPath` 按包住它们的矩形计算。 |
+| Linux（GTK 与 GPUI 应用，Wayland 与 X11） | 窗口只在它的视图范围内接收点击，每次布局变化后更新；其余位置交给下面的窗口。旋转或倾斜的视图、圆角或 `polygon()` 的 `clipPath` 按包住它们的矩形计算。 |
 | iOS、Android、Web、终端 | 没有窗口，不生效。 |
 
 ### currentWindow
@@ -443,7 +444,7 @@ const Application: {
 | `on("openText", listener)` | `next_open_text()` | 其他应用把文本分享给了它（[分享的文本](#分享的文本)）。 |
 | `on("quit", listener)` | `on_app_quit(f)` | 应用正在退出：运行它的清理（[退出](#退出)）。 |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | 用户要求退出；监听期间由应用决定何时退出（[退出](#退出)）。 |
-| `on("reopen", listener)` | `on_reopen(f)` | 系统要求应用显示自己：macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动。应用自己打开或聚焦想要的窗口；不会隐式显示任何窗口。 |
+| `on("reopen", listener)` | `on_reopen(f)` | 系统要求应用显示自己：macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux 上点击通知。应用自己打开或聚焦想要的窗口；不会隐式显示任何窗口。 |
 | `on("lastWindowClosed", listener)` | `on_last_window_closed(f)` | 应用最后一个窗口关闭，在它自己的关闭流程之后。Rust listener 同步运行、在模式生效之前；JS listener 异步投递、在决定之后运行。要在没有窗口时继续运行的应用，在启动时设置 `quitMode: "explicit"`。 |
 | `setQuitMode(quitMode)` | `set_quit_mode(QuitMode)` | 最后一个窗口关闭时何时退出：`"platform"`（macOS 留下；Windows 和 Linux 退出）、`"lastWindowClosed"`（所有平台都退出）、`"explicit"`（由应用决定）（[退出](#退出)）。 |
 
@@ -473,7 +474,7 @@ async function changeLanguage(language: string) {
 `application.quitMode` 保存启动时的同一个模式。`Application.on("lastWindowClosed")` 在最后一个窗口
 关闭后收到通知。Rust listener 在退出模式生效前同步运行；JS listener 在后续提交中、决定之后运行。
 
-macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动，会交给 `Application.on("reopen")`（Rust：
+macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux 上点击通知，会交给 `Application.on("reopen")`（Rust：
 `on_reopen`）：应用自己打开或聚焦想要的窗口。NSH 不会自己显示窗口。
 
 没有监听 `quitRequest` 时，应用菜单的 `{ role: "quit" }`
@@ -589,7 +590,7 @@ Application.on("openFiles", ({ paths }) => {
 | --- | --- |
 | `name` | 系统对这种文件的称呼（`"Video"`），必填。 |
 | `extensions` | 扩展名，不带点（`["mp4", "mov"]`）。 |
-| `mimeTypes` | MIME 类型（`["video/mp4"]`）：Linux 按它们列出应用，Android 按它们把应用列入分享面板（可用 `image/*` 这样的通配）。 |
+| `mimeTypes` | MIME 类型（`["video/mp4"]`）：Linux 按它们列出应用，Android 按它们把应用列入分享面板和“打开方式”（可用 `image/*` 这样的通配）。 |
 | `contentTypes` | 统一类型标识符（`["public.movie"]`）：iOS 按它们列出应用。 |
 | `role` | `"viewer"`（默认）或 `"editor"`。 |
 
@@ -603,10 +604,10 @@ Application.on("openFiles", ({ paths }) => {
 | iOS、Mac Catalyst | `Info.plist` 中的 `CFBundleDocumentTypes`（按 `contentTypes`）；系统把文件的副本交给应用 |
 | Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.fileTypeAssociation`）。带文件的第二次启动把文件交给正在运行的应用 |
 | Linux | 桌面条目的 `MimeType`，`Exec … %U`；应用只运行一份，第二次启动把文件交给正在运行的应用 |
-| Android | 分享面板：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享来的流复制到应用缓存，再把副本的路径交给应用 |
+| Android | 分享面板和“打开方式”（文件管理器、邮件附件、下载内容）：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter，以及一个 `content:` URI 的 `VIEW` filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享或打开的流复制到应用缓存，再把副本的路径交给应用 |
 | Web | 不声明；它的包不包含 `fileTypes` |
 
-Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
+Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它或用它打开的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
 每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会交给现有的 Activity（`singleTask`）。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
@@ -1256,6 +1257,7 @@ interface TrayModule {
 | `title` | 图标旁边的文字，由若干段文字 `{ text, color? }` 组成，每段可以有自己的颜色（CSS 颜色；不设时用菜单栏的文字颜色）：应用想让用户一直看得到的东西，比如价格。macOS 的菜单栏用菜单栏字体显示。Linux 上支持 AppIndicator 标签的面板（GNOME 的 AppIndicator 扩展、Unity、MATE、Budgie）在图标右边显示它的文字，颜色跟随面板；Plasma、Waybar 和 Windows 的通知区只显示图标。 |
 | `titlePlacement` | 文字显示在图标的哪一边：`"right"`（默认）或 `"left"`。仅 macOS 支持；Linux 的面板总是把文字放在图标右边。 |
 | `menu` | 图标的菜单，菜单项与 `Menu` 的相同。右键打开；没有 `onClick` 时左键也打开。 |
+| `onMenuOpen` | 菜单打开前调用。在回调内同步调用 `Tray.set` 可更新本次显示的菜单。要在下次打开时继续更新，记得再次传入回调。系统不会等待 Promise。Linux 面板需支持 `AboutToShow`。 |
 | `onClick` | 左键点击图标时调用（在 Windows 上，图标获得焦点时按 Enter 或空格也会调用），参数是 `{ bounds }`：图标在哪里（见[下文](#在图标旁打开窗口)）。 |
 
 再次调用 `set` 即可修改；放在 `effect` 里时会跟随它读取的 signal 更新。

@@ -51,11 +51,14 @@ const PRESENTATION_VERSION: u32 = 3;
 const AGY_ACP_VERSION: u32 = 5;
 const CONTEXT_VERSION: u32 = 6;
 const SESSION_TITLE_VERSION: u32 = 7;
+const LIVE_TURN_USAGE_VERSION: u32 = 8;
 pub(crate) use attachments::{
     MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
     remove_materialized_dir,
 };
-pub(crate) use candidates::acp_candidates;
+pub(crate) use candidates::{
+    AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
+};
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 
@@ -116,7 +119,11 @@ impl NativeBinding {
     pub(super) fn supported(&self) -> bool {
         matches!(
             self.adapter_version,
-            2 | PRESENTATION_VERSION | AGY_ACP_VERSION | CONTEXT_VERSION | SESSION_TITLE_VERSION
+            2 | PRESENTATION_VERSION
+                | AGY_ACP_VERSION
+                | CONTEXT_VERSION
+                | SESSION_TITLE_VERSION
+                | LIVE_TURN_USAGE_VERSION
         )
     }
 }

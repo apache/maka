@@ -5,8 +5,7 @@
 //! startup (`CFStringTokenizer`, `BreakIterator`); elsewhere, and before one
 //! is installed, each caller keeps its own rule.
 
-use std::ops::Range;
-use std::sync::OnceLock;
+use std::{ops::Range, sync::OnceLock};
 
 /// A platform's segmenter: the byte range of the word that holds the
 /// character at byte offset `at` of `text` (on a character boundary), if

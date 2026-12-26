@@ -19,11 +19,17 @@
 
 use super::*;
 use futures_util::stream::{self, StreamExt};
-use maka_agent_api::external::ExternalAcpCandidate;
+use maka_agent_api::{executor::CustomAcpAgent, external::ExternalAcpCandidate};
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+use tokio::sync::{Mutex, watch};
 
 const PROBE_CONCURRENCY: usize = 4;
 
@@ -31,92 +37,396 @@ struct KnownAgent {
     name: &'static str,
     binary: &'static str,
     args: &'static [&'static str],
+    confirm_origin: Option<fn(&Path) -> bool>,
+}
+
+const fn known(
+    name: &'static str,
+    binary: &'static str,
+    args: &'static [&'static str],
+) -> KnownAgent {
+    KnownAgent {
+        name,
+        binary,
+        args,
+        confirm_origin: None,
+    }
+}
+
+/// Cursor installs a generic `agent` alias alongside `cursor-agent`; require a
+/// Cursor-owned ancestor directory before probing so unrelated `agent` binaries
+/// are never executed.
+fn is_cursor_origin(canonical: &Path) -> bool {
+    canonical.ancestors().skip(1).any(|ancestor| {
+        ancestor
+            .file_name()
+            .map(|name| {
+                let name = name.to_string_lossy().to_lowercase();
+                name == "cursor"
+                    || name == "@cursor"
+                    || name.starts_with("cursor.")
+                    || name.starts_with("cursor-")
+            })
+            .unwrap_or(false)
+    })
 }
 
 #[rustfmt::skip]
 const KNOWN_AGENTS: &[KnownAgent] = &[
-    KnownAgent { name: "Gemini CLI", binary: "gemini", args: &["--acp"] },
-    KnownAgent { name: "Claude Agent", binary: "claude-agent-acp", args: &[] },
-    KnownAgent { name: "Codex ACP", binary: "codex-acp", args: &[] },
-    KnownAgent { name: "GitHub Copilot", binary: "copilot", args: &["--acp"] },
-    KnownAgent { name: "OpenCode", binary: "opencode", args: &["acp"] },
-    KnownAgent { name: "Qwen Code", binary: "qwen", args: &["--acp"] },
-    KnownAgent { name: "Kimi", binary: "kimi", args: &["acp"] },
-    KnownAgent { name: "Cursor", binary: "cursor-agent", args: &["acp"] },
-    KnownAgent { name: "Auggie CLI", binary: "auggie", args: &["--acp"] },
-    KnownAgent { name: "Factory Droid", binary: "droid", args: &["exec", "--output-format", "acp-daemon"] },
-    KnownAgent { name: "Mistral Vibe", binary: "vibe-acp", args: &[] },
-    KnownAgent { name: "goose", binary: "goose", args: &["acp"] },
-    KnownAgent { name: "Cline", binary: "cline", args: &["--acp"] },
-    KnownAgent { name: "Kilo", binary: "kilo", args: &["acp"] },
-    KnownAgent { name: "Amp", binary: "amp-acp", args: &[] },
-    KnownAgent { name: "Autohand Code", binary: "autohand", args: &["--acp"] },
-    KnownAgent { name: "Qoder CLI", binary: "qodercli", args: &["--acp"] },
-    KnownAgent { name: "Codebuddy Code", binary: "codebuddy", args: &["--acp"] },
-    KnownAgent { name: "Kiro CLI", binary: "kiro-cli", args: &["acp"] },
-    KnownAgent { name: "DeepAgents", binary: "deepagents-acp", args: &[] },
-    KnownAgent { name: "pi ACP", binary: "pi-acp", args: &[] },
-    KnownAgent { name: "GLM Agent", binary: "glm-acp-agent", args: &[] },
-    KnownAgent { name: "MiniMax Code", binary: "code-acp", args: &["acp"] },
+    known("Gemini CLI", "gemini", &["--acp"]),
+    known("Claude Agent", "claude-agent-acp", &[]),
+    known("Claude Code ACP", "claude-code-acp", &[]),
+    known("Codex ACP", "codex-acp", &[]),
+    known("Antigravity", "agy", &["acp"]),
+    known("DeepSeek Harness", "dsh", &["--profile", "acp"]),
+    known("GitHub Copilot", "copilot", &["--acp"]),
+    known("OpenCode", "opencode", &["acp"]),
+    known("Qwen Code", "qwen", &["--acp"]),
+    known("Kimi", "kimi", &["acp"]),
+    known("Cursor", "cursor-agent", &["acp"]),
+    KnownAgent {
+        name: "Cursor",
+        binary: "agent",
+        args: &["acp"],
+        confirm_origin: Some(is_cursor_origin),
+    },
+    known("Auggie CLI", "auggie", &["--acp"]),
+    known("Factory Droid", "droid", &["exec", "--output-format", "acp-daemon"]),
+    known("Mistral Vibe", "vibe-acp", &[]),
+    known("goose", "goose", &["acp"]),
+    known("Cline", "cline", &["--acp"]),
+    known("Kilo", "kilo", &["acp"]),
+    known("Amp", "amp-acp", &[]),
+    known("Autohand Code", "autohand", &["--acp"]),
+    known("Qoder CLI", "qodercli", &["--acp"]),
+    known("Qoder", "qoder", &["--acp"]),
+    known("Qoder (CN)", "qodercn", &["--acp"]),
+    known("Codebuddy Code", "codebuddy", &["--acp"]),
+    known("Kiro CLI", "kiro-cli", &["acp"]),
+    known("DeepAgents", "deepagents-acp", &[]),
+    known("pi ACP", "pi-acp", &[]),
+    known("GLM Agent", "glm-acp-agent", &[]),
+    known("MiniMax Code", "code-acp", &["acp"]),
 ];
 
 struct Detected {
     name: String,
-    command: NativeCommand,
+    executable: String,
+    args: Vec<String>,
+    canonical_target: PathBuf,
+    logical_args: Vec<String>,
+}
+
+impl Detected {
+    fn candidate(&self) -> ExternalAcpCandidate {
+        ExternalAcpCandidate {
+            name: self.name.clone(),
+            executable: self.executable.clone(),
+            args: self.args.clone(),
+            configured: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AcpProbeOutcome {
+    pub(crate) candidates: Vec<ExternalAcpCandidate>,
+    pub(crate) cleanup_unconfirmed: bool,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) type AcpProbeSlot = Arc<Mutex<Option<Arc<AcpProbe>>>>;
+
+pub(crate) struct AcpProbe {
+    generation: u64,
+    cancellation: CancellationToken,
+    waiters: AtomicUsize,
+    result: watch::Receiver<Option<AcpProbeOutcome>>,
+}
+
+impl AcpProbe {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+}
+
+async fn wait_probe_result(
+    result: &mut watch::Receiver<Option<AcpProbeOutcome>>,
+) -> AcpProbeOutcome {
+    loop {
+        if let Some(outcome) = result.borrow_and_update().clone() {
+            return outcome;
+        }
+        if result.changed().await.is_err() {
+            return AcpProbeOutcome {
+                error: Some("ACP candidate verification stopped".into()),
+                ..Default::default()
+            };
+        }
+    }
+}
+
+pub(crate) struct AcpProbeWaiter {
+    probe: Arc<AcpProbe>,
+    waiting: bool,
+}
+
+impl AcpProbeWaiter {
+    fn new(probe: Arc<AcpProbe>) -> Self {
+        Self {
+            probe,
+            waiting: true,
+        }
+    }
+
+    pub(crate) fn try_join(probe: Arc<AcpProbe>) -> Option<Self> {
+        if probe.is_cancelled() {
+            return None;
+        }
+        probe
+            .waiters
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count > 0).then_some(count + 1)
+            })
+            .ok()
+            .map(|_| Self::new(probe))
+    }
+
+    fn release(&mut self) -> bool {
+        if !self.waiting {
+            return false;
+        }
+        self.waiting = false;
+        if self.probe.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.probe.cancellation.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn wait(
+        mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<AcpProbeOutcome, String> {
+        let mut result = self.probe.result.clone();
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                if self.release() {
+                    // The last waiter owns the shared run's cleanup: wait for
+                    // its outcome so an unconfirmed cleanup still reaches the
+                    // host's resource ticket instead of being detached.
+                    let outcome = wait_probe_result(&mut result).await;
+                    if outcome.cleanup_unconfirmed {
+                        return Ok(outcome);
+                    }
+                }
+                Err(Error::Cancelled.to_string())
+            }
+            outcome = wait_probe_result(&mut result) => Ok(outcome),
+        }
+    }
+}
+
+impl Drop for AcpProbeWaiter {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The task clears its own slot on completion so a dropped waiter cannot
+/// leave a stale flight behind.
+pub(crate) fn start_acp_probe(
+    slot: &AcpProbeSlot,
+    generation: u64,
+    cwd: String,
+    cancellation: CancellationToken,
+) -> (Arc<AcpProbe>, AcpProbeWaiter) {
+    let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+    let probe = Arc::new(AcpProbe {
+        generation,
+        cancellation: cancellation.clone(),
+        waiters: AtomicUsize::new(1),
+        result,
+    });
+    let waiter = AcpProbeWaiter::new(probe.clone());
+    let slot = slot.clone();
+    tokio::spawn(async move {
+        let outcome = verified_candidates(cwd, cancellation).await;
+        {
+            let mut current = slot.lock().await;
+            if current
+                .as_ref()
+                .is_some_and(|active| active.generation == generation)
+            {
+                *current = None;
+            }
+        }
+        let _ = sender.send(Some(outcome));
+    });
+    (probe, waiter)
 }
 
 pub(crate) async fn acp_candidates(
     cwd: String,
     cancellation: CancellationToken,
 ) -> Result<Vec<ExternalAcpCandidate>, Error> {
-    discover_in(KNOWN_AGENTS, cwd, &search_path(), cancellation).await
+    let search = search_paths().await.0;
+    discover_in(KNOWN_AGENTS, &cwd, &search, &cancellation).await
 }
 
-async fn discover_in(
-    catalog: &[KnownAgent],
+pub(crate) async fn verified_candidates(
     cwd: String,
-    search_path: &OsStr,
     cancellation: CancellationToken,
-) -> Result<Vec<ExternalAcpCandidate>, Error> {
+) -> AcpProbeOutcome {
+    let (search_path, runtime_path) = search_paths().await;
+    verify_in(
+        KNOWN_AGENTS,
+        &cwd,
+        &search_path,
+        &runtime_path,
+        cancellation,
+    )
+    .await
+}
+
+pub(crate) fn mark_configured<'a>(
+    candidates: &mut [ExternalAcpCandidate],
+    configured: impl IntoIterator<Item = &'a CustomAcpAgent>,
+) {
+    let configured: Vec<&CustomAcpAgent> = configured.into_iter().collect();
+    for candidate in candidates {
+        candidate.configured = configured
+            .iter()
+            .any(|agent| same_configured_executable(&candidate.executable, &agent.executable));
+    }
+}
+
+fn same_configured_executable(candidate: &str, configured: &str) -> bool {
+    let normalize = |value: &str| {
+        let value = value.trim().replace('\\', "/");
+        if cfg!(windows) {
+            value.to_ascii_lowercase()
+        } else {
+            value
+        }
+    };
+    let candidate = normalize(candidate);
+    let configured = normalize(configured);
+    if candidate == configured {
+        return true;
+    }
+    if configured.contains('/') {
+        return false;
+    }
+    let Some(name) = Path::new(&candidate).file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if name == configured {
+        return true;
+    }
+    cfg!(windows)
+        && Path::new(name)
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|stem| stem == configured)
+}
+
+async fn detect_all(
+    catalog: &[KnownAgent],
+    cwd: &str,
+    search_path: &OsStr,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Detected>, Error> {
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
     let mut detected = Vec::new();
+    let mut seen: HashSet<(PathBuf, Vec<String>)> = HashSet::new();
     for agent in catalog {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if let Some(entry) = detect(agent, &cwd, search_path).await {
+        if let Some(entry) = detect(agent, cwd, search_path).await
+            && seen.insert((entry.canonical_target.clone(), entry.logical_args.clone()))
+        {
             detected.push(entry);
         }
     }
-    let mut results = stream::iter(detected.into_iter().enumerate())
+    Ok(detected)
+}
+
+async fn discover_in(
+    catalog: &[KnownAgent],
+    cwd: &str,
+    search_path: &OsStr,
+    cancellation: &CancellationToken,
+) -> Result<Vec<ExternalAcpCandidate>, Error> {
+    Ok(detect_all(catalog, cwd, search_path, cancellation)
+        .await?
+        .iter()
+        .map(Detected::candidate)
+        .collect())
+}
+
+async fn verify_in(
+    catalog: &[KnownAgent],
+    cwd: &str,
+    search_path: &OsStr,
+    runtime_path: &OsStr,
+    cancellation: CancellationToken,
+) -> AcpProbeOutcome {
+    let detected = match detect_all(catalog, cwd, search_path, &cancellation).await {
+        Ok(detected) => detected,
+        Err(error) => {
+            return AcpProbeOutcome {
+                error: Some(error.to_string()),
+                ..Default::default()
+            };
+        }
+    };
+    let results = stream::iter(detected.into_iter().enumerate())
         .map(|(index, entry)| {
             let cancellation = cancellation.clone();
-            let cwd = cwd.clone();
+            let runtime_path = runtime_path.to_owned();
+            let cwd = cwd.to_owned();
             async move {
-                let verified = custom_acp::probe(&entry.command, &cwd, cancellation).await;
+                let config = probe_config(&entry, &runtime_path);
+                let verified = custom_acp::probe(&config, &cwd, cancellation).await;
                 (index, entry, verified)
             }
         })
         .buffer_unordered(PROBE_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-    if cancellation.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
+    collect_probe_results(results)
+}
+
+fn collect_probe_results(results: Vec<(usize, Detected, Result<bool, Error>)>) -> AcpProbeOutcome {
+    let mut results = results;
     results.sort_by_key(|(index, _, _)| *index);
-    let mut candidates = Vec::new();
+    let mut outcome = AcpProbeOutcome::default();
+    let mut cancelled = false;
     for (_, entry, verified) in results {
-        if verified? {
-            candidates.push(ExternalAcpCandidate {
-                name: entry.name,
-                executable: entry.command.executable,
-                args: entry.command.args,
-            });
+        match verified {
+            Ok(true) => outcome.candidates.push(entry.candidate()),
+            Ok(false) => {}
+            Err(Error::CleanupUnconfirmed) => {
+                tracing::warn!(agent = %entry.name, "ACP candidate probe cleanup is unconfirmed");
+                outcome.cleanup_unconfirmed = true;
+            }
+            Err(Error::Cancelled) => cancelled = true,
+            Err(error) => {
+                if outcome.error.is_none() {
+                    outcome.error = Some(error.to_string());
+                }
+            }
         }
     }
-    Ok(candidates)
+    if outcome.error.is_none() && cancelled {
+        outcome.error = Some(Error::Cancelled.to_string());
+    }
+    outcome
 }
 
 async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<Detected> {
@@ -128,28 +438,62 @@ async fn detect(agent: &KnownAgent, cwd: &str, search_path: &OsStr) -> Option<De
             search_path.to_string_lossy().into_owned(),
         )]),
     };
-    let runtime::Resolution::Native(resolved) = runtime::resolve(&config, cwd).await else {
+    let located = runtime::locate(&config, cwd).await?;
+    let canonical_target = tokio::fs::canonicalize(&located.identity)
+        .await
+        .unwrap_or(located.identity);
+    if let Some(confirm) = agent.confirm_origin
+        && !confirm(&canonical_target)
+    {
         return None;
-    };
+    }
+    let args = config.args.clone();
     Some(Detected {
         name: agent.name.to_owned(),
-        command: NativeCommand {
-            executable: resolved.executable.to_string_lossy().into_owned(),
-            args: resolved.args(),
-            env: config.env,
-        },
+        executable: located.launcher.to_string_lossy().into_owned(),
+        args: args.clone(),
+        canonical_target,
+        logical_args: args,
     })
 }
 
-fn search_path() -> OsString {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
+fn probe_config(entry: &Detected, runtime_path: &OsStr) -> NativeCommand {
+    NativeCommand {
+        executable: entry.executable.clone(),
+        args: entry.args.clone(),
+        env: BTreeMap::from([(
+            "PATH".to_owned(),
+            runtime_path.to_string_lossy().into_owned(),
+        )]),
+    }
+}
+
+async fn search_paths() -> (OsString, OsString) {
+    let runtime = runtime_search_path(std::env::var_os("PATH"));
+    let mut discovery = runtime.clone();
     for dir in common_bin_dirs() {
-        if dir.is_dir() && !dirs.contains(&dir) {
-            dirs.push(dir);
+        if dir.as_os_str().is_empty() || !dir.is_absolute() || discovery.contains(&dir) {
+            continue;
+        }
+        if tokio::fs::metadata(&dir)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            discovery.push(dir);
         }
     }
+    (join_paths(discovery), join_paths(runtime))
+}
+
+fn runtime_search_path(path: Option<OsString>) -> Vec<PathBuf> {
+    path.map(|path| std::env::split_paths(&path).collect::<Vec<PathBuf>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .collect()
+}
+
+fn join_paths(dirs: Vec<PathBuf>) -> OsString {
     std::env::join_paths(dirs).unwrap_or_default()
 }
 
@@ -157,14 +501,22 @@ fn common_bin_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
+    common_bin_dirs_for(home.as_deref())
+}
+
+fn common_bin_dirs_for(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = &home {
+    if let Some(home) = home {
         for relative in [
             ".local/bin",
             ".npm-global/bin",
             ".cargo/bin",
             ".bun/bin",
             ".volta/bin",
+            ".kimi-code/bin",
+            ".codebuddy/bin",
+            ".gemini/antigravity/bin",
+            "bin",
         ] {
             dirs.push(home.join(relative));
         }
@@ -199,7 +551,7 @@ fn common_bin_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
-        if let Some(home) = &home {
+        if let Some(home) = home {
             dirs.push(home.join("Library/pnpm"));
         }
     }
@@ -207,7 +559,7 @@ fn common_bin_dirs() -> Vec<PathBuf> {
     {
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
-        if let Some(home) = &home {
+        if let Some(home) = home {
             dirs.push(home.join(".local/share/pnpm"));
         }
     }
@@ -228,7 +580,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn write_executable(path: &std::path::Path, contents: &str) {
+    fn write_executable(path: &Path, contents: &str) {
         std::fs::write(path, contents).expect("write executable");
         #[cfg(unix)]
         {
@@ -237,6 +589,215 @@ mod tests {
             permissions.set_mode(0o755);
             std::fs::set_permissions(path, permissions).expect("chmod");
         }
+    }
+
+    fn detected(name: &str) -> Detected {
+        Detected {
+            name: name.to_owned(),
+            executable: format!("/bin/{name}"),
+            args: Vec::new(),
+            canonical_target: PathBuf::from(format!("/bin/{name}")),
+            logical_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn catalog_includes_claude_code_acp() {
+        assert!(
+            KNOWN_AGENTS
+                .iter()
+                .any(|agent| agent.binary == "claude-code-acp")
+        );
+    }
+
+    #[test]
+    fn runtime_search_path_drops_relative_and_empty_entries() {
+        let dir = TempDir::new().expect("temp dir");
+        let absolute = dir.path().to_path_buf();
+        let path =
+            std::env::join_paths([PathBuf::from("relative"), absolute.clone(), PathBuf::new()])
+                .expect("join path");
+        assert_eq!(runtime_search_path(Some(path)), vec![absolute]);
+        assert!(runtime_search_path(None).is_empty());
+    }
+
+    #[test]
+    fn cleanup_unconfirmed_is_reported_alongside_healthy_candidates() {
+        let results = vec![
+            (1, detected("broken"), Err(Error::CleanupUnconfirmed)),
+            (0, detected("healthy"), Ok(true)),
+            (2, detected("plain"), Ok(false)),
+        ];
+        let outcome = collect_probe_results(results);
+        assert_eq!(outcome.candidates, vec![detected("healthy").candidate()]);
+        assert!(outcome.cleanup_unconfirmed);
+        assert!(outcome.error.is_none());
+    }
+
+    #[test]
+    fn cleanup_unconfirmed_is_not_lost_to_another_error_or_cancellation() {
+        let results = vec![
+            (0, detected("healthy"), Ok(true)),
+            (1, detected("broken"), Err(Error::CleanupUnconfirmed)),
+            (2, detected("failed"), Err(Error::Provider("boom".into()))),
+            (3, detected("cancelled"), Err(Error::Cancelled)),
+        ];
+        let outcome = collect_probe_results(results);
+        assert_eq!(outcome.candidates, vec![detected("healthy").candidate()]);
+        assert!(outcome.cleanup_unconfirmed);
+        assert!(outcome.error.is_some());
+    }
+
+    #[test]
+    fn cancellation_without_cleanup_failure_fails_discovery() {
+        let results = vec![
+            (0, detected("healthy"), Ok(true)),
+            (1, detected("cancelled"), Err(Error::Cancelled)),
+        ];
+        let outcome = collect_probe_results(results);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("execution cancelled by caller")
+        );
+    }
+
+    #[test]
+    fn probe_config_sets_the_filtered_runtime_path_even_when_empty() {
+        let entry = detected("probe");
+        let config = probe_config(&entry, OsStr::new(""));
+        assert_eq!(config.env.get("PATH").map(String::as_str), Some(""));
+    }
+
+    #[tokio::test]
+    async fn shared_probe_cancels_only_when_its_last_waiter_leaves() {
+        let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+        let probe = Arc::new(AcpProbe {
+            generation: 1,
+            cancellation: CancellationToken::new(),
+            waiters: AtomicUsize::new(1),
+            result,
+        });
+        let first_cancel = CancellationToken::new();
+        let second_cancel = CancellationToken::new();
+        let first = {
+            let waiter = AcpProbeWaiter::new(probe.clone());
+            let cancellation = first_cancel.clone();
+            tokio::spawn(async move { waiter.wait(&cancellation).await })
+        };
+        let second = {
+            let waiter = AcpProbeWaiter::try_join(probe.clone()).expect("second waiter");
+            let cancellation = second_cancel.clone();
+            tokio::spawn(async move { waiter.wait(&cancellation).await })
+        };
+        while probe.waiters.load(Ordering::Acquire) < 2 {
+            tokio::task::yield_now().await;
+        }
+        first_cancel.cancel();
+        assert!(first.await.expect("joined").is_err());
+        assert!(!probe.cancellation.is_cancelled());
+        second_cancel.cancel();
+        while !probe.cancellation.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+        sender
+            .send(Some(AcpProbeOutcome::default()))
+            .expect("send outcome");
+        assert!(second.await.expect("joined").is_err());
+    }
+
+    #[tokio::test]
+    async fn last_waiter_cancellation_keeps_unconfirmed_cleanup_signal() {
+        let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+        let probe = Arc::new(AcpProbe {
+            generation: 1,
+            cancellation: CancellationToken::new(),
+            waiters: AtomicUsize::new(1),
+            result,
+        });
+        let cancel = CancellationToken::new();
+        let handle = {
+            let waiter = AcpProbeWaiter::new(probe.clone());
+            let cancellation = cancel.clone();
+            tokio::spawn(async move { waiter.wait(&cancellation).await })
+        };
+        cancel.cancel();
+        while !probe.cancellation.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+        sender
+            .send(Some(AcpProbeOutcome {
+                cleanup_unconfirmed: true,
+                ..Default::default()
+            }))
+            .expect("send outcome");
+        let outcome = handle.await.expect("joined").expect("outcome");
+        assert!(outcome.cleanup_unconfirmed);
+    }
+
+    #[test]
+    fn try_join_does_not_revive_a_released_probe() {
+        let (_sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+        let probe = Arc::new(AcpProbe {
+            generation: 1,
+            cancellation: CancellationToken::new(),
+            waiters: AtomicUsize::new(1),
+            result,
+        });
+        drop(AcpProbeWaiter::new(probe.clone()));
+        assert!(probe.is_cancelled());
+        assert!(AcpProbeWaiter::try_join(probe).is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_owner_token_stops_the_shared_probe_and_clears_its_slot() {
+        let slot: AcpProbeSlot = Arc::new(Mutex::new(None));
+        let owner = CancellationToken::new();
+        owner.cancel();
+        let waiter = {
+            let mut guard = slot.lock().await;
+            let (probe, waiter) = start_acp_probe(
+                &slot,
+                1,
+                std::env::temp_dir().to_string_lossy().into_owned(),
+                owner,
+            );
+            *guard = Some(probe);
+            waiter
+        };
+        let outcome = waiter
+            .wait(&CancellationToken::new())
+            .await
+            .expect("outcome");
+        assert!(outcome.error.is_some());
+        assert!(slot.lock().await.is_none());
+    }
+
+    #[test]
+    fn marks_already_configured_agents_without_duplicates() {
+        let mut candidates = vec![
+            ExternalAcpCandidate {
+                name: "Gemini CLI".into(),
+                executable: "/usr/local/bin/gemini".into(),
+                args: vec!["--acp".into()],
+                configured: false,
+            },
+            ExternalAcpCandidate {
+                name: "Codex ACP".into(),
+                executable: "/usr/local/bin/codex-acp".into(),
+                args: Vec::new(),
+                configured: false,
+            },
+        ];
+        let configured = [CustomAcpAgent {
+            name: "Gemini".into(),
+            enabled: true,
+            executable: "/usr/local/bin/gemini".into(),
+            args: vec!["--acp".into()],
+            env: BTreeMap::new(),
+        }];
+        mark_configured(&mut candidates, configured.iter());
+        assert!(candidates[0].configured);
+        assert!(!candidates[1].configured);
     }
 
     #[tokio::test]
@@ -250,30 +811,202 @@ mod tests {
             bin.join("gemini")
         };
         write_executable(&file, "");
-        let agent = KnownAgent {
-            name: "Gemini CLI",
-            binary: "gemini",
-            args: &["--acp"],
-        };
+        let agent = known("Gemini CLI", "gemini", &["--acp"]);
         let search = OsString::from(bin.to_string_lossy().into_owned());
         let detected = detect(&agent, dir.path().to_str().expect("cwd"), &search)
             .await
             .expect("detected");
         assert_eq!(detected.name, "Gemini CLI");
+        assert_eq!(detected.executable, file.to_string_lossy().into_owned());
+        assert_eq!(detected.args, vec!["--acp".to_owned()]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn discovery_keeps_windows_cmd_shim_path() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::write(bin.join("mock-target.exe"), b"").expect("target exe");
+        std::fs::write(
+            bin.join("mock.cmd"),
+            "@ECHO off\r\n\
+             GOTO start\r\n\
+             :find_dp0\r\n\
+             SET dp0=%~dp0\r\n\
+             EXIT /b\r\n\
+             :start\r\n\
+             SETLOCAL\r\n\
+             CALL :find_dp0\r\n\
+             \"%dp0%\\mock-target.exe\"   %*\r\n",
+        )
+        .expect("cmd shim");
+        let agent = known("Mock ACP", "mock", &["--acp"]);
+        let search = OsString::from(bin.to_string_lossy().into_owned());
+        let detected = detect(&agent, dir.path().to_str().expect("cwd"), &search)
+            .await
+            .expect("detected");
         assert_eq!(
-            detected.command.executable,
-            file.to_string_lossy().into_owned()
+            detected.executable,
+            bin.join("mock.cmd").to_string_lossy().into_owned()
         );
-        assert_eq!(detected.command.args, vec!["--acp".to_owned()]);
+        assert_eq!(detected.args, vec!["--acp".to_owned()]);
     }
 
     #[cfg(unix)]
-    fn test_search_path(bin: &std::path::Path) -> OsString {
+    fn test_search_path(bin: &Path) -> OsString {
         let mut dirs = vec![bin.to_path_buf()];
         if let Some(path) = std::env::var_os("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
         std::env::join_paths(dirs).expect("search path")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn path_discovery_does_not_run_candidates() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        let marker = dir.path().join("ran");
+        let script = format!(
+            "#!/bin/sh\nprintf ran > '{}'\n",
+            marker.to_string_lossy().replace('\'', "'\\''")
+        );
+        write_executable(&bin.join("maka-mock-acp"), &script);
+        let catalog = [known("Mock ACP", "maka-mock-acp", &["--acp"])];
+        let search = OsString::from(bin.to_string_lossy().into_owned());
+        let candidates = discover_in(
+            &catalog,
+            dir.path().to_str().expect("cwd"),
+            &search,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("discover candidates");
+        assert_eq!(
+            candidates,
+            vec![ExternalAcpCandidate {
+                name: "Mock ACP".into(),
+                executable: bin.join("maka-mock-acp").to_string_lossy().into_owned(),
+                args: vec!["--acp".into()],
+                configured: false,
+            }]
+        );
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deduplicates_symlinked_aliases_before_probing() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("bin");
+        let origin = dir.path().join("cursor-agent/versions/1.0");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::create_dir_all(&origin).expect("origin dir");
+        let acp_script = r#"#!/usr/bin/env node
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: 2, info: { name: 'cursor', version: '1.0' }, capabilities: {}, authMethods: [] } }) + '\n');
+  }
+});
+"#;
+        let real = origin.join("cursor-agent");
+        write_executable(&real, acp_script);
+        std::os::unix::fs::symlink(&real, bin.join("cursor-agent")).expect("symlink primary");
+        std::os::unix::fs::symlink(&real, bin.join("agent")).expect("symlink alias");
+        let catalog = [
+            known("Cursor", "cursor-agent", &["acp"]),
+            KnownAgent {
+                name: "Cursor",
+                binary: "agent",
+                args: &["acp"],
+                confirm_origin: Some(is_cursor_origin),
+            },
+        ];
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let candidates = discover_in(
+            &catalog,
+            &cwd,
+            &test_search_path(&bin),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("discover candidates");
+        assert_eq!(
+            candidates,
+            vec![ExternalAcpCandidate {
+                name: "Cursor".into(),
+                executable: bin.join("cursor-agent").to_string_lossy().into_owned(),
+                args: vec!["acp".into()],
+                configured: false,
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cursor_agent_alias_skips_unrelated_agent_binary() {
+        let dir = TempDir::new().expect("temp dir");
+        let bin = dir.path().join("notcursor");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        write_executable(&bin.join("agent"), "#!/bin/sh\nexit 0\n");
+        let agent_rule = KnownAgent {
+            name: "Cursor",
+            binary: "agent",
+            args: &["acp"],
+            confirm_origin: Some(is_cursor_origin),
+        };
+        let search = OsString::from(bin.to_string_lossy().into_owned());
+        let detected = detect(&agent_rule, dir.path().to_str().expect("cwd"), &search).await;
+        assert!(detected.is_none());
+
+        let cursor_dir = dir.path().join("cursor-agent");
+        std::fs::create_dir_all(&cursor_dir).expect("cursor dir");
+        write_executable(&cursor_dir.join("agent"), "#!/bin/sh\nexit 0\n");
+        let cursor_search = OsString::from(cursor_dir.to_string_lossy().into_owned());
+        let confirmed = detect(
+            &agent_rule,
+            dir.path().to_str().expect("cwd"),
+            &cursor_search,
+        )
+        .await;
+        assert!(confirmed.is_some());
+    }
+
+    #[test]
+    fn cursor_origin_accepts_cursor_ancestors_and_rejects_unrelated_paths() {
+        assert!(!is_cursor_origin(Path::new("/tmp/notcursor/agent")));
+        assert!(!is_cursor_origin(Path::new(
+            "/Program Files/nodejs/node.exe"
+        )));
+        assert!(is_cursor_origin(Path::new(
+            "/Users/demo/.local/share/cursor-agent/versions/1.0/cursor-agent"
+        )));
+        assert!(is_cursor_origin(Path::new(
+            "/Users/demo/AppData/Roaming/npm/node_modules/@cursor/agent/dist/cli.js"
+        )));
+    }
+
+    #[test]
+    fn common_bin_dirs_includes_additional_agent_install_locations() {
+        let home = Path::new("/tmp/maka-home-test");
+        let dirs = common_bin_dirs_for(Some(home));
+        for expected in [
+            ".kimi-code/bin",
+            ".codebuddy/bin",
+            ".gemini/antigravity/bin",
+            "bin",
+        ] {
+            assert!(
+                dirs.contains(&home.join(expected)),
+                "expected {expected} in common_bin_dirs"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -297,33 +1030,22 @@ rl.on('line', (line) => {
         write_executable(&bin.join("maka-mock-acp"), acp_script);
         write_executable(&bin.join("maka-mock-plain"), "#!/bin/sh\nexit 1\n");
         let catalog = [
-            KnownAgent {
-                name: "Mock ACP",
-                binary: "maka-mock-acp",
-                args: &[],
-            },
-            KnownAgent {
-                name: "Mock Plain",
-                binary: "maka-mock-plain",
-                args: &[],
-            },
+            known("Mock ACP", "maka-mock-acp", &[]),
+            known("Mock Plain", "maka-mock-plain", &[]),
         ];
         let cwd = dir.path().to_string_lossy().into_owned();
-        let candidates = discover_in(
-            &catalog,
-            cwd,
-            &test_search_path(&bin),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("discover candidates");
+        let search = test_search_path(&bin);
+        let outcome = verify_in(&catalog, &cwd, &search, &search, CancellationToken::new()).await;
         assert_eq!(
-            candidates,
+            outcome.candidates,
             vec![ExternalAcpCandidate {
                 name: "Mock ACP".into(),
                 executable: bin.join("maka-mock-acp").to_string_lossy().into_owned(),
                 args: Vec::new(),
+                configured: false,
             }]
         );
+        assert!(!outcome.cleanup_unconfirmed);
+        assert!(outcome.error.is_none());
     }
 }

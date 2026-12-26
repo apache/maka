@@ -55,6 +55,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ],
     ['language', 'Language', '语言 中文 英文'],
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
+    [
+      'auto-dismiss-pending-choices',
+      'Auto-dismiss pending choices',
+      'bot baka choice expire dismiss auto close 选择卡 过期 自动关闭',
+    ],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],
     [
@@ -159,6 +164,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   dictation: [
     ['enable-dictation', 'Enable dictation', '语音 听写 voice speech'],
     ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
+    ['hold-input-to-dictate', 'Hold input to dictate', '按住 输入框 语音 听写 长按 hold'],
     ['microphone', 'Microphone', '麦克风'],
     ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],

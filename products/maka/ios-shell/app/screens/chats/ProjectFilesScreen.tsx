@@ -280,6 +280,33 @@ export function ProjectFilesScreen(props: {
     currentDir.set(prev);
   };
 
+  const copyItems = computed(() => [
+    { id: 'path', label: tr('Copy path'), icon: 'doc.on.doc' },
+    { id: 'name', label: tr('Copy name'), icon: 'doc.on.doc' },
+  ]);
+  const quotedKeys = computed(() => new Set(draft().quotes.map((q) => q.sourceKey)));
+  function fileActions(path: string, selectable: boolean) {
+    const actions = editing() ? [] : copyItems().map(({ id, label }) => ({ name: id, label }));
+    if (selectable && checked(path)) {
+      actions.push({ name: 'deselect', label: tr('Deselect file') });
+    } else if (
+      selectable &&
+      available() &&
+      !full() &&
+      !quotedKeys().has(fileQuote(path).sourceKey)
+    ) {
+      actions.push({ name: 'select', label: tr('Select file') });
+    }
+    return actions;
+  }
+  function performFileAction(path: string, selectable: boolean, id: string) {
+    if (!props.active() || !fileActions(path, selectable).some((action) => action.name === id))
+      return;
+    if (id === 'path') void copy(clipboardFilePath(path), tr('Copied'));
+    else if (id === 'name') void copy(clipboardFilePath(path.split('/').at(-1)!), tr('Copied'));
+    else toggle(path);
+  }
+
   return (
     <NavPage
       style={{ flex: 1 }}
@@ -341,18 +368,13 @@ export function ProjectFilesScreen(props: {
         <ContextMenu
           disabled={editing()}
           title={row.path}
-          items={[
-            { id: 'path', label: tr('Copy path'), icon: 'doc.on.doc' },
-            { id: 'name', label: tr('Copy name'), icon: 'doc.on.doc' },
-          ]}
+          items={copyItems()}
           onOpen={() => {
             shownPath = row.path;
           }}
           onSelect={({ id }) => {
             if (editing() || shownPath !== row.path) return;
-            if (id === 'path') void copy(clipboardFilePath(row.path), tr('Copied'));
-            else if (id === 'name')
-              void copy(clipboardFilePath(row.path.split('/').at(-1)!), tr('Copied'));
+            performFileAction(row.path, row.selectable, id);
           }}
           trigger={row.children}
         />
@@ -503,6 +525,10 @@ export function ProjectFilesScreen(props: {
                     return (
                       <FileRow index={index()} path={file().path} selectable={selectable()}>
                         <GroupRow
+                          accessibilityActions={fileActions(file().path, selectable())}
+                          onAccessibilityAction={({ actionName }) =>
+                            performFileAction(file().path, selectable(), actionName)
+                          }
                           sharedElement={zoomSource()}
                           first={index() === 0}
                           selected={checked(file().path)}
@@ -664,6 +690,10 @@ export function ProjectFilesScreen(props: {
                             />
                           }
                           title={entry().displayPath.split('/').at(-1)!}
+                          accessibilityActions={fileActions(entry().displayPath, isFile())}
+                          onAccessibilityAction={({ actionName }) =>
+                            performFileAction(entry().displayPath, isFile(), actionName)
+                          }
                           selected={checked(entry().displayPath)}
                           trailing={
                             <If when={checked(entry().displayPath)}>

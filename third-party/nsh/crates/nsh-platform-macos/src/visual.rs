@@ -25,9 +25,10 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BlendMode, BorderStyle, BoxShadow, ClipInset, Color, CornerRadii, Filter, GlassEffect,
-    Gradient, GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending,
-    MacOsBackdropMaterial, MacOsBackdropState, ViewStyle,
+    BlendMode, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect, Gradient,
+    GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial,
+    MacOsBackdropState, ViewStyle,
+    canvas::FillRule,
     geometry::{Points, px},
 };
 use objc2::{
@@ -46,8 +47,9 @@ use objc2_foundation::{
     NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSString, ns_string,
 };
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, kCAFillRuleEvenOdd, kCAGradientLayerAxial,
-    kCAGradientLayerConic, kCAGradientLayerRadial, kCALineCapButt, kCALineCapRound,
+    CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule, kCAFillRuleEvenOdd,
+    kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic, kCAGradientLayerRadial,
+    kCALineCapButt, kCALineCapRound,
 };
 
 use crate::{
@@ -615,9 +617,10 @@ pub(crate) fn opaque_background(background: Color, style: &ViewStyle, text: bool
     opaque(background)
         || (!text
             && style.effects.as_ref().is_some_and(|e| {
-                e.background_images
-                    .iter()
-                    .any(|g| g.stops.iter().all(|stop| opaque(stop.color)))
+                !e.background_clip_text
+                    && e.background_images
+                        .iter()
+                        .any(|g| g.stops.iter().all(|stop| opaque(stop.color)))
             }))
 }
 
@@ -698,8 +701,8 @@ pub(crate) fn drop_shadow(style: &ViewStyle) -> Option<(f32, f32, f32, Color)> {
 }
 
 /// `clip`'s outline in a box of `size`, as a path
-/// ([`ClipInset::outline`]).
-fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
+/// ([`ClipPath::outline`]).
+fn clip_outline(clip: &ClipPath, size: CGSize) -> CFRetained<CGMutablePath> {
     use nsh_core::{Point, shape::Segment};
     let path = CGMutablePath::new();
     let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
@@ -726,6 +729,17 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
         }
     });
     path
+}
+
+/// `clip`'s fill rule as Core Animation's.
+fn clip_fill_rule(clip: &ClipPath) -> &'static CAShapeLayerFillRule {
+    // SAFETY: reading Core Animation's constants.
+    unsafe {
+        match clip.fill_rule() {
+            FillRule::NonZero => kCAFillRuleNonZero,
+            FillRule::EvenOdd => kCAFillRuleEvenOdd,
+        }
+    }
 }
 
 impl Visual {
@@ -811,6 +825,9 @@ impl Visual {
         let style = state.style();
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
+        // `backgroundClip: "text"`: the gradients paint inside the text's
+        // glyphs (`text::paint`), not over the box.
+        let box_gradients = !text && !effects.is_some_and(|e| e.background_clip_text);
         self.set_foreground_blur(Some(view), layer, style, kind);
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
@@ -824,7 +841,7 @@ impl Visual {
         // An opaque fill or gradient (both above the shadows) hides the box.
         // (Text views draw no gradient layers.)
         let covered = filled
-            || !text
+            || box_gradients
                 && effects.is_some_and(|e| {
                     e.background_images
                         .iter()
@@ -838,10 +855,10 @@ impl Visual {
         let glass_layer = view.glass_layer();
         let paint = glass_layer.as_deref().unwrap_or(layer);
         self.set_insets(paint, inner, local, radii, border);
-        let gradients = if text {
-            &[][..]
-        } else {
+        let gradients = if box_gradients {
             effects.map_or(&[][..], |e| &e.background_images[..])
+        } else {
+            &[][..]
         };
         self.set_gradients(paint, gradients, local, radii);
         self.set_outline(layer, style, local, radii);
@@ -905,7 +922,7 @@ impl Visual {
         &mut self,
         layer: &CALayer,
         masks: &[Gradient],
-        clip: Option<&ClipInset>,
+        clip: Option<&ClipPath>,
         local: CGRect,
         corner: Option<&CALayer>,
     ) {
@@ -933,6 +950,7 @@ impl Visual {
                 let s = self.clip.get_or_insert_with(CAShapeLayer::new);
                 s.setFrame(local);
                 s.setPath(Some(&clip_outline(clip, local.size)));
+                s.setFillRule(clip_fill_rule(clip));
                 Some(s.clone())
             }
             None => self.clip.take().and(None),

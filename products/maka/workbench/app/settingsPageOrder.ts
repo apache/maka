@@ -18,7 +18,7 @@
  */
 
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
-import { sameValue } from '../../../../plugins/shared/value';
+import { sameValue } from '../../../../plugins/shared/value.ts';
 
 export type SettingsPageRef = Pick<UiContributionRef, 'id' | 'instance'>;
 
