@@ -1865,7 +1865,9 @@ export function ChatListScreen(props: {
               !selection.editingLayout() &&
               !projects.selected() &&
               !showingArchivedSessions() &&
-              scopedBots().length > 0 &&
+              (props.onBaka
+                ? scopedBots().some((bot) => !!botReadTarget(bot))
+                : scopedBots().length > 0) &&
               (category() === 'all' || category() === 'agent')
             }
           >

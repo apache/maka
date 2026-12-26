@@ -53,7 +53,14 @@ import {
   Toast,
   ToastStack,
 } from 'nsh/base';
-import { isAvailable, TabView, type TabBarItem, type TabAccessoryPlacement } from 'nsh/mobile';
+import { bakaTabSvg, bakaSelectedSvg } from './ui/Icon';
+import {
+  isAvailable,
+  Icon as TabIcon,
+  TabView,
+  type TabBarItem,
+  type TabAccessoryPlacement,
+} from 'nsh/mobile';
 import { formatCount, tr } from './locale';
 import { adjacentChat, type Selection } from './screens/chats/chatListSelection';
 import { NewChatSheet } from './screens/chats/NewChatSheet';
@@ -350,6 +357,8 @@ function MainTabShell() {
     selectTab(homeTab);
   };
   const switchComputer = (rootId: string) => {
+    if (!hostById(rootId)) return;
+    hapticSelection();
     homeNav.setRoutes([{ name: 'baka', rootId }]);
     selectTab(homeTab);
   };
@@ -432,7 +441,15 @@ function MainTabShell() {
     const badge = pending > 0 ? formatCount(pending) : undefined;
     return [
       ...(nativeTabs
-        ? [{ title: 'Baka', icon: 'sparkles', badge }, chats]
+        ? [
+            {
+              title: 'Baka',
+              icon: <TabIcon svg={bakaTabSvg} />,
+              selectedIcon: <TabIcon svg={bakaSelectedSvg} />,
+              badge,
+            },
+            chats,
+          ]
         : [
             chats,
             {

@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { cleanup, computed, effect, Scroll, signal, token, untracked } from 'nsh';
-import { NavPage } from 'nsh/base';
+import { cleanup, computed, effect, Text, View, signal, token, untracked } from 'nsh';
+import { NavPage, MenuButton } from 'nsh/base';
 import { hasAgentEndpoint } from '../../bridge';
 import { tr } from '../../locale';
 import {
@@ -26,14 +26,64 @@ import {
   connectSavedHost,
   hostById,
   hostConnectionState,
-  hostStatusKind,
   hostStatusText,
   openAddComputerFlow,
   retryDisconnectedHosts,
   savedHosts,
 } from '../../state/hostPool';
 import { openHostBot, type ScopedSession } from '../../state/sessions';
-import { EmptyState, GroupRow, InsetGroup, StatusDot } from '../../ui';
+import { type } from '../../theme/tokens';
+import { EmptyState, Icon } from '../../ui';
+
+export function BakaTitle(props: {
+  rootId: string;
+  status?: string | null;
+  choose: (id: string) => void;
+}) {
+  const name = () => hostById(props.rootId)?.hostName ?? 'Baka';
+  return (
+    <MenuButton
+      title={tr('Computer')}
+      accessibilityLabel={tr('Computer: {name}', { name: name() })}
+      items={[
+        ...savedHosts().map((host) => ({
+          id: host.rootId,
+          label: host.hostName,
+          subtitle: hostStatusText(host.rootId),
+          checked: props.rootId === host.rootId,
+          singleSelection: true,
+        })),
+        { id: 'add', label: tr('Add Computer'), icon: 'plus' },
+      ]}
+      onSelect={({ id }) => {
+        if (id === 'add') openAddComputerFlow();
+        else if (id !== props.rootId && hostById(id)) props.choose(id);
+      }}
+    >
+      <View style={{ minHeight: 44, justifyContent: 'center', alignItems: 'center' }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <Text
+            style={{
+              ...type.headline,
+              color: token('glass-foreground'),
+              numberOfLines: 1,
+              textOverflow: 'ellipsis',
+              flexShrink: 1,
+            }}
+          >
+            {name()}
+          </Text>
+          <Icon name="chevronDown" size={14} color={token('glass-muted')} />
+        </View>
+        <If when={props.status}>
+          <Text style={{ ...type.caption, color: token('glass-muted'), numberOfLines: 1 }}>
+            {props.status}
+          </Text>
+        </If>
+      </View>
+    </MenuButton>
+  );
+}
 
 export function BakaHome(props: {
   rootId?: string;
@@ -45,7 +95,7 @@ export function BakaHome(props: {
   const root = computed(() => {
     if (props.rootId && hostById(props.rootId)) return props.rootId;
     const hosts = savedHosts();
-    return hosts.length === 1 ? hosts[0]!.rootId : undefined;
+    return (hosts.find((h) => hasAgentEndpoint(activeHostInfo(h.rootId))) ?? hosts[0])?.rootId;
   });
   const generation = computed(() => {
     const id = root();
@@ -77,77 +127,57 @@ export function BakaHome(props: {
       },
     );
   });
-  const select = (id: string) => {
-    const state = hostConnectionState(id);
-    if (state.status === 'offline' || state.status === 'error') {
-      if (hostById(id)?.mirrored) retryDisconnectedHosts(id);
-      else void connectSavedHost(id);
-    }
-    if (id !== root()) props.choose(id);
-    else retry.update((n) => n + 1);
+  const retryOpening = () => {
+    const id = root();
+    if (!id) return openAddComputerFlow();
+    if (generation() !== undefined) retry.update((n) => n + 1);
+    else if (hostById(id)?.mirrored) retryDisconnectedHosts(id);
+    else void connectSavedHost(id);
   };
+  const unavailable = () => !!activeHostInfo(root() ?? '') && generation() === undefined;
+  const opening = () => !failed() && generation() !== undefined;
   return (
     <NavPage
       title="Baka"
-      headerLargeTitle
-      headerTransparent
-      headerBackgroundOnScroll
+      headerTitle={
+        savedHosts().length > 1 && root() ? (
+          <BakaTitle rootId={root()!} choose={props.choose} />
+        ) : undefined
+      }
       ios={{
-        headerRightItems: [
+        headerLeftItems: [
           { key: 'pending', symbol: 'tray', label: tr('Pending'), onPress: props.pending },
         ],
       }}
-      style={{ flex: 1, backgroundColor: token('grouped-bg') }}
+      style={{ flex: 1, backgroundColor: token('canvas') }}
     >
-      <Scroll style={{ flex: 1 }} contentStyle={{ paddingVertical: 16 }}>
-        <If
-          when={savedHosts().length > 0}
-          else={
-            <EmptyState
-              icon="baka"
-              title="Baka"
-              actionTitle={tr('Add Computer')}
-              onAction={openAddComputerFlow}
-            />
+      <View style={{ flex: 1, justifyContent: 'center' }}>
+        <EmptyState
+          icon="baka"
+          title={root() ? hostById(root()!)!.hostName : 'Baka'}
+          subtitle={
+            !root()
+              ? undefined
+              : unavailable()
+                ? tr('This computer is connected, and Agent conversations are not enabled on it.')
+                : opening()
+                  ? tr('Loading…')
+                  : failed() && generation() !== undefined
+                    ? tr('Could not open the conversation.')
+                    : hostStatusText(root()!)
           }
-        >
-          <InsetGroup header={tr('Computer')}>
-            <Each of={savedHosts()} key={(host) => host.rootId}>
-              {(host, index) => {
-                const id = host().rootId;
-                const unavailable = () => {
-                  const info = activeHostInfo(id);
-                  return !!info && !hasAgentEndpoint(info);
-                };
-                const opening = () => root() === id && generation() !== undefined && !failed();
-                return (
-                  <GroupRow
-                    title={host().hostName}
-                    leading={<StatusDot kind={hostStatusKind(id)} />}
-                    subtitle={
-                      unavailable()
-                        ? tr(
-                            'This computer is connected, and Agent conversations are not enabled on it.',
-                          )
-                        : opening()
-                          ? tr('Loading…')
-                          : root() === id && failed() && activeHostInfo(id)
-                            ? tr('Could not open the conversation.')
-                            : hostStatusText(id)
-                    }
-                    disabled={
-                      unavailable() || opening() || hostConnectionState(id).status === 'connecting'
-                    }
-                    divider={index() < savedHosts().length - 1}
-                    chevron
-                    onPress={() => select(id)}
-                  />
-                );
-              }}
-            </Each>
-          </InsetGroup>
-        </If>
-      </Scroll>
+          actionTitle={
+            !root()
+              ? tr('Add Computer')
+              : unavailable() || opening() || hostConnectionState(root()!).status === 'connecting'
+                ? undefined
+                : failed()
+                  ? tr('Retry')
+                  : tr('Reconnect')
+          }
+          onAction={retryOpening}
+        />
+      </View>
     </NavPage>
   );
 }

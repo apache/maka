@@ -1092,5 +1092,7 @@
   "Join Room…": "Raum beitreten…",
   "Invite to Room…": "In Raum einladen…",
   "Invite to Room": "In Raum einladen",
-  "Enter a valid Room invitation link.": "Gib einen gültigen Einladungslink für einen Raum ein."
+  "Enter a valid Room invitation link.": "Gib einen gültigen Einladungslink für einen Raum ein.",
+  "Message {name}\u2026": "Nachricht an {name}…",
+  "What can I help you with?": "Wie kann ich dir helfen?"
 }

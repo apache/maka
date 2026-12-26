@@ -1092,5 +1092,7 @@
   "Join Room…": "加入房間…",
   "Invite to Room…": "邀請加入房間…",
   "Invite to Room": "邀請加入房間",
-  "Enter a valid Room invitation link.": "請輸入有效的房間邀請連結。"
+  "Enter a valid Room invitation link.": "請輸入有效的房間邀請連結。",
+  "Message {name}\u2026": "傳送給 {name}…",
+  "What can I help you with?": "想讓我幫你做什麼？"
 }
