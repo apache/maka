@@ -2842,7 +2842,7 @@ async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
             ..Default::default()
         })
         .handler_fn(move |req: &NormalizedRequest, _ctx| {
-            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesHttp);
+            assert_eq!(req.protocol, maka_mock_ai::Protocol::OpenaiResponsesWs);
             if count.fetch_add(1, Ordering::SeqCst) == 0 {
                 TurnPlan::new()
                     .push_text("accepted prefix")
@@ -2937,11 +2937,14 @@ async fn shutdown_after_accepted_responses_text_recovers_the_prefix() {
         sent["messageId"].as_str().unwrap(),
     )
     .await;
-    let view = state.find_run(run).await.unwrap().unwrap();
-    assert!(matches!(
-        view.attempts[&attempt].recovery,
-        Some(AttemptRecovery::ProjectPrefixSafe { .. })
-    ));
+    let facts = state.history(run, 0, 128).await.unwrap();
+    assert!(facts.iter().any(|recorded| matches!(
+        &recorded.fact,
+        Fact::AttemptRecoveryRecorded {
+            attempt: recovered,
+            recovery: AttemptRecovery::ProjectPrefixSafe { .. },
+        } if *recovered == attempt
+    )));
     assert_eq!(turns.load(Ordering::SeqCst), 2);
     drop(state);
     close_opened_host(reopened).await;
