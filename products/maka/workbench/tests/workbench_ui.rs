@@ -22,6 +22,8 @@ mod pdf_bridge;
 #[path = "fixtures/table_pointer.rs"]
 mod table_pointer;
 
+#[path = "workbench_ui/baka_root_quick_terminal.rs"]
+mod baka_root_quick_terminal;
 #[path = "workbench_ui/bot_choice_pill.rs"]
 mod bot_choice_pill;
 #[path = "workbench_ui/channel_settings_hub.rs"]
