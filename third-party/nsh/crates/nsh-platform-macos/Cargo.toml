@@ -135,7 +135,3 @@ harness = false
 [[test]]
 name = "layout_marks"
 harness = false
-
-[[test]]
-name = "offscreen_capture"
-harness = false

@@ -793,7 +793,16 @@ fn blank_drawn(image: &objc2_core_graphics::CGImage) -> bool {
         .all(|px| px[3] == 0 || px[..3] == [0, 0, 0])
 }
 
-use crate::capture::png;
+/// A bitmap encoded as a PNG.
+fn png(rep: &objc2_app_kit::NSBitmapImageRep) -> Result<Vec<u8>, String> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRepPropertyKey};
+    use objc2_foundation::NSDictionary;
+    let properties = NSDictionary::<NSBitmapImageRepPropertyKey, objc2::runtime::AnyObject>::new();
+    // SAFETY: an empty property dictionary is valid for PNG.
+    let data =
+        unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties) };
+    Ok(data.ok_or("cannot encode the picture")?.to_vec())
+}
 
 /// Renders the window's content in process (`cacheDisplayInRect:`), with
 /// its sheets and visible child windows (popups) drawn over it where they
