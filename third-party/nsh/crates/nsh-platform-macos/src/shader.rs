@@ -2830,6 +2830,12 @@ mod tests {
             card.setShadowRadius(2.0);
             assert!(layer_behind(&card, &bar, 0.0), "a shadow without a path");
             card.setShadowPath(Some(&rect_path((0.0, 0.0, 100.0, 15.0))));
+            card.setShadowRadius(2.0);
+            // A shadow alone draws nothing in a picture: only its box reaches.
+            assert!(!layer_behind(&card, &bar, 0.0), "a shadow without content");
+            // A card that draws casts its shadow.
+            let color = objc2_core_graphics::CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+            card.setBackgroundColor(Some(&*color));
             card.setShadowRadius(0.5);
             assert!(!layer_behind(&card, &bar, 0.0), "a short shadow");
             card.setShadowRadius(2.0);
