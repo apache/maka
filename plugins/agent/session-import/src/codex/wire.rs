@@ -279,6 +279,7 @@ pub(super) enum Response {
         call_id: String,
         output: Value,
         id: Option<String>,
+        name: Option<String>,
     },
     #[serde(other)]
     Other,
