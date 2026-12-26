@@ -22,6 +22,7 @@ import test from 'node:test';
 import type { HistoryRow } from '../app/state/chat';
 import {
   groupHistoryTurns,
+  workerReceipt,
   detailsKey,
   detailsVisible,
   messageDetails,
@@ -100,4 +101,19 @@ test('Baka publications follow the last live segment once, without moving reply 
   );
   assert.equal(messageDetails(turns[2]).usage?.output_tokens, 14);
   assert.equal(turns[3].botText, 'Published');
+});
+
+test('expanded work links to the reporting session without leaking envelope or artifact paths', () => {
+  const notice = row('notice', '1', 'user');
+  notice.text =
+    'SessionRead(...)\n\n<worker_result>\nAll checks passed\n</worker_result>\n\n<worker_artifacts>\nmaka://session/private\n</worker_artifacts>';
+  assert.equal(workerReceipt(notice), undefined);
+  Object.assign(notice.first, {
+    origin: { kind: 'session_completion', sessionId: 'child', messageId: 'm' },
+  });
+  assert.deepEqual(workerReceipt(notice), { sessionId: 'child', excerpt: 'All checks passed' });
+  notice.text += '\n\n<failure_reason>\nDisconnected\n</failure_reason>';
+  assert.equal(workerReceipt(notice)?.excerpt, 'Disconnected');
+  notice.text = 'SessionRead(...)';
+  assert.equal(workerReceipt(notice)?.excerpt, undefined);
 });
