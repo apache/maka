@@ -83,6 +83,34 @@ pub async fn connect(path: &Path) -> Result<UnixStream, Error> {
     Ok(stream)
 }
 
+#[cfg(target_os = "macos")]
+fn max_open_files_per_process() -> std::io::Result<libc::rlim_t> {
+    let mut maximum: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&maximum);
+    // SAFETY: the named sysctl writes one c_int into `maximum`; no new value is supplied.
+    if unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut maximum).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    libc::rlim_t::try_from(maximum)
+        .ok()
+        .filter(|&value| value > 0)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid kern.maxfilesperproc value {maximum}"),
+            )
+        })
+}
+
 /// launchd starts macOS GUI apps with a soft limit of 256 descriptors, which an
 /// active Host or desktop client can exhaust; raise the soft limit to the OS ceiling.
 pub fn raise_open_file_limit() {
@@ -100,27 +128,12 @@ pub fn raise_open_file_limit() {
     }
     let wanted = limit.rlim_max;
     #[cfg(target_os = "macos")]
-    let wanted = {
-        let mut maximum: libc::c_int = 0;
-        let mut size = std::mem::size_of_val(&maximum);
-        // SAFETY: the named sysctl writes one c_int into `maximum`; no new value is supplied.
-        if unsafe {
-            libc::sysctlbyname(
-                c"kern.maxfilesperproc".as_ptr(),
-                (&raw mut maximum).cast(),
-                &raw mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            eprintln!(
-                "open file limit unchanged: cannot read kern.maxfilesperproc: {}",
-                std::io::Error::last_os_error()
-            );
+    let wanted = match max_open_files_per_process() {
+        Ok(maximum) => wanted.min(maximum),
+        Err(error) => {
+            eprintln!("open file limit unchanged: cannot read kern.maxfilesperproc: {error}");
             return;
         }
-        wanted.min(maximum as libc::rlim_t)
     };
     if wanted <= limit.rlim_cur {
         return;
@@ -173,19 +186,23 @@ mod tests {
             limit
         };
         let original = read();
+        #[cfg(target_os = "macos")]
+        let expected_ceiling = original
+            .rlim_max
+            .min(max_open_files_per_process().expect("kern.maxfilesperproc must be readable"));
         #[cfg(not(target_os = "macos"))]
-        {
-            let low = libc::rlimit {
-                rlim_cur: original.rlim_max.min(64),
-                rlim_max: original.rlim_max,
-            };
-            // SAFETY: only this subprocess's soft limit is lowered.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
-            raise_open_file_limit();
-            let raised = read();
-            assert_eq!(raised.rlim_cur, original.rlim_max);
-            assert_eq!(raised.rlim_max, original.rlim_max);
-        }
+        let expected_ceiling = original.rlim_max;
+
+        let low = libc::rlimit {
+            rlim_cur: expected_ceiling.min(64),
+            rlim_max: original.rlim_max,
+        };
+        // SAFETY: only this subprocess's soft limit is lowered.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        raise_open_file_limit();
+        let raised = read();
+        assert_eq!(raised.rlim_cur, expected_ceiling);
+        assert_eq!(raised.rlim_max, original.rlim_max);
 
         let hard = original.rlim_max.min(200);
         let low = libc::rlimit {
