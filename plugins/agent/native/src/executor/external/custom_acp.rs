@@ -723,38 +723,93 @@ pub(super) async fn discover(
     }
 }
 
-pub(super) async fn probe(
+pub(crate) async fn test_connection(
     config: &NativeCommand,
     cwd: &str,
     cancellation: CancellationToken,
-) -> Result<bool, Error> {
+) -> Result<maka_agent_api::external::ExternalAcpTestResult, Error> {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
     let spec = match runtime::resolve(config, cwd).await {
         runtime::Resolution::Native(resolved) => ProbeSpec::from_resolved(resolved, config, cwd),
-        runtime::Resolution::Missing => return Ok(false),
+        runtime::Resolution::Missing => {
+            return Ok(maka_agent_api::external::ExternalAcpTestResult::NotFound);
+        }
         #[cfg(windows)]
-        runtime::Resolution::UnsupportedBatch => return Ok(false),
+        runtime::Resolution::UnsupportedBatch => {
+            return Ok(
+                maka_agent_api::external::ExternalAcpTestResult::Unsupported {
+                    detail: runtime::BATCH_SHIM_UNSUPPORTED.to_owned(),
+                },
+            );
+        }
     };
     let guard = ProbeGuard::new();
     let signals = ExecSignals::probe(cancellation);
     let mut connection = Connection::from_spawner(spec, guard.children.clone());
-    let outcome = wait_initialized(&mut connection, PROBE_TIMEOUT, &signals).await;
+    let outcome = wait_initialized(&mut connection, PROBE_TIMEOUT, &signals)
+        .await
+        .map(|()| {
+            match connection
+                .peer
+                .as_ref()
+                .expect("initialized ACP connection")
+            {
+                Peer::V2(_, init) => (
+                    "ACP v2".to_owned(),
+                    format_agent_identity(
+                        init.info.title.as_deref().unwrap_or(&init.info.name),
+                        &init.info.version,
+                    ),
+                ),
+                Peer::V1(_, init) => (
+                    "ACP v1".to_owned(),
+                    init.agent_info.as_ref().and_then(|info| {
+                        format_agent_identity(
+                            info.title.as_deref().unwrap_or(&info.name),
+                            &info.version,
+                        )
+                    }),
+                ),
+            }
+        });
     connection.close();
     drop(connection);
     guard.cleanup().await?;
     match outcome {
-        Ok(()) => Ok(true),
+        Ok((protocol_version, agent)) => {
+            Ok(maka_agent_api::external::ExternalAcpTestResult::Connected {
+                protocol_version,
+                agent,
+            })
+        }
         Err(
             error @ (Error::Cancelled
             | Error::Unknown
             | Error::CleanupUnconfirmed
             | Error::ObservationRetired),
         ) => Err(error),
-        Err(_) => Ok(false),
+        Err(error) => Ok(maka_agent_api::external::ExternalAcpTestResult::Failed {
+            detail: error.to_string(),
+        }),
     }
+}
+
+pub(super) async fn probe(
+    config: &NativeCommand,
+    cwd: &str,
+    cancellation: CancellationToken,
+) -> Result<bool, Error> {
+    test_connection(config, cwd, cancellation)
+        .await
+        .map(|result| {
+            matches!(
+                result,
+                maka_agent_api::external::ExternalAcpTestResult::Connected { .. }
+            )
+        })
 }
 
 async fn discover_connected(
@@ -1080,14 +1135,21 @@ fn parse_quota_window(window: &str) -> Option<UsagePeriod> {
     (seconds > 0).then_some(UsagePeriod::Duration { seconds })
 }
 
-fn format_agent_version(name: &str, version: &str, protocol: &str) -> String {
+fn format_agent_identity(name: &str, version: &str) -> Option<String> {
     let name = name.trim();
     let version = version.trim();
     match (name.is_empty(), version.is_empty()) {
-        (false, false) => format!("{name} {version} ({protocol})"),
-        (false, true) => format!("{name} ({protocol})"),
-        (true, false) => format!("{version} ({protocol})"),
-        (true, true) => protocol.to_owned(),
+        (false, false) => Some(format!("{name} {version}")),
+        (false, true) => Some(name.to_owned()),
+        (true, false) => Some(version.to_owned()),
+        (true, true) => None,
+    }
+}
+
+fn format_agent_version(name: &str, version: &str, protocol: &str) -> String {
+    match format_agent_identity(name, version) {
+        Some(identity) => format!("{identity} ({protocol})"),
+        None => protocol.to_owned(),
     }
 }
 
@@ -4171,6 +4233,133 @@ rl.on('line', (line) => {
                 .await
                 .expect("non-ACP probe")
         );
+    }
+
+    #[tokio::test]
+    async fn test_connection_reports_connected_metadata_and_passes_env() {
+        let dir = TempDir::new().expect("temp dir");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let v2_agent = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 2,
+        info: {
+          name: 'mock-v2',
+          version: process.env.MOCK_ACP_VERSION || '2.0.0',
+          title: process.env.MOCK_ACP_TITLE || undefined,
+        },
+        capabilities: {},
+        authMethods: [],
+      },
+    });
+  }
+});
+"#;
+        let script = dir.path().join("test_v2.cjs");
+        fs::write(&script, v2_agent).expect("write mock ACP script");
+        let cmd = NativeCommand {
+            executable: "node".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::from([
+                ("MOCK_ACP_TITLE".into(), "Env V2".into()),
+                ("MOCK_ACP_VERSION".into(), "9.9.9".into()),
+            ]),
+        };
+        assert_eq!(
+            test_connection(&cmd, &cwd, CancellationToken::new())
+                .await
+                .expect("v2 test connection"),
+            maka_agent_api::external::ExternalAcpTestResult::Connected {
+                protocol_version: "ACP v2".into(),
+                agent: Some("Env V2 9.9.9".into()),
+            }
+        );
+
+        let v1_agent = r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: {
+          name: 'mock-v1',
+          version: '1.2.3',
+          title: process.env.MOCK_ACP_TITLE || undefined,
+        },
+        agentCapabilities: {},
+        authMethods: [],
+      },
+    });
+  }
+});
+"#;
+        let script = dir.path().join("test_v1.cjs");
+        fs::write(&script, v1_agent).expect("write mock ACP script");
+        let cmd = NativeCommand {
+            executable: "node".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::from([("MOCK_ACP_TITLE".into(), "Env V1".into())]),
+        };
+        assert_eq!(
+            test_connection(&cmd, &cwd, CancellationToken::new())
+                .await
+                .expect("v1 test connection"),
+            maka_agent_api::external::ExternalAcpTestResult::Connected {
+                protocol_version: "ACP v1".into(),
+                agent: Some("Env V1 1.2.3".into()),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn test_connection_reports_not_found_failed_and_cancelled() {
+        let dir = TempDir::new().expect("temp dir");
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let missing = NativeCommand {
+            executable: "maka-missing-acp-executable-7f3a9c".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        assert_eq!(
+            test_connection(&missing, &cwd, CancellationToken::new())
+                .await
+                .expect("missing executable"),
+            maka_agent_api::external::ExternalAcpTestResult::NotFound
+        );
+
+        let failing = node_script_command(dir.path(), "test_fail.cjs", "process.exit(1);");
+        match test_connection(&failing, &cwd, CancellationToken::new())
+            .await
+            .expect("failing script")
+        {
+            maka_agent_api::external::ExternalAcpTestResult::Failed { detail } => {
+                assert!(!detail.is_empty());
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        assert!(matches!(
+            test_connection(&failing, &cwd, cancellation).await,
+            Err(Error::Cancelled)
+        ));
     }
 
     #[tokio::test]

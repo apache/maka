@@ -96,6 +96,8 @@ export type RuntimeProtocol =
   | AgentExternalAgents
   | AgentExternalAcpCandidatesRead
   | AgentExternalAcpCandidates
+  | AgentExternalAcpTestRead
+  | AgentExternalAcpTestResult
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -1107,6 +1109,23 @@ export type AgentExternalModels =
     }
   | {
       kind: 'error';
+      detail: string;
+    };
+export type AgentExternalAcpTestResult =
+  | {
+      kind: 'connected';
+      protocolVersion: string;
+      agent?: string | null;
+    }
+  | {
+      kind: 'not_found';
+    }
+  | {
+      kind: 'unsupported';
+      detail: string;
+    }
+  | {
+      kind: 'failed';
       detail: string;
     };
 export type ExternalTaskId = string;
@@ -7002,6 +7021,13 @@ export interface AgentExternalAcpCandidate {
   executable: string;
   args: string[];
   configuredId?: string | null;
+}
+export interface AgentExternalAcpTestRead {
+  executable: string;
+  args?: string[];
+  env?: {
+    [k: string]: string | undefined;
+  };
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.

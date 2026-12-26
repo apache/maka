@@ -19,6 +19,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::executor::NativeRuntime;
 
@@ -232,4 +233,120 @@ pub struct ExternalAcpCandidate {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentExternalAcpTestRead")]
+pub struct ExternalAcpTestRead {
+    #[schemars(schema_with = "crate::executor::non_empty_text_schema")]
+    pub executable: String,
+    #[serde(default)]
+    #[schemars(schema_with = "crate::executor::command_args_schema")]
+    pub args: Vec<String>,
+    #[serde(default)]
+    #[schemars(schema_with = "crate::executor::command_env_schema")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl ExternalAcpTestRead {
+    pub fn validate(&self) -> Result<(), String> {
+        crate::executor::validate_command_fields(&self.executable, &self.args, &self.env).map_err(
+            |err| match err {
+                crate::executor::CommandFieldError::Executable => {
+                    "Executable command is invalid".into()
+                }
+                crate::executor::CommandFieldError::Args => {
+                    "Executable arguments are invalid".into()
+                }
+                crate::executor::CommandFieldError::Env => {
+                    "Environment variables are invalid".into()
+                }
+            },
+        )
+    }
+
+    pub fn as_command(&self) -> crate::executor::NativeCommand {
+        crate::executor::NativeCommand {
+            executable: self.executable.trim().to_owned(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "AgentExternalAcpTestResult")]
+pub enum ExternalAcpTestResult {
+    Connected {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+    NotFound,
+    Unsupported {
+        detail: String,
+    },
+    Failed {
+        detail: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(executable: &str) -> ExternalAcpTestRead {
+        ExternalAcpTestRead {
+            executable: executable.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_blank_control_and_nul_inputs() {
+        assert!(read("agent").validate().is_ok());
+        assert!(read("").validate().is_err());
+        assert!(read("   ").validate().is_err());
+        assert!(read("agent\n").validate().is_err());
+        assert!(read("ag\u{7}ent").validate().is_err());
+
+        let mut args = read("agent");
+        args.args = vec!["ok".into(), "with\u{0}nul".into()];
+        assert!(args.validate().is_err());
+
+        let mut env = read("agent");
+        env.env.insert("KEY\u{0}".into(), "value".into());
+        assert!(env.validate().is_err());
+        let mut env = read("agent");
+        env.env.insert("KEY".into(), "va\u{0}lue".into());
+        assert!(env.validate().is_err());
+        let mut env = read("agent");
+        env.env.insert("=KEY".into(), "value".into());
+        assert!(env.validate().is_err());
+        let mut env = read("agent");
+        env.env.insert("  ".into(), "value".into());
+        assert!(env.validate().is_err());
+        let mut env = read("agent");
+        env.env.insert("KEY\u{1}".into(), "value".into());
+        assert!(env.validate().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_valid_inputs() {
+        let mut input = read("  agent  ");
+        input.args = vec!["--acp".into(), "with space".into()];
+        input.env.insert("MOCK_KEY".into(), "mock-value".into());
+        input.env.insert("OTHER".into(), String::new());
+        assert!(input.validate().is_ok());
+        assert_eq!(input.as_command().executable, "agent");
+        assert_eq!(input.as_command().args, vec!["--acp", "with space"]);
+        assert_eq!(
+            input.as_command().env.get("MOCK_KEY").map(String::as_str),
+            Some("mock-value")
+        );
+    }
 }

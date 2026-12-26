@@ -71576,6 +71576,108 @@ export const contracts: {
           },
           resources: {},
         },
+        testExternalAcpAgent: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpTestRead',
+            type: 'object',
+            properties: {
+              executable: {
+                type: 'string',
+                minLength: 1,
+                pattern:
+                  '^[^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f][^\\u0000-\\u001f\\u007f-\\u009f]*$',
+              },
+              args: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                  pattern: '^[^\\u0000]*$',
+                },
+                default: [],
+              },
+              env: {
+                type: 'object',
+                propertyNames: {
+                  type: 'string',
+                  pattern:
+                    '^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$',
+                },
+                additionalProperties: {
+                  type: 'string',
+                  pattern: '^[^\\u0000]*$',
+                },
+                default: {},
+              },
+            },
+            additionalProperties: false,
+            required: ['executable'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentExternalAcpTestResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'connected',
+                  },
+                  protocolVersion: {
+                    type: 'string',
+                  },
+                  agent: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'protocolVersion'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'unsupported',
+                  },
+                  detail: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'detail'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'failed',
+                  },
+                  detail: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'detail'],
+              },
+            ],
+          },
+          resources: {},
+        },
         testScheduleScript: {
           mode: 'mutation',
           input: {
