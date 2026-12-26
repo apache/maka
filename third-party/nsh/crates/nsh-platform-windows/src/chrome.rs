@@ -1723,6 +1723,11 @@ pub(crate) fn press_lost(surface: &Surface, hwnd: HWND) {
     if surface.chrome.nc_rbutton.get() == Some(hwnd) {
         surface.chrome.nc_rbutton.set(None);
     }
+    if let Some(shell) = crate::window::shell(hwnd)
+        && shell.pressed.replace(0) != 0
+    {
+        invalidate_buttons(surface, hwnd);
+    }
     if take_press(surface, hwnd).is_none() {
         return;
     }
@@ -5211,6 +5216,11 @@ mod tests {
         // Client mouse movement also clears any lingering pressed state.
         shell.pressed.set(HTMINBUTTON);
         client_mouse_moved(&surface, hwnd);
+        assert_eq!(shell.pressed.get(), 0);
+
+        // `press_lost` (e.g. `WM_CANCELMODE`, window resize/activation loss) also clears `pressed`.
+        shell.pressed.set(HTCLOSE);
+        press_lost(&surface, hwnd);
         assert_eq!(shell.pressed.get(), 0);
 
         app.stop();

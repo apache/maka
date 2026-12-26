@@ -250,8 +250,9 @@ fn history_key_event_kind(kind: COREWEBVIEW2_KEY_EVENT_KIND) -> bool {
 }
 
 /// Converts a WebView2 `AcceleratorKeyPressed` key-down event into an NSH
-/// [`KeyEvent`], folding `IsMenuKeyDown` / `SYSTEM_KEY_DOWN` into `alt` and
-/// marking `translated: false` (WebView2 never queues `WM_CHAR` on NSH's HWND).
+/// [`KeyEvent`], folding `IsMenuKeyDown` into `alt` (without forcing `alt` on
+/// bare `F10`/`Shift+F10` `SYSTEM_KEY_DOWN` events) and marking
+/// `translated: false` (WebView2 never queues `WM_CHAR` on NSH's HWND).
 fn accelerator_key_event(
     kind: COREWEBVIEW2_KEY_EVENT_KIND,
     vk: u32,
@@ -263,7 +264,7 @@ fn accelerator_key_event(
     }
     let vk = u16::try_from(vk).ok()?;
     let sys = kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
-    if status.IsMenuKeyDown.as_bool() || sys {
+    if status.IsMenuKeyDown.as_bool() {
         modifiers.alt = true;
     }
     Some(crate::input::KeyEvent {
@@ -2468,6 +2469,7 @@ impl WebItem {
     }
 
     /// Whether a system alert dialog currently covers this web view's window.
+    #[cfg(test)]
     fn dialog_shown(&self) -> bool {
         self.surface.upgrade().is_some_and(|surface| {
             self.window_id(&surface)
@@ -9989,6 +9991,51 @@ mod tests {
         crate::keymap::clear(surface);
         // SAFETY: destroys this test's own hidden host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn accelerator_key_event_distinguishes_bare_f10_from_alt_f10() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_F10;
+
+        let bare_status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        let bare = accelerator_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            VK_F10.0 as u32,
+            bare_status,
+            Modifiers::default(),
+        )
+        .expect("bare F10 key event");
+        assert!(bare.sys);
+        assert!(!bare.modifiers.alt);
+        assert!(!bare.modifiers.shift);
+
+        let shift_f10 = accelerator_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            VK_F10.0 as u32,
+            bare_status,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        )
+        .expect("Shift+F10 key event");
+        assert!(shift_f10.sys);
+        assert!(!shift_f10.modifiers.alt);
+        assert!(shift_f10.modifiers.shift);
+
+        let alt_status = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            IsMenuKeyDown: windows::core::BOOL(1),
+            ..Default::default()
+        };
+        let alt_f10 = accelerator_key_event(
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+            VK_F10.0 as u32,
+            alt_status,
+            Modifiers::default(),
+        )
+        .expect("Alt+F10 key event");
+        assert!(alt_f10.sys);
+        assert!(alt_f10.modifiers.alt);
     }
 }
 

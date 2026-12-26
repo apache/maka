@@ -1872,7 +1872,11 @@ fn handle(
         }
     }
     match msg {
-        WM_CANCELMODE | WM_DESTROY => crate::popup_menu::cancel_for_owner(hwnd),
+        WM_CANCELMODE => {
+            crate::popup_menu::cancel_for_owner(hwnd);
+            crate::chrome::press_lost(surface, hwnd);
+        }
+        WM_DESTROY => crate::popup_menu::cancel_for_owner(hwnd),
         WM_ACTIVATE
             if !activation_active(wparam)
                 && !crate::popup_menu::is_menu_window(HWND(lparam.0 as _)) =>
