@@ -189,10 +189,10 @@ impl Scheduler {
                     "Async Code Mode scripts inherit the session’s preapproved nestable tools, including Room, plugin and MCP tools (see ALL_TOOLS). ",
                     "In Bot sessions, scripts bypass the chat’s coordination-only limit and can use all preapproved workspace, Shell, network, plugin and MCP tools within the sandbox (use test_script to inspect live schemas for the full set in ALL_TOOLS). ",
                     "Interactive and Run-only tools, ScheduledTask and ManageMemory are excluded. Checks default to every 60 seconds and run for up to 30 seconds. Shell is synchronous only, without PTY or extra permissions. ",
-                    "A failed script check wakes the owning conversation once per failure streak, even for agent_run, without consuming maxFires. ",
+                    "A failed script check wakes the owning conversation once per failure streak, even for agent_run, without consuming maxFires; discovery script failures are recorded on the plan. ",
                     "Return true, false, or {trigger, dedupeKey, summary, data, state}. Only the boolean trigger is required in an object. Without dedupeKey, boolean checks fire on the first true and rearm only after a false check. With dedupeKey (string up to 64 KiB; empty/null omitted), a true check fires whenever dedupeKey differs from the last fired key, even on consecutive true checks or across false checks—use an event-specific key (e.g. commit SHA, comment ID, or state fingerprint), not a static constant (a static key fires once and never again). Summary and data accompany the message. Use text(...) for diagnostic output. ",
                     "Use state for the persisted JSON cursor/snapshot (up to 64 KiB): read it with load(\"state\"), update it via the returned state field or store(\"state\", value), omit state to keep it, or pass null to clear it. Preview with mode test_script, source and optional state (executes once without saving a task); pass a synthetic prior state to test the trigger: true branch (including dedupeKey, summary, and data) before creating the task. ",
-                    "A new discovery plan waits for user approval. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
+                    "A new discovery plan waits for user approval. A discovery plan can use a script schedule to watch for source changes: each check runs with the plan's approved discovery tools, and a trigger's summary and data are passed to the investigation. While handling an approved discovery's report, the Bot can schedule a one-time follow-up using the same tool profile and authority. Set workerTools when requesting a specific profile. Check approved in the result. If false, ask the user to approve the plan in Proactive Discovery. Keep successful background scheduling confirmations internal and share material findings separately. Only the user can resume a discovery plan they paused. ",
                     "Times are Unix milliseconds; timezone is an IANA name (defaults to UTC) and script startAt is optional (omit to run the first check immediately and repeat every everySeconds; pass a future Unix ms timestamp to delay, or 0 for epoch alignment). List orders active and errored tasks first with revisions; pass nextCursor back as after (if automations change mid-pagination, list returns scheduler_list_changed and should be restarted without after). Use mode get to inspect full task details including script source, scriptState, lastDedupeKey, consecutiveErrors, and runs; use mode update to patch an existing task in place while preserving scriptState.",
                 ).into(),
                 input_schema: serde_json::to_value(schemars::schema_for!(ToolRequest<Input>)).expect("task tool schema"),
@@ -587,9 +587,6 @@ impl Owner {
                                         {
                                             return Err("discovery_requires_bot".into());
                                         }
-                                        if matches!(schedule, ToolSchedule::Script { .. }) {
-                                            return Err("discovery_requires_time_schedule".into());
-                                        }
                                         ScheduledEffect::Discovery {
                                             target: target.clone(),
                                             model: model.clone(),
@@ -746,10 +743,6 @@ impl Owner {
                                 {
                                     return Err("scheduler_authorization_changed".into());
                                 }
-                            }
-                            if is_discovery && matches!(schedule, Some(ToolSchedule::Script { .. }))
-                            {
-                                return Err("discovery_requires_time_schedule".into());
                             }
                             if saved.plan.pending.is_some() {
                                 let changes_schedule = schedule.is_some();
@@ -2491,5 +2484,187 @@ mod tests {
             after_allowed["detail"]["task"]["schedule"]["source"], "return { trigger: false };",
             "{after_allowed}"
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_script_trigger_admits_worker_with_trigger_context() {
+        let seen_prompt = Arc::new(Mutex::new(None::<String>));
+        let read_path = Arc::new(Mutex::new(String::new()));
+        let seen_prompt_cb = seen_prompt.clone();
+        let read_path_cb = read_path.clone();
+        let mock = mock_ai(Arc::default(), move |_, request, _| {
+            let seen_prompt = seen_prompt_cb.clone();
+            let read_path = read_path_cb.clone();
+            async move {
+                let user = last_user(&request).to_owned();
+                if user.contains("[Trigger context]") {
+                    *seen_prompt.lock().await = Some(user);
+                }
+                if tools_after_last_user(&request) == 0 {
+                    tool_call(
+                        "read".into(),
+                        "Read",
+                        json!({"path": read_path.lock().await.clone()}),
+                    )
+                } else {
+                    tool_call(
+                        "complete".into(),
+                        "DiscoveryComplete",
+                        json!({"request":{"kind":"no_report","note":"checked"}}),
+                    )
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, true).await;
+        let file = std::path::Path::new(&fx.ws_path).join("watch.txt");
+        tokio::fs::write(&file, "changed").await.unwrap();
+        *read_path.lock().await = file.to_string_lossy().into_owned();
+        let bot = fx
+            .mutate(
+                "openBot",
+                json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+            )
+            .await;
+        let id = bot["sessionId"].as_str().unwrap().to_owned();
+        let observed = fx.query("observe", json!({"sessionId": id})).await;
+        let s = &observed["session"];
+        let backend = fx.backend();
+        let path_json = serde_json::to_string(&*read_path.lock().await).unwrap();
+        let script = format!(
+            "const state = load(\"state\"); if (state?.done) return false; const read = await tools.Read({{ path: {path_json} }}); return {{ trigger: true, summary: \"watch.txt changed to \" + read.value.content + \" shell=\" + typeof tools.Shell, data: {{ file: \"watch.txt\" }}, state: {{ done: true }} }};"
+        );
+        let input = json!({
+            "timezone": "UTC",
+            "misfire": "latest",
+            "task": {
+                "title": "Source watch",
+                "intentBody": "Investigate changed source",
+                "maxFires": null,
+                "expiresAt": null,
+                "schedule": {
+                    "kind": "script",
+                    "source": script,
+                    "everySeconds": 1,
+                    "startAt": now_ms() + 100
+                },
+                "effect": {
+                    "kind": "discovery",
+                    "target": {
+                        "sessionId": s["id"],
+                        "workspace": s["workspace"],
+                        "permissions": s["permissions"],
+                        "boundaryRevision": s["boundaryRevision"],
+                        "binding": s["binding"]
+                    },
+                    "model": {
+                        "connectionId": backend["connectionId"],
+                        "modelId": backend["modelId"]
+                    },
+                    "thinkingLevel": null,
+                    "workerTools": "read_only"
+                }
+            }
+        });
+        let created = fx
+            .mutate("schedule", json!({"kind": "create", "input": input}))
+            .await;
+        assert_eq!(created["kind"], "committed", "{created}");
+        let task_id = created["taskId"].as_str().unwrap().to_owned();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if seen_prompt.lock().await.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("script-triggered discovery should reach the worker");
+        let prompt = seen_prompt.lock().await.clone().unwrap();
+        assert!(
+            prompt.contains("Summary: watch.txt changed to changed shell=undefined"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Data: {\"file\":\"watch.txt\"}"),
+            "{prompt}"
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let got = fx
+                    .query("schedules", json!({"kind": "get", "taskId": task_id}))
+                    .await;
+                if got["detail"]["task"]["runs"]
+                    .as_array()
+                    .is_some_and(|runs| runs.iter().any(|run| run["outcome"] == "ok"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("discovery report should settle");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bot_creates_paused_discovery_script_plan_until_user_approval() {
+        let mock = mock_ai(Arc::default(), |_, request, _| async move {
+            if last_user(&request) == "create-source-watch" {
+                if tools_after_last_user(&request) == 0 {
+                    return tool_call(
+                        "create".into(),
+                        "ScheduledTask",
+                        json!({"request":{
+                            "mode":"create",
+                            "title":"Source watch",
+                            "intentBody":"Investigate changed source",
+                            "effect":"discovery",
+                            "workerTools":"read_only",
+                            "schedule":{
+                                "kind":"script",
+                                "source":"return false;",
+                                "everySeconds":1
+                            }
+                        }}),
+                    );
+                }
+                return reply("waiting for approval");
+            }
+            reply("ok")
+        })
+        .await;
+        let fx = Boundary::open_full(mock, true, "workspace_write", None, None, true, false).await;
+        let bot = fx
+            .mutate(
+                "openBot",
+                json!({"workspace":{"kind":"directory","path":fx.ws_path}}),
+            )
+            .await;
+        let id = bot["sessionId"].as_str().unwrap().to_owned();
+        let sent = fx
+            .send(
+                &id,
+                json!({"message":"create-source-watch","backend":fx.backend()}),
+            )
+            .await;
+        fx.wait_done(&id, &sent).await;
+        let page = fx
+            .query("schedules", json!({"kind":"discovery","sessionId":id}))
+            .await;
+        let task = page["tasks"]
+            .as_array()
+            .and_then(|tasks| tasks.iter().find(|task| task["title"] == "Source watch"))
+            .unwrap_or_else(|| panic!("missing discovery script task: {page}"))
+            .clone();
+        assert_eq!(task["schedule"]["kind"], "script", "{task}");
+        assert_eq!(task["approved"], false, "{task}");
+        let detail = fx
+            .query("schedules", json!({"kind":"get","taskId":task["id"]}))
+            .await;
+        assert_eq!(detail["detail"]["task"]["status"], "paused", "{detail}");
+        fx.shutdown().await;
     }
 }

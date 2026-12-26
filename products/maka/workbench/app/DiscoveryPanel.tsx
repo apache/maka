@@ -82,6 +82,8 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
+  codeTextStyle,
+  fontSizes,
   lineWidth,
   quietFocusStyle,
   radius,
@@ -1083,9 +1085,38 @@ export function DiscoveryDialog(props: Props & { close(): void }) {
             <If
               when={!editingPlan() || editingPlan()!.task.schedule.kind === 'interval'}
               else={
-                <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                  {tr('Discovery existing schedule')}
-                </Text>
+                <View style={{ gap: 6 }}>
+                  <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                    {tr('Discovery existing schedule')}
+                  </Text>
+                  <If when={editingPlan()?.task.schedule.kind === 'script'}>
+                    {() => (
+                      <View
+                        style={{
+                          padding: 12,
+                          borderRadius: radius(8),
+                          backgroundColor: C.surface,
+                          borderWidth: lineWidth(),
+                          borderColor: C.lineSoft,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            ...codeTextStyle,
+                            fontSize: fontSizes.caption,
+                            color: C.text,
+                            userSelect: 'text',
+                          }}
+                        >
+                          {(() => {
+                            const schedule = editingPlan()?.task.schedule;
+                            return schedule?.kind === 'script' ? schedule.source : '';
+                          })()}
+                        </Text>
+                      </View>
+                    )}
+                  </If>
+                </View>
               }
             >
               <SettingsSelect

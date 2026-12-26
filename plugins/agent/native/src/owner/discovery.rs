@@ -43,7 +43,7 @@ pub(super) const MEMORY: &str = "DiscoveryMemory";
 pub(super) const VISIBLE_TOOLS: &[&str] = &[COMPLETE, MEMORY];
 pub(super) const MODEL_ROUTE_CHANGED: &str = "background_model_route_changed";
 pub(super) const APPROVED_MODEL_UNAVAILABLE: &str = "background_model_unavailable";
-const RECALL_TOOLS: &[&str] = &["Recall", "RecallMore", "RecallMaterial"];
+pub(super) const RECALL_TOOLS: &[&str] = &["Recall", "RecallMore", "RecallMaterial"];
 const ACTIVE: &str = "discovery/active";
 mod context;
 mod records;
@@ -956,6 +956,19 @@ impl Owner {
             &job.approval.target.workspace.path,
             timezone,
         ));
+        if let Some(payload) = &fire.trigger_payload {
+            use std::fmt::Write as _;
+            prompt.push_str("\n\n[Trigger context]");
+            if let Some(summary) = &payload.summary {
+                write!(prompt, "\nSummary: {summary}").expect("write prompt");
+            }
+            if let Some(data) = &payload.data {
+                write!(prompt, "\nData: {data}").expect("write prompt");
+            }
+            if let Some(key) = &payload.dedupe_key {
+                write!(prompt, "\nDedupe key: {key}").expect("write prompt");
+            }
+        }
         if history_allowed {
             prompt.push_str(&self.discovery_opening(job, previous, allowed_tools).await?);
         }

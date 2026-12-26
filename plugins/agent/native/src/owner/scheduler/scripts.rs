@@ -57,10 +57,75 @@ impl Owner {
         {
             return Err("Conversation access changed. Update this automation to continue.".into());
         }
-        self.check_automation(
+        self.run_script_check(
             &target.session_id,
             config,
             approval.sandbox_ceiling().unwrap_or(&Sandbox::Disabled),
+            source,
+            prev_state,
+        )
+        .await
+    }
+
+    pub(super) async fn check_discovery_script(
+        self: &Arc<Self>,
+        approval: &super::super::notifications::BackgroundApproval,
+        tools: &super::DiscoveryToolGrant,
+        source: String,
+        prev_state: Option<&str>,
+    ) -> Result<ScriptOutcome, String> {
+        let target = &approval.target;
+        if !self.settings.bot || !self.settings.scheduled_tasks || !self.bot.is(&target.session_id)
+        {
+            return Err("discovery_cancelled".into());
+        }
+        let session = self.session(&target.session_id).await?;
+        super::super::discovery::check_target(&session, target)?;
+        let configured = session.configuration.tools.clone();
+        let allowed: Vec<String> = tools
+            .names
+            .iter()
+            .filter(|name| {
+                name.as_str() != super::super::discovery::COMPLETE
+                    && name.as_str() != super::super::discovery::MEMORY
+                    && (self.settings.recall
+                        || !super::super::discovery::RECALL_TOOLS.contains(&name.as_str()))
+                    && configured
+                        .as_ref()
+                        .is_none_or(|configured| configured.contains(name))
+            })
+            .cloned()
+            .collect();
+        let mut config = session.configuration;
+        config.tools = Some(allowed);
+        if tools.profile == DiscoveryWorkerTools::ReadOnly {
+            config.permissions = super::super::discovery::permissions();
+        }
+        self.run_script_check(
+            &target.session_id,
+            config,
+            approval
+                .sandbox_ceiling
+                .as_ref()
+                .unwrap_or(&Sandbox::Disabled),
+            source,
+            prev_state,
+        )
+        .await
+    }
+
+    async fn run_script_check(
+        self: &Arc<Self>,
+        session_id: &str,
+        config: ResolvedConfiguration,
+        ceiling: &Sandbox,
+        source: String,
+        prev_state: Option<&str>,
+    ) -> Result<ScriptOutcome, String> {
+        self.check_automation(
+            session_id,
+            config,
+            ceiling,
             source,
             prev_state,
             self.stop.child_token(),
