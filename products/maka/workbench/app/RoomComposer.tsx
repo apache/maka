@@ -118,6 +118,7 @@ import {
   replaceInlineRoleMention,
   roomAuthorMember,
   roomMemberId,
+  roomSessionId,
   roomMentionAt,
   roomResult,
   stripInlineMention,
@@ -1576,7 +1577,9 @@ export function RoomComposer(props: {
               selection.set(value);
               historyCursor.set(touchPromptHistoryCursor(historyCursor(), text(), value));
             }}
-            onOpenSessionReference={({ sessionId }) => props.openAgent(sessionId)}
+            onOpenSessionReference={({ rootId, sessionId }) =>
+              props.openAgent(roomSessionId(sessionId, rootId))
+            }
             onSubmit={() => {
               const candidate = pickerOpen() ? visibleChoices()[choice()] : undefined;
               if (candidate) void selectChoice(candidate);

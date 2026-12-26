@@ -39,6 +39,8 @@ import {
   interleavePeerGroups,
   matchesBotMentionQuery,
   sessionInvocation,
+  sessionMentionGroups,
+  stripSessionReference,
 } from '../../../../plugins/agent/composer/ui/composerCompletionSyntax.ts';
 
 const localRoot = {
@@ -572,6 +574,22 @@ test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cove
     }),
     'root-local',
   );
+});
+
+test('mentions keep current sessions first and preserve peer identity across insertion and detach', () => {
+  const local = { kind: 'agent', id: 'same', title: 'Build' };
+  const rootId = 'a'.repeat(64);
+  const peer = { ...local, rootId, rootName: 'Studio' };
+  const other = { ...peer, rootId: 'b'.repeat(64), rootName: 'Laptop' };
+  const bot = { ...peer, isBot: true, id: 'bot', title: 'Baka' };
+  assert.deepEqual(sessionMentionGroups([bot, local, other, peer]), [
+    [local],
+    [bot, peer],
+    [other],
+  ]);
+  const remote = sessionInvocation(peer);
+  assert.equal(remote, `[@Build (Studio)](maka://root/${rootId}/session/same)`);
+  assert.equal(stripSessionReference(`${sessionInvocation(local)} ${remote}`, local.id), remote);
 });
 
 test('cross-computer Bot @ mentions qualify computer name, match computer names, and interleave peer conversations', () => {

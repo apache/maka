@@ -6145,21 +6145,29 @@ function projectComposerCompletion(
           );
         }
       }
+      const needle = query.trim().toLowerCase();
       const [rooms, conversations, ...peerLists] = await Promise.all([
         searchSessions(host, 'room', query),
         searchSessions(host, 'agent', query),
         ...peerRoots.map(async (root) => {
           try {
-            const found = await directory!.searchAgents(root.rootId, query);
+            const found = await directory!.searchAgents(root.rootId, '');
             const peerBotId = peerBotIds.get(root.rootId) ?? null;
             return found
-              .filter((session) => session.id !== peerBotId)
+              .filter(
+                (session) =>
+                  session.id !== peerBotId &&
+                  (!needle ||
+                    session.title.toLowerCase().includes(needle) ||
+                    root.name.toLowerCase().includes(needle)),
+              )
               .map((session) => ({
                 ...session,
                 rootId: root.rootId,
                 rootName: root.name,
               }));
-          } catch {
+          } catch (reason) {
+            console.warn('Could not list conversation references:', root.rootId, reason);
             return [];
           }
         }),
@@ -6167,11 +6175,12 @@ function projectComposerCompletion(
       const filteredLocalConversations = ownBotId
         ? conversations.filter((session) => session.id !== ownBotId)
         : conversations;
-      const mergedConversations = interleavePeerGroups(
-        [filteredLocalConversations, ...peerLists],
-        12,
-      );
-      return [...botCandidates, ...rooms, ...mergedConversations];
+      return [
+        ...botCandidates,
+        ...rooms,
+        ...filteredLocalConversations,
+        ...interleavePeerGroups(peerLists, 12),
+      ];
     },
     async notes(query) {
       try {

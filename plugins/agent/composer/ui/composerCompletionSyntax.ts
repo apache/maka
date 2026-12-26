@@ -263,9 +263,7 @@ export function sessionInvocation(
 ): string {
   const baseTitle = session.title || (session.isBot ? 'Baka' : session.id);
   const displayTitle =
-    session.isBot && session.rootId && session.rootName
-      ? `${baseTitle} (${session.rootName})`
-      : baseTitle;
+    session.rootId && session.rootName ? `${baseTitle} (${session.rootName})` : baseTitle;
   const label = displayTitle.replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\\\]/]/g, '\\$&');
   const marker = session.kind === 'room' ? '#' : '@';
   const target = session.rootId
@@ -290,6 +288,25 @@ export function matchesBotMentionQuery(rawQuery: string, computerName?: string):
   return targets.some(
     (target) => target.includes(query) || target.replace(/\s+/g, '').includes(compactQuery),
   );
+}
+
+export function sessionMentionGroups<T extends { rootId?: string; isBot?: boolean; kind: string }>(
+  sessions: readonly T[],
+) {
+  const current = sessions.filter((session) => !session.rootId);
+  const peers = new Map<string, T[]>();
+  for (const session of sessions) {
+    if (!session.rootId) continue;
+    const group = peers.get(session.rootId);
+    if (group) group.push(session);
+    else peers.set(session.rootId, [session]);
+  }
+  return [
+    current.filter((session) => session.isBot),
+    current.filter((session) => session.kind === 'room').slice(0, 8),
+    current.filter((session) => !session.isBot && session.kind === 'agent').slice(0, 12),
+    ...peers.values(),
+  ].filter((items) => items.length > 0);
 }
 
 export function interleavePeerGroups<T>(groups: readonly (readonly T[])[], limit: number): T[] {
@@ -318,7 +335,7 @@ export function interleavePeerGroups<T>(groups: readonly (readonly T[])[], limit
 export function stripSessionReference(draft: string, sessionId: string): string {
   const id = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const reference = new RegExp(
-    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://(?:root/[a-f0-9]{64}/)?session/${id}\\)[ \\t]*`,
+    `[ \\t]*\\[[@#](?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://session/${id}\\)[ \\t]*`,
     'g',
   );
   return draft.replace(reference, (found, at: number) => {

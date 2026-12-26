@@ -47,6 +47,7 @@ import {
   parseFileCompletionQuery,
   referenceEdit,
   sessionInvocation,
+  sessionMentionGroups,
   validSelection,
 } from './composerCompletionSyntax.ts';
 import type { CompletionToken, Selection } from './composerCompletionSyntax.ts';
@@ -569,23 +570,12 @@ export function createComposerCompletion(options: Options) {
     const sessions = (await read.owner.completion.sessions(read.inputQuery)).filter(
       (session) => session.rootId !== undefined || session.id === '' || session.id !== activeId,
     );
-    const bots = sessions.filter((session) => session.isBot);
-    const rooms = sessions
-      .filter((session) => !session.isBot && session.kind === 'room')
-      .slice(0, 8);
-    const conversations = sessions
-      .filter((session) => !session.isBot && session.kind === 'agent')
-      .slice(0, 12);
-    const groups = [
-      { kind: 'bot' as const, items: bots },
-      { kind: 'room' as const, items: rooms },
-      { kind: 'conversation' as const, items: conversations },
-    ].filter((group) => group.items.length > 0);
+    const groups = sessionMentionGroups(sessions);
     appendRows(
       read,
       groups.flatMap((group, groupIndex) =>
-        group.items.map((session, index) => {
-          if (group.kind === 'bot') {
+        group.map((session, index) => {
+          if (session.isBot) {
             const botId = session.id;
             const resolve = session.resolveSessionId;
             return row(read, {
@@ -600,30 +590,29 @@ export function createComposerCompletion(options: Options) {
                     },
                   }),
               title: session.title || tr('Baka'),
-              detail: session.rootName,
+              detail: session.rootId ? undefined : session.rootName,
               get heading() {
-                return tr('Baka');
+                return session.rootId ? session.rootName : tr('Baka');
               },
               divider: index === 0 && groupIndex > 0,
               icon: 'baka',
             });
           }
-          const room = group.kind === 'room';
-          const duplicate = group.items.some(
+          const room = session.kind === 'room';
+          const duplicate = group.some(
             (other) => other !== session && other.title === session.title,
           );
           const folder = duplicate
             ? session.workspace.path.split(/[\\/]/).filter(Boolean).at(-1)
             : undefined;
-          const detailParts = [session.rootName, folder].filter(Boolean);
           return row(read, {
             id: `session:${session.rootId ?? 'local'}:${session.id}`,
             kind: 'insert',
             insert: sessionInvocation(session),
             title: session.title,
-            detail: detailParts.length > 0 ? detailParts.join(' · ') : undefined,
+            detail: folder,
             get heading() {
-              return tr(room ? 'Rooms' : 'Conversations');
+              return session.rootName ?? tr(room ? 'Rooms' : 'Conversations');
             },
             divider: index === 0 && groupIndex > 0,
             icon: room ? 'symbol' : 'conversation',
