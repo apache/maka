@@ -271,6 +271,7 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
                 | Inline::Strikethrough { content }
                 | Inline::Underline { content }
                 | Inline::Highlight { content, .. }
+                | Inline::CodeMarked { content }
                 | Inline::SearchMatch { content, .. }
                 | Inline::TextStyle { content, .. }
                 | Inline::Superscript { content }
@@ -758,6 +759,11 @@ impl Cut {
                 Inline::Text { text } => self.take(text).map(Inline::text),
                 Inline::Keyboard { text } => self.take(text).map(|text| Inline::Keyboard { text }),
                 Inline::Code { code } => self.take(code).map(|code| Inline::Code { code }),
+                Inline::CodeMarked { content } => {
+                    let mut text = String::new();
+                    super::document::inline_text(content, &mut text);
+                    self.take(&text).map(|code| Inline::Code { code })
+                }
                 Inline::Source { content, .. } | Inline::Mark { content, .. } => {
                     out.extend(self.inlines(content));
                     None
@@ -1233,6 +1239,11 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Superscript { content } => tag("sup", content, out),
         Inline::Subscript { content } => tag("sub", content, out),
         Inline::Small { content } => tag("small", content, out),
+        Inline::CodeMarked { content } => {
+            let mut code = String::new();
+            super::document::inline_text(content, &mut code);
+            md_inlines(&[Inline::Code { code }], out);
+        }
         Inline::Code { code } => {
             // The delimiter is longer than any run of backticks inside, and
             // a space on each side keeps a backtick from touching it or a
@@ -1534,6 +1545,13 @@ fn html_inline(inline: &Inline, out: &mut String) {
         Inline::Superscript { content } => tag("sup", content, out),
         Inline::Subscript { content } => tag("sub", content, out),
         Inline::Small { content } => tag("small", content, out),
+        Inline::CodeMarked { content } => {
+            let mut code = String::new();
+            super::document::inline_text(content, &mut code);
+            out.push_str("<code>");
+            escape(&code, out);
+            out.push_str("</code>");
+        }
         Inline::Code { code } => {
             out.push_str("<code>");
             escape(code, out);

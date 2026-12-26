@@ -258,6 +258,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     return <Split input={props.input} />;
   };
   const Preview = (props: { input: ConversationPreviewInput }) => views.preview(props.input);
+  let roomFindHandler: (() => boolean) | null = null;
   const commands: UiExports<JSX.Element> = Object.fromEntries(
     [
       'commands',
@@ -286,8 +287,13 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       id,
       {
         kind: 'command' as const,
-        enabled: (input: UiCommandContext) => owner(input.sessionId)?.enabled(id) ?? false,
-        run: (input: UiCommandContext) => owner(input.sessionId)?.run(id, input.argument),
+        enabled: (input: UiCommandContext) =>
+          (id === 'find' && roomFindHandler !== null) ||
+          (owner(input.sessionId)?.enabled(id) ?? false),
+        run: (input: UiCommandContext) => {
+          if (id === 'find' && roomFindHandler?.()) return;
+          return owner(input.sessionId)?.run(id, input.argument);
+        },
       },
     ]),
   );
@@ -308,6 +314,12 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               input={input}
               sideAskMode={window.selectionAskMode}
               deliverSidePrompt={(sessionId, action) => window.prompt?.(sessionId, action) ?? false}
+              registerFind={(handler) => {
+                roomFindHandler = handler;
+                return () => {
+                  if (roomFindHandler === handler) roomFindHandler = null;
+                };
+              }}
               renderAgentSide={(side) => (
                 <AgentSide
                   input={{

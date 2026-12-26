@@ -194,7 +194,7 @@ export function RoomHeaderControls(props: {
   onOpenSpaces?: () => void;
   onOpenAgent(id: string): void;
   onOpenMembers(): void;
-  onJump(messageId: string): void;
+  onJump(messageId: string, query?: string): void;
   onUnpin(messageId: string): void;
   menuItems?: JSX.Element;
 }) {
@@ -676,9 +676,9 @@ export function RoomHeaderControls(props: {
             sessionId={props.sessionId}
             host={props.host}
             name={props.name}
-            onJump={(id) => {
+            onJump={(id, searchText) => {
               searchOpen.set(false);
-              props.onJump(id);
+              props.onJump(id, searchText);
             }}
           />
         </Popover>
@@ -770,7 +770,7 @@ function RoomSearchPopoverBody(props: {
   sessionId: string;
   host: Host;
   name(id: string): string;
-  onJump(messageId: string): void;
+  onJump(messageId: string, query?: string): void;
 }) {
   const query = signal('');
   const results = signal<SearchMatch[]>([]);
@@ -857,7 +857,7 @@ function RoomSearchPopoverBody(props: {
             {(match) => (
               <Button
                 accessibilityLabel={formatRoomPreviewText(match().snippet)}
-                onPress={() => props.onJump(match().message.id)}
+                onPress={() => props.onJump(match().message.id, query().trim() || undefined)}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',

@@ -2292,6 +2292,7 @@ impl Cx {
                     | Inline::Superscript { content }
                     | Inline::Subscript { content }
                     | Inline::Small { content }
+                    | Inline::CodeMarked { content }
                     | Inline::Link { content, .. } => indices(content, out),
                     _ => {}
                 }
@@ -2299,6 +2300,10 @@ impl Cx {
         }
         let mut held = Vec::new();
         indices(content, &mut held);
+        self.holding_match_indices(el, held)
+    }
+
+    fn holding_match_indices<E: Element>(&self, el: E, held: Vec<u32>) -> E {
         if held.is_empty() {
             return el;
         }
@@ -3447,7 +3452,7 @@ impl Cx {
             let wrap = wrapped.get();
             let last = tail.get();
             code.with(|block| {
-                if !block.content.is_empty() {
+                if !block.content.is_empty() || !block.search_matches.is_empty() {
                     return None;
                 }
                 let tokens = super::highlight::highlighted_now(block)?;
@@ -3532,16 +3537,47 @@ impl Cx {
         }))
     }
 
+    fn style_search_match(&self, span: Text, current: bool) -> Text {
+        let opacity = if current { 0.55 } else { 0.25 };
+        let span = span
+            .bg(move || SEARCH_MATCH.opacity(opacity))
+            .rounded(px(2.0));
+        let part = if current {
+            Part::CurrentSearchMatch
+        } else {
+            Part::SearchMatch
+        };
+        self.part(span, part)
+    }
+
     fn code_body(&self, code: &CodeBlock, key: &str) -> Text {
         match annotated(code) {
-            Some(content) => self.span(content, key),
-            None => match &self.highlighter {
-                Some(h) => text("").children(h.spans(code)),
-                None => match super::highlight::built_in(code) {
-                    Some(spans) => text("").children(spans),
-                    None => text(code.code.clone()),
-                },
-            },
+            Some(content) => self.holding_matches(self.span(content, key), content),
+            None => {
+                let held: Vec<u32> = code.search_matches.iter().map(|m| m.index).collect();
+                let body = match &self.highlighter {
+                    Some(h) if code.search_matches.is_empty() => text("").children(h.spans(code)),
+                    _ => {
+                        let mark_cx = self.clone();
+                        let mark = move |span: Text, current: bool| {
+                            mark_cx.style_search_match(span, current)
+                        };
+                        match super::highlight::built_in(code, mark.clone()) {
+                            Some(spans) => text("").children(spans),
+                            None if !code.search_matches.is_empty() => {
+                                text("").children(super::highlight::spans_with_matches(
+                                    &code.code,
+                                    &[],
+                                    &code.search_matches,
+                                    mark,
+                                ))
+                            }
+                            None => text(code.code.clone()),
+                        }
+                    }
+                };
+                self.holding_match_indices(body, held)
+            }
         }
     }
 
@@ -4284,6 +4320,9 @@ impl Cx {
                 };
                 self.part(code_span(inner), Part::Code).into_element()
             }
+            Inline::CodeMarked { content } => self
+                .part(code_span(self.span(content, key)), Part::Code)
+                .into_element(),
             Inline::Keyboard { text: keys } => {
                 if self.stream_frame.is_some() {
                     self.stream_offset
@@ -5313,6 +5352,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Strikethrough { content }
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
+        | Inline::CodeMarked { content }
         | Inline::SearchMatch { content, .. }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }

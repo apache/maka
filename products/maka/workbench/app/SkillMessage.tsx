@@ -19,6 +19,7 @@
 
 import { Text, View } from 'nsh';
 import type { JSX } from 'nsh';
+import type { BindSearchHighlight } from './conversationFindCore';
 import { RichInput } from './RichInput';
 import { MarkdownBody } from './MarkdownBody';
 import { SourceText } from './SourceText';
@@ -39,14 +40,18 @@ export function SkillMessage(props: {
   openSession?(sessionId: string): void;
   menu?(body: JSX.Element): JSX.Element;
   selection?: MessageSelection;
+  bindSearch?: BindSearchHighlight;
 }) {
   const wrap = (body: JSX.Element) => (props.menu ? props.menu(body) : body);
+  const plainSearch = props.bindSearch?.('plain');
+  const plainHighlight = plainSearch ? () => plainSearch.highlight() : undefined;
+  const hasPlainHighlight = () => (plainSearch?.ranges().length ?? 0) > 0;
   return (
     <If
       when={props.presentation().kind === 'markdown'}
       else={
         <If
-          when={props.presentation().kind === 'tokens'}
+          when={props.presentation().kind === 'tokens' && !hasPlainHighlight()}
           else={wrap(
             <View
               ref={(node) => props.selection?.bindArea('plain', node)}
@@ -59,7 +64,7 @@ export function SkillMessage(props: {
               }
             >
               <Text style={{ ...readingTextStyle(), color: C.text }}>
-                <SourceText row={props.row} sourceId={props.sourceId} />
+                <SourceText row={props.row} sourceId={props.sourceId} highlight={plainHighlight} />
               </Text>
             </View>,
           )}
@@ -120,6 +125,7 @@ export function SkillMessage(props: {
         userScroll={props.userScroll}
         menu={props.menu}
         selection={props.selection}
+        bindSearch={props.bindSearch}
       />
     </If>
   );

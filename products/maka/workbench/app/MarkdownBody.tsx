@@ -21,6 +21,11 @@ import type { JSX } from 'nsh';
 import { cleanup, computed, effect, platform, signal, Text, View } from 'nsh';
 import { SourceChip } from './AnswerSources';
 import { citationOffsets, type InlineCitation, type AnswerSource } from './answerCitations';
+import {
+  EMPTY_FIND_RANGES,
+  type BindSearchHighlight,
+  type FindTextRange,
+} from './conversationFindCore';
 import { hasTextPrefix, messageBytes, type Row } from './history';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MermaidView } from './MermaidView';
@@ -179,6 +184,7 @@ export function MarkdownBody(props: {
   row: () => Row;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
+  bindSearch?: BindSearchHighlight;
   sourceId: string;
   sessionId: string;
   compact?: boolean;
@@ -305,6 +311,7 @@ export function MarkdownBody(props: {
   const readingStyle = () => (props.compact ? secondaryTextStyle : readingTextStyle());
   const color = () => (props.compact && !props.fullColor ? C.muted : C.text);
   const blockGap = chatMarkdownBlockGap(props.compact);
+  const plainSearch = props.bindSearch?.('plain');
 
   const deferPrefixlessSource = () => {
     if (props.text !== undefined || !props.fillingPrefix?.()) return false;
@@ -351,7 +358,11 @@ export function MarkdownBody(props: {
             when={deferPrefixlessSource() && !prefixFallbackExpired()}
             else={
               <Text style={{ ...readingStyle(), color: color() }}>
-                <SourceText row={props.row} sourceId={props.sourceId} />
+                <SourceText
+                  row={props.row}
+                  sourceId={props.sourceId}
+                  highlight={plainSearch ? () => plainSearch.highlight() : undefined}
+                />
               </Text>
             }
           >
@@ -387,6 +398,9 @@ export function MarkdownBody(props: {
                   ? props.bindToc?.(initialSeg.key, initialSeg.start)
                   : undefined;
               if (toc) cleanup(() => toc.dispose());
+              const searchPart =
+                initialSeg.kind === 'markdown' ? props.bindSearch?.(initialSeg.key) : undefined;
+              if (searchPart) cleanup(() => searchPart.dispose());
               const extensions = () => {
                 const base = props.interactiveBlocks === false ? [] : markdownExtensions;
                 const inline = atSegment();
@@ -399,11 +413,20 @@ export function MarkdownBody(props: {
                   when={seg().kind === 'spec'}
                   else={
                     <MessageTextView
-                      ref={toc ? (node) => toc.onRef(node) : undefined}
+                      ref={
+                        toc || searchPart
+                          ? (node) => {
+                              toc?.onRef(node);
+                              searchPart?.onRef(node);
+                            }
+                          : undefined
+                      }
                       onHeadingsChange={toc ? (event) => toc.onHeadingsChange(event) : undefined}
                       onVisibleBlocksChange={
                         toc ? (event) => toc.onVisibleBlocksChange(event) : undefined
                       }
+                      searchMatches={(searchPart?.ranges() ?? EMPTY_FIND_RANGES) as FindTextRange[]}
+                      currentSearchMatch={searchPart?.current() ?? null}
                       markdown={(() => {
                         const s = seg();
                         return s.kind === 'markdown' ? s.text : '';

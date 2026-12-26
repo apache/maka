@@ -39,6 +39,7 @@ import type { JSX, ListRef, Signal, ViewRef } from 'nsh';
 import type { AnimatedValue } from 'nsh';
 import { platform, windowSize } from 'nsh';
 import { activityMessage, type Row } from './history';
+import type { BindSearchHighlight, PreviewSearchHighlighter } from './conversationFindCore';
 import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
@@ -950,6 +951,8 @@ function ActivityLog(props: {
   resumed(): void;
   /** Whether the activity list is scrolled to its end, following or not. */
   settled?(atEnd: boolean): void;
+  bindSearch?(rowId: string): BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
 }) {
   const state = props.state;
   const lease = ++state.lease;
@@ -1154,6 +1157,8 @@ function ActivityLog(props: {
                     <MessageRow
                       item={() => props.row(ownedId()) ?? first}
                       ownerKey={ownedId}
+                      bindSearch={props.bindSearch?.(ownedId())}
+                      highlightPreview={props.highlightPreview}
                       viewState={props.rowState(ownedId())}
                       toolMaxHeight={bodyMaxHeight}
                       toolProgress={props.toolProgress}
@@ -1226,6 +1231,8 @@ type TurnPanelProps = {
   resumed(): void;
   settled?(atEnd: boolean): void;
   nested?: boolean;
+  bindSearch?(rowId: string): BindSearchHighlight;
+  highlightPreview?: PreviewSearchHighlighter;
 };
 
 type TurnRecommendations = NonNullable<Row['recommendations']>;
