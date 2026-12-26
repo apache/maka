@@ -230,7 +230,6 @@ pub struct ExternalAcpCandidate {
     pub name: String,
     pub executable: String,
     pub args: Vec<String>,
-    pub configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configured_id: Option<String>,
 }

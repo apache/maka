@@ -365,8 +365,7 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
                 <SettingsRow
                   label={candidate().name}
                   description={[candidate().executable, ...candidate().args].join(' ')}
-                  status={configuredId() ? tr('Configured') : undefined}
-                  tone={configuredId() || candidate().configured ? 'muted' : undefined}
+                  tone={configuredId() ? 'muted' : undefined}
                   trailing={
                     configuredId() ? (
                       <SettingsButton
@@ -377,16 +376,6 @@ export function CustomAcpAgentEditor(props: { owner: ExternalAgentSettingsOwner 
                         onPress={inputAction(owner.openEditAcp, {
                           ...owner.action(),
                           runtime: configuredId()!,
-                        })}
-                      />
-                    ) : candidate().configured ? (
-                      <SettingsButton
-                        label={tr('Configured')}
-                        tone="quiet"
-                        disabled
-                        onPress={inputAction(owner.useAcpCandidate, {
-                          ...owner.action(),
-                          candidate: candidate(),
                         })}
                       />
                     ) : (

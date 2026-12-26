@@ -36,10 +36,6 @@ export function filterAcpCandidates(
   );
 }
 
-/**
- * Returns the candidate's configured ACP runtime id only when that runtime
- * still exists as an ACP entry in the current configuration snapshot.
- */
 export function resolveConfiguredAcpCandidateId(
   candidate: Pick<AgentExternalAcpCandidate, 'configuredId'>,
   runtimes: readonly Pick<AgentExternalRuntimeOption, 'id' | 'kind'>[],
@@ -47,4 +43,15 @@ export function resolveConfiguredAcpCandidateId(
   const id = candidate.configuredId;
   if (!id) return null;
   return runtimes.some((runtime) => runtime.id === id && runtime.kind === 'acp') ? id : null;
+}
+
+export function canUseAcpCandidate(
+  candidate: Pick<AgentExternalAcpCandidate, 'name' | 'executable' | 'configuredId'>,
+  runtimes: readonly Pick<AgentExternalRuntimeOption, 'id' | 'kind'>[],
+): boolean {
+  return (
+    resolveConfiguredAcpCandidateId(candidate, runtimes) === null &&
+    candidate.name.trim().length > 0 &&
+    candidate.executable.trim().length > 0
+  );
 }

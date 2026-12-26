@@ -177,21 +177,23 @@ impl Owner {
             Ok(outcome) if outcome.cleanup_unconfirmed => {
                 Err("ACP candidate probe cleanup is unconfirmed".into())
             }
-            Ok(mut outcome) => {
+            Ok(outcome) => {
                 if let Some(error) = outcome.error {
                     Err(error)
                 } else {
-                    if let Some(configuration) = &self.settings.external {
-                        crate::executor::external::mark_configured(
-                            &mut outcome.candidates,
-                            &configuration.acp_agents,
-                            &cwd,
-                        )
-                        .await;
-                    }
-                    Ok(maka_agent_api::external::ExternalAcpCandidates {
-                        candidates: outcome.candidates,
-                    })
+                    let empty = std::collections::BTreeMap::new();
+                    let configured = self
+                        .settings
+                        .external
+                        .as_ref()
+                        .map_or(&empty, |configuration| &configuration.acp_agents);
+                    let candidates = crate::executor::external::mark_configured(
+                        outcome.candidates,
+                        configured,
+                        &cwd,
+                    )
+                    .await;
+                    Ok(maka_agent_api::external::ExternalAcpCandidates { candidates })
                 }
             }
             Err(error) => Err(error),
