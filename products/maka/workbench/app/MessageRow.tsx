@@ -234,6 +234,7 @@ export function MessageRow({
   senders,
   userScroll,
   ownerKey,
+  galleryOwner,
   toolMaxHeight,
   toolProgress,
   onToolReading,
@@ -282,6 +283,7 @@ export function MessageRow({
   senders?: MessageSenders;
   userScroll(): void;
   ownerKey?: () => string;
+  galleryOwner?: string;
   toolMaxHeight: () => number;
   toolProgress?(id: string): ToolActivity['phase'] | null;
   onToolReading?(key: string): void;
@@ -482,6 +484,7 @@ export function MessageRow({
               sessionId={sessionId}
               row={row}
               sourceId={sourceId()}
+              galleryOwner={galleryOwner}
               compact
               fullColor
               text={text}
@@ -593,6 +596,7 @@ export function MessageRow({
                       sessionId={sessionId}
                       through={row().metadataThrough ?? through()}
                       position={row().position}
+                      galleryOwner={galleryOwner}
                       attachments={row().attachments!}
                       preview={previewImage}
                       openAttachment={openAttachment}
@@ -862,6 +866,7 @@ export function MessageRow({
                               sessionId={sessionId}
                               row={row}
                               sourceId={sourceId()}
+                              galleryOwner={galleryOwner}
                               fillingPrefix={fillingPrefix}
                               openLink={openLink}
                               userScroll={userScroll}
@@ -1205,6 +1210,7 @@ export function MessageRow({
                             sessionId={sessionId}
                             through={row().metadataThrough ?? through()}
                             position={row().position}
+                            galleryOwner={galleryOwner}
                             attachments={row().attachments!}
                             preview={previewImage}
                             openAttachment={openAttachment}
@@ -1266,6 +1272,7 @@ export function MessageRow({
                               presentation={userPresentation}
                               sourceId={sourceId()}
                               sessionId={sessionId}
+                              galleryOwner={galleryOwner}
                               openSession={openSession}
                               openLink={openLink}
                               userScroll={userScroll}

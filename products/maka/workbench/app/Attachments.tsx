@@ -74,15 +74,13 @@ import {
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
+import { useBodyImageGallery } from './bodyImageGallery';
+import { attachmentImageId, isImageAttachment } from './bodyImageGalleryCore';
 import { openMediaInStage, type MediaPreview } from './viewers/MediaViewer';
 import { desktopLeaseHost, openDesktopLeaseSystemPermissions } from './desktopLeaseHost';
 import { offersSystemPermissions } from './systemPermissionsCore';
 
-const image = (mime?: string, kind?: string) =>
-  ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/avif'].includes(
-    (mime ?? '').toLowerCase(),
-  ) ||
-  (kind === 'image' && (!mime || mime === 'image/*'));
+const image = isImageAttachment;
 const playableMedia = (mime?: string, kind?: string): boolean =>
   kind === 'audio' ||
   kind === 'video' ||
@@ -835,12 +833,14 @@ export function HistoryAttachments(props: {
   through: number;
   position?: HistoryRowAddress;
   roomMessageId?: string;
+  galleryOwner?: string;
   attachments: AgentHistoryAttachment[];
   preview(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
   const host = useHost();
+  const gallery = props.galleryOwner ? useBodyImageGallery() : null;
   const hasSource = () => props.position !== undefined || props.roomMessageId !== undefined;
   return (
     <Scroll
@@ -875,6 +875,22 @@ export function HistoryAttachments(props: {
                 offset: 0,
                 source: attachmentSource(),
               };
+              const galleryId =
+                gallery && props.galleryOwner
+                  ? attachmentImageId(props.galleryOwner, original.index)
+                  : undefined;
+              const openAttachmentImage = (previewed: ImagePreview) => {
+                if (gallery && galleryId) {
+                  gallery.reportLoaded(galleryId, {
+                    uri: previewed.uri,
+                    width: previewed.width,
+                    height: previewed.height,
+                  });
+                  if (gallery.open(galleryId, previewed.restoreFocus)) return;
+                  gallery.clearLoaded(galleryId);
+                }
+                props.preview(previewed);
+              };
               return (
                 <ImageThumbnail
                   compact
@@ -882,7 +898,7 @@ export function HistoryAttachments(props: {
                   uri={host.assetUri(immutableAsset('attachment-image', read))}
                   label={tr('Open attachment {name}', { name: original.name })}
                   tooltip={`${original.name}\n${size(original.bytes)}`}
-                  preview={props.preview}
+                  preview={openAttachmentImage}
                 />
               );
             };
@@ -937,12 +953,14 @@ export function HistoryAttachments(props: {
 
 export function ArtifactAttachments(props: {
   sessionId: string;
+  galleryOwner?: string;
   attachments: Readonly<NonNullable<BotTranscriptMessage['attachments']>>;
   preview?(image: ImagePreview): void;
   openAttachment?(attachment: AttachmentFilePreview): void;
   userScroll(): void;
 }) {
   const host = useHost();
+  const gallery = props.galleryOwner ? useBodyImageGallery() : null;
   return (
     <Scroll
       horizontal
@@ -964,6 +982,22 @@ export function ArtifactAttachments(props: {
                 offset: 0,
                 source,
               };
+              const galleryId =
+                gallery && props.galleryOwner
+                  ? attachmentImageId(props.galleryOwner, original.id)
+                  : undefined;
+              const openArtifactImage = (previewed: ImagePreview) => {
+                if (gallery && galleryId) {
+                  gallery.reportLoaded(galleryId, {
+                    uri: previewed.uri,
+                    width: previewed.width,
+                    height: previewed.height,
+                  });
+                  if (gallery.open(galleryId, previewed.restoreFocus)) return;
+                  gallery.clearLoaded(galleryId);
+                }
+                props.preview?.(previewed);
+              };
               return (
                 <ImageThumbnail
                   compact
@@ -972,7 +1006,7 @@ export function ArtifactAttachments(props: {
                   uri={host.assetUri(immutableAsset('attachment-image', read))}
                   label={tr('Open attachment {name}', { name: original.name })}
                   tooltip={`${original.name}\n${size(original.bytes)} · ${original.kind}`}
-                  preview={(img) => props.preview?.(img)}
+                  preview={openArtifactImage}
                 />
               );
             };

@@ -35,6 +35,7 @@ import { CodeBlockAction, codeBlockActions } from './codeBlockLook';
 import { ArtifactAttachments, type AttachmentFilePreview } from './Attachments';
 import type { ImagePreview } from './ImageThumbnail';
 import { MarkdownImageView } from './MarkdownImage';
+import { createOccurrenceClaimer, markdownImageId } from './bodyImageGalleryCore';
 import { MermaidView } from './MermaidView';
 import { SpecView, markdownExtensions } from './SpecView';
 import {
@@ -110,6 +111,7 @@ export function BotReply(props: {
   bindToc?: BindTextViewToc;
   sessionId?: string;
   imageSession?(target: string): string;
+  galleryOwner?(sequence: number): string;
   metrics?(at: number): ReturnType<typeof replyMetrics>;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
@@ -273,6 +275,8 @@ export function BotReply(props: {
                     {(seg) => {
                       const initialSeg = seg();
                       const segKey = initialSeg.key;
+                      const galleryOwner = props.galleryOwner?.(message().sequence);
+                      const claimer = galleryOwner ? createOccurrenceClaimer() : null;
                       const matchKey = `${message().sequence}:${segKey}`;
                       cleanup(() => {
                         if (segmentMatches.delete(matchKey)) reportMatches();
@@ -374,24 +378,48 @@ export function BotReply(props: {
                                     }}
                                     renderImage={
                                       props.sessionId
-                                        ? (image, context) => (
-                                            <Each
-                                              of={[
-                                                props.imageSession?.(image.src) ?? props.sessionId!,
-                                              ]}
-                                              key={(id) => id}
-                                            >
-                                              {(id) => (
-                                                <MarkdownImageView
-                                                  image={() => image}
-                                                  sessionId={id()}
-                                                  linked={context.link != null}
-                                                  flow={context.flow}
-                                                  lineHeight={context.lineHeight}
-                                                />
-                                              )}
-                                            </Each>
-                                          )
+                                        ? (image, context) => {
+                                            const linked = context.link != null;
+                                            const occurrence =
+                                              !linked && galleryOwner && claimer
+                                                ? claimer.claim(image.src)
+                                                : undefined;
+                                            return (
+                                              <Each
+                                                of={[
+                                                  props.imageSession?.(image.src) ??
+                                                    props.sessionId!,
+                                                ]}
+                                                key={(id) => id}
+                                              >
+                                                {(id) => (
+                                                  <MarkdownImageView
+                                                    image={() => image}
+                                                    sessionId={id()}
+                                                    linked={linked}
+                                                    flow={context.flow}
+                                                    lineHeight={context.lineHeight}
+                                                    galleryId={
+                                                      galleryOwner && occurrence !== undefined
+                                                        ? markdownImageId(
+                                                            galleryOwner,
+                                                            segKey,
+                                                            image.src,
+                                                            occurrence,
+                                                          )
+                                                        : undefined
+                                                    }
+                                                    onCleanup={
+                                                      claimer && occurrence !== undefined
+                                                        ? () =>
+                                                            claimer.release(image.src, occurrence)
+                                                        : undefined
+                                                    }
+                                                  />
+                                                )}
+                                              </Each>
+                                            );
+                                          }
                                         : undefined
                                     }
                                     codeBlockActions={codeBlockActions()}
@@ -562,6 +590,7 @@ export function BotReply(props: {
                 <If when={!!props.sessionId && (message().attachments?.length ?? 0) > 0}>
                   <ArtifactAttachments
                     sessionId={props.sessionId!}
+                    galleryOwner={props.galleryOwner?.(message().sequence)}
                     attachments={message().attachments!}
                     preview={props.previewImage}
                     openAttachment={props.openAttachment}
