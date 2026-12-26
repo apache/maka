@@ -71,6 +71,13 @@ and original-request ownership model; no upstream implementation or tests are co
 - `website/public/videos/*.mp4`: Nine first-party Apache Maka 1080p product showcase recordings (`01-baka-agent` through `09-settings-diff-detach`) captured locally for `maka.apache.org`; Apache-2.0.
 - `website/public/videos/*.webp`: Nine first-party Apache Maka 1600×900 WebP poster frames extracted from `website/public/videos/*.mp4`; Apache-2.0.
 - `third-party/nsh/crates/nsh-cli/tests/fixtures/*.mobileprovision`: Unmodified NSH CLI provisioning profile test fixtures from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-package/tests/fixtures/format-1.nshpkg`: Unmodified signed format-1 NSH package wire-format compatibility test fixture from the pinned upstream snapshot (inert test data verified by `nsh-package` trust tests); Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-android/tests/*.png`: Unmodified NSH Android image-scale and layout test fixtures from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-android/tests/extensions/tools/picture.png`: Unmodified NSH Android extension image test fixture from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-android/tests/fixtures/*.mp4`: Unmodified NSH Android video test fixtures (`one-second.mp4`, `three-seconds.mp4`) from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-android/tests/fixtures/photo-orientation-6.jpg`: Unmodified NSH Android EXIF-orientation JPEG test fixture from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-android/tests/noisy-audio/tone.mp4`: Unmodified NSH Android audio-tone video test fixture from the pinned upstream snapshot; Apache-2.0.
+- `third-party/nsh/crates/nsh-platform-android/tests/video-cut.mp4`: Unmodified NSH Android truncated-video error test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-apple/tests/fixtures/primary-second.heic`: Unmodified NSH Apple HEIC image test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-ios/tests/paste/broken.png`: Unmodified NSH iOS paste corrupted-PNG test fixture from the pinned upstream snapshot; Apache-2.0.
 - `third-party/nsh/crates/nsh-platform-ios/tests/paste/report.pdf`: Unmodified NSH iOS paste PDF test fixture from the pinned upstream snapshot; Apache-2.0.
@@ -96,11 +103,13 @@ and original-request ownership model; no upstream implementation or tests are co
 - `third-party/nsh/tests/compat/cases/props/images/flag@2x.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.
 - `third-party/nsh/tests/compat/cases/props/images/flag@3x.png`: Unmodified NSH image-scale compatibility fixture from the same source snapshot.
 - `third-party/nsh/tests/compat/cases/web/images/flag.png`: Unmodified NSH web image compatibility fixture from the same source snapshot.
+- `third-party/nsh/website/design/*.png`: Unmodified NSH website brand and design-system artwork from the same source snapshot; Apache-2.0.
 - `third-party/nsh/website/public/apple-touch-icon.png`: Unmodified NSH website artwork from the same source snapshot.
 - `third-party/nsh/website/public/brand/*.png`: Unmodified NSH website brand artwork from the same source snapshot.
 - `third-party/nsh/website/public/icon-512.png`: Unmodified NSH website artwork from the same source snapshot.
 - `third-party/nsh/website/public/og-image.png`: Unmodified NSH website Open Graph preview artwork from the same source snapshot.
 - `third-party/nsh/website/public/sounds/*.wav`: Unmodified NSH website sound fixtures from the same source snapshot; their MIT license is preserved alongside them in `LICENSE`.
+- `third-party/nsh/website/src/home/*.webp`: Unmodified NSH website homepage artwork from the same source snapshot; Apache-2.0.
 
 - `third-party/nsh/tests/compat/cases/core/data/model.bin`: Unmodified 6-byte binary fixture for NSH compatibility tests from the same source snapshot; Apache-2.0.
 - `third-party/nsh/tests/compat/cases/core/media/intro.mp4`: Unmodified NSH compatibility media test fixture from the same source snapshot; Apache-2.0.
