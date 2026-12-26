@@ -18,27 +18,166 @@
  */
 
 import type { Spec } from '@json-render/core';
-import { cleanup, effect, signal, Text, untracked, View } from 'nsh';
-import { TextView } from 'nsh/base';
+import { cleanup, computed, effect, linkedSignal, signal, Text, View } from 'nsh';
+import { Menu, MenuItem, TextView } from 'nsh/base';
+import { useOptionalHost } from './host';
+import { Icon } from './Icon';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { mermaidExtensions } from './MermaidView';
 import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
-import { SpecSession, type SpecFrame } from './spec/session.ts';
+import { SpecSession } from './spec/session.ts';
+import { SpecProblem } from './spec/SpecProblem';
+import { repairSpec } from './spec/repair.ts';
+import { errorMessage } from './text-value';
 import {
+  ActionButton,
   Button,
   C,
   captionTextStyle,
-  controlHoverStyle,
-  PILL,
+  quietActiveStyle,
+  quietHoverStyle,
+  dropdownMotionProps,
+  floatingStyle,
+  menuRowHoverStyle,
+  menuRowStyle,
   quietFocusStyle,
-  radius,
 } from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
+
+function SpecSource(props: { source(): string }) {
+  return (
+    <TextView
+      document={{ blocks: [{ type: 'codeBlock', language: 'json', code: props.source() }] }}
+      selectable
+      renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
+      codeBlockActions={codeBlockActions()}
+      styles={codeBlockStyles(C.text, 12)}
+    />
+  );
+}
+
+function SpecSourceMenu(props: { source(): string }) {
+  const shown = signal(false);
+  const label = () => (shown() ? tr('Hide spec source') : tr('Show spec source'));
+  return (
+    <>
+      <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+        <Menu
+          {...dropdownMotionProps('bottom', 'end')}
+          popupStyle={floatingStyle()}
+          trigger={
+            <Button
+              accessibilityLabel={tr('More')}
+              style={{ padding: 4 }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="more" size={16} color={C.muted} />
+            </Button>
+          }
+        >
+          <MenuItem
+            accessibilityLabel={label()}
+            onSelect={() => shown.set(!shown())}
+            style={menuRowStyle()}
+            hoverStyle={menuRowHoverStyle()}
+            focusStyle={menuRowHoverStyle()}
+          >
+            <Text style={{ ...captionTextStyle, color: C.text }}>{label()}</Text>
+          </MenuItem>
+        </Menu>
+      </View>
+      <If when={shown()}>
+        <SpecSource source={props.source} />
+      </If>
+    </>
+  );
+}
+
+type Repair =
+  | { kind: 'idle' }
+  | { kind: 'running'; controller: AbortController }
+  | { kind: 'failed'; reason: string };
+
+function FailedSpec(props: {
+  source: string;
+  reason: string;
+  sessionId?: string;
+  apply(source: string): void;
+}) {
+  const host = useOptionalHost();
+  const repair = linkedSignal<Repair>(() => {
+    props.source;
+    props.sessionId;
+    return { kind: 'idle' };
+  });
+  effect(() => {
+    const current = repair();
+    if (current.kind === 'running') cleanup(() => current.controller.abort());
+  });
+
+  async function regenerate() {
+    const current = repair();
+    if (current.kind === 'running') {
+      current.controller.abort();
+      repair.set({ kind: 'idle' });
+      return;
+    }
+    if (!host || !props.sessionId) return;
+    const controller = new AbortController();
+    repair.set({ kind: 'running', controller });
+    try {
+      const result = await repairSpec(
+        host,
+        props.sessionId,
+        props.source,
+        props.reason,
+        controller.signal,
+      );
+      if (!controller.signal.aborted) props.apply(result);
+    } catch (error) {
+      if (!controller.signal.aborted) repair.set({ kind: 'failed', reason: errorMessage(error) });
+    }
+  }
+
+  const busy = () => repair().kind === 'running';
+  const details = () => {
+    const current = repair();
+    return current.kind === 'failed' && current.reason !== props.reason
+      ? `${props.reason}\n${current.reason}`
+      : props.reason;
+  };
+
+  return (
+    <SpecProblem
+      title={
+        busy()
+          ? tr('Regenerating interface…')
+          : repair().kind === 'failed'
+            ? tr('Could not regenerate the interface.')
+            : undefined
+      }
+      reason={details()}
+      source={() => <SpecSource source={() => props.source} />}
+      actions={
+        <If when={!!host && !!props.sessionId && !!props.source.trim()}>
+          <ActionButton
+            label={busy() ? tr('Cancel') : tr('Regenerate interface')}
+            tone={busy() ? 'default' : 'primary'}
+            icon={busy() ? 'close' : 'refresh'}
+            onPress={() => void regenerate()}
+          />
+        </If>
+      }
+    />
+  );
+}
 
 export function SpecView(props: {
   source(): string;
@@ -47,42 +186,19 @@ export function SpecView(props: {
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
 }) {
   const session = new SpecSession();
-  const frame = signal<SpecFrame>(
-    session.ingest(
-      untracked(() => props.source()),
-      untracked(() => props.streaming?.() ?? false),
-    ),
-  );
-  const sourceShown = signal(false);
-
-  const unsubscribe = session.subscribeFrame(() => {
-    const latest = session.getFrame();
-    if (latest !== untracked(frame)) {
-      frame.set(latest);
-    }
+  const source = computed(() => props.source());
+  const streaming = computed(() => props.streaming?.() ?? false);
+  const card = linkedSignal(() => {
+    const text = source();
+    return { text, sessionId: props.sessionId, frame: session.ingest(text, streaming()) };
   });
-
-  effect(() => {
-    const src = props.source();
-    const isStreaming = props.streaming?.() ?? false;
-    const next = session.ingest(src, isStreaming);
-    if (next !== untracked(frame)) {
-      frame.set(next);
-    }
-  });
-
-  cleanup(unsubscribe);
-
-  const sourceLabel = () => (sourceShown() ? tr('Hide spec source') : tr('Show spec source'));
   const readySpec = (): Spec | null => {
-    const current = frame();
-    return current.kind === 'ready' ? current.spec : null;
+    const { frame } = card();
+    return frame.kind === 'ready' ? frame.spec : null;
   };
-  const statusText = () => {
-    const current = frame();
-    return current.kind === 'error'
-      ? tr('Interface unavailable: {reason}', { reason: current.reason })
-      : tr('Rendering interface…');
+  const reason = () => {
+    const { frame } = card();
+    return frame.kind === 'error' ? frame.reason : '';
   };
 
   return (
@@ -95,36 +211,21 @@ export function SpecView(props: {
           sessionId={props.sessionId}
           openLink={props.openLink}
         />
+        <SpecSourceMenu source={() => card().text} />
       </If>
-      <If when={frame().kind !== 'ready'}>
-        <Text
-          style={{
-            ...captionTextStyle,
-            color: frame().kind === 'error' ? C.danger : C.muted,
-          }}
-        >
-          {statusText()}
-        </Text>
+      <If when={card().frame.kind === 'loading'}>
+        <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering interface…')}</Text>
       </If>
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' }}>
-        <Button
-          accessibilityLabel={sourceLabel()}
-          style={{ padding: 4, borderRadius: radius(PILL) }}
-          focusStyle={quietFocusStyle()}
-          onPress={() => sourceShown.set(!sourceShown())}
-        >
-          <Text style={{ ...captionTextStyle, color: C.muted }}>{sourceLabel()}</Text>
-        </Button>
-      </View>
-      <If when={sourceShown() || frame().kind === 'error'}>
-        <TextView
-          document={{
-            blocks: [{ type: 'codeBlock', language: 'json', code: props.source() }],
+      <If when={card().frame.kind === 'error'}>
+        <FailedSpec
+          source={card().text}
+          reason={reason()}
+          sessionId={card().sessionId}
+          apply={(text) => {
+            const frame = session.ingest(text, false);
+            if (frame.kind === 'error') throw new Error(frame.reason);
+            card.set({ text, sessionId: props.sessionId, frame });
           }}
-          selectable
-          renderCodeBlockAction={(action) => <CodeBlockAction action={action} />}
-          codeBlockActions={codeBlockActions()}
-          styles={codeBlockStyles(C.text, 12)}
         />
       </If>
     </View>
