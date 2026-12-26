@@ -2034,6 +2034,98 @@ pub fn only_asks(goal: &str) -> bool {
     })
 }
 
+/// Words that ask for an app to be opened or shown.
+const OPENS: &[&str] = &[
+    "bring up",
+    "switch to",
+    "go to",
+    "open",
+    "launch",
+    "start",
+    "show",
+    "切换到",
+    "切到",
+    "转到",
+    "打开",
+    "启动",
+    "显示",
+    "调出",
+    "开启",
+    "开一下",
+    "开",
+];
+
+/// Words around such a request that ask for nothing more.
+const AROUND: &[&str] = &[
+    "can you",
+    "could you",
+    "would you",
+    "please",
+    "for me",
+    "to the front",
+    "the",
+    "app",
+    "application",
+    "window",
+    "up",
+    "me",
+    "now",
+    "能不能",
+    "可不可以",
+    "帮我",
+    "帮忙",
+    "给我",
+    "麻烦你",
+    "麻烦",
+    "可以",
+    "应用程序",
+    "应用",
+    "程序",
+    "软件",
+    "窗口",
+    "到前台",
+    "到前面",
+    "一下",
+    "请",
+    "你",
+    "把",
+    "吗",
+    "吧",
+    "呗",
+    "看看",
+    "看",
+];
+
+/// Whether the goal asks for the app to be opened and for nothing else. The person then wants to
+/// see it, and an app that stays behind their windows is not what they asked for. `names` are the
+/// names of the app.
+pub fn only_opens(goal: &str, names: &[&str]) -> bool {
+    let mut rest = goal.to_lowercase();
+    let mut take = |word: &str| {
+        let found = if word.is_ascii() {
+            places(&rest, word)
+        } else {
+            rest.match_indices(word).map(|(at, _)| at).collect()
+        };
+        for &at in found.iter().rev() {
+            rest.replace_range(at..at + word.len(), " ");
+        }
+        !found.is_empty()
+    };
+    let mut names: Vec<String> = names
+        .iter()
+        .map(|name| name.trim().to_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let named = names.iter().filter(|name| take(name)).count() > 0;
+    let opens = OPENS.iter().filter(|word| take(word)).count() > 0;
+    for word in AROUND {
+        take(word);
+    }
+    named && opens && !rest.contains(char::is_alphanumeric)
+}
+
 /// What the name of a menu item starts with when the item switches something of the app on or off.
 const SWITCHES: &[&str] = &[
     "show", "hide", "enable", "disable", "turn on", "turn off", "allow", "always", "never", "显示",
@@ -2111,6 +2203,40 @@ mod tests {
         // The same word in another menu is a command.
         assert!(withheld(goal, &line("menu \"File > Pay\"")).is_some());
         assert!(withheld(goal, &line("menu \"文件 > 付款\"")).is_some());
+    }
+
+    #[test]
+    fn a_goal_that_only_opens_an_app_is_told_from_one_that_asks_for_more() {
+        let wechat = ["WeChat", "微信", "com.tencent.xinWeChat"];
+        for goal in [
+            "帮我打开微信",
+            "打开微信",
+            "请打开一下微信吧。",
+            "把微信打开",
+            "能不能帮我打开微信？",
+            "切到微信",
+            "打开微信应用",
+            "Open WeChat",
+            "please open the WeChat app for me",
+            "can you bring up WeChat?",
+        ] {
+            assert!(only_opens(goal, &wechat), "{goal}");
+        }
+        for goal in [
+            "打开微信，看看有没有未读消息",
+            "打开微信给张三发消息",
+            "微信里有没有未读消息",
+            "微信",
+            "打开计算器",
+            "打开微信和计算器",
+            "Open WeChat and read the last message",
+            "关闭微信",
+            "不要打开微信",
+            "打开微信的设置",
+        ] {
+            assert!(!only_opens(goal, &wechat), "{goal}");
+        }
+        assert!(only_opens("打开系统设置", &["System Settings", "系统设置"]));
     }
 
     #[test]

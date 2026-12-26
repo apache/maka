@@ -221,22 +221,28 @@ pub fn find_installed(name: &str) -> Option<PathBuf> {
 
 /// Opens an app without bringing it to the front.
 pub fn launch(path: &Path, _: &Permit) -> Result<i32, String> {
-    open(path)
+    open(path, false)
+}
+
+/// Brings an app that runs in front of the person with a window, as a click on its Dock icon does.
+/// The system lets a process in the background do this through the launch service only.
+pub fn present(app: &App, _: &Permit) -> Result<(), String> {
+    open(&app.path, true).map(drop)
 }
 
 /// Asks an app that runs to show a window, as a click on its Dock icon does.
 pub fn reopen(app: &App) {
     if is_running(app.pid) {
-        drop(open(&app.path));
+        drop(open(&app.path, false));
     }
 }
 
-fn open(path: &Path) -> Result<i32, String> {
+fn open(path: &Path, activates: bool) -> Result<i32, String> {
     let (send, receive) = mpsc::channel();
     autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
         let configuration = NSWorkspaceOpenConfiguration::configuration();
-        configuration.setActivates(false);
+        configuration.setActivates(activates);
         configuration.setAddsToRecentItems(false);
         let done = RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
             // SAFETY: AppKit passes a valid object or null in each place.
