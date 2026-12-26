@@ -22,10 +22,15 @@ import test from 'node:test';
 import {
   hasSettledSideAnswer,
   isRunningQuote,
+  mergeLoadedSideQuotes,
+  pendingSideQuotesForBotMessage,
+  pendingSideQuotesForRow,
   positionOfQuote,
   positionOfTurn,
   quoteFromSession,
+  sideQuotesForRow,
   turnHasPosition,
+  visibleSideNotes,
 } from '../app/sideQuestionAnchors.ts';
 
 const live = (sequence, fact = `f${sequence}`, itemIndex = 0) => ({
@@ -174,5 +179,104 @@ test('hasSettledSideAnswer requires an own assistant text reply and ignores thin
       { role: 'assistant', field: 'body', position: { kind: 'live' } },
     ]),
     true,
+  );
+});
+
+test('mergeLoadedSideQuotes preserves in-memory fork quotes and skips caching until first live user turn exists', () => {
+  const empty = new Map();
+  // Before the first user message commits, null leaves the map untouched so later refreshes retry.
+  assert.equal(mergeLoadedSideQuotes(empty, 'side-1', null), empty);
+
+  // Once the first user message exists with quotes, history load populates the cache.
+  const loaded = mergeLoadedSideQuotes(empty, 'side-1', [{ text: 'selected passage' }]);
+  assert.deepEqual(loaded.get('side-1'), [{ text: 'selected passage' }]);
+
+  // If ask() already populated richer in-memory quotes while history was in flight, do not overwrite.
+  const inMemory = new Map([
+    ['side-2', [{ text: 'in-flight passage', turnId: 't1', messageId: 'm1' }]],
+  ]);
+  assert.equal(mergeLoadedSideQuotes(inMemory, 'side-2', []), inMemory);
+  assert.deepEqual(inMemory.get('side-2'), [
+    { text: 'in-flight passage', turnId: 't1', messageId: 'm1' },
+  ]);
+});
+
+test('pendingSideQuotes helpers match active draft side-card quotes to the exact row or Bot message', () => {
+  const pending = [
+    {
+      text: 'agent passage',
+      sourceMessageId: 'm-body-2',
+      sourceTurnId: 't2',
+      source: { sessionId: 'main-1', sessionName: 'Main', capturedAt: 1, truncated: false },
+    },
+    {
+      text: 'bot passage',
+      sourceMessageId: 'bot/3',
+      sourceTurnId: 't-bot',
+      source: { sessionId: 'main-1', sessionName: 'Main', capturedAt: 2, truncated: false },
+    },
+    {
+      text: 'foreign passage',
+      sourceMessageId: 'm-body-2',
+      sourceTurnId: 't2',
+      source: { sessionId: 'other', sessionName: 'Other', capturedAt: 3, truncated: false },
+    },
+  ];
+
+  assert.deepEqual(
+    pendingSideQuotesForRow(pending, 'main-1', { messageId: 'm-body-2', turnId: 't2' }),
+    ['agent passage'],
+  );
+  assert.deepEqual(
+    pendingSideQuotesForRow(pending, 'main-1', { messageId: 'm-body-1', turnId: 't2' }),
+    [],
+  );
+  assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 3), ['bot passage']);
+  assert.deepEqual(pendingSideQuotesForBotMessage(pending, 'main-1', 't-bot', 2), []);
+});
+
+test('sideQuotesForRow matches exact message/turn in memory and falls back to anchored turn after reload', () => {
+  const inMemory = [
+    { text: 'first body row', turnId: 't1', messageId: 'm1' },
+    { text: 'turn-scoped', turnId: 't2' },
+  ];
+  assert.deepEqual(sideQuotesForRow(inMemory, { messageId: 'm1', turnId: 't1' }, true), [
+    'first body row',
+  ]);
+  assert.deepEqual(sideQuotesForRow(inMemory, { messageId: 'm2', turnId: 't1' }, true), []);
+  assert.deepEqual(sideQuotesForRow(inMemory, { messageId: 'm3', turnId: 't2' }, false), [
+    'turn-scoped',
+  ]);
+
+  const reloaded = [{ text: 'from earlier row in anchored turn' }];
+  assert.deepEqual(sideQuotesForRow(reloaded, { messageId: 'm1', turnId: 't1' }, true), [
+    'from earlier row in anchored turn',
+  ]);
+  assert.deepEqual(sideQuotesForRow(reloaded, { messageId: 'm9', turnId: 't9' }, false), []);
+});
+
+test('visibleSideNotes hides underlined questions while open or idle, but surfaces closed working/waiting/unread ones', () => {
+  const questions = [
+    { id: 'unmarked', activity: 'idle', hasUnread: false },
+    { id: 'idle-read', activity: 'idle', hasUnread: false },
+    { id: 'working', activity: 'working', hasUnread: false },
+    { id: 'waiting', activity: 'waiting', hasUnread: false },
+    { id: 'unread', activity: 'idle', hasUnread: true },
+  ];
+  const marked = new Set(['idle-read', 'working', 'waiting', 'unread']);
+
+  assert.deepEqual(
+    visibleSideNotes(questions, marked, 'working').map((item) => item.id),
+    ['unmarked', 'waiting', 'unread'],
+  );
+
+  assert.deepEqual(
+    visibleSideNotes(questions, marked, null).map((item) => item.id),
+    ['unmarked', 'working', 'waiting', 'unread'],
+  );
+
+  assert.deepEqual(
+    visibleSideNotes(questions, marked, 'unread').map((item) => item.id),
+    ['unmarked', 'working', 'waiting'],
   );
 });

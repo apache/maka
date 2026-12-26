@@ -80,6 +80,8 @@ export interface ConversationShell {
   openSideQuestion?(sessionId: string, parent?: string): Promise<boolean>;
   /** The side question whose card is open beside this conversation. */
   sideQuestionId?(): string | null;
+  /** Passages quoted by a not-yet-sent side question card open beside this conversation. */
+  pendingSideQuotes?(): readonly QuoteRef[];
   /** Flushes any unsaved draft in whichever pane currently holds `sessionId`. */
   flushSessionDraft?(sessionId: string): Promise<boolean>;
   /** Closes or clears whichever pane still holds `sessionId` after Host deletion. */

@@ -119,3 +119,84 @@ export function hasSettledSideAnswer(
   }
   return false;
 }
+
+export type SideQuote = {
+  text: string;
+  turnId?: string;
+  messageId?: string;
+};
+
+/**
+ * Merges quotes loaded from a side question's history without clobbering richer in-memory
+ * entries written at fork time or caching an empty array before the first user turn lands.
+ */
+export function mergeLoadedSideQuotes(
+  current: ReadonlyMap<string, readonly SideQuote[]>,
+  sessionId: string,
+  loaded: readonly SideQuote[] | null,
+): ReadonlyMap<string, readonly SideQuote[]> {
+  if (loaded === null || current.has(sessionId)) return current;
+  return new Map(current).set(sessionId, loaded);
+}
+
+/** Passages from a side question that apply to a row (exact message/turn, else anchored turn). */
+export function sideQuotesForRow(
+  quotes: readonly SideQuote[],
+  row: Pick<SideAnchorRow, 'messageId' | 'turnId'>,
+  inAnchoredTurn: boolean,
+): string[] {
+  return quotes
+    .filter((quote) =>
+      quote.messageId
+        ? quote.messageId === row.messageId
+        : quote.turnId
+          ? quote.turnId === row.turnId
+          : inAnchoredTurn,
+    )
+    .map((quote) => quote.text);
+}
+
+/** Passages quoted by an open unsent side-question card that belong to a row. */
+export function pendingSideQuotesForRow(
+  pending: readonly QuoteRef[],
+  sessionId: string,
+  row: Pick<SideAnchorRow, 'messageId' | 'turnId'>,
+): string[] {
+  return pending
+    .filter(
+      (quote) =>
+        quoteFromSession(quote, sessionId) &&
+        (quote.sourceMessageId
+          ? row.messageId === quote.sourceMessageId
+          : !!quote.sourceTurnId && row.turnId === quote.sourceTurnId),
+    )
+    .map((quote) => quote.text);
+}
+
+/** Passages quoted by an open unsent side-question card that belong to a Bot message. */
+export function pendingSideQuotesForBotMessage(
+  pending: readonly QuoteRef[],
+  sessionId: string,
+  turnId: string,
+  messageSequence: number,
+): string[] {
+  return pendingSideQuotesForRow(pending, sessionId, {
+    messageId: `bot/${messageSequence}`,
+    turnId,
+  });
+}
+
+/**
+ * Filters side questions for the bottom SideNotes strip: always keeps questions without an
+ * inline mark, and keeps underlined ones that are working, waiting for the user, or unread only
+ * while their side card is closed (avoiding bottom-strip flicker while the card is open).
+ */
+export function visibleSideNotes<
+  T extends { readonly id: string; readonly activity: string; readonly hasUnread: boolean },
+>(questions: readonly T[], markedIds: ReadonlySet<string>, shownId: string | null): T[] {
+  return questions.filter(
+    (item) =>
+      !markedIds.has(item.id) ||
+      (shownId !== item.id && (item.activity !== 'idle' || item.hasUnread)),
+  );
+}

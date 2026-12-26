@@ -242,6 +242,7 @@ fn inline_units(inline: &Inline) -> u32 {
         Inline::Break => 1,
         Inline::FootnoteReference { index, .. } => 3 + index.checked_ilog10().unwrap_or(0),
         Inline::Custom(node) => custom_units(node),
+        Inline::MarkBadge { .. } => 0,
     }
 }
 

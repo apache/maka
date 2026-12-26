@@ -289,6 +289,7 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
                     out.push(']');
                 }
                 Inline::Custom(node) => walk_custom(node, out, spans),
+                Inline::MarkBadge { .. } => {}
             }
         }
     }
@@ -762,6 +763,7 @@ impl Cut {
                     out.extend(self.inlines(content));
                     None
                 }
+                Inline::MarkBadge { .. } => None,
                 Inline::Strong { content }
                 | Inline::Emphasis { content }
                 | Inline::Strikethrough { content }
@@ -1211,6 +1213,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
     };
     match inline {
         Inline::Source { content, .. } | Inline::Mark { content, .. } => md_inlines(content, out),
+        Inline::MarkBadge { .. } => {}
         Inline::Text { text } => out.push_str(&escape_markdown(text)),
         Inline::Strong { content } => wrap("**", content, out),
         Inline::Emphasis { content } => wrap("*", content, out),
@@ -1514,6 +1517,7 @@ fn html_inline(inline: &Inline, out: &mut String) {
     };
     match inline {
         Inline::Source { content, .. } | Inline::Mark { content, .. } => html_inlines(content, out),
+        Inline::MarkBadge { .. } => {}
         Inline::Text { text } => escape(text, out),
         Inline::Strong { content } => tag("strong", content, out),
         Inline::Emphasis { content } => tag("em", content, out),

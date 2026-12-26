@@ -341,10 +341,16 @@ import {
 } from '../../../../products/maka/workbench/app/sideQuestions';
 import {
   isRunningQuote as isRunningQuoteAt,
+  mergeLoadedSideQuotes,
+  pendingSideQuotesForBotMessage,
+  pendingSideQuotesForRow,
   positionOfQuote as positionOfQuoteAt,
   positionOfTurn as positionOfTurnAt,
   quoteFromSession,
+  sideQuotesForRow,
+  type SideQuote,
   turnHasPosition as turnHasPositionAt,
+  visibleSideNotes,
 } from '../../../../products/maka/workbench/app/sideQuestionAnchors';
 import {
   MessageRow,
@@ -666,6 +672,8 @@ type ConversationProps = {
   openSideQuestion?(sessionId: string): void;
   /** The side question whose card is open beside this conversation. */
   sideQuestionId?(): string | null;
+  /** Passages quoted by a not-yet-sent side question card open beside this conversation. */
+  pendingSideQuotes?(): readonly QuoteRef[];
   knownSession?(sessionId: string): AgentSession | undefined;
   rootName?(rootId: string): string;
   /** Opens a conversation in this pane, for when no side pane fits. */
@@ -1407,13 +1415,54 @@ export function Conversation(props: ConversationProps) {
   // branch records where it was asked, not about which words. A passage
   // gathered as this view was open names its reply's turn; the history does
   // not, so quotes read from it are looked for in the reply asked beside.
-  type SideQuote = { text: string; turnId?: string };
   const sideQuotes = signal<ReadonlyMap<string, readonly SideQuote[]>>(new Map());
+  const loadingSideQuotes = new Set<string>();
+  // Aggregates inline-matched mark ids across every row in a multi-row turn so a
+  // quote matched on an earlier row suppresses duplicate bottom SideNotes on the anchor row.
+  const turnRowMarks = new Map<string, Map<string, ReadonlySet<string>>>();
+  const rowMarkTurn = new Map<string, string>();
+  const turnMarksVersion = signal(0);
+  const sameIdSet = (left: ReadonlySet<string> | undefined, right: ReadonlySet<string>) =>
+    left !== undefined && left.size === right.size && [...right].every((id) => left.has(id));
+  const reportRowMarks = (turnId: string | undefined, rowKey: string, ids: ReadonlySet<string>) => {
+    let changed = false;
+    const prevTurn = rowMarkTurn.get(rowKey);
+    if (prevTurn && (prevTurn !== turnId || ids.size === 0)) {
+      const prevByRow = turnRowMarks.get(prevTurn);
+      if (prevByRow?.delete(rowKey)) {
+        changed = true;
+        if (prevByRow.size === 0) turnRowMarks.delete(prevTurn);
+      }
+      if (ids.size === 0 || !turnId) rowMarkTurn.delete(rowKey);
+    }
+    if (turnId && ids.size > 0) {
+      let byRow = turnRowMarks.get(turnId);
+      if (!sameIdSet(byRow?.get(rowKey), ids)) {
+        if (!byRow) {
+          byRow = new Map();
+          turnRowMarks.set(turnId, byRow);
+        }
+        byRow.set(rowKey, ids);
+        rowMarkTurn.set(rowKey, turnId);
+        changed = true;
+      }
+    }
+    if (changed) turnMarksVersion.set(untracked(turnMarksVersion) + 1);
+  };
+  const markedInTurn = (turnId: string | undefined, local: ReadonlySet<string>) => {
+    turnMarksVersion();
+    const byRow = turnId ? turnRowMarks.get(turnId) : undefined;
+    if (!byRow || byRow.size === 0) return local;
+    const merged = new Set(local);
+    for (const ids of byRow.values()) for (const id of ids) merged.add(id);
+    return merged;
+  };
   const loadSideQuotes = async (sessions: readonly AgentSession[]) => {
     for (const session of sessions) {
       if (!alive) return;
-      if (sideQuotes().has(session.id)) continue;
-      let quotes: SideQuote[] = [];
+      if (sideQuotes().has(session.id) || loadingSideQuotes.has(session.id)) continue;
+      loadingSideQuotes.add(session.id);
+      let loaded: SideQuote[] | null = null;
       try {
         const readPage = (through: number | null, position: HistoryPosition) =>
           host.query('agent', 'history', {
@@ -1440,15 +1489,21 @@ export function Conversation(props: ConversationProps) {
           through = page.through;
           position = { kind: 'before', cursor: page.before };
         }
-        quotes = (first?.quotes ?? []).map((quote) => ({
-          text: quote.truncated ? quote.text.replace(/(…|\.\.\.)$/, '') : quote.text,
-        }));
+        if (first) {
+          loaded = (first.quotes ?? []).map((quote) => ({
+            text: quote.truncated ? quote.text.replace(/(…|\.\.\.)$/, '') : quote.text,
+          }));
+        }
       } catch (reason) {
         console.warn("A side question's quotes were not read:", reason);
         continue;
+      } finally {
+        loadingSideQuotes.delete(session.id);
       }
       if (!alive) return;
-      sideQuotes.set(new Map(sideQuotes()).set(session.id, quotes));
+      const current = sideQuotes();
+      const next = mergeLoadedSideQuotes(current, session.id, loaded);
+      if (next !== current) sideQuotes.set(next);
     }
   };
   // A side question about several replies forks through the latest of them.
@@ -1503,6 +1558,7 @@ export function Conversation(props: ConversationProps) {
             sidePassages.map((quote) => ({
               text: quote.text,
               turnId: quote.sourceTurnId ?? undefined,
+              messageId: quote.sourceMessageId ?? undefined,
             })),
           ),
         );
@@ -1603,20 +1659,27 @@ export function Conversation(props: ConversationProps) {
                 const anchor = sideAnchor(item);
                 const beside =
                   anchor !== null && !!row.position && sameHistoryRow(anchor, row.position);
-                const quotes = (sideQuotes().get(item.id) ?? [])
-                  .filter((quote) => (quote.turnId ? quote.turnId === row.turnId : beside))
-                  .map((quote) => quote.text);
+                const inAnchoredTurn =
+                  beside ||
+                  (anchor !== null && !!row.turnId && turnHasPosition(row.turnId, anchor));
+                const quotes = sideQuotesForRow(
+                  sideQuotes().get(item.id) ?? [],
+                  row,
+                  inAnchoredTurn,
+                );
                 return beside || quotes.length > 0 ? [{ item, quotes }] : [];
               }),
-          marksForTurn: (turnId: string) =>
+          marksForBotMessage: (turnId: string, messageId: string) =>
             sideQuestions()
               .toReversed()
               .flatMap((item) => {
                 const anchor = sideAnchor(item);
                 const beside = anchor !== null && turnHasPosition(turnId, anchor);
-                const quotes = (sideQuotes().get(item.id) ?? [])
-                  .filter((quote) => (quote.turnId ? quote.turnId === turnId : beside))
-                  .map((quote) => quote.text);
+                const quotes = sideQuotesForRow(
+                  sideQuotes().get(item.id) ?? [],
+                  { turnId, messageId },
+                  beside,
+                );
                 return beside || quotes.length > 0 ? [{ item, quotes }] : [];
               }),
           open: (id: string) => {
@@ -9694,15 +9757,34 @@ export function Conversation(props: ConversationProps) {
                     : undefined
                 }
                 sideMarks={(message) => {
-                  const sideList = sideActions
-                    ? sideActions.marksForTurn(initial.turnId).map(({ item, quotes }) => ({
-                        id: item.id as string,
-                        title: item.title as string,
-                        quotes,
-                        open: sideActions.shown() === item.id,
-                      }))
-                    : [];
                   const messageId = `bot/${message.sequence}`;
+                  const sideList = sideActions
+                    ? sideActions
+                        .marksForBotMessage(initial.turnId, messageId)
+                        .map(({ item, quotes }) => ({
+                          id: item.id as string,
+                          title: item.title as string,
+                          quotes,
+                          open: sideActions.shown() === item.id,
+                        }))
+                    : [];
+                  const pendingTexts = pendingSideQuotesForBotMessage(
+                    props.pendingSideQuotes?.() ?? [],
+                    sessionId,
+                    initial.turnId,
+                    message.sequence,
+                  );
+                  const pendingList =
+                    pendingTexts.length > 0
+                      ? [
+                          {
+                            id: 'pending-side',
+                            title: tr('Ask a side question'),
+                            quotes: pendingTexts,
+                            open: true,
+                          },
+                        ]
+                      : [];
                   const draftList = quotes()
                     .map((quote, index) => ({ quote, index }))
                     .filter(
@@ -9718,9 +9800,10 @@ export function Conversation(props: ConversationProps) {
                       quotes: [quote.text],
                       open: focusedQuote() === index,
                     }));
-                  return [...sideList, ...draftList];
+                  return [...sideList, ...pendingList, ...draftList];
                 }}
                 openSide={(id) => {
+                  if (id === 'pending-side') return;
                   if (id.startsWith('draft-quote:')) {
                     const idx = Number(id.slice('draft-quote:'.length));
                     if (Number.isInteger(idx) && idx >= 0 && idx < quotes().length) {
@@ -9735,14 +9818,11 @@ export function Conversation(props: ConversationProps) {
                     ? (marked) => (
                         <SideNotes
                           questions={() =>
-                            sideActions
-                              .askedForTurn(initial.turnId)
-                              .filter(
-                                (item) =>
-                                  !marked().has(item.id) ||
-                                  item.activity !== 'idle' ||
-                                  item.hasUnread,
-                              )
+                            visibleSideNotes(
+                              sideActions.askedForTurn(initial.turnId),
+                              marked(),
+                              sideActions.shown(),
+                            )
                           }
                           shown={sideActions.shown}
                           open={sideActions.open}
@@ -9890,6 +9970,22 @@ export function Conversation(props: ConversationProps) {
                       open: sideActions.shown() === item.id,
                     }))
                   : [];
+                const pendingTexts = pendingSideQuotesForRow(
+                  props.pendingSideQuotes?.() ?? [],
+                  sessionId,
+                  row,
+                );
+                const pendingList =
+                  pendingTexts.length > 0
+                    ? [
+                        {
+                          id: 'pending-side',
+                          title: tr('Ask a side question'),
+                          quotes: pendingTexts,
+                          open: true,
+                        },
+                      ]
+                    : [];
                 const draftList = quotes()
                   .map((quote, index) => ({ quote, index }))
                   .filter(
@@ -9905,9 +10001,15 @@ export function Conversation(props: ConversationProps) {
                     quotes: [quote.text],
                     open: focusedQuote() === index,
                   }));
-                return [...sideList, ...draftList];
+                return [...sideList, ...pendingList, ...draftList];
               }}
+              onSideMarksMatch={
+                sideActions
+                  ? (ids) => reportRowMarks(untracked(row).turnId, initial.rowId, ids)
+                  : undefined
+              }
               openSide={(id) => {
+                if (id === 'pending-side') return;
                 if (id.startsWith('draft-quote:')) {
                   const idx = Number(id.slice('draft-quote:'.length));
                   if (Number.isInteger(idx) && idx >= 0 && idx < quotes().length) {
@@ -9931,18 +10033,14 @@ export function Conversation(props: ConversationProps) {
                   ? (row, marked) => (
                       <SideNotes
                         questions={() => {
-                          const position = row().position;
-                          // An underlined one is listed too while it works, waits for the
-                          // user or has an unread reply: the underline cannot show that.
+                          const current = row();
+                          const position = current.position;
                           return position
-                            ? sideActions
-                                .asked(position)
-                                .filter(
-                                  (item) =>
-                                    !marked().has(item.id) ||
-                                    item.activity !== 'idle' ||
-                                    item.hasUnread,
-                                )
+                            ? visibleSideNotes(
+                                sideActions.asked(position),
+                                markedInTurn(current.turnId, marked()),
+                                sideActions.shown(),
+                              )
                             : [];
                         }}
                         shown={sideActions.shown}

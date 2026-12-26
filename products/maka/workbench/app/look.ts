@@ -745,3 +745,67 @@ function actionTokens(fill: string, content: string) {
   }
   return { action: fill, actionHover, onAction };
 }
+
+export type SideMarkPalette = {
+  /** Soft inline wash behind an idle marked passage. */
+  tint: string;
+  /** Stronger inline wash behind an active (open/drafting) marked passage. */
+  activeTint: string;
+  /** Dashed underline color for an idle marked passage. */
+  underline: string;
+  /** Solid underline & badge accent color for an active marked passage. */
+  activeUnderline: string;
+};
+
+/**
+ * Derives readable, theme-harmonious colors for inline side-question marks across all preset
+ * and custom looks: stays monochrome on monochrome looks, shifts to cool teal when the look's
+ * link accent is already warm yellow/amber, and uses warm amber everywhere else.
+ */
+export function sideMarkPalette(
+  colors: Pick<LookColors, 'background' | 'foreground' | 'primary'>,
+  look?: Look | null,
+): SideMarkPalette {
+  const { background, foreground: text, primary: accent } = colors;
+  const dark = darkBackground(background);
+  const high = !!look && lookChoice(look, 'contrast') === 'high';
+  const minimum = high ? 7 : 4.5;
+  const [, aa, ab] = lab(accent);
+  const [, ba, bb] = lab(background);
+  const accentChroma = Math.hypot(aa, ab);
+  const bgChroma = Math.hypot(ba, bb);
+
+  if (accentChroma < 0.015 && bgChroma < 0.015) {
+    const stroke = readable(text, background, minimum);
+    return {
+      tint: `${text}${high ? '29' : dark ? '1f' : '14'}`,
+      activeTint: `${text}${high ? '42' : dark ? '36' : '26'}`,
+      underline: `${stroke}${high ? 'e0' : 'a8'}`,
+      activeUnderline: stroke,
+    };
+  }
+
+  const warmYellowAccent = ab > 0.07 && aa > -0.04 && aa < 0.14;
+  if (warmYellowAccent) {
+    const stroke = readable(dark ? '#2dd4bf' : '#0f766e', background, minimum);
+    const wash = dark ? '#2dd4bf' : '#0d9488';
+    return {
+      tint: `${wash}${high ? '38' : dark ? '24' : '1f'}`,
+      activeTint: `${wash}${high ? '59' : dark ? '42' : '38'}`,
+      underline: `${stroke}${high ? 'e6' : dark ? 'bf' : 'b8'}`,
+      activeUnderline: stroke,
+    };
+  }
+
+  const muted = accentChroma < 0.045;
+  const warmLightBg = !dark && bb > 0.012;
+  const stroke = readable(dark ? '#fbbf24' : '#b45309', background, minimum);
+  const baseWash = dark ? '#fbbf24' : '#f59e0b';
+  const wash = muted ? mix(baseWash, background, dark ? 0.18 : 0.22) : baseWash;
+  return {
+    tint: `${wash}${high ? '38' : warmLightBg ? '2b' : '24'}`,
+    activeTint: `${wash}${high ? '59' : warmLightBg ? '4d' : dark ? '45' : '47'}`,
+    underline: `${stroke}${high ? 'e6' : dark ? 'bf' : 'b8'}`,
+    activeUnderline: stroke,
+  };
+}

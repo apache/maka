@@ -240,6 +240,7 @@ export function MessageRow({
   finalActions,
   replyNotes,
   sideMarks,
+  onSideMarksMatch,
   openSide,
   quoteMessage,
   commentMessage,
@@ -296,6 +297,8 @@ export function MessageRow({
   replyNotes?(row: () => Row, marked: () => ReadonlySet<string>): JSX.Element;
   /** The side questions asked beside a reply, to underline what they quote. */
   sideMarks?(row: Row): readonly SideMark[];
+  /** Reports which side mark ids matched inline in this row, for turn-wide note deduplication. */
+  onSideMarksMatch?(ids: ReadonlySet<string>): void;
   openSide?(sessionId: string): void;
   /** Quotes a user message or its selected passage into the current draft. */
   quoteMessage?(quote: QuoteRef): boolean;
@@ -747,6 +750,7 @@ export function MessageRow({
         const marks = () => (sideMarks && !user() ? sideMarks(row()) : []);
         // The side questions whose passage TextView underlined in the reply.
         const marked = signal<ReadonlySet<string>>(new Set());
+        if (onSideMarksMatch) cleanup(() => onSideMarksMatch(new Set()));
         const withMenu = (trigger: JSX.Element) => (
           <ContextMenu
             offset={4}
@@ -868,7 +872,10 @@ export function MessageRow({
                               selection={selection}
                               marks={marks}
                               openSide={openSide}
-                              onMarksMatch={(ids) => marked.set(ids)}
+                              onMarksMatch={(ids) => {
+                                marked.set(ids);
+                                onSideMarksMatch?.(ids);
+                              }}
                             />
                           </If>
                         }

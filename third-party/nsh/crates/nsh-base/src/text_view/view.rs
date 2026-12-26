@@ -4350,10 +4350,37 @@ impl Cx {
                 content,
             } => {
                 let id = SharedString::from(id.clone());
+                let in_link = self.link.borrow().is_some();
                 let span = self.span(content, key);
+                let active = *active;
+                let part = if active { Part::ActiveMark } else { Part::Mark };
+                if in_link {
+                    let class_prop = self.props.classes;
+                    let style_prop = self.props.styles;
+                    let mut el = span
+                        .underline()
+                        .text_decoration_color(move || {
+                            theme().primary.opacity(if active { 0.65 } else { 0.45 })
+                        })
+                        .text_decoration_thickness(px(1.0));
+                    if !self.typed.is_empty() {
+                        let style = std::mem::take(el.style());
+                        *el.style() = self.typed.refine(part, style);
+                    }
+                    return el
+                        .app_class(move || class_prop.with(|classes| classes.get(part).cloned()))
+                        .inline_style(move || {
+                            style_prop.with(|styles| {
+                                styles
+                                    .get(part)
+                                    .map(style_without_color)
+                                    .unwrap_or_default()
+                            })
+                        })
+                        .into_element();
+                }
                 let mut label = String::new();
                 super::document::inline_text(content, &mut label);
-                let active = *active;
                 let hint = (!is_terminal() && title.is_some()).then(|| {
                     let title = title.clone().map(SharedString::from);
                     link_hint(|| None, move || title.clone(), HintAt::Pointer)
@@ -4371,7 +4398,106 @@ impl Cx {
                     .when_some(title.clone(), |t, title| t.hint(title))
                     .when_some(hint, |t, hint| t.child(hint))
                     .on_press(self.mark_press(id));
-                self.part(el, if active { Part::ActiveMark } else { Part::Mark })
+                self.part(el, part).into_element()
+            }
+            Inline::MarkBadge { id, title, active } => {
+                let id = SharedString::from(id.clone());
+                let active = *active;
+                let style_prop = self.props.styles;
+                let label = SharedString::from(
+                    title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or("Mark")
+                        .to_owned(),
+                );
+                let badge_accent = move || -> AdaptiveColor {
+                    style_prop
+                        .with(|styles| {
+                            styles
+                                .get(Part::ActiveMark)
+                                .and_then(|s| {
+                                    style_color_decl(s, nsh_core::StyleKey::TextDecorationColor)
+                                })
+                                .or_else(|| {
+                                    styles.get(Part::Mark).and_then(|s| {
+                                        style_color_decl(s, nsh_core::StyleKey::TextDecorationColor)
+                                    })
+                                })
+                        })
+                        .map(|c| AdaptiveColor::from(Hsla::from(c)))
+                        .unwrap_or_else(|| theme().primary)
+                };
+                if is_terminal() {
+                    return text("[?]")
+                        .select_none()
+                        .copy_text("")
+                        .focusable(true)
+                        .text_color(badge_accent)
+                        .role(AccessibilityRole::Button)
+                        .label(label)
+                        .when_some(title.clone(), |t, title| t.hint(title))
+                        .on_press(self.mark_press(id))
+                        .into_element();
+                }
+                let badge_tint = move || -> AdaptiveColor {
+                    style_prop
+                        .with(|styles| {
+                            styles.get(Part::Mark).and_then(|s| {
+                                style_color_decl(s, nsh_core::StyleKey::BackgroundColor)
+                            })
+                        })
+                        .map(|c| AdaptiveColor::from(Hsla::from(c)))
+                        .unwrap_or_else(|| badge_accent().opacity(0.16))
+                };
+                let hint = title.as_ref().map(|title| {
+                    let title = Some(SharedString::from(title.clone()));
+                    link_hint(|| None, move || title.clone(), HintAt::Pointer)
+                });
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .align_middle()
+                    .select_none()
+                    .copy_text("")
+                    .focusable(true)
+                    .h(px(17.0))
+                    .min_w(px(17.0))
+                    .px(px(3.0))
+                    .ml(px(3.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(move || {
+                        let c = badge_accent();
+                        if active { c } else { c.opacity(0.45) }
+                    })
+                    .bg(move || if active { badge_accent() } else { badge_tint() })
+                    .role(AccessibilityRole::Button)
+                    .label(label)
+                    .when_some(title.clone(), |v, title| v.hint(title))
+                    .when_some(hint, |v, hint| v.child(hint))
+                    .on_press(self.mark_press(id))
+                    .child(
+                        svg(nsh_core::element::ImageSrc::svg_markup(if active {
+                            MARK_BADGE_BUBBLE_ACTIVE_SVG
+                        } else {
+                            MARK_BADGE_BUBBLE_IDLE_SVG
+                        }))
+                        .w(px(10.5))
+                        .h(px(10.5))
+                        .text_color(move || {
+                            let c = badge_accent();
+                            if active {
+                                AdaptiveColor {
+                                    light: ink_on(c.light),
+                                    dark: ink_on(c.dark),
+                                }
+                            } else {
+                                c
+                            }
+                        }),
+                    )
                     .into_element()
             }
             Inline::Image(image) => {
@@ -5696,6 +5822,43 @@ fn copy_icon(done: &AnimatedValue) -> AnyElement {
 
 /// The text color that reads on background `bg`: near black on a light
 /// color, near white on a dark one (by relative luminance).
+const MARK_BADGE_BUBBLE_IDLE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>"#;
+
+const MARK_BADGE_BUBBLE_ACTIVE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>"#;
+
+fn style_without_color(style: &nsh_core::element::Style) -> nsh_core::element::Style {
+    nsh_core::element::Style::from_decls(
+        style
+            .decls()
+            .iter()
+            .filter(|decl| {
+                !matches!(
+                    decl,
+                    nsh_core::StyleDecl::Set(nsh_core::StyleKey::Color, _)
+                        | nsh_core::StyleDecl::Default(nsh_core::StyleKey::Color, _)
+                        | nsh_core::StyleDecl::CurrentColor(nsh_core::StyleKey::Color)
+                )
+            })
+            .cloned(),
+    )
+}
+
+fn style_color_decl(
+    style: &nsh_core::element::Style,
+    key: nsh_core::StyleKey,
+) -> Option<nsh_core::Color> {
+    let mut found = None;
+    for decl in style.decls() {
+        if let nsh_core::StyleDecl::Set(k, nsh_core::PropertyValue::Color(Some(c)))
+        | nsh_core::StyleDecl::Default(k, nsh_core::PropertyValue::Color(Some(c))) = *decl
+            && k == key
+        {
+            found = Some(c);
+        }
+    }
+    found
+}
+
 fn ink_on(bg: Hsla) -> Hsla {
     let c = nsh_core::color::Rgba::from(bg);
     let lin = |v: f32| {

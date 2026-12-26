@@ -792,6 +792,7 @@ pub(super) fn inline_char_count(inline: &Inline) -> usize {
         Inline::Break | Inline::Image(_) | Inline::FootnoteReference { .. } | Inline::Custom(_) => {
             1
         }
+        Inline::MarkBadge { .. } => 0,
     }
 }
 

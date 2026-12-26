@@ -33,6 +33,7 @@ import {
   readLook,
   readThemeBlock,
   sameLook,
+  sideMarkPalette,
   writeThemeBlock,
 } from '../app/look.ts';
 
@@ -155,5 +156,38 @@ test('controlWellRadius keeps segmented wells concentric across rounded, pill, a
   for (const id of ['mono', 'morandi', 'contrast']) {
     const pillControl = lookRadius(presetLooks[id], PILL);
     assert.equal(controlWellRadius(pillControl, 2), PILL, `${id} well stays pill`);
+  }
+});
+
+test('sideMarkPalette preserves contrast across all preset looks and avoids yellow link collisions', () => {
+  for (const id of lookIds) {
+    const look = presetLooks[id];
+    const minRatio = lookChoice(look, 'contrast') === 'high' ? 7 : 4.5;
+    for (const mode of ['light', 'dark']) {
+      const colors = look.cssVars[mode];
+      const palette = sideMarkPalette(colors, look);
+      assert.ok(
+        contrast(palette.activeUnderline, colors.background) >= minRatio - 0.01,
+        `${id} ${mode} activeUnderline contrast`,
+      );
+    }
+  }
+  assert.equal(
+    sideMarkPalette(presetLooks.mono.cssVars.light, presetLooks.mono).activeUnderline,
+    '#0a0a0a',
+  );
+  for (const [id, mode] of [
+    ['terminal', 'light'],
+    ['terminal', 'dark'],
+    ['brutalist', 'light'],
+    ['brutalist', 'dark'],
+    ['bauhaus', 'dark'],
+  ]) {
+    const look = presetLooks[id];
+    const palette = sideMarkPalette(look.cssVars[mode], look);
+    assert.ok(
+      palette.tint.startsWith('#0d9488') || palette.tint.startsWith('#2dd4bf'),
+      `${id} ${mode} shifts to teal (${palette.tint})`,
+    );
   }
 });
