@@ -692,6 +692,38 @@ mod tests {
         assert!(second.await.expect("joined").is_err());
     }
 
+    #[tokio::test]
+    async fn last_waiter_cancellation_keeps_unconfirmed_cleanup_signal() {
+        let (sender, result) = watch::channel::<Option<AcpProbeOutcome>>(None);
+        let probe = Arc::new(AcpProbe {
+            generation: 1,
+            cancellation: CancellationToken::new(),
+            waiters: AtomicUsize::new(0),
+            result,
+        });
+        let cancel = CancellationToken::new();
+        let handle = {
+            let probe = probe.clone();
+            let cancellation = cancel.clone();
+            tokio::spawn(async move { wait_acp_probe(probe, &cancellation).await })
+        };
+        while probe.waiters.load(Ordering::Acquire) < 1 {
+            tokio::task::yield_now().await;
+        }
+        cancel.cancel();
+        while !probe.cancellation.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+        sender
+            .send(Some(AcpProbeOutcome {
+                cleanup_unconfirmed: true,
+                ..Default::default()
+            }))
+            .expect("send outcome");
+        let outcome = handle.await.expect("joined").expect("outcome");
+        assert!(outcome.cleanup_unconfirmed);
+    }
+
     #[test]
     fn marks_already_configured_agents_without_duplicates() {
         let mut candidates = vec![
