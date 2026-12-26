@@ -78,7 +78,7 @@ export function NotesScreen(props: {
       header={<ScreenHeader title={tr('Notes')} backLabel={back()} onBack={props.onBack} />}
       style={{ flex: 1 }}
     >
-      <View style={{ flex: 1, paddingTop: 12, backgroundColor: token('background') }}>
+      <View style={{ flex: 1, paddingTop: 12, backgroundColor: token('grouped-bg') }}>
         <If when={!connected().length}>
           <EmptyState icon="file" title={tr('Connection is unavailable')} />
         </If>
