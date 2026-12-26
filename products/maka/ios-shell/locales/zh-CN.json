@@ -1078,5 +1078,9 @@
   "Editing {detail}": "正在编辑 {detail}",
   "Reading {detail}": "正在读取 {detail}",
   "Worker running": "处理中",
-  "Expired": "已过期"
+  "Expired": "已过期",
+  "Join Room…": "加入房间…",
+  "Invite to Room…": "邀请加入房间…",
+  "Invite to Room": "邀请加入房间",
+  "Enter a valid Room invitation link.": "请输入有效的房间邀请链接。"
 }

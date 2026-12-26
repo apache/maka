@@ -1078,5 +1078,9 @@
   "Editing {detail}": "Редактируется {detail}",
   "Reading {detail}": "Читается {detail}",
   "Worker running": "В работе",
-  "Expired": "Истёк срок"
+  "Expired": "Истёк срок",
+  "Join Room…": "Войти в комнату…",
+  "Invite to Room…": "Пригласить в комнату…",
+  "Invite to Room": "Пригласить в комнату",
+  "Enter a valid Room invitation link.": "Введите действительную ссылку-приглашение в комнату."
 }
