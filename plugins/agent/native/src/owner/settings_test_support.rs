@@ -959,7 +959,7 @@ impl Boundary {
                     "import": "agent",
                     "grant": {
                         "methods": [
-                            "create", "fork", "sessionCreate", "roomManage", "testScheduleScript", "openBot", "send", "work", "observe",
+                            "create", "fork", "sessionCreate", "roomManage", "testScheduleScript", "testExternalAcpAgent", "openBot", "send", "work", "observe",
                             "queue", "editQueue", "pendingInteractions",
                             "interaction", "respond", "execution", "continueRun",
                             "predictNextMessage", "changeMemory", "compact",

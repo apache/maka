@@ -95,40 +95,82 @@ fn default_custom_acp_enabled() -> bool {
     true
 }
 
+pub(crate) fn non_empty_text_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "minLength": 1,
+        "pattern": r"^[^\u0000-\u001f\u007f-\u009f]*[^\s\u0000-\u001f\u007f-\u009f][^\u0000-\u001f\u007f-\u009f]*$"
+    })
+}
+
+pub(crate) fn command_args_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "pattern": r"^[^\u0000]*$"
+        }
+    })
+}
+
+pub(crate) fn command_env_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "propertyNames": {
+            "type": "string",
+            "pattern": r"^[^=\u0000-\u001f\u007f-\u009f]*[^\s=\u0000-\u001f\u007f-\u009f][^=\u0000-\u001f\u007f-\u009f]*$"
+        },
+        "additionalProperties": {
+            "type": "string",
+            "pattern": r"^[^\u0000]*$"
+        }
+    })
+}
+
+pub(crate) enum CommandFieldError {
+    Executable,
+    Args,
+    Env,
+}
+
+pub(crate) fn validate_command_fields(
+    executable: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<(), CommandFieldError> {
+    if executable.trim().is_empty() || executable.chars().any(char::is_control) {
+        return Err(CommandFieldError::Executable);
+    }
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err(CommandFieldError::Args);
+    }
+    for (key, value) in env {
+        if key.trim().is_empty()
+            || key.contains('=')
+            || key.chars().any(char::is_control)
+            || value.contains('\0')
+        {
+            return Err(CommandFieldError::Env);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "AgentCustomAcpAgent")]
 pub struct CustomAcpAgent {
-    #[schemars(
-        length(min = 1),
-        regex(
-            pattern = r"^[^\u0000-\u001f\u007f-\u009f]*[^\s\u0000-\u001f\u007f-\u009f][^\u0000-\u001f\u007f-\u009f]*$"
-        )
-    )]
+    #[schemars(schema_with = "non_empty_text_schema")]
     pub name: String,
     #[serde(default = "default_custom_acp_enabled")]
     pub enabled: bool,
-    #[schemars(
-        length(min = 1),
-        regex(
-            pattern = r"^[^\u0000-\u001f\u007f-\u009f]*[^\s\u0000-\u001f\u007f-\u009f][^\u0000-\u001f\u007f-\u009f]*$"
-        )
-    )]
+    #[schemars(schema_with = "non_empty_text_schema")]
     pub executable: String,
     #[serde(default)]
-    #[schemars(extend("items" = { "type": "string", "pattern": "^[^\\u0000]*$" }))]
+    #[schemars(schema_with = "command_args_schema")]
     pub args: Vec<String>,
     #[serde(default)]
-    #[schemars(extend(
-        "propertyNames" = {
-            "type": "string",
-            "pattern": "^[^=\\u0000-\\u001f\\u007f-\\u009f]*[^\\s=\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$"
-        },
-        "additionalProperties" = {
-            "type": "string",
-            "pattern": "^[^\\u0000]*$"
-        }
-    ))]
+    #[schemars(schema_with = "command_env_schema")]
     pub env: BTreeMap<String, String>,
 }
 impl CustomAcpAgent {
@@ -146,28 +188,17 @@ impl CustomAcpAgent {
                 "Custom ACP agent '{id}' requires a valid display name"
             ));
         }
-        if self.executable.trim().is_empty() || self.executable.chars().any(char::is_control) {
-            return Err(format!(
-                "Custom ACP agent '{id}' requires a valid executable"
-            ));
-        }
-        if self.args.iter().any(|arg| arg.contains('\0')) {
-            return Err(format!(
-                "Custom ACP agent '{id}' contains an invalid argument"
-            ));
-        }
-        for (key, value) in &self.env {
-            if key.trim().is_empty()
-                || key.contains('=')
-                || key.chars().any(char::is_control)
-                || value.contains('\0')
-            {
-                return Err(format!(
-                    "Custom ACP agent '{id}' contains an invalid environment variable"
-                ));
+        validate_command_fields(&self.executable, &self.args, &self.env).map_err(|err| match err {
+            CommandFieldError::Executable => {
+                format!("Custom ACP agent '{id}' requires a valid executable")
             }
-        }
-        Ok(())
+            CommandFieldError::Args => {
+                format!("Custom ACP agent '{id}' contains an invalid argument")
+            }
+            CommandFieldError::Env => {
+                format!("Custom ACP agent '{id}' contains an invalid environment variable")
+            }
+        })
     }
 }
 

@@ -100,6 +100,7 @@ const CONTROL_METHODS: &[&str] = &[
     "changeGoal",
     "schedule",
     "testScheduleScript",
+    "testExternalAcpAgent",
     "project",
     "changeSessionGroup",
     "githubSubmitReview",
@@ -1520,6 +1521,7 @@ impl Client {
                     operation.method.as_str(),
                     "predictNextMessage"
                         | "testScheduleScript"
+                        | "testExternalAcpAgent"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"

@@ -36,7 +36,16 @@ import {
 } from './usageLimitsReading';
 import type { SettingsOperations } from './settingsOperations';
 import { errorMessage, UiError } from './text';
-import { canUseAcpCandidate } from './externalAgentCore';
+import {
+  canUseAcpCandidate,
+  connectionTestFromOutcome,
+  needsAcpExecutionConsent,
+  needsAcpSaveConsent,
+  shouldResetConnectionTest,
+  type AcpConnectionTestState,
+  type ExternalAcpTestOutcome,
+} from './externalAgentCore';
+import { settingsValue } from './settingsReply';
 import { tr } from './locale';
 import { sameValue } from '../../../../plugins/shared/value';
 
@@ -246,6 +255,8 @@ export function createExternalAgentSettings(
   } | null>(null);
   const editor = signal<CustomAcpEditorState | null>(null);
   const removeTarget = signal<CustomAcpRemoveState | null>(null);
+  const connectionTest = signal<AcpConnectionTestState>({ kind: 'idle' });
+  let testRead = 0;
   const discovery = signal<AcpDiscoveryState>({
     loading: false,
     verifying: false,
@@ -272,6 +283,7 @@ export function createExternalAgentSettings(
     alive = false;
     read += 1;
     editRead += 1;
+    testRead += 1;
   });
   const action = (): ExternalAgentAction => ({ view: view() });
   const current = (request: ExternalAgentAction) => alive && active() && request.view === view();
@@ -279,6 +291,10 @@ export function createExternalAgentSettings(
     operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
   const disabled = () => !basis() || busy();
   const source = async () => (await host.query('management', 'read', {})).source.reference;
+  const resetConnectionTest = () => {
+    testRead += 1;
+    connectionTest.set({ kind: 'idle' });
+  };
   const observeBasis = async (): Promise<Basis> => {
     const before = await source();
     const status = (await host.query('agent', 'externalAgents', {
@@ -326,6 +342,7 @@ export function createExternalAgentSettings(
     removeTarget.set(null);
     catalog.set(null);
     resetDiscovery();
+    resetConnectionTest();
   };
   const invalidate = () => {
     read += 1;
@@ -663,6 +680,7 @@ export function createExternalAgentSettings(
     if (!current(request) || disabled() || !basis()) return;
     editRead += 1;
     view.set(view() + 1);
+    resetConnectionTest();
     editor.set({
       mode: 'add',
       basis: basis()!,
@@ -698,6 +716,7 @@ export function createExternalAgentSettings(
         if (!current(request) || token !== editRead) return;
         batch(() => {
           resetDiscovery();
+          resetConnectionTest();
           view.set(view() + 1);
           editor.set({
             mode: 'edit',
@@ -735,6 +754,7 @@ export function createExternalAgentSettings(
     editRead += 1;
     const envDirty = patch.envText !== undefined ? true : currentEditor.envDirty;
     editor.set({ ...currentEditor, ...patch, envDirty, error: null });
+    if (shouldResetConnectionTest(patch)) resetConnectionTest();
   };
   const closeEditor = () => {
     if (!editor() && !removeTarget()) return;
@@ -743,6 +763,7 @@ export function createExternalAgentSettings(
     editor.set(null);
     removeTarget.set(null);
     resetDiscovery();
+    resetConnectionTest();
   };
   const refreshAcpDiscovery = (request: ExternalAgentAction) => {
     if (!current(request) || disabled() || editor()?.mode !== 'add' || discovery().loading) return;
@@ -821,6 +842,7 @@ export function createExternalAgentSettings(
         configuration.set({ basis: nextBasis, current: true });
         view.set(view() + 1);
         editor.set(nextDraft);
+        resetConnectionTest();
       });
       if (downgraded) {
         resetDiscovery();
@@ -860,8 +882,7 @@ export function createExternalAgentSettings(
       }
       env = parsedEnv.env;
     }
-    const needsConsent = draft.enabled && !draft.wasEnabled;
-    if (needsConsent && !draft.acknowledged) {
+    if (needsAcpSaveConsent(draft)) {
       editor.set({
         ...draft,
         error: tr('Confirm the external agent permissions before enabling.'),
@@ -927,6 +948,7 @@ export function createExternalAgentSettings(
         }
         if (changes.length === 0) {
           editor.set(null);
+          resetConnectionTest();
           view.set(view() + 1);
           return;
         }
@@ -958,6 +980,7 @@ export function createExternalAgentSettings(
           return;
         }
         editor.set(null);
+        resetConnectionTest();
         view.set(view() + 1);
       } catch (error) {
         if (editor()) {
@@ -998,9 +1021,79 @@ export function createExternalAgentSettings(
       ];
       removeTarget.set(null);
       editor.set(null);
+      resetConnectionTest();
       view.set(view() + 1);
       await commitChanges(target.basis, changes);
     });
+  };
+  const testAcpConnection = (request: ExternalAgentAction) => {
+    const draft = editor();
+    if (!current(request) || !draft || busy() || connectionTest().kind === 'testing') return;
+    if (needsAcpExecutionConsent(draft)) {
+      connectionTest.set({
+        kind: 'failed',
+        reason: 'failed',
+        detail: tr('Confirm the external agent permissions before testing.'),
+      });
+      return;
+    }
+    const executable = draft.executable.trim();
+    if (!executable) {
+      connectionTest.set({
+        kind: 'failed',
+        reason: 'failed',
+        detail: tr('Enter the executable command or path.'),
+      });
+      return;
+    }
+    const parsedArgs = parseCommandArgs(draft.argsText);
+    if (parsedArgs.error) {
+      connectionTest.set({
+        kind: 'failed',
+        reason: 'failed',
+        detail: parsedArgs.error,
+      });
+      return;
+    }
+    let env: Record<string, string>;
+    if (draft.mode === 'edit' && !draft.envDirty && draft.original) {
+      env = draft.original.env;
+    } else {
+      const parsedEnv = parseEnvLines(draft.envText);
+      if (parsedEnv.error) {
+        connectionTest.set({
+          kind: 'failed',
+          reason: 'failed',
+          detail: parsedEnv.error,
+        });
+        return;
+      }
+      env = parsedEnv.env;
+    }
+    const token = ++testRead;
+    connectionTest.set({ kind: 'testing' });
+    void (async () => {
+      try {
+        const result = settingsValue(
+          (
+            await host.control('testExternalAcpAgent', {
+              executable,
+              args: parsedArgs.args,
+              env,
+            })
+          ).reply,
+        ) as ExternalAcpTestOutcome;
+        if (!alive || !active() || token !== testRead || !editor()) return;
+        connectionTest.set(connectionTestFromOutcome(result));
+      } catch (error) {
+        if (!alive || !active() || token !== testRead || !editor()) return;
+        connectionTest.set({
+          kind: 'failed',
+          reason: 'failed',
+          detail: errorMessage(error),
+        });
+      }
+    })();
   };
   const runtimes = (): AgentExternalAgents['runtimes'] => basis()?.target.runtimes ?? [];
   // The editor can still switch methods while the last configuration is not writable.
@@ -1039,6 +1132,7 @@ export function createExternalAgentSettings(
     editor.set(null);
     removeTarget.set(null);
     resetDiscovery();
+    resetConnectionTest();
     view.set(view() + 1);
   };
   const reset = () => {
@@ -1057,6 +1151,7 @@ export function createExternalAgentSettings(
     confirmation,
     editor,
     removeTarget,
+    connectionTest,
     discovery,
     loading,
     checking,
@@ -1077,6 +1172,7 @@ export function createExternalAgentSettings(
     setAcpDiscoveryQuery,
     useAcpCandidate,
     saveAcp,
+    testAcpConnection,
     requestRemoveAcp,
     cancelRemoveAcp,
     confirmRemoveAcp,
