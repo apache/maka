@@ -181,7 +181,7 @@ impl Headless {
             if self.environment.os == Os::Web && self.history.is_some() {
                 self.browser().back().is_ok()
             } else {
-                self.go_back(true)
+                self.go_back()
             }
         } else {
             false

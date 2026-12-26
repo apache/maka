@@ -86,6 +86,7 @@ fn start_root(
         },
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx)
 }
 
@@ -184,6 +185,7 @@ fn a_tsx_apps_token_classes_follow_the_host_theme() {
         data_dir: None,
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     assert_eq!(backgrounds(&rx), vec![default_primary()]);
     engine
         .control()
@@ -286,6 +288,7 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
         |control| control.set_tokens(Some(overrides)),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let colors = |seen: BTreeMap<u32, Color>| seen.into_values().collect::<Vec<_>>();
     // The host's primary; the app's own background stays.
     assert_eq!(
@@ -779,4 +782,80 @@ mount(() => (
     }
     restored_radii.dedup();
     assert_eq!(restored_radii, [12.0]);
+}
+
+/// The batches within a moment.
+fn settled(rx: &Receiver<MountBatch>) -> Vec<MountBatch> {
+    std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok()).collect()
+}
+
+/// The radii the batches give views, each change once.
+fn radii(batches: &[MountBatch]) -> Vec<f32> {
+    let mut radii: Vec<f32> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } if style.border_radius.0 > 0.0 => {
+                Some(style.border_radius.0)
+            }
+            _ => None,
+        })
+        .collect();
+    radii.dedup();
+    radii
+}
+
+/// The host's overrides reach the numbers the app's theme derives from
+/// them too: the app's `radius-sm: calc(var(--radius) - 4px)` follows the
+/// host's `radius`, in the first frame, after the app's `setTheme`, as the
+/// overrides change and back to the app's own when they are cleared.
+#[test]
+fn a_hosts_theme_overrides_reach_the_numbers_the_apps_theme_derives_from_them() {
+    let source = r##"import { mount, setTheme, signal, Text, token, View } from "nsh";
+const status = signal(`start ${token("radius-sm")}`);
+setTimeout(() => {
+  setTheme({
+    cssVars: { theme: { radius: "12px", "radius-sm": "calc(var(--radius) - 2px)" } },
+  });
+  status.set(`updated ${token("radius-sm")}`);
+}, 100);
+mount(() => (
+  <View>
+    <View class="h-4 w-4 rounded-(--radius-sm)" />
+    <Text>{status()}</Text>
+  </View>
+));
+"##;
+    let config = r##"{ "theme": { "cssVars": { "theme": {
+        "radius": "10px", "radius-sm": "calc(var(--radius) - 4px)"
+    } } } }"##;
+    let overrides = |radius: u32| {
+        nsh_base::theme_overrides(&format!(
+            r#"{{ "cssVars": {{ "theme": {{ "radius": "{radius}px" }} }} }}"#
+        ))
+        .unwrap()
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start_with(
+        crate::components::app_config(source, Environment::default(), None, Some(config)),
+        || ApproxTextEngine,
+        ChannelSink(tx),
+        |control| control.set_tokens(Some(overrides(6))),
+    )
+    .unwrap();
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, "updated 4"));
+    let shown: Vec<String> = batches.iter().flat_map(texts).collect();
+    assert_eq!(shown.first().map(String::as_str), Some("start 2"));
+    assert_eq!(shown.last().map(String::as_str), Some("updated 4"));
+    // 6 - 4 in the first frame, 6 - 2 after `setTheme`.
+    assert_eq!(radii(&batches), [2.0, 4.0]);
+
+    // Changed live: 8 - 2.
+    engine.control().set_tokens(Some(overrides(8)));
+    let batches = settled(&rx);
+    assert_eq!(radii(&batches), [6.0]);
+    // Cleared: the app's own, 12 - 2.
+    engine.control().set_tokens(None);
+    let batches = settled(&rx);
+    assert_eq!(radii(&batches), [10.0]);
 }

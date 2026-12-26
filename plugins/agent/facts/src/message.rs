@@ -77,13 +77,19 @@ pub enum MessageOrigin {
         goal_id: String,
         objective: String,
     },
-    /// A worker conversation created by the Bot finished a run.
+    /// A worker conversation created by the Bot finished a run or needs attention.
     BotWorker {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<crate::durable::RunId>,
     },
     /// A scheduled investigation submitted findings for the Bot to review.
     DiscoveryReport {
         session_id: String,
+    },
+    Discovery {
+        task_id: String,
+        title: String,
     },
 }
 impl MessageOrigin {
@@ -173,7 +179,8 @@ impl MessageOrigin {
             | Self::RoomSpace { .. }
             | Self::CrossRoot { .. }
             | Self::BotWorker { .. }
-            | Self::DiscoveryReport { .. } => {}
+            | Self::DiscoveryReport { .. }
+            | Self::Discovery { .. } => {}
         }
         header
     }
@@ -279,7 +286,14 @@ impl MessageOrigin {
                 }
                 Ok(())
             }
-            Self::BotWorker { session_id } | Self::DiscoveryReport { session_id } => {
+            Self::Discovery { task_id, title } => {
+                crate::interaction::entity_id(task_id)?;
+                if title.trim().is_empty() {
+                    return Err("Discovery title is empty");
+                }
+                Ok(())
+            }
+            Self::BotWorker { session_id, .. } | Self::DiscoveryReport { session_id } => {
                 crate::interaction::entity_id(session_id)
             }
         }

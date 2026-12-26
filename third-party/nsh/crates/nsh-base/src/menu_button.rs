@@ -27,7 +27,7 @@ use crate::roving::bar_item;
 
 /// One item of a [`MenuButton`]'s menu: an action, a submenu (with
 /// `items`), or a section shown in place (`items` with `inline`).
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct MenuButtonItem {
     /// What identifies it in `onSelect`: the app's, unique in the menu,
@@ -65,6 +65,12 @@ pub struct MenuButtonItem {
     /// the theme's error color; the desktops show it as any item.
     #[prop(default)]
     pub destructive: bool,
+    /// Choosing it closes the menu. With `false` the menu stays open on iOS
+    /// 16 and later and on Android, and shows the `items` the choice gives
+    /// it at once (checks turned on in a row); iOS 15, Mac Catalyst and the
+    /// desktops close their menus on every choice.
+    #[prop(default = true)]
+    pub close_on_select: bool,
     /// The items under it, in order: with any, it is a submenu (or a
     /// section, with `inline`).
     #[prop(default)]
@@ -84,6 +90,25 @@ pub struct MenuButtonItem {
     /// untitled section with it.
     #[prop(default)]
     pub single_selection: bool,
+}
+
+impl Default for MenuButtonItem {
+    fn default() -> Self {
+        Self {
+            id: SharedString::default(),
+            label: SharedString::default(),
+            subtitle: None,
+            icon: None,
+            svg: None,
+            checked: None,
+            disabled: false,
+            destructive: false,
+            close_on_select: true,
+            items: Vec::new(),
+            inline: false,
+            single_selection: false,
+        }
+    }
 }
 
 impl MenuButtonItem {
@@ -164,15 +189,22 @@ impl MenuButtonItem {
         self.destructive = destructive;
         self
     }
+
+    /// Whether choosing it closes the menu
+    /// ([`MenuButtonItem::close_on_select`]).
+    pub fn close_on_select(mut self, close_on_select: bool) -> Self {
+        self.close_on_select = close_on_select;
+        self
+    }
 }
 
 /// The props of [`MenuButton`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct MenuButtonProps {
     /// The menu's items, in order, top to bottom wherever the menu opens
-    /// (on iOS 15, a menu opening upward lists them from the bottom). New
-    /// items change the menu the next time it opens; one open keeps the
-    /// items it opened with.
+    /// (on iOS 15, a menu opening upward lists them from the bottom). On iOS
+    /// and Android new items change an open menu at once; on the desktops
+    /// they are the next opening's.
     #[prop(default)]
     pub items: Prop<Vec<MenuButtonItem>>,
     /// The menu's title, above its items on iOS and Android (an account's
@@ -196,7 +228,8 @@ pub struct MenuButtonProps {
 /// The events of a [`MenuButton`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum MenuButtonEvent {
-    /// The user chose an item: its `id`. The menu has closed.
+    /// The user chose an item: its `id`. The menu has closed, unless the
+    /// item keeps it open ([`MenuButtonItem::close_on_select`]).
     #[args(id)]
     Select(SharedString),
 }
@@ -249,7 +282,7 @@ pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl In
                             .map_or(JsonValue::Null, |t| JsonValue::from(t.as_ref()))
                     })
                     .on_native_event(move |event: &NativeEvent| {
-                        if &*event.name == "select"
+                        if matches!(&*event.name, "select" | "selectOpen")
                             && let Some(id) = event.data.as_str()
                         {
                             cx.emit(MenuButtonEvent::Select(SharedString::from(id.to_owned())));
@@ -276,8 +309,10 @@ pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl In
 
 /// The items as the iOS and Android components read them (`MenuButton`'s,
 /// and `ContextMenu`'s with `items`): `[{ id, label, subtitle?, icon?,
-/// svg?, checked?, disabled?, destructive?, items?, inline?,
-/// singleSelection? }]`.
+/// svg?, checked?, disabled?, destructive?, closeOnSelect?, items?,
+/// inline?, singleSelection? }]`, `closeOnSelect` only when it is false.
+/// They report a choice as `select`, or as `selectOpen` when the menu stays
+/// open after it.
 pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
     items
         .iter()
@@ -302,6 +337,9 @@ pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
             }
             if item.destructive {
                 entry.insert("destructive".into(), true.into());
+            }
+            if !item.close_on_select && item.items.is_empty() {
+                entry.insert("closeOnSelect".into(), false.into());
             }
             if !item.items.is_empty() {
                 entry.insert("items".into(), menu_json(&item.items));
@@ -450,6 +488,27 @@ mod tests {
             json!([
                 { "id": "model", "label": "Model", "subtitle": "Fast" },
                 { "id": "new", "label": "New chat" },
+            ])
+        );
+    }
+
+    /// An action that keeps the menu open says so; one that closes it, and a
+    /// submenu, which is never chosen, say nothing of it.
+    #[test]
+    fn an_action_that_keeps_the_menu_open_reaches_the_platforms() {
+        let items = [
+            MenuButtonItem::new("unread", "Unread")
+                .checked(true)
+                .close_on_select(false),
+            MenuButtonItem::new("clear", "Clear"),
+            MenuButtonItem::submenu("More", [MenuButtonItem::new("a", "A")]).close_on_select(false),
+        ];
+        assert_eq!(
+            menu_json(&items),
+            json!([
+                { "id": "unread", "label": "Unread", "checked": true, "closeOnSelect": false },
+                { "id": "clear", "label": "Clear" },
+                { "id": "", "label": "More", "items": [{ "id": "a", "label": "A" }] },
             ])
         );
     }

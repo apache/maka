@@ -36,6 +36,8 @@ pub(crate) struct TargetIvars {
     /// Scrolls the core asked for that each scroll view applied, reported
     /// with its offsets (`EngineControl::scroll`).
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
+    /// While [`EventTarget::set_offset`] scrolls.
+    scrolling_to: std::cell::Cell<bool>,
     /// The app's keyboard shortcuts, matched as keys are pressed.
     keymap: crate::keymap::KeymapState,
     /// Hardware keys a focused custom view holds and its modifiers.
@@ -46,10 +48,9 @@ pub(crate) struct TargetIvars {
     /// A press of the current touch became a long press: it is no tap that
     /// dismisses the keyboard.
     held: std::cell::Cell<bool>,
-    /// The touch on a scroll view whose `keyboardShouldPersistTaps` is
-    /// "never", where it went down in the window and when: if it is a tap,
-    /// it only dismisses the keyboard.
-    tap_start: std::cell::RefCell<Option<(Retained<UITouch>, CGPoint, f64)>>,
+    /// The touch on a scroll view that ends the focused input's editing if
+    /// it is a tap ([`KeyboardTap`]).
+    tap_start: std::cell::RefCell<Option<KeyboardTap>>,
     /// The surface's feedback generators.
     haptics: crate::haptics::Haptics,
     /// The words VoiceOver speaks for states with no trait, in the language
@@ -285,7 +286,7 @@ define_class!(
             // Outside the mounter: each move reports through
             // `scrollViewDidScroll:`.
             for (scroll, to, animated) in &step.offsets {
-                scroll.setContentOffset_animated(*to, *animated);
+                self.set_offset(scroll, *to, *animated);
             }
             for (scroll, kind) in &step.events {
                 self.scroll_event(scroll, *kind);
@@ -322,8 +323,15 @@ define_class!(
         }
 
         #[unsafe(method(dismissKeyboard:))]
-        fn dismiss_keyboard(&self, _recognizer: &UITapGestureRecognizer) {
-            self.with_mounter(|m| m.dismiss_keyboard());
+        fn dismiss_keyboard(&self, recognizer: &UITapGestureRecognizer) {
+            if recognizer.cancelsTouchesInView() {
+                return self.with_mounter(|m| m.dismiss_keyboard());
+            }
+            // The tap acted too, and may have moved the focus already.
+            let input = self.ivars().tap_start.borrow().as_ref().map(|t| t.input);
+            if let Some(input) = input {
+                self.with_mounter(move |m| m.end_editing(input));
+            }
         }
 
         #[unsafe(method(tick:))]
@@ -477,6 +485,11 @@ define_class!(
             {
                 return true.into();
             }
+            // A tap that ends the editing with no software keyboard up acts
+            // on what is under it too; a drag still wins over it.
+            if a.isKindOfClass(UITapGestureRecognizer::class()) && !a.cancelsTouchesInView() {
+                return (!crate::selectable_view::is_scroll_pan(b)).into();
+            }
             let transform = |r: &UIGestureRecognizer| {
                 r.isKindOfClass(UIPanGestureRecognizer::class())
                     || r.isKindOfClass(UIPinchGestureRecognizer::class())
@@ -522,6 +535,7 @@ define_class!(
         #[unsafe(method(gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:))]
         fn required_to_fail_by(&self, recognizer: &UIGestureRecognizer, other: &UIGestureRecognizer) -> bool {
             recognizer.isKindOfClass(UITapGestureRecognizer::class())
+                && recognizer.cancelsTouchesInView()
                 && other.isKindOfClass(UITapGestureRecognizer::class())
                 && match (recognizer.view(), other.view()) {
                     (Some(scroll), Some(inside)) => {
@@ -532,7 +546,10 @@ define_class!(
         }
 
         /// The keyboard tap of scroll views only sees taps that dismiss the
-        /// keyboard (`keyboardShouldPersistTaps`).
+        /// keyboard, or with none on screen (a hardware keyboard, Mac
+        /// Catalyst) end the editing (`keyboardShouldPersistTaps`). Only a
+        /// software keyboard's dismissal takes the tap from the views under
+        /// it.
         #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
         fn should_receive_touch(&self, recognizer: &UIGestureRecognizer, touch: &UITouch) -> bool {
             if recognizer.isKindOfClass(UIPanGestureRecognizer::class())
@@ -553,11 +570,21 @@ define_class!(
             }
             self.ivars().held.set(false);
             let dismisses = self.tap_dismisses_keyboard(touch);
+            let typing = self.typing();
+            recognizer.setCancelsTouchesInView(typing);
             let never = touch
                 .view()
                 .is_some_and(|v| self.keyboard_tap(&v) == Some(KeyboardTaps::Never));
-            *self.ivars().tap_start.borrow_mut() = (dismisses && never)
-                .then(|| (touch.retain(), touch.locationInView(None), touch.timestamp()));
+            *self.ivars().tap_start.borrow_mut() = self
+                .focused()
+                .filter(|_| dismisses && (never || !typing))
+                .map(|input| KeyboardTap {
+                    touch: touch.retain(),
+                    start: touch.locationInView(None),
+                    since: touch.timestamp(),
+                    input,
+                    only_dismisses: typing,
+                });
             dismisses
         }
     }
@@ -629,14 +656,22 @@ define_class!(
             self.scroll_event(scroll, EventKind::ScrollEnd);
         }
 
-        /// A handed-on drag's glide ended ([`crate::scroll_handoff`]); other
-        /// animated scrolls report no end.
+        /// An animated scroll arrived: the app's, or a handed-on drag's glide
+        /// ([`crate::scroll_handoff`]).
         #[unsafe(method(scrollViewDidEndScrollingAnimation:))]
         fn scroll_view_did_end_scrolling_animation(&self, scroll: &UIScrollView) {
+            // UIKit ends a running animation inside the call that replaces
+            // it: the view does not rest there.
+            if self.ivars().scrolling_to.get() {
+                return;
+            }
             if self.takes_handoff_glide(scroll) {
                 self.scroll_event(scroll, EventKind::MomentumEnd);
-                self.scroll_event(scroll, EventKind::ScrollEnd);
+            } else if scroll.isDragging() {
+                // The end of the drag reports the rest.
+                return;
             }
+            self.scroll_event(scroll, EventKind::ScrollEnd);
         }
 
         #[unsafe(method(scrollViewWillBeginDragging:))]
@@ -719,6 +754,21 @@ pub(crate) fn keyboard_tap_recognizer(
     tap
 }
 
+/// A touch on a scroll view that, if it is a tap, ends the focused input's
+/// editing (`keyboardShouldPersistTaps`).
+struct KeyboardTap {
+    touch: Retained<UITouch>,
+    /// Where it went down, in the window.
+    start: CGPoint,
+    /// When it went down.
+    since: f64,
+    /// The input that was being edited.
+    input: NodeId,
+    /// The software keyboard is up: the tap only dismisses it, and reaches
+    /// nothing under it.
+    only_dismisses: bool,
+}
+
 /// Whether `view` is (in) a text input.
 fn on_input(view: &UIView) -> bool {
     let mut current = Some(view.retain());
@@ -771,6 +821,7 @@ impl EventTarget {
             control,
             mounter,
             scrolls_applied: Default::default(),
+            scrolling_to: Default::default(),
             keymap: Default::default(),
             keyboard: Default::default(),
             scrolls,
@@ -792,6 +843,14 @@ impl EventTarget {
             .borrow_mut()
             .entry(id)
             .or_default() += 1;
+    }
+
+    /// Scrolls `scroll` to `offset`. The end of an animation this replaces
+    /// is not reported.
+    pub(crate) fn set_offset(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
+        self.ivars().scrolling_to.set(true);
+        scroll.setContentOffset_animated(offset, animated);
+        self.ivars().scrolling_to.set(false);
     }
 
     /// Reports that input `view` took or lost the focus without the
@@ -983,14 +1042,15 @@ impl EventTarget {
             .tap_start
             .borrow()
             .as_ref()
-            .is_some_and(|(t, _, _)| std::ptr::eq::<UITouch>(&**t, touch));
+            .is_some_and(|t| t.only_dismisses && std::ptr::eq::<UITouch>(&*t.touch, touch));
         same && self.still_tap(touch.locationInView(None), touch.timestamp())
     }
 
     /// Whether the touch `tap_start` holds, at `at` (in the window) at
     /// `time`, is still a tap: quick, not held, and it moved nothing.
     fn still_tap(&self, at: CGPoint, time: f64) -> bool {
-        let Some((_, start, since)) = self.ivars().tap_start.borrow().clone() else {
+        let tap = self.ivars().tap_start.borrow();
+        let Some(KeyboardTap { start, since, .. }) = tap.as_ref() else {
             return false;
         };
         !self.ivars().held.get()
@@ -1160,9 +1220,26 @@ impl EventTarget {
         }
     }
 
+    /// Whether the software keyboard is up for the focused input.
+    fn typing(&self) -> bool {
+        match self.ivars().mounter.get(self.mtm()).try_borrow() {
+            Ok(m) => m.as_ref().is_some_and(|m| m.typing()),
+            Err(_) => false,
+        }
+    }
+
+    /// The input being edited.
+    fn focused(&self) -> Option<NodeId> {
+        match self.ivars().mounter.get(self.mtm()).try_borrow() {
+            Ok(m) => m.as_ref().and_then(|m| m.focused()),
+            Err(_) => None,
+        }
+    }
+
     /// Whether a tap dismisses the keyboard (when it ends without
-    /// scrolling), as `keyboardShouldPersistTaps` says: "never" on anything
-    /// but an input, "handled" when nothing under it handles taps.
+    /// scrolling), or ends the editing when none is up, as
+    /// `keyboardShouldPersistTaps` says: "never" on anything but an input,
+    /// "handled" when nothing under it handles taps.
     fn tap_dismisses_keyboard(&self, touch: &UITouch) -> bool {
         let Some(view) = touch.view() else {
             return false;
@@ -1178,7 +1255,7 @@ impl EventTarget {
     /// only dismisses it (`keyboardShouldPersistTaps` "never"), a long
     /// press still goes through.
     pub(crate) fn tap_only(&self, view: &UIView) -> bool {
-        self.keyboard_tap(view) == Some(KeyboardTaps::Never) && !on_input(view)
+        self.typing() && self.keyboard_tap(view) == Some(KeyboardTaps::Never) && !on_input(view)
     }
 
     /// The host stopped `scroll`'s glide ([`crate::ScrollHandle::stop_scrolling`]):
@@ -1238,7 +1315,7 @@ impl EventTarget {
     /// Runs `f` on the mounter. UIKit can call back synchronously while the
     /// mounter applies a batch (e.g. setting `contentOffset`); then the call
     /// is deferred to the next main-queue turn instead of re-entering.
-    fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static) {
+    pub(crate) fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter) + Send + 'static) {
         let mtm = self.mtm();
         let shared = &self.ivars().mounter;
         let busy = match shared.get(mtm).try_borrow_mut() {

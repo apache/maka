@@ -165,7 +165,168 @@ impl Drop for DriverActivity {
     }
 }
 
+pub(super) struct CleanupStore {
+    store: Option<maka_agent_state::Store>,
+    lease: Option<maka_event_log::root_store::SessionWorkLease>,
+}
+impl CleanupStore {
+    fn fallback(owner: &Owner) -> Self {
+        Self {
+            store: Some(owner.durable.clone()),
+            lease: None,
+        }
+    }
+    pub(super) async fn acquire(owner: &Owner, session: &str) -> Self {
+        let Some(record) = owner.session(session).await.ok() else {
+            return Self::fallback(owner);
+        };
+        let Ok(scope) = owner
+            .current_work_scope(session, &record.configuration)
+            .await
+        else {
+            return Self::fallback(owner);
+        };
+        let (lease, _effects) = scope.accept(CancellationToken::new());
+        let Ok(custody) = lease.store().work_custody() else {
+            lease.finish();
+            return Self::fallback(owner);
+        };
+        let Ok(writer) = owner.store.data_writer_for_work(custody.as_ref(), session) else {
+            lease.finish();
+            return Self::fallback(owner);
+        };
+        match owner.durable.with_data_writer(writer) {
+            Ok(store) => Self {
+                store: Some(store),
+                lease: Some(lease),
+            },
+            Err(_) => {
+                lease.finish();
+                Self::fallback(owner)
+            }
+        }
+    }
+    pub(super) fn store(&self) -> maka_agent_state::Store {
+        self.store
+            .as_ref()
+            .expect("cleanup store remains live until settlement")
+            .clone()
+    }
+    fn has_lease(&self) -> bool {
+        self.lease.is_some()
+    }
+    pub(super) fn finish(mut self) {
+        self.store.take();
+        if let Some(lease) = self.lease.take() {
+            lease.finish();
+        }
+    }
+}
+impl Drop for CleanupStore {
+    fn drop(&mut self) {
+        self.store.take();
+    }
+}
+
+pub(super) struct PendingCleanup {
+    store: CleanupStore,
+    publications: Vec<Arc<maka_agent_engine::PendingPublication>>,
+}
+
 impl Owner {
+    pub(super) async fn retain_pending_cleanup(
+        &self,
+        session: &str,
+        cleanup: CleanupStore,
+        publication: maka_agent_engine::PendingPublication,
+    ) {
+        let publication = Arc::new(publication);
+        let mut incoming = Some(cleanup);
+        {
+            let mut runs = self.runs.state().await;
+            if let Some(entry) = runs.pending_cleanup.get_mut(session) {
+                if !entry
+                    .publications
+                    .iter()
+                    .any(|existing| existing.fact_ids().eq(publication.fact_ids()))
+                {
+                    entry.publications.push(publication);
+                }
+                if !entry.store.has_lease()
+                    && incoming.as_ref().is_some_and(CleanupStore::has_lease)
+                    && let Some(replacement) = incoming.as_mut()
+                {
+                    std::mem::swap(&mut entry.store, replacement);
+                }
+            } else {
+                runs.pending_cleanup.insert(
+                    session.to_owned(),
+                    PendingCleanup {
+                        store: incoming.take().expect("incoming cleanup custody"),
+                        publications: vec![publication],
+                    },
+                );
+            }
+        }
+        if let Some(cleanup) = incoming.take() {
+            cleanup.finish();
+        }
+        self.physical_availability_changed();
+    }
+
+    pub(super) async fn reconcile_pending_cleanup(&self) -> bool {
+        let entries: Vec<_> = {
+            let runs = self.runs.state().await;
+            runs.pending_cleanup
+                .iter()
+                .map(|(session, entry)| {
+                    (
+                        session.clone(),
+                        entry.store.store(),
+                        entry.publications.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut changed = false;
+        let mut unresolved = false;
+        let mut finished = Vec::new();
+        for (session, store, publications) in entries {
+            for publication in publications {
+                match Engine::new(store.clone())
+                    .settle_pending(&publication)
+                    .await
+                {
+                    Ok(_) => {
+                        changed = true;
+                        let mut runs = self.runs.state().await;
+                        if let Some(entry) = runs.pending_cleanup.get_mut(&session) {
+                            entry
+                                .publications
+                                .retain(|candidate| !Arc::ptr_eq(candidate, &publication));
+                            if entry.publications.is_empty()
+                                && let Some(entry) = runs.pending_cleanup.remove(&session)
+                            {
+                                finished.push(entry.store);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        unresolved = true;
+                        tracing::warn!(%error, "Original cleanup publication remains unresolved");
+                    }
+                }
+            }
+        }
+        for cleanup in finished {
+            cleanup.finish();
+        }
+        if changed {
+            self.physical_availability_changed();
+        }
+        unresolved
+    }
+
     pub(super) async fn reconcile_model_readers(
         self: &Arc<Self>,
         cold_probe: bool,
@@ -207,7 +368,8 @@ impl Owner {
                     continue;
                 };
                 let activity = DriverActivity(claim.clone());
-                let result = Engine::new(self.durable.clone())
+                let cleanup = CleanupStore::acquire(self, &candidate.session_id).await;
+                let result = Engine::new(cleanup.store())
                     .drive_model_cleanup(
                         claim,
                         Arc::new(ModelReaderCleanup {
@@ -217,11 +379,22 @@ impl Owner {
                         cold_probe,
                     )
                     .await;
+                if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
+                    self.retain_pending_cleanup(
+                        &candidate.session_id,
+                        cleanup,
+                        (**publication).clone(),
+                    )
+                    .await;
+                    drop(activity);
+                    return Err("model_cleanup_reconciliation_failed".into());
+                }
                 let unavailable = matches!(
                     &result,
                     Err(RunError::Blocked(reason)) if matches!(reason.as_ref(), maka_agent_facts::durable::BlockerKind::ModelCleanupUnconfirmed { .. })
                 );
                 if result.is_err() && !unavailable {
+                    cleanup.finish();
                     return Err("model_cleanup_reconciliation_failed".into());
                 }
                 if result.is_err() {
@@ -229,35 +402,74 @@ impl Owner {
                 }
                 drop(activity);
                 if self.stop.is_cancelled() {
+                    cleanup.finish();
                     return Ok(());
                 }
-                self.require_execution(&candidate.session_id).await?;
-                let Some(claim) = self
+                if let Err(error) = self.require_execution(&candidate.session_id).await {
+                    cleanup.finish();
+                    return Err(error);
+                }
+                let claim = match self
                     .durable
                     .reserve_driver(candidate.run, DriverPurpose::Business, self.stop.clone())
                     .await
-                    .map_err(|_| "model_settlement_claim_failed".to_owned())?
-                else {
-                    continue;
+                {
+                    Ok(Some(claim)) => claim,
+                    Ok(None) => {
+                        cleanup.finish();
+                        continue;
+                    }
+                    Err(_) => {
+                        cleanup.finish();
+                        return Err("model_settlement_claim_failed".into());
+                    }
                 };
                 let activity = DriverActivity(claim.clone());
-                let engine = Engine::new(self.durable.clone());
+                let engine = Engine::new(cleanup.store());
                 if unavailable {
-                    engine
+                    let result = engine
                         .block_unavailable_model_cleanups(
                             &claim,
                             maka_agent_facts::durable::UnixMillis(now() as i64),
                         )
-                        .await
-                        .map_err(|_| "model_cleanup_blocker_publication_failed")?;
+                        .await;
+                    if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
+                        self.retain_pending_cleanup(
+                            &candidate.session_id,
+                            cleanup,
+                            (**publication).clone(),
+                        )
+                        .await;
+                        drop(activity);
+                        return Err("model_cleanup_blocker_publication_failed".into());
+                    }
+                    if result.is_err() {
+                        drop(engine);
+                        cleanup.finish();
+                        return Err("model_cleanup_blocker_publication_failed".into());
+                    }
                 }
                 let result = engine
                     .settle_closed_model(claim, maka_agent_facts::durable::UnixMillis(now() as i64))
                     .await;
-                drop(activity);
-                if result.is_err() {
+                if let Err(RunError::PublicationUncertain { publication, .. }) = &result {
+                    self.retain_pending_cleanup(
+                        &candidate.session_id,
+                        cleanup,
+                        (**publication).clone(),
+                    )
+                    .await;
+                    drop(activity);
                     return Err("model_canonical_settlement_failed".into());
                 }
+                drop(activity);
+                if result.is_err() {
+                    drop(engine);
+                    cleanup.finish();
+                    return Err("model_canonical_settlement_failed".into());
+                }
+                drop(engine);
+                cleanup.finish();
             }
         }
     }
@@ -270,7 +482,7 @@ impl Owner {
     ) -> Result<(), String> {
         {
             let runs = self.runs.state().await;
-            if runs.closing {
+            if runs.closing || runs.pending_cleanup.contains_key(&session) {
                 return Ok(());
             }
         }
@@ -305,7 +517,8 @@ impl Owner {
         self.cleanup_workers.spawn(async move {
             let activity = DriverActivity(claim.clone());
             let ports = owner.cleanup_ports(claim.clone());
-            let result = Engine::new(owner.durable.clone())
+            let cleanup = CleanupStore::acquire(&owner, &session).await;
+            let result = Engine::new(cleanup.store())
                 .drive_cleanup(claim, ports, cancellation)
                 .await;
             let changed = matches!(
@@ -314,7 +527,16 @@ impl Owner {
                     | Ok(maka_agent_engine::DriverExit::Waiting { due_at: None, .. })
             );
             if let Err(error) = result {
+                if let RunError::PublicationUncertain { publication, .. } = &error {
+                    owner
+                        .retain_pending_cleanup(&session, cleanup, (**publication).clone())
+                        .await;
+                } else {
+                    cleanup.finish();
+                }
                 tracing::error!(%run, %error, "Original task cleanup observer stopped");
+            } else {
+                cleanup.finish();
             }
             drop(activity);
             if changed {

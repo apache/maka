@@ -57,6 +57,7 @@ import {
   Button,
   C,
   captionTextStyle,
+  dropdownMotionProps,
   floatingStyle,
   fontWeights,
   lineWidth,
@@ -2237,6 +2238,7 @@ export function NotesStageView(props: {
               align="start"
               offset={6}
               margin={8}
+              {...dropdownMotionProps('bottom', 'start')}
               style={{ flexShrink: 1, minWidth: 0 }}
               popupStyle={{ ...floatingStyle(), width: 280, maxHeight: 360, padding: 8 }}
               trigger={
@@ -2389,6 +2391,7 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 260, maxHeight: 320, padding: 8 }}
             trigger={
               <Button
@@ -2593,6 +2596,7 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 184, padding: 6, gap: 2 }}
             trigger={
               <Button
@@ -2662,6 +2666,7 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{ ...floatingStyle(), width: 210, padding: 6, gap: 2 }}
             trigger={
               <Button
@@ -2744,6 +2749,7 @@ export function NotesStageView(props: {
             align="end"
             offset={6}
             margin={8}
+            {...dropdownMotionProps('bottom', 'end')}
             popupStyle={{
               ...floatingStyle(),
               padding: 10,
@@ -3017,6 +3023,7 @@ export function NotesStageView(props: {
                   align="start"
                   offset={4}
                   margin={8}
+                  {...dropdownMotionProps('bottom', 'start')}
                   popupStyle={{ ...floatingStyle(), width: 168, padding: 6, gap: 2 }}
                   trigger={
                     <Button

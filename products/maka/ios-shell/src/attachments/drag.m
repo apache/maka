@@ -111,7 +111,7 @@ void maka_image_drag(UIView *view, const void *bytes, NSUInteger length, void (^
     MakaDrag *delegate = [MakaDrag new];
     // Borrow the live blob until release. Export pixels, not the original file or metadata.
     NSData *data = [[NSData alloc] initWithBytesNoCopy:(void *)bytes length:length
-        deallocator:^(void *p, NSUInteger n) { keepAlive(); }];
+        deallocator:^(void *p, NSUInteger n) { (void)p; (void)n; keepAlive(); }];
     delegate.image = ^UIImage *{
         UIImage *image = [UIImage imageWithData:data];
         if (!image.CGImage) return nil;

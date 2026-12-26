@@ -365,6 +365,7 @@ function settingsComposition(configuration: CompositionConfiguration) {
       [
         'read',
         'readUi',
+        'roomSpaces',
         'watch',
         'instances',
         'setEnabled',

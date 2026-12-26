@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use nsh_base::rich_editor::view::{RichEditorClasses, RichEditorEvent};
 use nsh_core::element::{EngineContext, engine_context};
+use nsh_testing::Screen;
 
 use super::*;
 
@@ -360,5 +361,68 @@ fn content_size_event_declares_only_content_size() {
     assert!(
         declarations.contains("onContentSizeChange?: (event: { contentSize: Size }) => void;"),
         "{declarations}",
+    );
+}
+
+#[component]
+fn GapProbe() -> impl IntoElement {
+    let editor = engine_context::<EditorSession>().unwrap().as_ref().clone();
+    let spaced = signal(false);
+    view()
+        .size_full()
+        .child(
+            view()
+                .test_id("space")
+                .on_press(move || spaced.set(true))
+                .child(text("Space the blocks")),
+        )
+        .child(
+            view()
+                .h(px(300.0))
+                .child(rich_editor().editor(editor).size_full().classes(move || {
+                    let mut classes = RichEditorClasses::default();
+                    // Only the gap reaches the blocks' box: the padding stays the part's own.
+                    classes.content = Some(if spaced.get() { "p-4 gap-6" } else { "p-4" }.into());
+                    classes
+                })),
+        )
+}
+
+/// The top of the block that shows `line`.
+fn top_of(screen: &Screen, line: &str) -> Option<f32> {
+    screen.layout_nodes().into_iter().find_map(|node| {
+        node.text
+            .as_ref()
+            .is_some_and(|text| text.text.text.starts_with(line))
+            .then_some(node.bounds.origin.y.0)
+    })
+}
+
+#[test]
+fn a_gap_on_the_content_part_spaces_the_blocks() {
+    let content: Vec<Value> = ["First", "Second", "Third"]
+        .iter()
+        .map(|line| json!({"type":"paragraph","content":[{"type":"text","text":line}]}))
+        .collect();
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(600.0), px(500.0)),
+        context: EngineContext::default().with(session(json!({"type":"doc","content":content}))),
+        ..EngineConfig::new(nsh_testing::windowed_root::<GapProbe>())
+    })
+    .unwrap();
+    app.wait_for("Third").unwrap();
+    let step = |screen: &Screen| Some(top_of(screen, "Second")? - top_of(screen, "First")?);
+    let before = step(app.screen()).unwrap();
+    let first = top_of(app.screen(), "First").unwrap();
+    app.press("id:space").unwrap();
+    app.wait_until(
+        "the blocks 24 points further apart",
+        Duration::from_secs(5),
+        |screen| step(screen).is_some_and(|now| (now - before - 24.0).abs() < 1.0),
+    )
+    .unwrap();
+    assert!(
+        (top_of(app.screen(), "First").unwrap() - first).abs() < 1.0,
+        "the gap is between the blocks, not around them"
     );
 }

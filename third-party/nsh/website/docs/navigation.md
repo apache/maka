@@ -261,7 +261,7 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `headerTitle` | `JSX.Element` | | iOS and Android: views replacing the title. |
 | `headerLargeTitle` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls. |
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
-| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. |
+| `animation` | `"default" \| "slide" \| "fade" \| "shared" \| "none"` | `"default"` | How the page enters and leaves. `"default"` is the system's transition on mobile and no animation on desktop; `"slide"` slides the page in on desktop too. |
 | `statusBar` | `{ foreground?, hidden?, animated? }` | | iOS and Android: the status bar while the page is on top ([Status bar](../modules/nsh-base.md#status-bar)). |
 | `popOnSwipe` | `boolean` | `true` | The interactive back gesture (iOS swipe back, Android predictive back) pops; the page follows the finger ([Following the back gesture](#following-the-back-gesture)). The back buttons pop either way. |
 | `popOnBack` | `boolean` | `true` | Every way back pops the page: the back buttons, Android's back, the desktops' back keys, the browser's back button and the swipe. |
@@ -639,7 +639,7 @@ Escape, Android's back button, a press on the backdrop (TSX's backdrop, a native
 
 See [Dialog](../elements/dialog.md) for every prop. Inside a dialog, the `env(safe-area-inset-*)` variables and the insets are the dialog's own. For system dialogs (an alert with actions, an action sheet) use [`AlertDialog`](../modules/nsh-base.md#alertdialog) from `nsh_base` (TSX: `nsh/base`). A press can close a dialog or a sheet and show system UI (an alert, a picker, the share sheet) together, in either order: that UI stays, and on iOS the dialog goes once it closes, its close reported then.
 
-To ask for a short text, such as a new name, give the alert an `input`: iOS, Android, macOS and the web show the system's own text field in it, focused, and the result's `value` is its text. Return chooses the last `"default"` action, and `required` keeps every action but the cancel ones disabled while the field is empty. On Windows, Linux and in the terminal the alert shows without a field and `value` is `null`, so draw your own `Dialog` there.
+To ask for a short text, such as a new name, give the alert an `input`: iOS, Android, macOS, Windows and the web show a text field in it, focused, and the result's `value` is its text. Return chooses the last `"default"` action, and `required` keeps every action but the cancel ones disabled while the field is empty. On Linux and in the terminal the alert shows without a field and `value` is `null`, so draw your own `Dialog` there.
 
 ```tsx
 const { action, value } = await AlertDialog.show({

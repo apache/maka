@@ -51,12 +51,12 @@ pub(crate) enum Handlers {
     HeaderLeft,
     /// A screen's `ios.headerRightItems`.
     HeaderRight,
-    /// A view's `selectionMenu`.
-    SelectionMenu,
+    /// A view's `contextMenu`.
+    ContextMenu,
 }
 
 impl Handlers {
-    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::SelectionMenu];
+    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::ContextMenu];
 }
 
 pub(crate) struct MenuReleases {
@@ -861,14 +861,20 @@ pub(crate) fn decode_header_items(
     if !unsafe { qjs::JS_IsArray(list) } {
         return Err(throw(cx, &format!("nsh: ios.{prop} is an array of items")));
     }
-    let mut len: i64 = 0;
-    // SAFETY: the length of a live array.
-    unsafe { qjs::JS_GetLength(cx, list, &mut len) };
-    let mut items = Vec::with_capacity(len.max(0) as usize);
+    let len = dom::checked_len(cx, list).ok_or(qjs::JS_EXCEPTION)?;
+    // Not sized by `len`: the app sets an array's length, holes and all.
+    let mut items = Vec::new();
     let mut bindings: Vec<HeaderBinding> = Vec::new();
-    for i in 0..len.max(0) {
+    for i in 0..len {
         // SAFETY: an element of a live array (owned).
-        let v = unsafe { qjs::JS_GetPropertyInt64(cx, list, i) };
+        let v = unsafe { qjs::JS_GetPropertyUint32(cx, list, i) };
+        // SAFETY: an inline tag check.
+        if unsafe { qjs::JS_IsException(v) } {
+            for (_, f) in bindings.into_iter().flat_map(|b| b.functions) {
+                free(cx, f);
+            }
+            return Err(v);
+        }
         let mut functions = Vec::new();
         let item = decode_header_item(cx, v, &mut functions);
         free(cx, v);
@@ -1127,19 +1133,16 @@ pub(crate) fn set_header_items(
     )
 }
 
-/// Sets `selectionMenu` on view `id` from JS value `value`: assigns the
-/// items' ids and keeps their `onSelect` functions by the view's id (in
-/// the slot header items use), freed when the prop changes or the view
-/// goes.
-pub(crate) fn set_selection_menu(
-    cx: *mut JsContext,
-    id: u32,
-    value: JsValue,
-) -> Result<(), JsValue> {
+/// Sets `contextMenu` on view `id` from JS value `value`: nullish unsets it
+/// (the platform's own selection menu), and an array assigns the items' ids
+/// and keeps their `onSelect` functions by the view's id (in the slot header
+/// items use), freed when the prop changes or the view goes. An empty array
+/// replaces the menu with none.
+pub(crate) fn set_context_menu(cx: *mut JsContext, id: u32, value: JsValue) -> Result<(), JsValue> {
     listen(cx)?;
-    let items = if nullish(value) {
-        clear_header(cx, id, Handlers::SelectionMenu);
-        Vec::new()
+    let prop = if nullish(value) {
+        clear_header(cx, id, Handlers::ContextMenu);
+        Prop::ContextMenu(None)
     } else {
         let mut decoder = Decoder {
             cx,
@@ -1153,27 +1156,21 @@ pub(crate) fn set_selection_menu(
                 keep_header(
                     cx,
                     id,
-                    Handlers::SelectionMenu,
+                    Handlers::ContextMenu,
                     vec![HeaderBinding {
                         lifetime: None,
                         functions: std::mem::take(&mut decoder.functions),
                     }],
                 );
-                items
+                Prop::ContextMenu(Some(items))
             }
             Err(message) => {
                 decoder.free();
-                return Err(throw(cx, &format!("nsh: selectionMenu: {message}")));
+                return Err(throw(cx, &format!("nsh: contextMenu: {message}")));
             }
         }
     };
-    dom::push_op(
-        cx,
-        Op::SetProp {
-            id,
-            prop: Prop::SelectionMenu(items),
-        },
-    )
+    dom::push_op(cx, Op::SetProp { id, prop })
 }
 
 /// `Tray.set(options | null)`.
@@ -1233,16 +1230,20 @@ unsafe extern "C" fn set_tray(
             Err(e) => return e,
         }
     };
-    let on_click = get(cx, options, c"onClick");
-    // SAFETY: an inline check.
-    let click = if unsafe { qjs::JS_IsFunction(cx, on_click) } {
-        let id = next_id(cx);
-        functions.push((id, on_click));
-        id
-    } else {
-        free(cx, on_click);
-        0
+    let mut handler = |key| {
+        let callback = get(cx, options, key);
+        // SAFETY: an inline check.
+        if unsafe { qjs::JS_IsFunction(cx, callback) } {
+            let id = next_id(cx);
+            functions.push((id, callback));
+            id
+        } else {
+            free(cx, callback);
+            0
+        }
     };
+    let click = handler(c"onClick");
+    let menu_open = handler(c"onMenuOpen");
     keep_tray(cx, functions, click);
     let mut tray = Tray::default();
     tray.icon = icon;
@@ -1251,6 +1252,7 @@ unsafe extern "C" fn set_tray(
     tray.title_placement = title_placement;
     tray.menu = MenuItem::with_inline_expanded(&items).into();
     tray.click = click;
+    tray.menu_open = menu_open;
     listen(cx)
         .and_then(|()| send(cx, DesktopCommand::SetTray(Some(tray))))
         .err()
@@ -1835,6 +1837,7 @@ export type MenuItem =
        * menu bar show their titles alone, and so do GPUI's native menus on
        * macOS. GTK's menus show no icon beside a label: GTK draws a menu
        * item's icon only when it has no text. A terminal shows no images.
+       * Android's selection menu shows them in its overflow.
        * For an SF Symbol name in iOS header menus and macOS menus, use
        * `symbol` instead. */
       icon?: ImageAsset | string;
@@ -1940,6 +1943,9 @@ export interface TrayOptions {
   /** Called when the icon is clicked with the primary button (on Windows,
    * Enter or Space on the icon too), with where the icon is. */
   onClick?: (event: TrayClickEvent) => void;
+  /** Runs before the tray menu opens. Call `Tray.set` before returning to
+   * update this opening. The platform does not wait for a promise. */
+  onMenuOpen?: () => void;
 }
 
 /** The app's icon in the system tray: the notification area on Windows, the
@@ -2000,6 +2006,33 @@ mod tests {
         assert_eq!(names, roles);
     }
 
+    /// A sparse array is as long as it says and an element may be a getter:
+    /// both throw, and nothing is allocated by the length.
+    #[test]
+    fn header_items_refuse_long_arrays_and_pass_on_what_an_element_throws() {
+        let host = crate::Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { element, prop } from "nsh:rt";
+            const page = element("screen");
+            const attempt = (name, items) => {
+                try { prop(page, name, items); return "set"; } catch (e) { return `${e.name} ${e.message}`; }
+            };
+            for (const name of ["headerLeftItems", "headerRightItems"]) {
+                const long = attempt(name, new Array((1 << 20) + 1));
+                if (!long.startsWith("RangeError")) throw new Error(long);
+                const items = [{ label: "Done", onPress() {} }];
+                Object.defineProperty(items, 1, { get() { throw new TypeError("mine"); } });
+                const thrown = attempt(name, items);
+                if (thrown !== "TypeError mine") throw new Error(thrown);
+                const set = attempt(name, [null, items[0]]);
+                if (set !== "set") throw new Error(set);
+            }
+            "#,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn cleared_header_menus_live_until_delivery_or_page_disposal() {
         use std::sync::{
@@ -2034,7 +2067,7 @@ mod tests {
             });"#,
         ).unwrap();
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         let mut actions = ops.into_iter().filter_map(|op| {
             let Op::SetProp {
                 prop: Prop::Screen(ScreenProp::HeaderLeftItems(items)),

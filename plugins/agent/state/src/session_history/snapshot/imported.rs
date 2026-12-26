@@ -586,7 +586,7 @@ mod tests {
             .query(ExplainLatestImportedPlan(
                 owner_json,
                 "ma_test_".into(),
-                format!("ma_test_􏿿"),
+                "ma_test_􏿿".into(),
                 "codex".into(),
                 r#"["ext-1","ext-2"]"#.into(),
             ))

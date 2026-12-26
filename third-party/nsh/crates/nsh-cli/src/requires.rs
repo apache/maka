@@ -8,10 +8,7 @@
 //!   alone) whose specifier, or a submodule's under it, the bundle imports
 //!   (every chunk), at the locked version (for one linked through Cargo,
 //!   the version its set records, which its hosts report), the one the
-//!   bundle was compiled against, or the
-//!   version the prebuilt runner links when it serves the nshm at a lower
-//!   one (`nsh-icon`, [`crate::runtime_nshm::runner_links`]), so the app's
-//!   build from that runner runs the package. TSX nshm are inside the
+//!   bundle was compiled against. TSX nshm are inside the
 //!   bundle, and the app's own crate and the runtime's modules ship with
 //!   the host: none of them is listed. NSH's own nshm (`nsh-extra`,
 //!   [`crate::rust_app::OWN_NSHM`]) are not listed either: their version
@@ -113,7 +110,7 @@ pub(crate) fn needs(uses: Option<&nsh_bundler::NativeUse>, linked: &[LockedRust]
         Some("the app loads modules by computed names, `import(name)`")
     } else if whole(nsh_base::SPECIFIER) {
         Some("the app takes nsh/base whole (`import * as`, `import(\"nsh/base\")`)")
-    } else if whole(crate::runtime_nshm::EXTRA_SPECIFIER) {
+    } else if whole(crate::native_features::EXTRA_SPECIFIER) {
         Some("the app takes nsh-extra whole (`import * as`, `import(\"nsh-extra\")`)")
     } else {
         None
@@ -147,19 +144,10 @@ fn requires(
         .filter(|n| !OWN_NSHM.contains(&n.name.as_str()))
         .filter_map(|n| {
             let statically = *found.get(n.name.as_str())?;
-            let requirement = NshmRequirement::new(version(n)).optional(!statically);
+            let requirement = NshmRequirement::new(n.version.clone()).optional(!statically);
             Some((n.name.clone(), requirement))
         })
         .collect()
-}
-
-/// The version a package requires of `n`: the locked one, or the prebuilt
-/// runner's when that runner serves `n` at a lower one.
-fn version(n: &LockedRust) -> String {
-    match crate::runtime_nshm::runner_links(&n.name, n.source.as_deref(), &n.version) {
-        Some(runner) if !nsh_package::version_at_least(runner, &n.version) => runner.to_owned(),
-        _ => n.version.clone(),
-    }
 }
 
 /// The native modules `uses` imports that are neither the runtime's nor
@@ -543,48 +531,6 @@ mod tests {
         // A lazy chunk that imports it statically makes it required.
         uses.merge(&bundle("import { Pay } from 'acme/pay'; Pay;"));
         assert!(!needs(Some(&uses), &linked).requires["acme-pay"].optional);
-    }
-
-    /// An nshm the prebuilt runner serves is required at most at the
-    /// version that runner links: the app's macOS build from it runs the
-    /// package even when the lock pins a newer patch.
-    #[test]
-    fn an_nshm_the_runner_serves_is_required_at_most_at_its_version() {
-        let lock = |version: &str, source: &str| {
-            locked(
-                "icon",
-                serde_json::json!({ "dependencies": { "nsh-icon": "^0.2" } }),
-                serde_json::json!({ "version": 2, "packages": [
-                    { "name": "nsh-icon", "version": version, "source": source,
-                      "module": "nsh-icon" }
-                ] }),
-            )
-        };
-        let uses = bundle("import { Icon } from 'nsh-icon'; Icon;");
-        let required =
-            |linked: &[LockedRust]| needs(Some(&uses), linked).requires["nsh-icon"].clone();
-        let runner =
-            crate::runtime_nshm::runner_links("nsh-icon", Some("crates.io"), "0.2.0").unwrap();
-        // Newer than the runner's: the runner's.
-        assert_eq!(
-            required(&lock("0.2.999", "crates.io")),
-            NshmRequirement::new(runner)
-        );
-        // Not newer: the locked one.
-        assert_eq!(
-            required(&lock("0.2.0", "crates.io")),
-            NshmRequirement::new("0.2.0")
-        );
-        // A version or a source the runner does not serve: the locked one.
-        assert_eq!(
-            required(&lock("0.3.1", "crates.io")),
-            NshmRequirement::new("0.3.1")
-        );
-        let git = "git+https://github.com/acme/nsh-icon?tag=v0.2.999";
-        assert_eq!(
-            required(&lock("0.2.999", git)),
-            NshmRequirement::new("0.2.999")
-        );
     }
 
     /// The native modules that are neither the runtime's nor NSH's own

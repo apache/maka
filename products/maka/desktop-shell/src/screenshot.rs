@@ -17,18 +17,13 @@
  * under the License.
  */
 
-//! The screenshot stage: the display its window covers, frozen, to select a region of.
-//!
-//! The picture stays on the native side: the stage draws it and the marks made on it, and copies,
-//! saves or pins the selection. The UI opens one stage per display, shows the tools for the
-//! selection it reports, and closes them all when one reports `done` or `cancel`.
+//! Screenshot capture, annotation and output on macOS.
 
 mod annotate;
 mod area;
 mod elements;
 mod output;
 mod paint;
-mod pin;
 mod shapes;
 
 use annotate::{Ink, Mark, Marks, Shape, Size, Tool};
@@ -214,6 +209,7 @@ enum Phase {
     /// Waiting for the picture while the screen shows through.
     Capturing,
     Frozen(Shot),
+    Pinned(CFRetained<CGImage>),
     /// The UI says why; any press or key closes the stage.
     Failed,
 }
@@ -362,7 +358,9 @@ impl Stage {
     }
 
     fn fail(&self, message: String, permission: bool, restart: bool) {
-        *self.ivars().phase.borrow_mut() = Phase::Failed;
+        if !matches!(*self.ivars().phase.borrow(), Phase::Pinned(_)) {
+            *self.ivars().phase.borrow_mut() = Phase::Failed;
+        }
         let application = restart.then(|| {
             NSRunningApplication::currentApplication()
                 .localizedName()
@@ -659,8 +657,7 @@ impl Stage {
     /// Whether the press or key only closes the stage: it never froze.
     fn closes(&self) -> bool {
         match &*self.ivars().phase.borrow() {
-            Phase::Frozen(_) => false,
-            Phase::Capturing => false,
+            Phase::Frozen(_) | Phase::Capturing | Phase::Pinned(_) => false,
             Phase::Failed => true,
         }
     }
@@ -1042,8 +1039,15 @@ impl Stage {
         Some((picture, shot.rect(area)))
     }
 
+    fn output_image(&self) -> Option<CFRetained<CGImage>> {
+        if let Phase::Pinned(picture) = &*self.ivars().phase.borrow() {
+            return Some(picture.clone());
+        }
+        self.finished().map(|(picture, _)| picture)
+    }
+
     fn copy(&self) {
-        let Some((picture, _)) = self.finished() else {
+        let Some(picture) = self.output_image() else {
             return;
         };
         match output::copy(&picture) {
@@ -1053,7 +1057,7 @@ impl Stage {
     }
 
     fn save(&self) {
-        let Some((picture, _)) = self.finished() else {
+        let Some(picture) = self.output_image() else {
             return;
         };
         match output::save(&picture, self.ivars().folder.borrow().as_deref()) {
@@ -1063,18 +1067,22 @@ impl Stage {
     }
 
     fn pin(&self) {
-        let Some(window) = self.window() else { return };
         let Some((picture, rect)) = self.finished() else {
             return;
         };
-        let on_screen = window.convertRectToScreen(self.convertRect_toView(rect, None));
-        pin::pin(
-            self.mtm(),
-            picture,
-            on_screen,
-            self.ivars().folder.borrow().clone(),
+        let state = self.ivars();
+        let image = NSImage::initWithCGImage_size(NSImage::alloc(), &picture, rect.size);
+        *state.phase.borrow_mut() = Phase::Pinned(picture);
+        state.marks.borrow_mut().clear();
+        state.picture.setImage(Some(&image));
+        self.removeFromSuperview();
+        state.context.emit(
+            "pin",
+            serde_json::json!({
+                "x": rect.origin.x, "y": rect.origin.y,
+                "width": rect.size.width, "height": rect.size.height,
+            }),
         );
-        self.emit("done");
     }
 
     fn copy_color(&self) {

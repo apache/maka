@@ -3571,6 +3571,129 @@ fn equal_texts_in_a_commit_share_one_typesetting() {
     assert_eq!(engine.prepares(), rows);
 }
 
+/// The cells of a page shown again, each of a width its style gives it,
+/// take the sizes and layouts kept from the time it was shown before: none
+/// is prepared, in a batch or alone. In another width all are, in a batch.
+#[test]
+fn cells_shown_again_prepare_nothing() {
+    let mut c = Core::new(
+        FakeEngine {
+            batches: true,
+            colors_at_draw: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let page = |c: &mut Core<FakeEngine>, first: u32, class: &str| {
+        let labels: Vec<String> = (0..12).map(|i| format!("label {i}")).collect();
+        rows_of(c, first, &labels);
+        let cells = (0..12).map(|i| class_op(first + 1 + 2 * i, class));
+        apply(c, cells.collect());
+        let sizes: Vec<_> = text_sizes(c.commit().unwrap())
+            .into_iter()
+            .map(|(_, size)| size)
+            .collect();
+        let remove = Op::Remove {
+            parent: ROOT_ID,
+            child: first,
+        };
+        apply(c, vec![remove]);
+        c.commit();
+        sizes
+    };
+    let first = page(&mut c, 100, "w-20 px-2");
+    assert_eq!(first.len(), 12);
+    assert_eq!(*c.text_engine.batched.borrow(), [12]);
+    let prepares = c.text_engine.prepares.get();
+    assert_eq!(page(&mut c, 200, "w-20 px-2"), first);
+    assert_eq!(*c.text_engine.batched.borrow(), [12]);
+    assert_eq!(c.text_engine.prepares.get(), prepares);
+    page(&mut c, 300, "w-40 px-2");
+    assert_eq!(*c.text_engine.batched.borrow(), [12, 12]);
+}
+
+/// Texts changed together (a list's rows taking other items) are prepared
+/// in one batch before their new sizes are looked at, and are laid out as
+/// an engine preparing each on its own lays them out. A text whose size is
+/// known (rows moved by one) is not in a batch.
+#[test]
+fn changed_texts_prepared_in_one_batch() {
+    let run = |batches: bool| {
+        let mut c = Core::new(
+            FakeEngine {
+                batches,
+                ..FakeEngine::default()
+            },
+            size_pt(320.0, 480.0),
+        );
+        let mut ops = Vec::new();
+        // Of one width, so a text of more lines resizes its box.
+        for i in 0..10u32 {
+            let (text, chars) = (200 + i, 300 + i);
+            ops.extend([
+                Op::Create {
+                    id: text,
+                    tag: Tag::Text,
+                },
+                class_op(text, "w-20"),
+                Op::CreateText {
+                    id: chars,
+                    text: "a".repeat(1 + i as usize),
+                },
+                Op::Insert {
+                    parent: text,
+                    child: chars,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: text,
+                    before: None,
+                },
+            ]);
+        }
+        apply(&mut c, ops);
+        let sizes = |c: &mut Core<FakeEngine>| {
+            let batch = c.commit().unwrap();
+            batch
+                .items
+                .into_iter()
+                .filter_map(|i| match i {
+                    MountItem::Text {
+                        id, text, content, ..
+                    } => Some((id, text.text.to_string(), content.size)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut seen = vec![sizes(&mut c)];
+        let mut prepares = vec![c.text_engine.prepares.get()];
+        // Other texts, then those moved by one row.
+        for shift in [0, 1] {
+            let ops = (0..10u32)
+                .map(|i| Op::SetText {
+                    id: 300 + i,
+                    text: "b".repeat(20 - ((i + shift) % 10) as usize),
+                })
+                .collect();
+            apply(&mut c, ops);
+            seen.push(sizes(&mut c));
+            prepares.push(c.text_engine.prepares.get());
+        }
+        let batched = c.text_engine.batched.borrow().clone();
+        (seen, prepares, batched)
+    };
+    let (expected, one_by_one, none) = run(false);
+    let (seen, prepares, batched) = run(true);
+    assert_eq!(expected[1].len(), 10);
+    assert_eq!(expected[2].len(), 10);
+    assert_eq!(seen, expected);
+    assert_eq!(prepares, one_by_one, "each text prepared once");
+    assert_eq!(none, [0usize; 0]);
+    // None for the texts that moved: their sizes are known.
+    assert_eq!(batched, [10, 10]);
+}
+
 /// An engine that prepares in batches gets a page's new texts in one batch
 /// before the layout measures them, and lays them out as one preparing each
 /// on its first measurement does; texts it has laid out are not prepared

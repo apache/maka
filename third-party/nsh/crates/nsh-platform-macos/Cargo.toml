@@ -81,7 +81,7 @@ objc2-app-kit = { workspace = true, features = ["NSDockTile", "NSGestureRecogniz
 objc2-core-foundation.workspace = true
 objc2-core-graphics.workspace = true
 objc2-core-text.workspace = true
-objc2-foundation.workspace = true
+objc2-foundation = { workspace = true, features = ["NSAppleEventDescriptor", "NSAppleEventManager"] }
 objc2-image-io.workspace = true
 objc2-io-kit.workspace = true
 # Shader frames on IOSurfaces (`shader::display_frame`).

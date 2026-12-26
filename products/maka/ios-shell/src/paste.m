@@ -58,7 +58,11 @@ typedef void (^MakaPasteReply)(NSString *);
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    // Minimum deployment target is iOS 15; UIPasteControl runs on iOS 16 where registerForTraitChanges is unavailable.
     [super traitCollectionDidChange:previousTraitCollection];
+#pragma clang diagnostic pop
     [self updatePasteControl];
 }
 

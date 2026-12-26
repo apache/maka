@@ -20,11 +20,9 @@
 #[cfg(target_os = "ios")]
 mod accessibility;
 mod attachments;
-pub mod bridge;
+mod bridge;
 #[cfg(target_os = "ios")]
 mod catalog_search;
-#[cfg(not(target_os = "ios"))]
-mod dictation_unavailable;
 mod identity;
 #[cfg(target_os = "ios")]
 mod launch;
@@ -40,142 +38,311 @@ mod scanner;
 #[cfg(target_os = "ios")]
 mod symbols;
 
-use nsh_engine::{Bundle, Capabilities, EngineConfig, HostChannel, Limits, Policy};
+pub use maka_mobile_core::{
+    MOBILE_SHELL_JS as IOS_SHELL_JS, engine_config, engine_config_with_bridge,
+    mobile_bundle as ios_bundle, register_space_web_scheme,
+};
 
-pub const IOS_SHELL_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/ios-shell.js"));
-
-pub fn ios_bundle() -> Bundle {
-    let mut caps = Capabilities::default();
-    caps.clipboard = true;
-    caps.picker = true;
-    caps.share = true;
-    caps.speech = true;
-    caps.status_bar = true;
-    caps.notifications = true;
-    caps.application = true;
-    caps.webview = Some(Vec::new());
-    let mut open_url = nsh_core::access::OpenUrlGrant::default();
-    open_url.schemes.push("https".into());
-    caps.open_url = Some(open_url);
-    caps.host = bridge::ALLOWED_HOST_CALLS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    Bundle::source(IOS_SHELL_JS.into())
-        .with_url_schemes(["maka"])
-        .with_policy(Policy {
-            declared: Some(caps),
-            ..Policy::default()
-        })
+#[cfg(target_os = "ios")]
+pub(crate) fn ui_sets(
+    bridge: Option<&maka_mobile_core::bridge::HostBridge>,
+) -> Vec<nsh_core::element::Registry> {
+    maka_mobile_core::ui_sets(bridge, Some(bridge::dictation::registry(bridge)))
 }
 
-fn ui_sets(bridge: Option<&bridge::HostBridge>) -> Vec<nsh_core::element::Registry> {
-    vec![
-        nsh_base::registry(),
-        nsh_system_controls::registry(),
-        nsh_extra::registry(),
-        attachments::registry(bridge.map(bridge::HostBridge::attachment_host)),
-        #[cfg(target_os = "ios")]
-        bridge::dictation::registry(bridge),
-        #[cfg(not(target_os = "ios"))]
-        dictation_unavailable::registry(),
-    ]
-}
-
-pub fn engine_config(host: HostChannel, runtime: tokio::runtime::Handle) -> EngineConfig {
-    shell_config(host, runtime, None)
-}
-
-pub fn engine_config_with_bridge(
-    host: HostChannel,
-    runtime: tokio::runtime::Handle,
-    bridge: &bridge::HostBridge,
-) -> EngineConfig {
-    shell_config(host, runtime, Some(bridge))
-}
-
-pub fn register_space_web_scheme() {
-    if let Ok(scheme) = nsh_core::web_resource::WebUrlScheme::new(
-        maka_plugin_core::space_web::SPACE_WEB_SCHEME,
-        |request| match maka_plugin_core::space_web::global_space_web_assets()
-            .resolve_url(request.url())
-        {
-            Ok(asset) => request.respond(nsh_core::web_resource::WebResource::new(
-                asset.mime_type,
-                asset.bytes,
-            )),
-            Err(_) => request.fail(),
+#[cfg(target_os = "ios")]
+mod ios_platform {
+    use crate::{attachments, identity, media, notification_actions};
+    use maka_mobile_core::{
+        attachments::MAX_BYTES,
+        media::{
+            DocumentGallery, MediaSelection, PreviewItem, PreviewResult, StagedFile, UploadFile,
+            check_size, error,
         },
-    ) {
-        nsh_core::web_resource::register_global_url_scheme(scheme);
-    }
-}
-
-fn shell_config(
-    host: HostChannel,
-    runtime: tokio::runtime::Handle,
-    bridge: Option<&bridge::HostBridge>,
-) -> EngineConfig {
-    register_space_web_scheme();
-    EngineConfig {
-        header_heights: nsh_core::NO_NATIVE_HEADER,
-        limits: Limits::standalone(),
-        ui_sets: ui_sets(bridge),
-        runtime: Some(runtime),
-        host,
-        ..EngineConfig::new(ios_bundle())
-    }
-}
-
-#[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn document_pages_keep_message_order_and_retry_the_original_history_address() {
-    use serde_json::json;
-    let host = HostChannel::new();
-    let (send, reads) = std::sync::mpsc::channel();
-    host.handle("ios.hostQuery", move |call| send.send(call).unwrap());
-    let mut app = preview_fixture("tests/documentPages.tsx", host);
-    let room = |index: usize| json!({"kind":"room","messageId":"message","attachmentIndex":index});
-    let history = |index: usize| {
-        json!({"kind":"history","through":12,"attachmentIndex":index,
-        "position":{"kind":"live","sequence":3,"fact":"five","itemIndex":1}})
+        platform::{AttachmentPlatform, BoxFuture, MobilePlatform},
     };
-    let page = |source, corrupt: bool| {
-        let call = reads
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        assert_eq!(
-            call.data(),
-            &json!({
-                "rootId":"root","generation":1,"endpoint":"agent","method":"readFileRange",
-                "input":{"sessionId":"chat","path":{"attachment":source},"offset":0,"limit":262144}
-            })
+    use maka_remote_client::DeviceIdentity;
+    use nsh_core::{
+        ImageData,
+        element::{Callback, JsError, NodeRef, blocking},
+    };
+    use std::{path::Path, sync::Arc};
+    use tokio_util::sync::CancellationToken;
+
+    unsafe extern "C" {
+        fn maka_activity_update(
+            running: i32,
+            waiting: i32,
+            observed_at: f64,
+            partial: bool,
+            offline_waiting: bool,
         );
-        assert!(reads.try_recv().is_err(), "parallel document read");
-        call.resolve(json!({"value":{
-            "kind":"ready","offset":0,"eof":true,"bytesRead":3,
-            "dataBase64":if corrupt { "YmFk" } else { "cGRm" }, "totalBytes":3, "mimeType":"application/pdf",
-            "version":"sha256:c35b21d6ca39aa7cc3b79a705d989f1a6e88b99ab43988d74048799e3db926a3"
-        }}));
-    };
-    page(room(2), false);
-    app.wait_for("text:swiped").unwrap();
-    page(room(0), false);
-    page(room(3), false);
-    app.wait_for("text:disconnected").unwrap();
-    page(room(0), false);
-    app.press("role:button[Reconnect]").unwrap();
-    page(history(0), false);
-    page(history(1), true);
-    page(history(1), false);
-    app.wait_for("text:verified").unwrap();
-    assert!(reads.try_recv().is_err());
+        fn maka_activity_available() -> bool;
+        fn maka_activity_control(clear: bool);
+    }
+
+    pub(crate) struct IosPlatform;
+
+    impl MobilePlatform for IosPlatform {
+        fn load_identity(&self, support_dir: &Path) -> Result<DeviceIdentity, String> {
+            identity::load(support_dir)
+        }
+
+        fn live_activity_available(&self) -> bool {
+            // SAFETY: The native helper reads the app bundle without retaining Rust pointers.
+            unsafe { maka_activity_available() }
+        }
+
+        fn live_activity_update(
+            &self,
+            running: i32,
+            waiting: i32,
+            observed_at: f64,
+            partial: bool,
+            offline_waiting: bool,
+        ) -> Result<(), String> {
+            // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+            unsafe {
+                maka_activity_update(running, waiting, observed_at, partial, offline_waiting);
+            }
+            Ok(())
+        }
+
+        fn live_activity_control(&self, clear: bool) -> Result<(), String> {
+            // SAFETY: The native bridge dispatches control updates safely on the main queue.
+            unsafe { maka_activity_control(clear) };
+            Ok(())
+        }
+
+        fn register_notification_actions(&self, view: &str, remind: &str) {
+            notification_actions::register(view, remind);
+        }
+    }
+
+    pub(crate) struct IosAttachmentPlatform;
+
+    impl AttachmentPlatform for IosAttachmentPlatform {
+        fn reference_drag(
+            &self,
+            node: NodeRef,
+            scope: String,
+            key: String,
+            event: Option<Callback<String>>,
+        ) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(attachments::drag::reference(node, scope, key, event))
+        }
+
+        fn image_drag(&self, node: NodeRef, blob: ImageData) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(attachments::drag::image(node, blob))
+        }
+
+        fn pick_media(
+            &self,
+            camera: bool,
+            limit: u32,
+        ) -> BoxFuture<Result<Vec<MediaSelection>, JsError>> {
+            Box::pin(media::ios::pick(camera, limit))
+        }
+
+        fn present_staged(
+            &self,
+            file: Arc<StagedFile>,
+            mime: &'static str,
+            name: String,
+            cancel: CancellationToken,
+        ) -> BoxFuture<Result<(), JsError>> {
+            let preview = mime.starts_with("video/")
+                || matches!(
+                    mime,
+                    "image/jpeg" | "image/png" | "image/gif" | "image/webp" | "image/avif"
+                )
+                || maka_mobile_core::media::document_name(mime, &name).is_some();
+            Box::pin(async move {
+                if preview {
+                    media::ios::quick_look::show(file.path(), false, cancel, None)
+                        .await
+                        .map(drop)
+                } else {
+                    media::ios::share(file).await
+                }
+            })
+        }
+
+        fn supports_document_preview(&self) -> bool {
+            true
+        }
+
+        fn preview_document(
+            &self,
+            blob: ImageData,
+            item: PreviewItem,
+            gallery: Option<DocumentGallery>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<Result<PreviewResult, JsError>> {
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Ok(PreviewResult(None));
+                }
+                let (name, editable) = match item {
+                    PreviewItem::Document(name) => (name, false),
+                    PreviewItem::Markup(name) => (name.into(), true),
+                };
+                let file = media::ios::quick_look::stage_document(name, blob).await?;
+                let path = file.path().to_owned();
+                let mut files = std::collections::VecDeque::from([(
+                    gallery.as_ref().map_or(0, |g| g.index),
+                    file,
+                )]);
+                let result = media::ios::quick_look::show(
+                    &path,
+                    editable,
+                    cancel.clone(),
+                    gallery.map(|g| (g, &mut files)),
+                )
+                .await;
+                blocking(move || {
+                    use std::io::Read;
+
+                    for (_, file) in files {
+                        file.close().map_err(error)?;
+                    }
+                    let Some(copy) = result? else {
+                        return Ok(PreviewResult(None));
+                    };
+                    if cancel.is_cancelled() {
+                        return Ok(PreviewResult(None));
+                    }
+                    let mut bytes = Vec::new();
+                    copy.take(MAX_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(error)?;
+                    check_size(bytes.len() as u64)?;
+                    let mut image =
+                        nsh_platform_ios::prepare_image(bytes, "Markup", &Default::default())
+                            .filter(|image| image.size.width.0 > 0 && image.size.height.0 > 0)
+                            .ok_or_else(|| error("Invalid Markup image"))?;
+                    check_size(image.data.bytes().len() as u64)?;
+                    image.data = media::retain_media(image.data)?;
+                    Ok(PreviewResult(Some(image)))
+                })
+                .await
+                .map_err(error)?
+            })
+        }
+
+        fn copy_png_supported(&self) -> bool {
+            true
+        }
+
+        fn copy_png(&self, blob: ImageData) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(async move {
+                use objc2_foundation::{NSData, NSString};
+                use objc2_ui_kit::UIPasteboard;
+
+                nsh_core::element::run_on_main_thread(move || {
+                    UIPasteboard::generalPasteboard().setData_forPasteboardType(
+                        &NSData::with_bytes(blob.bytes()),
+                        &NSString::from_str("public.png"),
+                    );
+                })
+                .await
+                .map_err(|err| JsError::Error(err.to_string()))
+            })
+        }
+
+        fn share_blob(&self, blob: ImageData, name: String) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(async move {
+                media::ios::share(Arc::new(StagedFile::write(name, blob).await?)).await
+            })
+        }
+
+        fn share_staged(&self, file: Arc<StagedFile>) -> BoxFuture<Result<(), JsError>> {
+            Box::pin(media::ios::share(file))
+        }
+
+        fn encode_video(
+            &self,
+            file: Arc<StagedFile>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<Result<UploadFile, JsError>> {
+            Box::pin(async move {
+                static EXPORT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+                let permit = cancel
+                    .run_until_cancelled(EXPORT.acquire())
+                    .await
+                    .ok_or_else(|| error("Cancelled"))?
+                    .map_err(error)?;
+                blocking(move || {
+                    let _permit = permit;
+                    media::ios::export(file.path(), cancel)
+                })
+                .await
+                .map_err(error)?
+            })
+        }
+
+        fn scan_text_available(&self) -> BoxFuture<Result<bool, JsError>> {
+            Box::pin(async {
+                nsh_core::element::run_on_main_thread(|| {
+                    let view =
+                        objc2_ui_kit::UITextView::new(objc2::MainThreadMarker::new().unwrap());
+                    // SAFETY: iOS 15 standard edit action, with no sender.
+                    unsafe {
+                        view.canPerformAction_withSender(objc2::sel!(captureTextFromCamera:), None)
+                    }
+                })
+                .await
+                .map_err(|err| JsError::Error(err.to_string()))
+            })
+        }
+
+        fn live_text(&self, image: NodeRef) {
+            drop(nsh_core::element::run_on_main_thread(move || {
+                use objc2::MainThreadMarker;
+                use objc2_ui_kit::UIView;
+
+                unsafe extern "C" {
+                    fn maka_live_text(view: &UIView);
+                }
+
+                let mtm = MainThreadMarker::new().expect("NSH iOS main thread");
+                if let Some(view) = nsh_platform_ios::native_view(mtm, image.0) {
+                    // SAFETY: Swift borrows this retained view on the main thread.
+                    unsafe { maka_live_text(&view) };
+                }
+            }));
+        }
+
+        fn scan_available(&self) -> BoxFuture<Result<bool, JsError>> {
+            Box::pin(attachments::document_scan::available())
+        }
+
+        fn scan_document(
+            &self,
+            cancel: CancellationToken,
+        ) -> BoxFuture<Result<Option<ImageData>, JsError>> {
+            Box::pin(async move { Ok(attachments::document_scan::scan(cancel).await?.0) })
+        }
+
+        fn reserve_inline_bytes(&self, bytes: Vec<u8>) -> Option<ImageData> {
+            let charge = nsh_platform_ios::file_budget::reserve(bytes.len())?;
+            Some(ImageData::new(charge.hold(bytes)))
+        }
+    }
 }
 
 #[cfg(target_os = "ios")]
 pub fn run() {
+    use nsh_engine::HostChannel;
     use nsh_platform_ios::{AppOptions, AppSource, run_app};
+    use std::sync::Arc;
+
     nsh_platform_apple::unified_log::install(Default::default());
+    maka_mobile_core::platform::install_platform(Arc::new(ios_platform::IosPlatform));
+    maka_mobile_core::platform::install_attachment_platform(Arc::new(
+        ios_platform::IosAttachmentPlatform,
+    ));
+    register_space_web_scheme();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -202,233 +369,18 @@ pub fn run() {
         components.register_file_drop_contents(
             "maka-chat-drop",
             nsh_core::picker::MAX_PICKED,
-            attachments::MAX_SIZE,
+            maka_mobile_core::attachments::MAX_SIZE,
         );
         nsh_system_controls::__nsh_native_components_ios(components);
     });
     run_app(
         AppSource::Bundle(ios_bundle()),
         AppOptions {
+            shortcut_urls: &["maka://new-chat", "maka://scan", "maka://pending"],
             host,
             runtime: Some(runtime.handle().clone()),
             support_dir: Some(support_dir),
             ..AppOptions::default()
         },
     );
-}
-
-#[cfg(all(test, not(target_os = "ios")))]
-fn preview_fixture(path: &str, host: HostChannel) -> nsh_testing::Headless {
-    use std::path::Path;
-    let out = tempfile::tempdir().unwrap();
-    let fixture = maka_ui_build::compile_cached_with_modules(
-        Path::new(path),
-        out.path(),
-        Some(Path::new("../../..")),
-        "fixture",
-        vec![
-            nsh_extra::registry().into(),
-            nsh_system_controls::registry().into(),
-        ],
-    )
-    .unwrap();
-    let mut bundle = ios_bundle();
-    let caps = bundle.policy.declared.as_ref().unwrap();
-    assert!(caps.fs.read.is_empty());
-    assert_eq!(caps.host, bridge::ALLOWED_HOST_CALLS);
-    bundle.code = nsh_engine::BundleCode::Source(std::fs::read_to_string(fixture.module).unwrap());
-    nsh_testing::Headless::start(EngineConfig {
-        host,
-        ui_sets: ui_sets(None),
-        ..EngineConfig::new(bundle)
-    })
-    .unwrap()
-}
-
-#[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn quoting_an_excerpt_preserves_the_draft_without_submitting() {
-    let host = HostChannel::new();
-    let (sent, received) = std::sync::mpsc::channel();
-    host.handle("ios.hostMutate", move |mut call| {
-        sent.send(call.take_data()).unwrap();
-    });
-    let mut app = preview_fixture("tests/quoteExcerpt.tsx", host);
-    app.wait_for("text:unfinished | ell | original").unwrap();
-    assert_eq!(
-        received.try_recv(),
-        Err(std::sync::mpsc::TryRecvError::Empty)
-    );
-}
-
-#[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn share_reply_only_sends_final_prose_and_dismisses_quietly() {
-    use nsh_testing::DialogAnswer;
-    use serde_json::json;
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
-
-    let mut app = preview_fixture("tests/shareReply.tsx", HostChannel::new());
-    app.wait_for("text:ready").unwrap();
-    app.set_clipboard(Some("sentinel".into()));
-    let fake = "nsh-extra/share";
-    let reply = "role:button[Share or export full reply…]";
-    let image = "Preview full reply as image";
-    app.on_dialog(|_| DialogAnswer::Dismiss);
-    app.press(reply).unwrap();
-    app.wait_for("text:closed 1").unwrap();
-    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), json!([]));
-
-    // Inspect each document while the system owns the sheet. Opening the
-    // next sheet dismisses the previous one in NSH's fake.
-    app.call_fake(fake, "hold", &[]).unwrap();
-    let plain = "Hello world\n\nlabel\n\nSummary\n\n完毕";
-    let batch = "role:button[Batch]";
-    let mut paths = Vec::new();
-    for (button, action, name, expected) in [
-        (
-            batch,
-            "Export Markdown (.md)",
-            "message.md",
-            "```\na*b\n- user\n  2) next\n```\n\n**Hello** world\n\nlabel\n\nSummary\n\n完毕",
-        ),
-        (
-            reply,
-            "Export Markdown (.md)",
-            "message.md",
-            "**Hello** world\n\nlabel\n\nSummary\n\n完毕",
-        ),
-        (reply, "Export plain text (.txt)", "message.txt", plain),
-        (
-            "role:button[Selection]",
-            "Export plain text (.txt)",
-            "message.txt",
-            "world\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===",
-        ),
-        (
-            "role:button[Selection]",
-            "Export Markdown (.md)",
-            "message.md",
-            "```\nworld\n- one\n  + two\n1. three\n4) four\n---\nTitle\n===\n```",
-        ),
-    ] {
-        app.on_dialog(move |dialog| {
-            assert!(dialog.sheet);
-            assert_eq!(
-                dialog.buttons.iter().any(|b| b.text == image),
-                button == reply
-            );
-            DialogAnswer::Press(action.into())
-        });
-        app.press(button).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let path = loop {
-            let shares = app.call_fake(fake, "shares", &[]).unwrap();
-            let request = &shares[paths.len()];
-            if let Some(path) = request["files"][0].as_str() {
-                assert_eq!(
-                    request,
-                    &json!({"title":null,"text":null,"url":null,"files":[path],"anchored":false})
-                );
-                break Path::new(path).to_owned();
-            }
-            assert!(Instant::now() < deadline, "No file for {action}: {shares}");
-            app.wait(Duration::from_millis(10)).unwrap();
-        };
-        assert_eq!(path.file_name().unwrap(), name);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
-        paths.push(path);
-    }
-    app.call_fake(fake, "answer", &[json!({"action":"dismissed"})])
-        .unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
-    app.press(reply).unwrap();
-    app.wait_for("text:closed 7").unwrap();
-    assert_eq!(app.screen().clipboard(), Some("sentinel"));
-    let shares = app.call_fake(fake, "shares", &[]).unwrap();
-    assert_eq!(
-        shares[5],
-        json!({"text":plain,"title":null,"url":null,"files":[],"anchored":false})
-    );
-    for path in paths {
-        assert!(!path.parent().unwrap().try_exists().unwrap());
-    }
-
-    app.on_dialog(move |dialog| {
-        assert!(!dialog.buttons.iter().any(|b| b.text == image));
-        DialogAnswer::Dismiss
-    });
-    app.press(batch).unwrap();
-    app.wait_for("text:batch 8: 2").unwrap();
-    app.on_dialog(|_| DialogAnswer::Press("Share text".into()));
-    app.press(batch).unwrap();
-    app.wait_for("text:batch 9: 2").unwrap();
-    let shares = app.call_fake(fake, "shares", &[]).unwrap();
-    assert_eq!(
-        shares[6]["text"],
-        format!("a*b\n- user\n  2) next\n\n{plain}")
-    );
-
-    app.on_dialog(|_| DialogAnswer::Press("Export Markdown (.md)".into()));
-    app.press(batch).unwrap();
-    app.wait_for("text:batch 10: 2").unwrap();
-    app.call_fake(fake, "answer", &[json!({"action":"shared"})])
-        .unwrap();
-    app.press(batch).unwrap();
-    app.wait_for("text:batch 11: done").unwrap();
-
-    let before_preview = app.call_fake(fake, "shares", &[]).unwrap();
-    app.on_dialog(move |_| DialogAnswer::Press(image.into()));
-    app.press(reply).unwrap();
-    app.wait_for("text:Preview 1: Hello world label Summary 完毕")
-        .unwrap();
-    app.press("role:button[Single pick]").unwrap();
-    app.wait_for("text:Preview 2: Hello world label Summary 完毕")
-        .unwrap();
-    app.wait_for("text:picked: 1").unwrap();
-    assert_eq!(app.call_fake(fake, "shares", &[]).unwrap(), before_preview);
-    assert_eq!(app.screen().clipboard(), Some("sentinel"));
-
-    app.press("role:button[Clear]").unwrap();
-    app.wait_for("text:0 selected").unwrap();
-    app.press("role:button[Cancel]").unwrap();
-    app.on_dialog(|_| DialogAnswer::Dismiss);
-    app.press(batch).unwrap();
-    app.wait_for("text:2 selected").unwrap();
-    app.press("role:button[Copy]").unwrap();
-    app.wait_for_gone("role:button[Copy]", Duration::from_secs(2))
-        .unwrap();
-    assert_eq!(
-        app.screen().clipboard(),
-        Some(format!("a*b\n- user\n  2) next\n\n{plain}").as_str())
-    );
-}
-
-#[cfg(all(test, not(target_os = "ios")))]
-#[test]
-fn menu_only_exposes_verified_bytes_from_the_current_connection() {
-    use serde_json::json;
-    let host = HostChannel::new();
-    let (send, reads) = std::sync::mpsc::channel();
-    host.handle("ios.hostQuery", move |call| {
-        let query = call.data().clone();
-        send.send(query.clone()).unwrap();
-        call.resolve(json!({"value":{
-            "source":query["input"]["source"], "kind":"ready", "offset":0,
-            "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "totalBytes":68, "mimeType":"image/png",
-            "digest":"sha256:6b1048f8a6d40bac0b2954c18fefa40c4ea7a96120fc2e54b7317c0e43c2bbec"
-        }}));
-    });
-    let mut app = preview_fixture("tests/menuPreview.tsx", host);
-    app.wait_for("text:cold").unwrap();
-    assert!(reads.try_recv().is_err());
-    app.press("role:button[Open]").unwrap();
-    app.wait_for("text:verified").unwrap();
-    assert_eq!(reads.try_iter().collect::<Vec<_>>(), [
-        json!({"kind":"uploaded","id":"doc"}), json!({"kind":"artifact","id":"art"})
-    ].map(|source| json!({"rootId":"root","generation":1,"endpoint":"agent","method":"attachmentImage",
-        "input":{"sessionId":"chat","source":source,"offset":0}})));
 }

@@ -142,7 +142,7 @@ impl App {
             .eval_script("bench", &format!("cases.{name}({n});"))
             .unwrap();
         loop {
-            self.host.take_ops(&mut self.ops);
+            self.ops.extend(self.host.take_ops().ops);
             if self.ops.is_empty() && self.events.is_empty() {
                 break;
             }

@@ -18,7 +18,7 @@ use nsh_platform_apple::sight::{Sights, Span, Tree};
 use objc2::{ClassType, Message, rc::Retained};
 use objc2_foundation::NSObjectProtocol;
 use objc2_quartz_core::CATransform3D;
-use objc2_ui_kit::{UIView, UIWindow};
+use objc2_ui_kit::{UIScrollView, UIView, UIWindow};
 
 /// Whether any of `view` can be seen now.
 pub(crate) fn shown(view: &UIView) -> bool {
@@ -36,6 +36,34 @@ pub(crate) fn shown(view: &UIView) -> bool {
         }
         Err(_) => Sights::default().shows(&views, &view),
     })
+}
+
+/// Whether an ancestor that clips its children leaves nothing of `view`,
+/// short of the first scroll view: what a scroll view was scrolled past is
+/// in reach, as UIKit scrolls it into view for VoiceOver.
+pub(crate) fn cut_off(view: &UIView) -> bool {
+    let bounds = view.bounds();
+    let mut above = view.superview();
+    while let Some(ancestor) = above {
+        if ancestor.isKindOfClass(UIScrollView::class()) {
+            return false;
+        }
+        if ancestor.clipsToBounds() {
+            let (at, clip) = (
+                view.convertRect_toView(bounds, Some(&ancestor)),
+                ancestor.bounds(),
+            );
+            let meets = at.origin.x < clip.origin.x + clip.size.width
+                && at.origin.x + at.size.width > clip.origin.x
+                && at.origin.y < clip.origin.y + clip.size.height
+                && at.origin.y + at.size.height > clip.origin.y;
+            if !meets {
+                return true;
+            }
+        }
+        above = ancestor.superview();
+    }
+    false
 }
 
 fn is_window(view: &UIView) -> bool {

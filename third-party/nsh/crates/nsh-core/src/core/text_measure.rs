@@ -184,6 +184,24 @@ pub(super) fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
     Points(if up < value.0 { up + 1.0 / ratio } else { up })
 }
 
+/// Restores a whole-pixel width that `f32` inset arithmetic left a hair
+/// short (`(64.0 + 32.0 + 2.0 / 1.75) - (32.0 + 2.0 / 1.75)` is
+/// `63.999996`, and `30` pixels less `padding` and `border` at `1.25` is
+/// `23.999998`), so a text measured to fit `k` pixels does not wrap in the
+/// box sized for it.
+pub(super) fn snap_to_pixel(value: Points, ratio: f32) -> Points {
+    if !value.0.is_finite() || value.0 <= 0.0 || ratio <= 0.0 {
+        return value;
+    }
+    let pixels = f64::from(value.0) * f64::from(ratio);
+    let whole = pixels.ceil();
+    if whole - pixels < 1.0e-3 {
+        Points(((whole / f64::from(ratio)) as f32).max(value.0))
+    } else {
+        value
+    }
+}
+
 /// Whether a scroll view with `behavior` centers content smaller than its
 /// viewport: a zoomable one with `centerContent` ([`ScrollState::centered`]).
 ///
@@ -196,7 +214,9 @@ pub(super) fn centers_content(behavior: &ScrollBehavior) -> bool {
 /// rectangle is CSS's scrollable overflow, measured from the padding box
 /// origin: a scroll container's in-flow content reaches its trailing
 /// padding there (an empty one is its padding), and an absolutely
-/// positioned child its own box, so only the leading border is added. The
+/// positioned child its own box. The borders on both sides are added: the
+/// platforms scroll over the content less the whole view, borders and all,
+/// so without the trailing one the end of the content stays under it. The
 /// cross axis keeps the viewport's length, which the content spans (a
 /// vertical scroll view's width, a horizontal one's height). The main axis
 /// is the content's own extent, below the viewport too: a platform adds its
@@ -209,7 +229,10 @@ pub(super) fn centers_content(behavior: &ScrollBehavior) -> bool {
 /// extent would leave at the leading edge.
 pub(super) fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
-    let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
+    let (width, height) = (
+        l.border.left + o.right() + l.border.right,
+        l.border.top + o.bottom() + l.border.bottom,
+    );
     if centers {
         size_pt(width, height)
     } else if horizontal {
@@ -231,6 +254,9 @@ pub(super) struct FrameGeometry {
     pub(super) rounded: taffy::Layout,
     /// Its frame in its parent's view.
     pub(super) frame: Bounds<Points>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box (`(Points::ZERO, Points::ZERO)` for other nodes).
+    pub(super) selection_margins: (Points, Points),
 }
 
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds
@@ -860,7 +886,7 @@ pub(super) fn min_content_width<M: TextEngine>(
                     part.attachments.push(attachment);
                 }
             }
-            let hash = part.layout_hash();
+            let hash = part.layout_hash_for(engine.shapes_across_paint_spans());
             let measured = cache.get(hash, None).unwrap_or_else(|| {
                 cache.prepares += 1;
                 let measured = engine.measure(&engine.prepare(&part), None);
@@ -997,6 +1023,21 @@ pub(super) fn leaf_measure<'a, M: TextEngine>(
     }
 }
 
+/// The width of a leaf's content box when its style alone says it: a width
+/// in points, less the padding and border in points. It is the width its
+/// text is measured in unless its parent shrinks or grows it.
+pub(super) fn styled_content_width(style: &taffy::Style) -> Option<f32> {
+    use taffy::{MaybeResolve as _, ResolveOrZero as _};
+    let width: f32 = style.size.width.maybe_resolve(None, |_, _| 0.0)?;
+    let inset = (style.padding.resolve_or_zero(None, |_, _| 0.0)
+        + style.border.resolve_or_zero(None, |_, _| 0.0))
+    .horizontal_axis_sum();
+    Some(match style.box_sizing {
+        taffy::BoxSizing::BorderBox => (width - inset).max(0.0),
+        taffy::BoxSizing::ContentBox => width,
+    })
+}
+
 /// A leaf's layout (`taffy::compute_leaf_layout`): Taffy resolves its
 /// style's sizes, padding, border, minimums, maximums and aspect ratio;
 /// only its content (a text, an image's natural size, a native
@@ -1027,8 +1068,13 @@ pub(super) fn measure_leaf<M: TextEngine>(
         let border = style
             .border
             .resolve_or_zero(input.parent_size.width, resolve);
-        let width = output.size.width - padding.left - padding.right - border.left - border.right;
-        if let Some(baseline) = text_baseline(engine, cache, cx, width.max(0.0)) {
+        let mut width =
+            (output.size.width - padding.left - padding.right - border.left - border.right)
+                .max(0.0);
+        if !cache.on_grid() {
+            width = snap_to_pixel(Points(width), cache.pixel_ratio()).0;
+        }
+        if let Some(baseline) = text_baseline(engine, cache, cx, width) {
             output.baselines.first = Some(padding.top + border.top + baseline.0);
         }
     }
@@ -1137,6 +1183,7 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
         inset
     };
     let image = matches!(cx, Some(LeafContext::Image(_)));
+    let input_leaf = matches!(&cx, Some(LeafContext::Text(cx)) if cx.field.is_some());
     let bounded_text = matches!(
         &cx,
         Some(LeafContext::Text(cx))
@@ -1161,6 +1208,20 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
                 .width
                 .maybe_resolve(input.parent_size.width, |_, _| 0.0)
                 .is_some());
+    // Inputs clip and scroll their text inside their box (their scrollable
+    // overflow is cleared below). When an input's positive height is already
+    // assigned in `PerformLayout`, Taffy's final size and margin-collapsing
+    // flags do not read the measured text height, so restore `known.height`
+    // to avoid shaping the value solely for discarded overflow.
+    let assigned_height = input_leaf
+        && input.run_mode == taffy::RunMode::PerformLayout
+        && (input.known_dimensions.height.is_some_and(|h| h > 0.0)
+            || (input.sizing_mode == taffy::SizingMode::InherentSize
+                && style
+                    .size
+                    .height
+                    .maybe_resolve(input.parent_size.height, |_, _| 0.0)
+                    .is_some_and(|h| h > 0.0)));
     // An image with a natural size keeps its aspect ratio within its
     // minimum and maximum sizes, as CSS's replaced elements do: a 60 × 30
     // image with a 40 point maximum width is 40 × 20, not 40 × 30. Taffy
@@ -1213,7 +1274,14 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
                         .then(|| available.width.into_option())
                         .flatten()
                 }),
-                height: known.height.map(|h| (h - inset.height).max(0.0)),
+                height: known
+                    .height
+                    .map(|h| (h - inset.height).max(0.0))
+                    .or_else(|| {
+                        assigned_height
+                            .then(|| available.height.into_option())
+                            .flatten()
+                    }),
             };
             if let Some(LeafContext::Image(Some(natural))) = cx {
                 return image_size(*natural, known.width, known.height, &image_limits);
@@ -1225,14 +1293,14 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
             measure_content(engine, cache, cx, known, available, max)
         },
     );
-    // Images and wrapping text without inline views are drawn inside their
-    // box (only `no_wrap` text and inline views paint past it), so neither
+    // Images, inputs, and wrapping text without inline views are drawn inside
+    // their box (only `no_wrap` text and inline views paint past it), so none
     // adds scrollable overflow beyond its own border box. Taffy propagates a
     // leaf's border box independently and offsets `scrollable_overflow_rect`
     // by `border`, so clearing it to `ZERO` avoids phantom overflow from
     // `RunMode::PerformLayout` (including bordered fixed-height / `maxHeight`
-    // text and scaled images).
-    if image || bounded_text {
+    // text, inputs, and scaled images).
+    if image || bounded_text || input_leaf {
         output.scrollable_overflow_rect = taffy::ScrollableOverflow::ZERO;
     }
     output
@@ -1259,7 +1327,18 @@ pub(super) fn measure_content<M: TextEngine>(
                 size
             });
             let field_width = field.map(|size| size.width.0);
-            let max_width = match (known.width, available.width, field_width) {
+            let ratio = cache.pixel_ratio();
+            let on_grid = cache.on_grid();
+            let snap = |w: f32| {
+                if on_grid {
+                    w
+                } else {
+                    snap_to_pixel(Points(w), ratio).0
+                }
+            };
+            let known_width = known.width.map(snap);
+            let available_width = available.width.map_definite_value(snap);
+            let max_width = match (known_width, available_width, field_width) {
                 _ if cx.text.no_wrap => None,
                 (Some(known), _, _) => Some(known),
                 (None, AvailableSpace::Definite(w), Some(field)) => Some(field.min(w)),
@@ -1273,21 +1352,22 @@ pub(super) fn measure_content<M: TextEngine>(
                 (None, AvailableSpace::MaxContent, None) => None,
             };
             // A text sized by its content wraps within its maximum width.
-            let max_width = match (known.width, max.width) {
+            let max_width = match (known_width, max.width) {
                 (None, Some(limit)) if !cx.text.no_wrap => {
                     Some(max_width.map_or(limit, |w| w.min(limit)))
                 }
                 _ => max_width,
             };
             let width = known.width.or(field_width.and(max_width));
-            // A single-line input uses the field sample's width. When its font
-            // determines the line height too, shaping the edited value would
-            // change neither dimension.
+            // An input uses the field sample's width. When its height is
+            // already known, or its single-line height depends only on its
+            // text style, shaping the edited value would change neither
+            // dimension.
             let measured = match field {
                 Some(sample)
                     if width.is_some()
-                        && cx.text.max_lines == 1
-                        && engine.uniform_input_line_height() =>
+                        && (known.height.is_some()
+                            || (cx.text.max_lines == 1 && engine.uniform_input_line_height())) =>
                 {
                     sample
                 }

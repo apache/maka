@@ -1,0 +1,7 @@
+{
+  "name": "iOS zoomable scroll view regression",
+  "id": "com.longbridge.nsh.tests.zoom",
+  "capabilities": {
+    "fs": { "read": ["${dataDir}"], "write": ["${dataDir}"] }
+  }
+}

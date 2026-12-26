@@ -10,7 +10,7 @@ import { Text, View, signal } from "nsh";
 import { DataTable } from "nsh/base";
 
 const columns = [{ key: "name", title: "Name", width: 120 }];
-const data = [{ name: "apple" }, { name: "fig" }, { name: "pear" }];
+const data = [{ name: "apple" }, { name: "fig" }, { name: "red\u2028\u2029pear" }];
 
 export default function BaseDataTableRows() {
   const selected = signal("none");

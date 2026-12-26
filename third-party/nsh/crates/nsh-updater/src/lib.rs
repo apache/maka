@@ -40,11 +40,6 @@ pub mod install;
 #[doc(hidden)]
 pub mod apk;
 
-#[cfg(any(
-    all(target_os = "linux", not(target_env = "ohos")),
-    target_os = "macos",
-    windows
-))]
 pub mod delta;
 
 /// The name of the manifest, next to the release's assets.
@@ -671,6 +666,11 @@ impl Config {
         let check = |url: &str| self.check_feed_url(url, allow_http);
         check(&url).map_err(Error::Manifest)?;
         let localized_notes = self.localized_notes(parsed.localized_notes, check)?;
+        let mut deltas = package.deltas;
+        for delta in &mut deltas {
+            delta.url = resolve(&self.manifest_url(), &delta.url);
+            check(&delta.url).map_err(Error::Manifest)?;
+        }
         Ok(Some(AvailablePackage {
             version: package.version,
             build: package.build,
@@ -679,6 +679,7 @@ impl Config {
             url,
             sha256: package.sha256,
             size: package.size,
+            deltas,
         }))
     }
 
@@ -800,7 +801,9 @@ pub struct PackageAsset {
     pub build: u64,
     /// Where it is, absolute or relative to the manifest.
     pub url: String,
-    /// The package's SHA-256, in hex.
+    /// The SHA-256 (hex) of the file as downloaded, which checks the
+    /// download; not the package's identity (`nsh_package::identity`), which
+    /// revocation lists name.
     pub sha256: String,
     /// The package's size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,6 +819,11 @@ pub struct PackageAsset {
     /// says. Omitted when empty; an entry without it needs none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub parts: BTreeSet<String>,
+    /// Patches from earlier packages to this one ([`delta`]): a device
+    /// that has the package a patch's `base` names downloads the patch
+    /// instead of this file. Omitted when empty; older runtimes ignore it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<Delta>,
 }
 
 impl PackageAsset {
@@ -849,6 +857,11 @@ pub struct AvailablePackage {
     pub sha256: String,
     /// Its size in bytes.
     pub size: Option<u64>,
+    /// The manifest's patches to it from earlier packages, their URLs
+    /// absolute: the downloader takes the one whose `base` is the identity
+    /// of a package it has ([`delta::package_identity`]), else the whole
+    /// package.
+    pub deltas: Vec<Delta>,
 }
 
 /// One language's notes in a [`Manifest`]: a text file beside it.
@@ -917,18 +930,22 @@ pub struct Asset {
     pub deltas: Vec<Delta>,
 }
 
-/// A zstd patch from the app of one version to the app of the
-/// [`Manifest`]'s ([`delta`]). The app rebuilds its installed files as
-/// [`delta::base`] does, checks them against `base`, applies the patch and
-/// checks the result against `result`; on any difference it downloads the
-/// archive instead.
+/// A zstd patch from an earlier release to the [`Manifest`]'s ([`delta`]),
+/// in a platform's [`Asset::deltas`] or the package's
+/// [`PackageAsset::deltas`]. The client rebuilds the patch's reference
+/// from what it has installed, checks it against `base`, applies the patch
+/// and checks the result against `result`; on any difference it downloads
+/// the whole archive or package instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Delta {
-    /// The version it patches.
+    /// The version it patches (the app's, or the package's version
+    /// string).
     pub from: String,
-    /// The SHA-256 of that version's files, as [`delta::base`] writes them.
+    /// The SHA-256 of the reference: of that version's files as
+    /// [`delta::base`] writes them for an app, the identity of the earlier
+    /// package for a package ([`delta::package_identity`]).
     pub base: String,
     /// Where the patch is, absolute or relative to the manifest.
     pub url: String,
@@ -936,7 +953,8 @@ pub struct Delta {
     pub sha256: String,
     /// The patch's size in bytes.
     pub size: u64,
-    /// The SHA-256 of what the patch makes: a `.tar` of the new app.
+    /// The SHA-256 of what the patch makes: a `.tar` of the new app, or
+    /// the raw encoding of the new package (its identity).
     pub result: String,
 }
 
@@ -2012,6 +2030,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_package_offers_its_patches_by_the_package_they_start_from() {
+        let delta = |build: u64| {
+            serde_json::json!({ "from": format!("1.2.{build}"), "base": format!("{build:02}"),
+                                "url": format!("app.nshpkg.from-{build}.nshpatch"),
+                                "sha256": "bb", "size": 3, "result": "cc" })
+        };
+        let manifest = |deltas: Option<serde_json::Value>| {
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&package_manifest(5, "0.1.0")).unwrap();
+            if let Some(deltas) = deltas {
+                json["package"]["deltas"] = deltas;
+            }
+            serde_json::to_vec(&json).unwrap()
+        };
+        let check = |bytes: Vec<u8>| {
+            takes_packages()
+                .check_package(&bytes, None, 3, &runtime_only())
+                .unwrap()
+                .unwrap()
+        };
+        let available = check(manifest(Some(serde_json::json!([delta(3), delta(4)]))));
+        // Every patch is offered: the client knows which package it has.
+        assert_eq!(available.deltas.len(), 2);
+        assert_eq!(available.deltas[1].base, "04");
+        assert_eq!(available.deltas[1].from, "1.2.4");
+        assert_eq!(
+            available.deltas[0].url,
+            "https://github.com/owner/repo/releases/latest/download/app.nshpkg.from-3.nshpatch"
+        );
+        // Older manifests have none, and none is written then.
+        assert!(check(manifest(None)).deltas.is_empty());
+        let entry: Manifest = serde_json::from_slice(&manifest(None)).unwrap();
+        let json = serde_json::to_value(entry.package.unwrap()).unwrap();
+        assert!(json.get("deltas").is_none());
+        let entry: Manifest =
+            serde_json::from_slice(&manifest(Some(serde_json::json!([delta(4)])))).unwrap();
+        let json = serde_json::to_value(entry.package.unwrap()).unwrap();
+        assert_eq!(json["deltas"][0]["base"], "04");
+        // A patch's URL is checked as the package's.
+        let insecure = manifest(Some(serde_json::json!([{
+            "from": "1.2.4", "base": "04", "url": "http://x.dev/p.nshpatch",
+            "sha256": "bb", "size": 3, "result": "cc",
+        }])));
+        assert!(
+            takes_packages()
+                .check_package(&insecure, None, 3, &runtime_only())
+                .is_err()
+        );
     }
 
     #[test]

@@ -75,10 +75,10 @@ impl Batch {
             ToolError::Failed(_) => {}
             _ => return Err(error),
         }
-        if let Some(w) = &mut self.watch {
-            if w.drain().is_err() {
-                self.stop = w.stop;
-            }
+        if let Some(w) = &mut self.watch
+            && w.drain().is_err()
+        {
+            self.stop = w.stop;
         }
         self.stop.get_or_insert(if self.unknown.is_some() {
             "outcome_unknown"
@@ -180,10 +180,10 @@ impl Browsers {
                         }
                     }
                 }
-                if succeeded == 0 {
-                    if let Some(err) = first_error {
-                        return Err(err);
-                    }
+                if succeeded == 0
+                    && let Some(err) = first_error
+                {
+                    return Err(err);
                 }
                 return Ok(Value::Array(tabs));
             }

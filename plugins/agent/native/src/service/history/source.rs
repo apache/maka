@@ -499,6 +499,7 @@ async fn project_item(
             row.chunk.timing = cache.timing.clone();
             if let Some(work) = completed
                 && work.group.is_none()
+                && row.chunk.role != wire::Role::Compaction
             {
                 let run = item.recorded.run;
                 if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -769,8 +770,8 @@ pub(super) async fn selected(
 // Recall positions include inspectable receipts that are not transcript entries.
 // Scan past them rather than returning an empty page before the actual history ends.
 pub(super) enum WindowRow {
-    Selected(Selected),
-    Work(wire::Chunk),
+    Selected(Box<Selected>),
+    Work(Box<wire::Chunk>),
 }
 impl WindowRow {
     pub(super) fn position(&self) -> &wire::HistoryRowAddress {
@@ -781,7 +782,7 @@ impl WindowRow {
     }
     pub(super) fn into_selected(self) -> Option<Selected> {
         match self {
-            Self::Selected(row) => Some(row),
+            Self::Selected(row) => Some(*row),
             Self::Work(_) => None,
         }
     }
@@ -875,7 +876,8 @@ async fn scan_window(
     };
     let mut exclude_anchor = boundary.is_some();
     let mut rows: Vec<WindowRow> = Vec::new();
-    let mut folded: Option<(RunId, Option<ModelAttemptId>, Option<(u64, u64)>)> = None;
+    type FoldedRunCursor = (RunId, Option<ModelAttemptId>, Option<(u64, u64)>);
+    let mut folded: Option<FoldedRunCursor> = None;
     let mut first = true;
     let mut may_backfill = origin.is_some();
     let mut steps_turn = boundary.map(|(turn, _)| turn.clone());
@@ -1013,7 +1015,7 @@ async fn scan_window(
                         }
                     }
                 }
-                rows.push(WindowRow::Work(chunk));
+                rows.push(WindowRow::Work(Box::new(chunk)));
                 may_backfill = false;
                 if rows.len() >= limit {
                     return Ok(rows);
@@ -1057,7 +1059,7 @@ async fn scan_window(
             }
             let step = step(&row.row.chunk);
             match shape {
-                Shape::Rows => rows.push(WindowRow::Selected(row)),
+                Shape::Rows => rows.push(WindowRow::Selected(Box::new(row))),
                 Shape::GroupMembers { boundary } => {
                     let key = turn_key(&row.row.chunk);
                     if !step || *steps_turn.get_or_insert_with(|| key.clone()) != key {
@@ -1066,12 +1068,12 @@ async fn scan_window(
                     if let Some((_, target)) = boundary {
                         let reached = row.row.chunk.order == *target;
                         rows.clear();
-                        rows.push(WindowRow::Selected(row));
+                        rows.push(WindowRow::Selected(Box::new(row)));
                         if reached {
                             return Ok(rows);
                         }
                     } else {
-                        rows.push(WindowRow::Selected(row));
+                        rows.push(WindowRow::Selected(Box::new(row)));
                     }
                 }
                 Shape::Steps => {
@@ -1095,7 +1097,7 @@ async fn scan_window(
                     if !keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
                         continue;
                     }
-                    rows.push(WindowRow::Selected(row));
+                    rows.push(WindowRow::Selected(Box::new(row)));
                 }
                 Shape::Groups { cursor } => {
                     if step {
@@ -1135,7 +1137,7 @@ async fn scan_window(
                             return Ok(rows);
                         }
                     }
-                    rows.push(WindowRow::Selected(row));
+                    rows.push(WindowRow::Selected(Box::new(row)));
                 }
             }
             may_backfill = false;
@@ -1151,7 +1153,7 @@ async fn scan_window(
         }
         for (mut row, extent, key) in batch_steps {
             if keep_step_in_group(tree, &mut row, extent, &key, cache, stop).await? {
-                rows.push(WindowRow::Selected(row));
+                rows.push(WindowRow::Selected(Box::new(row)));
                 if rows.len() >= limit {
                     return Ok(rows);
                 }
@@ -1277,7 +1279,7 @@ async fn append_group(
         let _ = is_empty_thinking(member, stop).await?;
     }
     if let Some(row) = summarize(members) {
-        rows.push(WindowRow::Selected(row));
+        rows.push(WindowRow::Selected(Box::new(row)));
     }
     Ok(())
 }
@@ -1295,7 +1297,7 @@ pub(super) fn thought_tail(body: &TextBody) -> Option<String> {
     text.truncate(text.trim_end().len());
     (!text.is_empty()).then_some(text)
 }
-fn summarize(members: Vec<Selected>) -> Option<Selected> {
+fn summarize(mut members: Vec<Selected>) -> Option<Selected> {
     enum Seat {
         Tool(usize),
         Thought,
@@ -1457,8 +1459,9 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     let mut reported_worker: Option<String> = None;
     let mut reported_attachments: Vec<wire::ReportedAttachment> = Vec::new();
     let mut seen_attachments = std::collections::BTreeSet::<(String, String)>::new();
-    for member in &members {
-        use maka_agent_facts::message::MessageOrigin;
+    use maka_agent_facts::message::MessageOrigin;
+    let mut non_room_input = None;
+    for (index, member) in members.iter().enumerate() {
         let chunk = &member.row.chunk;
         if chunk.role != wire::Role::User || chunk.field != wire::HistoryField::Body {
             continue;
@@ -1466,8 +1469,14 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         let Some(origin) = chunk.origin.as_ref() else {
             continue;
         };
+        if !matches!(
+            origin,
+            MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. }
+        ) {
+            non_room_input.get_or_insert(index);
+        }
         let sender = match origin {
-            MessageOrigin::BotWorker { session_id }
+            MessageOrigin::BotWorker { session_id, .. }
             | MessageOrigin::DiscoveryReport { session_id }
             | MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {
@@ -1532,6 +1541,16 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
         reported_worker,
         reported_attachments,
     };
+    let anchor = &members[first].row.chunk;
+    if let Some(input) = non_room_input
+        && matches!(anchor.position, wire::HistoryRowAddress::Snapshot { .. })
+        && matches!(
+            anchor.origin,
+            None | Some(MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. })
+        )
+    {
+        members[first].row.chunk.origin = members[input].row.chunk.origin.take();
+    }
     let first = members.into_iter().nth(first)?;
     let mut chunk = first.row.chunk;
     chunk.text.clear();

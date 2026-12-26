@@ -17,8 +17,10 @@ use crate::{keys::bind_while_when, numeric};
 pub struct NumberInputProps {
     /// The value (controlled): a number, or `null` for an empty field.
     /// The app owns it and sets the one `onChange` reports; whenever it
-    /// sets one the input did not report, the field shows it. Without it
-    /// the input keeps its own, from `defaultValue`.
+    /// sets one the input did not report, the field shows it. `null` from
+    /// the start is the same as no `value`: the input keeps its own value,
+    /// from `defaultValue`, until the app passes a number; from then on
+    /// `null` empties the field.
     pub value: Prop<Option<f64>>,
     /// The value at first while `value` is not set (default none: an
     /// empty field).

@@ -30,6 +30,12 @@
 //! elsewhere than the window's root view or its panels (its title bar,
 //! another window, another app) is a press beyond the root view, which
 //! closes the menus that watch presses.
+//!
+//! Ordering a panel out holds the main thread for about a frame, so a
+//! click-through overlay (a tooltip) leaves its panel in place, empty, for
+//! a moment ([`Spare`]), and the next one of the same window shows in it: a
+//! pointer moving along a toolbar makes and orders out no window for each
+//! button's tooltip.
 
 use std::{
     cell::{Cell, RefCell},
@@ -38,7 +44,7 @@ use std::{
 };
 
 use block2::RcBlock;
-use nsh_core::{Bounds, NodeId, Points, geometry::point};
+use nsh_core::{Bounds, NodeId, PointerEvents, Points, geometry::point};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
@@ -49,7 +55,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
     NSPanel, NSResponder, NSScreen, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowSharingType,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
 use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
@@ -64,8 +71,15 @@ thread_local! {
     /// Every open popup of this thread.
     static OPEN: RefCell<Vec<Rc<Popup>>> = const { RefCell::new(Vec::new()) };
     /// The event monitors following the pointer (click-through of the
-    /// shadows) and the presses (beyond the root views) while popups show.
-    static MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    /// shadows) while popups that take it show.
+    static POINTER_MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    /// The monitors following the presses (beyond the root views) while
+    /// popups show.
+    static PRESS_MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    /// The empty panels waiting for the next click-through overlay.
+    static SPARES: RefCell<Vec<Spare>> = const { RefCell::new(Vec::new()) };
+    /// The last [`Spare::id`] given.
+    static LAST_SPARE: Cell<u64> = const { Cell::new(0) };
     /// See [`refocusing`].
     static REFOCUSING: Cell<bool> = const { Cell::new(false) };
 }
@@ -92,6 +106,28 @@ struct Popup {
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
+}
+
+/// How long a [`Spare`] waits for the next overlay, in milliseconds: past
+/// the 300 ms in which the core shows the next tooltip at once.
+const SPARE_MS: u64 = 400;
+
+/// The panel of a click-through overlay that closed, still ordered in but
+/// empty, letting the pointer through: the next such overlay of its root
+/// view shows in it ([`take_spare`]), or it goes after [`SPARE_MS`].
+struct Spare {
+    id: u64,
+    surface: u64,
+    root: NshView,
+    owner: Retained<NSWindow>,
+    panel: Retained<NSPanel>,
+    host: Retained<PopupHost>,
+}
+
+/// Whether `view` lets the pointer through whatever its state
+/// (`pointerEvents: none`), so its panel never takes it.
+fn click_through(view: &NshView) -> bool {
+    matches!(view.state().props().pointer_events, PointerEvents::None)
 }
 
 /// After each batch (and as a window moves or resizes): each root view is
@@ -121,7 +157,7 @@ pub(crate) fn sync(surface: &Surface) {
                 sync_pointer(&popup, NSEvent::mouseLocation());
             }
         } else {
-            close(&popup);
+            close(&popup, true);
             adoption_changed = true;
         }
     }
@@ -210,7 +246,7 @@ fn work_area(root: &NshView) -> Option<Bounds<Points>> {
 /// the screen's edge, so a tooltip of a button over the Dock stays next to
 /// the button. Above the menu bar too, they reach the screen's top, less
 /// what the camera housing takes (`safe`, the screen's safe area).
-fn overlay_area(
+pub(crate) fn overlay_area(
     frame: NSRect,
     visible: NSRect,
     safe: NSEdgeInsets,
@@ -236,7 +272,8 @@ fn overlay_area(
     )
 }
 
-fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
+/// A new panel for an overlay of `root`, and the host in it.
+fn make_panel(surface: &Surface, root: &NshView) -> (Retained<NSPanel>, Retained<PopupHost>) {
     let mtm = surface.mtm;
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
@@ -250,7 +287,7 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
             defer: false
         ]
     };
-    // SAFETY: the panel is kept in `OPEN` until it closes.
+    // SAFETY: the panel is kept in `OPEN` or `SPARES` until it closes.
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -266,19 +303,45 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
             | NSWindowCollectionBehavior::IgnoresCycle
             | NSWindowCollectionBehavior::FullScreenAuxiliary,
     );
+    let host = PopupHost::new(mtm, surface.key(), root.id());
+    panel.setContentView(Some(&host));
+    (Retained::into_super(panel), host)
+}
+
+/// Takes the panel a click-through overlay of `root` left, for the next one.
+/// Only the topmost of `owner`'s child windows: one that opened since stays
+/// below the overlay.
+fn take_spare(
+    root: &NshView,
+    owner: &NSWindow,
+) -> Option<(Retained<NSPanel>, Retained<PopupHost>)> {
+    let top = owner.childWindows()?.lastObject()?;
+    SPARES.with_borrow_mut(|spares| {
+        let at = spares
+            .iter()
+            .position(|s| &s.root == root && &*s.owner == owner && is_panel(&s.panel, &top))?;
+        let spare = spares.remove(at);
+        Some((spare.panel, spare.host))
+    })
+}
+
+fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
+    let spare = click_through(view)
+        .then(|| take_spare(root, owner))
+        .flatten();
+    let shown = spare.is_some();
+    let (panel, host) = spare.unwrap_or_else(|| make_panel(surface, root));
     // Match the root view's explicit appearance (`setColorScheme`, `nsh.json`),
     // falling back to the owner window's when the surface follows the system,
     // so an embedded `AppView`'s popups do not pick up its host app's appearance.
     panel.setAppearance(panel_appearance(root, owner).as_deref());
-    let host = PopupHost::new(mtm, surface.key(), root.id());
-    panel.setContentView(Some(&host));
     let popup = Rc::new(Popup {
         surface: surface.key(),
         view: view.clone(),
         root: root.clone(),
         root_id: root.id(),
         owner: Retained::from(owner),
-        panel: Retained::into_super(panel),
+        panel,
         host,
         focused: Cell::new(false),
     });
@@ -294,16 +357,40 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         .as_deref()
         .and_then(|v| v.downcast_ref::<NSTextView>())
         .map(|t| t.selectedRange());
+    // The field a field editor edits, which the panel edits again with its
+    // own; any other view itself.
+    let keeps = focused.as_ref().map(|v| {
+        v.downcast_ref::<NSTextView>()
+            .and_then(|t| t.delegate())
+            .and_then(|field| field.downcast::<NSView>().ok())
+            .unwrap_or_else(|| v.clone())
+    });
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
     REFOCUSING.set(focused.is_some());
     place(&popup);
+    // AppKit focuses the panel's first key view as it is ordered in unless
+    // it is told which view to focus: the one that keeps the focus, else the
+    // host, which takes none, so an overlay opening focuses nothing.
+    popup
+        .panel
+        .setInitialFirstResponder(Some(keeps.as_deref().unwrap_or(&popup.host)));
     sync_pointer(&popup, NSEvent::mouseLocation());
-    // A child window stays above its parent and moves with it.
-    // SAFETY: both windows are AppKit's, alive while this runs.
-    unsafe {
-        owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
+    // AppKit does not leave a child window out of screen captures with its
+    // parent. A spare panel may be behind too: a host changes its window's
+    // sharing type without telling.
+    let sharing = crate::window::overlay_sharing_type(surface, popup.root_id, owner);
+    if popup.panel.sharingType() != sharing {
+        popup.panel.setSharingType(sharing);
     }
-    popup.panel.orderFront(None);
+    // A spare panel is ordered in already.
+    if !shown {
+        // A child window stays above its parent and moves with it.
+        // SAFETY: both windows are AppKit's, alive while this runs.
+        unsafe {
+            owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
+        }
+        popup.panel.orderFront(None);
+    }
     if let Some(responder) = focused {
         // A field moved to another window begins editing again there, with
         // that window's field editor and its whole text selected, and the
@@ -356,10 +443,29 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance
     });
 }
 
-fn close(popup: &Rc<Popup>) {
+/// The app took the window `owner` out of screen captures or put it back
+/// (`capture`): the panels of its overlays follow, those waiting for the
+/// next one too.
+pub(crate) fn set_sharing_type(owner: &NSWindow, sharing: NSWindowSharingType) {
+    OPEN.with_borrow(|open| {
+        for popup in open.iter().filter(|p| &*p.owner == owner) {
+            popup.panel.setSharingType(sharing);
+        }
+    });
+    SPARES.with_borrow(|spares| {
+        for spare in spares.iter().filter(|s| &*s.owner == owner) {
+            spare.panel.setSharingType(sharing);
+        }
+    });
+}
+
+/// Closes `popup`, whose panel may wait for the next one
+/// (`spare`, [`keep_spare`]).
+fn close(popup: &Rc<Popup>, spare: bool) {
+    let focused = popup.focused.get();
     // The keyboard focus in it goes back to its window's root view, and
     // the keyboard to the window.
-    if popup.focused.get() {
+    if focused {
         make_first_responder(&popup.owner, Some(popup.root.ns()));
     }
     OPEN.with_borrow_mut(|o| o.retain(|p| !Rc::ptr_eq(p, popup)));
@@ -371,9 +477,51 @@ fn close(popup: &Rc<Popup>) {
             popup.view.insert_before(&popup.root, None);
         }
     }
-    popup.owner.removeChildWindow(&popup.panel);
-    popup.panel.orderOut(None);
+    if !(spare && !focused && keep_spare(popup)) {
+        order_out(&popup.owner, &popup.panel);
+    }
     crate::sight::moved();
+}
+
+fn order_out(owner: &NSWindow, panel: &NSPanel) {
+    owner.removeChildWindow(panel);
+    panel.orderOut(None);
+}
+
+/// Leaves the panel of `popup`, a click-through overlay that closed, in
+/// place and empty for the next one; whether it did.
+fn keep_spare(popup: &Popup) -> bool {
+    if !click_through(&popup.view)
+        || !popup.panel.ignoresMouseEvents()
+        || !popup.host.subviews().is_empty()
+        || popup.root.ns().window().as_deref() != Some(&*popup.owner)
+    {
+        return false;
+    }
+    let id = LAST_SPARE.get() + 1;
+    LAST_SPARE.set(id);
+    SPARES.with_borrow_mut(|spares| {
+        spares.push(Spare {
+            id,
+            surface: popup.surface,
+            root: popup.root.clone(),
+            owner: popup.owner.clone(),
+            panel: popup.panel.clone(),
+            host: popup.host.clone(),
+        })
+    });
+    crate::surface::after(SPARE_MS, move || drop_spares(|s| s.id == id));
+    true
+}
+
+/// Orders out the spare panels `gone` picks.
+fn drop_spares(gone: impl Fn(&Spare) -> bool) {
+    // Out of the list first: AppKit may call back as a window goes.
+    let gone: Vec<Spare> =
+        SPARES.with_borrow_mut(|spares| spares.extract_if(.., |s| gone(s)).collect());
+    for spare in gone {
+        order_out(&spare.owner, &spare.panel);
+    }
 }
 
 /// Moves `popup`'s panel over its overlay's frame and what it draws around
@@ -535,6 +683,15 @@ pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
     })
 }
 
+/// The overlay whose panel's host is `view`.
+pub(crate) fn overlay_in(view: &NSView) -> Option<NshView> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| std::ptr::eq::<NSView>(&**p.host, view))
+            .map(|p| p.view.clone())
+    })
+}
+
 /// The window an overlay's panel `window` belongs to, else `window`
 /// itself: the window whose group of panels holds its keyboard focus.
 pub(crate) fn key_window(window: Retained<NSWindow>) -> Retained<NSWindow> {
@@ -681,66 +838,62 @@ pub(crate) fn event_point(root: &NshView, event: &NSEvent) -> Option<NSPoint> {
     }
 }
 
-/// While panels are open: the pointer is followed for their shadows to let
-/// it through, and presses beyond the root views are watched.
+/// While panels are open, presses beyond the root views are watched, and
+/// while one of them can take the pointer, the pointer is followed for its
+/// shadow to let it through (a click-through one always does).
 fn follow_while_open() {
-    if OPEN.with_borrow(Vec::is_empty) {
-        for monitor in MONITORS.with_borrow_mut(std::mem::take) {
+    let (open, takes) =
+        OPEN.with_borrow(|o| (!o.is_empty(), o.iter().any(|p| !click_through(&p.view))));
+    PRESS_MONITORS.with_borrow_mut(|m| {
+        let presses =
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        watch(m, open, presses, on_press, press_beyond_all)
+    });
+    POINTER_MONITORS.with_borrow_mut(|m| {
+        let moves = NSEventMask::MouseMoved
+            | NSEventMask::LeftMouseUp
+            | NSEventMask::RightMouseUp
+            | NSEventMask::OtherMouseUp;
+        watch(m, takes, moves, |_| follow(), follow)
+    });
+}
+
+/// Installs `monitors` for the events of `mask` while `on`, and removes them
+/// otherwise: `local` hears this app's events, `global` another app's. A
+/// headless app hears only its own: its panels are under every other
+/// window, so what the user does there is never about them.
+fn watch(
+    monitors: &mut Vec<Retained<AnyObject>>,
+    on: bool,
+    mask: NSEventMask,
+    local: fn(&NSEvent),
+    global: fn(),
+) {
+    if !on {
+        for monitor in monitors.drain(..) {
             // SAFETY: a monitor `NSEvent` returned.
             unsafe { NSEvent::removeMonitor(&monitor) };
         }
         return;
     }
-    if MONITORS.with_borrow(|m| !m.is_empty()) {
+    if !monitors.is_empty() {
         return;
     }
-    let moves = NSEventMask::MouseMoved
-        | NSEventMask::LeftMouseUp
-        | NSEventMask::RightMouseUp
-        | NSEventMask::OtherMouseUp;
-    let presses =
-        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
-    let local = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+    let local = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit's event, alive while the handler runs.
-        let e = unsafe { event.as_ref() };
-        if is_press(e) {
-            // Monitors run on the main thread.
-            let window = MainThreadMarker::new().and_then(|mtm| e.window(mtm));
-            pressed(window.as_deref(), e);
-        } else {
-            follow();
-        }
+        local(unsafe { event.as_ref() });
         event.as_ptr()
     });
-    // Another app's: every press is beyond the root views.
-    let global = RcBlock::new(|event: NonNull<NSEvent>| {
-        // SAFETY: AppKit's event, alive while the handler runs.
-        let e = unsafe { event.as_ref() };
-        if is_press(e) {
-            press_beyond_all();
-        } else {
-            follow();
-        }
-    });
-    let mut monitors = Vec::new();
     // SAFETY: the block returns the event it got; the monitor is removed
-    // when no panel is open.
-    monitors.extend(unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(moves | presses, &local)
-    });
+    // once `on` is false.
+    monitors.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) });
+    if nsh_platform_apple::headless::is_enabled() {
+        return;
+    }
+    let global = RcBlock::new(move |_: NonNull<NSEvent>| global());
     monitors.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
-        moves | presses,
-        &global,
+        mask, &global,
     ));
-    MONITORS.set(monitors);
-}
-
-fn is_press(e: &NSEvent) -> bool {
-    use objc2_app_kit::NSEventType as T;
-    matches!(
-        e.r#type(),
-        T::LeftMouseDown | T::RightMouseDown | T::OtherMouseDown
-    )
 }
 
 /// Keeps `popup`'s panel click-through everywhere its overlay cannot take the
@@ -805,12 +958,24 @@ pub(crate) fn window_at(window: &NSWindow, at: NSPoint) -> (Retained<NSWindow>, 
     .unwrap_or_else(|| (window.retain(), at))
 }
 
+/// A press in this app.
+fn on_press(e: &NSEvent) {
+    // Monitors run on the main thread.
+    let window = MainThreadMarker::new().and_then(|mtm| e.window(mtm));
+    pressed(window.as_deref(), e);
+}
+
 /// A press in this app, in `window`: beyond the root views of the panels'
 /// windows unless it is on one of those panels or inside its own root view.
+/// The user's own is none in an app a test drives
+/// ([`crate::view::not_the_tests`]).
 fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     let mut told: Vec<(u64, NodeId)> = Vec::new();
     for popup in open {
+        if Surface::with_key(popup.surface).is_some_and(|s| crate::view::not_the_tests(&s, e)) {
+            continue;
+        }
         let on_panel = OPEN.with_borrow(|o| {
             o.iter().any(|p| {
                 p.surface == popup.surface && window.is_some_and(|w| is_panel(&p.panel, w))
@@ -851,12 +1016,17 @@ pub(crate) fn resign_key_unfocused() {
     }
 }
 
+/// A press in another app: beyond every root view, but those of an app a
+/// test drives, where only the agent presses.
 fn press_beyond_all() {
     let mut told: Vec<(u64, NodeId)> =
         OPEN.with_borrow(|o| o.iter().map(|p| (p.surface, p.root_id)).collect());
     told.sort_unstable();
     told.dedup();
     for (surface, root) in told {
+        if Surface::with_key(surface).is_some_and(|s| s.testing()) {
+            continue;
+        }
         press_beyond(surface, root);
     }
 }
@@ -1263,8 +1433,9 @@ pub(crate) fn clear(surface: &Surface) {
             .collect()
     });
     for popup in open {
-        close(&popup);
+        close(&popup, false);
     }
+    drop_spares(|s| s.surface == surface.key());
     surface.popups.areas.borrow_mut().clear();
     follow_while_open();
 }

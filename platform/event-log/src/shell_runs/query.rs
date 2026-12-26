@@ -18,7 +18,7 @@
  */
 
 use crate::{EventLog, StoreError};
-use maka_plugin_core::shell_run::{ShellRun, resource_id};
+use maka_plugin_core::shell_run::{ShellRun, ShellVisibility, resource_id};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -38,19 +38,20 @@ impl EventLog {
         id: Option<&str>,
         offset: u64,
     ) -> Result<ShellResourcePage, StoreError> {
-        self.query_shell_page(session, id, offset, None).await
+        self.query_shell_page(session, id, offset, None, None).await
     }
 
-    /// Provider filtering happens before counting, digesting and paging. The
-    /// page contains canonical resource records; UI projection belongs to callers.
+    /// Provider and visibility filtering happen before counting, digesting and paging.
+    /// The page contains canonical resource records; UI projection belongs to callers.
     pub async fn query_shell_catalog(
         &self,
         session: &str,
         provider_prefix: &str,
         offset: u64,
+        visibility: Option<ShellVisibility>,
     ) -> Result<ShellResourcePage, StoreError> {
         resource_id(provider_prefix).map_err(super::invalid)?;
-        self.query_shell_page(session, None, offset, Some(provider_prefix))
+        self.query_shell_page(session, None, offset, Some(provider_prefix), visibility)
             .await
     }
 
@@ -60,6 +61,7 @@ impl EventLog {
         id: Option<&str>,
         offset: u64,
         provider_prefix: Option<&str>,
+        visibility: Option<ShellVisibility>,
     ) -> Result<ShellResourcePage, StoreError> {
         resource_id(session).map_err(super::invalid)?;
         if let Some(id) = id {
@@ -109,6 +111,11 @@ impl EventLog {
                             &session,
                             &row.get::<_, String>("id")?,
                         )?;
+                        if let Some(required) = visibility
+                            && record.visibility != required
+                        {
+                            continue;
+                        }
                         let bytes = serde_json::to_vec(&record)?;
                         if total != 0 {
                             hash.update(b",");

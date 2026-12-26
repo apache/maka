@@ -220,6 +220,36 @@ impl Xtest {
         }
     }
 
+    /// Clicks the left button at a point of `native`'s surface.
+    #[cfg(test)]
+    pub(crate) fn click(&self, native: &impl IsA<gtk::Native>, x: i32, y: i32) {
+        type Warp = unsafe extern "C" fn(
+            *mut Display,
+            XWindow,
+            XWindow,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            c_int,
+            c_int,
+        ) -> c_int;
+        type Button = unsafe extern "C" fn(*mut Display, c_uint, c_int, c_ulong) -> c_int;
+        let surface = native.surface().expect("a realized window or popover");
+        // SAFETY: the signatures are Xlib's and XTest's, called on GDK's
+        // display, on its thread, with GDK's X11 surface.
+        unsafe {
+            let warp: Warp = sym(open(c"libX11.so.6").unwrap(), c"XWarpPointer").unwrap();
+            let button: Button =
+                sym(open(c"libXtst.so.6").unwrap(), c"XTestFakeButtonEvent").unwrap();
+            let xid = (self.surface_xid)(surface.as_ptr().cast());
+            warp(self.display, 0, xid, 0, 0, 0, 0, x, y);
+            button(self.display, 1, 1, 0);
+            button(self.display, 1, 0, 0);
+        }
+        self.flush();
+    }
+
     /// The key typing `keysym`, if the layout has one, and whether Shift
     /// has to be held for it (the symbol is the key's second level).
     fn keycode(&self, keysym: KeySym) -> Option<(u8, bool)> {
