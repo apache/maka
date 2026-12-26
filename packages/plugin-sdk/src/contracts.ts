@@ -56320,6 +56320,13 @@ export const contracts: {
                 maximum: 100,
                 default: null,
               },
+              beforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 1,
+                maximum: 9007199254740991,
+                default: null,
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'query'],
@@ -56334,6 +56341,11 @@ export const contracts: {
                 items: {
                   $ref: '#/$defs/AgentRoomSearchMatch',
                 },
+              },
+              nextBeforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
               },
             },
             additionalProperties: false,

@@ -31,7 +31,9 @@ import {
   highlightForPart,
   rangesForPart,
   resolveActiveFindIndex,
+  resolveStepAfterLoadMore,
   searchMatchBackground,
+  shouldLoadMoreOnStep,
   splitHighlightRuns,
   splitSourceFragments,
   stepFindMatchIndex,
@@ -236,4 +238,93 @@ test('matching directly against userMessagePreview aligns highlights after link 
   const ranges = findQueryRanges(preview, 'needle');
   assert.equal(ranges.length, 1);
   assert.equal(preview.slice(ranges[0].start, ranges[0].end), 'needle');
+});
+
+test('findLiteralRanges preserves contextual lowercasing alongside length-expanding characters', () => {
+  assert.deepEqual(findLiteralRanges('ΟΣ', 'ος'), [{ start: 0, end: 2 }]);
+
+  const withDottedI = 'İ ΟΣ';
+  const sigmaRanges = findLiteralRanges(withDottedI, 'ος');
+  assert.deepEqual(sigmaRanges, [{ start: 2, end: 4 }]);
+  assert.equal(withDottedI.slice(sigmaRanges[0].start, sigmaRanges[0].end), 'ΟΣ');
+
+  const upperQueryRanges = findLiteralRanges(withDottedI, 'ΟΣ');
+  assert.deepEqual(upperQueryRanges, [{ start: 2, end: 4 }]);
+
+  const dottedIRanges = findLiteralRanges(withDottedI, 'İ');
+  assert.deepEqual(dottedIRanges, [{ start: 0, end: 1 }]);
+  assert.equal(withDottedI.slice(dottedIRanges[0].start, dottedIRanges[0].end), 'İ');
+
+  const withAstral = 'İa😀ΟΣ';
+  const astralSigma = findLiteralRanges(withAstral, 'ος');
+  assert.equal(astralSigma.length, 1);
+  assert.equal(withAstral.slice(astralSigma[0].start, astralSigma[0].end), 'ΟΣ');
+});
+
+test('shouldLoadMoreOnStep and resolveStepAfterLoadMore advance into newly paged remote matches', () => {
+  assert.equal(shouldLoadMoreOnStep(0, 25, -1, true), true);
+  assert.equal(shouldLoadMoreOnStep(24, 25, 1, true), true);
+  assert.equal(shouldLoadMoreOnStep(0, 25, 1, true), false);
+  assert.equal(shouldLoadMoreOnStep(24, 25, -1, true), false);
+  assert.equal(shouldLoadMoreOnStep(24, 25, 1, false), false);
+  assert.equal(shouldLoadMoreOnStep(-1, 0, 1, true), true);
+  assert.equal(shouldLoadMoreOnStep(-1, 25, 1, true), false);
+
+  const loadedIndex = buildConversationFindIndex([
+    { entryKey: 'm-56', segmentKey: 'markdown', ranges: [{ start: 0, end: 6 }] },
+    { entryKey: 'm-57', segmentKey: 'markdown', ranges: [{ start: 0, end: 6 }] },
+  ]);
+
+  // Room pagination prepends older unloaded hits before loaded matches.
+  const afterRoomLoad = buildUnifiedFindItems(loadedIndex.matches, [
+    { key: 'm-10', placement: 'before', target: 'm-10' },
+    { key: 'm-20', placement: 'before', target: 'm-20' },
+  ]);
+  // Pressing Next at the end loads older hits and lands on the earliest newly added hit.
+  assert.equal(
+    resolveStepAfterLoadMore({
+      items: afterRoomLoad,
+      previousRemoteKeys: new Set(),
+      fallbackIndex: 3,
+      delta: 1,
+    }),
+    0,
+  );
+  // Pressing Previous at index 0 loads older hits and lands on the newest newly added hit.
+  assert.equal(
+    resolveStepAfterLoadMore({
+      items: afterRoomLoad,
+      previousRemoteKeys: new Set(),
+      fallbackIndex: 2,
+      delta: -1,
+    }),
+    1,
+  );
+
+  // Conversation pagination appends newer unloaded hits after previously fetched hits.
+  const afterConvLoad = buildUnifiedFindItems(loadedIndex.matches, [
+    { key: 'c-1', placement: 'after', target: 'c-1' },
+    { key: 'c-2', placement: 'after', target: 'c-2' },
+    { key: 'c-3', placement: 'after', target: 'c-3' },
+  ]);
+  assert.equal(
+    resolveStepAfterLoadMore({
+      items: afterConvLoad,
+      previousRemoteKeys: new Set(['c-1']),
+      fallbackIndex: 2,
+      delta: 1,
+    }),
+    3,
+  );
+
+  // When no new remote hits were discovered, stepping wraps normally.
+  assert.equal(
+    resolveStepAfterLoadMore({
+      items: afterRoomLoad,
+      previousRemoteKeys: new Set(['m-10', 'm-20']),
+      fallbackIndex: 3,
+      delta: 1,
+    }),
+    0,
+  );
 });
