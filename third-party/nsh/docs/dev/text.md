@@ -14,7 +14,11 @@
   Chrome and Android would slant them; a family without an italic face leans by CSS's oblique angle, 14°, as browsers
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
-  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
+  `fontVariationSettings` (CSS's `font-variation-settings`, interned as `fontFeatureSettings` is; part of every engine's
+  font key. A `wght` in it wins over `fontWeight`: on Apple the axes are set after the weight, Android and DirectWrite get
+  the weight among them, as either takes the place of the font's own coordinates. GPUI's `Font` has no axes),
+  `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform` (`capitalize` starts words where browsers do: after
+  any punctuation or symbol but an apostrophe, a middle dot or `_` inside a word; `style::capitalize`), `lineHeight`, `textAlign`,
   `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
   `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down), and `fontSmoothing`.
   `fontSmoothing` defaults to `auto`, using platform rendering. On the web, an unset value follows CSS inheritance.
@@ -49,6 +53,12 @@
   so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
   (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
   width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
+  On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
+  the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
+  though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
+  With `Tail`, a content-width measurement of that cut line includes the paragraph and `…` (still capped
+  by any width constraint); text not cut before another paragraph keeps the single measuring pass.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands
@@ -116,6 +126,11 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
+  AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
+  out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
+  coming to it measures it with and without its limit, and only then are the hint's nodes made. They are released when
+  the pointer leaves. A hint of the app's on the text or around it (a `tooltip`, a link's URL) goes first.
 - Words stay whole where a text's box takes its width from its content (an absolutely positioned label, an item
   not stretched across a column): the core measures it as CSS's fit-content, no narrower than its longest word
   (`fit_content_width`, `min_content_width`), so every engine gets the same width and none breaks a word between
@@ -153,11 +168,14 @@
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
   The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
   UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
-  Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
-  selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
+  Resigning first responder (another input focusing) ends the selection, and so does a tap around it that no view takes
+  as a press and no control takes (`OutsideTap`, a recognizer on the page while the text is first responder, for
+  selectable views too: UIKit ends none there). Android: a text outside a selectable
+  view is a `SelectableView` of one text (`TextBox.own`, made at the first touch; the shared model below). A long press
+  selects the word and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
   `Layout.getSelectionPath` in `selectionColor` (an opaque one at 33% alpha, `TextBox.highlightColor`; the theme's `textColorHighlight` by default) and a floating
-  action mode offers Copy, Select all and Share. The phones' handles are `nsh_core::selection::handle_color` (Java:
+  action mode offers Copy, Select all, Share and the installed apps' text actions. The phones' handles are `nsh_core::selection::handle_color` (Java:
   `SelectionColors.handle`): `selectionColor` made opaque, a transparent one kept (it hides the selection: OTP and time
   fields). UIKit draws an input's or a single text's handles, caret and highlight in one tint, so that tint is the
   opaque color and the highlight there is UIKit's own of it; a selectable view's handles, drawn by the area, take the
@@ -171,7 +189,7 @@
   press target, so clicking a link still presses it), a double click words, a triple click the paragraph (drags go on by
   them), Shift+click extends; the highlight is drawn behind the glyphs in `selectionColor`, an opaque one at 30% (the system blue by
   default); the view takes keyboard focus only while it has a selection, for Ctrl+C (and Ctrl+Insert), Ctrl+A and
-  Escape, and a press anywhere else or losing focus ends it; a finished drag also sets the primary selection.
+  Escape, and a press anywhere else (but on a control, below) or losing focus ends it; a finished drag also sets the primary selection.
   Touchscreen drags scroll instead; there is no context menu. GPUI (`nsh-platform-gpui` `text.rs`): the same selection
   (Cmd instead of Ctrl on macOS), plus a right-click menu (Copy, Select All: `chrome::popup_actions`). Its text engine is
   built on GPUI's text system (`nsh-platform-gpui` `text.rs`). GPUI loads variable fonts at their default weight only, so on
@@ -198,10 +216,13 @@
   the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
   the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
-  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
-  of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
+  column (falling back to document order when no column has width). Words are runs of letters, digits and `_`
+  with the apostrophes inside them (`don't`), runs of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
   a whole text. Desktops select as their single texts do (drag, double click words, triple click paragraphs, drags go
-  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears; keys extend the
+  on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
+  link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
+  selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
   line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
@@ -222,7 +243,18 @@
   (`TextView::in_selectable_view`). Resigning first responder clears, so a surface shows one selection. Android
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
-  as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+  as an end moves) and a floating `ActionMode` (Copy, Select all, Share). Its items' Ctrl+C and Ctrl+A work for
+  areas and single texts alike (`Mounter.selectionShortcut`): from the root when a view has the focus and leaves the
+  key, and from the unhandled-key listener when none has, as after a touch. The box around the highlight places that
+  toolbar and is `onSelectionChange`'s `bounds` (`selectedBox`); while something is selected it is looked at before
+  each frame, so scrolling and layout report it again.
+- **Lines that are not mounted**: a component that mounts only the lines in view (`DiffView`) gives its selectable view
+  every line (`ViewProps::selection_document`, `nsh_core::selection::document`) and each mounted text the one it shows
+  (`ViewProps::document_line`). `SelectionModel` then keeps the selection in that document, and its own ends are where
+  the selection meets the mounted texts, which is all a backend draws and hit-tests: Select All, a copy and an end that
+  scrolled away cover the rest. A backend hands both props over (`SelectionTexts::document`, `document_line`)
+  and tells the model of a new document (`texts_changed`) even when no mounted text changed: a change far from the rows
+  in view can take a selection's end away.
 - **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
   view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
   (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
@@ -233,19 +265,29 @@
   innermost one's index. The core lists a cell's texts with `selection::list_texts`, which macOS and the headless
   backend also use for an area; the other backends still walk their views themselves. An end outside a list item
   leaves its field out. The web does not report them yet.
-- **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`, the host prop
-  `Prop::SelectionMenu`, `ViewProps::selection_menu`) takes `nsh/desktop`'s `MenuItem`s, each running its `onSelect`;
-  they go after the system's items, which always stay. The core keeps plain items and separators
-  (`desktop::MenuItem::selection_menu`: inline sections expanded; submenus, roles, shortcuts and check marks left
-  out; no leading, trailing or repeated separators); a chosen item is reported as the root's `Menu` event with its id,
-  as a menu's (nsh-js keeps the functions by the view's id and frees them with it; Rust's live with the binding). The
-  outermost area's items are the selection's. macOS appends them to the secondary-click menu (`text::context_menu`,
-  built by `chrome::menu`), Windows and GPUI to their popup (`selectable_view::context_menu`), GTK as a section of
-  the edit popover (`selection-menu.item-N` actions), iOS 16 and later to the edit menu
-  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; groups between separators are inline sections; iOS
-  15's `UIMenuController` shows the system's items alone), Android to the floating `ActionMode` before the
-  `PROCESS_TEXT` actions (`encode.rs` `selection_menu`, `SelectableView.addAppItems`). The web shows the browser's
-  menu alone: the browser's renderer drops the prop.
+- **Selection menu**: `contextMenu` on a selectable view (Rust `Element::context_menu`; the host prop
+  `Prop::ContextMenu`; `ViewProps::context_menu: Option<Arc<[MenuItem]>>`) replaces the platform's selection menu when
+  set. Unset, each platform's own menu opens as it does today: macOS, Windows and GPUI build their secondary-click
+  menu (`text::context_menu`, `chrome::menu`; Windows and GPUI `selectable_view::context_menu`), GTK opens the edit
+  popover (`edit_menu`), iOS 16 and later shows the edit menu
+  (`editMenuInteraction:menuForConfiguration:suggestedActions:`; iOS 15's `UIMenuController` shows the system's items
+  alone), and Android opens the floating `ActionMode` with Copy, Select All, Share and `PROCESS_TEXT` actions
+  (`SelectableView.showToolbar`). Set to `nsh/desktop`'s `MenuItem`s, the app's menu replaces the system menu entirely,
+  with no automatic item merged: the core keeps plain items, separators and the Copy / Select All roles
+  (`desktop::MenuItem::context_menu`: inline sections expanded; other roles, submenus, shortcuts and check marks left
+  out; no leading, trailing or repeated separators). The roles keep the platform's labels and act on the selection.
+  Each app action runs its `onSelect` (nsh-js keeps the functions by the view's id and frees them with it; Rust's live
+  with the binding), reported as the root's `Menu` event with its id, as a menu's. An empty list shows no
+  menu, for an app that draws its own bar of actions over the selection (from `onSelectionChange`'s `pageBounds`); the
+  highlight, the handles, copying, `clearSelection()`, `selectAll()` and `onSelectionChange` stay. The outermost
+  area's menu is the selection's. macOS builds the app-only menu with `chrome::popup_menu`, Windows and GPUI pass the
+  app's items alone to their popup, GTK builds the popover from `app_menu` alone, iOS 16's `menu_with` uses the app's
+  items alone (groups between separators are inline sections; iOS 15 shows no menu when `contextMenu` is set), and
+  Android's `SelectableView.onCreateActionMode` adds only the app's items (`encode.rs` `context_menu`, a count of `-1`
+  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: the
+  toolbar shows them in its overflow, for items of the group `android.R.id.textAssist` alone, so an item with an icon
+  is in that group; ColorOS's leaves a gap for an item without one).
+  The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new
@@ -309,10 +351,16 @@
   box (the line then as tall as its shifted boxes reach, as CSS's line box), and moves its background with it. Android
   gives the run a `TextLayouts.Shift` span: `TextPaint.baselineShift` moves the glyphs, and as the last
   `LineHeightSpan` of the paragraph it grows each line it is on to hold the run's font where it moved it; `TextBox`
-  moves its background and decorations. Pango (Linux), DirectWrite (Windows), GPUI and the terminal draw shifted runs
-  on the baseline so far (their attachments shift). `TextView` sets `super` on `<sup>` and footnote references and
-  `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub` from the app's
-  part classes.
+  moves its background and decorations. DirectWrite (Windows) shifts each run's baseline in `WinLayout`, splits runs
+  across differing shifts (keeping default shaping without `SetTypography`, so kerning stays identical across
+  paragraphs), grows the line by the shifted font's extent (without shifting half-leading on fixed `lineHeight`), and
+  keeps backgrounds, decorations, and `ink_y` aligned with `run.baseline`. Pango (Linux) places each shifted run's box
+  with a rise and a line height (`shifted_box`, `natural_line_heights`), so the line grows to hold the run's line box, or
+  with a fixed `lineHeight` only where its font reaches past that; `LinuxLayout` raises the run's baseline, which glyphs,
+  backgrounds and decorations follow. GPUI and the terminal draw shifted runs on the baseline so far (their attachments
+  shift). `TextView` sets `super` on `<sup>` and footnote
+  references and `sub` on `<sub>` (keeping their smaller size); `RichEditor` marks take `align-super` / `align-sub`
+  from the app's part classes.
 - **Hidden spans**: `visibility: "hidden"` on a nested `<Text>` (`.invisible()`) marks its runs, and those of the
   spans inside it, `ResolvedTextStyle::hidden`. The core resolves them in `collect_text`: their characters stay in the
   text and lay out as visible ones (`hidden` is not part of `layout_eq`, so toggling it draws again without measuring,
@@ -370,7 +418,8 @@
   font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
   The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
   (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
-  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline; Android gives
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline (a line cut
+  with an ellipsis too, by the metrics of the line it replaces, which CoreText placed); Android gives
   a line with no larger run or attachment the strut's box (`TextLayouts.Strut`). CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's

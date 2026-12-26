@@ -28,7 +28,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) use self::css::{css_font, font_variant_numeric};
 use self::{
-    css::{figure_width, measured_by_char},
+    css::{FontSettings, figure_width, measured_by_char},
     hit::Stop,
 };
 use crate::ffi;
@@ -42,8 +42,9 @@ mod wrap;
 /// The placeholder character of an inline attachment.
 const OBJECT: char = '\u{fffc}';
 
-/// What a style's width cache is keyed by: font, numeric variant, explicit features.
-type StyleKey = (Arc<str>, Option<Arc<str>>, nsh_core::FontFeatureSettings);
+/// What a style's width cache is keyed by: font, numeric variant, explicit
+/// features and variable font axes.
+type StyleKey = (Arc<str>, Option<Arc<str>>, FontSettings);
 
 /// Maximum cached token widths across all styles before the table resets.
 const MAX_CACHED_WIDTHS: usize = 20_000;
@@ -70,14 +71,9 @@ impl WidthCache {
     }
 }
 
-fn measure_one(
-    font: &str,
-    numeric: Option<&str>,
-    features: nsh_core::FontFeatureSettings,
-    text: &str,
-) -> f32 {
-    if numeric.is_some() || features != Default::default() {
-        ffi::measure_numeric_text(font, numeric.unwrap_or("normal"), features.css(), text)
+fn measure_one(font: &str, numeric: Option<&str>, settings: FontSettings, text: &str) -> f32 {
+    if numeric.is_some() || settings != Default::default() {
+        ffi::measure_numeric_text(font, numeric.unwrap_or("normal"), &settings.css(), text)
     } else {
         ffi::measure_text(font, text)
     }
@@ -97,13 +93,13 @@ fn style_key(run: &RunStyle) -> StyleKey {
     (
         run.font.clone(),
         run.numeric.clone(),
-        run.style.font_feature_settings,
+        FontSettings::of(&run.style),
     )
 }
 
 #[derive(Default)]
 pub(crate) struct WebTextEngine {
-    /// Width of `(font, numeric variant, explicit features)` -> `text`.
+    /// Width of `(font, numeric variant, font settings)` -> `text`.
     widths: RefCell<WidthCache>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
@@ -143,7 +139,7 @@ impl WebTextEngine {
         &self,
         font: &Arc<str>,
         numeric: Option<&Arc<str>>,
-        features: nsh_core::FontFeatureSettings,
+        settings: FontSettings,
         text: &str,
     ) -> f32 {
         if text.is_empty() {
@@ -152,11 +148,13 @@ impl WebTextEngine {
         // A figure is measured by its characters and pairs, each once: a
         // live value lays the page out for no new one, and its strings, new
         // on every update, stay out of the cache.
-        if features == Default::default() && text.chars().nth(1).is_some() && measured_by_char(text)
+        if settings.features == Default::default()
+            && text.chars().nth(1).is_some()
+            && measured_by_char(text)
         {
-            return figure_width(text, |part| self.measured(font, numeric, features, part));
+            return figure_width(text, |part| self.measured(font, numeric, settings, part));
         }
-        self.measured(font, numeric, features, text)
+        self.measured(font, numeric, settings, text)
     }
 
     /// The width of `text` measured whole, cached.
@@ -164,10 +162,10 @@ impl WebTextEngine {
         &self,
         font: &Arc<str>,
         numeric: Option<&Arc<str>>,
-        features: nsh_core::FontFeatureSettings,
+        settings: FontSettings,
         text: &str,
     ) -> f32 {
-        let style_key = (font.clone(), numeric.cloned(), features);
+        let style_key = (font.clone(), numeric.cloned(), settings);
         if let Some(&w) = self
             .widths
             .borrow()
@@ -177,7 +175,7 @@ impl WebTextEngine {
         {
             return w;
         }
-        let w = measure_one(font, numeric.map(Arc::as_ref), features, text);
+        let w = measure_one(font, numeric.map(Arc::as_ref), settings, text);
         let mut widths = self.widths.borrow_mut();
         // Bounded: a long-running app measures many distinct strings.
         if widths.entries > MAX_CACHED_WIDTHS {
@@ -191,7 +189,7 @@ impl WebTextEngine {
         let advance = self.width(
             &run.font,
             run.numeric.as_ref(),
-            run.style.font_feature_settings,
+            FontSettings::of(&run.style),
             text,
         );
         with_letter_spacing(run, text, advance)
@@ -220,7 +218,7 @@ impl WebTextEngine {
             }
         }
 
-        // Deduplicate span styles by `(font, numeric, features)` so multiple
+        // Deduplicate span styles by `(font, numeric, settings)` so multiple
         // spans with identical font metrics share cache lookups and batch tokens.
         let mut unique_keys: Vec<StyleKey> = Vec::new();
         let mut style_to_canon: Vec<Option<usize>> = vec![None; styles.len()];
@@ -323,8 +321,8 @@ impl WebTextEngine {
 
         if pending.len() == 1 {
             let (canon_i, text) = pending.pop().unwrap();
-            let (font, numeric, features) = &unique_keys[canon_i];
-            let w = measure_one(font, numeric.as_deref(), *features, &text);
+            let (font, numeric, settings) = &unique_keys[canon_i];
+            let w = measure_one(font, numeric.as_deref(), *settings, &text);
             self.widths
                 .borrow_mut()
                 .insert(unique_keys[canon_i].clone(), text, w);
@@ -338,7 +336,7 @@ impl WebTextEngine {
             for &(canon_i, ref text) in &pending {
                 let batch_style = *batch_style_map[canon_i].get_or_insert_with(|| {
                     let idx = (styles_meta.len() / 6) as u32;
-                    let (font, numeric, features) = &unique_keys[canon_i];
+                    let (font, numeric, settings) = &unique_keys[canon_i];
                     let push_str = |buf: &mut Vec<u8>, s: &str| -> (u32, u32) {
                         let off = buf.len() as u32;
                         buf.extend_from_slice(s.as_bytes());
@@ -347,7 +345,7 @@ impl WebTextEngine {
                     let (fo, fl) = push_str(&mut styles_buf, font);
                     let (no, nl) =
                         push_str(&mut styles_buf, numeric.as_deref().unwrap_or("normal"));
-                    let (eo, el) = push_str(&mut styles_buf, features.css());
+                    let (eo, el) = push_str(&mut styles_buf, &settings.css());
                     styles_meta.extend_from_slice(&[fo, fl, no, nl, eo, el]);
                     idx
                 });
@@ -462,9 +460,9 @@ impl WebTextEngine {
                         &run.font,
                         (
                             run.numeric.as_deref().unwrap_or(""),
-                            run.style.font_feature_settings.css(),
+                            &FontSettings::of(&run.style).css(),
                         ),
-                        run.style.letter_spacing.0,
+                        (run.style.letter_spacing.0, drawn.word_spacing),
                         &drawn.text,
                         drawn.rtl,
                         &ranges,
@@ -604,6 +602,9 @@ pub(crate) struct Run {
     /// box that tall around its baseline, so a selection highlights the
     /// whole line, as a browser's own text does.
     pub(crate) line_height: Option<f32>,
+    /// What each of its spaces is wider by on a justified line (CSS
+    /// `word-spacing`), 0 where it holds none or its line is not spread.
+    pub(crate) word_spacing: f32,
 }
 
 /// A box of a span background, behind the runs.
@@ -907,6 +908,16 @@ struct Part {
     ellipsis: bool,
 }
 
+impl Part {
+    /// Its characters that CSS `word-spacing` widens.
+    fn spaces(&self) -> usize {
+        self.text
+            .chars()
+            .filter(|c| matches!(c, ' ' | '\u{a0}'))
+            .count()
+    }
+}
+
 impl From<&Atom> for Part {
     fn from(atom: &Atom) -> Self {
         Self {
@@ -929,6 +940,17 @@ struct PositionedPart {
     level: unicode_bidi::Level,
     /// Logical piece and byte inside it, for restoring DOM and hit order.
     order: (usize, usize),
+}
+
+/// How much wider each space of a line gets to take up its `free` width. 0
+/// for a line without spaces, and for one with a tab: `word-spacing` moves
+/// the browser's tab stops too, and what tabs line up should stay so.
+fn spread_per_space(line: &[PositionedPart], free: f32) -> f32 {
+    let spaces: usize = line.iter().map(|p| p.part.spaces()).sum();
+    if spaces == 0 || line.iter().any(|p| p.part.text.contains('\t')) {
+        return 0.0;
+    }
+    free / spaces as f32
 }
 
 /// Number of extended grapheme clusters in `text`, segmented with
@@ -1778,7 +1800,9 @@ impl WebTextEngine {
             });
         }
         if styles.is_empty() {
-            let style = ResolvedTextStyle::default();
+            // An empty text has no spans: its line is its own style's, as
+            // tall as the line that fills in.
+            let style = text.paragraph_strut_or_first();
             let font: Arc<str> = css_font(&style).into();
             let (ascent, descent) = self.metrics(&font, style.font_size.0);
             styles.push(RunStyle {
@@ -2019,8 +2043,26 @@ impl TextEngine for WebTextEngine {
                     order: (slice.piece, slice.bytes.start),
                 });
             }
-            let width: f32 = visual.iter().map(|p| p.part.width).sum();
-            let free = (available - width).max(0.0);
+            let ends_paragraph = matches!(
+                atoms.get(line.end).map(|a| a.kind),
+                None | Some(AtomKind::Newline)
+            );
+            let mut width: f32 = visual.iter().map(|p| p.part.width).sum();
+            let mut free = (available - width).max(0.0);
+            // A justified line that wrapped spreads the width it leaves over
+            // its spaces. The rest start as unjustified text does.
+            let spread = if prepared.align == TextAlign::Justify && !ends_paragraph && !clamped {
+                spread_per_space(&visual, free)
+            } else {
+                0.0
+            };
+            if spread > 0.0 {
+                for p in &mut visual {
+                    p.part.width += spread * p.part.spaces() as f32;
+                }
+                width += free;
+                free = 0.0;
+            }
             let align = match prepared.align {
                 TextAlign::Auto | TextAlign::Justify if prepared.rtl => TextAlign::Right,
                 TextAlign::Auto | TextAlign::Justify => TextAlign::Left,
@@ -2101,6 +2143,11 @@ impl TextEngine for WebTextEngine {
                 }
                 let s = &styles[style as usize];
                 let len = text.len();
+                let word_spacing = if spread > 0.0 && part.spaces() > 0 {
+                    spread
+                } else {
+                    0.0
+                };
                 let index = runs.len();
                 let (run, byte) = match runs.last_mut() {
                     Some(r)
@@ -2110,6 +2157,7 @@ impl TextEngine for WebTextEngine {
                         r.x = r.x.min(x);
                         r.text.push_str(text);
                         r.ellipsis |= ellipsis;
+                        r.word_spacing = r.word_spacing.max(word_spacing);
                         (index.saturating_sub(1), byte)
                     }
                     _ => {
@@ -2126,6 +2174,7 @@ impl TextEngine for WebTextEngine {
                             links: Vec::new(),
                             ellipsis,
                             after: String::new(),
+                            word_spacing,
                         });
                         (index, 0)
                     }
@@ -2207,10 +2256,6 @@ impl TextEngine for WebTextEngine {
                 cap_height: first.style.font_size * 0.7,
                 x_height: first.style.font_size * 0.5,
             });
-            let ends_paragraph = matches!(
-                atoms.get(line.end).map(|a| a.kind),
-                None | Some(AtomKind::Newline)
-            );
             let keep_spaces = ends_paragraph
                 && !clamped
                 && !prepared.rtl

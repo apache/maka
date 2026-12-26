@@ -21,11 +21,12 @@ group: platforms
 | Rust 编写的 macOS 应用（AppKit） | `AppView` （`NSView`） | Rust 根组件、TSX bundle | `nsh-platform-macos` crate |
 | Rust 编写的 Windows 应用（Win32） | `AppView` （子窗口） | Rust 根组件、TSX bundle | `nsh-platform-windows` crate |
 | Rust 编写的 Linux 应用（GTK 4） | `AppView` （GTK widget） | Rust 根组件、TSX bundle | `nsh-platform-linux` crate |
-| GPUI 应用 | `AppView` （GPUI 视图） | a Rust root, TSX bundle、签名包 | `nsh-platform-gpui` crate |
+| GPUI 应用 | `AppView` （GPUI 视图） | Rust 根组件、TSX bundle、签名包 | `nsh-platform-gpui` crate |
 
 因此：
 
 - **Swift 或 Java/Kotlin 宿主加载 TSX。** 嵌入部分用 TSX 编写，用 `nsh build` 构建，把 bundle 加载进 `NshAppView` 或 `NshView`；签名包（`nsh publish`）可以不发版更新它。
+- **预构建的 `NativeShell.xcframework` 和 `nsh.aar` 里没有你的 Rust 代码。** TSX + Rust 混合项目中 crate 的 Rust 代码和它添加的 Rust nshm 都不在其中，因此在这里加载的 TSX 只能使用 `nsh/base` 的组件。这类应用要整体发布：用 `nsh package` 构建的 APK、`.ipa` 或 `.app`，在 iOS 上也可以由链接了 Rust 的宿主承载（见下文）。
 - **带 Rust 代码的宿主可以挂载 Rust 根组件**，即你的 crate 的根组件，不需要 JavaScript VM；同一个 `AppView` 也能加载 TSX bundle。
 - 桌面端的 `AppView` 都是 Rust API。用 Swift、C# 或 C++ 编写的桌面应用目前还没有对应的宿主视图。
 
@@ -131,7 +132,7 @@ fn show(container: &UIView) -> AppView {
    }
    ```
 
-布局参数决定区域。完整示例见 `examples/embed-android`；视图的全部方法见 [Android](./android.md#nshview)。AAR 运行 TSX；Rust 应用在 Android 上以 `nsh package --target android` 构建的 APK 发布。
+布局参数决定区域。完整示例见 `examples/embed-android`；视图的全部方法见 [Android](./android.md#nshview)。AAR 只运行 TSX：Rust 应用，以及带 Rust 代码或 Rust nshm 的 TSX 应用，在 Android 上以 `nsh package --target android` 构建的 APK 发布。
 
 ## 桌面端
 

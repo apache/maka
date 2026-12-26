@@ -61,6 +61,8 @@ mod linux;
 #[cfg(target_os = "linux")]
 mod placement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod relaunch;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod shell;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod ssh_onboarding;
@@ -193,11 +195,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match run() {
-        #[cfg(target_os = "macos")]
-        Ok(())
-            if appkit::relaunch::launcher_supported()
-                && appkit::relaunch::RESTARTING.load(std::sync::atomic::Ordering::Acquire) =>
-        {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Ok(()) if relaunch::launcher_supported() && relaunch::is_restarting() => {
             ExitCode::from(maka_updater::RELAUNCH_DESKTOP)
         }
         Ok(()) => ExitCode::SUCCESS,
@@ -593,15 +592,13 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
                 maka_updater::cli_path::ensure_for_executable(&exe, path_env.as_deref());
             });
     }
-    #[cfg(target_os = "macos")]
-    appkit::relaunch::enable_direct_relaunch();
+    relaunch::enable_direct_relaunch();
     backend::start(Target {
         root: root.clone(),
         host: TargetHost::Ensure,
         launcher,
     })?;
-    #[cfg(target_os = "macos")]
-    if appkit::relaunch::RESTARTING.load(std::sync::atomic::Ordering::Acquire) {
+    if relaunch::is_restarting() {
         maka_updater::spawn_restarted_desktop(&shell, Some(&root))
             .map_err(|error| format!("relaunching desktop: {error}"))?;
     }

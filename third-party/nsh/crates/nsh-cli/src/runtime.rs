@@ -48,6 +48,8 @@ use std::{
 
 use anyhow::{Context as _, bail};
 
+use crate::ui;
+
 /// The Rust target of the iOS simulator on this machine: the simulator runs
 /// the processor of the Mac, so an Intel Mac's is x86_64. Which CLI runs here
 /// decides, as a distribution is installed for the machine's own processor.
@@ -327,11 +329,43 @@ fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);
     }
+    require_runtimes()?;
     bail!(
         "the Android runtime is not at {}\nin a nsh checkout, build it with: cargo xtask android{}",
         dir.display(),
         if dev { " --dev" } else { "" }
     )
+}
+
+/// Fails when this CLI has no runtimes at all, with how to get them: `cargo
+/// install nsh-cli` puts it alone in Cargo's `bin`, where a release has a
+/// `runtime` directory beside its `bin` (nsh#7757).
+fn require_runtimes() -> anyhow::Result<()> {
+    let alone = env::var_os("NSH_RUNTIME").is_none()
+        && cli_build().is_none()
+        && cli_exe().is_ok_and(|exe| {
+            exe.parent()
+                .is_some_and(|bin| !cargo_profile_dir(bin) && !bin.join("../runtime").is_dir())
+        });
+    if !alone {
+        return Ok(());
+    }
+    let install = if cfg!(windows) {
+        "irm https://nsh.dev/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://nsh.dev/install.sh | sh"
+    };
+    // Uninstalled first: Cargo's `bin` often comes before the release's
+    // directory on the PATH.
+    Err(ui::failure(
+        "nsh has no runtimes: `cargo install nsh-cli` builds the command only",
+        format!(
+            "\nInstall a release instead:\n\n  {}\n  {}\n\nOther ways to install: {}",
+            ui::cyan("cargo uninstall nsh-cli"),
+            ui::cyan(install),
+            ui::link("https://nsh.dev/docs/installation"),
+        ),
+    ))
 }
 
 /// The web runtime: the engine (`nsh.wasm`) and the DOM runtime that
@@ -528,6 +562,7 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
     }
     let Some(CheckoutBuild { root, bin }) = cli_build() else {
         if build {
+            require_runtimes()?;
             bail!(
                 "the web runtime is not at {}",
                 bin.join("../runtime/web").display()
@@ -665,11 +700,6 @@ pub(crate) fn locate(
         // a placeholder instead (#2377).
         if matches!(platform, Platform::Linux) && !runner && !linux_web_views() {
             args.push("--no-default-features");
-        }
-        // The macOS host serves the official nshm (`runtime_nshm`), as
-        // the distribution's does.
-        if matches!(platform, Platform::MacOs) && !runner {
-            args.extend(["--features", "nshm"]);
         }
         // GPUI has its own workspace. Run there so Cargo reads its config,
         // and ask Cargo where it builds rather than imposing the CLI's target.
@@ -1156,6 +1186,7 @@ fn existing(
     let target = triple
         .map(|triple| format!(" --target {triple}"))
         .unwrap_or_default();
+    require_runtimes()?;
     bail!(
         "{name} for {} not found at {}\nin a nsh checkout, build it with: cargo build -p {name}{target}",
         platform.dir(),

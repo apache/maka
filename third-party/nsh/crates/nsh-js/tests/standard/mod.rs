@@ -24,7 +24,7 @@ fn run(script: &str) -> String {
         host.run_system();
         host.run_timers(nsh_core::time::Instant::now());
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         if let Some(output) = ops.into_iter().rev().find_map(|op| match op {
             Op::CreateText { text, .. } => Some(text.to_string()),
             _ => None,

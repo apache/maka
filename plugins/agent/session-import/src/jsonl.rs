@@ -290,7 +290,10 @@ fn parse(
     } else {
         bytes
     };
-    if bytes.iter().all(u8::is_ascii_whitespace) {
+    if bytes
+        .iter()
+        .all(|byte| *byte == 0 || byte.is_ascii_whitespace())
+    {
         return Ok(false);
     }
     match serde_json::from_slice::<&RawValue>(bytes) {

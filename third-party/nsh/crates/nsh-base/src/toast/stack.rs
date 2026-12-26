@@ -200,11 +200,24 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
     view()
         .relative()
         .style_with(move |s| s.h(height()))
-        .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
+        .on_mouse_enter(move |_: &MouseEvent| {
+            if untracked(any) {
+                hovered.set(true);
+            }
+        })
+        .on_mouse_move(move |_: &MouseEvent| {
+            if untracked(any) && !hovered.get_untracked() {
+                hovered.set(true);
+            }
+        })
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         // Observed, never claimed: the toasts' presses and swipes go on.
         .on_touch(move |e: &TouchEvent| match e.phase {
-            TouchPhase::Start => touched.set(true),
+            TouchPhase::Start => {
+                if untracked(any) {
+                    touched.set(true);
+                }
+            }
             TouchPhase::End | TouchPhase::Cancel => touched.set(false),
             TouchPhase::Move => {}
         })
@@ -233,6 +246,10 @@ pub fn ToastStack(props: ToastStackProps, cx: Scope<ToastStackEvent>) -> impl In
             cleanup(move || {
                 let _ = items.try_get().map(|mut v| {
                     v.retain(|i| i.key != key);
+                    if v.is_empty() {
+                        let _ = hovered.try_set(false);
+                        let _ = touched.try_set(false);
+                    }
                     items.try_set(v);
                 });
             });

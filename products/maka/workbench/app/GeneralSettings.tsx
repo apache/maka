@@ -25,6 +25,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { colorScheme, Image, inputAction, platform, signal, Text, View, windowSize } from 'nsh';
 import { Menu, MenuItem, Select } from 'nsh/base';
 import type {
+  BotChoiceAutoExpire,
   LanguagePreference,
   ProfileAvatar as Avatar,
   SettingsAssistantPreferences,
@@ -292,6 +293,28 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner }) {
                 }
               />
             </SettingsAnchor>
+            <SettingsAnchor id="auto-dismiss-pending-choices">
+              <SettingsSelect
+                label={tr('Auto-dismiss pending choices')}
+                description={tr(
+                  'Automatically close unanswered Baka choice cards after this period without waking Baka.',
+                )}
+                value={facts()?.botChoiceAutoExpire ?? 'off'}
+                disabled={owner.disabled()}
+                choices={[
+                  { value: 'off', title: tr('Off') },
+                  { value: '24h', title: tr('24 hours') },
+                  { value: '3d', title: tr('3 days') },
+                  { value: '7d', title: tr('7 days') },
+                ]}
+                change={(value) =>
+                  owner.botChoiceAutoExpire({
+                    request: owner.action(),
+                    value: value as BotChoiceAutoExpire,
+                  })
+                }
+              />
+            </SettingsAnchor>
             <SettingsAnchor id="automatic-shell-titles">
               <SettingsSwitch
                 label={tr('Automatic shell titles')}
@@ -428,8 +451,35 @@ function PreferenceEditor(props: {
             }
           />
           <If when={shellEditor()?.preference === 'git_bash'}>
+            <Each of={shellEditor()?.basis.gitBashCandidates ?? []} key={(path) => path}>
+              {(path) => (
+                <SettingsRow
+                  label={tr('Detected Git Bash')}
+                  description={path()}
+                  trailing={
+                    <SettingsButton
+                      label={tr('Use')}
+                      accessibilityLabel={tr('Use {path}', { path: path() })}
+                      tone="quiet"
+                      disabled={owner.disabled()}
+                      onPress={() =>
+                        owner.useGitBashCandidate({
+                          request: owner.action(),
+                          executable: path(),
+                        })
+                      }
+                    />
+                  }
+                />
+              )}
+            </Each>
             <SettingsInput
               label={tr('Git Bash executable')}
+              description={
+                (shellEditor()?.basis.gitBashCandidates ?? []).length === 0
+                  ? tr('Not detected automatically. Enter the path to bash.exe.')
+                  : undefined
+              }
               value={shellEditor()?.executable ?? ''}
               change={(text) =>
                 owner.editShell({ request: owner.action(), change: { executable: text } })

@@ -416,7 +416,12 @@ impl<M: TextEngine> Core<M> {
             next_baseline: 0,
         };
         let mut sources = SourceCollector::default();
-        self.collect_text(key, base, &mut text, &mut parts, &mut sources, None, false);
+        let mut acc = TextCollectAcc {
+            out: &mut text,
+            parts: &mut parts,
+            sources: &mut sources,
+        };
+        self.collect_text(key, base, &mut acc, None, false);
         let sources = sources.finish(&text.text);
         text.spans.shrink_to_fit();
         let TextAttachments {
@@ -433,6 +438,7 @@ impl<M: TextEngine> Core<M> {
                 span.style = scaled(span.style, multiplier, self.font_weight_offset);
             }
         }
+        self.watch_cut(key, &text);
         let layout = self.nodes[key as usize]
             .layout
             .expect("text block has layout");
@@ -534,7 +540,7 @@ impl<M: TextEngine> Core<M> {
         }
         if !same_layout {
             cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
-            cx.cache = None;
+            let measured_in = cx.cache.take().map(|(width, _)| width);
             cx.baseline = None;
             cx.estimated_at = 0;
             cx.same_lines = None;
@@ -544,16 +550,14 @@ impl<M: TextEngine> Core<M> {
             // final layout, laid out again with the rest.
             let attachments =
                 !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
-            let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
             // A text sized by its style never resizes its box, unless
             // `no_wrap` changes (or stays set) and alters its scrollable
             // overflow past the box.
-            if attachments
-                || !((!can_overflow && self.layout.sized_by_style(layout))
-                    || self.layout.measures_as_before(layout, measure))
-            {
+            if attachments {
                 self.layout.mark_dirty(layout);
                 self.needs_layout = true;
+            } else if can_overflow || !self.layout.sized_by_style(layout) {
+                self.remeasure.push((layout, measured_in));
             }
         }
         if let Some((hash, box_size, text, layout, measured)) = outgoing {
@@ -566,18 +570,54 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
-    /// The text of `key`'s children into `out`, what it learns of their
-    /// attachments into `parts`; `in_press`: inside a span taking presses.
+    /// Lays out again the texts [`Self::rebuild_text`] changed whose boxes
+    /// their new text resizes. They are measured once all of them are
+    /// built, so that those to typeset are prepared together
+    /// ([`Self::prepare_texts`]): the rows of a list that take other items
+    /// change every text on screen at once.
+    pub(super) fn remeasure_changed_texts(&mut self) {
+        let changed = std::mem::take(&mut self.remeasure);
+        if self.text_engine.prepares_in_batches() {
+            let mut unknown = Vec::new();
+            for &(layout, measured_in) in &changed {
+                let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
+                    continue;
+                };
+                // A size known for the text (a row moved by one) needs no
+                // typesetting; a text far from the screen is estimated.
+                let known = measured_in.is_none_or(|width| {
+                    self.measure_cache
+                        .get(cx.layout_hash, width.map(Points))
+                        .is_some()
+                });
+                if !known && !cx.deferred && cx.prepared.is_none() && !cx.text.text.is_empty() {
+                    unknown.push(layout);
+                }
+            }
+            self.prepare_texts(unknown);
+        }
+        for (layout, _) in changed {
+            let measure = leaf_measure(&self.text_engine, &mut self.measure_cache);
+            if !self.layout.measures_as_before(layout, measure) {
+                self.layout.mark_dirty(layout);
+                self.needs_layout = true;
+            }
+        }
+    }
+
+    /// The text of `key`'s children into `acc.out`, what it learns of their
+    /// attachments into `acc.parts`; `in_press`: inside a span taking presses.
     pub(super) fn collect_text(
         &self,
         key: Key,
         style: ResolvedTextStyle,
-        out: &mut AttributedText,
-        parts: &mut TextAttachments<'_>,
-        sources: &mut SourceCollector,
+        acc: &mut TextCollectAcc<'_, '_>,
         inherited_source: Option<usize>,
         in_press: bool,
     ) {
+        let out = &mut *acc.out;
+        let parts = &mut *acc.parts;
+        let sources = &mut *acc.sources;
         let own_source = self
             .text_sources
             .get(&key)
@@ -656,7 +696,17 @@ impl<M: TextEngine> Core<M> {
                             }
                         };
                     pad(out, &mut parts.spacers, first, true);
-                    self.collect_text(c, inner, out, parts, sources, source, in_press || press);
+                    self.collect_text(
+                        c,
+                        inner,
+                        &mut TextCollectAcc {
+                            out,
+                            parts,
+                            sources,
+                        },
+                        source,
+                        in_press || press,
+                    );
                     pad(out, &mut parts.spacers, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes

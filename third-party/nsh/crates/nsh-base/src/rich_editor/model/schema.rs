@@ -16,6 +16,7 @@ use super::{
     Whitespace,
     content::{self, ContentMatch, MatchState},
 };
+use crate::rich_editor::formats::split_inside;
 
 /// What went wrong defining a schema or building or checking a node with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -980,9 +981,12 @@ impl Schema {
         Ok(mark)
     }
 
-    /// Reads a node from ProseMirror's JSON.
+    /// Reads a node (a document) from ProseMirror's JSON. A paragraph in it
+    /// that holds an image, where the schema's images are blocks, is split
+    /// at the image; [`Node::from_json`] reads the JSON as it is.
     pub fn node_from_json(&self, json: &Value) -> Result<Node, SchemaError> {
-        Node::from_json(self, json)
+        let node = Node::from_json(self, json)?;
+        Ok(split_inside(&node).unwrap_or(node))
     }
 
     /// Reads a mark from ProseMirror's JSON.

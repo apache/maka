@@ -71,7 +71,9 @@ final class ClipboardReads {
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
                 // Not an image Android can decode: no image.
                 if (bounds.outWidth <= 0 || bounds.outHeight <= 0) continue;
-                return new Object[] {mime, bytes, bounds.outWidth, bounds.outHeight};
+                boolean turned = Picker.turned(Picker.orientation(bytes));
+                return new Object[] {mime, bytes, turned ? bounds.outHeight : bounds.outWidth,
+                        turned ? bounds.outWidth : bounds.outHeight};
             } catch (Exception e) {
                 // A provider that went away or refuses: the next item.
             }

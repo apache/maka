@@ -1186,10 +1186,19 @@ mod syntect_lines {
         }
     }
 
+    /// A line of more characters than this has no tokens, and the next line
+    /// goes on from the state before it (Monaco's
+    /// `maxTokenizationLineLength`): a job ends between lines, so a minified
+    /// file's one line would hold a thread for seconds, again at each edit.
+    pub(super) const MAX_LINE_CHARS: usize = 20_000;
+
     /// The tokens of `line` (with its line break; `content` is its length
     /// without), parsed on from `state`, which it leaves at the line's end.
     fn parse(state: &mut State, line: &str, content: usize, set: &SyntaxSet) -> Tokens {
         let mut tokens = Vec::new();
+        if content > MAX_LINE_CHARS && line[..content].chars().count() > MAX_LINE_CHARS {
+            return tokens;
+        }
         let Parse {
             state: parser,
             scopes,
@@ -1626,6 +1635,18 @@ mod tests {
             assert_eq!(token_of(&highlighter, rs, 1, "42"), Some(Token::Number));
             assert_eq!(token_of(&highlighter, rs, 1, "// ü"), Some(Token::Comment));
             assert!(highlighter.tokens(3).is_none());
+        }
+
+        #[test]
+        fn a_very_long_line_has_no_tokens_and_the_next_ones_do() {
+            let line = "let x = 1; ".repeat(super::super::syntect_lines::MAX_LINE_CHARS / 11);
+            let long = format!("{line}{line}");
+            for (first, colored) in [(line, true), (long, false)] {
+                let text = format!("{first}\nlet y = 2;");
+                let tokens = all_tokens(&highlighted("rs", &text), &text);
+                assert_eq!(!tokens[0].is_empty(), colored);
+                assert!(!tokens[1].is_empty());
+            }
         }
 
         #[test]

@@ -123,7 +123,7 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
             value={props.usage().window}
             style={captionTextStyle}
           />
-          <Text style={{ ...captionTextStyle, color: C.muted }}>
+          <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
             {[percent(), speed()].filter(Boolean).join(' · ')}
           </Text>
         </View>

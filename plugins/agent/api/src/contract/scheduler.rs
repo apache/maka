@@ -164,7 +164,7 @@ pub struct ScheduledInput {
 #[schemars(rename = "AgentScheduleRead")]
 pub enum ScheduleRead {
     PreviewDiscovery {
-        effect: ScheduledEffect,
+        effect: Box<ScheduledEffect>,
         task_id: Option<String>,
     },
     PreviewSchedule {

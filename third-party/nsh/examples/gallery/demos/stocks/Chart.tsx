@@ -179,9 +179,11 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     const last = d[d.length - 1].c;
     const tone = toneOf(last - prevClose());
     dashed(cx, pad.left, pad.left + plotW, Y(prevClose()), colors.faint);
-    // The price area and line.
-    const fill = cx.createLinearGradient(0, pad.top, 0, pad.top + f.mainH);
-    fill.addColorStop(0, alpha(tone, 0.26));
+    // The price area and line. The fill is a short glow under the line's peaks, gone before the middle of the plot.
+    let peak = d[0].c;
+    for (const c of d) peak = Math.max(peak, c.c);
+    const fill = cx.createLinearGradient(0, Y(peak), 0, Y(peak) + f.mainH * 0.45);
+    fill.addColorStop(0, alpha(tone, 0.22));
     fill.addColorStop(1, alpha(tone, 0));
     cx.beginPath();
     cx.moveTo(X(0), pad.top + f.mainH);
@@ -246,9 +248,15 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
       cx.stroke();
       const top = Y(Math.max(c.o, c.c));
       const h = Math.max(1, Y(Math.min(c.o, c.c)) - top);
-      cx.fillStyle = c.c >= c.o ? colors.inset : color;
-      cx.fillRect(x - body / 2, top, body, h);
-      if (c.c >= c.o) cx.strokeRect(x - body / 2 + 0.5, top + 0.5, body - 1, Math.max(0, h - 1));
+      // Rounded at both ends; a rising body is hollow, its edge inside the same outline.
+      const r = Math.min(2, body / 2, h / 2);
+      const up = c.c >= c.o && h > 1 && body > 1;
+      cx.beginPath();
+      if (up) cx.roundRect(x - body / 2 + 0.5, top + 0.5, body - 1, h - 1, Math.max(0, r - 0.5));
+      else cx.roundRect(x - body / 2, top, body, h, r);
+      cx.fillStyle = up ? colors.inset : color;
+      cx.fill();
+      if (up) cx.stroke();
       const vh = (c.v / (vmax || 1)) * f.volH;
       cx.fillStyle = alpha(color, 0.5);
       cx.fillRect(x - body / 2, f.volTop + f.volH - vh, body, vh);
@@ -327,7 +335,11 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             frame = f;
             const Y = (v: number) => pad.top + ((f.hi - v) / (f.hi - f.lo)) * mainH;
 
-            // The grid and the price axis (percent from the close intraday).
+            const last = d[d.length - 1].c;
+            const ly = Math.max(pad.top + 8, Math.min(pad.top + mainH - 8, Y(last)));
+
+            // The grid and the price axis (percent from the close intraday);
+            // a figure the last price's tag would cover is left out.
             cx.font = "11px system-ui";
             cx.textBaseline = "middle";
             cx.textAlign = "left";
@@ -340,6 +352,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
               cx.moveTo(pad.left, y);
               cx.lineTo(pad.left + plotW, y);
               cx.stroke();
+              if (Math.abs(y - ly) < 16) continue;
               cx.fillStyle = colors.faint;
               cx.textAlign = "right";
               cx.fillText(intraday() ? `${signed(((v - prevClose()) / prevClose()) * 100)}%` : p(v), width, y);
@@ -354,8 +367,6 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             else drawCandles(cx, f);
 
             // The last price on the axis.
-            const last = d[d.length - 1].c;
-            const ly = Math.max(pad.top + 8, Math.min(pad.top + mainH - 8, Y(last)));
             const tone = toneOf(intraday() ? last - prevClose() : last - d[d.length - 1].o);
             if (!intraday()) dashed(cx, pad.left, pad.left + plotW, ly, alpha(tone, 0.7), [3, 3]);
             cx.fillStyle = tone;

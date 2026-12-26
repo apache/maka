@@ -19,9 +19,11 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { PairingCode } from './PairingCode';
-import { Text, View, effect, platform, signal, type JSX, type InputRef } from 'nsh';
+import { Text, View, cleanup, effect, platform, signal, type JSX, type InputRef } from 'nsh';
 import { useHost } from './host';
+import { canPickHostFile, canPickHostFolder, pickHostFile, pickHostFolder } from './hostPathPicker';
 import { settingsValue } from './settingsOperations';
+import { errorText, renderText } from './text';
 import type {
   RemoteModelSharingPolicy,
   SettingsAssistantPreferences,
@@ -345,10 +347,40 @@ function RemoteAccessForm({ owner }: Props) {
 }
 
 function PublicRelay({ owner, address }: Props & { address(node: InputRef): void }) {
+  const host = useHost();
   const live = () => owner.status()!;
   const advanced = signal(false);
   const draft = () => owner.draft()!;
   const disabled = () => owner.relayBusy() || live().cliOverrides.relays || !!owner.loadError();
+  const picking = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+  const pickCaCertificate = (relayId: number) => {
+    const start = owner.draft();
+    if (!alive || !start || disabled() || picking()) return;
+    if (!start.relays.some((relay) => relay.id === relayId)) return;
+    picking.set(true);
+    void pickHostFile(host, [{ name: 'DER', extensions: ['der', 'cer', 'crt'] }])
+      .then(
+        (path) => {
+          if (!alive || !path || disabled() || owner.draft() !== start) return;
+          if (!start.relays.some((relay) => relay.id === relayId)) return;
+          owner.editRelay(relayId, { caDerPath: path });
+        },
+        (reason) => {
+          if (alive && !disabled() && owner.draft() === start) {
+            owner.relayError.set(
+              renderText(errorText(reason, 'Could not read or update settings.')),
+            );
+          }
+        },
+      )
+      .finally(() => {
+        if (alive) picking.set(false);
+      });
+  };
   return (
     <SettingsSection title={tr('Public relay')}>
       <SettingsAnchor id="connection-status" includes={['connected-relays']}>
@@ -484,6 +516,15 @@ function PublicRelay({ owner, address }: Props & { address(node: InputRef): void
                   placeholder={tr('Default: system CA')}
                   value={relay().caDerPath}
                   disabled={disabled()}
+                  action={
+                    canPickHostFile(host)
+                      ? {
+                          label: tr('Choose file…'),
+                          disabled: disabled() || picking(),
+                          onPress: () => pickCaCertificate(relay().id),
+                        }
+                      : undefined
+                  }
                   change={(caDerPath) => owner.editRelay(relay().id, { caDerPath })}
                 />
               </If>
@@ -1064,10 +1105,41 @@ function InviteDetails({ owner }: Props) {
 }
 
 function BuiltinDetails({ owner }: Props) {
+  const host = useHost();
   const live = owner.builtinStatus;
   const form = () => owner.builtinDraft()!;
   const disabled = () => owner.builtinBusy() || owner.joinBusy() || !!owner.loadError();
+  const picking = signal(false);
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
   const usesHttps = () => builtinDraftUsesHttps(form());
+  const pickBuiltin = (filters: string[] | null, apply: (path: string) => void) => {
+    const start = owner.builtinDraft();
+    if (!alive || disabled() || picking() || !start) return;
+    picking.set(true);
+    const picked = filters
+      ? pickHostFile(host, [{ name: 'PEM', extensions: filters }])
+      : pickHostFolder(host);
+    void picked
+      .then(
+        (path) => {
+          if (!alive || !path || disabled() || owner.builtinDraft() !== start) return;
+          apply(path);
+        },
+        (reason) => {
+          if (alive && !disabled() && owner.builtinDraft() === start) {
+            owner.builtinError.set(
+              renderText(errorText(reason, 'Could not read or update settings.')),
+            );
+          }
+        },
+      )
+      .finally(() => {
+        if (alive) picking.set(false);
+      });
+  };
   const field = (
     key:
       | 'apiPort'
@@ -1082,12 +1154,14 @@ function BuiltinDetails({ owner }: Props) {
       | 'stateDir',
     label: string,
     placeholder?: string,
+    action?: { label: string; disabled?: boolean; onPress(): void },
   ) => (
     <SettingsInput
       label={label}
       placeholder={placeholder}
       value={form()[key]}
       disabled={disabled()}
+      action={action}
       change={(value) => owner.editBuiltin({ [key]: value })}
     />
   );
@@ -1182,11 +1256,29 @@ function BuiltinDetails({ owner }: Props) {
             'tlsCertPath',
             tr('TLS certificate path'),
             tr('e.g. {example}', { example: '/path/to/fullchain.pem' }),
+            canPickHostFile(host)
+              ? {
+                  label: tr('Choose file…'),
+                  disabled: disabled() || picking(),
+                  onPress: () =>
+                    pickBuiltin(['pem', 'crt', 'cer'], (path) =>
+                      owner.editBuiltin({ tlsCertPath: path }),
+                    ),
+                }
+              : undefined,
           )}
           {field(
             'tlsKeyPath',
             tr('TLS private key path'),
             tr('e.g. {example}', { example: '/path/to/privkey.pem' }),
+            canPickHostFile(host)
+              ? {
+                  label: tr('Choose file…'),
+                  disabled: disabled() || picking(),
+                  onPress: () =>
+                    pickBuiltin(['pem', 'key'], (path) => owner.editBuiltin({ tlsKeyPath: path })),
+                }
+              : undefined,
           )}
         </If>
       </If>
@@ -1250,7 +1342,18 @@ function BuiltinDetails({ owner }: Props) {
         tr('Notification webhook URL'),
         tr('Optional · e.g. {example}', { example: 'https://hooks.example.com/maka' }),
       )}
-      {field('stateDir', tr('Custom data directory'), tr('Default (<root>/maka-server)'))}
+      {field(
+        'stateDir',
+        tr('Custom data directory'),
+        tr('Default (<root>/maka-server)'),
+        canPickHostFolder(host)
+          ? {
+              label: tr('Choose folder…'),
+              disabled: disabled() || picking(),
+              onPress: () => pickBuiltin(null, (path) => owner.editBuiltin({ stateDir: path })),
+            }
+          : undefined,
+      )}
 
       <If when={live()?.config.enabled}>
         <SettingsRow

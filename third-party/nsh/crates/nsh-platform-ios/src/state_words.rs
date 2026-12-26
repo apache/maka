@@ -1,9 +1,10 @@
 //! The words VoiceOver speaks for the states UIKit has no trait for
 //! (checked, mixed, expanded, current, invalid), which go in the element's
-//! `accessibilityValue`: in the language the app's text shows in, which the
-//! core sends with `Command::TextLocale` (its selected language, the app's
-//! `setLocale` or the embedding app's included; English until it says
-//! otherwise, as the core's own starts). Keep in step with
+//! `accessibilityValue` (an input's value is its text, so its `invalid` goes
+//! in the `accessibilityHint`): in the language the app's text shows in,
+//! which the core sends with `Command::TextLocale` (its selected language,
+//! the app's `setLocale` or the embedding app's included; English until it
+//! says otherwise, as the core's own starts). Keep in step with
 //! `nsh-platform-android`'s `A11yChanges.java`. A header button's dot badge
 //! takes its value from here too (`new_items`, iOS only): NSH draws that dot
 //! as a glyph, which VoiceOver would otherwise read.

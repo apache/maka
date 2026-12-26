@@ -106,6 +106,11 @@ enum Scene {
     Connected(AppState),
 }
 
+enum Scene {
+    Waiting(Vec<String>),
+    Connected(AppState),
+}
+
 thread_local! {
     static APP: RefCell<Scene> = const { RefCell::new(Scene::Waiting(Vec::new())) };
 }
@@ -657,7 +662,7 @@ mod tests {
         };
         let clipped = ViewStyle {
             effects: Some(Arc::new(Effects {
-                clip_path: Some(ClipInset::new().inset(px(8.0))),
+                clip_path: Some(ClipInset::new().inset(px(8.0)).into()),
                 ..Default::default()
             })),
             ..Default::default()

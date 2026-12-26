@@ -2,8 +2,8 @@
 //! text in UTF-16 units, as RichEdit counts them, so that screen readers
 //! read the character, word and line at the caret and the selection.
 //!
-//! Lines are the text's own (split at line breaks), not the field's
-//! wrapped rows; a secure field exposes no text.
+//! Navigation uses logical lines. Geometry follows RichEdit's displayed
+//! rows, including soft wraps. A secure field exposes no text.
 
 use std::{cell::Cell, sync::Arc};
 
@@ -12,8 +12,8 @@ use windows::{
         Foundation::{E_INVALIDARG, E_OUTOFMEMORY},
         System::{
             Com::SAFEARRAY,
-            Ole::{SafeArrayCreateVector, SafeArrayPutElement},
-            Variant::{VARIANT, VT_R8},
+            Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
+            Variant::{VARENUM, VARIANT, VT_R8, VT_UNKNOWN},
         },
         UI::Accessibility::*,
     },
@@ -21,6 +21,8 @@ use windows::{
 };
 
 use super::{Target, Var, none, not_supported, simple, target};
+
+mod geometry;
 
 /// The field's cached text (UTF-16) and clamped selection.
 fn content(t: &Target) -> (Arc<[u16]>, (u32, u32)) {
@@ -135,31 +137,33 @@ fn range(key: u64, id: nsh_core::NodeId, start: u32, end: u32) -> ITextRangeProv
 
 /// A SAFEARRAY of `ranges`, which UIA frees.
 fn ranges(ranges: &[ITextRangeProvider]) -> Result<*mut SAFEARRAY> {
-    // SAFETY: a new array, filled with live interface pointers (AddRef'd).
-    unsafe {
-        let array = SafeArrayCreateVector(
-            windows::Win32::System::Variant::VT_UNKNOWN,
-            0,
-            ranges.len() as u32,
-        );
-        if array.is_null() {
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
+    array(VT_UNKNOWN, ranges.len(), |array| {
         for (i, r) in ranges.iter().enumerate() {
-            SafeArrayPutElement(array, &(i as i32), r.as_raw())?;
+            // SAFETY: live interface pointers, AddRef'd by the VT_UNKNOWN array.
+            unsafe { SafeArrayPutElement(array, &(i as i32), r.as_raw())? };
         }
-        Ok(array)
-    }
+        Ok(())
+    })
 }
 
-fn empty_array(vt: windows::Win32::System::Variant::VARENUM) -> Result<*mut SAFEARRAY> {
-    // SAFETY: an empty array.
-    let array = unsafe { SafeArrayCreateVector(vt, 0, 0) };
+/// Transfer ownership to UIA only once every element was copied.
+fn array(
+    vt: VARENUM,
+    count: usize,
+    fill: impl FnOnce(*mut SAFEARRAY) -> Result<()>,
+) -> Result<*mut SAFEARRAY> {
+    let count = i32::try_from(count).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+    // SAFETY: one dimension, indexed from zero.
+    let array = unsafe { SafeArrayCreateVector(vt, 0, count as u32) };
     if array.is_null() {
-        Err(Error::from_hresult(E_OUTOFMEMORY))
-    } else {
-        Ok(array)
+        return Err(Error::from_hresult(E_OUTOFMEMORY));
     }
+    if let Err(err) = fill(array) {
+        // SAFETY: the array and any references already stored still belong to us.
+        let _ = unsafe { SafeArrayDestroy(array) };
+        return Err(err);
+    }
+    Ok(array)
 }
 
 impl ITextProvider_Impl for Text_Impl {
@@ -170,17 +174,35 @@ impl ITextProvider_Impl for Text_Impl {
     }
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
-        ranges(&[self.DocumentRange()?])
+        let t = target(self.key, self.id)?;
+        // The keyboard sink's own text does not represent the editor's rows.
+        if crate::access::is_editor_sink(&t.view.state()) {
+            return ranges(&[self.DocumentRange()?]);
+        }
+        let (w, _) = content(&t);
+        let visible = geometry::visible(&t, &w);
+        if visible.is_empty() {
+            return ranges(&[range(self.key, self.id, 0, 0)]);
+        }
+        let providers: Vec<_> = visible
+            .into_iter()
+            .map(|span| range(self.key, self.id, span.start, span.end))
+            .collect();
+        ranges(&providers)
     }
 
     fn RangeFromChild(&self, _child: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
         Err(not_supported())
     }
 
-    fn RangeFromPoint(&self, _point: &UiaPoint) -> Result<ITextRangeProvider> {
+    fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return Err(E_INVALIDARG.into());
+        }
         let t = target(self.key, self.id)?;
-        let (_, (a, _)) = content(&t);
-        Ok(range(self.key, self.id, a, a))
+        let (w, (caret, _)) = content(&t);
+        let at = geometry::at_point(&t, &w, point).unwrap_or(caret);
+        Ok(range(self.key, self.id, at, at))
     }
 
     fn DocumentRange(&self) -> Result<ITextRangeProvider> {
@@ -324,7 +346,15 @@ impl ITextRangeProvider_Impl for Range_Impl {
     }
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
-        empty_array(VT_R8)
+        let (t, w) = self.text()?;
+        let values = geometry::rectangles(&t, &w, self.start.get()..self.end.get());
+        array(VT_R8, values.len(), |array| {
+            for (i, value) in values.iter().enumerate() {
+                // SAFETY: one f64 per VT_R8 element, copied by SafeArrayPutElement.
+                unsafe { SafeArrayPutElement(array, &(i as i32), (value as *const f64).cast())? };
+            }
+            Ok(())
+        })
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
@@ -428,12 +458,14 @@ impl ITextRangeProvider_Impl for Range_Impl {
         Err(not_supported())
     }
 
-    fn ScrollIntoView(&self, _top: BOOL) -> Result<()> {
+    fn ScrollIntoView(&self, top: BOOL) -> Result<()> {
+        let (t, w) = self.text()?;
+        geometry::scroll_into_view(&t, &w, self.start.get()..self.end.get(), top.as_bool());
         Ok(())
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        empty_array(windows::Win32::System::Variant::VT_UNKNOWN)
+        ranges(&[])
     }
 }
 
@@ -454,6 +486,9 @@ impl Range_Impl {
         }
     }
 }
+
+#[cfg(test)]
+mod geometry_tests;
 
 #[cfg(test)]
 mod tests {
@@ -497,7 +532,9 @@ mod tests {
         }
     }
 
-    fn mounted_input(text: &str) -> (std::rc::Rc<crate::surface::Surface>, nsh_core::NodeId) {
+    pub(super) fn mounted_input(
+        text: &str,
+    ) -> (std::rc::Rc<crate::surface::Surface>, nsh_core::NodeId) {
         use nsh_core::{MountItem, ROOT_ID, ViewKind};
 
         use crate::surface::Surface;

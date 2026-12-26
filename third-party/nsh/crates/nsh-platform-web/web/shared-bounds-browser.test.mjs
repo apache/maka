@@ -295,7 +295,7 @@ test('sharedBounds fade_out finishes without crashing and restacking keeps ifram
     </script>`);
     const result = await runPageInChrome(pathToFileURL(join(dir, 'index.html')).href);
     assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a shared element move clips its children, scales them on request, and lets go when it ends', { skip: !chromium }, async () => {
@@ -388,5 +388,60 @@ test('a shared element move clips its children, scales them on request, and lets
     </script>`);
     const result = await runPageInChrome(pathToFileURL(join(dir, 'index.html')).href);
     assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('an inset shadow inside a border fades in and out, and shows under an effect', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-inset-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const sheet=document.createElement('style'); sheet.textContent=KEYFRAMES; document.head.append(sheet);
+        const player=Object.create(Player.prototype);
+        player.heldClasses=new Set(); player.classPrefix='nsh-p1-'; player.updateAsleep=()=>{};
+        const border='border:5px solid #000;', moves='transition:box-shadow 100s linear;';
+        const css={ view:'opacity:1;', plain:border+moves, ring:border+'box-shadow:inset 0 0 0 9px #f00;'+moves,
+          still:border, stillRing:border+'box-shadow:inset 0 0 0 9px #f00;' };
+        for (const name in css) player.op_css(['css','nsh-t-'+name,css[name]]);
+        const el=document.createElement('div'); el.className='nsh-v'; el._kind='view'; el._animation={};
+        el.style.cssText='width:100px;height:60px;'; document.body.append(el);
+        player.views=new Map([[1,el]]);
+        const style=(name)=>{ player.batchCount=(player.batchCount??0)+1; player.op_s(['s',1,'nsh-t-view','nsh-t-'+name,null,null]); };
+        const fades=()=>(el._inset?.getAnimations() ?? []).filter((a)=>a.transitionProperty==='box-shadow');
+        // The view comes with its shadow: nothing to fade from.
+        style('ring');
+        if (fades().length) throw Error('the first style faded');
+        // It goes: from the whole shadow.
+        style('plain');
+        let [fade]=fades();
+        if (!fade) throw Error('it went at once');
+        fade.finish();
+        if (getComputedStyle(el._inset).boxShadow.includes('9px')) throw Error('it stays');
+        // Without a transition it goes and comes at once.
+        style('still');
+        if (el._inset) throw Error('its box stays');
+        style('stillRing');
+        if (fades().length) throw Error('it came with a fade');
+        style('still');
+        // It comes into a border already shown: from none.
+        style('plain'); style('ring');
+        [fade]=fades();
+        if (!fade) throw Error('it came at once');
+        if (fade.effect.getKeyframes()[0].boxShadow!=='none') throw Error('it came from '+fade.effect.getKeyframes()[0].boxShadow);
+        // An effect's canvas draws the border, and no shadows.
+        el.classList.add('nsh-fx');
+        const seen=(box)=>getComputedStyle(box).opacity;
+        if (seen(el._inset)+seen(el._border)!=='10') throw Error('under an effect: '+seen(el._inset)+seen(el._border));
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

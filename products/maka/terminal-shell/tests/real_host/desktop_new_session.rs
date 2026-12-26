@@ -554,6 +554,7 @@ impl Desktop {
     }
 
     /// Opens the one folded step group and returns where `step` is in it.
+    #[cfg(target_os = "macos")]
     async fn open_group(&self, step: &str) -> Bounds<nsh_terminal::Pixels> {
         self.press("Process group").await;
         self.control(step).await
@@ -1295,7 +1296,18 @@ async fn desktop_history_anchors_keep_the_reader_off_live_output_until_latest() 
             .await;
         desktop.finish_turn(reply).await;
     }
-    desktop.control("Copy message").await;
+    desktop
+        .until("the latest reply action bar did not appear", || {
+            let [reply] = desktop.controls("▸ History reply 6")[..] else {
+                return None;
+            };
+            desktop
+                .controls("Copy message")
+                .into_iter()
+                .any(|bounds| bounds.top() >= reply.bottom())
+                .then_some(())
+        })
+        .await;
     desktop.control("Jump to turn: History prompt 6").await;
     desktop.press("Jump to turn: History prompt 2").await;
     let prompt_copy = || {
@@ -2872,9 +2884,7 @@ async fn desktop_workspace_stage_inspector_worktrees_and_fullscreen_review() {
     reply
         .delta("已经核对过 `src/engine.rs` 和 `src/stage.rs` 的改动：\n\n- `Cargo.lock` 默认自动折叠，不会挡住正文代码浏览。\n- 右侧 Stage 支持可搜索、带滚动条的 Git worktree 选择器与严格受限高度的详情面板。")
         .await;
-    desktop
-        .wait("the model response did not finish", reply.finish())
-        .await;
+    desktop.finish_turn(reply).await;
 
     let ws_btn = desktop.control("Browse workspace files").await;
     let add_btn = desktop.control("Add to message").await;

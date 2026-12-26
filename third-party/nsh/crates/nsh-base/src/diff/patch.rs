@@ -254,6 +254,50 @@ impl FilePatch {
         blocks
     }
 
+    /// Each contiguous run of hunks in the texts of [`FilePatch::texts`], context
+    /// lines included: hunks that touch (the headers leave no line between them on
+    /// either side) stay in one run, and a gap between the headers (lines the
+    /// patch skips, as `git diff -U0` does) starts a new run.
+    pub(crate) fn runs(&self) -> Vec<Hunk> {
+        let (mut old, mut new) = (0, 0);
+        let mut runs = Vec::new();
+        let mut run: Option<Hunk> = None;
+        // Where the last hunk ends in the files.
+        let mut end: Option<(usize, usize)> = None;
+        for hunk in &self.hunks {
+            let start = (
+                file_line(hunk.old_start, hunk.old_count),
+                file_line(hunk.new_start, hunk.new_count),
+            );
+            if end.is_some_and(|end| start.0 > end.0 || start.1 > end.1) {
+                runs.extend(run.take());
+            }
+            end = Some((
+                start.0.saturating_add(hunk.old_count),
+                start.1.saturating_add(hunk.new_count),
+            ));
+            let (old_start, new_start) = (old, new);
+            for line in &hunk.lines {
+                match line {
+                    PatchLine::Context(_) => (old, new) = (old + 1, new + 1),
+                    PatchLine::Deleted(_) => old += 1,
+                    PatchLine::Added(_) => new += 1,
+                    PatchLine::NoNewline => {}
+                }
+            }
+            if old > old_start || new > new_start {
+                let entry = run.get_or_insert(Hunk {
+                    old: old_start..old_start,
+                    new: new_start..new_start,
+                });
+                entry.old.end = old;
+                entry.new.end = new;
+            }
+        }
+        runs.extend(run);
+        runs
+    }
+
     /// For each hunk, the line (from 0) its lines start at in the old and the new text of [`FilePatch::texts`].
     pub(crate) fn text_starts(&self) -> Vec<(usize, usize)> {
         let (mut old, mut new) = (0, 0);

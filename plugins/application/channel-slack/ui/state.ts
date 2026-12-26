@@ -240,6 +240,7 @@ export function createSlackSettingsStore(
     );
   };
 
+  let loadedOnce = false;
   const load = async (silent = false): Promise<void> => {
     if (disposed) return;
     if (!settings) {
@@ -265,6 +266,7 @@ export function createSlackSettingsStore(
       );
       accounts.set(own);
       installations.set(snapshot.installations ?? []);
+      loadedOnce = true;
 
       const validIds = new Set(own.map((ch) => ch.id));
       const nextProfiles: Record<string, SlackAccountProfile> = {};
@@ -278,7 +280,7 @@ export function createSlackSettingsStore(
 
       const editId = editingAccountId();
       if (editId && !validIds.has(editId)) resetForm();
-      if (!silent) errorKey.set(null);
+      if (!silent || errorKey() === 'error.loadFailed') errorKey.set(null);
     } catch {
       if (!disposed && !silent) errorKey.set('error.loadFailed');
     } finally {
@@ -658,7 +660,8 @@ export function createSlackSettingsStore(
     mount() {
       mountedCount += 1;
       if (mountedCount === 1) {
-        void load(false);
+        if (loadedOnce) errorKey.set(null);
+        void load(loadedOnce);
         refreshTimer = setInterval(() => {
           if (!busy() && !testing() && !disposed) void load(true);
         }, REFRESH_INTERVAL_MS);

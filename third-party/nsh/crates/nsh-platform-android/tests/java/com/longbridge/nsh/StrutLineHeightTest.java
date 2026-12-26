@@ -56,13 +56,13 @@ public final class StrutLineHeightTest extends android.app.Instrumentation {
      * {@code strutLineHeight} (0: none).
      */
     private static Object prepare(String text, float[][] runs, float strutSize, float strutLineHeight) {
-        int[] ints = new int[runs.length * 11];
-        float[] floats = new float[runs.length * 8];
+        int[] ints = new int[runs.length * 12];
+        float[] floats = new float[runs.length * 9];
         for (int i = 0; i < runs.length; i++) {
-            int[] span = {(int) runs[i][0], (int) runs[i][1], 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
-            System.arraycopy(span, 0, ints, i * 11, 11);
-            floats[i * 8] = runs[i][2];
-            floats[i * 8 + 1] = runs[i][3];
+            int[] span = {(int) runs[i][0], (int) runs[i][1], 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
+            System.arraycopy(span, 0, ints, i * 12, 12);
+            floats[i * 9] = runs[i][2];
+            floats[i * 9 + 1] = runs[i][3];
         }
         return TextLayouts.prepare(text, ints, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0,
                 0, 0, new float[0], null, 400, false, strutSize, strutLineHeight);
@@ -70,9 +70,9 @@ public final class StrutLineHeightTest extends android.app.Instrumentation {
 
     private static String features() {
         String settings = "'liga' 0, 'ss01' 3";
-        int[] ints = {0, 3, 400, 0, 0xff000000, 0, -1, 0, 0, 0, 0,
-                      3, 6, 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0};
-        float[] floats = {24, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0};
+        int[] ints = {0, 3, 400, 0, 0xff000000, 0, -1, 0, 0, 0, 0, -1,
+                      3, 6, 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
+        float[] floats = {24, 0, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0};
         TextLayouts.Prepared prepared = (TextLayouts.Prepared) TextLayouts.prepare("ffiffi", ints, floats,
                 new String[]{settings}, TextLayouts.ALIGN_LEFT, 0, 0, DENSITY, 0, 0, 0, 0, 0,
                 new float[0], null, 400, false, 24, 0);

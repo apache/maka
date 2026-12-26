@@ -213,7 +213,12 @@ fn send_system_quit() {
         let _: Option<Retained<AnyObject>> = msg_send![&*event,
             sendEventWithOptions: 1usize, timeout: 1.0f64, error: &mut error
         ];
-        assert!(error.is_null(), "could not send the test quit event");
+        if !error.is_null() {
+            // An app that quits answers before AppKit's handler returns,
+            // which a sender in the same process hears as a timeout.
+            let code: isize = msg_send![&*error, code];
+            assert_eq!(code, -1712, "could not send the test quit event");
+        }
     }
 }
 
@@ -524,10 +529,12 @@ fn run_main_window_lifecycle_case(phase: &str) {
     let mut config =
         nsh_engine::EngineConfig::new(platform::App::Rust(platform::Root::of::<MainWindowProbe>()));
     config.data_dir = Some(dir);
-    let mut options = platform::AppOptions::default();
-    options.title = "MainWindowLifecycleHost".into();
-    options.size = (1280, 820);
-    options.background = true;
+    let options = platform::AppOptions {
+        title: "MainWindowLifecycleHost".into(),
+        size: (1280, 820),
+        background: true,
+        ..platform::AppOptions::default()
+    };
     assert_eq!(
         platform::run_app_with_config(config, options, move |active| {
             observed.lock().unwrap().push(active);

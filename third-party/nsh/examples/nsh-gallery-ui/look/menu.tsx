@@ -207,8 +207,8 @@ export function SubmenuBack(props: { label: string }) {
   const look = menuItemLook({ style: { gap: 6 } });
   return (
     <View activeStyle={look.activeStyle} style={look.style}>
-      <Icon name="back" size={14} tint={colors.accent} />
-      <Text style={{ fontSize: menuItemSize.font, fontWeight: "600", color: colors.accent }}>{props.label}</Text>
+      <Icon name="back" size={14} tint={colors.muted} />
+      <Text style={{ fontSize: menuItemSize.font, fontWeight: "600", color: colors.text }}>{props.label}</Text>
     </View>
   );
 }

@@ -238,13 +238,12 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
-        // Only whitespace-blind lines need the whole diff: the patch lists
-        // every other change itself.
-        let model = if ignore_whitespace {
-            DiffModel::compute_with(&old, &new, true)
+        let ranges = if ignore_whitespace {
+            file.runs()
         } else {
-            DiffModel::within(&old, &new, &file.blocks())
+            file.blocks()
         };
+        let model = DiffModel::within(&old, &new, &ranges, ignore_whitespace);
         let mut headers = Vec::with_capacity(file.hunks.len());
         let starts = file.text_starts();
         let places = file.hunks.iter().zip(firsts).zip(starts.iter().copied());
@@ -1234,20 +1233,107 @@ deleted file mode 100644
     }
 
     #[test]
-    fn ignoring_whitespace_still_diffs_the_whole_texts() {
+    fn ignoring_whitespace_drops_only_whitespace_changes_within_a_block() {
         let patch = "--- a/w\n+++ b/w\n@@ -1,3 +1,3 @@\n a\n-b  c\n+b c\n d\n";
         assert_eq!(join(patch, None, false).model.hunks.len(), 1);
         let ignoring = join(patch, None, true);
         assert!(ignoring.model.hunks.is_empty());
-        let section = &ignoring.sections[0];
+        assert_eq!(ignoring.model.stats(), (0, 0));
+    }
+
+    #[test]
+    fn ignoring_whitespace_keeps_separated_hunks_apart() {
+        let moved =
+            "--- a/m\n+++ b/m\n@@ -2 +1,0 @@ head\n-move me\n@@ -5,0 +5 @@ anchor c\n+move me\n";
+        let moved_ws =
+            "--- a/m\n+++ b/m\n@@ -2 +1,0 @@ head\n-move  me\n@@ -5,0 +5 @@ anchor c\n+move me\n";
+        for patch in [moved, moved_ws] {
+            let ignoring = join(patch, None, true);
+            let hunks: Vec<_> = ignoring
+                .model
+                .hunks
+                .iter()
+                .map(|h| (h.old.clone(), h.new.clone()))
+                .collect();
+            assert_eq!(hunks, vec![(0..1, 0..0), (1..1, 0..1)]);
+            assert_eq!(ignoring.model.stats(), (1, 1));
+        }
+    }
+
+    #[test]
+    fn ignoring_whitespace_handles_mixed_and_final_newline_patch_hunks() {
+        let patch = "\
+--- a/x
++++ b/x
+@@ -2 +1,0 @@ moved out
+-move me
+@@ -5,0 +5 @@ moved in
++move me
+@@ -10,3 +10,3 @@ ws only
+ keep
+-a  b
++a b
+ tail
+@@ -20,2 +20,2 @@ mixed
+-  indent
+-old_val
++\tindent
++new_val
+@@ -30 +30 @@ no newline
+-end  line
++end line
+\\ No newline at end of file
+";
+        let ignoring = join(patch, None, true);
+        let hunks: Vec<_> = ignoring
+            .model
+            .hunks
+            .iter()
+            .map(|h| (h.old.clone(), h.new.clone()))
+            .collect();
+        // Separated delete and add stay separate, whitespace-only hunk drops,
+        // mixed hunk drops only its whitespace line, and missing final newline
+        // still differs despite differing spaces.
         assert_eq!(
-            section.model,
-            DiffModel::compute_with(
-                &ignoring.old[section.old.clone()],
-                &ignoring.new[section.new.clone()],
-                true
-            )
+            hunks,
+            vec![(0..1, 0..0), (1..1, 0..1), (5..6, 5..6), (6..7, 6..7)]
         );
+        assert_eq!(ignoring.model.stats(), (3, 3));
+    }
+
+    #[test]
+    fn ignoring_whitespace_matches_reindented_lines_across_context_lines() {
+        let single = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,5 +1,6 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+ }
++load();
++show();
+ end();
+";
+        let touching = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,3 +1,2 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+@@ -4,2 +3,4 @@
+ }
++load();
++show();
+ end();
+";
+        assert_eq!(join(single, None, false).model.stats(), (3, 2));
+        for patch in [single, touching] {
+            assert_eq!(join(patch, None, true).model.stats(), (2, 1));
+        }
     }
 
     /// `cargo test --release -p nsh-base --lib bench_diff_join -- --ignored
@@ -1326,7 +1412,7 @@ deleted file mode 100644
             for file in files.iter().filter(|file| !file.binary) {
                 sections += 1;
                 let (old, new, _) = file.texts();
-                let within = DiffModel::within(&old, &new, &file.blocks());
+                let within = DiffModel::within(&old, &new, &file.blocks(), false);
                 let full = DiffModel::compute_with(&old, &new, false);
                 full_hunks += full.hunks.len();
                 within_hunks += within.hunks.len();

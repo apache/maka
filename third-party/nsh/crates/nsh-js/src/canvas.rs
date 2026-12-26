@@ -543,7 +543,7 @@ fn to_rec(
         if qjs::JS_TAG_IS_FLOAT64(tag) {
             return Rec::Num(qjs::JS_VALUE_GET_FLOAT64(v));
         }
-        if tag == qjs::JS_TAG_STRING {
+        if qjs::JS_IsString(v) {
             return Rec::Str(rc_str(cx, v));
         }
         if tag == qjs::JS_TAG_BOOL {

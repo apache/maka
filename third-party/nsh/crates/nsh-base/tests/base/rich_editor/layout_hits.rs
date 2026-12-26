@@ -64,8 +64,8 @@ fn Mixed(props: MixedProps) -> impl IntoElement {
             view()
                 .on_press(move || {
                     let img = asked.node_rect(3).map(|b| b.size.width.0.round());
-                    let x3 = asked.coords_at_pos(3).map_or(-1.0, |b| b.origin.x.0);
-                    let x4 = asked.coords_at_pos(4).map_or(-1.0, |b| b.origin.x.0);
+                    let x3 = asked.coords_at_pos(3, 1).map_or(-1.0, |b| b.origin.x.0);
+                    let x4 = asked.coords_at_pos(4, 1).map_or(-1.0, |b| b.origin.x.0);
                     measured.set(format!("Img {:?} gap {}", img, (x4 - x3).round()));
                 })
                 .child(text("Measure")),
@@ -222,7 +222,7 @@ fn PaddedDetails(props: MixedProps) -> impl IntoElement {
         .child(
             view()
                 .on_press(move || {
-                    let at = asked.coords_at_pos(2).map(|b| b.origin);
+                    let at = asked.coords_at_pos(2, 1).map(|b| b.origin);
                     measured.set(format!("At {:?}", at.map(|p| (p.x.0, p.y.0))));
                 })
                 .child(text("Measure")),

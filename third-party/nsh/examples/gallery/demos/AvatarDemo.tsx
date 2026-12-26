@@ -358,7 +358,7 @@ export function AvatarDemo() {
                 justifyContent: "center",
                 borderWidth: 2,
                 borderColor: colors.surface,
-                backgroundColor: colors.accent,
+                backgroundColor: colors.accentFill,
               }}
             >
               <Text style={{ fontSize: 10, fontWeight: "700", color: colors.onAccent }}>PRO</Text>
@@ -375,6 +375,7 @@ export function AvatarDemo() {
             label="Change picture"
             icon="photos"
             size="small"
+            variant="secondary"
             onPress={() => {
               picture.set(((picture() ?? -1) + 1) % pictures.length);
               last.set("Profile picture: changed");
@@ -436,6 +437,7 @@ export function AvatarDemo() {
           label="Load again"
           icon="play"
           size="small"
+          variant="secondary"
           onPress={() => {
             statuses.set({});
             round.set(round() + 1);
@@ -483,6 +485,7 @@ export function AvatarDemo() {
           label="Replay"
           icon="play"
           size="small"
+          variant="secondary"
           onPress={() => {
             start = Date.now();
             loadedAt.set(null);

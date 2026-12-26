@@ -18,7 +18,7 @@ export const tap = pointer ? "Click" : "Tap";
  * a plain view: the popup's trigger slot takes its presses and anchors to
  * it. While what it opens is open (`open`) it shows as selected; `on`, a
  * tool that stays chosen (a toolbar's current one), takes the toolbar's on
- * fill (`finish.on`), clear in both appearances; pressed it sinks. With `onPress` it is a button of its own (a toolbar's), `tip`
+ * fill (`finish.on`), clear in both appearances; pressed it lightens. With `onPress` it is a button of its own (a toolbar's), `tip`
  * its tooltip, `ink` its icon's and label's color. `inline`: a word in a
  * line of text (a mention): no padding of its own, so the text flows on
  * past it, its hover fill reaching 4 points out with a pointer and a hit
@@ -62,7 +62,7 @@ export function Trigger(props: {
       accessibilityState={props.onPress && (props.open ?? props.on) !== undefined ? { selected: !!(props.open || props.on) } : undefined}
       tooltip={props.tip}
       hoverStyle={props.open || props.on || props.disabled ? undefined : variant() === "primary" ? { opacity: 0.94 } : variant() === "ghost" ? hovered() : finish.hover}
-      activeStyle={{ ...(variant() === "primary" ? { opacity: 0.88 } : variant() === "ghost" ? { backgroundColor: alpha(colors.text, 0.09) } : finish.pressed), transform: [{ scale: 0.97 }] }}
+      activeStyle={{ ...(variant() === "primary" ? { opacity: 0.88 } : variant() === "ghost" ? { backgroundColor: alpha(colors.text, 0.09) } : finish.pressed) }}
       focusVisibleStyle={focusRing()}
       hitSlop={props.inline && !pointer && !terminal ? { left: 8, right: 8, top: 2, bottom: 2 } : undefined}
       style={{
