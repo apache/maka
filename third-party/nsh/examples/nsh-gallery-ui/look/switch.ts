@@ -3,6 +3,7 @@
 import type { ViewStyle } from "nsh";
 import { platform } from "nsh";
 import { colors, finish, follow, motion, terminal, TERMINAL_COLUMN, TERMINAL_ROW } from "../theme";
+import { dropEasing } from "./press";
 import { knobTravel, type SwitchGeometry, switchGeometries, switchSlop } from "./switch-geometry";
 
 /** A switch's size on a touch screen; with a pointer both are 28 × 16. */
@@ -13,10 +14,22 @@ export interface SwitchLook {
   /** Mirrors the track right to left, so the knob rests at the start there. */
   readonly trackClass: string;
   readonly trackStyle: ViewStyle;
+  /** The knob held: a drop of water, wider toward the track's middle. */
+  readonly thumbClass: string;
   readonly thumbStyle: ViewStyle;
 }
 
 const pointer = platform.desktop;
+
+/**
+ * A held knob, 1.42 times as wide. The scale also stretches the knob's
+ * travel, so on, the shift takes back (travel + knob) x 0.42 of its size.
+ */
+const heldKnob = {
+  pointer: "origin-left active:scale-x-[1.42] active:scale-y-[1.12] checked:active:-translate-x-[10.08px]",
+  regular: "origin-left active:scale-x-[1.42] active:scale-y-[1.12] checked:active:-translate-x-[15.96px]",
+  small: "origin-left active:scale-x-[1.42] active:scale-y-[1.12] checked:active:-translate-x-[12.6px]",
+};
 
 /** The track and knob of a size, here (a pointer, a touch screen, the terminal). */
 function geometry(size: SwitchSize): SwitchGeometry {
@@ -26,10 +39,9 @@ function geometry(size: SwitchSize): SwitchGeometry {
 
 /**
  * The gallery's switch, as the props of `Switch`'s parts (spread them:
- * `<Switch {...switchLook(() => on())}>`): a track sunk into the surface
- * that turns citrus, and a knob that springs across, both natively. The
- * knob keeps its size on and off; on, it is white with an olive edge
- * (`finish.knobOn`). `on` is the value the app owns: the knob follows it,
+ * `<Switch {...switchLook(() => on())}>`): a flat grey track that
+ * turns the brand's green, and a plain white knob that springs across, both
+ * natively. The knob keeps its size on and off. `on` is the value the app owns: the knob follows it,
  * from a press or from elsewhere. 28 × 16 with a pointer; on a touch screen
  * 42 × 24 (`small`: 34 × 20); the terminal's is one row, as wide as its
  * glyph (`[off]`). The knob is as far from the track's edge on as off
@@ -48,18 +60,21 @@ export function switchLook(on: () => boolean, size: SwitchSize = "regular"): Swi
     // side) and travels right; right to left the whole track is mirrored, so
     // it rests at the start and springs toward the end in either direction.
     trackClass: "rtl:-scale-x-100",
+    // Held, the knob swells toward the track's middle. The scale is its own
+    // property and also stretches the travel (`transform`, inside it): on,
+    // the shift takes that back, so the knob keeps its gap at the end.
+    thumbClass: terminal
+      ? ""
+      : `${dropEasing} ${pointer ? heldKnob.pointer : heldKnob[size]}`,
     get trackStyle(): ViewStyle {
       return {
         width: g.width,
         height: g.height,
         borderRadius: g.height / 2,
         padding: g.inset,
-        backgroundColor: t.interpolate({ inputRange: [0, 1], outputRange: [colors.track, colors.accentFill] }),
+        backgroundColor: t.interpolate({ inputRange: [0, 1], outputRange: [colors.track, colors.light] }),
         borderWidth: g.border,
-        borderColor: on() ? finish.fill.borderColor : finish.track.borderColor,
-        boxShadow: on() ? finish.fill.boxShadow : finish.track.boxShadow,
-        transitionProperty: "border-color, box-shadow",
-        transitionDuration: 150,
+        borderColor: "transparent",
       };
     },
     get thumbStyle(): ViewStyle {
@@ -70,7 +85,6 @@ export function switchLook(on: () => boolean, size: SwitchSize = "regular"): Swi
         width: g.knob,
         height: g.knob,
         borderRadius: g.knob / 2,
-        borderWidth: 1,
         ...(on() ? finish.knobOn : finish.knob),
         transform: [{ translateX: x }],
       };

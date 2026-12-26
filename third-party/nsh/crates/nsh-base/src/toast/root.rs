@@ -1,6 +1,6 @@
 //! `Toast`: the unstyled semantic root of a toast.
 
-use std::{rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use nsh_core::{TouchEvent, TouchPhase, prelude::*};
 
@@ -91,6 +91,11 @@ struct Moves {
     settling: bool,
 }
 
+/// The surface's [`Moves`]: nothing follows them, so they are no signal's
+/// value (a toast's body writes them).
+#[derive(Clone, Default)]
+struct SharedMoves(Rc<RefCell<Moves>>);
+
 /// Reads `label` as a toast shows, once per toast however often the app
 /// rebuilds it (moves it to another parent, as a stack drawn in the
 /// topmost modal is when a modal opens or closes): a toast mounted in the
@@ -101,44 +106,50 @@ fn announce_once(label: Option<SharedString>) {
     let Some(label) = label else {
         return;
     };
-    let moves = global::<Moves>();
-    let id = moves.with_untracked(|m| m.next);
-    moves.update(|m| {
+    let SharedMoves(moves) = global::<SharedMoves>().get_untracked();
+    let id = {
+        let mut m = moves.borrow_mut();
+        let id = m.next;
         m.next += 1;
         m.mounted.push((id, label.clone()));
-    });
-    settle_later(moves);
+        id
+    };
+    settle_later(&moves);
     cleanup(move || {
         // The engine going away takes down every toast: nothing to read.
-        if try_global::<Moves>().is_none() {
+        if try_global::<SharedMoves>().is_none() {
             return;
         }
-        moves.update(|m| match m.mounted.iter().position(|(t, _)| *t == id) {
-            // Taken down in the update that mounted it: never shown, so a
-            // toast mounted with its label in its place is a new one.
-            Some(at) => {
-                m.mounted.remove(at);
+        {
+            let mut m = moves.borrow_mut();
+            match m.mounted.iter().position(|(t, _)| *t == id) {
+                // Taken down in the update that mounted it: never shown, so
+                // a toast mounted with its label in its place is a new one.
+                Some(at) => {
+                    m.mounted.remove(at);
+                }
+                None => m.gone.push(label),
             }
-            None => m.gone.push(label),
-        });
-        settle_later(moves);
+        }
+        settle_later(&moves);
     });
 }
 
 /// Has [`settle`] run once the update's views are made.
-fn settle_later(moves: Signal<Moves>) {
-    if moves.with_untracked(|m| m.settling) {
+fn settle_later(moves: &Rc<RefCell<Moves>>) {
+    if std::mem::replace(&mut moves.borrow_mut().settling, true) {
         return;
     }
-    moves.update(|m| m.settling = true);
-    nsh_core::element::after_render(move || settle(moves));
+    let moves = moves.clone();
+    nsh_core::element::after_render(move || settle(&moves));
 }
 
 /// The update's views are made: each toast it mounted is read, unless it
 /// took down a toast with its label (one each), which the app moved.
-fn settle(moves: Signal<Moves>) {
+fn settle(moves: &RefCell<Moves>) {
     let mut read = Vec::new();
-    moves.update(|m| {
+    {
+        let m = &mut *moves.borrow_mut();
         for (_, label) in m.mounted.drain(..) {
             match m.gone.iter().position(|g| *g == label) {
                 Some(at) => {
@@ -149,7 +160,7 @@ fn settle(moves: Signal<Moves>) {
         }
         m.gone.clear();
         m.settling = false;
-    });
+    }
     for label in read {
         announce_for_accessibility(label.to_string());
     }

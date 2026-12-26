@@ -61,17 +61,35 @@ runs:
         sudo apt-get install -y binutils pkg-config clang libclang-dev llvm-dev libssl-dev libglib2.0-dev libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxi-dev libxtst-dev libxext-dev libxcb1-dev libxrandr-dev libxfixes-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
         echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
 
-    - name: Set up Zig (Linux glibc 2.28 baseline)
+    - name: Install cargo-portable (Linux glibc 2.28 baseline)
       if: runner.os == 'Linux'
-      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-      with:
-        version: latest
-
-    - name: Install cargo-zigbuild
-      if: runner.os == 'Linux'
-      uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
-      with:
-        tool: cargo-zigbuild
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$(uname -m)" in
+          x86_64) triple="x86_64-unknown-linux-gnu" ;;
+          aarch64|arm64) triple="aarch64-unknown-linux-gnu" ;;
+          *) echo "Unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
+        esac
+        effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/messense/cargo-portable/releases/latest)"
+        tag="${effective_url##*/}"
+        if [[ "$tag" != v* ]]; then
+          echo "Failed to resolve latest cargo-portable release tag from $effective_url" >&2
+          exit 1
+        fi
+        archive="cargo-portable-${triple}.tar.xz"
+        base_url="https://github.com/messense/cargo-portable/releases/download/${tag}"
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+        curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+        curl -fsSL "${base_url}/${archive}.sha256" -o "${tmp_dir}/${archive}.sha256"
+        (cd "$tmp_dir" && sha256sum -c "${archive}.sha256")
+        install_dir="${RUNNER_TEMP:-$HOME/.local}/cargo-portable/bin"
+        mkdir -p "$install_dir"
+        tar -xJf "${tmp_dir}/${archive}" --strip-components=1 -C "$install_dir"
+        chmod +x "${install_dir}/cargo-portable"
+        echo "$install_dir" >> "$GITHUB_PATH"
+        "${install_dir}/cargo-portable" --version
 
     - name: Select libclang and wasm32 C toolchain on macOS
       if: runner.os == 'macOS'

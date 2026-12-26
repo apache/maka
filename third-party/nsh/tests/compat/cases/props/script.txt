@@ -285,8 +285,10 @@ prop id:throttled contentOffset y=200
 # Its mouse wheel glides, 40 points a line; the others keep the platform's.
 prop id:throttled smoothWheel true
 prop id:throttled wheelLineHeight 40
+prop id:throttled wheelMomentum true
 prop id:paged smoothWheel false
 prop id:paged wheelLineHeight 0
+prop id:paged wheelMomentum false
 covers [props] pagingEnabled
 covers [props] snapToInterval
 covers [props] snapToOffsets
@@ -302,6 +304,7 @@ covers [props] disableIntervalMomentum
 covers [props] scrollbar
 covers [props] smoothWheel
 covers [props] wheelLineHeight
+covers [props] wheelMomentum
 covers [props] keyboardDismissMode
 covers [props] horizontal
 covers [props] scrollable

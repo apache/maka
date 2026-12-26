@@ -601,6 +601,583 @@ fn rust_listeners_hear_close_presses_of_the_main_window_and_their_own() {
     );
 }
 
+thread_local! {
+    static HEARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static KEPT: RefCell<Vec<crate::element::desktop::WindowRef>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Records every event a window's ref tells of.
+#[component]
+fn HearsWindow() -> impl IntoElement {
+    fn heard(what: String) {
+        HEARD.with(|h| h.borrow_mut().push(what));
+    }
+    let this = current_window();
+    KEPT.with(|k| k.borrow_mut().push(this.clone()));
+    let id: Rc<str> = this.id().into();
+    this.on_close_press({
+        let id = id.clone();
+        move |reason| heard(format!("{id} close {reason:?}"))
+    });
+    this.on_focus_change({
+        let id = id.clone();
+        move |focused| heard(format!("{id} focus {focused}"))
+    });
+    this.on_mode_change({
+        let id = id.clone();
+        move |mode, minimized| heard(format!("{id} mode {mode:?} {minimized}"))
+    });
+    this.on_bounds_change({
+        let id = id.clone();
+        move |b| heard(format!("{id} bounds {}", b.size.width.0))
+    });
+    this.on_display_change(move |display| heard(format!("{id} display {}", display.0)));
+    text("Window")
+}
+
+/// Windows JS opened (nodes 2 and 6), each with a [`HearsWindow`].
+fn js_windows_with_components() -> Core<FakeEngine> {
+    HEARD.with(|h| h.borrow_mut().clear());
+    KEPT.with(|k| k.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<HearsWindow>();
+    c.set_components(registry);
+    let mut ops = Vec::new();
+    for (window, name) in [(2, "left"), (6, "right")] {
+        let mut open = OpenWindow::default();
+        open.options.id = name.into();
+        ops.extend([
+            Op::Create {
+                id: window,
+                tag: Tag::Modal,
+            },
+            Op::Command {
+                id: window,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            },
+            Op::Create {
+                id: window + 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: window + 2,
+                prop: crate::Prop::Component(std::any::type_name::<HearsWindow>().into()),
+            },
+            Op::Insert {
+                parent: window,
+                child: window + 2,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: window,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    assert_eq!(KEPT.with(|k| k.borrow().len()), 2);
+    c
+}
+
+/// Reports `event` of window `id`: whether the core kept it from JS, and
+/// what the components heard.
+fn report(c: &mut Core<FakeEngine>, id: NodeId, event: WindowEvent) -> (bool, Vec<String>) {
+    let taken = c.component_event(
+        id,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(event)),
+    );
+    (taken, HEARD.with(|h| std::mem::take(&mut *h.borrow_mut())))
+}
+
+/// A component JS places in a window hears each event of that window as one
+/// in a Rust [`window`] does, and JS still gets them all.
+#[test]
+fn a_component_js_places_in_a_window_hears_every_event_of_it() {
+    use crate::{
+        desktop::{CloseReason, DisplayId, WindowMode, WindowPlacement, WindowState},
+        geometry::{Bounds, point},
+    };
+    let mut c = js_windows_with_components();
+    let bounds = |width: f32| Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(100.0)));
+    let mut state = WindowState::new(
+        bounds(300.0),
+        WindowPlacement::new(WindowMode::Normal, bounds(300.0)),
+    );
+    let mut heard = |event| {
+        let (taken, heard) = report(&mut c, 2, event);
+        assert!(!taken, "JS gets it too");
+        heard
+    };
+    let changed = |state: &WindowState| WindowEvent::State(Box::new(*state));
+    assert!(heard(changed(&state)).is_empty(), "the first is no change");
+    state.focused = !state.focused;
+    let focus = format!("left focus {}", state.focused);
+    assert_eq!(heard(changed(&state)), [focus]);
+    state.mode = WindowMode::Maximized;
+    assert_eq!(heard(changed(&state)), ["left mode Maximized false"]);
+    state.bounds = bounds(400.0);
+    assert_eq!(heard(changed(&state)), ["left bounds 400"]);
+    state.display = Some(DisplayId(7));
+    assert_eq!(heard(changed(&state)), ["left display 7"]);
+    for reason in [CloseReason::CloseButton, CloseReason::CloseButton] {
+        assert_eq!(
+            heard(WindowEvent::ClosePress { reason }),
+            ["left close CloseButton"]
+        );
+    }
+    // The main window's is not theirs, nor theirs the other window's.
+    let reason = CloseReason::Shortcut;
+    assert!(
+        report(&mut c, ROOT_ID, WindowEvent::ClosePress { reason })
+            .1
+            .is_empty()
+    );
+    assert_eq!(
+        report(&mut c, 6, WindowEvent::ClosePress { reason }).1,
+        ["right close Shortcut"]
+    );
+}
+
+/// A window that closes on a press is closed right after it, before the
+/// next commit: the press was heard. Its ref then hears nothing.
+#[test]
+fn a_close_press_that_closes_a_js_window_is_heard_first() {
+    use crate::desktop::CloseReason;
+    let mut c = js_windows_with_components();
+    let reason = CloseReason::CloseButton;
+    let press = WindowEvent::ClosePress { reason };
+    assert_eq!(
+        report(&mut c, 2, press.clone()).1,
+        ["left close CloseButton"]
+    );
+    let closed = WindowEvent::Closed {
+        cause: WindowCloseCause::ClosePress,
+    };
+    assert_eq!(report(&mut c, 2, closed), (false, Vec::new()));
+    let left = KEPT.with(|k| {
+        let kept = k.borrow();
+        kept.iter().find(|w| w.id() == "left").unwrap().clone()
+    });
+    let (owner, ()) = {
+        let _entered = c.components.runtime.enter();
+        crate::element::create_root(move || {
+            left.on_close_press(|_| panic!("the window closed"));
+        })
+    };
+    for id in [ROOT_ID, 2] {
+        assert!(report(&mut c, id, press.clone()).1.is_empty());
+    }
+    let _entered = c.components.runtime.enter();
+    owner.dispose();
+}
+
+/// JS may remove a window's node before the platform reports it closed, or
+/// without such a report: its ref goes with the node, and a late report
+/// keeps nothing.
+#[test]
+fn the_ref_of_a_js_window_goes_with_its_node() {
+    let mut c = js_windows_with_components();
+    let area = WindowEvent::TitleBar(crate::geometry::Edges {
+        top: px(28.0),
+        ..Default::default()
+    });
+    report(&mut c, 2, area.clone());
+    assert!(c.keeps_js_window(2) && c.keeps_js_window(6));
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    while c.commit().is_some() {}
+    assert!(!c.keeps_js_window(2), "nothing is kept of it");
+    report(&mut c, 2, area);
+    assert!(!c.keeps_js_window(2), "nor of a late report");
+    let reason = crate::desktop::CloseReason::CloseButton;
+    assert_eq!(
+        report(&mut c, 6, WindowEvent::ClosePress { reason }).1,
+        ["right close CloseButton"]
+    );
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct AroundWindowProps {
+    children: crate::element::Prop<crate::element::Children>,
+}
+
+/// Provides a signal of its own to what JS places in it.
+#[component]
+fn AroundWindow(props: AroundWindowProps) -> impl IntoElement {
+    crate::element::provide_context(signal(7));
+    view().child(props.children)
+}
+
+/// Reads the [`AroundWindow`]'s signal as it goes.
+#[component]
+fn ReadsAsItGoes() -> impl IntoElement {
+    let around = crate::element::use_context::<Signal<i32>>().expect("provided");
+    let id = current_window().id().to_owned();
+    crate::element::cleanup(move || {
+        HEARD.with(|h| {
+            h.borrow_mut()
+                .push(format!("{id} goes, {:?}", around.try_get()))
+        });
+    });
+    text("Window")
+}
+
+/// A component in a window JS opened goes before what the component around
+/// the window made, whichever node JS releases first.
+#[test]
+fn what_a_js_window_shows_goes_before_the_component_around_it() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    const INSIDE: NodeId = 6;
+    for order in [
+        [AROUND, WINDOW, INSIDE],
+        [WINDOW, AROUND, INSIDE],
+        [INSIDE, WINDOW, AROUND],
+    ] {
+        HEARD.with(|h| h.borrow_mut().clear());
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        let mut registry = crate::element::Registry::new();
+        registry.register::<AroundWindow>();
+        registry.register::<ReadsAsItGoes>();
+        c.set_components(registry);
+        let mut open = OpenWindow::default();
+        open.options.id = "inner".into();
+        let create = |id, tag| Op::Create { id, tag };
+        let host = |id, name: &str| Op::SetProp {
+            id,
+            prop: crate::Prop::Component(name.into()),
+        };
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        apply(
+            &mut c,
+            vec![
+                create(AROUND, Tag::View),
+                host(AROUND, std::any::type_name::<AroundWindow>()),
+                create(WINDOW, Tag::Modal),
+                Op::Command {
+                    id: WINDOW,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+                create(INSIDE, Tag::View),
+                host(INSIDE, std::any::type_name::<ReadsAsItGoes>()),
+                insert(WINDOW, INSIDE),
+                insert(AROUND, WINDOW),
+                insert(ROOT_ID, AROUND),
+            ],
+        );
+        while c.commit().is_some() {}
+        let mut ops = vec![Op::Remove {
+            parent: ROOT_ID,
+            child: AROUND,
+        }];
+        ops.extend(order.map(|id| Op::Release { id }));
+        apply(&mut c, ops);
+        while c.commit().is_some() {}
+        assert_eq!(
+            HEARD.with(|h| h.borrow().clone()),
+            ["inner goes, Some(7)"],
+            "{order:?}"
+        );
+        assert!(!c.keeps_js_window(WINDOW));
+    }
+}
+
+thread_local! {
+    static PLACES: std::cell::Cell<Option<Signal<i32>>> = const { std::cell::Cell::new(None) };
+    static LOOKS: RefCell<Vec<Signal<i32>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// What [`PlacesAgain`] provides: which placement it is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Placement(i32);
+
+/// Places its children again whenever [`PLACES`] changes.
+#[component]
+fn PlacesAgain(props: AroundWindowProps) -> impl IntoElement {
+    let places = signal(0);
+    PLACES.set(Some(places));
+    let children = props.children;
+    view().child(crate::element::dynamic(move || {
+        crate::element::provide_context(Placement(places.get()));
+        view().child(children)
+    }))
+}
+
+/// Looks its context up when it mounts and again whenever [`LOOKS`] changes.
+#[component]
+fn LooksAgain() -> impl IntoElement {
+    let looks = signal(0);
+    LOOKS.with(|l| l.borrow_mut().push(looks));
+    crate::element::cleanup(|| HEARD.with(|h| h.borrow_mut().push("gone".into())));
+    crate::element::dynamic(move || {
+        let look = looks.get();
+        let placement = crate::element::use_context::<Placement>();
+        let window = current_window().id().to_owned();
+        HEARD.with(|h| {
+            h.borrow_mut()
+                .push(format!("{look}: {placement:?} in {window}"))
+        });
+        text("Looks")
+    })
+}
+
+/// Each time the component around a window JS opened places its children
+/// again, what mounts in the window next reads a context of its own, and
+/// the one of the placement before goes: what mounted under it still finds
+/// all it provided. The last goes with the node.
+#[test]
+fn the_contexts_of_a_js_window_go_with_its_node() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    HEARD.with(|h| h.borrow_mut().clear());
+    LOOKS.with(|l| l.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<PlacesAgain>();
+    registry.register::<LooksAgain>();
+    c.set_components(registry);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let looks = |id| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::SetProp {
+                id,
+                prop: crate::Prop::Component(std::any::type_name::<LooksAgain>().into()),
+            },
+            insert(WINDOW, id),
+        ]
+    };
+    let mut open = OpenWindow::default();
+    open.options.id = "inner".into();
+    let mut ops = vec![
+        Op::Create {
+            id: AROUND,
+            tag: Tag::View,
+        },
+        Op::SetProp {
+            id: AROUND,
+            prop: crate::Prop::Component(std::any::type_name::<PlacesAgain>().into()),
+        },
+        Op::Create {
+            id: WINDOW,
+            tag: Tag::Modal,
+        },
+        Op::Command {
+            id: WINDOW,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        },
+        insert(AROUND, WINDOW),
+        insert(ROOT_ID, AROUND),
+    ];
+    // Two at once share one.
+    ops.extend(looks(6));
+    ops.extend(looks(8));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let heard = || HEARD.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    let first = "0: Some(Placement(0)) in inner";
+    assert_eq!(heard(), [first, first]);
+    let mut contexts = c.js_window_contexts(WINDOW);
+    assert_eq!(contexts.len(), 1);
+    // However often it places them, one is kept.
+    for place in 1..=3 {
+        {
+            let _entered = c.components.runtime.enter();
+            PLACES.get().expect("made").set(place);
+        }
+        while c.commit().is_some() {}
+        apply(&mut c, looks(8 + 2 * place as NodeId).into());
+        while c.commit().is_some() {}
+        assert_eq!(
+            heard(),
+            [format!("0: Some(Placement({place})) in inner")],
+            "only the new one mounts"
+        );
+        let kept = c.js_window_contexts(WINDOW);
+        assert_eq!(kept.len(), 1, "after placement {place}");
+        contexts.extend(kept);
+    }
+    let live = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        contexts.iter().map(|o| o.is_live()).collect::<Vec<_>>()
+    };
+    assert_eq!(live(&c), [false, false, false, true]);
+    // Those mounted under a context that went find what it provided.
+    let look_again = |c: &mut Core<FakeEngine>, look: i32| {
+        {
+            let _entered = c.components.runtime.enter();
+            LOOKS.with(|l| l.borrow().iter().for_each(|looks| looks.set(look)));
+        }
+        while c.commit().is_some() {}
+        let mut heard = heard();
+        heard.sort();
+        assert_eq!(
+            heard,
+            [0, 0, 1, 2, 3].map(|p| format!("{look}: Some(Placement({p})) in inner"))
+        );
+    };
+    look_again(&mut c, 1);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: AROUND,
+                child: WINDOW,
+            },
+            Op::Release { id: WINDOW },
+        ],
+    );
+    while c.commit().is_some() {}
+    assert_eq!(live(&c), [false; 4]);
+    assert!(!c.keeps_js_window(WINDOW));
+    // What JS still holds stays, and finds it too.
+    look_again(&mut c, 2);
+}
+
+/// [`PlacesAgain`], but it provides nothing.
+#[component]
+fn PlacesAgainPlainly(props: AroundWindowProps) -> impl IntoElement {
+    let places = signal(0);
+    PLACES.set(Some(places));
+    let children = props.children;
+    view().child(crate::element::dynamic(move || {
+        places.get();
+        view().child(children)
+    }))
+}
+
+/// A component in a window JS opened goes on with its state when what the
+/// window is placed in, which provides nothing, places it again or is made
+/// again, whatever mounts in the window later; under one that provides
+/// something, it is made again and sees that.
+#[test]
+fn a_component_in_a_js_window_is_made_again_only_for_another_context() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    HEARD.with(|h| h.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<PlacesAgain>();
+    registry.register::<PlacesAgainPlainly>();
+    registry.register::<LooksAgain>();
+    c.set_components(registry);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let host = |id, name: &str| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::SetProp {
+                id,
+                prop: crate::Prop::Component(name.into()),
+            },
+        ]
+    };
+    let looks = |id| {
+        let mut ops = Vec::from(host(id, std::any::type_name::<LooksAgain>()));
+        ops.push(insert(WINDOW, id));
+        ops
+    };
+    let plainly = std::any::type_name::<PlacesAgainPlainly>();
+    let heard = || HEARD.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    let mut open = OpenWindow::default();
+    open.options.id = "inner".into();
+    let mut ops = Vec::from(host(AROUND, plainly));
+    ops.extend([
+        Op::Create {
+            id: WINDOW,
+            tag: Tag::Modal,
+        },
+        Op::Command {
+            id: WINDOW,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        },
+        insert(AROUND, WINDOW),
+        insert(ROOT_ID, AROUND),
+    ]);
+    ops.extend(looks(6));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let nothing = "0: None in inner";
+    assert_eq!(heard(), [nothing]);
+
+    // Placed again by the same one.
+    {
+        let _entered = c.components.runtime.enter();
+        PLACES.get().expect("made").set(1);
+    }
+    while c.commit().is_some() {}
+    apply(&mut c, looks(8));
+    while c.commit().is_some() {}
+    assert_eq!(heard(), [nothing], "only the new one mounts");
+
+    // In another.
+    let moved = |c: &mut Core<FakeEngine>, old, new, name: &str| {
+        let mut ops = Vec::from(host(new, name));
+        ops.extend([
+            insert(new, WINDOW),
+            insert(ROOT_ID, new),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: old,
+            },
+            Op::Release { id: old },
+        ]);
+        apply(c, ops);
+        while c.commit().is_some() {}
+    };
+    moved(&mut c, AROUND, 20, plainly);
+    apply(&mut c, looks(10));
+    while c.commit().is_some() {}
+    assert_eq!(heard(), [nothing], "only the new one mounts");
+
+    // In one that provides something.
+    moved(&mut c, 20, 22, std::any::type_name::<PlacesAgain>());
+    let mut all = heard();
+    all.sort();
+    let provided = "0: Some(Placement(0)) in inner";
+    assert_eq!(all, [provided, provided, provided, "gone", "gone", "gone"]);
+}
+
 /// The root's desktop commands that are not about a window.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
@@ -1021,6 +1598,96 @@ fn the_first_app_window_inherits_the_launch_defaults() {
 }
 
 #[test]
+fn a_window_replacing_the_first_one_inherits_the_launch_defaults_again() {
+    use crate::desktop::{MainWindowOptions, WindowAttributes};
+    let open = |c: &mut Core<FakeEngine>, node: NodeId, window_id: &str| {
+        let mut open = OpenWindow::default();
+        open.options.id = window_id.into();
+        for op in [
+            Op::Create {
+                id: node,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: crate::ROOT_ID,
+                child: node,
+                before: None,
+            },
+            Op::Command {
+                id: node,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+    };
+    let close = |c: &mut Core<FakeEngine>, node: NodeId| {
+        c.apply(Op::Remove {
+            parent: crate::ROOT_ID,
+            child: node,
+        })
+        .unwrap();
+        c.apply(Op::Release { id: node }).unwrap();
+    };
+    // The windows a commit opens, and whether each got the defaults.
+    let opened = |c: &mut Core<FakeEngine>| -> Vec<(String, bool)> {
+        window_commands(&c.commit().unwrap())
+            .into_iter()
+            .filter_map(|(_, command)| match command {
+                DesktopCommand::OpenWindow(open) => {
+                    let size = open.options.default_size == Some(size(px(900.0), px(600.0)));
+                    let title = open.options.attributes.title.as_deref() == Some("Mail");
+                    assert_eq!(size, title, "all of the defaults or none");
+                    Some((open.options.id.clone(), size))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_main_window(&MainWindowOptions {
+        default_size: Some(size(px(900.0), px(600.0))),
+        attributes: WindowAttributes {
+            title: Some("Mail".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    open(&mut c, 10, "main");
+    open(&mut c, 11, "aside");
+    assert_eq!(
+        opened(&mut c),
+        [("main".to_owned(), true), ("aside".to_owned(), false)]
+    );
+    // Replaced within a commit, whether the closing one goes before the new
+    // one opens or after; the other window has none to inherit.
+    close(&mut c, 10);
+    open(&mut c, 20, "main");
+    close(&mut c, 11);
+    open(&mut c, 21, "aside");
+    assert_eq!(
+        opened(&mut c),
+        [("main".to_owned(), true), ("aside".to_owned(), false)]
+    );
+    open(&mut c, 30, "main");
+    close(&mut c, 20);
+    assert_eq!(opened(&mut c), [("main".to_owned(), true)]);
+    // Closed for good: a window opened later under its id opens as it asks,
+    // and so does one replacing that, also under the first one's node id.
+    close(&mut c, 30);
+    assert_eq!(opened(&mut c), []);
+    open(&mut c, 30, "main");
+    assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+    close(&mut c, 30);
+    open(&mut c, 40, "main");
+    assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+}
+
+#[test]
 fn the_screen_saver_launch_level_needs_a_grant_even_on_exempt_windows() {
     use crate::{
         access::{Access, Capabilities},
@@ -1357,10 +2024,10 @@ fn EscapeCount() -> impl IntoElement {
     text(move || format!("escape {}", count.get()))
 }
 
-/// A component JS places in a window of the app's own (TS `<Window>`)
-/// has no `WindowRef` around it in Rust, yet its shortcuts are that
-/// window's, as an `Editor`'s arrows in a `Window` are; the same
-/// component in the main window keeps the main window's.
+/// The shortcuts of a component JS places in a window of the app's own
+/// (TS `<Window>`), with no Rust `window()` around it, are that window's,
+/// as an `Editor`'s arrows in a `Window` are; the same component in the
+/// main window keeps the main window's.
 #[test]
 fn a_component_js_places_in_a_window_binds_its_keys_there() {
     use super::views::texts;
@@ -1450,6 +2117,158 @@ fn a_component_js_places_in_a_window_binds_its_keys_there() {
     let key = |id: u32| EventPayload::Value(crate::PayloadValue::Number(id as f64));
     assert!(c.component_event(ROOT_ID, EventKind::KeyCommand, &key(in_panel)));
     assert_eq!(texts(&c.commit().unwrap()), ["escape 1"]);
+}
+
+/// Binds Escape and typed characters.
+#[component]
+fn BindsKeys() -> impl IntoElement {
+    on_key("escape", |_| {});
+    crate::element::on_key_char(crate::element::KeyOptions::default(), |_| {});
+    text("Panel")
+}
+
+/// The shortcuts of a component JS moves from a window it opened to
+/// another are the other's from then on, whoever closes the window, whether
+/// or not a Rust component is around it. Once it is gone, a change of
+/// something else sends no table.
+#[test]
+fn the_keys_of_a_component_js_moves_out_of_a_window_follow_it() {
+    use crate::{
+        element::Registry,
+        keymap::{KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers},
+    };
+    const MAIN: NodeId = 2;
+    const AROUND: NodeId = 4;
+    const HOME: NodeId = 6;
+    const POPPED: NodeId = 8;
+    const PANEL: NodeId = 10;
+    /// The last table sent, and how many were.
+    fn tables(c: &mut Core<FakeEngine>) -> (Option<Arc<Keymap>>, usize) {
+        let (mut last, mut sent) = (None, 0);
+        // Bounded: a binding whose window went would send one every time.
+        for batch in std::iter::from_fn(|| c.commit()).take(4) {
+            for item in &batch.items {
+                if let MountItem::Keymap(k) = item {
+                    last = Some(k.clone());
+                    sent += 1;
+                }
+            }
+        }
+        (last, sent)
+    }
+    for main_is_window in [false, true] {
+        for around in [false, true] {
+            for by_platform in [false, true] {
+                let case = format!(
+                    "main window of JS {main_is_window}, a component around {around}, \
+                     closed by the platform {by_platform}"
+                );
+                let mut c = core();
+                c.set_environment(crate::element::Environment {
+                    os: crate::platform::Os::MacOs,
+                    ..Default::default()
+                });
+                let mut registry = Registry::new();
+                registry.register::<BindsKeys>();
+                registry.register::<AroundWindow>();
+                c.set_components(registry);
+                let view = |id| Op::Create { id, tag: Tag::View };
+                let host = |id, name: &str| Op::SetProp {
+                    id,
+                    prop: crate::Prop::Component(name.into()),
+                };
+                let insert = |parent, child| Op::Insert {
+                    parent,
+                    child,
+                    before: None,
+                };
+                let opened = |id, name: &str| {
+                    let mut open = OpenWindow::default();
+                    open.options.id = name.into();
+                    [
+                        Op::Create {
+                            id,
+                            tag: Tag::Modal,
+                        },
+                        Op::Command {
+                            id,
+                            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(
+                                Box::new(open),
+                            ))),
+                        },
+                    ]
+                };
+                let mut ops = vec![view(AROUND), view(HOME), view(PANEL)];
+                if around {
+                    ops.push(host(AROUND, std::any::type_name::<AroundWindow>()));
+                }
+                ops.push(host(PANEL, std::any::type_name::<BindsKeys>()));
+                ops.extend(opened(POPPED, "popped"));
+                ops.extend([
+                    insert(POPPED, PANEL),
+                    insert(AROUND, HOME),
+                    insert(AROUND, POPPED),
+                ]);
+                let main = if main_is_window {
+                    ops.extend(opened(MAIN, "main"));
+                    ops.extend([insert(MAIN, AROUND), insert(ROOT_ID, MAIN)]);
+                    MAIN
+                } else {
+                    ops.push(insert(ROOT_ID, AROUND));
+                    ROOT_ID
+                };
+                apply(&mut c, ops);
+                // Where each kind of binding fires: the popped window, the
+                // main one, any other (an app root's binding is app-wide).
+                let fires = |table: &Keymap| {
+                    let escape = Keystroke::parse_with("escape", true).unwrap();
+                    [POPPED, main, 99].map(|window| {
+                        let key = table.find_in(window, escape, false, false);
+                        let typed = table.find_typed(
+                            window,
+                            "a",
+                            Modifiers::default(),
+                            KeyFocus::default(),
+                            false,
+                            true,
+                        );
+                        (key != KeyMatch::None, typed != KeyMatch::None)
+                    })
+                };
+                let (yes, no) = ((true, true), (false, false));
+                let in_main = if main_is_window {
+                    [no, yes, no]
+                } else {
+                    [yes; 3]
+                };
+                let mut table = tables(&mut c).0.expect("a table");
+                assert_eq!(fires(&table), [yes, no, no], "popped out: {case}");
+                if by_platform {
+                    let cause = WindowCloseCause::ClosePress;
+                    report(&mut c, POPPED, WindowEvent::Closed { cause });
+                }
+                apply(&mut c, vec![insert(HOME, PANEL)]);
+                table = tables(&mut c).0.unwrap_or(table);
+                assert_eq!(fires(&table), in_main, "moved back: {case}");
+                apply(
+                    &mut c,
+                    vec![
+                        Op::Remove {
+                            parent: AROUND,
+                            child: POPPED,
+                        },
+                        Op::Release { id: POPPED },
+                    ],
+                );
+                table = tables(&mut c).0.unwrap_or(table);
+                assert_eq!(fires(&table), in_main, "window gone: {case}");
+                for id in [20, 22, 24] {
+                    apply(&mut c, vec![view(id), insert(HOME, id)]);
+                    assert_eq!(tables(&mut c).1, 0, "nothing new to send: {case}");
+                }
+            }
+        }
+    }
 }
 
 /// A popover anchored to a button and a dialog, both in a window's
@@ -1829,6 +2648,44 @@ fn a_dialog_passes_over_a_disabled_auto_focus_field() {
         let ok = text_parent(&batch, "ok").expect("the ok button");
         assert_eq!(focus_commands(&batch), [ok]);
     }
+}
+
+/// The app's `focus()` of a disabled field goes nowhere, so the dialog's
+/// first control takes the focus as if it had not asked.
+#[test]
+fn a_dialog_passes_over_a_disabled_field_the_app_focuses() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_viewport(size(px(800.0), px(600.0)));
+    // A dialog (2) with a disabled field (3) before another (4).
+    for (id, parent, tag) in [
+        (2, ROOT_ID, Tag::Modal),
+        (3, 2, Tag::Input),
+        (4, 2, Tag::Input),
+    ] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.apply(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.apply(Op::SetProp {
+        id: 3,
+        prop: crate::ops::Prop::Native(crate::NativeProp::Disabled(true)),
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 3,
+        command: Command::Focus,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(focus_commands(&batch), [4]);
 }
 
 #[test]

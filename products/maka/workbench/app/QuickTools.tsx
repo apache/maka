@@ -56,10 +56,10 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createSettingsList } from './settingsList';
-import { IconButton, stateLayer } from './ui';
+import { IconButton, quietFocusStyle, stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
 import type { PluginEntryGroup } from './pluginGrouping';
-import { localizedPresentation, searchLabels, tr } from './locale';
+import { displayText, localizedPresentation, searchLabels, tr } from './locale';
 import { contributionTitle } from './plugins/context';
 import {
   CommandSettings,
@@ -99,6 +99,8 @@ import {
   quickToolToggleTargets,
   resolveQuickToolPage,
   sameStringArray,
+  standaloneQuickTools,
+  toolsStandAlone,
   type QuickToolsDeployment,
   type QuickToolsInventory,
 } from './quick-tools-state';
@@ -203,6 +205,8 @@ export type QuickToolPlugin = {
   readonly icon: string | null | undefined;
   readonly enabled: boolean;
   readonly canToggle: boolean;
+  /** Titles of the plugin's other rows, which turn on and off together with this one. */
+  readonly sharesSwitchWith: readonly string[];
 };
 
 export type QuickFallbackPrefs = {
@@ -613,19 +617,16 @@ export function createQuickTools(
     const current = inventory();
     if (deployment) {
       if (!current) return [];
-      return quickToolGroups(current.instances).map((group) => {
+      return quickToolGroups(current.instances).flatMap((group): QuickToolPlugin[] => {
         const uiMember =
           group.members.find((member) => isQuickToolInstance(member)) ?? group.primary;
         const memberTools = activeTools.filter((item) =>
           sameStringArray(item.instance.instance, uiMember.instance),
         );
         const isEnabled = quickToolGroupEnabled(group);
-        return {
-          key: group.id,
+        const shared = {
           group,
           uiMember,
-          tools: memberTools,
-          title: memberTools.length === 1 ? title(memberTools[0]!) : managedPluginName(uiMember),
           icon: uiMember.presentation?.icon,
           enabled: isEnabled,
           canToggle:
@@ -634,18 +635,65 @@ export function createQuickTools(
             !deploymentBusy() &&
             quickToolToggleTargets(group, !isEnabled).length > 0,
         };
+        const standalone = standaloneQuickTools(uiMember).map((item) => ({
+          id: item.id,
+          title: displayText(item.title),
+        }));
+        if (standalone.length > 0)
+          return standalone.map((item) => ({
+            ...shared,
+            key: `${group.id}/${item.id}`,
+            tools: memberTools.filter((member) => member.id === item.id),
+            title: item.title,
+            sharesSwitchWith: standalone
+              .filter((other) => other.id !== item.id)
+              .map((other) => other.title),
+          }));
+        return [
+          {
+            ...shared,
+            key: group.id,
+            tools: memberTools,
+            title: memberTools.length === 1 ? title(memberTools[0]!) : managedPluginName(uiMember),
+            sharesSwitchWith: [],
+          },
+        ];
       });
     }
-    return groupQuickTools(activeTools).map((group) => ({
-      key: group.key,
-      group: null,
-      uiMember: null,
-      tools: group.tools,
-      title: group.tools.length > 1 ? quickPluginName(group.primary) : title(group.primary),
-      icon: group.primary.instance.presentation?.icon,
-      enabled: true,
-      canToggle: false,
-    }));
+    return groupQuickTools(activeTools).flatMap((group): QuickToolPlugin[] => {
+      const shared = {
+        group: null,
+        uiMember: null,
+        icon: group.primary.instance.presentation?.icon,
+        enabled: true,
+        canToggle: false,
+        sharesSwitchWith: [],
+      };
+      const settingsIds = runtime
+        .settings()
+        .filter((item) => sameStringArray(item.instance.instance, group.primary.instance.instance))
+        .map((item) => item.id);
+      if (
+        toolsStandAlone(
+          group.tools.map((tool) => tool.id),
+          settingsIds,
+        )
+      )
+        return group.tools.map((tool) => ({
+          ...shared,
+          key: tool.key,
+          tools: [tool],
+          title: title(tool),
+        }));
+      return [
+        {
+          ...shared,
+          key: group.key,
+          tools: group.tools,
+          title: group.tools.length > 1 ? quickPluginName(group.primary) : title(group.primary),
+        },
+      ];
+    });
   });
 
   const disabledPrefixes = computed(() => disabledQuickToolPrefixes(inventory()?.instances ?? []));
@@ -977,7 +1025,7 @@ function QuickToolGroupList(props: {
         <View ref={subList.root} {...subList.focusProps} focusable>
           <Each of={props.plugin()?.tools ?? []} key={(item: UiContributionRef) => item.key}>
             {(item) => (
-              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key)}>
+              <SettingsAnchor id={item().key} onReveal={() => subList.focus(item().key, true)}>
                 <View
                   ref={(node) =>
                     subList.row(item().key, node, () => {
@@ -985,6 +1033,7 @@ function QuickToolGroupList(props: {
                     })
                   }
                   focusable
+                  focusVisibleStyle={quietFocusStyle()}
                   onFocus={() => subList.onRowFocus(item().key)}
                   style={{
                     backgroundColor:
@@ -1281,14 +1330,20 @@ export function QuickToolsSettings(props: {
         );
       })
       .join(' · ');
-  const pluginSummary = (plugin: QuickToolPlugin) =>
-    !plugin.enabled
+  const pluginSummary = (plugin: QuickToolPlugin) => {
+    const own = !plugin.enabled
       ? ''
       : plugin.tools.length > 1
         ? plugin.tools.map((item) => quick.title(item)).join(' · ')
         : plugin.tools.length === 1
           ? summary(plugin.tools[0]!)
           : '';
+    const shared =
+      plugin.sharesSwitchWith.length > 0
+        ? tr('Shares one switch with {names}', { names: plugin.sharesSwitchWith.join(' · ') })
+        : '';
+    return [own, shared].filter(Boolean).join(' · ');
+  };
   const problemMessage = () => {
     const reason = quick.failure() ?? quick.commands.failure() ?? quick.fallbacks.failure();
     return reason === null
@@ -1363,7 +1418,7 @@ export function QuickToolsSettings(props: {
             <View ref={list.root} {...list.focusProps} focusable>
               <Each of={plugins()} key={(item: QuickToolPlugin) => item.key}>
                 {(item) => (
-                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>
+                  <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key, true)}>
                     <View
                       ref={(node) =>
                         list.row(item().key, node, () => {
@@ -1376,6 +1431,7 @@ export function QuickToolsSettings(props: {
                         })
                       }
                       focusable
+                      focusVisibleStyle={quietFocusStyle()}
                       onFocus={() => list.onRowFocus(item().key)}
                       style={{
                         backgroundColor:
@@ -1387,6 +1443,7 @@ export function QuickToolsSettings(props: {
                         else={
                           <SettingsSwitch
                             label={item().title}
+                            description={pluginSummary(item()) || undefined}
                             leading={pluginMark(item())}
                             checked={item().enabled}
                             disabled={!item().canToggle}

@@ -23,7 +23,6 @@ import {
   buildLogicalSessionGroups,
   buildSessionSubtitle,
   collectLogicalGroupUnreadTargets,
-  collectMultiComputerBotWorkers,
   countBotOpenChoices,
   collectMultiComputerUnreadTargets,
   collectRemoteProjectUnreadTargets,
@@ -352,6 +351,64 @@ test('merging shared repo preserves parent and bubbled child adjacency', () => {
   assert.ok(merged.groups[0].nested.has('c1'));
 });
 
+test('multi-computer Pinned group preserves local pinned parent and nested waiting child across sort modes', () => {
+  const pinnedParent = makeSession('p-local', { pinned: true, updatedAt: 100 });
+  const waitingChild = makeSession('c-wait', {
+    parentSessionId: 'p-local',
+    activity: 'waiting',
+    updatedAt: 300,
+  });
+  const remotePinned = makeSession('p-remote', {
+    pinned: true,
+    updatedAt: 200,
+    workspace: { path: '/home/dev/maka', projectId: null },
+  });
+  const localGroups = [
+    {
+      key: 'pinned',
+      name: 'Pinned',
+      path: null,
+      project: null,
+      customGroup: null,
+      pinned: true,
+      nested: new Set(['c-wait']),
+      sessions: ['p-local', 'c-wait'],
+    },
+  ];
+  const remoteRow = {
+    ref: { rootId: 'root-wsl', sessionId: 'p-remote', kind: 'agent' },
+    session: remotePinned,
+    mirrored: false,
+  };
+
+  for (const sortMode of ['time', 'project', 'group']) {
+    const merged = mergeMultiComputerSidebar({
+      localRootId: 'root-local',
+      roots: [localRoot, wslRoot],
+      localGroups,
+      localSessionsById: new Map([
+        ['p-local', pinnedParent],
+        ['c-wait', waitingChild],
+      ]),
+      localWorkspaceLabel: () => 'maka',
+      remoteRows: [remoteRow],
+      remoteProjectGroups: [],
+      repoIdentity: () => null,
+      computerFilter: null,
+      sortMode,
+      filter: 'all',
+    });
+    const pinnedGroup = merged.groups.find((group) => group.pinned);
+    assert.ok(pinnedGroup, `expected pinned group in ${sortMode} mode`);
+    assert.deepEqual(
+      pinnedGroup.sessions,
+      [remoteRowKey(remoteRow.ref), 'p-local', 'c-wait'],
+      `expected child glued under pinned parent in ${sortMode} mode`,
+    );
+    assert.equal(pinnedGroup.nested.has('c-wait'), true);
+  }
+});
+
 test('Web Groups sort mode preserves active Host custom groups', () => {
   const s1 = makeSession('s1', { updatedAt: 200, groupId: 'g1' });
   const s2 = makeSession('s2', { updatedAt: 100 });
@@ -410,60 +467,6 @@ test('Web Groups sort mode preserves active Host custom groups', () => {
   assert.deepEqual(merged.groups[0].sessions, [remoteRowKey(r1.ref)]);
   assert.equal(merged.groups[1].key, 'ungrouped');
   assert.deepEqual(merged.groups[1].sessions, [remoteRowKey(r2.ref)]);
-});
-
-test('collectMultiComputerBotWorkers aggregates local and remote active workers, prioritizes waiting, and respects computerFilter', () => {
-  const remoteOnline = { ...remoteRoot, connected: true, mirrored: false, state: 'direct' };
-  const localRunning = makeSession('w-local', { activity: 'working', updatedAt: 200 });
-  const localIdle = makeSession('w-local-idle', { activity: 'idle', updatedAt: 500 });
-  const wslWaiting = makeSession('w-wsl', { activity: 'waiting', updatedAt: 100 });
-  const remoteRunning = makeSession('w-rem', { activity: 'working', updatedAt: 300 });
-  const remoteSelectedIdle = makeSession('w-rem-sel', { activity: 'idle', updatedAt: 50 });
-
-  const botStates = new Map([
-    ['root-wsl', { sessionId: 'bot-wsl', unread: false, workers: [wslWaiting] }],
-    [
-      'root-remote',
-      { sessionId: 'bot-rem', unread: true, workers: [remoteRunning, remoteSelectedIdle] },
-    ],
-  ]);
-
-  const all = collectMultiComputerBotWorkers({
-    localRootId: 'root-local',
-    roots: [localRoot, wslRoot, remoteOnline],
-    localWorkers: [localRunning, localIdle],
-    botStates,
-    selectedRef: { rootId: 'root-remote', sessionId: 'w-rem-sel', kind: 'agent' },
-    localSelectedId: null,
-    computerFilter: null,
-  });
-
-  // Waiting first, then running by updatedAt desc; 4 eligible -> 3 visible + 1 overflow.
-  assert.equal(all.overflowCount, 1);
-  assert.deepEqual(
-    all.visible.map((w) => [w.sessionId, w.computerLabel, w.activity]),
-    [
-      ['w-wsl', 'Ubuntu', 'waiting'],
-      ['w-rem', 'Mac Studio', 'working'],
-      ['w-local', null, 'working'],
-    ],
-  );
-
-  // Filtering to Mac Studio hides local and WSL workers, keeping selected idle worker visible.
-  const filtered = collectMultiComputerBotWorkers({
-    localRootId: 'root-local',
-    roots: [localRoot, wslRoot, remoteOnline],
-    localWorkers: [localRunning, localIdle],
-    botStates,
-    selectedRef: { rootId: 'root-remote', sessionId: 'w-rem-sel', kind: 'agent' },
-    localSelectedId: null,
-    computerFilter: 'root-remote',
-  });
-  assert.equal(filtered.overflowCount, 0);
-  assert.deepEqual(
-    filtered.visible.map((w) => w.sessionId),
-    ['w-rem', 'w-rem-sel'],
-  );
 });
 
 test('isAnyBotSelected, hasAnyBotUnread, and resolveMultiComputerTargetRoot cover local and remote Bots', () => {

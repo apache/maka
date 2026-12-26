@@ -43,7 +43,8 @@
 //!
 //! Text is laid out with Pango (layouts cached per canvas). Images are
 //! loaded through [`crate::image::load_bitmap`] when a drawing names them,
-//! kept as Cairo surfaces per canvas and drawn once loaded. Animated value slots
+//! kept as Cairo surfaces over the loaded pixels ([`pixels`]) and drawn
+//! once loaded. Animated value slots
 //! ([`CanvasState::args`]) are read while replaying: an animation only
 //! queues a redraw, without JS.
 
@@ -73,6 +74,7 @@ use crate::{
 };
 
 mod offscreen;
+pub(crate) mod pixels;
 
 /// An image a canvas draws: its pixels, and how many of them make one unit
 /// of the image's own size (what `drawImage`'s source rectangle and its
@@ -89,7 +91,7 @@ impl CanvasBitmap {
     /// `texture` as a canvas draws it, `scale` pixels to each of its units.
     fn new((texture, scale): (gtk::gdk::Texture, f64)) -> Result<CanvasBitmap, String> {
         Ok(CanvasBitmap {
-            surface: image_surface(&texture)?,
+            surface: pixels::surface(&texture)?,
             scale,
         })
     }
@@ -1295,14 +1297,7 @@ fn memory_texture(data: &[u8], stride: usize, [x, y, w, h]: [i32; 4]) -> gdk::Te
         }
         glib::Bytes::from_owned(pixels)
     };
-    // Cairo's ARGB32 is premultiplied, native-endian: BGRA in memory on
-    // little-endian machines.
-    let format = if cfg!(target_endian = "little") {
-        gdk::MemoryFormat::B8g8r8a8Premultiplied
-    } else {
-        gdk::MemoryFormat::A8r8g8b8Premultiplied
-    };
-    gdk::MemoryTexture::new(w as i32, h as i32, format, &bytes, w * 4).upcast()
+    gdk::MemoryTexture::new(w as i32, h as i32, pixels::FORMAT, &bytes, w * 4).upcast()
 }
 
 /// A copy of `surface`'s pixels, in `into` (a surface of the same size)
@@ -1331,21 +1326,6 @@ fn copy(
     drop(cr);
     copy.flush();
     Ok(copy)
-}
-
-/// A loaded texture as a Cairo surface (premultiplied ARGB32, which is
-/// GDK's default download format on little-endian machines).
-fn image_surface(texture: &gtk::gdk::Texture) -> Result<cairo::ImageSurface, String> {
-    let (w, h) = (texture.width(), texture.height());
-    let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)
-        .map_err(|e| format!("image surface {w}x{h}: {e}"))?;
-    let stride = image.stride() as usize;
-    {
-        let mut data = image.data().map_err(|e| e.to_string())?;
-        texture.download(&mut data, stride);
-    }
-    image.mark_dirty();
-    Ok(image)
 }
 
 // --- Text ----------------------------------------------------------------

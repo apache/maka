@@ -89,6 +89,9 @@ export type PdfViewerErrorCode = 'password' | 'invalid' | 'version_mismatch' | '
 
 export type PdfAnchor = { left: number; top: number; right: number; bottom: number };
 
+export type PdfEndpoint = { run: number; offset: number; left: string; top: string };
+export type PdfTextRange = { start: PdfEndpoint; end: PdfEndpoint };
+
 export type PdfSelection = {
   type: 'selection';
   docId: number;
@@ -96,6 +99,7 @@ export type PdfSelection = {
   page: number;
   text: string;
   anchor: PdfAnchor | null;
+  range?: PdfTextRange;
 };
 
 export type PdfSelectionEvent =
@@ -104,11 +108,38 @@ export type PdfSelectionEvent =
   | { type: 'clear'; docId: number; seq: number; cancelPress?: boolean }
   | { type: 'blocked'; docId: number; seq: number; reason: 'page' | 'size' };
 
-export type PdfSelectionCommand = {
-  type: 'pin' | 'release' | 'clear_selection' | 'finish_selection';
-  docId: number;
-  seq: number;
-};
+export type PdfSelectionCommand =
+  | { type: 'pin' | 'release' | 'clear_selection' | 'finish_selection'; docId: number; seq: number }
+  | { type: 'restore'; docId: number; seq: 0; page: number; text: string; range: PdfTextRange };
+
+function parseEndpoint(value: unknown): PdfEndpoint | null {
+  if (!value || typeof value !== 'object') return null;
+  const { run, offset, left, top } = value as PdfEndpoint;
+  if (
+    !isNonNegativeSafeInt(run) ||
+    !isNonNegativeSafeInt(offset) ||
+    typeof left !== 'string' ||
+    left.length > 64 ||
+    typeof top !== 'string' ||
+    top.length > 64
+  )
+    return null;
+  return { run, offset, left, top };
+}
+
+function parseTextRange(value: unknown): PdfTextRange | null {
+  if (!value || typeof value !== 'object') return null;
+  const start = parseEndpoint((value as PdfTextRange).start);
+  const end = parseEndpoint((value as PdfTextRange).end);
+  if (
+    !start ||
+    !end ||
+    start.run > end.run ||
+    (start.run === end.run && start.offset >= end.offset)
+  )
+    return null;
+  return { start, end };
+}
 
 function validAnchor(value: unknown): value is PdfAnchor {
   if (!value || typeof value !== 'object') return false;
@@ -207,7 +238,10 @@ export function parseViewerInboundMessage(raw: string): ViewerInboundMessage | n
           (anchor !== null && !validAnchor(anchor))
         )
           return { type: 'clear', docId, seq };
-        return { type, docId, seq, page, text, anchor };
+        const selection = { type, docId, seq, page, text, anchor } as const;
+        if (msg.range === undefined) return selection;
+        const range = parseTextRange(msg.range);
+        return range ? { ...selection, range } : { type: 'clear', docId, seq };
       }
       if (type === 'blocked') {
         const { reason } = msg;

@@ -377,7 +377,7 @@ export function RoomEmojiPickerPopover(props: {
       placement="top"
       align={props.align ?? 'end'}
       offset={6}
-      margin={10}
+      margin={8}
       {...dropdownMotionProps('top', props.align ?? 'end')}
       popupStyle={{
         ...floatingStyle(),
@@ -423,9 +423,16 @@ export function RoomEmojiPickerPopover(props: {
           paddingLeft: 9,
           paddingRight: 4,
           borderRadius: radius(8),
-          backgroundColor: C.surface,
+          borderWidth: lineWidth(),
+          borderColor: C.line,
+          backgroundColor: C.background,
         }}
-        searchStyle={{ flex: 1, fontSize: fontSizes.secondary, color: C.text }}
+        searchStyle={{
+          flex: 1,
+          fontSize: fontSizes.secondary,
+          color: C.text,
+          placeholderColor: C.muted,
+        }}
         listStyle={{ flex: 1, marginTop: 4 }}
         rowStyle={{ paddingHorizontal: 8 }}
         groupStyle={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}

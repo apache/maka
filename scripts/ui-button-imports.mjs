@@ -26,12 +26,12 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const SCAN_DIRS = [
   'products/maka/workbench/app',
   'products/maka/web-nsh',
-  'products/maka/ios-shell/app',
+  'products/maka/mobile-core/app',
   'plugins',
 ];
 const ALLOWED = new Set([
   'products/maka/workbench/app/ui.tsx',
-  'products/maka/ios-shell/app/ui/Button.tsx',
+  'products/maka/mobile-core/app/ui/Button.tsx',
   // Cross-shell shared components receive theme tokens from either workbench or ios-shell.
   'plugins/shared/MirrorBrowser.tsx',
   'plugins/shared/ServerEnrollmentForm.tsx',
@@ -102,7 +102,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       [
         "Direct `Button` imports from `nsh/base` bypass Maka's default interaction feedback:",
         ...violations.map((file) => `  - ${file}`),
-        'Import `Button` (or `ActionButton`) from `products/maka/workbench/app/ui.tsx` (or `products/maka/ios-shell/app/ui` on iOS).',
+        'Import `Button` (or `ActionButton`) from `products/maka/workbench/app/ui.tsx` (or `products/maka/mobile-core/app/ui` on mobile).',
       ].join('\n'),
     );
     process.exit(1);

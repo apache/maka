@@ -384,7 +384,7 @@ Rust 组件、`#[module]` 函数和 `#[class]` 成员在任务中调用 `fetch`�
 TSX 的 `fetch` 遵循 Fetch 标准，但在对应用（而不是网页）有意义的地方有所不同：
 
 - **没有 CORS。** 应用可以访问其能力允许的任何主机；没有预检请求，也没有不透明响应。
-- **没有禁止的请求头。** 应用可以设置 `Cookie`、`User-Agent`、`Origin` 等。声明了 `"capabilities"` 的应用由 NSH 自己跟随重定向，凭据头（`Authorization`、`Cookie`、`Proxy-Authorization`）只留在设置它们的源；没有声明时，由平台的网络栈按它自己的规则跟随重定向。
+- **没有禁止的请求头。** 应用可以设置 `Cookie`、`User-Agent`、`Origin` 等。NSH 按 Fetch 标准自己跟随重定向，凭据头（`Authorization`、`Cookie`、`Proxy-Authorization`）只留在设置它们的源：同源重定向保留它们，跳转到另一个源时不再发送。在 Web 上，没有声明 `"capabilities"` 的应用由浏览器跟随重定向。
 - **`redirect: "manual"`** 返回 3xx 响应本身（带有 `Location` 头），而不是不透明重定向。`redirect: "error"` 遇到重定向时拒绝。
 - **`data:` 和 `blob:` URL** 在本地应答。`URL.createObjectURL(blob)` 生成一个 `blob:` URL，在撤销之前 `fetch` 都可以读取它。
 - **`asset:/` URL** 指应用随附的文件，从应用自身的文件中读取，无需任何能力授权（[运行时读取文件](./images-and-assets.md#运行时读取文件)）。

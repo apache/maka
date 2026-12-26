@@ -16,10 +16,11 @@ use std::{
 
 use nsh_base::{
     DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
-    DiffLayout, DiffLineRange, DiffSide, DiffView, DiffViewApi, DiffViewEvent, diff_view,
+    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi, DiffViewEvent,
+    diff_view, input,
 };
 use nsh_core::{
-    MountItem, Size,
+    Command, MountItem, ScrollAlignment, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -42,6 +43,12 @@ enum Frame {
     Height,
     /// A row of 300, the view stretched across it.
     Row,
+}
+
+thread_local! {
+    /// Whether `composer-grow` is made taller now: the state of the test's
+    /// own engine thread, which each harness starts as not grown.
+    static GROWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -123,11 +130,59 @@ fn hunks_text(hunks: &[DiffHunk]) -> String {
         .join(" ")
 }
 
+/// An annotation drawn as `Note <name>` for the id `<name>`; `<name>@<height>`
+/// is that many points tall, and `composer@…` holds an input.
+fn note(a: &DiffAnnotation) -> impl IntoElement + use<> {
+    let id = a.id.to_string();
+    let (name, height) = match id.split_once('@') {
+        Some((name, height)) => (name.to_string(), height.parse::<f32>().ok()),
+        None => (id.clone(), None),
+    };
+    let mut el = view().child(text(format!("Note {name}")));
+    if let Some(height) = height {
+        el = el.h(px(height));
+    }
+    if name == "late" {
+        // Its content comes after the card is made, as an app's JS function
+        // renders it after the commit that placed the card.
+        let content = signal(px(0.0));
+        set_timeout(std::time::Duration::from_millis(100), move || {
+            content.set(px(200.0))
+        });
+        el = view()
+            .child(text("Note late"))
+            .h(move || Length::from(content.get()));
+    }
+    if name == "composer-vanish" {
+        // 200 points tall, until the app empties it (`grow-card`): made
+        // again, its wrapper lays out empty and stays so.
+        el = el.h(px(if GROWN.get() { 0.0 } else { 200.0 }));
+    }
+    if name == "composer-grow" {
+        // As tall as it was made at, until the app grows it: made again,
+        // it lays out another height than the one kept for it.
+        el = el.h(px(if GROWN.get() { 320.0 } else { 200.0 }));
+    }
+    if name == "composer" {
+        // The input reports what is typed in it as `Draft <text>`.
+        let draft = signal(String::new());
+        el = el
+            .child(
+                input()
+                    .test_id("composer")
+                    .on_change(move |t: &str| draft.set(t.to_string())),
+            )
+            .child(text(move || format!("Draft {}", draft.get())));
+    }
+    el
+}
+
 /// A diff view of 800 × 400 at the top left (in a view `diff`); the app
 /// keeps the texts it reports (`Old "…"`, `New "…"` while short), counts
 /// its changes and has buttons for the ref's methods.
 #[component]
 fn Harness(props: HarnessProps) -> impl IntoElement {
+    GROWN.set(false);
     let old = signal(props.old.clone());
     let new = signal(props.new.clone());
     let changes = signal(0u32);
@@ -145,6 +200,16 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let moved = signal(String::from("-"));
     let moves = signal(0u32);
     let offset = signal(String::from("-"));
+    // The app's annotations: the composer's goes and comes back (`remove-composer`, `add-composer`).
+    let annotations = signal(props.annotations.clone());
+    let others: Vec<DiffAnnotation> = props
+        .annotations
+        .iter()
+        .filter(|a| !a.id.starts_with("composer"))
+        .cloned()
+        .collect();
+    let every = props.annotations.clone();
+    let every_with_reveal = props.annotations.clone();
     let height = signal(px(400.0));
     let padding = signal(px(0.0));
     let dv = component_ref::<DiffView>();
@@ -178,8 +243,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .on_line_number_press(move |l: &nsh_base::DiffLine| {
             pressed.set(format!("{:?} {}", l.side, l.line))
         })
-        .annotations(props.annotations.clone())
-        .render_annotation(|a: &DiffAnnotation| text(format!("Note {}", a.id)))
+        .annotations(move || annotations.get())
+        .render_annotation(note)
         .on_file_toggle(move |f: &DiffFile| toggled.set(format!("{} {}", f.index, f.collapsed)))
         .on_scroll(move |e: &DiffViewEvent| {
             if let DiffViewEvent::Scroll(offset, content, size) = e {
@@ -348,8 +413,103 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     }),
                 ))
                 .child(button(
+                    "scroll-20000",
+                    Box::new(|a| a.set_scroll_offset(point(px(0.0), px(20_000.0)))),
+                ))
+                .child(button(
+                    "up-20",
+                    Box::new(|a| {
+                        let y = a.scroll_offset().y;
+                        a.set_scroll_offset(point(px(0.0), y - px(20.0)))
+                    }),
+                ))
+                .child(button(
+                    "down-300",
+                    Box::new(|a| {
+                        let y = a.scroll_offset().y;
+                        a.set_scroll_offset(point(px(0.0), y + px(300.0)))
+                    }),
+                ))
+                .child(button(
+                    "up-100",
+                    Box::new(|a| {
+                        let y = a.scroll_offset().y;
+                        a.set_scroll_offset(point(px(0.0), y - px(100.0)))
+                    }),
+                ))
+                .child(button(
+                    "reveal-300",
+                    Box::new(|a| {
+                        a.reveal_line(
+                            DiffSide::New,
+                            300,
+                            Some(
+                                DiffRevealOptions::default()
+                                    .path("f.rs")
+                                    .vertical(ScrollAlignment::Start),
+                            ),
+                        )
+                    }),
+                ))
+                .child(button(
+                    "reveal-300-center",
+                    Box::new(|a| {
+                        a.reveal_line(
+                            DiffSide::New,
+                            300,
+                            Some(
+                                DiffRevealOptions::default()
+                                    .path("f.rs")
+                                    .vertical(ScrollAlignment::Center),
+                            ),
+                        )
+                    }),
+                ))
+                .child(button(
+                    "reveal-300-center-and-add-composer",
+                    Box::new(move |a| {
+                        a.reveal_line(
+                            DiffSide::New,
+                            300,
+                            Some(
+                                DiffRevealOptions::default()
+                                    .path("f.rs")
+                                    .vertical(ScrollAlignment::Center),
+                            ),
+                        );
+                        annotations.set(every_with_reveal.clone());
+                    }),
+                ))
+                .child(button(
+                    "reveal-300-end",
+                    Box::new(|a| {
+                        a.reveal_line(
+                            DiffSide::New,
+                            300,
+                            Some(
+                                DiffRevealOptions::default()
+                                    .path("f.rs")
+                                    .vertical(ScrollAlignment::End),
+                            ),
+                        )
+                    }),
+                ))
+                .child(button("grow-card", Box::new(|_| GROWN.set(true))))
+                .child(button(
+                    "scroll-0",
+                    Box::new(|a| a.set_scroll_offset(point(px(0.0), px(0.0)))),
+                ))
+                .child(button(
                     "scroll-far",
                     Box::new(|a| a.set_scroll_offset(point(px(0.0), px(100_000.0)))),
+                ))
+                .child(button(
+                    "remove-composer",
+                    Box::new(move |_| annotations.set(others.clone())),
+                ))
+                .child(button(
+                    "add-composer",
+                    Box::new(move |_| annotations.set(every.clone())),
                 ))
                 .child(button("shrink", Box::new(move |_| height.set(px(300.0))))),
         )
@@ -372,6 +532,24 @@ fn start_on(props: HarnessProps, os: Os, idiom: Idiom) -> Headless {
     config.environment.idiom = idiom;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Changes 0").unwrap();
+    app
+}
+
+/// The harness of `props` on a manual clock that only the test moves, a
+/// display frame at a time (`Headless::run_for`).
+fn start_by_frames(props: HarnessProps) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(900.0), px(900.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Changes 0").unwrap();
+    app.pause_clock().unwrap();
     app
 }
 
@@ -552,6 +730,53 @@ fn ignoring_whitespace_leaves_a_patch_s_whitespace_only_change_unchanged() {
     see(&mut app, "fn main()     {");
     app.press("id:read").unwrap();
     see(&mut app, "Stats 0 0 0");
+}
+
+#[test]
+fn ignoring_whitespace_keeps_separated_patch_hunks_as_changes() {
+    let patch = "\
+--- a/m
++++ b/m
+@@ -2 +1,0 @@ head
+-move me
+@@ -5,0 +5 @@ anchor c
++move me
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "head");
+    see(&mut app, "anchor c");
+    see(&mut app, "move me");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 1 1 2");
+}
+
+#[test]
+fn ignoring_whitespace_matches_reindented_lines_across_context() {
+    let patch = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,5 +1,6 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+ }
++load();
++show();
+ end();
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "prepare();");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 1 2");
 }
 
 #[test]
@@ -749,6 +974,41 @@ fn annotations_show_under_their_lines_while_they_show() {
     assert!(!app.shows("Note b"));
     app.press("id:expand-all").unwrap();
     see(&mut app, "Note b");
+}
+
+#[test]
+fn only_the_annotations_near_the_view_are_made() {
+    // Forty annotations in a patch of 3000 rows, one every 75 rows, the
+    // first in the first rows and the last in the last.
+    let mut patch =
+        String::from("diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,3000 +1,3000 @@\n");
+    for line in 0..3000 {
+        patch.push_str(&format!(" line {}\n", line + 1));
+    }
+    let annotations = (0..40)
+        .map(|n| annotation(&format!("n{n}"), DiffSide::New, n * 75 + 20))
+        .collect();
+    let mut app = start(HarnessProps {
+        patch: Some(patch),
+        annotations,
+        ..texts("", "")
+    });
+    see(&mut app, "Note n0");
+    let before = count_starting(&app, "Note ");
+    assert!((1..10).contains(&before), "{before} of 40 annotations made");
+    assert!(!app.shows("Note n39"));
+    // Scrolled to the end, those there are made too, and the first stays
+    // made: a card is made the first time its row is among the rows made
+    // and stays while its line shows. Those in between never were.
+    app.press("id:scroll-far").unwrap();
+    see(&mut app, "Note n39");
+    assert!(app.shows("Note n0"));
+    assert!(!app.shows("Note n20"));
+    let notes = count_starting(&app, "Note ");
+    assert!(
+        notes > before && notes < before + 10,
+        "{notes} of 40 annotations made, {before} before the jump"
+    );
 }
 
 #[test]
@@ -2195,6 +2455,1298 @@ fn a_copy_across_a_soft_wrap_keeps_the_whitespace_it_broke_at() {
     see(&mut app, &format!("Copied {:?}", &line[from..]));
 }
 
+/// A patch of 600 lines, every third one changed, one with a tab and wide
+/// characters, one long and one blank; and the code each side and the unified view
+/// show.
+fn sides_patch() -> (String, [String; 3]) {
+    let mut patch = String::from("--- a/long.txt\n+++ b/long.txt\n@@ -1,600 +1,600 @@\n");
+    let (mut old, mut new, mut both) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 1..=600 {
+        let line = match i {
+            2 => String::new(),
+            5 => "\ttabbed 中文 😀 row 5".to_string(),
+            // Longer than a side is wide: it wraps with `softWrap`.
+            7 => format!("row 7 {}end", "a long line ".repeat(20)),
+            _ => format!("row {i}"),
+        };
+        if i % 3 == 0 {
+            patch.push_str(&format!("-{line} old\n+{line} new\n"));
+            old.push(format!("{line} old"));
+            new.push(format!("{line} new"));
+            both.extend([format!("{line} old"), format!("{line} new")]);
+        } else {
+            patch.push_str(&format!(" {line}\n"));
+            // Tabs show, and copy, as spaces.
+            let line = line.replace('\t', "    ");
+            for lines in [&mut old, &mut new, &mut both] {
+                lines.push(line.clone());
+            }
+        }
+    }
+    (patch, [old, new, both].map(|lines| lines.join("\n")))
+}
+
+/// Presses the mouse on `text` and drags it a little to the right.
+fn mouse(app: &mut Headless, text: &str) {
+    let by = point(px(12.0), Points::ZERO);
+    app.drag(text, by, Default::default()).unwrap();
+}
+
+/// The clipboard after the platform's copy.
+fn copy(app: &mut Headless) -> String {
+    app.press_key("mod+c").unwrap();
+    app.screen().clipboard().unwrap_or_default().to_string()
+}
+
+/// `copied` runs from inside line `from` of `code` to inside line `to`,
+/// with every line between whole.
+fn assert_lines(copied: &str, code: &str, from: &str, to: &str) {
+    let lines: Vec<&str> = copied.split('\n').collect();
+    let all: Vec<&str> = code.split('\n').collect();
+    let at = |line: &str| all.iter().position(|l| *l == line).unwrap();
+    let (first, last) = (at(from), at(to));
+    assert_eq!(lines.len(), last - first + 1, "{copied:.200}");
+    assert_eq!(lines[1..lines.len() - 1], all[first + 1..last]);
+    assert!(from.ends_with(lines[0]), "{:?}", lines[0]);
+    assert!(to.starts_with(lines[lines.len() - 1]), "{:?}", lines.last());
+}
+
+/// Only the rows in view are mounted, but Select All and a copy take every
+/// line of the side they are in (#7353: 126 lines of 15,120).
+#[test]
+fn select_all_copies_the_lines_no_row_shows() {
+    let (patch, [old, new, both]) = sides_patch();
+    for soft_wrap in [false, true] {
+        for (layout, press, code) in [
+            (DiffLayout::Split, "text:row 3 old", &old),
+            (DiffLayout::Split, "text:row 3 new", &new),
+            (DiffLayout::Unified, "text:row 3 old", &both),
+        ] {
+            let mut app = start(HarnessProps {
+                patch: Some(patch.clone()),
+                layout,
+                soft_wrap,
+                ..texts("", "")
+            });
+            see(&mut app, "row 3 new");
+            assert_eq!(count(&app, "row 599"), 0, "few rows are mounted");
+            mouse(&mut app, press);
+            app.press_key("mod+a").unwrap();
+            assert_eq!(copy(&mut app), *code, "{layout:?} {press}");
+            // It stays once the rows it was made on are gone.
+            app.wheel("id:diff", point(Points::ZERO, px(4000.0)))
+                .unwrap();
+            assert_eq!(count(&app, "row 4"), 0, "the first rows went");
+            assert_eq!(copy(&mut app), *code, "{layout:?} {press}, scrolled");
+        }
+    }
+}
+
+/// A selection whose start scrolled out of view keeps it: Shift extends it
+/// over the rows that went, and a copy has them.
+#[test]
+fn a_selection_keeps_an_end_that_scrolled_out_of_view() {
+    let (patch, [old, _, both]) = sides_patch();
+    for (layout, code) in [(DiffLayout::Split, &old), (DiffLayout::Unified, &both)] {
+        let mut app = start(HarnessProps {
+            patch: Some(patch.clone()),
+            layout,
+            ..texts("", "")
+        });
+        see(&mut app, "row 3 old");
+        mouse(&mut app, "text:row 3 old");
+        app.wheel("id:diff", point(Points::ZERO, px(3000.0)))
+            .unwrap();
+        assert_eq!(count(&app, "row 3 old"), 0, "its row went");
+        // One in the middle of the view: the first ones mounted are above.
+        let shown: Vec<String> = (1..=200)
+            .map(|i| format!("row {} old", i * 3))
+            .filter(|t| count(&app, t) > 0)
+            .collect();
+        let to = &shown[shown.len() / 2];
+        app.hold_keys("shift", true).unwrap();
+        mouse(&mut app, &format!("text:{to}"));
+        app.hold_keys("shift", false).unwrap();
+        assert_lines(&copy(&mut app), code, "row 3 old", to);
+        // And back at the top, over what is mounted there again.
+        app.wheel("id:diff", point(Points::ZERO, px(-3000.0)))
+            .unwrap();
+        see(&mut app, "row 3 old");
+        assert_lines(&copy(&mut app), code, "row 3 old", to);
+    }
+}
+
+/// Two 3000-line texts: the new side changes every fifth line in one and
+/// every seventh in the other.
+#[derive(Clone, PartialEq, Props)]
+struct SwitchProps {
+    /// The annotations of the first file: one every 75 lines from line 20.
+    threads: usize,
+}
+
+/// A switch that shows the first file, then the second one each press.
+#[component]
+fn SwitchFiles(props: SwitchProps) -> impl IntoElement {
+    let old = numbered(3000).join("\n");
+    let every = |step: usize| -> String {
+        numbered(3000)
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                if i % step == 0 {
+                    format!("{l} changed")
+                } else {
+                    l.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let (first_new, second_new) = (every(5), every(7));
+    let threads = props.threads;
+    let annotations: Vec<DiffAnnotation> = (0..threads)
+        .map(|n| annotation(&format!("n{n}"), DiffSide::New, (n * 75 + 20) as u32))
+        .collect();
+    let second = signal(false);
+    view()
+        .child(
+            view().test_id("diff").w(px(800.0)).h(px(400.0)).child(
+                diff_view()
+                    .layout(DiffLayout::Split)
+                    .annotations(move || {
+                        if second.get() {
+                            Vec::new()
+                        } else {
+                            annotations.clone()
+                        }
+                    })
+                    .render_annotation(|a: &DiffAnnotation| {
+                        // A thread card of six lines, as an app draws a review thread.
+                        (0..6).fold(view().flex_col(), |card, k| {
+                            card.child(text(format!(
+                                "Note {} reply {k}: a comment of a review thread",
+                                a.id
+                            )))
+                        })
+                    })
+                    .old_value(move || SharedString::from(old.clone()))
+                    .new_value(move || {
+                        SharedString::from(if second.get() {
+                            second_new.clone()
+                        } else {
+                            first_new.clone()
+                        })
+                    })
+                    .size_full(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("switch")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || second.update(|s| *s = !*s)),
+        )
+        .child(text("Ready"))
+}
+
+/// The time of a switch to the first file (its annotations drawn) and to
+/// the second: a press on the switch and the engine settled after it.
+/// One sample is one press and one settle; each size runs ten samples to
+/// the first file, after one press to the second file that is not timed.
+#[test]
+#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+fn bench_switch_to_a_file_with_annotations() {
+    for threads in [40usize, 3, 0] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(900.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<SwitchFiles>(move || {
+                SwitchProps { threads }
+            }))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.wait_for("text:Ready").unwrap();
+        app.settle();
+        let mut samples = Vec::new();
+        for _ in 0..10 {
+            app.press("id:switch").unwrap();
+            app.settle();
+            let started = std::time::Instant::now();
+            app.press("id:switch").unwrap();
+            app.settle();
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = samples[samples.len() / 2];
+        println!(
+            "BENCH switch threads={threads} median_ms={median:.2} min_ms={:.2} samples={}",
+            samples[0],
+            samples.len()
+        );
+        // What one more switch to the first file sends: batches, items and
+        // the views it creates.
+        let sent = Arc::new(Mutex::new((0usize, 0usize, 0usize)));
+        let into = sent.clone();
+        app.observe(move |_, batch| {
+            let mut sent = into.lock().unwrap();
+            sent.0 += 1;
+            sent.1 += batch.items.len();
+            sent.2 += batch
+                .items
+                .iter()
+                .filter(|item| matches!(item, MountItem::Create { .. }))
+                .count();
+        });
+        app.press("id:switch").unwrap();
+        app.settle();
+        *sent.lock().unwrap() = (0, 0, 0);
+        app.press("id:switch").unwrap();
+        app.settle();
+        let (batches, items, creates) = *sent.lock().unwrap();
+        println!("BENCH count threads={threads} batches={batches} items={items} creates={creates}");
+    }
+}
+
+/// A 3000-line file with `count` annotations, alternately 40 and 400 points
+/// tall, spread over it from line 20 on.
+fn spread_annotations(count: u32) -> Vec<DiffAnnotation> {
+    (0..count)
+        .map(|n| {
+            let height = if n % 2 == 0 { 40 } else { 400 };
+            annotation(
+                &format!("n{n}@{height}"),
+                DiffSide::New,
+                n * (3000 / count.max(1)) + 20,
+            )
+        })
+        .collect()
+}
+
+/// Presses `down-300` until the view is at the end of its rows: how many
+/// presses that took, and the annotations that showed on the way when
+/// `seen` is given (they cost a look at the screen after each press).
+fn scroll_to_the_end(app: &mut Headless, mut seen: Option<&mut Vec<String>>) -> usize {
+    let mut presses = 0;
+    loop {
+        let (offset, content, viewport) = scrolled_numbers(app);
+        if offset >= content - viewport - 1.0 {
+            return presses;
+        }
+        assert!(presses < 2000, "the view does not reach its end");
+        app.press("id:down-300").unwrap();
+        presses += 1;
+        if let Some(seen) = seen.as_deref_mut() {
+            for text in app.screen().texts() {
+                let note = text.trim();
+                if note.starts_with("Note n") && !seen.iter().any(|s| s == note) {
+                    seen.push(note.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Scrolls through a 3000-line file from its top to its end, 300 points
+/// at a time. A sample is all of the presses with their settles, on a view
+/// started for it (every annotation measures for the first time while it
+/// scrolls); a first sample, not timed, counts the presses and checks that
+/// every annotation showed. Each size runs five samples.
+#[test]
+#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+fn bench_scroll_through_a_file_with_annotations() {
+    for threads in [40u32, 3, 0] {
+        let start_view = || {
+            let mut app = start(long_patch_view(3000, &[], spread_annotations(threads)));
+            if threads > 0 {
+                see(&mut app, "Note n0");
+            }
+            app.settle();
+            app
+        };
+        let mut app = start_view();
+        let mut seen = Vec::new();
+        let presses = scroll_to_the_end(&mut app, Some(&mut seen));
+        assert_eq!(seen.len(), threads as usize, "not every annotation showed");
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let mut app = start_view();
+            let started = std::time::Instant::now();
+            for _ in 0..presses {
+                app.press("id:down-300").unwrap();
+            }
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+            let (offset, content, viewport) = scrolled_numbers(&app);
+            assert!(
+                offset >= content - viewport - 1.0,
+                "the view is not at its end"
+            );
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = samples[samples.len() / 2];
+        println!(
+            "BENCH scroll threads={threads} median_ms={median:.2} min_ms={:.2} samples={} presses={presses}",
+            samples[0],
+            samples.len()
+        );
+    }
+}
+
+/// A patch of `rows` unchanged lines `c0`, `c1`, …, in which the lines of
+/// `changed` read `d<n>` instead: one hunk per changed line.
+fn long_patch(rows: usize, changed: &[usize]) -> String {
+    let mut patch =
+        format!("diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,{rows} +1,{rows} @@\n");
+    for line in 0..rows {
+        if changed.contains(&line) {
+            patch.push_str(&format!("-c{line}\n+d{line}\n"));
+        } else {
+            patch.push_str(&format!(" c{line}\n"));
+        }
+    }
+    patch
+}
+
+/// A unified view of a patch of `rows` lines with `annotations`.
+fn long_patch_view(
+    rows: usize,
+    changed: &[usize],
+    annotations: Vec<DiffAnnotation>,
+) -> HarnessProps {
+    HarnessProps {
+        layout: DiffLayout::Unified,
+        patch: Some(long_patch(rows, changed)),
+        annotations,
+        ..texts("", "")
+    }
+}
+
+/// The top, in the window, of the first text on screen that reads `text`.
+fn y_of(app: &Headless, text: &str) -> Option<f32> {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text.trim() == text))
+        .map(|n| n.bounds.origin.y.0)
+}
+
+/// What the view reported of its scrolling last, as numbers: the offset,
+/// the rows' height and the viewport's.
+fn scrolled_numbers(app: &Headless) -> (f32, f32, f32) {
+    let text = scrolled(app.screen()).expect("the view reported its scrolling");
+    let n: Vec<f32> = text.split(' ').map(|n| n.parse().unwrap()).collect();
+    (n[1], n[3], n[4])
+}
+
+/// Waits a while, for the layout passes that follow a scroll to settle.
+fn settle(app: &mut Headless) {
+    app.wait(std::time::Duration::from_millis(500)).unwrap();
+}
+
+#[test]
+fn an_annotation_that_showed_pushes_the_rows_below_it() {
+    let mut app = start(long_patch_view(
+        3000,
+        &[],
+        vec![annotation("t1@160", DiffSide::New, 5)],
+    ));
+    see(&mut app, "Note t1");
+    settle(&mut app);
+    let (above, below) = (y_of(&app, "c5").unwrap(), y_of(&app, "c6").unwrap());
+    // The row's own height (20) and the annotation's 160.
+    assert!(
+        (below - above - 180.0).abs() < 1.0,
+        "c5 at {above}, c6 at {below}"
+    );
+}
+
+#[test]
+fn a_jump_lands_where_measured_heights_put_it_though_the_annotations_showed_after() {
+    // Hunk 1 is the line `c1600`; a thread 160 points tall is 3 rows above
+    // it and has not shown (nothing measured it) when the jump aims.
+    let mut app = start(long_patch_view(
+        3000,
+        &[100, 1600],
+        vec![
+            annotation("n0@20", DiffSide::New, 5),
+            annotation("t1@160", DiffSide::New, 1597),
+        ],
+    ));
+    see(&mut app, "Note n0");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(0)");
+    app.press("id:next").unwrap();
+    see(&mut app, "Hunk Some(1)");
+    settle(&mut app);
+    let y = y_of(&app, "c1600").expect("the changed line shows");
+    assert!(
+        y.abs() < 1.0,
+        "the change is at the top of the view, it is at {y}"
+    );
+}
+
+#[test]
+fn scrolling_to_the_end_reaches_it_though_the_last_annotations_are_taller_than_the_mean() {
+    let mut app = start(long_patch_view(
+        3000,
+        &[],
+        vec![
+            annotation("n0@20", DiffSide::New, 5),
+            annotation("t1@160", DiffSide::New, 2990),
+        ],
+    ));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-far").unwrap();
+    see(&mut app, "Note t1");
+    settle(&mut app);
+    let (offset, content, viewport) = scrolled_numbers(&app);
+    assert!(
+        (offset + viewport - content).abs() < 1.0,
+        "scrolled {offset} of {content}"
+    );
+    let last = y_of(&app, "c2999").expect("the last line shows");
+    assert!(
+        last < viewport,
+        "the last line is at {last}, below the view"
+    );
+}
+
+/// The first row that shows whole, and where it is.
+fn first_row(app: &Headless) -> (String, f32) {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| {
+            let text = n.text.as_ref()?.text.text.trim().to_string();
+            let y = n.bounds.origin.y.0;
+            (text.starts_with('c') && text[1..].parse::<u32>().is_ok() && y >= 0.0)
+                .then_some((text, y))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("a row shows")
+}
+
+/// An annotation every 75 rows, alternately 40 and 400 points tall: the
+/// mean of those that showed is far from the next one's height.
+fn uneven_annotations() -> Vec<DiffAnnotation> {
+    (0..40)
+        .map(|n| {
+            let height = if n % 2 == 0 { 40 } else { 400 };
+            annotation(&format!("n{n}@{height}"), DiffSide::New, n * 75 + 20)
+        })
+        .collect()
+}
+
+#[test]
+fn rows_in_view_stay_while_the_annotations_above_them_show_one_by_one() {
+    let mut app = start(long_patch_view(3000, &[], uneven_annotations()));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-20000").unwrap();
+    settle(&mut app);
+    let (mut row, mut y) = first_row(&app);
+    // Up through 2 annotations' reach, 100 points at a time: every step
+    // moves the same row 100 points down, whatever shows above it.
+    for step in 0..40 {
+        app.press("id:up-100").unwrap();
+        app.wait(std::time::Duration::from_millis(300)).unwrap();
+        let now = y_of(&app, &row).expect("the row stays in view");
+        assert!(
+            (now - (y + 100.0)).abs() < 1.5,
+            "step {step}: {row} was at {y}, is at {now} after a 100 point scroll"
+        );
+        (row, y) = first_row(&app);
+    }
+}
+
+#[test]
+fn the_row_at_the_top_never_moves_when_an_annotation_above_it_shows_for_the_first_time() {
+    let mut app = start_by_frames(long_patch_view(3000, &[], uneven_annotations()));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-20000").unwrap();
+    let frame = std::time::Duration::from_millis(16);
+    app.run_for(frame * 30).unwrap();
+    let notes = |app: &Headless| -> Vec<String> {
+        app.screen()
+            .texts()
+            .into_iter()
+            .filter(|t| t.trim().starts_with("Note n"))
+            .map(|t| t.trim().to_string())
+            .collect()
+    };
+    let mut seen = notes(&app);
+    let mut first_shows = 0;
+    let (mut row, mut y) = first_row(&app);
+    // One row up at a time, until the rows made reach the annotations above
+    // the view (none of them showed yet but the first ones): the row at the
+    // top goes down by one row on every frame it takes, not by how much the
+    // annotation that shows then is taller or shorter than the mean.
+    for step in 0..250 {
+        app.press("id:up-20").unwrap();
+        for frame_number in 0..6 {
+            app.run_for(frame).unwrap();
+            let now = y_of(&app, &row).expect("the row stays in view");
+            assert!(
+                (now - y).abs() < 1.5 || (now - (y + 20.0)).abs() < 1.5,
+                "step {step}, frame {frame_number}: {row} was at {y}, is at {now}"
+            );
+        }
+        let now = y_of(&app, &row).expect("the row stays in view");
+        assert!(
+            (now - (y + 20.0)).abs() < 1.5,
+            "step {step}: {row} was at {y}, is at {now} after a one row scroll"
+        );
+        for note in notes(&app) {
+            if !seen.contains(&note) {
+                seen.push(note);
+                first_shows += 1;
+            }
+        }
+        (row, y) = first_row(&app);
+    }
+    assert!(first_shows > 0, "no annotation showed for the first time");
+}
+
+#[test]
+fn a_drag_is_not_cut_by_the_rows_following_annotations_that_show_above_the_view() {
+    let mut app = start(long_patch_view(3000, &[], uneven_annotations()));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-20000").unwrap();
+    settle(&mut app);
+    // The scrolls the view asks for from here on. Each one ends the user's
+    // drag or glide (the scroll view stops following the hand), and the
+    // headless drag, which goes on to its target, cannot show that.
+    let asked = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let into = asked.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                command: Command::ScrollTo { y, .. },
+                ..
+            } = item
+                && y.0 > 0.0
+            {
+                into.lock().unwrap().push(y.0);
+            }
+        }
+    });
+    // Up through several annotations that have not shown, the hand on the
+    // scroll bar all along.
+    app.scroll("id:diff", px(-6000.0)).unwrap();
+    // Only what came while the drag lasted: the rows may still follow once
+    // it is over.
+    let asked = asked.lock().unwrap().clone();
+    assert!(
+        asked.is_empty(),
+        "the view scrolled itself to {asked:?} while the user dragged it"
+    );
+}
+
+#[test]
+fn a_card_keeps_what_was_typed_in_it_after_it_scrolls_far_away() {
+    let mut app = start(long_patch_view(
+        3000,
+        &[],
+        vec![annotation("composer@60", DiffSide::New, 5)],
+    ));
+    see(&mut app, "Note composer");
+    app.type_text("id:composer", "draft").unwrap();
+    see(&mut app, "Draft draft");
+    // The keyboard leaves it, and the view goes far from its line and back
+    // (a wheel scroll leaves the focus where it is, a press would not).
+    app.press_key("tab").unwrap();
+    app.scroll("id:diff", px(60_000.0)).unwrap();
+    settle(&mut app);
+    assert!(app.shows("c2999"));
+    app.scroll("id:diff", px(-60_000.0)).unwrap();
+    settle(&mut app);
+    assert!(app.shows("c5"));
+    // It was never taken down: what was typed is in it.
+    assert!(
+        app.shows("Draft draft"),
+        "the card lost what was typed in it when the view scrolled away"
+    );
+}
+
+#[test]
+fn a_card_made_again_takes_the_height_kept_for_it_at_once_and_keeps_it() {
+    let mut app = start_by_frames(long_patch_view(
+        3000,
+        &[],
+        vec![annotation("composer@400", DiffSide::New, 5)],
+    ));
+    let frame = std::time::Duration::from_millis(16);
+    see(&mut app, "Note composer");
+    app.run_for(frame * 30).unwrap();
+    let with_card = y_of(&app, "c6").expect("the row below the card shows");
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 30).unwrap();
+    let without = y_of(&app, "c6").expect("the row shows");
+    assert!(with_card - without > 390.0, "{with_card} against {without}");
+    // The card comes back: its wrapper lays out empty before the app renders
+    // its content. The row below it goes down by the card's height kept, and
+    // never up again meanwhile.
+    app.press("id:add-composer").unwrap();
+    let mut back = false;
+    for _ in 0..30 {
+        app.run_for(frame).unwrap();
+        let y = y_of(&app, "c6").expect("the row shows");
+        if (y - with_card).abs() < 1.5 {
+            back = true;
+        } else {
+            assert!(
+                !back && (y - without).abs() < 1.5,
+                "the row went to {y} (card {with_card}, none {without})"
+            );
+        }
+    }
+    assert!(back, "the card did not come back");
+}
+
+#[test]
+fn a_card_removed_with_the_keyboard_in_it_comes_back_only_near_the_view() {
+    let mut app = start(long_patch_view(
+        3000,
+        &[],
+        vec![
+            annotation("composer@60", DiffSide::New, 5),
+            annotation("n0@20", DiffSide::New, 2990),
+        ],
+    ));
+    see(&mut app, "Note composer");
+    app.type_text("id:composer", "draft").unwrap();
+    // The app takes the card away with the keyboard in it, and the view goes
+    // to the end.
+    app.press("id:remove-composer").unwrap();
+    app.press("id:scroll-far").unwrap();
+    see(&mut app, "Note n0");
+    assert!(!app.shows("Note composer"));
+    // It comes back far from the view: it is made when the view is near its
+    // line again, not before.
+    app.press("id:add-composer").unwrap();
+    settle(&mut app);
+    assert!(
+        !app.shows("Note composer"),
+        "a card that was taken away is made again far from the view"
+    );
+    app.press("id:scroll-0").unwrap();
+    see(&mut app, "Note composer");
+}
+
+#[test]
+fn a_drag_up_through_annotations_that_never_showed_keeps_the_rows_under_the_hand() {
+    let mut app = start(long_patch_view(3000, &[], uneven_annotations()));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-20000").unwrap();
+    settle(&mut app);
+    let notes = |app: &Headless| -> Vec<String> {
+        app.screen()
+            .texts()
+            .into_iter()
+            .filter(|t| t.trim().starts_with("Note n"))
+            .map(|t| t.trim().to_string())
+            .collect()
+    };
+    let mut seen = notes(&app);
+    let mut first_shows = 0;
+    let (mut row, mut y) = first_row(&app);
+    // A scroll to an offset ends the user's drag or glide (the headless drag,
+    // which goes on to its target, cannot show that): the view asks for none.
+    let absolute = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let relative = Arc::new(Mutex::new(0usize));
+    let (into_absolute, into_relative) = (absolute.clone(), relative.clone());
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::Command {
+                    command: Command::ScrollTo { y, .. },
+                    ..
+                } if y.0 > 0.0 => into_absolute.lock().unwrap().push(y.0),
+                MountItem::ScrollBy { .. } => *into_relative.lock().unwrap() += 1,
+                _ => {}
+            }
+        }
+    });
+    // Up through the annotations above, 200 points under the hand at a time:
+    // the row at the top goes down by the hand's distance whatever shows
+    // above it, as the relative scroll the view asks for keeps the drag.
+    for step in 0..30 {
+        app.scroll("id:diff", px(-200.0)).unwrap();
+        app.wait(std::time::Duration::from_millis(100)).unwrap();
+        let now = y_of(&app, &row).expect("the row stays in view");
+        assert!(
+            (now - (y + 200.0)).abs() < 1.5,
+            "step {step}: {row} was at {y}, is at {now} after a 200 point drag"
+        );
+        for note in notes(&app) {
+            if !seen.contains(&note) {
+                seen.push(note);
+                first_shows += 1;
+            }
+        }
+        (row, y) = first_row(&app);
+    }
+    assert!(first_shows > 0, "no annotation showed for the first time");
+    let absolute = absolute.lock().unwrap().clone();
+    assert!(
+        absolute.is_empty(),
+        "the view scrolled itself to {absolute:?} while the user dragged it"
+    );
+    assert!(*relative.lock().unwrap() > 0, "the view kept the rows");
+}
+
+#[test]
+fn an_animated_reveal_lands_on_its_line_through_annotations_that_never_showed() {
+    let mut app = start_by_frames(long_patch_view(3000, &[], uneven_annotations()));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-far").unwrap();
+    let frame = std::time::Duration::from_millis(16);
+    app.run_for(frame * 30).unwrap();
+    // The line is 6000 points from the top, with unevenly tall annotations
+    // that did not show between it and the view: they show as the view
+    // passes them, and the animation lands where the line is by then.
+    // An instant scroll to an offset cuts an animation on its way: the view
+    // keeps its place with relative scrolls, and aims at the line again with
+    // animated ones.
+    let instant = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let into = instant.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                command:
+                    Command::ScrollTo {
+                        y, animated: false, ..
+                    },
+                ..
+            } = item
+            {
+                into.lock().unwrap().push(y.0);
+            }
+        }
+    });
+    app.press("id:reveal-300").unwrap();
+    app.run_for(frame * 600).unwrap();
+    let instant = instant.lock().unwrap().clone();
+    assert!(
+        instant.is_empty(),
+        "the view cut the animation with instant scrolls to {instant:?}"
+    );
+    let y = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        y.abs() < 1.5,
+        "the line is at {y}, not at the top of the view"
+    );
+}
+
+#[test]
+fn resolving_a_card_in_view_does_not_move_the_rows_above_it() {
+    let mut annotations = uneven_annotations();
+    // Two cards in view when the view stops at row 1000: 400 and 40 points.
+    annotations.push(annotation("composer@400", DiffSide::New, 1005));
+    annotations.push(annotation("x@40", DiffSide::New, 1012));
+    let mut app = start(long_patch_view(3000, &[], annotations));
+    see(&mut app, "Note n0");
+    app.press("id:scroll-20000").unwrap();
+    settle(&mut app);
+    see(&mut app, "Note composer");
+    see(&mut app, "Note x");
+    let (row, y) = first_row(&app);
+    // The 400 point card is resolved: the mean of the heights falls, and the
+    // cards that never showed above the view, which take it, move all the
+    // rows above the one at the top. That row does not move.
+    app.press("id:remove-composer").unwrap();
+    settle(&mut app);
+    assert!(!app.shows("Note composer"));
+    let now = y_of(&app, &row).expect("the row stays in view");
+    assert!(
+        (now - y).abs() < 1.5,
+        "{row} was at {y}, is at {now} after a card was resolved"
+    );
+}
+
+/// What the view asked of its scroll view, in the order the platform got it:
+/// a relative scroll, or one to an offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asked {
+    By(f32),
+    To { y: f32, animated: bool },
+}
+
+/// The scroll view the diff view asked to scroll (once it did), and what it
+/// asked from here on.
+type Scrolls = Arc<Mutex<(Option<nsh_core::NodeId>, Vec<Asked>)>>;
+
+fn watch_scrolls(app: &mut Headless) -> Scrolls {
+    let seen: Scrolls = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = into.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Command {
+                    id,
+                    command: Command::ScrollTo { y, animated, .. },
+                } => {
+                    seen.0 = Some(*id);
+                    seen.1.push(Asked::To {
+                        y: y.0,
+                        animated: *animated,
+                    });
+                }
+                MountItem::ScrollBy { id, dy, .. } => {
+                    seen.0 = Some(*id);
+                    seen.1.push(Asked::By(dy.0));
+                }
+                _ => {}
+            }
+        }
+    });
+    seen
+}
+
+/// A view of a long patch with a card, 200 points tall, above line 300 that
+/// the app takes away (`remove-composer`): line 300 is revealed at the middle
+/// of the view, and the view ran `frames` frames after the reveal (a frame is
+/// 16 ms; the aim ends after 500 ms of them with no card changing the rows).
+/// The headless platform scrolls at once, so the reveal is done by then; the
+/// scrolls asked from here on are watched. Without the card the line is
+/// where the view puts it, and its going moves the line unless the view aims.
+fn revealed_line_300_after(frames: u32) -> (Headless, Scrolls) {
+    revealed_line_300_with(vec![], frames)
+}
+
+/// As `revealed_line_300_after`, with `others` kept in the list the card
+/// goes from (a view with no annotations ends its aim at once).
+fn revealed_line_300_with(others: Vec<DiffAnnotation>, frames: u32) -> (Headless, Scrolls) {
+    let mut cards = vec![annotation("composer-a@200", DiffSide::New, 296)];
+    cards.extend(others);
+    let mut app = start_by_frames(long_patch_view(3000, &[], cards));
+    let frame = std::time::Duration::from_millis(16);
+    let asked = watch_scrolls(&mut app);
+    app.press("id:reveal-300-center").unwrap();
+    app.run_for(frame * frames).unwrap();
+    assert!(asked.lock().unwrap().0.is_some(), "the view did not scroll");
+    see(&mut app, "Note composer-a");
+    (app, asked)
+}
+
+fn revealed_line_300() -> (Headless, Scrolls) {
+    revealed_line_300_after(60)
+}
+
+#[test]
+fn a_card_that_changes_the_rows_within_500_ms_aims_the_view_again() {
+    // The control of the tests below: 80 ms after the reveal, the aim is on.
+    let (mut app, asked) = revealed_line_300_after(5);
+    let frame = std::time::Duration::from_millis(16);
+    let aimed = y_of(&app, "c300").expect("the line shows");
+    asked.lock().unwrap().1.clear();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 30).unwrap();
+    let asked = asked.lock().unwrap().1.clone();
+    assert!(
+        asked.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view did not aim at its line again: {asked:?}"
+    );
+    let now = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (now - aimed).abs() < 1.5,
+        "the line was at {aimed} and is at {now}"
+    );
+}
+
+#[test]
+fn each_change_of_the_rows_starts_the_500_ms_again() {
+    // A card far above the view stays when the composer goes.
+    let (mut app, asked) =
+        revealed_line_300_with(vec![annotation("keep@20", DiffSide::New, 10)], 5);
+    let frame = std::time::Duration::from_millis(16);
+    let aimed = y_of(&app, "c300").expect("the line shows");
+    // 400 ms on the line, then a change: the aim is on.
+    app.run_for(frame * 20).unwrap();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 25).unwrap();
+    // 400 ms after that change (about 800 ms after the view reached its
+    // line) the next one still aims: the 500 ms started again.
+    asked.lock().unwrap().1.clear();
+    app.press("id:add-composer").unwrap();
+    app.run_for(frame * 30).unwrap();
+    let again = asked.lock().unwrap().1.clone();
+    assert!(
+        again.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view did not aim at its line again: {again:?}"
+    );
+    let now = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (now - aimed).abs() < 1.5,
+        "the line was at {aimed} and is at {now}"
+    );
+    // 500 ms of quiet end it: the next change moves the rows only, and the
+    // view keeps its rows.
+    app.run_for(frame * 40).unwrap();
+    asked.lock().unwrap().1.clear();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 30).unwrap();
+    let after = asked.lock().unwrap().1.clone();
+    assert!(
+        !after.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view aimed at its line after 500 ms of quiet: {after:?}"
+    );
+    let left = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (aimed - left - 200.0).abs() < 1.5,
+        "the line was at {aimed}, is at {left}, not 200 up with the card gone"
+    );
+}
+
+#[test]
+fn a_card_fully_below_the_line_changing_does_not_start_the_500_ms_again() {
+    // The card under line 308 is filled 100 ms after it was made, 200 points
+    // tall: below line 300, it moves neither the line nor the top of the view.
+    let mut app = start_by_frames(long_patch_view(
+        3000,
+        &[],
+        vec![
+            annotation("composer-a@200", DiffSide::New, 296),
+            annotation("late", DiffSide::New, 308),
+        ],
+    ));
+    let frame = std::time::Duration::from_millis(16);
+    let asked = watch_scrolls(&mut app);
+    app.press("id:reveal-300-center").unwrap();
+    // 544 ms after the reveal: the aim ended 500 ms after the view got on its
+    // line (the late card did not start the time again, which would end it
+    // after 600 ms).
+    app.run_for(frame * 34).unwrap();
+    assert!(app.shows("Note late"), "the late card did not show");
+    asked.lock().unwrap().1.clear();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 30).unwrap();
+    let after = asked.lock().unwrap().1.clone();
+    assert!(
+        !after.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view aimed at its line after 500 ms with only a card below it changing: {after:?}"
+    );
+}
+
+#[test]
+fn the_wheel_ends_the_aim_at_a_line() {
+    // The headless platform ends an animation at once, so the wheel comes
+    // with the aim on (80 ms after the reveal), not during an animation.
+    let (mut app, asked) = revealed_line_300_after(5);
+    let frame = std::time::Duration::from_millis(16);
+    let before = y_of(&app, "c300").expect("the line shows");
+    app.wheel("id:diff", point(px(0.0), px(40.0))).unwrap();
+    app.run_for(frame * 5).unwrap();
+    // The wheel moved the content (not only the aim).
+    let after = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (before - after - 40.0).abs() < 1.5,
+        "the line went from {before} to {after}, not 40 up"
+    );
+    asked.lock().unwrap().1.clear();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 60).unwrap();
+    let asked = asked.lock().unwrap().1.clone();
+    assert!(
+        !asked.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view aimed at its line after the user scrolled: {asked:?}"
+    );
+}
+
+#[test]
+fn a_card_with_a_content_that_comes_after_it_was_made_still_corrects_the_aim() {
+    let reveal = |name: &str| {
+        let mut app = start_by_frames(long_patch_view(
+            3000,
+            &[],
+            vec![annotation(name, DiffSide::New, 296)],
+        ));
+        let frame = std::time::Duration::from_millis(16);
+        app.press("id:reveal-300-center").unwrap();
+        app.run_for(frame * 60).unwrap();
+        let y = y_of(&app, "c300").expect("the line shows");
+        (
+            app.shows(&format!("Note {}", name.split('@').next().unwrap())),
+            y,
+        )
+    };
+    // 100 ms after the card was made its content is 200 points tall: the
+    // line is where it is with a card of that height from the start.
+    let (shown, late) = reveal("late");
+    assert!(shown, "the card did not show");
+    let (_, whole) = reveal("whole@200");
+    assert!(
+        (late - whole).abs() < 1.5,
+        "the line is at {late} with a late content, at {whole} with one made whole"
+    );
+}
+
+/// The height of what sits between line `line` and the next one: the cards under it.
+fn gap_under(app: &Headless, line: usize) -> f32 {
+    let above = y_of(app, &format!("c{line}")).expect("the line shows");
+    let below = y_of(app, &format!("c{}", line + 1)).expect("the next line shows");
+    below - above - 20.0
+}
+
+#[test]
+fn two_cards_made_again_one_of_them_taller_keep_the_line_at_its_place() {
+    // A card of the same height (made again, 100 points) above a card that
+    // comes back taller than it was (200, then 320): both in the same pass.
+    let mut app = start_by_frames(long_patch_view(
+        3000,
+        &[],
+        vec![
+            annotation("composer-a@100", DiffSide::New, 280),
+            annotation("composer-grow@200", DiffSide::New, 296),
+        ],
+    ));
+    let frame = std::time::Duration::from_millis(16);
+    app.press("id:reveal-300-center").unwrap();
+    app.run_for(frame * 60).unwrap();
+    see(&mut app, "Note composer-grow");
+    let aimed = y_of(&app, "c300").expect("the line shows");
+    let before = gap_under(&app, 296);
+    assert!(
+        (before - 200.0).abs() < 1.5,
+        "the card is {before} tall, not 200"
+    );
+    app.press("id:remove-composer").unwrap();
+    app.press("id:grow-card").unwrap();
+    app.run_for(frame * 60).unwrap();
+    assert!(!app.shows("Note composer-grow"));
+    app.press("id:reveal-300-center-and-add-composer").unwrap();
+    app.run_for(frame * 60).unwrap();
+    see(&mut app, "Note composer-grow");
+    let after = gap_under(&app, 296);
+    assert!(
+        (after - 320.0).abs() < 1.5,
+        "the card is {after} tall, not 320"
+    );
+    let now = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (now - aimed).abs() < 1.5,
+        "the line was at {aimed} and is at {now}"
+    );
+}
+
+#[test]
+fn a_card_made_again_taller_does_not_end_the_aim_before_it_laid_out() {
+    // A card above line 300, 200 points tall: line 300 is revealed at the
+    // middle of the view.
+    let mut app = start_by_frames(long_patch_view(
+        3000,
+        &[],
+        vec![annotation("composer-grow@200", DiffSide::New, 296)],
+    ));
+    let frame = std::time::Duration::from_millis(16);
+    app.press("id:reveal-300-center").unwrap();
+    app.run_for(frame * 60).unwrap();
+    see(&mut app, "Note composer-grow");
+    let aimed = y_of(&app, "c300").expect("the line shows");
+    let before = gap_under(&app, 296);
+    assert!(
+        (before - 200.0).abs() < 1.5,
+        "the card is {before} tall, not 200"
+    );
+    // The app takes the card away and makes it taller: the view stays on
+    // its line.
+    app.press("id:remove-composer").unwrap();
+    app.press("id:grow-card").unwrap();
+    app.run_for(frame * 60).unwrap();
+    assert!(!app.shows("Note composer-grow"));
+    // The line is revealed again (the aim starts) as the card comes back
+    // taller than it was: it is made while the view is on its line.
+    app.press("id:reveal-300-center-and-add-composer").unwrap();
+    app.run_for(frame * 60).unwrap();
+    see(&mut app, "Note composer-grow");
+    let after = gap_under(&app, 296);
+    assert!(
+        (after - 320.0).abs() < 1.5,
+        "the card is {after} tall, not 320"
+    );
+    let now = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (now - aimed).abs() < 1.5,
+        "the line was at {aimed} and is at {now}: the aim ended before the card laid out"
+    );
+}
+
+#[test]
+fn a_new_target_releases_the_heights_the_aim_before_it_held() {
+    // A card 200 points tall (kept), gone, and back with its content gone:
+    // the wrapper lays out empty and the aim holds the 200.
+    let mut app = start_by_frames(long_patch_view(
+        3000,
+        &[],
+        vec![annotation("composer-vanish", DiffSide::New, 296)],
+    ));
+    let frame = std::time::Duration::from_millis(16);
+    app.press("id:reveal-300-center").unwrap();
+    app.run_for(frame * 60).unwrap();
+    see(&mut app, "Note composer-vanish");
+    app.press("id:remove-composer").unwrap();
+    app.press("id:grow-card").unwrap();
+    app.run_for(frame * 60).unwrap();
+    app.press("id:reveal-300-center-and-add-composer").unwrap();
+    app.run_for(frame * 5).unwrap();
+    see(&mut app, "Note composer-vanish");
+    let held = gap_under(&app, 296);
+    assert!(
+        (held - 200.0).abs() < 1.5,
+        "the empty card holds {held}, not 200"
+    );
+    // Another target (the same line, at the end of the view): the aim before
+    // it ends, and the card is as tall as it is.
+    app.press("id:reveal-300-end").unwrap();
+    app.run_for(frame * 5).unwrap();
+    let gap = gap_under(&app, 296);
+    assert!(
+        gap.abs() < 1.5,
+        "the empty card still holds {gap} of height"
+    );
+}
+
+#[test]
+fn the_current_change_is_where_the_view_is_after_a_scroll_nobody_told_the_view_of() {
+    let mut app = start_by_frames(long_patch_view(3000, &[100, 200, 300, 400], Vec::new()));
+    let frame = std::time::Duration::from_millis(16);
+    let asked = watch_scrolls(&mut app);
+    app.press("id:next").unwrap();
+    app.run_for(frame * 60).unwrap();
+    see(&mut app, "Hunk Some(0)");
+    let id = asked
+        .lock()
+        .unwrap()
+        .0
+        .expect("the view scrolled to the change");
+    // A key, a bar or a terminal's page key takes the view to the third
+    // change (its row 302, 20 points each); the view is told of the offset
+    // only.
+    app.engine()
+        .control()
+        .scroll(id, point(px(0.0), px(6040.0)), u32::MAX);
+    app.run_for(frame * 5).unwrap();
+    let hunk = |app: &Headless| {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find(|t| t.trim().starts_with("Hunk "))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    app.press("id:current").unwrap();
+    app.run_for(frame).unwrap();
+    let current = hunk(&app);
+    // And a little further: the next change is the one after the view.
+    app.engine()
+        .control()
+        .scroll(id, point(px(0.0), px(6140.0)), u32::MAX);
+    app.run_for(frame * 5).unwrap();
+    app.press("id:next").unwrap();
+    app.run_for(frame).unwrap();
+    let next = hunk(&app);
+    assert_eq!(
+        (current.as_str(), next.as_str()),
+        ("Hunk Some(2) now", "Hunk Some(3)")
+    );
+}
+
+#[test]
+fn the_aim_ends_after_500_ms_with_the_view_on_its_line() {
+    let (mut app, asked) = revealed_line_300();
+    let frame = std::time::Duration::from_millis(16);
+    let aimed = y_of(&app, "c300").expect("the line shows");
+    asked.lock().unwrap().1.clear();
+    // The card above the line goes (the app's own change, long after the
+    // reveal): the rows in view stay, the view is not aimed at its line
+    // again.
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 60).unwrap();
+    let asked = asked.lock().unwrap().1.clone();
+    assert!(
+        !asked.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view aimed at its line after it settled there: {asked:?}"
+    );
+    let left = y_of(&app, "c300").expect("the line shows");
+    assert!(
+        (aimed - left - 200.0).abs() < 1.5,
+        "the line was at {aimed}, is at {left}, not 200 up with the card gone"
+    );
+}
+
+/// A scroll no listener of the view hears of (a key the platform applies, a
+/// terminal's page key, a scroll bar: the view only gets the offset back)
+/// moves the view after its aim ended: the rows moving does not take it back.
+fn after_a_scroll_nobody_told_the_view_of_the_rows_moving_does_not_scroll_it_back(key: bool) {
+    let (mut app, asked) = revealed_line_300();
+    let frame = std::time::Duration::from_millis(16);
+    let id = asked.lock().unwrap().0.unwrap();
+    // (Far from the line, as keys that page do in a long diff.)
+    app.engine()
+        .control()
+        .scroll(id, point(px(0.0), px(2000.0)), u32::MAX);
+    if key {
+        app.engine()
+            .control()
+            .key_scrolled(id, nsh_core::scroll::KeyMove::Points(px(40.0)));
+    }
+    app.run_for(frame * 5).unwrap();
+    asked.lock().unwrap().1.clear();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 60).unwrap();
+    let asked = asked.lock().unwrap().1.clone();
+    assert!(
+        !asked.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view aimed at its line after it was scrolled (key: {key}): {asked:?}"
+    );
+}
+
+#[test]
+fn a_key_that_leaves_the_target_within_500_ms_ends_the_navigation() {
+    // A card under line 300, 100 points tall: the row a page key (350
+    // points) takes to the top of the view is below it, so the card going
+    // moves that row and not the line.
+    let mut app = start_by_frames(long_patch_view(
+        3000,
+        &[],
+        vec![annotation("composer-a@100", DiffSide::New, 300)],
+    ));
+    let frame = std::time::Duration::from_millis(16);
+    let asked = watch_scrolls(&mut app);
+    app.press("id:reveal-300-center").unwrap();
+    app.run_for(frame * 5).unwrap();
+    let id = asked.lock().unwrap().0.expect("the view did not scroll");
+    let (y, ..) = scrolled_numbers(&app);
+    // A page key: 87.5 % of the 400 points of the view, reported as the
+    // offset, with the aim 400 ms from its end.
+    app.engine()
+        .control()
+        .scroll(id, point(px(0.0), px(y + 350.0)), u32::MAX);
+    app.engine()
+        .control()
+        .key_scrolled(id, nsh_core::scroll::KeyMove::Points(px(350.0)));
+    app.run_for(frame * 3).unwrap();
+    asked.lock().unwrap().1.clear();
+    app.press("id:remove-composer").unwrap();
+    app.run_for(frame * 30).unwrap();
+    let asked = asked.lock().unwrap().1.clone();
+    assert!(
+        !asked.iter().any(|a| matches!(a, Asked::To { .. })),
+        "the view aimed at its line after a key took it from there: {asked:?}"
+    );
+}
+
+#[test]
+fn a_key_the_platform_scrolls_the_view_with_does_not_bring_the_aim_back() {
+    after_a_scroll_nobody_told_the_view_of_the_rows_moving_does_not_scroll_it_back(true);
+}
+
+#[test]
+fn an_offset_reported_to_the_core_does_not_bring_the_aim_back() {
+    after_a_scroll_nobody_told_the_view_of_the_rows_moving_does_not_scroll_it_back(false);
+}
 // ---- D0: what opening and switching a patch costs, headless ----
 
 /// Line `k` of hunk `hunk` of [`bench_patch`].

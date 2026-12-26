@@ -74,12 +74,15 @@ function labelForRef(model: TerminalsModel, ref: string): { label: string; toolt
 
 export function PersonalTerminals(props: {
   model: TerminalsModel;
-  cwd?: string;
+  cwd?: string | (() => string | undefined);
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const model = props.model;
+  const resolvedCwd = () => (typeof props.cwd === 'function' ? props.cwd() : props.cwd);
   const tabs = model.shellTabs;
   const currentTab = model.activeTab;
   const hasTabs = () => tabs().length > 0;
@@ -101,8 +104,8 @@ export function PersonalTerminals(props: {
               else={
                 <View style={{ gap: 8, paddingVertical: 20, alignItems: 'center' }}>
                   <Icon name="terminal" size={20} color={C.muted} />
-                  <If when={props.cwd}>
-                    <Directory path={props.cwd!} />
+                  <If when={resolvedCwd()}>
+                    <Directory path={resolvedCwd()!} />
                   </If>
                   <StartTerminal model={model} iconOnly={false} />
                 </View>
@@ -335,6 +338,8 @@ export function PersonalTerminals(props: {
                 model={model}
                 tab={tab}
                 active={tabVisible}
+                humanOnly={props.humanOnly}
+                canAskAgent={props.canAskAgent}
                 openFile={props.openFile}
                 askAgent={props.askAgent}
               />
@@ -376,7 +381,9 @@ function ShellTabBody(props: {
   model: TerminalsModel;
   tab: () => ShellTab;
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const multi = () => paneCount(props.tab().root) > 1;
@@ -392,6 +399,8 @@ function ShellTabBody(props: {
           multiPane={multi}
           zoomed={() => false}
           active={props.active}
+          humanOnly={props.humanOnly}
+          canAskAgent={props.canAskAgent}
           openFile={props.openFile}
           askAgent={props.askAgent}
         />
@@ -404,6 +413,8 @@ function ShellTabBody(props: {
         multiPane={multi}
         zoomed={() => true}
         active={props.active}
+        humanOnly={props.humanOnly}
+        canAskAgent={props.canAskAgent}
         openFile={props.openFile}
         askAgent={props.askAgent}
       />
@@ -419,7 +430,9 @@ function SplitNodeView(props: {
   multiPane: () => boolean;
   zoomed: () => boolean;
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const containerSize = signal({ w: 0, h: 0 });
@@ -444,6 +457,8 @@ function SplitNodeView(props: {
           multiPane={props.multiPane}
           zoomed={props.zoomed}
           active={props.active}
+          humanOnly={props.humanOnly}
+          canAskAgent={props.canAskAgent}
           openFile={props.openFile}
           askAgent={props.askAgent}
         />
@@ -500,6 +515,8 @@ function SplitNodeView(props: {
                 multiPane={props.multiPane}
                 zoomed={props.zoomed}
                 active={props.active}
+                humanOnly={props.humanOnly}
+                canAskAgent={props.canAskAgent}
                 openFile={props.openFile}
                 askAgent={props.askAgent}
               />
@@ -549,6 +566,8 @@ function SplitNodeView(props: {
                 multiPane={props.multiPane}
                 zoomed={props.zoomed}
                 active={props.active}
+                humanOnly={props.humanOnly}
+                canAskAgent={props.canAskAgent}
                 openFile={props.openFile}
                 askAgent={props.askAgent}
               />
@@ -567,7 +586,9 @@ function PaneLeafView(props: {
   multiPane: () => boolean;
   zoomed: () => boolean;
   active: () => boolean;
-  openFile(target: string, cwd: string, line?: number, column?: number): void;
+  humanOnly?: () => boolean;
+  canAskAgent?: () => boolean;
+  openFile?(target: string, cwd: string, line?: number, column?: number): void;
   askAgent?(quote: QuoteRef): void;
 }) {
   const paneModel = computed(() => props.model.modelForRef(props.refId));
@@ -592,6 +613,8 @@ function PaneLeafView(props: {
     isZoomed: props.zoomed,
     moveFocus: (dir) => props.model.moveFocus(dir),
     onFocusPane: () => props.model.focusPane(props.refId, false),
+    humanOnly: props.humanOnly,
+    canAskAgent: props.canAskAgent,
     openFile: props.openFile,
     askAgent: props.askAgent,
   };

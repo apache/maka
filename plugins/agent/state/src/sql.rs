@@ -3760,6 +3760,41 @@ mod external_steering_index {
         };
         assert_eq!(hidden_runs(4102), ["room"]);
         assert!(hidden_runs(4103).is_empty());
+
+        db.execute_batch(
+            r#"
+            UPDATE agent_recall_messages SET origin_json='{"kind":"room_space"}'
+              WHERE sequence IN (4097,4100);
+            UPDATE agent_recall_messages SET role='"failure"' WHERE sequence=4098;
+        "#,
+        )
+        .unwrap();
+        assert_eq!(positions(4098, None).0, [1]);
+        assert_eq!(positions(4100, None).0, [4099, 1]);
+        assert_eq!(positions(4101, None).0, [4101, 4100, 4099, 1]);
+        assert_eq!(positions(4098, Some(r#"["only"]"#)).0, [4098, 4097, 1]);
+        assert_eq!(hidden_runs(4102), ["room"]);
+        assert!(hidden_runs(4103).is_empty());
+
+        db.execute_batch(
+            r#"
+            UPDATE agent_recall_messages SET role='"user"',origin_json='{"kind":"room"}'
+              WHERE sequence=4098;
+            UPDATE agent_recall_messages SET role='"user"',origin_json='{"kind":"room_space"}'
+              WHERE sequence=2;
+        "#,
+        )
+        .unwrap();
+        assert_eq!(positions(4098, None).0, [1]);
+        assert_eq!(positions(4098, Some(r#"["only"]"#)).0, [4098, 4097, 1]);
+        let (messages, last_human, first_step): (i64, i64, i64) = db
+            .query_row(
+                crate::session_history::source_tree::COMPLETED_WORK_AGGREGATE_SQL,
+                params![1, "only", 4098, "only", "attempt"],
+                |row| Ok((row.get(1)?, row.get(6)?, row.get(7)?)),
+            )
+            .unwrap();
+        assert_eq!((messages, last_human, first_step), (2, 0, 4097));
     }
 
     #[test]

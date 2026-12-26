@@ -335,6 +335,15 @@ impl MediaSink for Capture {
                     self.file.seek(SeekFrom::Current(0)).await.map_err(sink)?;
                     result
                 }
+                MediaBody::ContentAddressed(file) => {
+                    self.file.flush().await.map_err(sink)?;
+                    let mut backing = self.file.try_clone().await.map_err(sink)?.into_std().await;
+                    let result = file
+                        .copy(move |reader| copy_file(&mut backing, reader))
+                        .await?;
+                    self.file.seek(SeekFrom::Current(0)).await.map_err(sink)?;
+                    result
+                }
             };
             let id = media_id(self.operation, self.media);
             self.media = self
@@ -376,6 +385,30 @@ fn copy_file(
     let start = backing.stream_position().map_err(sink)?;
     backing.write_all(&[0]).map_err(sink)?;
     backing.write_all(&[0u8; 40]).map_err(sink)?;
+    let (digest, bytes) = stream_file(reader, backing)?;
+    let end = backing.stream_position().map_err(sink)?;
+    backing.seek(SeekFrom::Start(start + 1)).map_err(sink)?;
+    backing.write_all(&digest).map_err(sink)?;
+    backing.write_all(&bytes.to_be_bytes()).map_err(sink)?;
+    backing.seek(SeekFrom::Start(end)).map_err(sink)?;
+    Ok(ContentRef {
+        digest: format!("sha256:{}", hex::encode(digest)),
+        bytes,
+    })
+}
+
+pub(super) fn verify_file(reader: &mut PinnedReader<'_>) -> Result<ContentRef, Error> {
+    let (digest, bytes) = stream_file(reader, &mut std::io::sink())?;
+    Ok(ContentRef {
+        digest: format!("sha256:{}", hex::encode(digest)),
+        bytes,
+    })
+}
+
+fn stream_file(
+    reader: &mut PinnedReader<'_>,
+    backing: &mut impl Write,
+) -> Result<([u8; 32], u64), Error> {
     let mut hash = Sha256::new();
     let mut offset = 0u64;
     loop {
@@ -395,16 +428,7 @@ fn copy_file(
             None => break,
         }
     }
-    let end = backing.stream_position().map_err(sink)?;
-    let digest = hash.finalize();
-    backing.seek(SeekFrom::Start(start + 1)).map_err(sink)?;
-    backing.write_all(&digest).map_err(sink)?;
-    backing.write_all(&offset.to_be_bytes()).map_err(sink)?;
-    backing.seek(SeekFrom::Start(end)).map_err(sink)?;
-    Ok(ContentRef {
-        digest: format!("sha256:{}", hex::encode(digest)),
-        bytes: offset,
-    })
+    Ok((hash.finalize().into(), offset))
 }
 fn media_id(operation: Uuid, ordinal: u64) -> String {
     let mut hash = Sha256::new();

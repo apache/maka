@@ -535,3 +535,18 @@ impl EditorEdit {
         }
     }
 }
+
+/// A change of an editor's text (`onChange`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct EditorChange {
+    /// The whole new text.
+    pub value: SharedString,
+    /// The edits that turn the text before into `value`, the last in the
+    /// text first: applied one after another, each range is still where it
+    /// was. The text before is the last one reported, or the `value` the
+    /// app set since. Every caret and every match replaced has an edit of
+    /// its own (those that touch are one), undo and redo are edits too, and
+    /// an input method's text is one once it is committed.
+    pub edits: Vec<EditorEdit>,
+}

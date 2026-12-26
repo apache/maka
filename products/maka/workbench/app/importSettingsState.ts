@@ -46,6 +46,7 @@ import type {
 import type { Host } from './host';
 import {
   buildImportLocation,
+  describeImportPreviewFailure,
   groupImportEntries,
   IMPORT_DEFAULT_PROBES,
   IMPORT_TOOLS,
@@ -143,6 +144,7 @@ export function createImportSettings(
   const loadingPreview = signal(false);
   const loadingMorePreview = signal(false);
   const previewError = signal('');
+  const previewErrorDetail = signal('');
   const previewMoreError = signal('');
   const expandedPreviewIndices = signal<ReadonlySet<number>>(new Set());
 
@@ -164,6 +166,10 @@ export function createImportSettings(
   const importing = signal(false);
   const openingSession = signal(false);
   const actionBusy = () => importing() || openingSession();
+  const canImportCopy = () =>
+    !actionBusy() &&
+    !loadingPreview() &&
+    Boolean(preview() && !preview()?.attachmentsUnavailable && targetWorkspacePath());
   const changedNotice = signal(false);
   const actionError = signal('');
 
@@ -213,6 +219,7 @@ export function createImportSettings(
     loadingPreview.set(false);
     loadingMorePreview.set(false);
     previewError.set('');
+    previewErrorDetail.set('');
     previewMoreError.set('');
     changedNotice.set(false);
   };
@@ -393,6 +400,7 @@ export function createImportSettings(
       loadingPreview.set(true);
       loadingMorePreview.set(false);
       previewError.set('');
+      previewErrorDetail.set('');
       previewMoreError.set('');
       actionError.set('');
       if (!options?.keepTitle) {
@@ -405,7 +413,7 @@ export function createImportSettings(
       }
     });
 
-    const failPreview = (message: string) => {
+    const failPreview = (message: string, detail = '') => {
       batch(() => {
         changedNotice.set(false);
         if (options?.clearOnError) {
@@ -413,6 +421,7 @@ export function createImportSettings(
           previewItems.set([]);
         }
         previewError.set(message);
+        previewErrorDetail.set(detail);
         loadingPreview.set(false);
       });
     };
@@ -466,7 +475,8 @@ export function createImportSettings(
         failPreview(tr('A source folder changed on disk. Re-select it in Sources…'));
         return;
       }
-      failPreview(tr('Could not load conversation preview.'));
+      const failure = describeImportPreviewFailure(page);
+      failPreview(tr(failure.key), failure.detail);
     } catch (reason) {
       if (!alive || myLoadGen !== loadGeneration || myPreviewGen !== previewGeneration) return;
       failPreview(renderText(errorText(reason, 'Could not load conversation preview.')));
@@ -494,7 +504,7 @@ export function createImportSettings(
       if (!alive || myLoadGen !== loadGeneration || myPreviewGen !== previewGeneration) return;
       if (page.kind === 'preview') {
         batch(() => {
-          preview.set(page.preview);
+          preview.set({ ...currentPreview, next: page.preview.next, items: page.preview.items });
           previewItems.set([...previewItems(), ...page.preview.items]);
           loadingMorePreview.set(false);
         });
@@ -598,6 +608,11 @@ export function createImportSettings(
             },
           });
           if (page.kind === 'catalog') {
+            if (reset && !archived && page.archiveStatusUnknown && !firstError) {
+              firstError = tr(
+                'DeepSeek Harness archive status is unknown. Select the .dsh folder with a valid workspace.json or enable Include archived to browse all conversations.',
+              );
+            }
             nextCursors.set(source.id, page.next);
             for (const entry of page.entries) {
               fetched.push({
@@ -977,7 +992,7 @@ export function createImportSettings(
     const currentPreview = preview();
     const item = selectedItem();
     const workspacePath = targetWorkspacePath();
-    if (!currentPreview || !item || !workspacePath || actionBusy()) return;
+    if (!currentPreview || !item || !workspacePath || !canImportCopy()) return;
 
     const myLoadGen = loadGeneration;
     const title =
@@ -1315,6 +1330,7 @@ export function createImportSettings(
     loadingPreview,
     loadingMorePreview,
     previewError,
+    previewErrorDetail,
     previewMoreError,
     expandedPreviewIndices,
     titleDraft,
@@ -1324,6 +1340,7 @@ export function createImportSettings(
     importing,
     openingSession,
     actionBusy,
+    canImportCopy,
     changedNotice,
     actionError,
     pickerOverlay,

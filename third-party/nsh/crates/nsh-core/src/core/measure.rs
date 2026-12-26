@@ -239,28 +239,40 @@ impl std::ops::DerefMut for Nodes {
     }
 }
 
+/// What a press passed on into an element takes
+/// ([`crate::element::ElementRef::press_at`]), with the point in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PressTarget {
+    /// A view that hears presses: it gets `onPress`.
+    Press(NodeId, Point<Points>),
+    /// An input: it takes the focus and the caret, as a pointer's press
+    /// on it would (#6965).
+    Input(NodeId, Point<Points>),
+}
+
+#[cfg(test)]
+impl PressTarget {
+    /// The view that takes the press.
+    pub(super) fn node(self) -> NodeId {
+        match self {
+            Self::Press(node, _) | Self::Input(node, _) => node,
+        }
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     /// The view a pointer pressing at `page` (in the root view `id` is in)
     /// would press inside `id`, with the last layout: the innermost,
-    /// topmost one there that hears presses, and the point in it. `id`'s
-    /// own `pointerEvents` do not count: the component asking lies a hit
-    /// layer of its own over it.
-    pub(super) fn press_target(
-        &self,
-        id: NodeId,
-        page: Point<Points>,
-    ) -> Option<(NodeId, Point<Points>)> {
+    /// topmost one there that hears presses or is an input, and the point
+    /// in it. `id`'s own `pointerEvents` do not count: the component asking
+    /// lies a hit layer of its own over it.
+    pub(super) fn press_target(&self, id: NodeId, page: Point<Points>) -> Option<PressTarget> {
         let origin = self.measure(id)?.page;
         let key = self.key(id).ok()?;
         self.press_target_in(key, point(page.x - origin.x, page.y - origin.y), true)
     }
 
-    fn press_target_in(
-        &self,
-        key: Key,
-        p: Point<Points>,
-        top: bool,
-    ) -> Option<(NodeId, Point<Points>)> {
+    fn press_target_in(&self, key: Key, p: Point<Points>, top: bool) -> Option<PressTarget> {
         let hit = self.pointer_hit(key, p, top)?;
         if hit.children
             && let Some(found) = self.find_hit_child(key, hit.inner, |child| {
@@ -272,7 +284,19 @@ impl<M: TextEngine> Core<M> {
             return Some(found);
         }
         let node = &self.nodes[key as usize];
-        (hit.own && node.mounted_events().contains(crate::EventKind::Press)).then_some((node.id, p))
+        if !hit.own {
+            return None;
+        }
+        // One that takes no focus (disabled, `focusable={false}`) lets the
+        // press through to the views behind, as its own press would do nothing.
+        if node.kind == Kind::Input {
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            return (focusable != Some(false) && !self.disabled_in_tree(key))
+                .then_some(PressTarget::Input(node.id, p));
+        }
+        node.mounted_events()
+            .contains(crate::EventKind::Press)
+            .then_some(PressTarget::Press(node.id, p))
     }
 
     /// How a pointer at `p` (`key`'s coordinates) meets `key`: `None` when
@@ -754,10 +778,16 @@ impl<M: TextEngine> Core<M> {
                 self.hover_path_in(key, at, true, &mut path);
             }
             // The cursor the innermost view under the pointer sets, as a
-            // platform picks it (#4971).
+            // platform picks it (#4971); an input's own is the text cursor.
             let cursor = path
                 .iter()
-                .map(|&(k, _)| self.nodes[k as usize].view_style.cursor)
+                .map(|&(k, _)| {
+                    let node = &self.nodes[k as usize];
+                    match node.view_style.cursor {
+                        crate::Cursor::Auto if node.kind == Kind::Input => crate::Cursor::Text,
+                        cursor => cursor,
+                    }
+                })
                 .find(|&c| c != crate::Cursor::Auto)
                 .unwrap_or(crate::Cursor::Auto);
             answer.borrow_mut().deliver(cursor);
@@ -838,7 +868,8 @@ impl<M: TextEngine> Core<M> {
 
     /// The text of node `id` and the nodes inside it, in tree order
     /// ([`crate::element::ElementRef::text_content`]): what `display:
-    /// none` hides is left out; empty when it is not in the tree.
+    /// none` hides is left out, as is the hint a cut text shows itself in;
+    /// empty when it is not in the tree.
     pub(super) fn text_content(&self, id: NodeId) -> String {
         let mut text = String::new();
         let Ok(key) = self.key(id) else {
@@ -847,7 +878,9 @@ impl<M: TextEngine> Core<M> {
         let mut stack = vec![key];
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+            if node.layout.is_some_and(|l| self.layout.displays_none(l))
+                || self.is_cut_text_overlay(node.id)
+            {
                 continue;
             }
             if node.kind == Kind::RawText {
@@ -1496,7 +1529,7 @@ mod tests {
         let _ = c.commit();
         let ranked = c.nodes[c.key(2).unwrap() as usize].has_ranked_children();
         let at = point(px(10.0), px(10.0));
-        let (hit, _) = c.press_target(2, at).expect("a pressed view");
+        let hit = c.press_target(2, at).expect("a pressed view").node();
         (hit, ranked)
     }
 
@@ -1957,7 +1990,7 @@ mod tests {
                     .or_else(|| {
                         let n = &c.nodes[scroll_key as usize];
                         (hit.own && n.mounted_events().contains(EventKind::Press))
-                            .then_some((n.id, p))
+                            .then_some(super::PressTarget::Press(n.id, p))
                     });
                 assert_eq!(got, expected, "mismatch at ({x}, {y})");
             }
@@ -1979,11 +2012,15 @@ mod tests {
         // child 500 loses to later plain sibling row 11 (111) while still
         // winning if row 11 has pointerEvents: none.
         assert_eq!(
-            c.press_target(2, point(px(220.0), px(65.0))).unwrap().0,
+            c.press_target(2, point(px(220.0), px(65.0)))
+                .unwrap()
+                .node(),
             2002
         );
         assert_eq!(
-            c.press_target(2, point(px(22.0), px(105.0))).unwrap().0,
+            c.press_target(2, point(px(22.0), px(105.0)))
+                .unwrap()
+                .node(),
             1005
         );
 
@@ -1995,7 +2032,9 @@ mod tests {
         .unwrap();
         let _ = c.commit();
         assert_eq!(
-            c.press_target(2, point(px(20.0), px(230.0))).unwrap().0,
+            c.press_target(2, point(px(20.0), px(230.0)))
+                .unwrap()
+                .node(),
             500
         );
         check_points(&c, &sample_points);
@@ -2032,7 +2071,9 @@ mod tests {
         .unwrap();
         let _ = c.commit();
         assert_eq!(
-            c.press_target(2, point(px(220.0), px(65.0))).unwrap().0,
+            c.press_target(2, point(px(220.0), px(65.0)))
+                .unwrap()
+                .node(),
             2003
         );
         check_points(&c, &sample_points);
@@ -2069,7 +2110,9 @@ mod tests {
         let _ = c.commit();
         // Highest zIndex is 5 (at i = 4, 9, ..., 39); last of those is 3039.
         assert_eq!(
-            c.press_target(2, point(px(310.0), px(110.0))).unwrap().0,
+            c.press_target(2, point(px(310.0), px(110.0)))
+                .unwrap()
+                .node(),
             3039
         );
 
@@ -2084,7 +2127,9 @@ mod tests {
             .ranked_ordered = false;
         c.hit_epoch += 1;
         assert_eq!(
-            c.press_target(2, point(px(310.0), px(110.0))).unwrap().0,
+            c.press_target(2, point(px(310.0), px(110.0)))
+                .unwrap()
+                .node(),
             3039
         );
         check_points(&c, &sample_points);

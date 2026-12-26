@@ -29,6 +29,7 @@ import {
   type VerifyAccountInput,
 } from './contract.js';
 import {
+  TELEGRAM_ACK_REACTION_EMOJI,
   TELEGRAM_ATTACHMENT_PLACEHOLDER,
   TELEGRAM_LONG_POLL_SECONDS,
   TELEGRAM_MAX_CAPTION_LENGTH,
@@ -38,6 +39,7 @@ import {
   base64ToBytes,
   buildSendChatActionBody,
   buildSendMessageBody,
+  buildSetMessageReactionBody,
   buildTelegramApiRequest,
   buildTelegramFileDownloadUrl,
   buildTelegramMultipartRequest,
@@ -391,6 +393,11 @@ export class TelegramAccountWorker {
   private readonly sentChunkProgress = new Map<number, number>();
   private readonly typingSentAt = new Map<string, number>();
   private readonly pairingNoticeSentAt = new Map<string, number>();
+  private readonly ackReactions = new Map<
+    number,
+    { target: TelegramReplyTarget; messageId: number; inFlight: Promise<boolean> }
+  >();
+  private readonly settledAckSequences = new Map<number, true>();
 
   private stopped = false;
   private unauthorized = false;
@@ -440,6 +447,8 @@ export class TelegramAccountWorker {
     this.sentChunkProgress.clear();
     this.typingSentAt.clear();
     this.pairingNoticeSentAt.clear();
+    this.ackReactions.clear();
+    this.settledAckSequences.clear();
     this.inboundSleeps.close();
     this.outboxSleeps.close();
   }
@@ -472,7 +481,7 @@ export class TelegramAccountWorker {
     }
   }
 
-  private trimBoundedMap(map: Map<string, number>, maxSize: number): void {
+  private trimBoundedMap<K, V>(map: Map<K, V>, maxSize: number): void {
     while (map.size > maxSize) {
       const oldest = map.keys().next().value;
       if (oldest === undefined) break;
@@ -684,6 +693,9 @@ export class TelegramAccountWorker {
           }
           lastAdmittedUpdateId = msg.updateId;
           if (admission.outcome === 'accepted') {
+            if (admission.feedbackStage === 'accepted') {
+              this.scheduleAckReaction(admission.sequence, msg.replyTarget);
+            }
             this.nudgeOutbox();
           } else if (admission.outcome === 'pairing_required') {
             await this.maybeSendPairingNotice(msg);
@@ -742,6 +754,76 @@ export class TelegramAccountWorker {
     }
   }
 
+  private scheduleAckReaction(sequence: number, target: TelegramReplyTarget | null): void {
+    if (this.stopped || this.unauthorized || !this.credentials || !target) return;
+    const messageId = target.messageId ?? target.replyToMessageId;
+    if (
+      messageId === undefined ||
+      this.settledAckSequences.has(sequence) ||
+      this.ackReactions.has(sequence)
+    ) {
+      return;
+    }
+    const token = this.credentials.token;
+    const apiBaseUrl = this.apiBaseUrl;
+    const timeoutMs = this.options.sendMessageTimeoutMs;
+    const inFlight = (async (): Promise<boolean> => {
+      try {
+        await callTelegramApi(
+          this.http,
+          apiBaseUrl,
+          token,
+          'setMessageReaction',
+          buildSetMessageReactionBody(target, messageId, TELEGRAM_ACK_REACTION_EMOJI),
+          timeoutMs,
+        );
+        return true;
+      } catch (error) {
+        this.logAckReactionFailure('add', error);
+        return false;
+      }
+    })();
+    this.ackReactions.set(sequence, { target, messageId, inFlight });
+    this.trimBoundedMap(this.ackReactions, MAX_TRACKED_OUTBOX_PROGRESS);
+  }
+
+  private clearAckReaction(sequence: number): void {
+    this.settledAckSequences.delete(sequence);
+    this.settledAckSequences.set(sequence, true);
+    this.trimBoundedMap(this.settledAckSequences, MAX_TRACKED_OUTBOX_PROGRESS);
+    const entry = this.ackReactions.get(sequence);
+    if (!entry) return;
+    this.ackReactions.delete(sequence);
+    const creds = this.credentials;
+    if (this.stopped || this.unauthorized || !creds) return;
+    const token = creds.token;
+    const apiBaseUrl = this.apiBaseUrl;
+    const timeoutMs = this.options.sendMessageTimeoutMs;
+    void (async () => {
+      const added = await entry.inFlight;
+      if (!added || this.stopped || this.unauthorized) return;
+      try {
+        await callTelegramApi(
+          this.http,
+          apiBaseUrl,
+          token,
+          'setMessageReaction',
+          buildSetMessageReactionBody(entry.target, entry.messageId, null),
+          timeoutMs,
+        );
+      } catch (error) {
+        this.logAckReactionFailure('clear', error);
+      }
+    })();
+  }
+
+  private logAckReactionFailure(action: 'add' | 'clear', error: unknown): void {
+    const detail = redactDiagnostic(error instanceof Error ? error.message : 'reaction_failed');
+    if (typeof globalThis.console?.debug === 'function') {
+      globalThis.console.debug(`[channel-telegram] ack reaction ${action} skipped: ${detail}`);
+    }
+  }
+
   private async handleFeedback(feedback: FeedbackSnapshotRecord[]): Promise<boolean> {
     if (feedback.length === 0) return true;
     let maxTerminalSeq = 0;
@@ -749,7 +831,9 @@ export class TelegramAccountWorker {
 
     for (const item of feedback) {
       if (this.stopped || this.unauthorized) return false;
-      if (item.stage === 'typing') {
+      if (item.stage === 'accepted') {
+        this.scheduleAckReaction(item.sequence, parseReplyTarget(item.replyTarget));
+      } else if (item.stage === 'typing') {
         const target = parseReplyTarget(item.replyTarget);
         if (target && this.credentials) {
           const lastTyping = this.typingSentAt.get(item.conversationId);
@@ -777,6 +861,7 @@ export class TelegramAccountWorker {
         }
       } else if (item.stage === 'completed' || item.stage === 'failed') {
         this.typingSentAt.delete(item.conversationId);
+        this.clearAckReaction(item.sequence);
         if (item.sequence > maxTerminalSeq) {
           maxTerminalSeq = item.sequence;
         }

@@ -59,6 +59,30 @@ pub(crate) fn supported() -> bool {
     crate::system::os_build() >= FIRST_BUILD
 }
 
+/// Closes this UI thread's compositor and lets go of its dispatcher queue
+/// once the thread's last surface closes
+/// ([`crate::gfx::release_thread_resources`]). A later backdrop makes a new
+/// compositor.
+pub(crate) fn clear_thread_cache() {
+    // Taken out first: closing calls into the system, which must not find
+    // the cell borrowed.
+    let cached = COMPOSITOR.try_with(|cell| cell.borrow_mut().take());
+    if let Ok(Some((compositor, queue))) = cached {
+        // Closed here, on its queue: the last surface's own blur, which drops
+        // after this, may still refer to it.
+        let _ = compositor.Close();
+        drop(compositor);
+        // Without its controller the thread's queue ends, unless the app
+        // around an embedded view uses it too.
+        drop(queue);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    COMPOSITOR.with(|cell| cell.borrow().is_some())
+}
+
 /// Closes the thread's compositor: every later call on its objects fails.
 #[cfg(test)]
 pub(crate) fn close_compositor() {
@@ -70,7 +94,7 @@ pub(crate) fn close_compositor() {
 }
 
 /// The thread's compositor, made as needed.
-fn compositor() -> Result<Compositor> {
+pub(crate) fn compositor() -> Result<Compositor> {
     COMPOSITOR.with(|cell| {
         if let Some((compositor, _)) = &*cell.borrow() {
             return Ok(compositor.clone());
@@ -81,7 +105,7 @@ fn compositor() -> Result<Compositor> {
             apartmentType: DQTAT_COM_NONE,
         };
         // A thread that has a queue already keeps it (this call then fails).
-        // SAFETY: valid options; the controller is kept for the thread's life.
+        // SAFETY: valid options; the controller is kept as long as the compositor.
         let queue = unsafe { CreateDispatcherQueueController(options) }.ok();
         let compositor = Compositor::new()?;
         *cell.borrow_mut() = Some((compositor.clone(), queue));

@@ -381,9 +381,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     mounted.set(id, (mounted.get(id) ?? 0) + 1);
     const nextOwners = (mountedOwners.get(owner) ?? 0) + 1;
     mountedOwners.set(owner, nextOwners);
-    if (nextOwners === 1) owner.activate();
+    if (nextOwners === 1) untracked(() => owner.activate());
     const parent = (props.input as SettingsPageInput | undefined)?.settings;
-    if (parent) cleanup(parent.attach(navigation));
+    if (parent) cleanup(untracked(() => parent.attach(navigation)));
     let foreground = untracked(lifecycle) === 'active';
     effect(() => {
       const now = lifecycle() === 'active';
@@ -1063,7 +1063,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back: storage.back,
               returnToRoot: storage.returnToRoot,
               backLabel: storage.backLabel,
-              busy: storage.busy,
+              busy: operations.navigationBusy,
             },
             () => (
               <StorageSettings

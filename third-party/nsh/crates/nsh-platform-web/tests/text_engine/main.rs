@@ -27,6 +27,10 @@ mod ffi {
         pub(crate) static SINGLE_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static BATCH_CALLS: Cell<usize> = const { Cell::new(0) };
         pub(crate) static BATCH_ITEMS: Cell<usize> = const { Cell::new(0) };
+        /// When enabled by cursive shaping tests, cursive letters joined on an
+        /// edge narrow by 1.5pt per joined side (including across synthetic
+        /// U+200D) and transparent marks have 0 advance, modelling HarfBuzz.
+        pub(crate) static CURSIVE_SHAPING: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn reset_measure_counts() {
@@ -39,14 +43,55 @@ mod ffi {
         (SINGLE_CALLS.get(), BATCH_CALLS.get(), BATCH_ITEMS.get())
     }
 
+    fn unit_advances(font: &str, features: &str, word_spacing: f32, text: &str) -> Vec<f32> {
+        let base = (8.0 + (font.len() % 3) as f32) + if features == "normal" { 0.0 } else { 3.0 };
+        let shaped = CURSIVE_SHAPING.get();
+        let chars: Vec<char> = text.chars().collect();
+        let types: Vec<crate::text::JoiningType> = if shaped {
+            chars
+                .iter()
+                .copied()
+                .map(crate::text::joining_type)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = Vec::with_capacity(text.len());
+        for (i, &c) in chars.iter().enumerate() {
+            let mut w = if c == '\u{200d}'
+                || (shaped
+                    && (c == '\u{200c}' || types[i] == crate::text::JoiningType::Transparent))
+            {
+                0.0
+            } else if shaped {
+                let jt = types[i];
+                let prev_joins = types[..i]
+                    .iter()
+                    .rev()
+                    .find(|&&t| t != crate::text::JoiningType::Transparent)
+                    .is_some_and(|t| t.joins_next() && jt.joins_prev());
+                let next_joins = types[i + 1..]
+                    .iter()
+                    .find(|&&t| t != crate::text::JoiningType::Transparent)
+                    .is_some_and(|t| jt.joins_next() && t.joins_prev());
+                base - if prev_joins { 1.5 } else { 0.0 } - if next_joins { 1.5 } else { 0.0 }
+            } else {
+                base
+            };
+            if matches!(c, ' ' | '\u{a0}') {
+                w += word_spacing;
+            }
+            out.push(w);
+            if c.len_utf16() == 2 {
+                out.push(0.0);
+            }
+        }
+        out
+    }
+
     fn width_for(font: &str, features: &str, text: &str) -> f32 {
         // Fonts differ in width, so a style's change shows.
-        text.chars().count() as f32 * (8.0 + (font.len() % 3) as f32)
-            + if features == "normal" {
-                0.0
-            } else {
-                text.chars().count() as f32 * 3.0
-            }
+        unit_advances(font, features, 0.0, text).into_iter().sum()
     }
 
     pub(crate) fn measure_text(font: &str, text: &str) -> f32 {
@@ -119,18 +164,32 @@ mod ffi {
     }
     pub(crate) fn text_cluster_boxes(
         font: &str,
-        _: (&str, &str),
-        _: f32,
+        (_, features): (&str, &str),
+        (_, word_spacing): (f32, f32),
         text: &str,
         rtl: bool,
         ranges: &[[u32; 2]],
         out: &mut [[f32; 2]],
     ) {
-        let width = 8.0 + (font.len() % 3) as f32;
-        let full = text.chars().count() as f32 * width;
+        let adv = unit_advances(
+            font,
+            if features.is_empty() {
+                "normal"
+            } else {
+                features
+            },
+            word_spacing,
+            text,
+        );
+        let mut pos = Vec::with_capacity(adv.len() + 1);
+        pos.push(0.0);
+        for w in adv {
+            pos.push(pos.last().unwrap() + w);
+        }
+        let full = *pos.last().unwrap();
         for (r, o) in ranges.iter().zip(out) {
-            let left = r[0] as f32 * width;
-            let right = r[1] as f32 * width;
+            let left = pos[r[0] as usize];
+            let right = pos[r[1] as usize];
             *o = if rtl {
                 [full - right, full - left]
             } else {
@@ -144,8 +203,10 @@ mod batch;
 mod bidi;
 mod canvas_font;
 mod clamp;
+mod cursive_join;
 mod edits;
 mod fit_content;
+mod justify;
 mod line_box;
 mod padding_glue;
 mod register_font;

@@ -447,6 +447,59 @@ fn state_persists() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A damaged or missing state file is read from its second copy, so neither the builds
+/// accepted nor the revocations are lost. With both damaged, the store does
+/// not open: starting over would accept what it refused.
+#[test]
+fn damaged_state_is_read_from_its_second_copy() {
+    let dir = std::env::temp_dir().join(format!("nsh-trust-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let k = keys(&["*"]);
+    let v5 = build(&contents("a.b", 5), &k.release, &k.cert).unwrap();
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(k.root.public());
+    let p = store.verify(&v5, BYTECODE).unwrap();
+    store
+        .update_revocations(revoke(&k.root, 7, &[], &[]))
+        .unwrap();
+    store.accept(&p).unwrap();
+
+    let (state, copy) = (dir.join("nsh-trust.json"), dir.join("nsh-trust.json.bak"));
+    let whole = std::fs::read(&state).unwrap();
+    for damaged in [&whole[..whole.len() / 2], b"", b"\0\0\xff"] {
+        std::fs::write(&state, damaged).unwrap();
+        let mut store = TrustStore::open(&dir).unwrap();
+        store.add_root(k.root.public());
+        assert_eq!(store.accepted_build("a.b"), Some(5));
+        assert!(matches!(
+            store.update_revocations(revoke(&k.root, 7, &[], &[])),
+            Err(Error::StaleRevocations { have: 7, .. })
+        ));
+    }
+
+    std::fs::remove_file(&state).unwrap();
+    let store = TrustStore::open(&dir).unwrap();
+    assert_eq!(store.accepted_build("a.b"), Some(5));
+
+    // The next change writes both again.
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(k.root.public());
+    store
+        .update_revocations(revoke(&k.root, 8, &[], &[]))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        std::fs::read(&copy).unwrap()
+    );
+
+    std::fs::write(&state, b"{").unwrap();
+    std::fs::write(&copy, b"{").unwrap();
+    assert!(matches!(TrustStore::open(&dir), Err(Error::State(_))));
+    std::fs::remove_file(&state).unwrap();
+    assert!(matches!(TrustStore::open(&dir), Err(Error::State(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn asset_paths_stay_inside_the_assets_directory() {
     let k = keys(&["*"]);
@@ -482,4 +535,33 @@ fn keys_round_trip_through_base64() {
     assert_eq!(public.id(), key.public().id());
     assert_eq!(public.id().len(), 16);
     assert!(PublicKey::from_base64("not base64!").is_err());
+}
+
+/// A format 1 package as a released `nsh publish` (0.8.0) wrote it, with
+/// the root that certified its release key: it verifies through the trust
+/// model, its identity is the SHA-256 of its file, and its files read back.
+#[test]
+fn a_package_a_released_cli_wrote_still_verifies() {
+    let bytes = include_bytes!("fixtures/format-1.nshpkg");
+    let root = PublicKey::from_base64(include_str!("fixtures/format-1-root.pub")).unwrap();
+    let mut store = TrustStore::new();
+    store.add_root(root);
+    let verified = store.verify(bytes, "another runtime's").unwrap();
+    let sha256: String = <sha2::Sha256 as sha2::Digest>::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(verified.sha256, sha256);
+    assert_eq!(nsh_package::identity(bytes).unwrap(), sha256);
+    assert_eq!(nsh_package::decompress(bytes).unwrap(), bytes);
+    assert_eq!(verified.app.id, "com.example.format1");
+    assert_eq!(verified.app.build, 1);
+    assert!(verified.source.contains("format 1"), "{}", verified.source);
+    // Its bytecode is for the runtime that built it: the source runs here.
+    assert!(verified.bytecode().is_none());
+    assert_eq!(verified.assets.len(), 1);
+    assert_eq!(verified.assets[0].0, "dot.png");
+    assert!(verified.assets[0].1.starts_with(b"\x89PNG"));
+    assert!(verified.ignored.is_empty(), "{:?}", verified.ignored);
+    assert_eq!(verified.receipt().sha256, sha256);
 }

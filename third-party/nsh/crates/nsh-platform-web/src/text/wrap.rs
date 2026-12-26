@@ -235,7 +235,7 @@ fn holds_before(item: &impl Item) -> bool {
 /// inside a word wider than a line. Even as a last resort there is no cut
 /// across an attachment or at U+2060: the zero-width joiner would leave
 /// padding it glues on a line of its own.
-fn cut_between(before: &impl Item, after: &impl Item) -> bool {
+pub(crate) fn cut_between(before: &impl Item, after: &impl Item) -> bool {
     if (before.piece(), after.piece()) != (Piece::Text, Piece::Text) {
         return false;
     }

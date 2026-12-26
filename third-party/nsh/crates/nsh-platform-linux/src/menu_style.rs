@@ -72,6 +72,7 @@ pub(crate) fn css(tokens: &Tokens) -> String {
         out.push_str(&format!(
             "
 {root_class} {{ background-color: {background}; }}
+window.nsh-transparent {root_class} {{ background: none; }}
 {scope}popover.menu > contents, {root_class} text popover > contents, {root_class} textview popover > contents {{ background-color: {popover}; color: {foreground}; border-color: {border}; }}
 {root_class} text popover > arrow, {root_class} textview popover > arrow {{ background-color: {popover}; border-color: {border}; }}
 {scope}popover.menu modelbutton, {root_class} text popover modelbutton, {root_class} textview popover modelbutton {{ color: {foreground}; }}
@@ -326,6 +327,45 @@ mod tests {
             });
             provider.load_from_string(&sheet);
             assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+        });
+    }
+
+    /// A transparent window's root draws no ground of its own, whatever the
+    /// app's `background` is. The rule belongs in the sheet that gives the
+    /// ground: of two sheets of one priority GTK takes the one added last,
+    /// however specific the other's selector is (#7524).
+    #[test]
+    fn a_transparent_window_has_no_ground() {
+        crate::gtk_test::run(|| {
+            let display = gdk::Display::default().expect("a display");
+            crate::system::install();
+            let ground = |transparent: bool, class: &str| {
+                let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                root.add_css_class(class);
+                root.set_size_request(20, 20);
+                let window = gtk::Window::new();
+                window.set_display(&display);
+                if transparent {
+                    window.add_css_class("nsh-transparent");
+                }
+                window.set_child(Some(&root));
+                window.present();
+                let context = glib::MainContext::default();
+                let start = std::time::Instant::now();
+                while root.width() == 0 && start.elapsed() < std::time::Duration::from_secs(5) {
+                    context.iteration(false);
+                }
+                assert!(root.width() > 0, "the window is laid out");
+                let snapshot = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(&root)).snapshot(&snapshot, 20.0, 20.0);
+                let node = snapshot.to_node();
+                window.destroy();
+                node.is_some()
+            };
+            for class in ["nsh-light", "nsh-dark"] {
+                assert!(ground(false, class), "{class}: an opaque window's");
+                assert!(!ground(true, class), "{class}: a transparent window's");
+            }
         });
     }
 

@@ -53,7 +53,7 @@ mod macos {
 
     pub fn microphones() -> Result<Vec<Microphone>, String> {
         extern "C" fn visit(context: *mut c_void, id: *const c_char, name: *const c_char) {
-            // SAFETY: Swift visits synchronously with two borrowed, NUL-terminated UTF-8 strings.
+            // SAFETY: Objective-C visits synchronously with two borrowed, NUL-terminated UTF-8 strings.
             unsafe {
                 (*context.cast::<Vec<Microphone>>()).push(Microphone {
                     id: CStr::from_ptr(id).to_str().unwrap().to_owned(),
@@ -67,12 +67,15 @@ mod macos {
         Ok(devices)
     }
 
-    fn start(
+    pub(super) fn start(
         make: impl FnOnce(*mut *mut c_char) -> *mut c_void,
     ) -> Result<NonNull<c_void>, String> {
         let mut error = ptr::null_mut();
         NonNull::new(make(&mut error)).ok_or_else(|| {
-            // SAFETY: On failure both Swift constructors transfer a strdup of the error.
+            if error.is_null() {
+                return "Failed to initialize media device".to_owned();
+            }
+            // SAFETY: Non-null error pointers come from Objective-C strdup and are owned by us.
             unsafe {
                 let message = CStr::from_ptr(error).to_str().unwrap().to_owned();
                 free(error.cast());
@@ -98,7 +101,7 @@ mod macos {
                 width: u32,
                 height: u32,
             ) {
-                // SAFETY: Swift holds the boxed closure and immutable frame bytes through this call.
+                // SAFETY: Objective-C holds the boxed closure and immutable frame bytes through this call.
                 let (emit, bytes) = unsafe {
                     (
                         &*context.cast::<F>(),
@@ -116,7 +119,7 @@ mod macos {
                 });
             }
             extern "C" fn release<F>(context: *mut c_void) {
-                // SAFETY: The Swift delegate releases the box once, after its final callback.
+                // SAFETY: The Objective-C delegate releases the box once, after its final callback.
                 unsafe { drop(Box::from_raw(context.cast::<F>())) }
             }
 
@@ -124,7 +127,7 @@ mod macos {
                 .map(CString::new)
                 .transpose()
                 .map_err(|e| e.to_string())?;
-            // SAFETY: Swift borrows id during start and owns the box even when startup fails.
+            // SAFETY: Objective-C borrows id during start and owns the box even when startup fails.
             start(|error| unsafe {
                 maka_room_capture_start(
                     matches!(kind, MediaKind::Video),
@@ -136,6 +139,12 @@ mod macos {
                 )
             })
             .map(Self)
+        }
+    }
+
+    impl Capture {
+        pub fn stop(self) {
+            drop(self);
         }
     }
 
@@ -189,6 +198,10 @@ mod unsupported {
     pub enum Capture {}
 
     impl Capture {
+        pub fn stop(self) {
+            match self {}
+        }
+
         pub fn start(
             _kind: MediaKind,
             _device_id: Option<&str>,
@@ -207,6 +220,95 @@ mod unsupported {
 
         pub fn play(&self, _pcm: &[i16]) {
             match *self {}
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::{MediaKind, PCM_SAMPLES};
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn microphones_returns_valid_utf8_entries() {
+        let mics = microphones().expect("microphone enumeration should succeed on macOS");
+        for mic in mics {
+            assert!(!mic.id.is_empty(), "device id should be non-empty");
+            assert!(!mic.name.is_empty(), "device name should be non-empty");
+        }
+    }
+
+    #[test]
+    fn capture_start_without_usage_description_errors_and_releases_closure_once() {
+        for (kind, key) in [
+            (MediaKind::Audio, "NSMicrophoneUsageDescription"),
+            (MediaKind::Video, "NSCameraUsageDescription"),
+        ] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let guard = DropCounter(Arc::clone(&drops));
+            let result = Capture::start(kind, None, move |_frame| {
+                let _ = &guard;
+            });
+            let err = result
+                .err()
+                .expect("test binary without Info.plist usage key must fail capture start");
+            assert_eq!(err, format!("Maka.app requires {key} to start capture"));
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                1,
+                "closure context must be released exactly once on startup failure"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_start_rejects_interior_nul_device_id_and_drops_closure() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DropCounter(Arc::clone(&drops));
+        let result = Capture::start(MediaKind::Audio, Some("bad\0id"), move |_frame| {
+            let _ = &guard;
+        });
+        assert!(result.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn start_handles_null_error_pointer_without_ub() {
+        let err = macos::start(|_| std::ptr::null_mut()).unwrap_err();
+        assert_eq!(err, "Failed to initialize media device");
+    }
+
+    #[test]
+    fn output_lifecycle_and_backpressure_do_not_crash() {
+        match Output::start() {
+            Ok(output) => {
+                output.play(&[]);
+                let silence = [0i16; PCM_SAMPLES];
+                // Exceed the 5-buffer playback slot budget to exercise backpressure drops.
+                for _ in 0..8 {
+                    output.play(&silence);
+                }
+                drop(output);
+            }
+            Err(err) => {
+                assert!(
+                    !err.is_empty(),
+                    "failed output startup must return an error message"
+                );
+            }
         }
     }
 }

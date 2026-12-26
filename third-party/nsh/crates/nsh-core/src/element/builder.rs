@@ -241,6 +241,12 @@ pub(crate) struct RareAttrs {
     pub(crate) selectable_view: bool,
     /// The text continues the one before it ([`Element::continues_text`]).
     pub(crate) continues_text: bool,
+    /// Every line the selectable view shows a part of
+    /// (`Element::__selection_document`).
+    pub(crate) selection_document: Option<crate::selection::SelectionDocument>,
+    /// The line of that document the text shows
+    /// (`Element::__document_line`).
+    pub(crate) document_line: Option<u32>,
     /// Its children take its position among its siblings
     /// (`Element::__pass_position`).
     pub(crate) pass_position: bool,
@@ -284,6 +290,8 @@ impl RareAttrs {
             && self.bound.is_empty()
             && !self.selectable_view
             && !self.continues_text
+            && self.selection_document.is_none()
+            && self.document_line.is_none()
             && !self.pass_position
             && !self.context_menu_fallback
             && self.projected_states == 0
@@ -474,6 +482,12 @@ impl Attrs {
             }
             if sr.continues_text != or.continues_text {
                 out.push(Prop::ContinuesText(sr.continues_text));
+            }
+            if sr.selection_document != or.selection_document {
+                out.push(Prop::SelectionDocument(sr.selection_document.clone()));
+            }
+            if sr.document_line != or.document_line {
+                out.push(Prop::DocumentLine(sr.document_line));
             }
             if sr.pass_position != or.pass_position {
                 out.push(Prop::PassPosition(sr.pass_position));
@@ -797,7 +811,26 @@ crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
-pub(crate) type BoundAttrs = Rc<dyn Fn(&mut Attrs)>;
+#[derive(Clone)]
+pub(crate) enum BoundAttrs {
+    /// Sets the fields it binds.
+    Set(Rc<dyn Fn(&mut Attrs)>),
+    /// An input's text ([`Prop::Value`]). Apart from the others, as the core
+    /// makes it a computation of its own: the input goes back to it when
+    /// what it reads is written, not when what the element's other props
+    /// read is.
+    Value(Rc<dyn Fn() -> String>),
+}
+
+impl BoundAttrs {
+    /// Sets on `attrs` what it gives now.
+    pub(crate) fn apply(&self, attrs: &mut Attrs) {
+        match self {
+            Self::Set(set) => set(attrs),
+            Self::Value(text) => super::host::set_in(&mut attrs.props, Prop::Value(text())),
+        }
+    }
+}
 
 impl ElNode {
     /// Applies `value` to the props with `apply`: now when it is static,
@@ -809,7 +842,9 @@ impl ElNode {
     ) {
         match value.into_reactive() {
             Reactive::Static(v) => apply(&mut self.attrs, v),
-            Reactive::Bound(f) => self.bound_attrs.push(Rc::new(move |a| apply(a, f()))),
+            Reactive::Bound(f) => self
+                .bound_attrs
+                .push(BoundAttrs::Set(Rc::new(move |a| apply(a, f())))),
         }
     }
 
@@ -826,7 +861,7 @@ impl ElNode {
     pub(crate) fn resolved_attrs(&self) -> Attrs {
         let mut attrs = self.attrs.clone();
         for part in &self.bound_attrs {
-            part(&mut attrs);
+            part.apply(&mut attrs);
         }
         attrs
     }
@@ -1169,29 +1204,41 @@ pub trait Element: IntoElement + Sized {
         self
     }
 
-    /// The app's items of the selection menu of this selectable view
-    /// ([`Self::selectable`]; TSX `selectionMenu`): shown after the
-    /// system's own (Copy, Select All, Look Up, Share…), which stay, in
-    /// iOS's edit menu (iOS 16 and later), Android's floating text actions
-    /// and the desktops' secondary-click menu; the web shows the browser's
-    /// menu alone. Each item's
-    /// [`MenuItem::on_select`](super::desktop::MenuItem::on_select) runs
-    /// when it is chosen; the selected text is the one
+    /// The selection menu of this selectable view ([`Self::selectable`];
+    /// TSX `contextMenu`): unset (`None`, the default) keeps each platform's
+    /// own menu (Copy, Select All, Look Up, Share… on iOS 16 and later,
+    /// Android's floating text actions and the desktops' secondary-click
+    /// menu; the web keeps the browser's menu). Set to items, the app's menu
+    /// replaces the system's entirely, with no automatic item merged in; an
+    /// empty list shows no menu, for an app drawing its own bar of actions
+    /// over the selection (from
+    /// [`Interactive::on_text_selection_change`]'s `page_bounds`). The
+    /// highlight, the handles, copying and the selection events stay. Each
+    /// item's [`MenuItem::on_select`](super::desktop::MenuItem::on_select)
+    /// runs when it is chosen; the selected text is the one
     /// [`Interactive::on_text_selection_change`] last reported. Plain items
-    /// and separators only: submenus, roles, shortcuts and check marks are
-    /// left out. The outermost selectable view's items are the selection's.
+    /// and separators, plus Copy / Select All roles with the system's labels
+    /// and actions on the selection: other roles, submenus, shortcuts and
+    /// check marks are left out. The outermost selectable view's menu is the
+    /// selection's.
     ///
     /// ```ignore
     /// view()
     ///     .selectable(true)
-    ///     .selection_menu(vec![
+    ///     .context_menu(vec![
     ///         MenuItem::new("Highlight").on_select(highlight),
     ///         MenuItem::new("Define").on_select(define),
     ///     ])
+    ///
+    /// // No native menu: the app draws its own selection bar.
+    /// view().selectable(true).context_menu(Vec::new())
     /// ```
-    fn selection_menu(mut self, items: impl IntoReactive<Vec<super::desktop::MenuItem>>) -> Self {
-        super::host::bind_prop(self.node(), items, |items| {
-            Prop::SelectionMenu(super::desktop::register_selection_menu(items))
+    fn context_menu(
+        mut self,
+        menu: impl IntoReactive<Option<Vec<super::desktop::MenuItem>>>,
+    ) -> Self {
+        super::host::bind_prop(self.node(), menu, |menu| {
+            Prop::ContextMenu(menu.map(super::desktop::register_context_menu))
         });
         self
     }
@@ -1208,6 +1255,36 @@ pub trait Element: IntoElement + Sized {
             if continues || a.rare.is_some() {
                 a.rare_mut().continues_text = continues;
             }
+        });
+        self
+    }
+
+    /// Every line a selectable view shows, when it mounts only those in
+    /// view: Select All, a copy and an end that scrolled away then cover
+    /// the lines no text shows. Each mounted text says which it is
+    /// ([`Self::__document_line`]). Read where the view is the outermost
+    /// selectable one. Internal: only the base components (`DiffView`) use
+    /// it; not part of the public API.
+    #[doc(hidden)]
+    fn __selection_document(
+        mut self,
+        document: impl IntoReactive<Option<crate::selection::SelectionDocument>>,
+    ) -> Self {
+        self.node().bind_attr(document, |a, document| {
+            if document.is_some() || a.rare.is_some() {
+                a.rare_mut().selection_document = document;
+            }
+        });
+        self
+    }
+
+    /// The line of its selectable view's document
+    /// ([`Self::__selection_document`]) the text shows, by its id there.
+    /// Internal: not part of the public API.
+    #[doc(hidden)]
+    fn __document_line(mut self, line: u32) -> Self {
+        self.node().bind_attr(line, |a, line| {
+            a.rare_mut().document_line = Some(line);
         });
         self
     }
@@ -2236,6 +2313,26 @@ pub trait Interactive: Element {
         self.on(
             EventKind::KeyUp,
             events::typed(listener.into_listener(), events::key_event),
+        )
+    }
+
+    /// Text an input method committed into this view, or a key typed
+    /// directly into it, while it holds the focus and listens with
+    /// `on_text_input`. Nothing comes while it composes; the composition's
+    /// start, changes and end come as `on_composition_change`.
+    fn on_text_input<M>(self, listener: impl IntoListener<str, M>) -> Self {
+        self.on(
+            EventKind::TextInput,
+            events::typed(listener.into_listener(), events::text_input),
+        )
+    }
+
+    /// An input method's composition in an input or in a view that listens
+    /// with `on_text_input` started, changed or ended (including a cancel).
+    fn on_composition_change<M>(self, listener: impl IntoListener<events::Composition, M>) -> Self {
+        self.on(
+            EventKind::CompositionChange,
+            events::typed(listener.into_listener(), events::composition),
         )
     }
 
@@ -4070,6 +4167,20 @@ pub trait ComponentBuilder: Element {
     fn on_file_drop<M>(self, listener: impl IntoListener<events::FileDropEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::file_drop);
         self.__listen(EventKind::FileDrop, listener)
+    }
+
+    /// Text an input method committed into its root, or a key typed directly
+    /// into it, while focused, as [`Interactive::on_text_input`].
+    fn on_text_input<M>(self, listener: impl IntoListener<str, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::text_input);
+        self.__listen(EventKind::TextInput, listener)
+    }
+
+    /// An input method's composition in its root started, changed or ended,
+    /// as [`Interactive::on_composition_change`].
+    fn on_composition_change<M>(self, listener: impl IntoListener<events::Composition, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::composition);
+        self.__listen(EventKind::CompositionChange, listener)
     }
 
     /// Puts `handle` on this component: its updates go to it.

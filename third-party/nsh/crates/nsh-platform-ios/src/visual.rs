@@ -14,8 +14,9 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BackdropMaterial, BorderStyle, BoxShadow, ClipInset, Color, CornerRadii, Filter, GlassEffect,
+    BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect,
     Gradient, GradientKind, GradientSize, TransitionProps, ViewStyle,
+    canvas::FillRule,
     geometry::{Points, px},
 };
 use objc2::{
@@ -27,8 +28,9 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGMutablePath;
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSString, ns_string};
 use objc2_quartz_core::{
-    CAGradientLayer, CALayer, CAShapeLayer, kCAFillRuleEvenOdd, kCAGradientLayerAxial,
-    kCAGradientLayerConic, kCAGradientLayerRadial, kCALineCapButt, kCALineCapRound,
+    CAGradientLayer, CALayer, CAShapeLayer, CAShapeLayerFillRule, kCAFillRuleEvenOdd,
+    kCAFillRuleNonZero, kCAGradientLayerAxial, kCAGradientLayerConic, kCAGradientLayerRadial,
+    kCALineCapButt, kCALineCapRound,
 };
 use objc2_ui_kit::{
     UIBlurEffect, UIBlurEffectStyle, UIColor, UIView, UIViewAnimating, UIViewAnimationCurve,
@@ -50,9 +52,9 @@ const OUTLINE_Z: CGFloat = 2048.0;
 const VEIL_Z: CGFloat = 2049.0;
 
 /// `clip`'s outline in a box of `size`, as a path
-/// ([`ClipInset::outline`]: the same segments whatever the shape, so Core
-/// Animation interpolates between two).
-fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
+/// ([`ClipPath::outline`]: the same segments for two shapes that
+/// interpolate, so Core Animation does between them).
+fn clip_outline(clip: &ClipPath, size: CGSize) -> CFRetained<CGMutablePath> {
     use nsh_core::{Point, shape::Segment};
     let path = CGMutablePath::new();
     let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
@@ -81,6 +83,17 @@ fn clip_outline(clip: &ClipInset, size: CGSize) -> CFRetained<CGMutablePath> {
     path
 }
 
+/// `clip`'s fill rule as Core Animation's.
+fn clip_fill_rule(clip: &ClipPath) -> &'static CAShapeLayerFillRule {
+    // SAFETY: reading Core Animation's constants.
+    unsafe {
+        match clip.fill_rule() {
+            FillRule::NonZero => kCAFillRuleNonZero,
+            FillRule::EvenOdd => kCAFillRuleEvenOdd,
+        }
+    }
+}
+
 /// The effect layers of one view.
 #[derive(Default)]
 pub(crate) struct Visual {
@@ -93,8 +106,9 @@ pub(crate) struct Visual {
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
-    /// `clipPath`'s shape layer.
+    /// `clipPath`'s shape layer, and the shape it shows.
     clip: Option<Retained<CAShapeLayer>>,
+    clip_shape: Option<ClipPath>,
 }
 
 /// What a backdrop draws: the blur's radius, which material draws it,
@@ -508,6 +522,25 @@ pub(crate) fn drop_shadow(style: &ViewStyle) -> Option<(f32, f32, f32, Color)> {
         .max_by(|a, b| a.2.total_cmp(&b.2))
 }
 
+/// `filter: brightness()` factor (`1`: none), for the brightness veil.
+pub(crate) fn filter_brightness(style: &ViewStyle) -> f32 {
+    style.effects.as_ref().map_or(1.0, |e| {
+        e.filters
+            .iter()
+            .map(|f| match *f {
+                Filter::Brightness(b) => b,
+                _ => 1.0,
+            })
+            .product::<f32>()
+    })
+}
+
+pub(crate) fn ensure_parent(layer: &CALayer, sub: &CALayer) {
+    if sub.superlayer().as_ref().map(Retained::as_ptr) != Some(std::ptr::from_ref(layer)) {
+        layer.addSublayer(sub);
+    }
+}
+
 /// The opacity factor of the view's filters (`opacity()`).
 pub(crate) fn filter_opacity(style: &ViewStyle) -> f32 {
     style.effects.as_ref().map_or(1.0, |e| {
@@ -585,11 +618,17 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
+        back: Option<&CALayer>,
+        front: Option<&CALayer>,
         kind: Kind,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
         let paint = glass.map_or_else(|| layer.clone(), |g| g.layer());
+        // On a scroll view, viewport-fixed overlays replace the scrolling
+        // `paint` / `layer` for the layers they hold (see `Decor`).
+        let back_paint: &CALayer = back.unwrap_or(&paint);
+        let front_layer: &CALayer = front.unwrap_or(&layer);
         let effects = style.effects.as_deref();
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
@@ -606,26 +645,18 @@ impl Visual {
         let text = kind == Kind::Text;
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
-        self.set_insets(&paint, inner, local, radii, border);
-        let gradients = if text {
+        self.set_insets(back_paint, inner, local, radii, border);
+        // `backgroundClip: "text"`: the gradients paint inside the text's
+        // glyphs (`text_view.rs`), not over the box.
+        let gradients = if text || effects.is_some_and(|e| e.background_clip_text) {
             &[][..]
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(&paint, gradients, local, radii);
-        if self.outline.is_some() || style.outline.is_visible() {
-            crate::decor::quiet(|| self.set_outline(&layer, style, local, radii));
-        }
-        let brightness = effects.map_or(1.0, |e| {
-            e.filters
-                .iter()
-                .map(|f| match *f {
-                    Filter::Brightness(b) => b,
-                    _ => 1.0,
-                })
-                .product::<f32>()
-        });
-        self.set_veil(&layer, brightness, local, radii);
+        self.set_gradients(back_paint, gradients, local, radii);
+        self.set_outline(front_layer, style, local, radii);
+        let brightness = filter_brightness(style);
+        self.set_veil(front_layer, brightness, local, radii);
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
                 .iter()
@@ -740,9 +771,9 @@ impl Visual {
         let (holder, shapes) = self.insets.get_or_insert_with(|| {
             let h = CALayer::new();
             h.setZPosition(INSET_Z);
-            layer.addSublayer(&h);
             (h, Vec::new())
         });
+        ensure_parent(layer, holder);
         // Inside the padding box.
         let padding = inset(local, border as CGFloat);
         let inner_radii = radii.inset(px(border));
@@ -793,6 +824,7 @@ impl Visual {
         let shared = radii.shared().map(|r| r.0);
         // CSS order is top first.
         for (g, gradient) in self.gradients.iter().zip(gradients.iter().rev()) {
+            ensure_parent(layer, g);
             g.setFrame(local);
             match shared {
                 Some(r) => {
@@ -836,9 +868,9 @@ impl Visual {
             let l = CAShapeLayer::new();
             l.setZPosition(OUTLINE_Z);
             l.setFillColor(None);
-            layer.addSublayer(&l);
             l
         });
+        ensure_parent(layer, l);
         // Centered on a line `offset` outside the border box; the corners
         // follow the border radius outwards.
         let d = o.offset + o.width / 2.0;
@@ -887,9 +919,9 @@ impl Visual {
             let v = CALayer::new();
             v.setZPosition(VEIL_Z);
             v.setBackgroundColor(cg_color(Color::BLACK).as_deref());
-            layer.addSublayer(&v);
             v
         });
+        ensure_parent(layer, v);
         v.setFrame(local);
         v.setOpacity((1.0 - brightness.max(0.0)).min(1.0));
         let mask = mask_layer(v);
@@ -902,8 +934,8 @@ impl Visual {
     /// children alike. The clip path's shape masks the layer, and the
     /// gradient masks that shape (a mask's own mask applies to it); either
     /// alone masks the layer. A clip path that changes while a transition
-    /// names it animates its path from the one on screen; to or from none it
-    /// changes at once, as in CSS.
+    /// names it animates its path from the one on screen; to or from none, or
+    /// another kind of shape, it changes at once, as in CSS.
     ///
     /// `mask-image`: a gradient whose alpha decides how much of the view is
     /// drawn. CSS composites several mask layers; this draws the topmost
@@ -913,7 +945,7 @@ impl Visual {
         view: &UIView,
         layer: &CALayer,
         masks: &[Gradient],
-        clip: Option<&ClipInset>,
+        clip: Option<&ClipPath>,
         local: CGRect,
         scroll: bool,
     ) {
@@ -950,16 +982,30 @@ impl Visual {
         };
         let shape = match clip {
             Some(clip) => {
+                // Core Animation cannot animate between paths of different
+                // segments.
+                let animates = self
+                    .clip_shape
+                    .as_ref()
+                    .is_some_and(|c| c.interpolates(clip));
                 let s = self
                     .clip
                     .get_or_insert_with(|| new_mask(CAShapeLayer::new(), scroll))
                     .clone();
                 crate::decor::quiet_frame(&s, if scroll { layer.bounds() } else { local });
                 let path = clip_outline(clip, local.size);
+                s.setFillRule(clip_fill_rule(clip));
+                if !animates {
+                    s.removeAnimationForKey(ns_string!("path"));
+                }
                 s.setPath(Some(&path));
+                self.clip_shape = Some(clip.clone());
                 Some(s)
             }
-            None => self.clip.take().and(None),
+            None => {
+                self.clip_shape = None;
+                self.clip.take().and(None)
+            }
         };
         let top: Option<&CALayer> = match (&shape, &gradient) {
             (Some(shape), gradient) => {

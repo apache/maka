@@ -174,10 +174,15 @@ impl Cursor {
             .flatten()
             .ok_or_else(|| invalid("accepted Responses key missing"))?
             .text()?;
-        self.key = if json::text_eq(&key, "text", self.budget.clone()).await? {
-            "text"
+        let is_encrypted = if json::text_eq(&key, "text", self.budget.clone()).await? {
+            self.key = "text";
+            false
         } else if json::text_eq(&key, "refusal", self.budget.clone()).await? {
-            "refusal"
+            self.key = "refusal";
+            false
+        } else if json::text_eq(&key, "encrypted_content", self.budget.clone()).await? {
+            self.key = "encrypted_content";
+            true
         } else {
             return Err(invalid("invalid accepted Responses content key"));
         };
@@ -186,6 +191,33 @@ impl Cursor {
             .flatten()
             .ok_or_else(|| invalid("accepted Responses content fields missing"))?;
         let raw_text = values.next().flatten();
+        if is_encrypted {
+            if !self.allow_raw_text || raw_text.is_some() {
+                return Err(invalid(
+                    "invalid accepted Responses encrypted content metadata",
+                ));
+            }
+            if json::u64_value(&length.source, self.budget.clone()).await? != 0 {
+                return Err(invalid(
+                    "invalid accepted Responses encrypted content length",
+                ));
+            }
+            let encrypted_values =
+                json::fields(&fields.source, &["encrypted_content"], self.budget.clone()).await?;
+            let Some(encrypted) = encrypted_values.into_iter().next().flatten() else {
+                return Err(invalid("accepted Responses encrypted content missing"));
+            };
+            let _ = encrypted.text()?;
+            let first = std::mem::replace(&mut self.first_section, false);
+            let mut fragments = Vec::with_capacity(2);
+            if !first {
+                fragments.push(F::literal(b","));
+            }
+            fragments.push(F::Raw(fields.source));
+            self.fragments(fragments);
+            self.phase = Phase::Section;
+            return Ok(());
+        }
         match (self.raw_mode, raw_text) {
             (Some(false), Some(_)) | (Some(true), None) => {
                 return Err(invalid(

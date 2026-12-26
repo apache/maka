@@ -38,5 +38,5 @@ thiserror.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(all(not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 maka-sandbox.workspace = true

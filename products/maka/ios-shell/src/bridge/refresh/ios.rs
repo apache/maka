@@ -17,11 +17,17 @@
  * under the License.
  */
 
-use super::*;
 use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
+use maka_mobile_core::bridge::HostBridge;
+use nsh_engine::HostChannel;
 use nsh_platform_ios::{ApplicationEvent, on_application_event};
-use std::cell::{OnceCell, RefCell};
+use std::{
+    cell::{OnceCell, RefCell},
+    path::PathBuf,
+};
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
 
 thread_local! {
     static HOST: OnceCell<HostBridge> = const { OnceCell::new() };
@@ -78,10 +84,7 @@ extern "C" fn maka_refresh_eligible(awaiting_unlock: bool) -> bool {
         };
         // Never block UIKit on a busy bridge. The worker rechecks every
         // binding before dialing, so contention costs at most a spare wake.
-        host.bridge
-            .state
-            .try_lock()
-            .map_or(true, |state| state.has_refresh_target())
+        host.bridge().has_refresh_target_nonblocking()
     })
 }
 
@@ -93,10 +96,10 @@ extern "C" fn maka_refresh_start(ticket: u64) {
             unsafe { maka_refresh_finish(ticket, false) };
             return;
         };
-        let bridge = host.bridge.clone();
+        let bridge = host.bridge().clone();
         let cancel = CancellationToken::new();
         JOB.replace(Some(cancel.clone()));
-        host.bridge.runtime.spawn(async move {
+        host.bridge().runtime().spawn(async move {
             let success = bridge.refresh_all(&cancel).await;
             // SAFETY: completion checks the ticket on main, including after expiration.
             DispatchQueue::main()

@@ -26,7 +26,7 @@ export function StorageDemo() {
   };
 
   // Calls run in order: the read sees what earlier writes left, the
-  // write is in memory at once and reaches the disk in the background.
+  // write is in memory at once, and its promise resolves once it is on disk.
   (async () => {
     const count = (parseInt((await Storage.getItem(LAUNCHES)) ?? "", 10) || 0) + 1;
     launches.set(count);

@@ -92,6 +92,9 @@ pub(crate) struct KeyboardState {
     /// its key toggles (pressing it again turns it off) where the other
     /// modifier keys hold, so its direction comes from the flag.
     caps: Cell<bool>,
+    /// Active IME composition of a focused custom view listening with
+    /// `onTextInput`, owned by this surface.
+    pub(crate) custom_ime: RefCell<Option<crate::text_input::CustomIme>>,
 }
 
 impl Drop for KeyboardState {
@@ -200,6 +203,13 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
     if !listens(surface, &view) || seen(surface, event) {
         return false;
     }
+    // A listening view's composing and typing keys are the input method's
+    // (they reach it through `NSTextInputClient`), as a field's are.
+    if crate::text_input::custom_listening(&view)
+        && (crate::text_input::custom_composing(surface, &view) || types_text_input(event))
+    {
+        return false;
+    }
     // Before the key acts: the focus it moves shows (`focus-visible:`),
     // unless the key is a shortcut (held with Command, Control or Option).
     if !crate::input::modifiers(event.modifierFlags()).holds_shortcut() {
@@ -222,6 +232,16 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
     captured || typed_into
 }
 
+/// Whether `event` types text into a listening custom view (`onTextInput`):
+/// everything [`types_text`] takes plus plain Space.
+pub(crate) fn types_text_input(event: &NSEvent) -> bool {
+    let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+    if event.modifierFlags().intersects(held) {
+        return false;
+    }
+    event.keyCode() == SPACE || types_text(event)
+}
+
 /// Whether `event` types text into an input (`captureKeys="text"`): a key
 /// that types a character, or a dead key that composes one, with no
 /// Command or Control held. An input method composes from these same keys.
@@ -230,7 +250,7 @@ pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
 /// key. Named keys (Return, Tab, Escape, arrows, function keys), modifier
 /// keys and Space, which activates the focused button, stay where they
 /// are.
-fn types_text(event: &NSEvent) -> bool {
+pub(crate) fn types_text(event: &NSEvent) -> bool {
     let held = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
     if event.modifierFlags().intersects(held) {
         return false;
@@ -345,6 +365,11 @@ pub(crate) fn key_up(surface: &Surface, event: &NSEvent) -> bool {
     if !listens(surface, &view) || seen(surface, event) {
         return false;
     }
+    if crate::text_input::custom_listening(&view)
+        && crate::text_input::custom_composing(surface, &view)
+    {
+        return false;
+    }
     let mut key = key_event(surface, event, Phase::Up);
     key.is_composing = composing(surface, event);
     let captured = captures(surface, &view, event);
@@ -419,6 +444,7 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
 pub(crate) fn reset(surface: &Surface) {
     surface.keyboard.modifiers.borrow_mut().clear();
     surface.keyboard.last.set(None);
+    crate::text_input::custom_cancel(surface);
 }
 
 /// The app lost the keyboard focus (another app is in front, or it hid):
