@@ -278,7 +278,13 @@ import { MessageCheckbox, MessageSelectionBar } from './MessageSelectionBar';
 import { canShowReplyActions, canShowSenderMenu } from './replyActions';
 import { isFinalBody, replyShare, type ReplyShare } from './replyShare';
 import { watchRelatedSessions } from '../../state/sessions';
-import { bakaHistorySteps, bakaLiveStatus, bakaLiveSteps } from './bakaActivity';
+import {
+  bakaHistorySteps,
+  currentWorkStatus,
+  bakaLiveSteps,
+  actionLabel,
+  currentThinkingSummary,
+} from './bakaActivity';
 
 type ActivityEntry =
   | { kind: 'thinking'; key: string; text: string }
@@ -509,7 +515,13 @@ type ActivityRead = {
 
 function CollapsibleActivity(props: {
   activity: readonly ActivityEntry[];
-  live?: { waiting: boolean; runningTools: number; bakaStatus?: ReturnType<typeof bakaLiveStatus> };
+  live?: {
+    compact: boolean;
+    detail: string;
+    waiting: boolean;
+    runningTools: number;
+    workStatus: ReturnType<typeof currentWorkStatus>;
+  };
   history?: {
     summary?: ActivitySummary;
     bakaTurn?: DisplayTurn;
@@ -521,8 +533,7 @@ function CollapsibleActivity(props: {
   renderBody?: (entry: Accessor<ActivityBody>) => JSX.Element;
 }) {
   const localExpanded = signal(false);
-  const canExpand = () =>
-    !!props.history || props.activity.length > (props.live?.bakaStatus ? 1 : 0);
+  const canExpand = () => !!props.history || props.activity.length > (props.live?.compact ? 1 : 0);
   const expanded = () => props.history?.expanded ?? (canExpand() && localExpanded());
   const toggle = () => {
     hapticSelection();
@@ -560,28 +571,15 @@ function CollapsibleActivity(props: {
       : [],
   );
   const summaryText = () => {
-    if (props.live?.bakaStatus) return tr(props.live.bakaStatus);
+    if (props.live) return tr(props.live.workStatus);
     if (props.history?.bakaTurn) return tr('Activity');
     const counts = summary();
-    if (props.live?.waiting) return tr('Waiting for your response');
-    const toolCount = props.live?.runningTools ?? counts?.tools ?? 0;
-    if (!toolCount && counts?.tools) return tr('Preparing…');
-    const hasThink = (counts?.thoughts ?? 0) > 0;
-    if (toolCount > 0 && hasThink) {
-      return props.live
-        ? tr('Thinking · {count, plural, one {# tool running} other {# tools running}}…', {
-            count: toolCount,
-          })
-        : tr('Thought process · {count, plural, one {# tool} other {# tools}}', {
-            count: toolCount,
-          });
-    }
-    if (toolCount > 0) {
-      return props.live
-        ? tr('Running {count, plural, one {# tool} other {# tools}}…', { count: toolCount })
-        : tr('Used {count, plural, one {# tool} other {# tools}}', { count: toolCount });
-    }
-    return props.live ? tr('Thinking…') : tr('Thought process');
+    if (!counts?.tools) return tr('Thought process');
+    return counts.thoughts
+      ? tr('Thought process · {count, plural, one {# tool} other {# tools}}', {
+          count: counts.tools,
+        })
+      : tr('Used {count, plural, one {# tool} other {# tools}}', { count: counts.tools });
   };
 
   return (
@@ -641,6 +639,19 @@ function CollapsibleActivity(props: {
           </If>
         </View>
 
+        <If when={!expanded() && props.live?.detail}>
+          <Text
+            style={{
+              ...type.footnote,
+              color: token('muted-foreground'),
+              numberOfLines: 2,
+              textOverflow: 'ellipsis',
+              marginTop: 4,
+            }}
+          >
+            {props.live?.detail}
+          </Text>
+        </If>
         <If
           when={
             expanded() &&
@@ -716,13 +727,8 @@ function CollapsibleActivity(props: {
                     <If when={tool()}>
                       {(tool) => (
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                          <If
-                            when={
-                              !props.live?.bakaStatus &&
-                              (!props.history?.bakaTurn || tool().isError)
-                            }
-                          >
-                            <StatusDot kind={tool().isError ? 'error' : 'online'} size={6} />
+                          <If when={tool().isError}>
+                            <StatusDot kind="error" size={6} />
                           </If>
                           <Text
                             style={{
@@ -1671,22 +1677,22 @@ export function ChatScreen(
   };
   const liveActivity = computed<ActivityEntry[]>(() => {
     const preview = ctrl.livePreview();
-    if (isBot()) return preview.runId === ctrl.runTarget()?.runId ? bakaLiveSteps(preview, tr) : [];
+    if (preview.runId !== ctrl.runTarget()?.runId) return [];
+    if (isBot()) return bakaLiveSteps(preview, tr);
     return preview.activity.map((entry) =>
       entry.kind === 'thinking'
         ? entry
-        : { kind: 'tool', key: entry.key, label: entry.tool.name, isError: false },
+        : { kind: 'tool', key: entry.key, label: tr(actionLabel(entry.tool.name)), isError: false },
     );
   });
-  const bakaStatus = computed(() => {
-    if (!isBot()) return;
+  const workStatus = computed(() => {
     const run = ctrl.observation()?.run;
     if (!run || !isRunning()) return;
     const waiting = ctrl
       .pendingInteractions()
       .some(({ execution }) => execution.runId === run.runId);
     if (ctrl.stoppingTarget()?.phase === 'pending') return 'Stopping reply…' as const;
-    return bakaLiveStatus(run, ctrl.livePreview(), waiting);
+    return currentWorkStatus(run, ctrl.livePreview(), waiting);
   });
 
   const availableHeight = signal(windowSize().height);
@@ -4669,19 +4675,22 @@ export function ChatScreen(
               {/* Live Streaming Preview */}
               <If when={hasLivePreview()}>
                 <View style={{ width: '100%', gap: 4 }}>
-                  <If when={!isBot() || bakaStatus()}>
-                    <CollapsibleActivity
-                      activity={liveActivity()}
-                      live={{
-                        bakaStatus: bakaStatus(),
-                        waiting: isBot()
-                          ? bakaStatus() === 'Waiting for your response'
-                          : ctrl.observation()?.run?.state === 'waiting_for_user' ||
-                            ctrl.pendingInteractions().length > 0,
-                        runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
-                          .length,
-                      }}
-                    />
+                  <If when={workStatus()}>
+                    {(status) => (
+                      <CollapsibleActivity
+                        activity={liveActivity()}
+                        live={{
+                          compact: isBot(),
+                          workStatus: status(),
+                          detail: isBot()
+                            ? ''
+                            : currentThinkingSummary(status(), ctrl.livePreview()),
+                          waiting: status() === 'Waiting for your response',
+                          runningTools: ctrl.livePreview().tools.filter((tool) => tool.running)
+                            .length,
+                        }}
+                      />
+                    )}
                   </If>
                   <If when={ctrl.livePreview().body.trim().length > 0}>
                     <ChatMarkdown
