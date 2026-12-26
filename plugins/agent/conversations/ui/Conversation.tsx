@@ -8827,6 +8827,36 @@ export function Conversation(props: ConversationProps) {
     }),
   );
 
+  // A hot-pooled conversation stays mounted while another session shows; an
+  // external draft edit must be picked up when it is shown again.
+  let draftShown = untracked(props.visible);
+  effect(() => {
+    if (!props.visible()) {
+      draftShown = false;
+      return;
+    }
+    if (draftShown || !draftReady()) return;
+    draftShown = true;
+    untracked(() => {
+      void (async () => {
+        const idle = () =>
+          alive &&
+          !savingFailed() &&
+          saveTask === null &&
+          pendingDraft === null &&
+          !holding &&
+          heldDraft === null;
+        if (!idle()) return;
+        const stored = await loadDraft(client);
+        if (!idle() || !props.visible() || stored.revision === draftRevision) return;
+        draftRevision = stored.revision;
+        draft.set(stored.text);
+        quotes.set(stored.quotes ?? []);
+        attachments.restore(stored.attachments);
+      })().catch(report);
+    });
+  });
+
   let botReadThrough = 0;
   effect(() => {
     const latest = bot.latest();

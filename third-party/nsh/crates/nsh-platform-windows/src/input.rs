@@ -12063,6 +12063,8 @@ mod tests {
             ]
         );
 
+        // A pen losing capture may never see WM_POINTERLEAVE, so its cancel
+        // clears the hover before leaving.
         send(PointerKind::Down, 20.0, 20.0, 0, 1, 55, false, true);
         send(PointerKind::Cancel, 20.0, 20.0, 0, 0, 55, false, true);
         assert_eq!(
@@ -12070,6 +12072,7 @@ mod tests {
             vec![
                 (PointerKind::Down, 0, 55, false, true),
                 (PointerKind::Cancel, 0, 55, false, true),
+                (PointerKind::Leave, 0, 55, false, true),
             ]
         );
 
@@ -12357,11 +12360,16 @@ mod tests {
             ]
         );
 
+        // A pen losing capture clears the hover it was on.
         send(PointerKind::Down, 20.0, 20.0, 0, 1, 55, false, true);
         send(PointerKind::Cancel, 20.0, 20.0, 0, 0, 55, false, true);
         assert_eq!(
             summary(),
-            vec![(NativeKind::Down, None), (NativeKind::Cancel, None)]
+            vec![
+                (NativeKind::Down, None),
+                (NativeKind::Cancel, None),
+                (NativeKind::Leave, None),
+            ]
         );
 
         reset(&surface);

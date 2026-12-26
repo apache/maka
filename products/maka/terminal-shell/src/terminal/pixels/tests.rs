@@ -277,13 +277,11 @@ fn native_editor_focus_and_text_do_not_wait_for_another_pixel_frame() {
     assert_eq!(wakes.load(Ordering::SeqCst), before_queries);
     assert_eq!(count.get(), initial_count.get());
 
-    // The same registered handler must consult live focus: clicking a selectable
-    // target outside the editor stops paste without a paint to unregister it.
+    // Clicking selectable output keeps the editor focused (NSH 0.11 selection
+    // focus), so its live IME anchor still needs no paint to stay readable.
     click(96.0);
-    assert!(platform.input_caret_bounds().is_none());
-    assert!(platform.input_candidate_bounds().is_none());
-    insert("must not enter the old editor");
-    assert!(!paste("must not enter the old editor"));
+    assert_eq!(platform.input_caret_bounds(), Some(end));
+    assert_eq!(platform.input_candidate_bounds(), Some(end));
     click(32.0);
     assert_eq!(copied(), "a你好😀");
 
