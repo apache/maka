@@ -4080,6 +4080,7 @@ export function createConversationUi(
         }}
         style={{
           display: presentedHandle()?.selectingMessages() ? 'none' : 'flex',
+          flexDirection: 'column',
           flex: composerEmpty() ? 1 : 'initial',
           flexShrink: 1,
           minHeight: 0,
