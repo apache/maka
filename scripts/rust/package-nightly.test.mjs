@@ -75,30 +75,28 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
     macBuild.steps.some((step) => step.with?.name === 'v8-linux-arm64-staged'),
     'build-macos-arm64 should stage host Linux ARM64 V8 when unpinned',
   );
-  const swapStep = macBuild.steps.find((step) => step.name === 'Configure swap space for LLVM LTO');
+  const swapStep = macBuild.steps.find((step) => step.name === 'Configure swap space for LTO');
   assert.ok(swapStep && !swapStep.run.includes('/usr/share/swift'));
   assert.ok(
     !swapStep.run.includes('/swapfile') && swapStep.run.includes('/maka-lto-swapfile'),
     'swap step must use a dedicated swapfile path rather than colliding with runner /swapfile',
   );
-  assert.equal(
-    macBuild.env.CARGO_PROFILE_DIST_LTO,
-    "${{ inputs.channel == 'release' && 'fat' || 'thin' }}",
-  );
-  assert.equal(
-    macBuild.env.CARGO_PROFILE_DIST_CODEGEN_UNITS,
-    "${{ inputs.channel == 'release' && '1' || '16' }}",
-  );
+  assert.equal(macBuild.env.CARGO_PROFILE_DIST_LTO, undefined);
+  assert.equal(macBuild.env.CARGO_PROFILE_DIST_CODEGEN_UNITS, undefined);
   assert.ok(
     macBuild.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
     'build-macos-arm64 should reuse install-cargo-portable action',
   );
-  assert.ok(
-    !macBuild.steps.some((step) => step.uses === './.github/actions/setup-forge'),
-    'build-macos-arm64 must use standard LLVM rustc rather than Forge',
-  );
+  const forgeStep = macBuild.steps.find((step) => step.uses === './.github/actions/setup-forge');
+  assert.ok(forgeStep, 'build-macos-arm64 must use setup-forge for macOS cross-compilation');
+  assert.equal(forgeStep.with?.targets, 'aarch64-apple-darwin,wasm32-unknown-unknown');
   assert.equal(macPackage['runs-on'], 'macos-latest');
   assert.deepEqual(macPackage.needs, ['build-macos-arm64']);
+  assert.equal(
+    macPackage.if,
+    "${{ !cancelled() && needs.build-macos-arm64.result == 'success' }}",
+    'package-macos-arm64 must explicitly guard on build-macos-arm64 so skipped v8 ancestors never skip packaging',
+  );
   const macPkgStep = macPackage.steps.find((step) => step.id === 'package');
   const macPkgUpload = macPackage.steps.find((step) => step.with?.path === 'dist-out/*');
   assert.equal(macPkgUpload.with.name, '${{ inputs.channel }}-pkg-darwin-arm64');
