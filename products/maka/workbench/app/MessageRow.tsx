@@ -33,6 +33,7 @@ import type { SideMark } from './sideQuestions';
 import type { MessageSenders } from './messageSenders';
 import { Icon } from './Icon';
 import {
+  activityMessage,
   hasTextPrefix,
   isReplyWithActions,
   messageBytes,
@@ -404,13 +405,7 @@ export function MessageRow({
             ? origin
             : null;
         };
-        const remoteRoom = () => {
-          const value = row();
-          return (
-            value.role === 'user' && value.origin?.kind === 'room' && Boolean(value.origin.rootId)
-          );
-        };
-        if (sender() || scheduled() || remoteRoom()) {
+        if (row().role === 'user' && activityMessage(row().origin)) {
           const remoteLabel = (rootId: string, id: string) =>
             id + ' · ' + (senders?.rootName?.(rootId) ?? roomRootLabel([], rootId));
           const title = () => {
@@ -420,6 +415,8 @@ export function MessageRow({
                 title: task.title,
               });
             const rawOrigin = row().origin;
+            if (rawOrigin?.kind === 'room_space')
+              return `${tr('Room spaces')} · ${rawOrigin.spaceId}`;
             if (rawOrigin?.kind === 'room') {
               const roomName = rawOrigin.rootId
                 ? remoteLabel(rawOrigin.rootId, rawOrigin.sessionId)

@@ -362,7 +362,7 @@ test('a single outbox update survives a failed page read without duplicating ear
       finished: true,
       outcome: 'completed',
       sent: core.forTurn('t2').length > 0,
-      slept: false,
+      activity: 'awake',
     }),
     'replied',
   );

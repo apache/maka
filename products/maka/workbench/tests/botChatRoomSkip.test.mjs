@@ -19,8 +19,23 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createBotTranscriptCore, shouldAcknowledgeBotReply } from '../app/botTranscriptCore.ts';
-import { historyFollowPosition, historyFollowTail, roomOnlyTurns } from '../app/history.ts';
+import {
+  botTurnActivity,
+  botTurnEnding,
+  createBotTranscriptCore,
+  shouldAcknowledgeBotReply,
+} from '../app/botTranscriptCore.ts';
+import {
+  HistoryRows,
+  historyFollowPosition,
+  historyFollowTail,
+  roomOnlyTurns,
+  roomTurnNeedsBackfill,
+  chatTurnVisibility,
+  userAuthored,
+} from '../app/history.ts';
+import { projectProcessGroups, turnOutcome } from '../app/processGroups.ts';
+import { buildTurnNavigationItems } from '../app/turnNavigationCore.ts';
 
 const SESSION = 'bot-session';
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -227,4 +242,133 @@ test('shouldAcknowledgeBotReply clears unread at or past the latest reply and wh
     }),
     false,
   );
+});
+
+test('Room Space wakes stay in the trajectory and never replace direct input', () => {
+  const wake = row('w', 'Space wake', 2, {
+    role: 'user',
+    turnId: 'turn',
+    origin: { kind: 'room_space', roomId: 'room-1', spaceId: 'wake', seatId: 'agent-1' },
+  });
+  const mention = row('r', 'Mention', 1, {
+    role: 'user',
+    turnId: 'turn',
+    origin: { kind: 'room', sessionId: 'room-1', messageId: 'rm-1', author: { kind: 'human' } },
+  });
+  const direct = row('d', 'Direct', 1, { role: 'user', turnId: 'turn' });
+  assert.deepEqual([...roomOnlyTurns([wake])], ['turn']);
+  const folded = { ...wake, text: '', messageId: undefined, work: { messages: 1 } };
+  assert.equal(roomOnlyTurns([folded]).size, 0);
+  assert.equal(roomOnlyTurns([folded, wake]).size, 0);
+  const fork = { kind: 'snapshot', path: ['branch'], snapshot: 's' };
+  const inherited = { ...folded, position: { ...wake.position, ...fork } };
+  assert.equal(roomOnlyTurns([inherited]).size, 1);
+  assert.equal(roomOnlyTurns([{ ...inherited, origin: mention.origin }]).size, 1);
+  const human = { ...direct, position: { ...direct.position, ...fork } };
+  assert.equal(roomOnlyTurns([inherited, human]).size, 0);
+  const mixed = { ...inherited, origin: undefined, work: { messages: 2 } };
+  assert.equal(roomOnlyTurns([mixed, { ...wake, position: inherited.position }]).size, 0);
+  assert.equal(userAuthored(mixed), false);
+  const scheduled = { ...folded, origin: { kind: 'automation', automationId: 'a', title: 'A' } };
+  assert.equal(roomOnlyTurns([scheduled, wake]).size, 0);
+  const thought = { ...scheduled, role: 'assistant', field: 'thinking', position: human.position };
+  assert.equal(roomOnlyTurns([inherited, thought]).size, 0);
+  assert.deepEqual([...roomOnlyTurns([mention, wake])], ['turn']);
+  assert.equal(roomOnlyTurns([direct, wake]).size, 0);
+  assert.equal(roomOnlyTurns([wake, direct]).size, 0);
+  assert.equal(historyFollowTail([direct, wake], 'chat'), direct);
+  assert.equal(historyFollowTail([direct, wake], 'conversation'), wake);
+  assert.equal(historyFollowTail([direct, wake], 'chat', true), wake);
+
+  const projected = projectProcessGroups({
+    rows: [direct, wake],
+    toolActivity: [],
+    activeTurnId: 'turn',
+  });
+  assert.deepEqual(
+    projected.entries.map((entry) => entry.kind),
+    ['message', 'process'],
+  );
+  assert.equal(projected.rowsById.get(projected.entries[0].rowId), direct);
+  assert.equal(projected.rowsById.get(projected.entries[1].rowIds[0]), wake);
+});
+
+test('folded live Room inputs need earlier pages without hiding an admitted mixed turn', () => {
+  const direct = row('d', 'Direct', 1, { role: 'user', turnId: 'turn' });
+  for (const kind of ['room', 'room_space']) {
+    const wake = row('w', 'Wake', 2, { role: 'user', turnId: 'turn', origin: { kind } });
+    const folded = { ...wake, messageId: undefined, text: '', work: { messages: 1 } };
+    assert.equal(roomTurnNeedsBackfill([folded]), true);
+    assert.equal(roomTurnNeedsBackfill([folded, wake]), true);
+    assert.equal(roomTurnNeedsBackfill([direct, folded, wake]), false);
+    assert.equal(roomOnlyTurns([folded, wake]).size, 0);
+    assert.equal(chatTurnVisibility([folded, wake]), 'visible');
+    assert.equal(chatTurnVisibility([wake]), 'room');
+    assert.equal(chatTurnVisibility([wake, direct]), 'visible');
+  }
+});
+
+test('Bot projection keeps compaction and explicit replies without a spurious unanswered note', () => {
+  const compact = row('c', '', 3, {
+    turnId: 'turn',
+    role: 'compaction',
+    timing: { startedAt: 1, finished: { outcome: 'completed', at: 3 } },
+    compaction: { durationMs: 2 },
+  });
+  const direct = row('d', 'Hello', 1, { role: 'user', turnId: 'turn' });
+  const sleep = row('s', '', 2, {
+    role: 'tool_call',
+    turnId: 'turn',
+    tool: {
+      toolUseId: 'sleep',
+      call: { name: 'sleep', position: { kind: 'live', sequence: 2, itemIndex: 0 } },
+    },
+  });
+  const ending = (rows, sent) => {
+    const section = projectProcessGroups({ rows, toolActivity: [], activeTurnId: null });
+    const turn = section.turns.get('turn');
+    assert.equal(turnOutcome(turn), 'completed');
+    assert.ok(
+      section.entries.some(
+        (entry) => entry.kind === 'message' && section.rowsById.get(entry.rowId) === compact,
+      ),
+    );
+    return botTurnEnding({
+      finished: !turn.active,
+      outcome: turnOutcome(turn),
+      sent,
+      activity: botTurnActivity(section.rowsById.values()).get('turn'),
+    });
+  };
+  assert.equal(ending([compact], false), 'other');
+  assert.equal(ending([compact], true), 'replied');
+  assert.equal(ending([direct, compact], false), 'unanswered');
+  assert.equal(ending([direct, sleep, compact], false), 'quiet');
+  assert.equal(ending([{ ...direct, foldedWork: { slept: true } }, compact], false), 'quiet');
+});
+
+test('a folded wake anchors the Bot SendUser reply without creating a direct prompt', () => {
+  const rows = new HistoryRows();
+  const anchor = row(undefined, '', 1, {
+    role: 'user',
+    turnId: 'sent',
+    origin: null,
+    work: { messages: 1 },
+  });
+  rows.put([anchor]);
+  assert.equal(historyFollowTail(rows.ordered, 'chat', true), anchor);
+  const navigation = (messages) =>
+    buildTurnNavigationItems({
+      landmarks: { through: 1, items: [] },
+      userRows: rows.userRows.values(),
+      rowsByTurn: rows.byTurn,
+      reading: 'chat',
+      botView: 'bot',
+      botMessagesForTurn: () => messages,
+    });
+  assert.deepEqual(navigation([]), []);
+  const [reply] = navigation([{ turnId: 'sent', text: 'Personal alert' }]);
+  assert.equal(reply.label, 'Personal alert');
+  assert.equal(reply.botReply, true);
+  assert.deepEqual(reply.anchor.position, anchor.position);
 });
