@@ -373,7 +373,7 @@ async fn lists_the_same_long_session_title_and_workspace_as_preview_and_filters_
                 include_archived: true,
                 ..super::query()
             },
-            Some(cache),
+            Some(cache.clone()),
         )
         .await
         .unwrap();
@@ -384,6 +384,37 @@ async fn lists_the_same_long_session_title_and_workspace_as_preview_and_filters_
         relative.entries[0].path,
         "project/long/session.v4.jsonl.zstd"
     );
+    write(
+        h.root.path(),
+        "sessions/.segments/fc66f021c67d064c1490a12b5a4d4d2f5167ca692a16ca12f1f3a4cda29a6fa9.json",
+        br#"{"id":"long","database":"sessions.sqlite"}"#,
+        22,
+    );
+    let direct_selection = Selection {
+        source_id: direct.id,
+        path: relative.entries[0].path.clone(),
+        ..selection.clone()
+    };
+    for (source, view, selected) in [
+        (&h.source, &h.views, &selection),
+        (&direct, &views, &direct_selection),
+    ] {
+        let all = Query {
+            include_archived: true,
+            ..super::query()
+        };
+        let page = source
+            .catalog_with_cache(view, all, Some(cache.clone()))
+            .await
+            .unwrap();
+        assert!(page.entries.is_empty());
+        assert!(matches!(
+            source
+                .read_exact(view, selected, &mut Messages::default())
+                .await,
+            Err(Error::Invalid(_))
+        ));
+    }
     h.scope.finish().await.unwrap();
 }
 

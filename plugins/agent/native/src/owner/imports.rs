@@ -20,11 +20,9 @@
 //! Explicit source reads and one atomic publication into this Agent's history.
 use super::*;
 use maka_capabilities::call::Scope;
-use maka_event_log::{StoreError, root_store::DataWriter};
+use maka_event_log::{EventLog, StoreError, connection::Query, root_store::DataWriter};
 use maka_plugin_core::operation::{OperationOutcome, OperationResult, RecoveryRef};
-use maka_plugin_core::storage::Data;
-use maka_plugin_core::storage::Mutation;
-use maka_plugin_core::storage::Namespace;
+use maka_plugin_core::storage::{Data, Mutation, Namespace};
 use maka_session_import::{catalog, source};
 
 mod access;
@@ -159,7 +157,66 @@ impl Failure {
 }
 struct Sources {
     revision: u64,
+    harness_revision: Option<u64>,
     sources: Vec<ImportSource>,
+}
+
+struct ReadSources(String);
+
+impl Query for ReadSources {
+    type Output = Sources;
+
+    fn execute(self, connection: &rusqlite::Connection) -> Result<Sources, StoreError> {
+        let namespace = namespace();
+        let read =
+            |key: &str| EventLog::read_plugin_data_in_transaction(connection, &namespace, key);
+        let primary = read(&self.0)?;
+        let harness = read(&format!("{}.deepseek_harness", self.0))?;
+        let mut result = Sources {
+            revision: primary.as_ref().map_or(0, |record| record.revision),
+            harness_revision: harness.as_ref().map(|record| record.revision),
+            sources: Vec::new(),
+        };
+        for record in [primary, harness].into_iter().flatten() {
+            if let Data::Present(value) = record.data {
+                result
+                    .sources
+                    .extend(serde_json::from_value::<Vec<ImportSource>>(value)?);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl Sources {
+    fn mutations(&mut self, key: String) -> Result<Vec<Mutation>, Failure> {
+        // The .128 Host rejects the entire import_sources array on an unknown location kind.
+        let is_harness = |source: &ImportSource| {
+            matches!(source.location, ImportLocation::DeepseekHarness { .. })
+        };
+        self.sources.sort_by_key(is_harness);
+        let (primary, harness) = self
+            .sources
+            .split_at(self.sources.partition_point(|source| !is_harness(source)));
+        let encode = |sources: &[ImportSource]| {
+            serde_json::to_value(sources)
+                .map(Data::Present)
+                .map_err(|_| Failure::Invalid)
+        };
+        let mut mutations = vec![Mutation {
+            key,
+            expected_revision: (self.revision != 0).then_some(self.revision),
+            data: encode(primary)?,
+        }];
+        if !harness.is_empty() || self.harness_revision.is_some() {
+            mutations.push(Mutation {
+                key: format!("{}.deepseek_harness", mutations[0].key),
+                expected_revision: self.harness_revision,
+                data: encode(harness)?,
+            });
+        }
+        Ok(mutations)
+    }
 }
 pub(super) fn adapter_name(location: &ImportLocation) -> &'static str {
     match location {
@@ -201,19 +258,11 @@ impl Owner {
     }
 
     async fn import_sources(&self) -> Result<Sources, Failure> {
-        let record = self
-            .store
-            .plugin_data(&namespace(), &format!("{}import_sources", self.prefix))
+        self.store
+            .data_writer()?
+            .query(ReadSources(format!("{}import_sources", self.prefix)))
             .await
-            .map_err(|_| Failure::Unavailable)?;
-        let revision = record.as_ref().map_or(0, |record| record.revision);
-        let sources: Vec<ImportSource> = match record.map(|record| record.data) {
-            None | Some(Data::Deleted) => vec![],
-            Some(Data::Present(value)) => {
-                serde_json::from_value(value).map_err(|_| Failure::Unavailable)?
-            }
-        };
-        Ok(Sources { revision, sources })
+            .map_err(Failure::from)
     }
     async fn import_source(
         &self,
@@ -624,14 +673,7 @@ impl Owner {
                     .store
                     .prepare_plugin_data_batch(
                         &namespace(),
-                        vec![Mutation {
-                            key: format!("{}import_sources", self.prefix),
-                            expected_revision: (current.revision != 0).then_some(current.revision),
-                            data: Data::Present(
-                                serde_json::to_value(&current.sources)
-                                    .map_err(|_| Failure::Invalid)?,
-                            ),
-                        }],
+                        current.mutations(format!("{}import_sources", self.prefix))?,
                         &writer,
                     )
                     .map_err(Failure::from)?;

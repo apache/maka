@@ -504,7 +504,7 @@ export function createImportSettings(
       if (!alive || myLoadGen !== loadGeneration || myPreviewGen !== previewGeneration) return;
       if (page.kind === 'preview') {
         batch(() => {
-          preview.set(page.preview);
+          preview.set({ ...currentPreview, next: page.preview.next, items: page.preview.items });
           previewItems.set([...previewItems(), ...page.preview.items]);
           loadingMorePreview.set(false);
         });
@@ -608,7 +608,7 @@ export function createImportSettings(
             },
           });
           if (page.kind === 'catalog') {
-            if (reset && page.archiveStatusUnknown && !firstError) {
+            if (reset && !archived && page.archiveStatusUnknown && !firstError) {
               firstError = tr(
                 'DeepSeek Harness archive status is unknown. Select the .dsh folder with a valid workspace.json or enable Include archived to browse all conversations.',
               );

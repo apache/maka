@@ -81,12 +81,16 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.wait_for("text:Antigravity design session").unwrap();
     app.wait_for("text:Settings view ready.").unwrap();
     app.wait_for("text:closed:0").unwrap();
+    let archive_notice = "text:/DeepSeek Harness archive status is unknown/";
+    app.wait_for(archive_notice).unwrap();
 
     // Open Filters popover, toggle Include archived, and filter by project folder.
     app.press("id:import-filters-button").unwrap();
     app.wait_for("text:Project folder").unwrap();
     app.press("role:switch[Include archived]").unwrap();
     app.wait_for("text:Old archived chat").unwrap();
+    app.wait_for_gone(archive_notice, Duration::from_secs(3))
+        .unwrap();
 
     app.press("role:button[Maka Repo]").unwrap();
     app.wait_for_gone("text:Old archived chat", Duration::from_secs(3))
@@ -101,7 +105,9 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.press("id:import-entry-sess_archived").unwrap();
     app.wait_for("text:An attachment is missing or damaged. Restore it in the source folder and reopen this preview to import.").unwrap();
     app.wait_for("text:copy:blocked").unwrap();
+    app.press("role:button[Load more messages]").unwrap();
     app.wait_for("text:Settings view ready.").unwrap();
+    app.wait_for("text:copy:blocked").unwrap();
     app.press("id:import-entry-sess_active").unwrap();
     app.wait_for("text:copy:ready").unwrap();
 
@@ -132,6 +138,13 @@ fn import_settings_filters_sources_subpage_back_and_import_open_work_end_to_end(
     app.wait_for("text:DeepSeek Harness").unwrap();
     app.wait_for("text:Default folder: ~/.dsh").unwrap();
     app.wait_for("text:OpenCode database").unwrap();
+    app.press("role:button[Remove source DeepSeek Harness]")
+        .unwrap();
+    app.wait_for_gone(
+        "role:button[Remove source DeepSeek Harness]",
+        Duration::from_secs(3),
+    )
+    .unwrap();
     app.press("role:button[Remove source Antigravity]").unwrap();
     app.wait_for_gone(
         "role:button[Remove source Antigravity]",

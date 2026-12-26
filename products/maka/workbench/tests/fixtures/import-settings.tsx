@@ -51,6 +51,12 @@ function Fixture() {
       path: '/Users/dev/.claude',
     },
     {
+      id: 'src_dsh',
+      name: 'DeepSeek Harness',
+      location: { kind: 'deepseek_harness' as const, path: '/Users/dev/.dsh/sessions' },
+      path: '/Users/dev/.dsh/sessions',
+    },
+    {
       id: 'src_anti',
       name: 'Antigravity',
       location: { kind: 'antigravity' as const, path: '/Users/dev/.gemini/antigravity' },
@@ -95,6 +101,9 @@ function Fixture() {
             | undefined;
           const source = input?.source as { id?: string } | undefined;
           const includeArchived = Boolean(query?.includeArchived);
+          if (source?.id === 'src_dsh') {
+            return { kind: 'catalog', source, archiveStatusUnknown: true, entries: [], next: null };
+          }
           const cwd = typeof query?.cwd === 'string' ? query.cwd : null;
           const allEntries =
             source?.id === 'src_anti'
@@ -143,6 +152,11 @@ function Fixture() {
           const entry = input?.entry as { sessionId?: string; path?: string } | undefined;
           const source = input?.source as { id?: string; revision?: number } | undefined;
           const id = entry?.sessionId ?? 'sess_active';
+          const archived = id === 'sess_archived';
+          const messages = [
+            { index: 0, kind: 'user', text: 'Check import settings', truncated: false },
+            { index: 1, kind: 'assistant', text: 'Settings view ready.', truncated: false },
+          ];
           return {
             kind: 'preview',
             preview: {
@@ -164,12 +178,9 @@ function Fixture() {
               records: 2,
               bytes: 512,
               incompleteTail: false,
-              attachmentsUnavailable: id === 'sess_archived',
-              items: [
-                { index: 0, kind: 'user', text: 'Check import settings', truncated: false },
-                { index: 1, kind: 'assistant', text: 'Settings view ready.', truncated: false },
-              ],
-              next: null,
+              attachmentsUnavailable: archived && input?.after === 0,
+              items: archived ? [messages[Number(input?.after)]] : messages,
+              next: archived && input?.after === 0 ? 1 : null,
             },
           };
         }

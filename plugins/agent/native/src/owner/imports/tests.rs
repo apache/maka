@@ -905,6 +905,52 @@ impl maka_event_log::connection::Query for AdoptedImport {
     }
 }
 
+struct SharedImportSources;
+impl maka_event_log::connection::Query for SharedImportSources {
+    type Output = Value;
+
+    fn execute(self, c: &rusqlite::Connection) -> Result<Value, maka_event_log::StoreError> {
+        let sources: String = c.query_row(
+            "SELECT value_json FROM plugin_data WHERE package_id = ?1 AND key GLOB '*import_sources'",
+            [crate::IMPLEMENTATION],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&sources)?)
+    }
+}
+
+#[tokio::test]
+async fn harness_registration_keeps_existing_sources_readable_by_older_hosts() {
+    let fixture = ImportFixture::open().await;
+    let (_, revision) = fixture.register_codex_source().await;
+    let original = fixture.query(json!({"kind":"sources"})).await;
+    let root = fixture.source_root.join(".dsh");
+    std::fs::create_dir_all(&root).unwrap();
+    let save = json!({
+        "kind": "save_source", "revision": revision, "id": null, "name": "DeepSeek Harness",
+        "location": {"kind": "deepseek_harness", "path": root.to_string_lossy()}
+    });
+    let added = fixture.mutate("import", save.clone()).await;
+    assert_eq!(added["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        fixture.data.query(SharedImportSources).await.unwrap(),
+        original["sources"]
+    );
+    assert_eq!(fixture.query(json!({"kind":"sources"})).await, added);
+    assert_eq!(fixture.mutate("import", save).await["kind"], "changed");
+    let removed = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind":"remove_source", "revision":added["revision"], "id":added["sources"][1]["id"]
+            }),
+        )
+        .await;
+    assert_eq!(removed["sources"], original["sources"]);
+    assert_eq!(fixture.query(json!({"kind":"sources"})).await, removed);
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
     let fixture = ImportFixture::open().await;
@@ -1025,7 +1071,9 @@ async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
     let mut next = request.clone();
     next["after"] = preview["preview"]["next"].clone();
     next["digest"] = preview["preview"]["selection"]["digest"].clone();
+    std::fs::write(files.join(digest), b"xyz").unwrap();
     let tail = fixture.query(next).await;
+    assert_ne!(tail["preview"]["attachmentsUnavailable"], true);
     let tail_items = &tail["preview"]["items"];
     assert_eq!(tail_items[0]["kind"], "tool_call");
     assert_eq!(tail_items[1]["kind"], "tool_result");
@@ -1039,7 +1087,6 @@ async fn deepseek_harness_previews_and_copies_the_visible_conversation() {
         "kind":"copy","selection":preview["preview"]["selection"],
         "path":fixture.workspace_dir.to_string_lossy(),"title":"Changed DSH"
     });
-    std::fs::write(files.join(digest), b"xyz").unwrap();
     assert_eq!(
         fixture.mutate("import", copy.clone()).await["kind"],
         "changed"

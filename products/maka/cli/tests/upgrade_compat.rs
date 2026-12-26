@@ -1243,6 +1243,8 @@ struct CapsuleManifest {
     memory_body: String,
     #[serde(default)]
     automatic_memory: Option<AutomaticMemoryCapsule>,
+    #[serde(default)]
+    import_sources: Option<Value>,
     checkpoint_revision: Value,
     portable_archive: String,
     session_data_key: String,
@@ -3586,6 +3588,36 @@ async fn install_outdated_baseline(root: &Path, source: &DeploymentRef) -> Deplo
     outdated
 }
 
+async fn seed_import_sources(client: &Client, home: &Path) -> Value {
+    let mut page = call(
+        client,
+        "agent",
+        "imports",
+        json!({"kind":"sources"}),
+        Attachments::new(),
+    )
+    .await;
+    for (kind, folder) in [("codex", ".codex"), ("deepseek_harness", ".dsh")] {
+        let path = home.join(folder);
+        tokio::fs::create_dir_all(&path).await.unwrap();
+        page = call(
+            client,
+            "agent",
+            "import",
+            json!({
+                "kind": "save_source", "revision": page["revision"], "id": null, "name": kind,
+                "location": {"kind": kind, "path": path}
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(page["kind"], "sources", "{page}");
+    }
+    assert_eq!(page["sources"][0]["location"]["kind"], "codex");
+    assert_eq!(page["sources"][1]["location"]["kind"], "deepseek_harness");
+    page
+}
+
 async fn produce_capsule(
     bin: &Path,
     capsule_dir: &Path,
@@ -3987,6 +4019,7 @@ async fn produce_capsule(
         let _ = recall_search(&client, &nonce).await;
 
         let automatic_memory = Some(seed_automatic_memory(&client, &dirs.workspace, &connection_id).await);
+        let import_sources = Some(seed_import_sources(&client, &dirs.home).await);
 
         // 7. Workspace Checkpoint + Portable archive export.
         let preview = call(
@@ -4225,6 +4258,7 @@ async fn produce_capsule(
             memory_id,
             memory_body,
             automatic_memory,
+            import_sources,
             checkpoint_revision,
             portable_archive: portable_archive_name,
             session_data_key: "compat_capsule_state".into(),
@@ -5586,6 +5620,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(legacy_automatic["enabled"], false);
         assert!(legacy_automatic["pendingThrough"].is_null());
         assert_eq!(legacy_automatic["receipts"], json!([]));
+        if let Some(sources) = &manifest.import_sources {
+            let restored = call(&client, "agent", "imports", json!({"kind":"sources"}), Attachments::new()).await;
+            assert_eq!(&restored, sources);
+        }
         {
             let automatic = match &manifest.automatic_memory {
                 Some(automatic) => automatic.clone(),

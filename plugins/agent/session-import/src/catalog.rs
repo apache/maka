@@ -273,9 +273,14 @@ fn scan(
         }
         let mut has_projects = false;
         for (root, archived) in roots {
+            let mut has_segments = false;
             let mut directories = vec![(root, 0)];
             while let Some((directory, depth)) = directories.pop() {
                 let result = reader.visit_directory(&directory, Symlinks::Reject, |item| {
+                    if format == Format::DeepseekHarness && depth == 0 && item.name == ".segments" {
+                        has_segments = true;
+                        return Ok(());
+                    }
                     let path = if directory.is_empty() {
                         item.name.clone()
                     } else {
@@ -362,7 +367,12 @@ fn scan(
                             }
                             entry.archived = true;
                         }
-                        if matches_query(&entry, &query) {
+                        if matches_query(&entry, &query)
+                            && !(has_segments
+                                && crate::deepseek_harness::sqlite_routed(
+                                    &reader, base, &entry.id,
+                                )?)
+                        {
                             candidates.insert(key, entry);
                             if candidates.len() > query.limit + 1 {
                                 candidates.pop_last();

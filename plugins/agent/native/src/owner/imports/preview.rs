@@ -79,6 +79,7 @@ impl Preview {
         for media in media {
             match media.body {
                 MediaBody::File(file) => file.close().await?,
+                MediaBody::ContentAddressed(_) if self.after != 0 => continue,
                 MediaBody::ContentAddressed(file) => {
                     let (path, bytes) = file.reference();
                     let key = (path.to_owned(), bytes);

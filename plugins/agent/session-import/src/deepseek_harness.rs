@@ -33,11 +33,12 @@ use maka_agent_facts::{
     tool_output::ToolOutput,
 };
 use maka_capabilities::filesystem::{
-    PinnedFile, ReadDirectory, ReadError, ReadViewInput, Reader, Symlinks,
+    OpenFile, PinnedFile, ReadDirectory, ReadError, ReadViewInput, Reader, Symlinks,
     entries::{Kind, ReadFile},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -123,6 +124,23 @@ fn generation(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+pub(crate) fn sqlite_routed(reader: &Reader<'_>, base: &str, id: &str) -> Result<bool, Error> {
+    let hash = hex::encode(Sha256::digest(id.as_bytes()));
+    let path = if base.is_empty() {
+        format!(".segments/{hash}.json")
+    } else {
+        format!("{base}/.segments/{hash}.json")
+    };
+    match reader.file_info(OpenFile {
+        path,
+        symlinks: Symlinks::Reject,
+    }) {
+        Ok(_) => Ok(true),
+        Err(ReadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn latest(reader: &Reader<'_>, directory: &str) -> Result<Option<String>, Error> {
     let mut latest = None;
     let result = reader.visit_directory(directory, Symlinks::Reject, |item| {
@@ -189,10 +207,10 @@ pub(crate) async fn validate_selection(
     let (parent, _) = path
         .rsplit_once('/')
         .ok_or(Error::Invalid("invalid DeepSeek Harness path"))?;
-    let expected_depth = if dir.location().ends_with("sessions") {
-        3
+    let (base, expected_depth) = if dir.location().ends_with("sessions") {
+        ("", 3)
     } else {
-        4
+        ("sessions", 4)
     };
     if path.split('/').count() != expected_depth
         || log_version(path, &selection.session_id).is_none()
@@ -200,8 +218,14 @@ pub(crate) async fn validate_selection(
         return Err(Error::Invalid("invalid DeepSeek Harness selection"));
     }
     let parent = parent.to_owned();
+    let id = selection.session_id.clone();
     let current = dir
-        .with_reader(move |reader| latest(&reader, &parent))
+        .with_reader(move |reader| {
+            if sqlite_routed(&reader, base, &id)? {
+                return Err(Error::Invalid("DeepSeek Harness session moved to SQLite"));
+            }
+            latest(&reader, &parent)
+        })
         .await??;
     if current.as_ref() != Some(path) {
         return Err(Error::Invalid("DeepSeek Harness generation has changed"));
