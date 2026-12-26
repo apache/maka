@@ -24,6 +24,8 @@ mod browser;
 mod browser_clipboard;
 mod browser_files;
 pub use browser_files::{BrowserAssetDirectory, BrowserAssetFiles, FilesFuture};
+mod completion;
+pub use completion::{Completion, Prompt, Turn};
 pub mod cursor;
 pub mod desktop;
 mod driver;

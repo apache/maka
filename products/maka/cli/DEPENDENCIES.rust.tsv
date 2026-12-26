@@ -595,6 +595,7 @@ maka-computer-use@0.4.0		X
 maka-config@0.4.0		X																	
 maka-decisions-api-native@0.4.0		X																	
 maka-decisions-api@0.4.0		X																	
+maka-desktop-script@0.4.0		X																	
 maka-desktop-shell@0.4.0		X																	
 maka-docx-preview@0.4.0		X																	
 maka-event-log@0.4.0		X																	
@@ -755,6 +756,7 @@ num-rational@0.4.2		X										X
 num-traits@0.2.19		X										X							
 num@0.4.3		X										X							
 objc2-app-kit@0.3.2		X										X							X
+objc2-application-services@0.3.2		X										X							X
 objc2-authentication-services@0.3.2		X										X							X
 objc2-av-foundation@0.3.2		X										X							X
 objc2-cf-network@0.3.2		X										X							X

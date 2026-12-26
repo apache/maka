@@ -116333,6 +116333,11 @@ export const contracts: {
             type: 'object',
             additionalProperties: false,
             properties: {
+              goal: {
+                type: ['string', 'null'],
+                description:
+                  'The whole desktop task as the person asked for it, unchanged. Runs it to its end and returns the answer. macOS only; pass nothing else with it.',
+              },
               target: {
                 anyOf: [
                   {

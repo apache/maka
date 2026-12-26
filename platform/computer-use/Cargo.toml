@@ -46,6 +46,7 @@ native-desktop = [
     "dep:image",
     "dep:tracing",
     "dep:regex",
+    "dep:maka-desktop-script",
 ]
 
 [dependencies]
@@ -104,6 +105,7 @@ imagesize.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-segmentation = { workspace = true, optional = true }
 platform-macos = { git = "https://github.com/maka-agent/cua", rev = "9ef3b19bd794b7176bd54e4df4f22404ca4707a7", optional = true }
+maka-desktop-script = { workspace = true, optional = true }
 core-foundation = { version = "0.10.1", optional = true }
 objc2 = { version = "0.6.5" }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSString", "NSURL"] }

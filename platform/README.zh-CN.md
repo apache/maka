@@ -37,6 +37,7 @@
 | `maka-process` | [`process/`](process/src/lib.rs) | 进程组、管道、Unix PTY / Windows ConPTY 与物理资源回收跟踪 |
 | `maka-network` | [`network/`](network/src/lib.rs) | TLS/HTTP 连接管理、代理配置与受限目标网关 |
 | `maka-computer-use` | [`computer-use/`](computer-use/README.zh-CN.md) | 驱动原生桌面无障碍接口与浏览器扩展的独立 JavaScript REPL |
+| `maka-desktop-script` | [`desktop-script/`](desktop-script/src/lib.rs) | 让模型一次回复写出脚本、逐行执行完成桌面目标的脚本引擎（macOS 无障碍接口） |
 | `maka-transport` | [`transport/`](transport/src/lib.rs) | 前端壳层/CLI 与 Host 之间的本地 IPC 帧传输 |
 | `maka-background-health` | [`background-health/`](background-health/src/lib.rs) | 后台进程与任务的存活探测 |
 | `maka-presentation` | [`presentation/`](presentation/src/lib.rs) | 工具活动与会话历史的结构化展示描述 |

@@ -7138,6 +7138,10 @@ export interface ComputerBrowserPreparationHeader {
 }
 export interface DesktopRequest {
   /**
+   * The whole desktop task as the person asked for it, unchanged. Runs it to its end and returns the answer. macOS only; pass nothing else with it.
+   */
+  goal?: string | null;
+  /**
    * Target window ("w<id>", app name, or { app, windowId }) or "screen". Omit to reuse the current target or frontmost window.
    */
   target?: DesktopTarget | null;

@@ -684,6 +684,7 @@
     "cargo:num@0.4.3 registry+https://github.com/rust-lang/crates.io-index": "9b6fb5bbdddf6805d3911006a74b5e2c9d473a26acba7b1e18d347132ed6db15",
     "cargo:numtoa@0.2.4 registry+https://github.com/rust-lang/crates.io-index": "0bcde9ae11f12452c3e2e6e709bf809515f93ecc69efb435766c85d83e5f9f65",
     "cargo:objc2-app-kit@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "a7950de2a19d636b86c637ee421a619498c09d8112d047014ba00a1689d48d8d",
+    "cargo:objc2-application-services@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "fc11f5f134ddb9c05e94c2da3049a6ddd0dc6f5e64c916dbf7687fb8806c1710",
     "cargo:objc2-cf-network@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "4052d6ca7508eb14079f867dfbf5a0bf14792b6cba244aecc0f8f2bcfe89e854",
     "cargo:objc2-cloud-kit@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "092a3933a1891bfbbebf51e9e2c70f88c5460ebc14395b0693904a5dfc5d4412",
     "cargo:objc2-core-data@0.3.2 registry+https://github.com/rust-lang/crates.io-index": "769092943df04d9c0ff1126d5377a8f7f37af3901b16cac2a40ffbc5d097792d",
@@ -1392,5 +1393,5 @@
     "npm:zod@4.6.7 https://registry.npmjs.org/zod/-/zod-4.6.7.tgz sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==": "8d405b2be44c8f37150acc9a7b5f1cf6103ddc26b043e56d34625b1c45d3a2ff",
     "npm:zwitch@2.0.4 https://registry.npmjs.org/zwitch/-/zwitch-2.0.4.tgz sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A==": "d6af4b7a0a381022132ffdda3dc6f2d83009b894cfbe9396726756a65229dc79"
   },
-  "sha256": "d12f48816b15ba421532f302a2134da551108aee534d961bffdc4a8a98b4b990"
+  "sha256": "3980edab6bd0730e4c50f8cbf3e555b13fb6e3ae0ee667fd672695a57d4f7110"
 }

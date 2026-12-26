@@ -51,6 +51,8 @@ pub struct CellChange {
     pub at: UnixMillis,
     pub event: CellEvent,
 }
+const DESKTOP_HINT: &str = "Desktop operates the apps of this computer like a person: it opens them, clicks, types and reads. When the request names an app or a window, do it there, also when Shell or your own knowledge could answer (a sum in Calculator, a version in System Settings):";
+
 impl CellChange {
     pub fn new(event: CellEvent, at: UnixMillis) -> Self {
         Self {
@@ -354,7 +356,33 @@ impl CodeCells {
     }
 
     pub fn cell_definitions(&self, availability: &Availability) -> Vec<ToolDefinition> {
-        Self::cell_definitions_for(availability, self.0.executor.language())
+        let language = self.0.executor.language();
+        let mut definitions = Self::cell_definitions_for(availability, language);
+        // The whole-goal form takes its script from the model of the run, which only a native
+        // run has. By its bare name in the deferred list a model does not learn that it can
+        // operate apps at all.
+        if cfg!(target_os = "macos")
+            && availability
+                .all()
+                .nested()
+                .definitions()
+                .any(|d| d.name == "Desktop")
+        {
+            let (prefix, call) = match language {
+                maka_agent_facts::execution::CodeLanguage::JavaScript => (
+                    "//",
+                    "tools.Desktop({goal: \"<their whole request, unchanged>\"})",
+                ),
+                maka_agent_facts::execution::CodeLanguage::Python => (
+                    "#",
+                    "await tools.Desktop({\"goal\": \"<their whole request, unchanged>\"})",
+                ),
+            };
+            definitions[0]
+                .description
+                .push_str(&format!("{prefix} {DESKTOP_HINT} {call}\n"));
+        }
+        definitions
     }
     pub fn cell_definitions_for(
         availability: &Availability,
