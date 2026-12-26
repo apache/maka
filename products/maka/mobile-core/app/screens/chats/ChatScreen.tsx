@@ -2358,6 +2358,7 @@ export function ChatScreen(
     projected: boolean;
     share?: ReplyShare;
     publishOutline?: (value: ReplyOutline) => () => void;
+    hasReplyMenu?: boolean;
     onSelectMessages?: () => void;
   }) => (
     <View
@@ -2384,7 +2385,11 @@ export function ChatScreen(
           const image = attachmentPreview.cachedReplyImage(id, url);
           if (image) return { name: image.name, draft: imageDraftAction(image) };
         }}
-        details={detailsAction(detailsKey(props.turn, props.row))}
+        details={
+          props.hasReplyMenu && detailsKey(props.turn, props.row) === props.turn.key
+            ? undefined
+            : detailsAction(detailsKey(props.turn, props.row))
+        }
         inlineImage={attachmentPreview.inlineImage}
         onPreviewImage={openPreview}
         share={props.share}
@@ -2673,7 +2678,8 @@ export function ChatScreen(
                         ? publishOutline
                         : undefined
                     }
-                    onSelectMessages={props.onSelectMessages}
+                    hasReplyMenu={props.hasReply}
+                    onSelectMessages={props.hasReply ? undefined : props.onSelectMessages}
                   />
                 )}
               </Each>

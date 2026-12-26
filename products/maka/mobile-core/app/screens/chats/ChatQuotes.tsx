@@ -232,7 +232,7 @@ export function MessageBody(props: {
   onPreviewImage?: ReplyImages['onPreviewImage'];
   share?: ReplyShare;
   selecting?: boolean;
-  details: MessageDetailsAction;
+  details?: MessageDetailsAction;
   onSelectMessages?: () => void;
   canQuote: boolean;
   onQuote: (row: HistoryRow, text: string) => void;
@@ -292,7 +292,7 @@ export function MessageBody(props: {
                   disabled: !props.canQuote,
                   onSelect: quoteSelection,
                 },
-                { ...props.details, symbol: 'info.circle' },
+                ...(props.details ? [{ ...props.details, symbol: 'info.circle' }] : []),
                 ...(props.onSelectMessages
                   ? [
                       {
