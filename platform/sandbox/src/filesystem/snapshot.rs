@@ -74,8 +74,8 @@ impl Compiled {
             }
         }
         let mut scanned = BTreeSet::new();
-        let mut pending: Vec<_> = roots.into_iter().collect();
-        while let Some(directory) = pending.pop() {
+        let mut pending: Vec<_> = roots.into_iter().map(|root| (root, false)).collect();
+        while let Some((directory, verified)) = pending.pop() {
             if !scanned.insert(directory.clone()) {
                 continue;
             }
@@ -86,7 +86,7 @@ impl Compiled {
             };
             // Do not scan through an unrecorded ancestor alias. Resolving only
             // the eventual match would silently miss the policy's logical root.
-            if !path::compare(&materialized(&directory)?, &directory).is_eq() {
+            if !verified && !path::compare(&materialized(&directory)?, &directory).is_eq() {
                 return Err(Error::Unsupported(
                     "deny glob directory prefix must be materialized on the execution Host".into(),
                 ));
@@ -104,7 +104,7 @@ impl Compiled {
                     // backend. Mask its resolved target, including aliases.
                     denied.insert(materialized(&candidate)?);
                 } else if kind.is_dir() {
-                    pending.push(candidate);
+                    pending.push((candidate, is_verified_non_reparse_child(&entry)));
                 }
             }
         }
@@ -125,6 +125,23 @@ impl Compiled {
 
 fn materialized(path: &Path) -> Result<PathBuf, Error> {
     Ok(path::policy_path_from_resolved(&fs::canonicalize(path)?)?.into_owned())
+}
+
+#[cfg(windows)]
+fn is_verified_non_reparse_child(entry: &fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // DirEntry::metadata reads cached WIN32_FIND_DATAW attributes without
+    // opening a handle. A non-reparse child of a verified canonical parent
+    // cannot alias another directory; fall back to materialized() on error.
+    entry
+        .metadata()
+        .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+#[cfg(not(windows))]
+fn is_verified_non_reparse_child(_entry: &fs::DirEntry) -> bool {
+    false
 }
 
 #[cfg(all(test, unix))]
@@ -194,5 +211,160 @@ mod tests {
             ));
             assert!(policy(&dir).compile().unwrap().process_snapshot().is_err());
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{os::windows::fs::MetadataExt, process::Command};
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = path::canonical_policy_path(temp.path()).unwrap();
+        (temp, root)
+    }
+
+    fn make_junction(link: &Path, target: &Path) {
+        let status = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "mklink /J failed for {link:?} -> {target:?}"
+        );
+    }
+
+    fn policy(root: &Path) -> Policy {
+        let mut policy = Policy::uniform(Access::Read);
+        for pattern in [r"**\.env", r"**\*.pem", r"**\private"] {
+            policy
+                .deny_globs
+                .push(root.join(pattern).to_str().unwrap().to_owned());
+        }
+        policy
+    }
+
+    #[test]
+    fn windows_snapshot_matches_host_access_across_case_unicode_hidden_and_fresh_updates() {
+        let (_temp, dir) = canonical_tempdir();
+        let root = dir.join("Repo");
+        let deep = root.join(".git").join("SubDir").join("子目录");
+        let private = deep.join("PrIvAtE");
+        fs::create_dir_all(&private).unwrap();
+
+        let files = [
+            deep.join("Straße.PEM"),
+            deep.join("café.pem"),
+            deep.join("𐐨.pem"),
+            deep.join(".hidden.pem"),
+            deep.join("a.pem.bak"),
+            deep.join("public.txt"),
+            root.join("MiXeD.PeM"),
+            root.join("x"),
+            private.join("child.txt"),
+        ];
+        for file in &files {
+            fs::write(file, b"data").unwrap();
+        }
+        let fresh_secret = deep.join(".ENV");
+
+        // Exercise mixed-case root spelling plus forward/repeated separators.
+        let lowered_root = PathBuf::from(root.to_str().unwrap().to_ascii_lowercase());
+        let mut pol = policy(&lowered_root);
+        pol.deny_globs
+            .push(format!("{}//.git//**/.env", root.display()));
+        pol.rules
+            .push(Rule::exact(private.join("child.txt"), Access::Write));
+
+        let host = pol.compile().unwrap();
+        let first = host.process_snapshot().unwrap().compile().unwrap();
+        for file in &files {
+            assert_eq!(
+                first.access(file),
+                host.access(file),
+                "host/snapshot mismatch for {file:?}"
+            );
+        }
+        assert_eq!(first.access(&private.join("child.txt")), Access::Deny);
+        assert_eq!(first.access(&deep.join("Straße.PEM")), Access::Deny);
+        assert_eq!(first.access(&deep.join("𐐨.pem")), Access::Deny);
+        assert_eq!(first.access(&deep.join("a.pem.bak")), Access::Read);
+        assert_eq!(first.access(&fresh_secret), Access::Read);
+
+        fs::write(&fresh_secret, b"secret").unwrap();
+        let next = host.process_snapshot().unwrap().compile().unwrap();
+        assert_eq!(next.access(&fresh_secret), Access::Deny);
+        assert_eq!(next.access(&fresh_secret), host.access(&fresh_secret));
+    }
+
+    #[test]
+    fn windows_snapshot_rejects_junction_prefixes_skips_nonmatching_and_denies_matching_targets() {
+        let (_temp, dir) = canonical_tempdir();
+        let real_root = dir.join("real");
+        let nested = real_root.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let alias_root = dir.join("alias");
+        make_junction(&alias_root, &real_root);
+
+        // Junction as root or ancestor of root must be rejected fail-closed.
+        assert!(matches!(
+            policy(&alias_root).compile().unwrap().process_snapshot(),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            policy(&alias_root.join("nested"))
+                .compile()
+                .unwrap()
+                .process_snapshot(),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Non-matching junction inside scanned tree must not be traversed.
+        let outside_unmatched = dir.join("outside_unmatched");
+        fs::create_dir(&outside_unmatched).unwrap();
+        let outside_env = outside_unmatched.join(".env");
+        fs::write(&outside_env, b"secret").unwrap();
+        let unmatched_link = nested.join("link");
+        make_junction(&unmatched_link, &outside_unmatched);
+
+        // Matching junction inside scanned tree must deny its canonical target.
+        let outside_matched = dir.join("outside_matched");
+        fs::create_dir(&outside_matched).unwrap();
+        let outside_child = outside_matched.join("secret.txt");
+        fs::write(&outside_child, b"secret").unwrap();
+        let matched_link = nested.join("private");
+        make_junction(&matched_link, &outside_matched);
+
+        // Confirm DirEntry on Windows marks junctions as reparse points and not ordinary dirs.
+        let mut saw_junction = false;
+        for entry in fs::read_dir(&nested).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() == "link" {
+                saw_junction = true;
+                assert!(!entry.file_type().unwrap().is_dir());
+                assert_ne!(
+                    entry.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+                    0
+                );
+            }
+        }
+        assert!(saw_junction);
+
+        let snapshot = policy(&real_root)
+            .compile()
+            .unwrap()
+            .process_snapshot()
+            .unwrap()
+            .compile()
+            .unwrap();
+        assert_eq!(snapshot.access(&outside_env), Access::Read);
+        assert_eq!(snapshot.access(&outside_matched), Access::Deny);
+        assert_eq!(snapshot.access(&outside_child), Access::Deny);
     }
 }
