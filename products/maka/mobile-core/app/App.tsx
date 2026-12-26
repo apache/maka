@@ -1084,6 +1084,11 @@ function MainTabShell() {
       <InboxScreen
         active={() => activeTab() === homeTab && homeNav.routes().at(-1) === route}
         bottomPadding={rootBottomPadding()}
+        onOpenConversation={(rootId, sessionId, hostName) =>
+          openConversation(rootId, sessionId, hostName, findScopedSession(rootId, sessionId), {
+            pending: route,
+          })
+        }
         onOpenItem={(item) => homeNav.push({ name: 'review', item })}
       />
     );
