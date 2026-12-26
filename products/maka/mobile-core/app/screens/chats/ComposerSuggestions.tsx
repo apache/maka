@@ -54,11 +54,14 @@ import {
 } from '../../../../workbench/app/promptHistory';
 import {
   candidateSources,
+  otherComputerSessions,
   fileCandidates,
   slashCandidates,
   type Candidate,
   type Command,
 } from './composerCandidates';
+
+import { sessionMentions } from '../../state/sessionMentions';
 
 type Marker = '@' | '$' | '/';
 export function createSuggestions(options: {
@@ -68,6 +71,8 @@ export function createSuggestions(options: {
   composing: () => boolean;
   input: () => InputRef | undefined;
   text: () => string;
+  source: () => string;
+  insert: (range: Selection, text: string) => void;
   backend: () => AgentBackendPreference | null;
   commands: () => Command[];
   history: () => string[];
@@ -102,13 +107,14 @@ export function createSuggestions(options: {
     const editor = input();
     if (!editor) return;
     inserted =
-      text().slice(0, edit.start) + edit.text.replace(/\r\n?/g, '\n') + text().slice(edit.end);
+      text().slice(0, edit.start) +
+      sessionMentions(edit.text).text.replace(/\r\n?/g, '\n') +
+      text().slice(edit.end);
     if (suggest) {
       cursor.set(null);
       mode.set({ source: inserted, fileStart: suggest === 'directory' ? edit.start : undefined });
     } else close();
-    editor.setSelection(edit.start, edit.end);
-    editor.insertText(edit.text);
+    options.insert(edit, edit.text);
   };
   const changed = (value: string) => {
     if (value !== inserted) {
@@ -132,8 +138,8 @@ export function createSuggestions(options: {
     if (old && old.start === range.start && old.end === range.end) return;
     caret.set(range);
     const current = cursor();
-    if (current && current.text === text())
-      cursor.set(touchPromptHistoryCursor(current, text(), range));
+    if (current && current.text === options.source())
+      cursor.set(touchPromptHistoryCursor(current, options.source(), range));
   };
   const trigger = (marker: Marker) => {
     if (!canTrigger()) return;
@@ -171,7 +177,15 @@ export function createSuggestions(options: {
       generation: generation()!,
     };
   });
-  const rows = signal<Candidate[]>([]);
+  const primary = signal<Candidate[]>([]);
+  const loaded = signal(false);
+  const rows = computed(() => {
+    const target = read();
+    const local = primary();
+    if (!loaded() || target?.kind !== 'lookup' || target.files || target.token.kind !== 'file')
+      return local;
+    return [...local, ...otherComputerSessions(rootId, target.token.query)];
+  });
   const highlight = signal<Candidate | null>(null);
   const index = computed(() => {
     const selected = highlight();
@@ -216,6 +230,7 @@ export function createSuggestions(options: {
   });
   effect(() => {
     const target = read();
+    loaded.set(false);
     displayed = target;
     highlight.set(null);
     pending = undefined;
@@ -223,19 +238,19 @@ export function createSuggestions(options: {
     stopFiles = undefined;
     status.set('');
     if (!target) {
-      rows.set([]);
+      primary.set([]);
       // A deletion can arrive before UIKit moves the caret into the shorter text.
       if (!options.composing() && (!mode() || validSelection(text(), selection())))
         sources = undefined;
       return;
     }
     if (target.kind === 'history') {
-      rows.set(
+      primary.set(
         options
           .history()
           .slice(-12)
           .reverse()
-          .map((value) => ({ kind: 'history', title: value, text: value })),
+          .map((value) => ({ kind: 'history', title: sessionMentions(value).text, text: value })),
       );
       return;
     }
@@ -248,7 +263,7 @@ export function createSuggestions(options: {
         : token.kind === 'file' && !target.files
           ? [{ kind: 'files', title: tr('Search files'), detail: '@' }]
           : [];
-    rows.set(local);
+    primary.set(local);
     const lookup = (sources ??= candidateSources(rootId, sessionId));
     const timer = setTimeout(() => {
       if (!current()) return;
@@ -261,7 +276,8 @@ export function createSuggestions(options: {
       };
       const update = (value: Candidate[], done: boolean, error?: unknown) => {
         if (!current()) return;
-        rows.set(value);
+        primary.set(value);
+        loaded.set(done);
         if (error !== undefined) console.warn('Composer suggestions', error);
         status.set(
           error !== undefined
@@ -312,11 +328,11 @@ export function createSuggestions(options: {
       (!cursor() && !options.empty())
     )
       return null;
-    return promptHistoryDirections(options.history(), cursor(), text(), range);
+    return promptHistoryDirections(options.history(), cursor(), options.source(), range);
   };
   const step = (delta: -1 | 1) => {
     if (!directions()?.[delta < 0 ? 'up' : 'down']) return;
-    const result = stepPromptHistory(options.history(), cursor(), text(), delta);
+    const result = stepPromptHistory(options.history(), cursor(), options.source(), delta);
     if (result) recall(result.text, result.cursor);
   };
   effect(() => {

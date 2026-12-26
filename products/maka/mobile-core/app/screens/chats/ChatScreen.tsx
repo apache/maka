@@ -221,6 +221,7 @@ import {
 import { matchComposerCommand } from '../../../../workbench/app/composerCommands';
 import { templateInsertion } from '../../state/promptTemplates';
 import { PromptTemplateSheet } from './PromptTemplateSheet';
+import { editMentionText, replaceMentionText, sessionMentions } from '../../state/sessionMentions';
 import { createSuggestions, SuggestionList } from './ComposerSuggestions';
 import {
   exceedsQuoteLimit,
@@ -1016,7 +1017,18 @@ export function ChatScreen(
   const mainDraft = () => !sideDraft && !ctrl.isRoom();
   const quotes = computed(() => (sideDraft ? sideDraft.quotes() : draft().quotes));
   const links = computed(() => (sideDraft ? [] : draft().links));
-  const composerText = () => (sideDraft ? sideDraft.text() : draft().input.text);
+  const composerSource = () => (sideDraft ? sideDraft.text() : draft().input.text);
+  const display = computed(() => sessionMentions(composerSource()));
+  const composerText = () => display().text;
+  let insertion: { value: string; source: string } | undefined;
+  const insertComposer = (range: Selection, text: string) => {
+    if (!inputRef) return;
+    const insert = text.replace(/\r\n?/g, '\n');
+    const source = replaceMentionText(display(), range, insert);
+    insertion = { source, value: sessionMentions(source).text };
+    inputRef.setSelection(range.start, range.end);
+    inputRef.insertText(sessionMentions(insert).text);
+  };
   const editComposer = (text: string) =>
     sideDraft ? sideDraft.text.set(text) : setDraft(rootId, sessionId, text);
   const quoteLimitReached = () => quotes().length >= quoteLimit;
@@ -1179,8 +1191,7 @@ export function ChatScreen(
     const edit = templateInsertion(source, range, content);
     picker.set(null);
     inputRef.focus();
-    inputRef.setSelection(edit.start, edit.end);
-    inputRef.insertText(edit.text);
+    insertComposer(edit, edit.text);
   };
   const canSendTemplate = () => !pickerBlocked() && ctrl.canSendTemplate();
   const sendTemplate = (text: string) => {
@@ -2294,6 +2305,8 @@ export function ChatScreen(
       !goalOpen(),
     input: () => inputRef,
     text: composerText,
+    source: composerSource,
+    insert: insertComposer,
     backend: ctrl.selectedBackend,
     commands: composerCommands,
     history,
@@ -2332,8 +2345,8 @@ export function ChatScreen(
     const range = mention();
     if (!range) return;
     inputRef?.focus();
-    inputRef?.setSelection(range.start, range.end);
-    inputRef?.insertText(
+    insertComposer(
+      range,
       formatInlineMention(
         roomMemberId(member),
         memberName(member, members(), { includeGuestFallback: true }),
@@ -5103,7 +5116,12 @@ export function ChatScreen(
                   }}
                   onChange={({ value }) =>
                     batch(() => {
-                      editComposer(value);
+                      const source =
+                        insertion?.value === value
+                          ? insertion.source
+                          : editMentionText(display(), value, suggestions.selection());
+                      insertion = undefined;
+                      editComposer(source);
                       suggestions.changed(value);
                     })
                   }

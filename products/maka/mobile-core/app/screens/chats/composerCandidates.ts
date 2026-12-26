@@ -17,16 +17,22 @@
  * under the License.
  */
 
-import { type AgentBackendPreference, type ServiceMethods, watchHost } from '../../bridge';
+import {
+  hasAgentEndpoint,
+  type AgentBackendPreference,
+  type ServiceMethods,
+  watchHost,
+} from '../../bridge';
 import { tr } from '../../locale';
 import { settingsRpc } from '../../state/settings/rpc';
 import { modelBackend, readDefaultModel } from '../../state/settings/models';
-import { hostSessions, scopedBots } from '../../state/sessions';
+import { mentionDirectory } from '../../state/sessions';
+import { connectedHosts } from '../../state/hostPool';
+import { formatInlineMention, roomSessionId } from '../../../../workbench/app/roomMessage';
 import {
   fileInvocation,
   matchesBotMentionQuery,
   noteInvocation,
-  sessionInvocation,
   type CompletionToken,
 } from '../../../../../../plugins/agent/composer/ui/composerCompletionSyntax';
 import {
@@ -117,6 +123,40 @@ function cached<T>(load: () => Promise<T>) {
     }));
 }
 
+export function otherComputerSessions(rootId: string, query: string): Candidate[] {
+  const rows: Candidate[] = [];
+  const term = query.toLowerCase();
+  for (const { host, connection } of connectedHosts()) {
+    if (host.rootId === rootId || host.mirrored || host.ephemeral || !hasAgentEndpoint(connection))
+      continue;
+    const { bot, items } = mentionDirectory(host.rootId, connection.generation);
+    const name = host.hostName.trim() || host.rootId.slice(0, 12);
+    const limit = rows.length + (query ? 6 : 3);
+    const add = (id: string, title: string, kind: 'agent' | 'room') => {
+      rows.push({
+        kind: 'insert',
+        title,
+        detail: name + ' · ' + (kind === 'agent' ? tr('Chat') : tr('Room')),
+        text: formatInlineMention(
+          roomSessionId(id, host.rootId),
+          name + ' · ' + title,
+          kind,
+        ).trimEnd(),
+      });
+    };
+    if (bot && matchesBotMentionQuery(query, name)) add(bot, 'Baka', 'agent');
+    const matchHost = name.toLowerCase().includes(term);
+    for (const { session } of items) {
+      if (session.archived || session.incognito || session.id === bot) continue;
+      const title = session.title || session.id;
+      if (!matchHost && !title.toLowerCase().includes(term)) continue;
+      add(session.id, title, session.kind);
+      if (rows.length >= limit) break;
+    }
+  }
+  return rows;
+}
+
 export function candidateSources(rootId: string, sessionId: string) {
   const rpc = settingsRpc(rootId);
   const preferences = cached(() => rpc.query('settings', 'assistantPreferences', {}));
@@ -127,21 +167,26 @@ export function candidateSources(rootId: string, sessionId: string) {
     const { query } = token;
     const sources: Promise<Candidate[]>[] = [];
     if (token.kind === 'file') {
-      const bot = scopedBots().find((item) => item.host.rootId === rootId)?.outbox?.sessionId;
+      const { bot, items } = mentionDirectory(rootId, read.generation);
       if (!query) {
         const rows: Candidate[] = [];
         if (bot && bot !== sessionId)
           rows.push({
             kind: 'insert',
             title: 'Baka',
-            text: sessionInvocation({ kind: 'agent', title: 'Baka', id: bot, isBot: true }),
+            detail: tr('Chat'),
+            text: formatInlineMention(bot, 'Baka').trimEnd(),
           });
-        for (const { session } of hostSessions(rootId)) {
+        for (const { session } of items) {
           if (session.id !== sessionId && session.id !== bot && !session.archived)
             rows.push({
               kind: 'insert',
               title: session.title || session.id,
-              text: sessionInvocation(session),
+              text: formatInlineMention(
+                session.id,
+                session.title || session.id,
+                session.kind,
+              ).trimEnd(),
               detail: session.kind === 'agent' ? tr('Chat') : tr('Room'),
             });
           if (rows.length >= 10) break;
@@ -161,7 +206,7 @@ export function candidateSources(rootId: string, sessionId: string) {
           .slice(0, 6)
           .map((s) => ({
             kind: 'insert',
-            text: sessionInvocation(s),
+            text: formatInlineMention(s.id, s.title || s.id, s.kind).trimEnd(),
             title: s.title || s.id,
             detail: kind === 'agent' ? tr('Chat') : tr('Room'),
           }));
@@ -171,7 +216,7 @@ export function candidateSources(rootId: string, sessionId: string) {
             kind: 'insert',
             title,
             detail: tr('Chat'),
-            text: sessionInvocation({ kind, id: bot, title, isBot: true }),
+            text: formatInlineMention(bot, title).trimEnd(),
           });
         }
         return rows;
