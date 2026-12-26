@@ -22,7 +22,7 @@ import {
   cleanup,
   computed,
   effect,
-  fontScale,
+  safeAreaInsets,
   lifecycle,
   PluginSurface,
   Scroll,
@@ -38,6 +38,8 @@ import {
   type PluginSurfaceRef,
   type WebViewRef,
 } from 'nsh';
+import { MenuButton } from 'nsh/base';
+import { glassSurfaceStyle } from '../../ui/Glass';
 import {
   SpaceAssetAssembler,
   buildSpaceWebUrl,
@@ -89,9 +91,6 @@ export type IosPluginSurfaceStatus = 'loading' | 'ready' | 'error';
 
 export function IosRoomPluginSurface(props: {
   spaceId: string;
-  title: string;
-  trustBadge?: string;
-  communityBadge?: string;
   uiRuntime?: SpaceUiRuntime;
   source: string;
   webUrl?: string;
@@ -105,8 +104,6 @@ export function IosRoomPluginSurface(props: {
   onMessage?: (data: unknown) => void;
   onBinary?: (bytes: Uint8Array) => void;
   onError?: (message: string) => void;
-  onEscape: () => void;
-  onOpenSpaces: () => void;
 }): JSX.Element {
   const status = signal<IosPluginSurfaceStatus>('loading');
   const errorMessage = signal<string | null>(null);
@@ -123,15 +120,6 @@ export function IosRoomPluginSurface(props: {
     props.onError?.(event.message);
   };
 
-  const wide = () => windowSize().width >= 600 * fontScale();
-  const sourceLabel = () => [props.communityBadge, props.trustBadge].filter(Boolean).join(' · ');
-  const dotColor = () => {
-    const current = status();
-    if (current === 'ready') return token('primary');
-    if (current === 'error') return token('destructive');
-    return token('muted-foreground');
-  };
-
   return (
     <View
       testID={`ios-room-plugin-surface-${props.spaceId}`}
@@ -142,188 +130,92 @@ export function IosRoomPluginSurface(props: {
         overflow: 'hidden',
       }}
     >
-      {/* Host-owned capsule sits as a sibling above the clipped plugin viewport
-          so guest code can never cover or intercept escape controls. */}
-      <View
-        testID={`ios-room-plugin-capsule-${props.spaceId}`}
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          paddingLeft: spacing.pageX,
-          paddingRight: 8,
-          gap: 8,
-          backgroundColor: token('surface'),
-          borderBottomWidth: 0.5,
-          borderBottomColor: token('separator'),
-        }}
-      >
-        <Button
-          accessibilityLabel={[tr('Room spaces'), props.title, sourceLabel()]
-            .filter(Boolean)
-            .join(', ')}
-          onPress={props.onOpenSpaces}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            minHeight: spacing.rowMinHeight,
-            paddingVertical: 4,
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 8,
-          }}
-        >
-          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor() }} />
-          <View
-            style={{
-              flexShrink: 1,
-              minWidth: 0,
-              flexDirection: wide() ? 'row' : 'column',
-              alignItems: wide() ? 'center' : 'flex-start',
-              gap: wide() ? 10 : 0,
-            }}
-          >
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                flexShrink: 1,
-                minWidth: 0,
-                gap: 5,
-              }}
-            >
-              <Text
-                style={{
-                  ...type.subheadlineMedium,
-                  color: token('foreground'),
-                  flexShrink: 1,
-                  numberOfLines: 1,
-                  textOverflow: 'ellipsis',
-                }}
-              >
-                {props.title}
-              </Text>
-              <Icon name="chevronDown" size={12} color={token('muted-foreground')} />
-            </View>
-            <If when={sourceLabel()}>
-              <Text
-                testID={
-                  props.communityBadge
-                    ? `ios-room-plugin-community-badge-${props.spaceId}`
-                    : undefined
-                }
-                style={{
-                  ...type.caption,
-                  color: token('muted-foreground'),
-                  flexShrink: 1,
-                  numberOfLines: 1,
-                  textOverflow: 'ellipsis',
-                }}
-              >
-                {sourceLabel()}
-              </Text>
-            </If>
-          </View>
-        </Button>
-        <ActionButton
-          testID={`ios-room-plugin-escape-${props.spaceId}`}
-          compact
-          variant="quiet"
-          icon="chat"
-          minHeight={spacing.rowMinHeight}
-          accessibilityLabel={tr('Back to chat')}
-          title={tr('Chat')}
-          onPress={props.onEscape}
-        />
-      </View>
-
-      <View style={{ flex: 1, overflow: 'hidden', position: 'relative' }}>
-        <If
-          when={props.uiRuntime === 'webview' && Boolean(props.webUrl)}
-          else={
-            <PluginSurface
-              ref={props.surfaceRef}
-              source={props.source}
-              contentHash={props.contentHash}
-              limits={props.limits}
-              onReady={handleReady}
-              onMessage={props.onMessage}
-              onBinary={props.onBinary}
-              onError={handleError}
-              style={{ flex: 1 }}
-            />
-          }
-        >
-          <WebView
-            ref={props.webViewRef}
-            testID={`ios-room-plugin-webview-${props.spaceId}`}
-            src={props.webUrl!}
-            incognito
-            injectedJavaScriptBeforeContentLoaded={props.webBridgeScript}
-            onLoadStart={() => {
-              status.set('loading');
-              props.onLoadStart?.();
-            }}
-            onMessage={(ev) => {
-              const parsed = parseWebViewToHostEnvelope(ev.data);
-              if (!parsed) return;
-              if (parsed.kind === 'ready') {
-                handleReady();
-              } else if (parsed.kind === 'message') {
-                props.onMessage?.(parsed.payload);
-              } else if (parsed.kind === 'binary') {
-                props.onBinary?.(parsed.bytes);
-              }
-            }}
-            onError={(ev) =>
-              handleError({ message: ev.message || 'WebView plugin surface failed to load' })
-            }
+      <If
+        when={props.uiRuntime === 'webview' && Boolean(props.webUrl)}
+        else={
+          <PluginSurface
+            ref={props.surfaceRef}
+            source={props.source}
+            contentHash={props.contentHash}
+            limits={props.limits}
+            onReady={handleReady}
+            onMessage={props.onMessage}
+            onBinary={props.onBinary}
+            onError={handleError}
             style={{ flex: 1 }}
           />
-        </If>
+        }
+      >
+        <WebView
+          ref={props.webViewRef}
+          testID={`ios-room-plugin-webview-${props.spaceId}`}
+          src={props.webUrl!}
+          incognito
+          injectedJavaScriptBeforeContentLoaded={props.webBridgeScript}
+          onLoadStart={() => {
+            status.set('loading');
+            props.onLoadStart?.();
+          }}
+          onMessage={(ev) => {
+            const parsed = parseWebViewToHostEnvelope(ev.data);
+            if (!parsed) return;
+            if (parsed.kind === 'ready') {
+              handleReady();
+            } else if (parsed.kind === 'message') {
+              props.onMessage?.(parsed.payload);
+            } else if (parsed.kind === 'binary') {
+              props.onBinary?.(parsed.bytes);
+            }
+          }}
+          onError={(ev) =>
+            handleError({ message: ev.message || 'WebView plugin surface failed to load' })
+          }
+          style={{ flex: 1 }}
+        />
+      </If>
 
-        <If when={status() === 'loading'}>
-          <View
-            style={{
-              position: 'absolute',
-              top: 0,
-              right: 0,
-              bottom: 0,
-              left: 0,
-              alignItems: 'center',
-              justifyContent: 'center',
-              backgroundColor: token('canvas'),
-              pointerEvents: 'none',
-            }}
-          >
-            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-              {tr('Loading room space…')}
-            </Text>
-          </View>
-        </If>
+      <If when={status() === 'loading'}>
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+            backgroundColor: token('canvas'),
+            pointerEvents: 'none',
+          }}
+        >
+          <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+            {tr('Loading room space…')}
+          </Text>
+        </View>
+      </If>
 
-        <If when={status() === 'error'}>
-          <View
-            style={{
-              position: 'absolute',
-              top: 0,
-              right: 0,
-              bottom: 0,
-              left: 0,
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: spacing.pageX,
-              gap: 12,
-              backgroundColor: token('canvas'),
-            }}
-          >
-            <BannerNotice
-              tone="destructive"
-              title={tr('Unavailable')}
-              detail={errorMessage() ?? undefined}
-            />
-          </View>
-        </If>
-      </View>
+      <If when={status() === 'error'}>
+        <View
+          style={{
+            position: 'absolute',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            left: 0,
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: spacing.pageX,
+            gap: 12,
+            backgroundColor: token('canvas'),
+          }}
+        >
+          <BannerNotice
+            tone="destructive"
+            title={tr('Unavailable')}
+            detail={errorMessage() ?? undefined}
+          />
+        </View>
+      </If>
     </View>
   );
 }
@@ -331,15 +223,17 @@ export function IosRoomPluginSurface(props: {
 export function IosRoomSpaceStage(props: {
   rootId: string;
   roomId: string;
-  spaceId: string;
-  title: string;
+  roomTitle: string;
+  space: ReturnType<typeof useRoomSpaceLayout>;
   active: () => boolean;
-  onEscape: () => void;
-  onOpenSpaces: () => void;
+  onBack: () => void;
+  onInfo: () => void;
 }): JSX.Element {
+  const space = props.space;
+  const insets = safeAreaInsets();
   const rpc = settingsRpc(props.rootId);
   const generation = computed(() => activeHostInfo(props.rootId)?.generation);
-  const activeSpaceId = computed(() => props.spaceId);
+  const activeSpaceId = computed(() => space.activeBinding()?.id ?? '');
   const uiSource = signal<string | null>(null);
   const uiRuntime = signal<SpaceUiRuntime>('nsh');
   const webUrl = signal<string | undefined>(undefined);
@@ -440,6 +334,7 @@ export function IosRoomSpaceStage(props: {
       webUrl.set(undefined);
       webBridgeScript.set(undefined);
       contentHash.set(undefined);
+      isGuest.set(false);
       isCommunity.set(false);
       connectError.set(null);
     });
@@ -583,10 +478,7 @@ export function IosRoomSpaceStage(props: {
     });
     return (
       <IosRoomPluginSurface
-        spaceId={props.spaceId}
-        title={props.title}
-        trustBadge={isGuest() ? tr('Guest CAS') : undefined}
-        communityBadge={isCommunity() ? tr('Community plugin') : undefined}
+        spaceId={activeSpaceId()}
         uiRuntime={uiRuntime()}
         source={uiSource()!}
         webUrl={webUrl()}
@@ -607,54 +499,183 @@ export function IosRoomSpaceStage(props: {
         onMessage={events.onMessage}
         onBinary={events.onBinary}
         onError={events.onError}
-        onEscape={props.onEscape}
-        onOpenSpaces={props.onOpenSpaces}
       />
     );
   };
 
+  const source = () =>
+    [isCommunity() && tr('Community plugin'), isGuest() && tr('Guest CAS')]
+      .filter(Boolean)
+      .join(' · ');
+  const status = () =>
+    connectError() !== null ? tr('Unavailable') : surfaceReady() ? tr('Connected') : tr('Loading…');
+  const controls = {
+    minWidth: spacing.rowMinHeight,
+    minHeight: spacing.rowMinHeight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  } as const;
+  const fullscreen = space.fullscreen;
   return (
-    <View testID={`ios-room-space-stage-${props.spaceId}`} style={{ flex: 1 }}>
-      <If
-        when={connectError() === null ? spaceToken() : null}
-        else={
-          <View
+    <View
+      testID={`ios-room-space-stage-${activeSpaceId()}`}
+      style={{ flex: 1, backgroundColor: token('canvas') }}
+    >
+      <If when={!fullscreen()}>
+        <View
+          style={{
+            paddingTop: insets().top,
+            paddingLeft: insets().left,
+            paddingRight: insets().right + 100,
+            flexDirection: 'row',
+            alignItems: 'center',
+            minHeight: insets().top + 52,
+          }}
+        >
+          <Button accessibilityLabel={tr('Back')} onPress={props.onBack} style={controls}>
+            <Icon name="chevronLeft" size={20} color={token('foreground')} />
+          </Button>
+          <Button
+            accessibilityLabel={[tr('Room spaces'), props.roomTitle, space.primaryTitle(), source()]
+              .filter(Boolean)
+              .join(', ')}
+            onPress={space.openSpaces}
             style={{
               flex: 1,
-              alignItems: 'center',
+              minWidth: 0,
+              minHeight: spacing.rowMinHeight,
+              paddingVertical: 4,
               justifyContent: 'center',
-              padding: spacing.pageX,
-              gap: 12,
-              backgroundColor: token('canvas'),
             }}
           >
-            <If
-              when={connectError() !== null}
-              else={
-                <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
-                  {tr('Loading room space…')}
-                </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+              <Text
+                style={{
+                  ...type.subheadlineMedium,
+                  color: token('foreground'),
+                  flexShrink: 1,
+                  numberOfLines: 1,
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {space.primaryTitle()}
+              </Text>
+              <Icon name="chevronDown" size={12} color={token('muted-foreground')} />
+            </View>
+            <Text
+              testID={
+                isCommunity() ? `ios-room-plugin-community-badge-${activeSpaceId()}` : undefined
               }
+              style={{
+                ...type.caption,
+                color: token('muted-foreground'),
+                flexShrink: 1,
+                numberOfLines: 1,
+                textOverflow: 'ellipsis',
+              }}
             >
-              <BannerNotice
-                tone="warning"
-                title={connectError() ?? tr('Room space is disconnected.')}
-                actionLabel={tr('Retry')}
-                onAction={() => retrySeq.update((n) => n + 1)}
-              />
-            </If>
-            <ActionButton
-              pill
-              compact
-              variant="secondary"
-              title={tr('Back to chat')}
-              onPress={props.onEscape}
-            />
-          </View>
-        }
-      >
-        {(current) => renderSurface(current())}
+              {[isCommunity() && tr('Community plugin'), props.roomTitle]
+                .filter(Boolean)
+                .join(' · ')}
+            </Text>
+          </Button>
+        </View>
       </If>
+      <View
+        style={{
+          flex: 1,
+          overflow: 'hidden',
+          paddingLeft: fullscreen() ? 0 : insets().left,
+          paddingRight: fullscreen() ? 0 : insets().right,
+          paddingBottom: fullscreen() ? 0 : insets().bottom,
+        }}
+      >
+        <If
+          when={connectError() === null ? spaceToken() : null}
+          else={
+            <View
+              style={{
+                flex: 1,
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: spacing.pageX,
+                gap: 12,
+                backgroundColor: token('canvas'),
+              }}
+            >
+              <If
+                when={connectError() !== null}
+                else={
+                  <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+                    {tr('Loading room space…')}
+                  </Text>
+                }
+              >
+                <BannerNotice
+                  tone="warning"
+                  title={connectError() ?? tr('Room space is disconnected.')}
+                  actionLabel={tr('Retry')}
+                  onAction={() => retrySeq.update((n) => n + 1)}
+                />
+              </If>
+            </View>
+          }
+        >
+          {(current) => renderSurface(current())}
+        </If>
+      </View>
+      {/* A sibling above the clipped guest surface keeps escape under host control. */}
+      <View
+        testID={`ios-room-plugin-capsule-${activeSpaceId()}`}
+        style={{
+          position: 'absolute',
+          right: insets().right + 8,
+          top: insets().top + 4,
+          flexDirection: 'row',
+          alignItems: 'center',
+          ...glassSurfaceStyle(spacing.pillRadius),
+        }}
+      >
+        <MenuButton
+          accessibilityLabel={tr('More')}
+          items={[
+            {
+              id: 'fullscreen',
+              label: fullscreen() ? tr('Exit fullscreen') : tr('Enter fullscreen'),
+              icon: fullscreen()
+                ? 'arrow.down.right.and.arrow.up.left'
+                : 'arrow.up.left.and.arrow.down.right',
+            },
+            {
+              id: 'spaces',
+              label: tr('Room spaces'),
+              subtitle: [space.primaryTitle(), source(), status()].filter(Boolean).join(' · '),
+              icon: 'square.grid.2x2',
+            },
+            { id: 'info', label: tr('Room info'), subtitle: props.roomTitle, icon: 'info.circle' },
+          ]}
+          onSelect={({ id }) => {
+            if (id === 'fullscreen') space.toggleFullscreen();
+            else if (id === 'spaces') space.openSpaces();
+            else if (id === 'info') props.onInfo();
+          }}
+        >
+          <View style={controls}>
+            <Icon name="more" size={20} color={token('glass-foreground')} />
+          </View>
+        </MenuButton>
+        <View
+          style={{ height: 18, width: spacing.hairline, backgroundColor: token('separator') }}
+        />
+        <Button
+          testID={`ios-room-plugin-escape-${activeSpaceId()}`}
+          accessibilityLabel={tr('Back to chat')}
+          onPress={space.escapeToChat}
+          style={controls}
+        >
+          <Icon name="close" size={18} color={token('glass-foreground')} />
+        </Button>
+      </View>
     </View>
   );
 }
@@ -807,6 +828,14 @@ export function useRoomSpaceLayout(options: {
     return Boolean(binding && binding.package !== CHAT_PACKAGE);
   });
   const pluginSpaceActive = computed(() => !localEscapedToChat() && activeIsPlugin());
+  const landscape = computed(() => pluginSpaceActive() && windowSize().width > windowSize().height);
+  const override = signal<boolean>();
+  effect(() => {
+    void landscape();
+    void pluginSpaceActive();
+    override.set(undefined);
+  });
+  const fullscreen = computed(() => pluginSpaceActive() && (override() ?? landscape()));
   const escapedFromPlugin = computed(() => localEscapedToChat() && activeIsPlugin());
   const primaryTitle = computed(() => {
     const binding = activeBinding();
@@ -859,6 +888,8 @@ export function useRoomSpaceLayout(options: {
     layoutError,
     activeBinding,
     pluginSpaceActive,
+    fullscreen,
+    toggleFullscreen: () => override.set(!fullscreen()),
     escapedFromPlugin,
     primaryTitle,
     spacesOpen,
