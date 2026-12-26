@@ -296,8 +296,7 @@ opt-level = 3
 
 [profile.dist]
 inherits = "release"
-# Forge maps thin and fat to whole-program LTO; standard LLVM macOS release
-# cross-builds override this to fat LTO with codegen-units = 1 on Linux ARM64.
+# Forge maps thin and fat to whole-program LTO across all distribution targets.
 # Never set panic = "abort": catch_unwind is required across the workspace.
 opt-level = "z"
 lto = "thin"

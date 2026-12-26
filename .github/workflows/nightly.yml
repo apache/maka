@@ -267,6 +267,15 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Verify macOS nightly artifacts are present
+        run: |
+          for name in Maka-nightly-macos-arm64.dmg Maka-nightly-macos-arm64.tar.gz; do
+            if [[ ! -s "dist/${name}" ]]; then
+              echo "::error::Expected macOS nightly artifact dist/${name} is missing or empty"
+              exit 1
+            fi
+          done
+
       - name: Include installer script and ASF DISCLAIMER
         run: |
           node scripts/rust/package-nightly.mjs render-install-script \
