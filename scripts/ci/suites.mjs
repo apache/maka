@@ -154,6 +154,7 @@ export const suites = {
         inputs: [
           'packages/plugin-sdk',
           'scripts/rust/package-ios.mjs',
+          'scripts/rust/package-android.mjs',
           'plugins/agent/conversations/navigationTriggers.ts',
           'plugins/agent/composer/ui/composerCompletionSyntax.ts',
           'plugins/shared/userMessagePreview.ts',
@@ -172,7 +173,7 @@ export const suites = {
           'products/maka/workbench/app/streamPacing.ts',
           'products/maka/workbench/app/timelineMarksCore.ts',
         ],
-        packages: ['maka-mobile-core', 'maka-ios-shell'],
+        packages: ['maka-mobile-core', 'maka-ios-shell', 'maka-android-shell'],
       },
       { inputs: skillInputs, packages: skillConsumers },
       { inputs: distributionInputs, packages: distributionConsumers },

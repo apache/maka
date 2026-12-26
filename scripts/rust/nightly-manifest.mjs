@@ -269,6 +269,29 @@ export function renderReleaseNotes({
         '/Maka-nightly-ios-arm64.ipa) | Unsigned IPA for developer sideloading (re-sign before installing on device) |',
     );
   }
+  const androidApk = prefix + 'android-arm64.apk';
+  const androidUnsignedApk = prefix + 'android-arm64-unsigned.apk';
+  if (assetSet.has(androidApk)) {
+    out.push(
+      '| Android (arm64-v8a) | [' +
+        androidApk +
+        '](' +
+        baseUrl +
+        '/' +
+        androidApk +
+        ') | ARM64 Android APK (API 26+, 16 KB page aligned) |',
+    );
+  } else if (assetSet.has(androidUnsignedApk)) {
+    out.push(
+      '| Android (arm64-v8a) | [' +
+        androidUnsignedApk +
+        '](' +
+        baseUrl +
+        '/' +
+        androidUnsignedApk +
+        ') | Unsigned ARM64 Android APK (API 26+, 16 KB page aligned; self-sign before installing) |',
+    );
+  }
 
   if (assetSet.has('install.sh')) {
     out.push(
