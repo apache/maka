@@ -305,6 +305,7 @@ export function RoomMessageRow(props: {
               })}
               sourceId={props.message().id}
               sessionId={props.sessionId}
+              virtualized={isHuman() ? false : undefined}
               openLink={props.onOpenLink}
               userScroll={props.onUserScroll}
             />
@@ -605,8 +606,12 @@ export function RoomMessageRow(props: {
     </>
   );
 
-  const humanCardNeedsFixedWidth = () =>
-    !isDeleted() && (props.isEditing() || inlineSegments() === null);
+  const humanCardWidth = () => {
+    if (isDeleted()) return undefined;
+    if (props.isEditing()) return '78%';
+    if (inlineSegments() === null && isInvitationOnly(props.message().content.text)) return 350;
+    return undefined;
+  };
 
   return (
     <View
@@ -912,11 +917,7 @@ export function RoomMessageRow(props: {
                     >
                       <View
                         style={{
-                          width: humanCardNeedsFixedWidth()
-                            ? !props.isEditing() && isInvitationOnly(props.message().content.text)
-                              ? 350
-                              : '78%'
-                            : undefined,
+                          width: humanCardWidth(),
                           maxWidth: '78%',
                           paddingLeft: props.isEditing() ? 16 : 15,
                           paddingRight: props.isEditing()

@@ -116,6 +116,7 @@ export function SkillMessage(props: {
         sourceId={props.sourceId}
         sessionId={props.sessionId}
         interactiveBlocks={false}
+        virtualized={false}
         openLink={props.openLink}
         userScroll={props.userScroll}
         menu={props.menu}

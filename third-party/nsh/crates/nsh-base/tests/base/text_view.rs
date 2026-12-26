@@ -6189,3 +6189,162 @@ fn aligned_table_cell_selection_covers_empty_auto_margin_space() {
     .unwrap();
     assert_eq!(selected_text(&app), "right link");
 }
+
+#[component]
+fn ShrinkToFitMarkdownBubbles() -> impl IntoElement {
+    let bubble = |id: &'static str, md: &'static str, with_wrap: bool| {
+        let actions = if with_wrap {
+            vec![
+                nsh_base::TextViewCodeAction::new("wrap"),
+                nsh_base::TextViewCodeAction::new("copy"),
+            ]
+        } else {
+            vec![nsh_base::TextViewCodeAction::new("copy")]
+        };
+        view()
+            .test_id(id)
+            .self_end()
+            .max_w(relative(0.78))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                text_view()
+                    .source_id(id)
+                    .virtualized(false)
+                    .content_style(nsh_core::ListContentStyle {
+                        row_gap: px(16.0),
+                        ..Default::default()
+                    })
+                    .code_block_actions(actions)
+                    .markdown(md),
+            )
+    };
+    let bubble_custom_image =
+        |id: &'static str, img_id: &'static str, img_w: f32, md: &'static str| {
+            view()
+                .test_id(id)
+                .self_end()
+                .max_w(relative(0.78))
+                .px(px(16.0))
+                .py(px(12.0))
+                .child(
+                    text_view()
+                        .source_id(id)
+                        .virtualized(false)
+                        .content_style(nsh_core::ListContentStyle {
+                            row_gap: px(16.0),
+                            ..Default::default()
+                        })
+                        .render_image(
+                            move |InContext(img, _ctx): &InContext<
+                                nsh_base::text_view::Image,
+                                nsh_base::TextViewImageContext,
+                            >| {
+                                view()
+                                    .test_id(img_id)
+                                    .w(px(img_w))
+                                    .max_w(relative(1.0))
+                                    .h(px(120.0))
+                                    .label(img.alt.clone())
+                            },
+                        )
+                        .markdown(md),
+                )
+        };
+    view()
+        .flex_col()
+        .w(px(800.0))
+        .gap(px(8.0))
+        .child(bubble("b-inline", "**hello**", false))
+        .child(bubble("b-heading", "# Hi", false))
+        .child(bubble("b-multiline", "line 1\n\nline 2", false))
+        .child(bubble(
+            "b-long",
+            "This is a **very long markdown paragraph** with enough words that it must definitely wrap cleanly inside the seventy eight percent maximum width of an eight hundred point conversation column without overflowing.",
+            false,
+        ))
+        .child(bubble("b-list", "- one\n- two", false))
+        .child(bubble("b-quote", "> short quote", false))
+        .child(bubble("b-code-nowrap", "```js\nconst x = 1;\n```", false))
+        .child(bubble("b-code-wrap", "```js\nconst x = 1;\n```", true))
+        .child(bubble(
+            "b-code-long-nowrap",
+            "```js\nconst veryLongIdentifierName = 'this is a long single line of code that exceeds the maximum width of the bubble';\n```",
+            false,
+        ))
+        .child(bubble(
+            "b-code-long-wrap",
+            "```js\nconst veryLongIdentifierName = 'this is a long single line of code that exceeds the maximum width of the bubble';\n```",
+            true,
+        ))
+        .child(bubble("b-table-small", "| a | b |\n|---|---|\n| 1 | 2 |", false))
+        .child(bubble(
+            "b-table-wide",
+            "| Column One | Column Two | Column Three | Column Four | Column Five | Column Six |\n|---|---|---|---|---|---|\n| alpha beta | gamma delta | epsilon zeta | eta theta | iota kappa | lambda mu |",
+            false,
+        ))
+        .child(bubble("b-rule", "above\n\n---\n\nbelow", false))
+        .child(bubble_custom_image("b-image-only", "img:b-image-only", 240.0, "![Photo](https://example.com/a.png)"))
+        .child(bubble_custom_image("b-image-text", "img:b-image-text", 240.0, "hi\n\n![Photo](https://example.com/a.png)"))
+        .child(bubble_custom_image("b-image-wide", "img:b-image-wide", 900.0, "![Wide](https://example.com/w.png)"))
+}
+
+#[test]
+fn non_virtualized_text_view_sizes_to_content_inside_shrink_to_fit_bubbles() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(2400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ShrinkToFitMarkdownBubbles>())
+    })
+    .unwrap();
+    app.wait_for("text:hello").unwrap();
+    let max_bubble = px(800.0 * 0.78);
+    // Two paragraphs with content_style row_gap(16) stay taller than one paragraph by at least one line + gap.
+    assert!(
+        bounds_of(&app, "b-multiline").size.height
+            >= bounds_of(&app, "b-inline").size.height + px(32.0),
+        "expected content_style row_gap on non-virtualized TextView"
+    );
+    for short_id in [
+        "b-inline",
+        "b-heading",
+        "b-multiline",
+        "b-list",
+        "b-quote",
+        "b-code-nowrap",
+        "b-code-wrap",
+        "b-table-small",
+        "b-rule",
+    ] {
+        let b = bounds_of(&app, short_id);
+        assert!(
+            b.size.width > px(40.0) && b.size.width < px(240.0),
+            "{short_id}: expected compact intrinsic width, got {b:?}"
+        );
+        assert!(
+            (b.origin.x + b.size.width - px(800.0)).abs() <= px(1.0),
+            "{short_id}: expected right-aligned bubble, got {b:?}"
+        );
+    }
+    for wide_id in [
+        "b-long",
+        "b-code-long-nowrap",
+        "b-code-long-wrap",
+        "b-table-wide",
+        "b-image-wide",
+    ] {
+        let b = bounds_of(&app, wide_id);
+        assert!(
+            b.size.width <= max_bubble + px(1.0) && b.size.width > px(500.0),
+            "{wide_id}: expected capped width near {max_bubble:?}, got {b:?}"
+        );
+    }
+    assert_eq!(bounds_of(&app, "img:b-image-only").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "img:b-image-text").size.width, px(240.0));
+    assert_eq!(bounds_of(&app, "b-image-only").size.width, px(272.0));
+    assert_eq!(bounds_of(&app, "b-image-text").size.width, px(272.0));
+    assert!(
+        bounds_of(&app, "img:b-image-wide").size.width <= max_bubble - px(31.0),
+        "wide image should clamp inside bubble padding: {:?}",
+        bounds_of(&app, "img:b-image-wide")
+    );
+}

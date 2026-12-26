@@ -5959,7 +5959,7 @@ export interface TextViewRef {
   readonly node: ViewRef;
   /** The selected part of a `selectable` view, in `options.format`: its text as a copy gives it (`plain`, the default), or the selected nodes as Markdown or HTML (the source as written when all of it is selected). Empty when nothing is selected; inside another `selectable` view, the outer view holds the selection and this view's is empty. */
   selectedText(options?: TextSelectionOptions | null): Promise<string>;
-  /** Scrolls a virtualized `TextView` (`sourceId` or `contentStyle`) so document block `block_index` is positioned in its viewport. Returns `true` when the scroll command was issued. */
+  /** Scrolls a virtualized `TextView` so document block `block_index` is positioned in its viewport. Returns `true` when the scroll command was issued. */
   scrollToBlock(blockIndex: number, options?: TextViewScrollToBlockOptions | null): Promise<boolean>;
   /** Last laid-out top of a heading block in this document, in points. None before layout, for other blocks, or in virtualized documents (use `scrollToBlock` there). */
   headingOffset(blockIndex: number): Promise<number | null>;
@@ -5993,6 +5993,8 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   styles?: TextViewStyles;
   /** Padding and spacing of the native document rows, in points. Supplying a value replaces the complete content layout. */
   contentStyle?: ListContentStyle | null;
+  /** Whether blocks virtualize in parent-viewport mode (`ListViewport::Parent`). Defaults to `true` when `source_id` or `content_style` is set, and `false` otherwise (a regular flex-column layout that sizes naturally inside shrink-to-fit containers). Set `false` to keep intrinsic sizing while retaining `source_id` text anchors and `content_style` spacing. */
+  virtualized?: boolean | null;
   /** Its mounted texts share one selection for copying (a long press, or a drag with a pointer), joined by a surrounding selectable View. */
   selectable?: boolean;
   /** Ranges of its plain text (`TextView.plainText`, in UTF-16 code units) to show as search matches: a background behind their glyphs (the `searchMatch` part, a translucent amber), their text and layout as they are. A find bar's results. Ranges in code blocks, formulas and images count but are not drawn; overlapping ranges keep what the ones before leave. They are the text's they were given with: once the text changes they show no more, until new ones are given. */
@@ -6049,7 +6051,7 @@ export interface TextViewProps extends Omit<ComponentHostProps, "ref"> {
   onMarksMatch?: (event: TextViewMarksMatchEvent) => void;
   /** The top-level headings of the parsed document changed: emitted once parsing completes and only when the outline changes. */
   onHeadingsChange?: (event: TextViewHeadingsEvent) => void;
-  /** The range of document blocks intersecting the viewport changed (virtualized `TextView`s with `sourceId` or `contentStyle`). */
+  /** The range of document blocks intersecting the viewport changed (virtualized `TextView`s). */
   onVisibleBlocksChange?: (event: TextViewVisibleBlocksEvent) => void;
   /** An item of the context menu was chosen (after a built-in one did its part): its id, and the link's URL when it was opened on one. */
   onContextMenuSelect?: (event: TextViewContextMenuSelectEvent) => void;

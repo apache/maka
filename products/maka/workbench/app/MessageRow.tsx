@@ -1168,10 +1168,6 @@ export function MessageRow({
                       style={{
                         alignSelf: compactChat ? 'center' : 'flex-end',
                         maxWidth: '78%',
-                        width:
-                          userPresentation().kind === 'markdown' && !isInvitationOnly(row().text)
-                            ? '78%'
-                            : undefined,
                         alignItems: 'flex-end',
                         gap: 6,
                       }}
@@ -1223,10 +1219,8 @@ export function MessageRow({
                           style={{
                             maxWidth: '100%',
                             width:
-                              userPresentation().kind === 'markdown'
-                                ? isInvitationOnly(row().text)
-                                  ? 352
-                                  : '100%'
+                              userPresentation().kind === 'markdown' && isInvitationOnly(row().text)
+                                ? 352
                                 : undefined,
                             paddingHorizontal: 14,
                             paddingVertical: compactChat ? 7 : 8,
