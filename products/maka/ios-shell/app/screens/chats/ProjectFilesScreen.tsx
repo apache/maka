@@ -690,16 +690,9 @@ export function ProjectFilesScreen(props: {
                             />
                           }
                           title={entry().displayPath.split('/').at(-1)!}
-                          accessibilityActions={fileActions(
-                            entry().displayPath,
-                            entry().kind === 'file',
-                          )}
+                          accessibilityActions={fileActions(entry().displayPath, isFile())}
                           onAccessibilityAction={({ actionName }) =>
-                            performFileAction(
-                              entry().displayPath,
-                              entry().kind === 'file',
-                              actionName,
-                            )
+                            performFileAction(entry().displayPath, isFile(), actionName)
                           }
                           selected={checked(entry().displayPath)}
                           trailing={
