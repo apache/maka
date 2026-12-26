@@ -37,9 +37,10 @@ import {
   type TextViewCodeActionEvent,
   type TextViewProps,
 } from 'nsh/base';
+import { Share } from 'nsh-extra';
 import { codeBlockReader, copyFeedback } from './codeBlockReader';
 import { tr } from './locale';
-import { showToast } from './state/hostPool';
+import { chatLinkTarget, showToast } from './state/hostPool';
 import { hapticImpact, hapticSelection } from './state/preferences';
 import { spacing, type } from './theme/tokens';
 import { Button, glassSurfaceStyle, Icon } from './ui';
@@ -52,15 +53,15 @@ const copying = signal(false);
 
 type CopyResult = 'Copied' | 'Copy failed';
 
-async function copyCode(code: string): Promise<CopyResult | undefined> {
-  if (!code || copying()) return;
+async function copyText(text: string): Promise<CopyResult | undefined> {
+  if (!text || copying()) return;
   copying.set(true);
   try {
     let result;
     try {
-      result = await Clipboard.writeText(code);
+      result = await Clipboard.writeText(text);
     } catch (cause) {
-      console.warn('Could not copy code block', cause);
+      console.warn('Could not copy text', cause);
       result = 'failed' as const;
     }
     const feedback = copyFeedback(result);
@@ -78,17 +79,48 @@ function codeAction({ id, code, zoomSource }: TextViewCodeActionEvent) {
     hapticSelection();
     reading.set({ ...codeBlockReader(code), zoomSource: zoomSource ?? undefined });
   } else if (id === 'copyCode') {
-    void copyCode(code.code).then((result) => {
+    void copyText(code.code).then((result) => {
       if (result) showToast(tr(result));
     });
   }
 }
 
-export function ChatMarkdown(props: TextViewProps) {
+export function ChatMarkdown(props: TextViewProps & { onShareFile?: (path: string) => void }) {
+  const open = { id: 'open', label: tr('Open link'), icon: 'arrow.up.forward.square' };
   const menu = {
     openTextLink: true,
-    title: tr('Open link'),
-    items: [{ id: 'open', label: tr('Open link'), icon: 'arrow.up.forward.square' }],
+    title: open.label,
+    items: [open],
+    webLinkItems: [
+      open,
+      { id: 'copy', label: tr('Copy link'), icon: 'doc.on.doc' },
+      { id: 'share', label: tr('Share link…'), icon: 'square.and.arrow.up' },
+    ],
+    relativeLinkItems: props.onShareFile
+      ? [
+          { id: 'open', label: tr('Open file'), icon: 'doc' },
+          { id: 'copy', label: tr('Copy path'), icon: 'doc.on.doc' },
+          { id: 'share', label: tr('Share or save'), icon: 'square.and.arrow.up' },
+        ]
+      : [],
+    async onLinkSelect({ id, url }: { id: string; url: string }) {
+      const target = chatLinkTarget(url);
+      if (target === 'ignored') return;
+      if (target === 'invalid') return showToast(tr('Invalid file'));
+      if (target === 'external' ? !/^https?:/i.test(url) : !props.onShareFile) return;
+      if (id === 'copy') {
+        const result = await copyText(target === 'external' ? url : target.path);
+        if (result) showToast(tr(result));
+      } else if (id === 'share') {
+        if (target !== 'external') return props.onShareFile?.(target.path);
+        try {
+          await Share.show({ url });
+        } catch (cause) {
+          console.warn('Could not share link', cause);
+          showToast(tr('Could not share link.'));
+        }
+      }
+    },
   };
   return <ContextMenu {...menu} trigger={<Markdown {...props} />} />;
 }
@@ -160,7 +192,7 @@ function ReaderBody(props: { block: Reader }) {
   });
 
   const copy = async () => {
-    const result = await copyCode(props.block.code);
+    const result = await copyText(props.block.code);
     if (disposed || !result) return;
     feedback.set(result);
     announce(tr(result));

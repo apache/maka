@@ -72,6 +72,8 @@ impl Choice {
 
 pub(crate) struct Ivars {
     entries: RefCell<Vec<Entry>>,
+    web_entries: RefCell<Vec<Entry>>,
+    relative_entries: RefCell<Vec<Entry>>,
     title: RefCell<String>,
     disabled: Cell<bool>,
     /// The app gives a preview (`ContextMenu`'s `preview`).
@@ -297,6 +299,29 @@ struct Link {
     point: CGPoint,
 }
 
+// Presentation only. A filename may carry a :line[:column] suffix.
+fn relative_link(href: &str) -> bool {
+    let raw = href.split(['?', '#']).next().unwrap_or_default();
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') {
+        return false;
+    }
+    let Some((name, rest)) = raw.split_once(':') else {
+        return true;
+    };
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    {
+        return true;
+    }
+    (name.contains('.') || name.starts_with(|c: char| c.is_ascii_uppercase()))
+        && rest.split(':').count() <= 2
+        && rest
+            .split(':')
+            .all(|n| n.bytes().all(|c| c.is_ascii_digit()) && !n.trim_start_matches('0').is_empty())
+}
+
 // Only a link with an enabled menu takes the area's long press.
 pub(crate) fn handles_link(area: &UIView, at: CGPoint) -> bool {
     let Some(link) = Link::at(area, at) else {
@@ -354,7 +379,7 @@ impl Link {
         })
     }
 
-    fn press(&self) {
+    fn choose(&self, choice: Choice, context: &ComponentContext) {
         // The menu may outlive a recycled row or a streaming edit.
         let Some(view) = self.view.load() else { return };
         let Some(text) = view.text() else { return };
@@ -367,6 +392,15 @@ impl Link {
             return;
         };
         if view.window().is_none() || text.link_href(index) != Some(self.href.as_str()) {
+            return;
+        }
+        if let Choice::Action(chosen) = choice
+            && chosen.id != "open"
+        {
+            context.emit(
+                "linkSelect",
+                serde_json::json!({ "id": chosen.id, "url": self.href }),
+            );
             return;
         }
         if let Some(target) = view.keyboard_target() {
@@ -387,7 +421,7 @@ impl Link {
 impl Opening {
     fn tell(&self, choice: Choice, context: &ComponentContext) {
         if let Some(link) = &self.link {
-            link.press();
+            link.choose(choice, context);
         } else {
             choice.tell(context);
         }
@@ -407,6 +441,8 @@ impl NshContextMenu {
     fn new(mtm: MainThreadMarker, context: ComponentContext) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             entries: RefCell::default(),
+            web_entries: RefCell::default(),
+            relative_entries: RefCell::default(),
             title: RefCell::default(),
             disabled: Cell::new(false),
             previews: Cell::new(false),
@@ -661,13 +697,20 @@ impl NshContextMenu {
                 }
             })
         };
+        let specialized = opening.link.as_ref().and_then(|link| {
+            if nsh_core::open_url::preview_origin(&link.href).is_some() {
+                Some(ivars.web_entries.borrow())
+            } else if relative_link(&link.href) {
+                Some(ivars.relative_entries.borrow())
+            } else {
+                None
+            }
+        });
+        let entries = specialized
+            .filter(|items| !items.is_empty())
+            .unwrap_or_else(|| ivars.entries.borrow());
         let title = ivars.title.borrow();
-        whole_menu(
-            if show_title { &title } else { "" },
-            &ivars.entries.borrow(),
-            &choose,
-            mtm,
-        )
+        whole_menu(if show_title { &title } else { "" }, &entries, &choose, mtm)
     }
 
     /// New items or a new title: an open menu shows them; without items it
@@ -850,10 +893,15 @@ impl NativeComponent for SystemContextMenu {
     fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         let ivars = self.view.ivars();
         match name {
-            "items" => {
+            "items" | "webLinkItems" | "relativeLinkItems" => {
+                let target = match name {
+                    "webLinkItems" => &ivars.web_entries,
+                    "relativeLinkItems" => &ivars.relative_entries,
+                    _ => &ivars.entries,
+                };
                 let entries = parse_items(value.and_then(JsonValue::as_array).map_or(&[], |v| v));
-                if entries != *ivars.entries.borrow() {
-                    ivars.entries.replace(entries);
+                if entries != *target.borrow() {
+                    target.replace(entries);
                     self.view.update_shown();
                 }
             }
