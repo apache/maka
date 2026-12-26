@@ -1694,9 +1694,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if copies_sent || label_sent {
-                // `[offset, text, run, before]`: the copy text goes after
-                // that run's characters (before its line's break), or
-                // before them (`before` 1).
+                // `[offset, text, run, before]` (plus attachment `slot` when
+                // the text holds no runs, so multi-line attachment-only text
+                // maps selected child elements back to UTF-16 offsets): the
+                // copy text goes after that run's characters (before its
+                // line's break), or before them (`before` 1).
                 out.s.push_str(",[");
                 for (i, (copy, (run, before))) in copies.iter().enumerate() {
                     if i > 0 {
@@ -1704,7 +1706,14 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", copy.index);
                     push_str(&mut out.s, &copy.text);
-                    let _ = write!(out.s, ",{run},{}]", u8::from(*before));
+                    let _ = write!(out.s, ",{run},{}", u8::from(*before));
+                    if layout.runs.is_empty()
+                        && let Some(slot) =
+                            text.attachments.iter().position(|a| a.index == copy.index)
+                    {
+                        let _ = write!(out.s, ",{slot}");
+                    }
+                    out.s.push(']');
                 }
                 out.s.push(']');
             }

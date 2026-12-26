@@ -158,10 +158,10 @@ impl Owner {
             .map_err(|error| error.to_string())?;
         ticket.start();
         let outcome = if probe {
-            self.verified_acp_candidates(cwd, scope.cancellation.clone())
+            self.verified_acp_candidates(cwd.clone(), scope.cancellation.clone())
                 .await
         } else {
-            crate::executor::external::acp_candidates(cwd, scope.cancellation.clone())
+            crate::executor::external::acp_candidates(cwd.clone(), scope.cancellation.clone())
                 .await
                 .map(|candidates| crate::executor::external::AcpProbeOutcome {
                     candidates,
@@ -181,13 +181,14 @@ impl Owner {
                 if let Some(error) = outcome.error {
                     Err(error)
                 } else {
-                    crate::executor::external::mark_configured(
-                        &mut outcome.candidates,
-                        self.settings
-                            .external
-                            .iter()
-                            .flat_map(|configuration| configuration.acp_agents.values()),
-                    );
+                    if let Some(configuration) = &self.settings.external {
+                        crate::executor::external::mark_configured(
+                            &mut outcome.candidates,
+                            &configuration.acp_agents,
+                            &cwd,
+                        )
+                        .await;
+                    }
                     Ok(maka_agent_api::external::ExternalAcpCandidates {
                         candidates: outcome.candidates,
                     })

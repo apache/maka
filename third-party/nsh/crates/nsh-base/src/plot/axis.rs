@@ -941,7 +941,9 @@ fn linear_ticks(lo: f64, hi: f64, count: f64) -> Vec<f64> {
         return vec![lo];
     }
     let (i1, i2, inc) = tick_spec(lo, hi, count);
-    if i2.is_nan() || i1.is_nan() || i2 < i1 {
+    // A domain at the edge of what a number holds has a step whose inverse
+    // is infinite, and so no ticks.
+    if !(i1.is_finite() && i2.is_finite() && inc.is_finite()) || i2 < i1 {
         return Vec::new();
     }
     (0..=(i2 - i1) as usize)
@@ -968,7 +970,7 @@ fn precision(lo: f64, hi: f64, count: f64) -> usize {
             .unwrap_or(6);
     }
     match tick_spec(lo, hi, count).2 {
-        inc if inc < 0.0 => (-inc).log10().ceil().max(0.0) as usize,
+        inc if inc < 0.0 && inc.is_finite() => (-inc).log10().ceil().max(0.0) as usize,
         _ => 0,
     }
 }
@@ -1045,6 +1047,22 @@ fn default_text(value: f64, precision: usize) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A domain whose step is too small, or too large, for a number has no
+    /// ticks; the smallest ones with a step still have theirs.
+    #[test]
+    fn a_domain_at_the_edge_of_the_numbers_has_no_ticks() {
+        for (lo, hi) in [
+            (-3e-308, 3e-308),
+            (0.0, f64::from_bits(1)),
+            (0.0, 1e-310),
+            (-1.7e308, 1.7e308),
+        ] {
+            assert_eq!(linear_ticks(lo, hi, 10.0), Vec::<f64>::new(), "{lo} {hi}");
+            assert_eq!(precision(lo, hi, 10.0), 0, "{lo} {hi}");
+        }
+        assert_eq!(linear_ticks(0.0, 1e-300, 10.0).len(), 11);
+    }
 
     /// d3's `ticks(start, stop, count)` (`d3-array`'s tests): values of 1,
     /// 2 or 5 times a power of ten inside the domain, about `count` of

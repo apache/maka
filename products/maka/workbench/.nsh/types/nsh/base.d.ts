@@ -4013,7 +4013,7 @@ export interface DataTableProps<T = any> extends Omit<ComponentHostProps, "ref" 
   onVisibleRowsChange?: (event: { range: DataTableRange }) => void;
   /** The scrolling columns in view changed. */
   onVisibleColumnsChange?: (event: { range: DataTableRange }) => void;
-  /** The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`: load more (once for each number of rows). */
+  /** The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`: load more (once until the number of rows changes). */
   onLoadMore?: () => void;
   /** The scrolling body after layout and whenever its offset, content size or viewport changes. All three are in logical points, excluding headers and fixed columns, even when the scroll bars are scaled. */
   onScroll?: (event: { offset: Point; contentSize: Size; size: Size }) => void;

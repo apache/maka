@@ -405,6 +405,7 @@ pub(crate) fn install(surface: &Rc<Surface>) {
 /// Follows the focus in `window` (the main one or one of the app's own,
 /// each with focus chains of its own) and takes a focused stop's keys.
 pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
+    crate::window::drop_token_on_press(window);
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let pressed = Rc::downgrade(surface);
@@ -655,6 +656,7 @@ pub(crate) fn observe_popovers(surface: &Rc<Surface>, widget: &gtk::Widget) {
     if let Some(popover) = widget.downcast_ref::<gtk::Popover>()
         && !popover_watched(surface, popover)
     {
+        crate::window::drop_token_on_press(popover);
         // The default `SameNative` propagation limit is what this needs:
         // the popover's own native surface delivers the keys, and its
         // widget tree is the one they propagate through.

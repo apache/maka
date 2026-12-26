@@ -716,6 +716,7 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
     match cursor {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
+        Cursor::VerticalText => NSCursor::IBeamCursorForVerticalLayout(),
         Cursor::Crosshair => NSCursor::crosshairCursor(),
         Cursor::Move | Cursor::Grab => NSCursor::openHandCursor(),
         Cursor::Grabbing => NSCursor::closedHandCursor(),

@@ -155,7 +155,7 @@ import {
   withinLimit,
   type ConversationGroup,
 } from './conversationGroups';
-import type { UnreadSummary } from './notifications';
+import { collectUnread, type UnreadSummary } from './notifications';
 import {
   sidebarPreferences,
   type SidebarFeature,
@@ -280,8 +280,6 @@ export type WorkspaceBrowserProps = {
    */
   /** Shared unread summary driving the app badge and sidebar mark-read controls. */
   unread?(): UnreadSummary;
-  /** Root-catalog unread conversations eligible to merge into top-level sidebar groups. */
-  rootUnread?(): readonly AgentSession[];
   /** Whether the full app-wide unread snapshot (catalog + Bot head) is ready for bulk clear. */
   unreadReady?(): boolean;
   /** Marks specific conversations as read without switching to them. */
@@ -450,11 +448,12 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const listDockWidth = signal<number | null>(null);
   const unreadSummary = computed<UnreadSummary>(() => {
     if (props.unread) return props.unread();
-    const bot = props.botSession?.() ?? null;
-    const sessions = browser
-      .sessions()
-      .filter((session) => !session.archived && session.id !== bot && session.hasUnread);
-    return { sessions, bot: null, count: sessions.length };
+    return collectUnread(browser.sessions(), {
+      isBot: false,
+      sessionId: props.botSession?.() ?? null,
+      through: 0,
+      readThrough: 0,
+    });
   });
   const multiComputerUnread = computed(() => {
     const fleet = props.fleet;
@@ -515,15 +514,19 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'project';
   const showGroupsSection = () =>
     platform.idiom !== 'terminal' && browser.filter() === 'all' && sortMode() === 'group';
+  const bubbledChildren = () =>
+    platform.idiom === 'terminal' || browser.filter() !== 'all'
+      ? []
+      : (props.bubbledChildren?.() ?? []);
   const visibleSessions = computed(() => {
     const bot = props.botSession?.() ?? null;
     const loaded = browser.sessions();
-    const rootUnread = props.rootUnread?.() ?? [];
     const merged =
       browser.filter() === 'all' && browser.scope().kind === 'all'
         ? mergeUnreadSessions(
             sortByGroup() ? mergeGroupedSessions(loaded, browser.groupedSessions()) : loaded,
-            rootUnread,
+            unreadSummary().sessions,
+            bubbledChildren(),
           )
         : loaded;
     return workspaceSessions(merged, bot, browser.filter(), platform.idiom !== 'terminal');
@@ -539,6 +542,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const fleet = props.fleet;
     if (fleet) {
       for (const row of fleet.catalog.merged().rows) {
+        if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
+      }
+      for (const row of fleet.catalog.unreadSessions()) {
         if (!row.session.archived && row.session.hasUnread) ids.add(remoteRowKey(row.ref));
       }
     }
@@ -834,10 +840,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         scope: { kind: 'project', projectId: project.reference.id } as BrowserScope,
       })),
   ]);
-  const bubbledChildren = () =>
-    platform.idiom === 'terminal' || browser.filter() !== 'all'
-      ? []
-      : (props.bubbledChildren?.() ?? []);
   const sessionsById = computed(() => {
     const map = new Map(visibleSessions().map((session) => [session.id, session]));
     for (const child of bubbledChildren()) {
@@ -1021,12 +1023,24 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     const combinedRemoteRows = (() => {
       if (!useFleetData) return [];
       const baseRows = fleet.catalog.merged().rows;
-      if (!sortByGroup()) return baseRows;
-      const extraGrouped = fleet.catalog.groupedRows();
-      if (extraGrouped.length === 0) return baseRows;
+      const extraUnread = browser.filter() === 'all' ? fleet.catalog.unreadSessions() : [];
+      const extraGrouped = sortByGroup() ? fleet.catalog.groupedRows() : [];
+      if (extraUnread.length === 0 && extraGrouped.length === 0) return baseRows;
       const seen = new Set(baseRows.map((row) => remoteRowKey(row.ref)));
-      const missing = extraGrouped.filter((row) => !seen.has(remoteRowKey(row.ref)));
-      return missing.length > 0 ? [...baseRows, ...missing] : baseRows;
+      const extra: (typeof baseRows)[number][] = [];
+      for (const row of extraUnread) {
+        const key = remoteRowKey(row.ref);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push(row);
+      }
+      for (const row of extraGrouped) {
+        const key = remoteRowKey(row.ref);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        extra.push(row);
+      }
+      return extra.length > 0 ? [...baseRows, ...extra] : baseRows;
     })();
     const merged = mergeMultiComputerSidebar({
       localRootId: fleet.localRootId,
@@ -3221,7 +3235,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       group: group(),
                       localRootId: fleet.localRootId,
                       roots: fleet.roots(),
-                      remoteRows: fleet.catalog.merged().rows,
+                      remoteRows: [
+                        ...fleet.catalog.unreadSessions(),
+                        ...fleet.catalog.merged().rows,
+                      ],
                       botStates: fleet.catalog.botStates(),
                     });
                   };

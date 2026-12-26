@@ -95,13 +95,60 @@ pub(crate) fn take_activation_token(now: Instant) -> Option<String> {
     (now.saturating_duration_since(given) <= ACTIVATION_TOKEN_LIFETIME).then_some(token)
 }
 
-/// Shows `window` activated, with the kept activation token if there is one
-/// (without one, on X11 or when the system gave none, GTK asks as before).
+/// Drops the kept activation token: the user did something newer (a press in
+/// the app, a second launch), so a compositor may refuse it (KWin does). A
+/// window shown now answers that, with a token GTK has or gets for it.
+pub(crate) fn drop_activation_token() {
+    ACTIVATION_TOKEN.take();
+}
+
+/// Drops the kept activation token when the user presses a key, a button or
+/// the screen anywhere in `widget`: a window (its views, menu bar and header,
+/// a host's widgets around them), or a popover, whose grab keeps its events
+/// from the window.
+pub(crate) fn drop_token_on_press(widget: &impl IsA<gtk::Widget>) {
+    let presses = gtk::EventControllerLegacy::new();
+    presses.set_propagation_phase(gtk::PropagationPhase::Capture);
+    presses.connect_event(|_, event| {
+        use gdk::EventType as T;
+        if matches!(
+            event.event_type(),
+            T::KeyPress | T::ButtonPress | T::TouchBegin
+        ) {
+            drop_activation_token();
+        }
+        glib::Propagation::Proceed
+    });
+    widget.add_controller(presses);
+}
+
+/// Shows `window` activated, with the kept activation token if there is one.
 fn present(window: &gtk::Window) {
-    if let Some(token) = take_activation_token(Instant::now()) {
+    present_with(window, take_activation_token(Instant::now()));
+}
+
+/// Shows `window` activated with `token`, an XDG activation token of the
+/// user's action (without one, on X11 or when the system gave none, GTK
+/// asks as before).
+///
+/// On Wayland not with GTK's `present`: it does not look at the window's
+/// startup id before it asks for a token of its own, for the last press the
+/// app saw, and activates the window with that one first. The compositor
+/// may refuse it, as the press that brought `token` was another app's
+/// (#8015).
+pub(crate) fn present_with(window: &gtk::Window, token: Option<String>) {
+    let Some(token) = token else {
+        return window.present();
+    };
+    if WidgetExt::display(window).type_().name() != "GdkWaylandDisplay" {
         window.set_startup_id(&token);
+        return window.present();
     }
-    window.present();
+    window.set_visible(true);
+    let surface = window.surface();
+    if let Some(toplevel) = surface.and_downcast_ref::<gdk::Toplevel>() {
+        toplevel.set_startup_id(&token);
+    }
 }
 
 // --- Running in the background ----------------------------------------------------------
@@ -3145,6 +3192,151 @@ mod tests {
         assert_eq!(take_activation_token(late), None);
         // An expired token is dropped, not kept for a later activation.
         assert_eq!(take_activation_token(Instant::now()), None);
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_newer_press_drops_the_activation_token() {
+        use crate::{
+            gtk_test::{run, show, surface, wait_until},
+            xtest::{Xtest, char_keysym},
+        };
+        fn given() {
+            give_activation_token("token".into());
+        }
+        fn dropped() -> bool {
+            wait_until(|| ACTIVATION_TOKEN.with_borrow(Option::is_none))
+        }
+        run(|| {
+            Xtest::with(|x| {
+                let surface = surface();
+                let window = show(&surface);
+                assert!(wait_until(|| window.is_mapped()));
+                x.focus(&window);
+                assert!(wait_until(|| window.is_active()));
+                given();
+                assert!(x.stroke(&[], char_keysym('a')));
+                assert!(dropped(), "a key in the window");
+                given();
+                x.click(&window, 20, 20);
+                assert!(dropped(), "a click in the window");
+                let menu = gtk::gio::Menu::new();
+                menu.append(Some("Item"), None);
+                let popover = gtk::PopoverMenu::from_model(Some(&menu));
+                popover.set_parent(&surface.root);
+                // Not below the window, where a small screen has no room for
+                // it and GTK closes it.
+                popover.set_pointing_to(Some(&gdk::Rectangle::new(20, 20, 1, 1)));
+                crate::key_focus::observe_popovers(&surface, popover.upcast_ref());
+                popover.popup();
+                assert!(wait_until(|| popover.is_mapped() && popover.width() > 0));
+                given();
+                x.click(&popover, popover.width() / 2, popover.height() / 2);
+                assert!(dropped(), "a click in a menu");
+                popover.unparent();
+                window.destroy();
+            })
+            .expect("X11 tests require the XTest extension and libXtst");
+        });
+    }
+
+    #[test]
+    fn a_token_shows_a_hidden_window_on_x11() {
+        crate::gtk_test::run(|| {
+            let window = gtk::Window::new();
+            window.present();
+            window.set_visible(false);
+            present_with(&window, Some("token".into()));
+            assert!(window.is_visible() && window.is_mapped());
+            window.destroy();
+        });
+    }
+
+    /// Runs itself again as a client of a headless sway of its own, and
+    /// reads the requests the client sent (`WAYLAND_DEBUG`).
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_token_is_the_only_activation_on_wayland() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const LOG: &str = "NSH_TEST_ACTIVATION_LOG";
+        const NAME: &str = "window::tests::a_token_is_the_only_activation_on_wayland";
+        if std::env::var_os(LOG).is_some() {
+            return activate_hidden_and_shown();
+        }
+        let dir = std::env::temp_dir().join(format!("nsh-activation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The sockets' folder too, which must be the user's alone.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (config, log) = (dir.join("config"), dir.join("log"));
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "exec '\"{}\" --exact {NAME} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        let sway = std::process::Command::new("timeout")
+            .args(["60", "sway", "-c"])
+            .arg(&config)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .envs([
+                ("WLR_BACKENDS", "headless"),
+                ("WLR_RENDERER", "pixman"),
+                ("WLR_LIBINPUT_NO_DEVICES", "1"),
+                ("GDK_BACKEND", "wayland"),
+                ("GSK_RENDERER", "cairo"),
+                ("WAYLAND_DEBUG", "client"),
+            ])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env(LOG, &log)
+            .output()
+            .expect("sway runs");
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        for step in ["hidden", "shown"] {
+            let sent: Vec<&str> = requests
+                .split_once(&format!("[{step}]\n"))
+                .and_then(|(_, rest)| rest.split_once("[end]\n"))
+                .unwrap_or_else(|| panic!("no step {step}: {sway:?}\n{requests}"))
+                .0
+                .lines()
+                .filter(|l| l.contains("get_activation_token(") || l.contains(".activate("))
+                .collect();
+            assert!(
+                sent.len() == 1 && sent[0].contains(&format!(".activate(\"{step}-token\"")),
+                "a {step} window: {sent:#?}"
+            );
+        }
+    }
+
+    /// The client of the test above: a window activated with a token while
+    /// it is hidden, then while it shows.
+    fn activate_hidden_and_shown() {
+        fn settle() {
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        gtk::init().expect("a Wayland display");
+        let window = gtk::Window::new();
+        window.present();
+        settle();
+        window.set_visible(false);
+        settle();
+        for step in ["hidden", "shown"] {
+            eprintln!("[{step}]");
+            give_activation_token(format!("{step}-token"));
+            present(&window);
+            settle();
+            eprintln!("[end]");
+            assert!(window.is_mapped());
+        }
     }
 
     #[test]

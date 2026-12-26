@@ -48,7 +48,7 @@ use crate::{
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
-        tables::{TableRole, colspan, rowspan, table_node_types, table_role},
+        tables::{TableMap, TableRole, colspan, rowspan, table_node_types, table_role},
     },
 };
 
@@ -677,6 +677,11 @@ impl Reader<'_> {
         let width = table.align.len().max(1);
         let make = |e: crate::rich_editor::model::SchemaError| FormatError::Schema(e.to_string());
         let mut rows = Vec::new();
+        // A wide header over many short rows asks for far more cells than it
+        // has text: the empty ones of a column are one node, and a table too
+        // large to map keeps its rows short.
+        let filled = TableMap::fits(width, table.children.len());
+        let mut blanks: Vec<Option<Node>> = vec![None; width];
         for (i, row) in table.children.iter().enumerate() {
             let ty = if i == 0 {
                 &types.header_cell
@@ -685,7 +690,13 @@ impl Reader<'_> {
             };
             let cells_in = row.children().map(Vec::as_slice).unwrap_or(&[]);
             let mut cells = Vec::new();
-            for j in 0..width {
+            let count = if filled { width } else { cells_in.len() };
+            for (j, blank) in blanks.iter_mut().enumerate().take(count) {
+                let missing = i > 0 && j >= cells_in.len();
+                if let Some(cell) = blank.as_ref().filter(|_| missing) {
+                    cells.push(cell.clone());
+                    continue;
+                }
                 let inline = match cells_in.get(j) {
                     Some(cell) => {
                         self.inlines(cell.children().map(Vec::as_slice).unwrap_or(&[]), &[])
@@ -710,10 +721,13 @@ impl Reader<'_> {
                     |inline| self.node(&self.names.paragraph, attrs.clone(), inline),
                     &mut blocks,
                 )?;
-                cells.push(
-                    ty.create(None, Fragment::from(blocks), Vec::new())
-                        .map_err(make)?,
-                );
+                let cell = ty
+                    .create(None, Fragment::from(blocks), Vec::new())
+                    .map_err(make)?;
+                if missing {
+                    *blank = Some(cell.clone());
+                }
+                cells.push(cell);
             }
             rows.push(
                 types
@@ -3155,6 +3169,30 @@ mod tests {
         assert_eq!(align(0, 1), Some(Value::from("center")));
         assert_eq!(align(1, 2), Some(Value::Null));
         assert_eq!(f.serialize(&doc).unwrap(), md);
+    }
+
+    #[test]
+    fn a_table_past_the_slot_cap_keeps_its_rows_short() {
+        let table = |cols: usize, rows: usize| {
+            let text = format!(
+                "|{}\n|{}\n{}",
+                "h|".repeat(cols),
+                "-|".repeat(cols),
+                "|a|\n".repeat(rows)
+            );
+            MarkdownFormat::default()
+                .parse(&crate::rich_editor::tables::test_util::schema(), &text)
+                .unwrap()
+                .child(0)
+                .clone()
+        };
+        let small = table(3, 2);
+        assert_eq!(small.child(2).child_count(), 3);
+        let large = table(1100, 1000);
+        assert_eq!(
+            (large.child_count(), large.child(1).child_count()),
+            (1001, 1)
+        );
     }
 
     #[test]

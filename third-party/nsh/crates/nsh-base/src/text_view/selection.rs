@@ -7,13 +7,14 @@
 //! document's own text ([`Document::plain_text`]): the two differ only in
 //! their whitespace (a copy breaks blocks with one line break, the document
 //! with a blank line), so they are compared without it, the start telling
-//! repeated text apart. A copy gives a formula in text as its source
-//! (`$tex$`, a typeset formula's `copyText`) or leaves it out, and leaves
-//! formula blocks and images out, so their own text may be missing from
-//! it: they are matched in the form the copy has, and kept when inside the
-//! range. The document is then cut to the found range, node
-//! by node, and written out; a selection of all of it gives the source as
-//! it came, when it came in that format.
+//! repeated text apart. A copy gives a typeset formula as its source
+//! (`$tex$` inline, `$$\ntex\n$$` for a block, via `copyText`), an
+//! un-typesettable formula as its plain TeX without delimiters, and omits
+//! custom-rendered formulas without `copyText` and images, so each atom is
+//! matched in the form the copy has and kept when inside the range. The
+//! document is then cut to the found range, node by node, and written out;
+//! a selection of all of it gives the source as it came, when it came in
+//! that format.
 
 use std::fmt::Write as _;
 
@@ -80,27 +81,78 @@ pub(crate) fn selected(
         return text.to_owned();
     }
     let plain = doc.plain_text();
-    // The same text with each formula's and image's own text masked: a
-    // copy leaves those out, so they may be missing from `text`.
-    let masked = mask_atoms(doc, &mut |_, s| mask(s, ATOM)).plain_text();
+    let (masked, atoms) = atom_spans(doc, &plain);
     debug_assert_eq!(masked.len(), plain.len());
     // A copy has the list items' markers, which the document's text has not.
     let unmarked = without_list_markers(text);
-    // A typeset formula in text copies as its source (`$tex$`, its
-    // `copyText`), as an app's formula may.
-    let mut next = 0;
-    let formulas = mask_atoms(doc, &mut |atom, s| {
-        if atom == Atom::InlineMath {
-            next = 1 - next;
-            mask(s, FORMULA[next]);
-        }
-    })
-    .plain_text();
-    debug_assert_eq!(formulas.len(), plain.len());
+    let has_inline = atoms.iter().any(|(kind, _)| *kind == Atom::InlineMath);
+    let has_block = atoms.iter().any(|(kind, _)| *kind == Atom::BlockMath);
+    let has_math = has_inline || has_block;
+    let has_both_math = has_inline && has_block;
+    let math_count = atoms
+        .iter()
+        .filter(|(kind, _)| matches!(kind, Atom::InlineMath | Atom::BlockMath))
+        .count();
+    let plain_hay = shown(&plain);
     let find = |text: &str| {
-        locate(&plain, &shown(&plain), text, reported.start)
-            .or_else(|| locate(&plain, &sourced(&plain, &formulas), text, reported.start))
-            .or_else(|| locate(&plain, &shown(&masked), text, reported.start))
+        let has_dollar = text.contains('$');
+        locate(&plain, &plain_hay, text, reported.start)
+            .or_else(|| {
+                (has_math && has_dollar).then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(1), Some(2), false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .or_else(|| {
+                (!atoms.is_empty())
+                    .then(|| locate(&plain, &shown(&masked), text, reported.start))?
+            })
+            .or_else(|| {
+                (math_count >= 2 && has_dollar)
+                    .then(|| {
+                        locate(
+                            &plain,
+                            &hay_for_typeset(&plain, &atoms, text)?,
+                            text,
+                            reported.start,
+                        )
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                (has_both_math && has_dollar).then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(1), None, false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .or_else(|| {
+                (has_both_math && has_dollar).then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(1), Some(0), false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .or_else(|| {
+                (has_both_math && has_dollar).then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(0), Some(2), false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
             .map(|(from, to)| widen(&masked, text, from, to))
     };
     // The text as copied first: a paragraph of the document may itself
@@ -163,13 +215,9 @@ fn without_list_markers(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(lines.join("\n"))
 }
 
-/// What [`mask_atoms`] writes in place of each byte of an atom's text.
+/// What [`atom_spans`] writes in place of each byte of an atom's text in
+/// `masked`.
 const ATOM: char = '\u{1}';
-
-/// What marks each byte of an inline formula's TeX for [`sourced`], one
-/// formula's in the first, the next one's in the second, and so on, so
-/// that two formulas side by side stay apart.
-const FORMULA: [char; 2] = ['\u{2}', '\u{3}'];
 
 /// The kinds of atoms: what a copy gives otherwise than their text in the
 /// document ([`Document::plain_text`]).
@@ -183,88 +231,377 @@ enum Atom {
     Image,
 }
 
-/// `s` replaced by as many `c`s as it has bytes.
-fn mask(s: &mut String, c: char) {
-    *s = c.to_string().repeat(s.len());
-}
-
-/// `doc` with the text of its formulas and images (atoms) passed to `f`,
-/// which may mask it (keeping its byte length, so the plain text keeps
-/// its byte offsets).
-fn mask_atoms(doc: &Document, f: &mut dyn FnMut(Atom, &mut String)) -> Document {
-    fn inlines(list: &mut [Inline], f: &mut dyn FnMut(Atom, &mut String)) {
+/// Returns `(masked, spans)`: `masked` is `plain` with every atom's bytes
+/// replaced by [`ATOM`], and `spans` lists each atom's kind and exact byte
+/// range in `plain` (including empty atoms). Walks `doc` in the exact order
+/// of [`Document::plain_text`], so empty atoms and control characters in
+/// text never shift offsets.
+fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
+    fn walk_custom(
+        node: &super::document::CustomNode,
+        out: &mut String,
+        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
+    ) {
+        if !node.content.is_empty() {
+            walk_inlines(&node.content, out, spans);
+        } else if !node.children.is_empty() {
+            walk_blocks(&node.children, "\n\n", out, spans);
+        } else {
+            out.push_str(&node.text);
+        }
+    }
+    fn walk_inlines(
+        list: &[Inline],
+        out: &mut String,
+        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
+    ) {
         for inline in list {
             match inline {
-                Inline::Math { tex } => f(Atom::InlineMath, tex),
-                Inline::Image(image) => f(Atom::Image, &mut image.alt),
-                Inline::Custom(node) => {
-                    inlines(&mut node.content, f);
-                    blocks(&mut node.children, f);
+                Inline::Text { text } | Inline::Keyboard { text } => out.push_str(text),
+                Inline::Code { code } => out.push_str(code),
+                Inline::Math { tex } => {
+                    let start = out.len();
+                    out.push_str(tex);
+                    spans.push((Atom::InlineMath, start..out.len()));
                 }
-                other => {
-                    if let Some(content) = content_mut(other) {
-                        inlines(content, f);
-                    }
+                Inline::Source { content, .. }
+                | Inline::Mark { content, .. }
+                | Inline::Strong { content }
+                | Inline::Emphasis { content }
+                | Inline::Strikethrough { content }
+                | Inline::Underline { content }
+                | Inline::Highlight { content, .. }
+                | Inline::SearchMatch { content, .. }
+                | Inline::TextStyle { content, .. }
+                | Inline::Superscript { content }
+                | Inline::Subscript { content }
+                | Inline::Small { content }
+                | Inline::Link { content, .. } => walk_inlines(content, out, spans),
+                Inline::Image(image) => {
+                    let start = out.len();
+                    out.push_str(&image.alt);
+                    spans.push((Atom::Image, start..out.len()));
                 }
+                Inline::Break => out.push('\n'),
+                Inline::FootnoteReference { index, .. } => {
+                    out.push('[');
+                    out.push_str(&index.to_string());
+                    out.push(']');
+                }
+                Inline::Custom(node) => walk_custom(node, out, spans),
             }
         }
     }
-    fn blocks(list: &mut [Block], f: &mut dyn FnMut(Atom, &mut String)) {
-        for block in list {
-            match block {
-                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
-                    inlines(content, f)
-                }
-                Block::Blockquote { children, .. } => blocks(children, f),
-                Block::List { items, .. } => {
-                    for item in items {
-                        blocks(&mut item.children, f);
+    fn walk_blocks(
+        list: &[Block],
+        sep: &str,
+        out: &mut String,
+        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
+    ) {
+        for (i, block) in list.iter().enumerate() {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            walk_block(block, out, spans);
+        }
+    }
+    fn walk_block(
+        block: &Block,
+        out: &mut String,
+        spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
+    ) {
+        match block {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
+                walk_inlines(content, out, spans)
+            }
+            Block::Blockquote { children, .. } => walk_blocks(children, "\n\n", out, spans),
+            Block::List { items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
                     }
+                    walk_blocks(&item.children, "\n", out, spans);
                 }
-                Block::Math { tex, .. } => f(Atom::BlockMath, tex),
-                Block::Table(table) => {
-                    for row in std::iter::once(&mut table.head).chain(table.rows.iter_mut()) {
-                        for cell in row {
-                            inlines(&mut cell.content, f);
+            }
+            Block::CodeBlock(code) => out.push_str(code.code.trim_end_matches('\n')),
+            Block::Math { tex, .. } => {
+                let start = out.len();
+                out.push_str(tex);
+                spans.push((Atom::BlockMath, start..out.len()));
+            }
+            Block::Table(table) => {
+                for (i, row) in table.all_rows().enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    for (j, cell) in row.iter().enumerate() {
+                        if j > 0 {
+                            out.push('\t');
                         }
+                        walk_inlines(&cell.content, out, spans);
                     }
                 }
-                Block::Details {
-                    summary, children, ..
-                } => {
-                    inlines(summary, f);
-                    blocks(children, f);
-                }
-                Block::Custom(node) => {
-                    inlines(&mut node.content, f);
-                    blocks(&mut node.children, f);
-                }
-                _ => {}
             }
+            Block::Rule => {}
+            Block::Details {
+                summary, children, ..
+            } => {
+                walk_inlines(summary, out, spans);
+                if !children.is_empty() {
+                    out.push_str("\n\n");
+                    walk_blocks(children, "\n\n", out, spans);
+                }
+            }
+            Block::Custom(node) => walk_custom(node, out, spans),
         }
     }
-    let mut doc = doc.clone();
-    blocks(&mut doc.blocks, f);
-    for note in &mut doc.footnotes {
-        blocks(&mut note.children, f);
+
+    let mut out = String::with_capacity(plain.len());
+    let mut spans = Vec::new();
+    let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
+    for block in doc.blocks.iter().chain(notes) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        walk_block(block, &mut out, &mut spans);
     }
-    doc
+    debug_assert_eq!(out, plain);
+
+    let mut masked_bytes = out.into_bytes();
+    for (_, range) in &spans {
+        masked_bytes[range.clone()].fill(ATOM as u8);
+    }
+    let masked = String::from_utf8(masked_bytes).expect("ATOM is ASCII");
+    (masked, spans)
 }
 
 /// A character of `plain` as a copy may give it, with the byte range it
 /// covers in `plain`. Synthetic formula delimiters (`$`) use a zero-width
 /// range at the formula's start or end so both ends stay on UTF-8
-/// character boundaries of `plain`.
+/// character boundaries of `plain`. `delim` marks block `$$` halves so a
+/// single-`$` inline query never matches inside a `$$…$$` block delimiter:
+/// `0` for normal text or inline `$`, `1` for the first `$` of a block
+/// `$$`, and `2` for the second `$` of a block `$$`.
 #[derive(Clone, Copy)]
 struct Hay {
     start: usize,
     end: usize,
     ch: char,
+    delim: u8,
 }
 
-/// The characters of `text` (the document's plain text, or it masked by
-/// [`mask_atoms`]) that a copy is compared by, with their byte ranges:
-/// all but whitespace and masked atoms.
+/// Builds a linear search sequence for `plain` from `spans`, asking
+/// `wrap_of(kind, atom_text)` how each atom is represented: `None` omits it,
+/// `Some(0)` emits its plain text without delimiters, `Some(1)` wraps it in
+/// `$…$`, and `Some(2)` wraps it in block `$$…$$` (marked with `delim`
+/// `1`/`2`).
+fn hay_for_with(
+    plain: &str,
+    spans: &[(Atom, std::ops::Range<usize>)],
+    mut wrap_of: impl FnMut(Atom, &str) -> Option<usize>,
+) -> Vec<Hay> {
+    let push_slice = |out: &mut Vec<Hay>, start: usize, end: usize| {
+        for (rel, ch) in plain[start..end].char_indices() {
+            if !ch.is_whitespace() {
+                let at = start + rel;
+                out.push(Hay {
+                    start: at,
+                    end: at + ch.len_utf8(),
+                    ch,
+                    delim: 0,
+                });
+            }
+        }
+    };
+    let push_delims = |out: &mut Vec<Hay>, at: usize, count: usize| match count {
+        1 => out.push(Hay {
+            start: at,
+            end: at,
+            ch: '$',
+            delim: 0,
+        }),
+        2 => {
+            out.push(Hay {
+                start: at,
+                end: at,
+                ch: '$',
+                delim: 1,
+            });
+            out.push(Hay {
+                start: at,
+                end: at,
+                ch: '$',
+                delim: 2,
+            });
+        }
+        _ => {}
+    };
+    let mut out = Vec::with_capacity(plain.len() + spans.len() * 4);
+    let mut cursor = 0;
+    for (kind, range) in spans {
+        push_slice(&mut out, cursor, range.start);
+        if let Some(count) = wrap_of(*kind, &plain[range.start..range.end]) {
+            if count > 0 && !range.is_empty() {
+                push_delims(&mut out, range.start, count);
+                push_slice(&mut out, range.start, range.end);
+                push_delims(&mut out, range.end, count);
+            } else if count == 0 {
+                push_slice(&mut out, range.start, range.end);
+            }
+        }
+        cursor = range.end;
+    }
+    push_slice(&mut out, cursor, plain.len());
+    out
+}
+
+/// Builds a linear search sequence for `plain` from `spans`:
+/// - `inline_math` / `block_math`: `None` omits the formula, `Some(0)` emits
+///   its plain TeX without delimiters, `Some(1)` wraps it in `$…$`, and
+///   `Some(2)` wraps it in block `$$…$$` (marked with `delim` `1`/`2`).
+/// - `images`: whether image `alt` text is included or omitted.
+fn hay_for(
+    plain: &str,
+    spans: &[(Atom, std::ops::Range<usize>)],
+    inline_math: Option<usize>,
+    block_math: Option<usize>,
+    images: bool,
+) -> Vec<Hay> {
+    hay_for_with(plain, spans, |kind, _| match kind {
+        Atom::Image => images.then_some(0),
+        Atom::InlineMath => inline_math,
+        Atom::BlockMath => block_math,
+    })
+}
+
+/// Builds a linear search sequence using the cached built-in formula
+/// typesetter so a selection mixing typeset (`$`/`$$`) and un-typesettable
+/// (plain TeX) formulas of the same kind matches in one KMP pass.
+///
+/// Formulas whose first and last non-whitespace characters do not appear in
+/// `text` cannot have their delimiter boundary crossed by `text`, so they
+/// skip `can_typeset` and keep their default delimiter width.
+fn hay_for_typeset(
+    plain: &str,
+    spans: &[(Atom, std::ops::Range<usize>)],
+    text: &str,
+) -> Option<Vec<Hay>> {
+    super::formula::can_typeset("", false)?;
+    let mut needle = String::with_capacity(text.len());
+    let mut ascii = 0u128;
+    let mut non_ascii: Option<std::collections::HashSet<char>> = None;
+    for c in text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
+    {
+        needle.push(c);
+        if c.is_ascii() {
+            ascii |= 1u128 << (c as u32);
+        } else {
+            non_ascii.get_or_insert_with(Default::default).insert(c);
+        }
+    }
+    let nb = needle.as_bytes();
+    let hash2 = |w: &[u8]| -> usize {
+        (((u32::from(w[0]) << 8) | u32::from(w[1])).wrapping_mul(0x9E37) & 16383) as usize
+    };
+    let mut pairs2 = [0u64; 256];
+    for w in nb.windows(2) {
+        let h = hash2(w);
+        pairs2[h >> 6] |= 1u64 << (h & 63);
+    }
+    let hash4 = |w: &[u8]| -> (usize, usize) {
+        let v = u32::from_ne_bytes([w[0], w[1], w[2], w[3]]);
+        (
+            (v.wrapping_mul(0x9E37_79B1) >> 16) as usize,
+            (v.wrapping_mul(0x85EB_CA6B) >> 16) as usize,
+        )
+    };
+    let windows4 = (nb.len() >= 4).then(|| {
+        let mut bits = vec![0u64; 1024];
+        for w in nb.windows(4) {
+            let (h1, h2) = hash4(w);
+            bits[h1 >> 6] |= 1u64 << (h1 & 63);
+            bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        }
+        bits
+    });
+    let in_text = |c: char| {
+        if c.is_ascii() {
+            (ascii & (1u128 << (c as u32))) != 0
+        } else {
+            non_ascii.as_ref().is_some_and(|set| set.contains(&c))
+        }
+    };
+    let has_window4 = |bits: &[u64], w: &[u8]| {
+        let (h1, h2) = hash4(w);
+        (bits[h1 >> 6] & (1u64 << (h1 & 63))) != 0 && (bits[h2 >> 6] & (1u64 << (h2 & 63))) != 0
+    };
+    let mut compact = String::new();
+    Some(hay_for_with(plain, spans, |kind, tex| match kind {
+        Atom::Image => None,
+        Atom::InlineMath | Atom::BlockMath => {
+            let is_block = kind == Atom::BlockMath;
+            let default_wrap = if is_block { 2 } else { 1 };
+            if let Some(ok) = super::formula::cached_can_typeset(tex, is_block) {
+                return Some(if ok { default_wrap } else { 0 });
+            }
+            let first = tex.chars().find(|c| !c.is_whitespace());
+            let last = tex.chars().rev().find(|c| !c.is_whitespace());
+            let first_hit = first.is_some_and(in_text);
+            let last_hit = last.is_some_and(in_text);
+            if !first_hit && !last_hit {
+                return Some(default_wrap);
+            }
+            compact.clear();
+            compact.extend(tex.chars().filter(|c| !c.is_whitespace()));
+            let cb = compact.as_bytes();
+            let may_contain = if cb.len() > nb.len() {
+                false
+            } else if cb.len() == 1 {
+                first_hit
+            } else if cb.len() < 4 {
+                cb.windows(2).all(|w| {
+                    let h = hash2(w);
+                    (pairs2[h >> 6] & (1u64 << (h & 63))) != 0
+                })
+            } else if let Some(bits) = &windows4 {
+                let mid = (cb.len() / 2).saturating_sub(2).min(cb.len() - 4);
+                has_window4(bits, &cb[..4])
+                    && has_window4(bits, &cb[mid..mid + 4])
+                    && has_window4(bits, &cb[cb.len() - 4..])
+            } else {
+                false
+            };
+            let overlaps = may_contain
+                || (first_hit
+                    && compact
+                        .char_indices()
+                        .skip(1)
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(compact.len()))
+                        .take_while(|&p| p <= nb.len())
+                        .any(|p| needle.ends_with(&compact[..p])))
+                || (last_hit
+                    && compact
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .filter(|&s| compact.len() - s <= nb.len())
+                        .any(|s| needle.starts_with(&compact[s..])));
+            if !overlaps {
+                return Some(default_wrap);
+            }
+            if super::formula::can_typeset(tex, is_block) == Some(true) {
+                Some(default_wrap)
+            } else {
+                Some(0)
+            }
+        }
+    }))
+}
+
+/// The characters of `text` (the document's plain text) that a copy is
+/// compared by, with their byte ranges: all but whitespace and masked atoms.
 fn shown(text: &str) -> Vec<Hay> {
     text.char_indices()
         .filter(|(_, c)| !c.is_whitespace() && *c != ATOM)
@@ -272,50 +609,9 @@ fn shown(text: &str) -> Vec<Hay> {
             start: at,
             end: at + ch.len_utf8(),
             ch,
+            delim: 0,
         })
         .collect()
-}
-
-/// [`shown`] of `plain` as a copy gives it when each formula in text
-/// copies as its source (`$tex$`): its TeX between two `$`s, the opening
-/// one at the TeX's start byte, the closing one at its end byte, so a
-/// match maps back to valid UTF-8 boundaries in `plain`. `formulas` is
-/// `plain` with the formulas marked by [`FORMULA`].
-fn sourced(plain: &str, formulas: &str) -> Vec<Hay> {
-    let marks = formulas.as_bytes();
-    let formula = |at: usize| {
-        marks
-            .get(at)
-            .copied()
-            .filter(|b| FORMULA.contains(&char::from(*b)))
-    };
-    let mut out = Vec::with_capacity(plain.len());
-    for (at, c) in plain.char_indices() {
-        let mark = formula(at);
-        let end = at + c.len_utf8();
-        if mark.is_some() && (at == 0 || formula(at - 1) != mark) {
-            out.push(Hay {
-                start: at,
-                end: at,
-                ch: '$',
-            });
-        }
-        if !c.is_whitespace() {
-            out.push(Hay {
-                start: at,
-                end,
-                ch: c,
-            });
-        }
-        if mark.is_some() && formula(end) != mark {
-            out.push(Hay {
-                start: end,
-                end,
-                ch: '$',
-            });
-        }
-    }
-    out
 }
 
 /// `from..to` widened over the atoms just before or after it when `text`
@@ -384,8 +680,14 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(u
             continue;
         }
         matched = prefix[matched - 1];
-        let from = hay[i + 1 - needle.len()].start;
+        let first = i + 1 - needle.len();
+        let from = hay[first].start;
         let to = h.end;
+        // Reject half-split block `$$` delimiters so inline `$tex$` never
+        // matches inside a `$$…$$` block.
+        if hay[first].delim == 2 || h.delim == 1 {
+            continue;
+        }
         // A synthetic delimiter alone covers no document text.
         if from == to {
             continue;
@@ -845,6 +1147,11 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 false => (table.head.as_slice(), table.rows.as_slice()),
             };
             row(head, out);
+            // The reader leaves a row short that misses many cells: a header
+            // must have as many as the line under it, or it is no table.
+            for _ in head.iter().map(TableCell::span).sum::<usize>()..columns {
+                out.push_str("  |");
+            }
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -1666,6 +1973,26 @@ mod tests {
         );
     }
 
+    /// The reader leaves a row short that misses many cells. Copied as the
+    /// header it is filled up: Markdown reads no table whose header has fewer
+    /// cells than the line under it.
+    #[test]
+    fn a_short_first_row_copies_as_a_full_header() {
+        let wide = "<td>b</td>".repeat(70);
+        for cell in ["td", "th"] {
+            let first = format!("<{cell}>a</{cell}>");
+            let html = format!("<table><tr>{first}</tr><tr>{wide}</tr></table>");
+            let md = to_markdown(&Parser::new().html(&html));
+            let copied = doc(&md);
+            let [Block::Table(table)] = &copied.blocks[..] else {
+                panic!("{cell}: {md}");
+            };
+            assert_eq!(table.head.len(), 70, "{cell}");
+            assert_eq!(table.rows.len(), 1, "{cell}");
+            assert_eq!(table.rows[0].len(), 70, "{cell}");
+        }
+    }
+
     #[test]
     fn copied_code_keeps_a_fence_inside_the_block() {
         for run in ["```", "````", "```````"] {
@@ -1806,15 +2133,11 @@ mod tests {
 
     #[test]
     fn sourced_closing_math_delimiter_stays_on_utf8_boundary() {
-        let formulas_of = |d: &Document| {
-            let mut next = 0;
-            mask_atoms(d, &mut |atom, s| {
-                if atom == Atom::InlineMath {
-                    next = 1 - next;
-                    mask(s, FORMULA[next]);
-                }
-            })
-            .plain_text()
+        let locate_doc = |d: &Document, needle: &str, start: Option<u32>| {
+            let plain = d.plain_text();
+            let (_, atoms) = atom_spans(d, &plain);
+            let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
+            locate(&plain, &hay, needle, start)
         };
 
         // Inline formulas ending with 2-, 3-, and 4-byte UTF-8 characters
@@ -1831,8 +2154,6 @@ mod tests {
             let md = format!("前${tex}$后");
             let d = doc(&md);
             let plain = d.plain_text();
-            let formulas = formulas_of(&d);
-            let hay = sourced(&plain, &formulas);
 
             let start_of_tex = "前".len();
             let end_of_tex = start_of_tex + tex.len();
@@ -1842,32 +2163,32 @@ mod tests {
             let near_close = plain[..end_of_tex].encode_utf16().count() as u32;
 
             assert_eq!(
-                locate(&plain, &hay, &full, None),
+                locate_doc(&d, &full, None),
                 Some((start_of_tex, end_of_tex)),
                 "full formula: {tex:?}"
             );
             assert_eq!(
-                locate(&plain, &hay, suffix, None),
+                locate_doc(&d, suffix, None),
                 Some((end_of_tex - suffix_len, end_of_tex)),
                 "formula suffix: {tex:?}"
             );
             assert_eq!(
-                locate(&plain, &hay, &with_after, None),
+                locate_doc(&d, &with_after, None),
                 Some((start_of_tex, plain.len())),
                 "formula with trailing CJK: {tex:?}"
             );
             assert_eq!(
-                locate(&plain, &hay, "$后", None),
+                locate_doc(&d, "$后", None),
                 Some((end_of_tex, plain.len())),
                 "closing delimiter into trailing CJK: {tex:?}"
             );
             assert_eq!(
-                locate(&plain, &hay, "前$", None),
+                locate_doc(&d, "前$", None),
                 Some((0, start_of_tex)),
                 "leading CJK into opening delimiter: {tex:?}"
             );
             assert_eq!(
-                locate(&plain, &hay, "$", Some(near_close)),
+                locate_doc(&d, "$", Some(near_close)),
                 None,
                 "closing delimiter alone: {tex:?}"
             );
@@ -1902,11 +2223,9 @@ mod tests {
         let repeated = "前$中文$中";
         let d = doc(repeated);
         let plain = d.plain_text();
-        let formulas = formulas_of(&d);
-        let hay = sourced(&plain, &formulas);
         let near_close = plain[.."前中文".len()].encode_utf16().count() as u32;
         assert_eq!(
-            locate(&plain, &hay, "$中", Some(near_close)),
+            locate_doc(&d, "$中", Some(near_close)),
             Some(("前中文".len(), plain.len()))
         );
         assert_eq!(
@@ -1926,10 +2245,8 @@ mod tests {
         for md in ["$α$", "值=$∑$", "前$$π$$"] {
             let d = doc(md);
             let plain = d.plain_text();
-            let formulas = formulas_of(&d);
-            let hay = sourced(&plain, &formulas);
             let near_end = plain.encode_utf16().count() as u32;
-            assert_eq!(locate(&plain, &hay, "$", Some(near_end)), None, "{md:?}");
+            assert_eq!(locate_doc(&d, "$", Some(near_end)), None, "{md:?}");
             assert_eq!(
                 selected(
                     &d,
@@ -1961,12 +2278,9 @@ mod tests {
             Inline::Math { tex: "π".into() },
             Inline::text(" b"),
         ])]);
-        let plain = adjacent.plain_text();
-        let formulas = formulas_of(&adjacent);
-        let hay = sourced(&plain, &formulas);
-        assert_eq!(locate(&plain, &hay, "$α$", None), Some((2, 4)));
-        assert_eq!(locate(&plain, &hay, "$π$", None), Some((4, 6)));
-        assert_eq!(locate(&plain, &hay, "$$", None), None);
+        assert_eq!(locate_doc(&adjacent, "$α$", None), Some((2, 4)));
+        assert_eq!(locate_doc(&adjacent, "$π$", None), Some((4, 6)));
+        assert_eq!(locate_doc(&adjacent, "$$", None), None);
         assert_eq!(
             selected(
                 &adjacent,
@@ -2022,5 +2336,402 @@ mod tests {
             sel(block_md, "α + ∑", TextSelectionFormat::Markdown),
             "$$\nα + ∑\n$$"
         );
+    }
+
+    #[test]
+    fn formula_block_and_mixed_math_copy_as_markdown_and_html() {
+        // Formula block selected alone.
+        let single_md = "$$\nx^2\n$$";
+        assert_eq!(
+            sel(single_md, "$$\nx^2\n$$", TextSelectionFormat::Markdown),
+            "$$\nx^2\n$$"
+        );
+        assert_eq!(
+            sel(single_md, "$$\nx^2\n$$", TextSelectionFormat::Html),
+            "<div class=\"math\">$$x^2$$</div>"
+        );
+
+        // Both inline formula and formula block in one selection.
+        let mixed = "Given $a^2 + b^2 = c^2$, we have:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\nHence the Gaussian integral converges.";
+        let copied_both = "Given $a^2 + b^2 = c^2$, we have:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\nHence the Gaussian integral converges.";
+        assert_eq!(
+            sel(mixed, copied_both, TextSelectionFormat::Markdown),
+            mixed
+        );
+        let mixed_html = sel(mixed, copied_both, TextSelectionFormat::Html);
+        assert!(
+            mixed_html.contains("<span class=\"math\">$a^2 + b^2 = c^2$</span>")
+                && mixed_html.contains(
+                    "<div class=\"math\">$$\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$$</div>"
+                ),
+            "unexpected mixed html: {mixed_html}"
+        );
+
+        // Partial selection spanning an inline formula and a formula block.
+        let partial_copy =
+            "have:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\nHence";
+        assert_eq!(
+            sel(mixed, partial_copy, TextSelectionFormat::Markdown),
+            "have:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\nHence"
+        );
+        let partial_mixed = "$a^2 + b^2 = c^2$, we have:\n\n$$\n\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}\n$$\n\nHence";
+        assert_eq!(
+            sel(mixed, partial_mixed, TextSelectionFormat::Markdown),
+            partial_mixed
+        );
+        assert_eq!(
+            sel(mixed, partial_mixed, TextSelectionFormat::Html),
+            "<p><span class=\"math\">$a^2 + b^2 = c^2$</span>, we have:</p>\n<div class=\"math\">$$\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}$$</div>\n<p>Hence</p>"
+        );
+
+        // Inline formula copied with `$…$` while a custom-rendered formula block is omitted.
+        let omitted_block =
+            "Given $a^2 + b^2 = c^2$, we have:\n\nHence the Gaussian integral converges.";
+        assert_eq!(
+            sel(mixed, omitted_block, TextSelectionFormat::Markdown),
+            mixed
+        );
+        assert!(
+            sel(mixed, omitted_block, TextSelectionFormat::Html)
+                .contains("<div class=\"math\">$$\\int_0^\\infty"),
+        );
+
+        // Un-typesettable formula block (no `$$`) next to a typeset inline formula (`$…$`).
+        let un_typeset_block = "Start $a^2$ mid\n\n$$\n\\unknowncmd\n$$\n\nEnd";
+        assert_eq!(
+            sel(
+                un_typeset_block,
+                "Start $a^2$ mid\n\n\\unknowncmd\n\nEnd",
+                TextSelectionFormat::Markdown
+            ),
+            un_typeset_block
+        );
+        assert_eq!(
+            sel(
+                un_typeset_block,
+                "Start $a^2$ mid\n\n\\unknowncmd\n\nEnd",
+                TextSelectionFormat::Html
+            ),
+            "<p>Start <span class=\"math\">$a^2$</span> mid</p>\n<div class=\"math\">$$\\unknowncmd$$</div>\n<p>End</p>"
+        );
+
+        // Un-typesettable inline formula (no `$`) next to a typeset formula block (`$$\n…\n$$`).
+        let un_typeset_inline = "Start $\\unknowncmd$ mid\n\n$$\nx^2\n$$\n\nEnd";
+        assert_eq!(
+            sel(
+                un_typeset_inline,
+                "Start \\unknowncmd mid\n\n$$\nx^2\n$$\n\nEnd",
+                TextSelectionFormat::Markdown
+            ),
+            un_typeset_inline
+        );
+        assert_eq!(
+            sel(
+                un_typeset_inline,
+                "Start \\unknowncmd mid\n\n$$\nx^2\n$$\n\nEnd",
+                TextSelectionFormat::Html
+            ),
+            "<p>Start <span class=\"math\">$\\unknowncmd$</span> mid</p>\n<div class=\"math\">$$x^2$$</div>\n<p>End</p>"
+        );
+
+        // Typeset formula alongside an omitted image with non-empty alt text.
+        let with_image = "Look $x^2$\n\n![diagram](a.png)\n\nDone";
+        assert_eq!(
+            sel(
+                with_image,
+                "Look $x^2$\n\nDone",
+                TextSelectionFormat::Markdown
+            ),
+            with_image
+        );
+        assert_eq!(
+            sel(with_image, "Look $x^2$\n\nDone", TextSelectionFormat::Html),
+            "<p>Look <span class=\"math\">$x^2$</span></p>\n<p><img src=\"a.png\" alt=\"diagram\"></p>\n<p>Done</p>"
+        );
+
+        // Repeated formula blocks disambiguated by `reported.start`.
+        let repeated = "One\n\n$$\nx^2\n$$\n\nTwo\n\n$$\nx^2\n$$\n\nThree";
+        let d = doc(repeated);
+        let second_start = repeated.rfind("$$\nx^2\n$$").unwrap();
+        let plain_before = d.plain_text();
+        let near_second = plain_before[..plain_before.rfind("x^2").unwrap()]
+            .encode_utf16()
+            .count() as u32;
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(repeated.into()),
+                &Reported {
+                    text: "$$\nx^2\n$$".into(),
+                    start: Some(near_second),
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$$\nx^2\n$$"
+        );
+        let (_, atoms) = atom_spans(&d, &plain_before);
+        let hay = hay_for(&plain_before, &atoms, Some(1), Some(2), false);
+        let found_second = locate(&plain_before, &hay, "$$\nx^2\n$$", Some(near_second)).unwrap();
+        assert!(second_start > 0);
+        assert_eq!(
+            found_second,
+            (
+                plain_before.rfind("x^2").unwrap(),
+                plain_before.rfind("x^2").unwrap() + 3
+            )
+        );
+    }
+
+    #[test]
+    fn repeated_word_after_image_alt_is_kept() {
+        // Paragraph with image alt repeating the word that follows it.
+        let md = "Links: ![Rust](r.png) Rust, ![GitHub](g.png) GitHub";
+        let copied = "Links:  Rust,  GitHub";
+        assert_eq!(sel(md, copied, TextSelectionFormat::Markdown), md);
+        assert_eq!(
+            sel(md, copied, TextSelectionFormat::Html),
+            "<p>Links: <img src=\"r.png\" alt=\"Rust\"> Rust, <img src=\"g.png\" alt=\"GitHub\"> GitHub</p>"
+        );
+
+        // Same case inside a table cell.
+        let table = "| Col |\n| --- |\n| Links: ![Rust](r.png) Rust, ![GitHub](g.png) GitHub |";
+        assert_eq!(
+            sel(
+                table,
+                "Col\nLinks:  Rust,  GitHub",
+                TextSelectionFormat::Markdown
+            ),
+            table
+        );
+        assert!(
+            sel(table, "Links:  Rust,  GitHub", TextSelectionFormat::Html)
+                .contains("<img src=\"g.png\" alt=\"GitHub\"> GitHub"),
+        );
+
+        // Same case when the document also contains a formula.
+        let with_formula = "Intro $x^2$\n\nLinks: ![Rust](r.png) Rust, ![GitHub](g.png) GitHub";
+        let copied_with_formula = "Intro $x^2$\nLinks:  Rust,  GitHub";
+        assert_eq!(
+            sel(
+                with_formula,
+                copied_with_formula,
+                TextSelectionFormat::Markdown
+            ),
+            with_formula
+        );
+        assert!(
+            sel(with_formula, copied_with_formula, TextSelectionFormat::Html)
+                .contains("<img src=\"g.png\" alt=\"GitHub\"> GitHub"),
+        );
+    }
+
+    #[test]
+    fn single_dollar_inline_query_never_matches_display_block() {
+        let md = "$$\nx\n$$\n\n$$\ny\n$$\n\nInline $x$ end";
+        let d = doc(md);
+        let plain = d.plain_text();
+        let (_, atoms) = atom_spans(&d, &plain);
+        let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
+        let inline_pos = plain.rfind('x').unwrap();
+        // Even with reported.start pointing at the start (closer to `$$x$$`),
+        // `$x$` must not match the display block.
+        assert_eq!(
+            locate(&plain, &hay, "$x$", Some(0)),
+            Some((inline_pos, inline_pos + 1))
+        );
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(md.into()),
+                &Reported {
+                    text: "$x$".into(),
+                    start: Some(0),
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$x$"
+        );
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(md.into()),
+                &Reported {
+                    text: "$x$".into(),
+                    start: Some(0),
+                },
+                TextSelectionFormat::Html,
+            ),
+            "<p><span class=\"math\">$x$</span></p>"
+        );
+        // Same check when the inline formula appears before the blocks.
+        let before = "Inline $x$ start\n\n$$\nx\n$$\n\n$$\ny\n$$";
+        let d_before = doc(before);
+        let plain_before = d_before.plain_text();
+        let near_block = plain_before.rfind('x').unwrap() as u32;
+        assert_eq!(
+            selected(
+                &d_before,
+                &Source::Markdown(before.into()),
+                &Reported {
+                    text: "$x$".into(),
+                    start: Some(near_block),
+                },
+                TextSelectionFormat::Html,
+            ),
+            "<p><span class=\"math\">$x$</span></p>"
+        );
+        // Explicit `$$x$$` still matches the block.
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(md.into()),
+                &Reported {
+                    text: "$$\nx\n$$".into(),
+                    start: Some(0),
+                },
+                TextSelectionFormat::Html,
+            ),
+            "<div class=\"math\">$$x$$</div>"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_selected_repetitive_with_atoms() {
+        let make_table = |rows: usize| {
+            let mut md = String::from(
+                "Intro $x^2$\n\n| c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            );
+            for _ in 0..rows {
+                md.push_str("| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |\n");
+            }
+            md
+        };
+        for rows in [1_000, 4_000] {
+            let md = make_table(rows);
+            let d = doc(&md);
+            let near_end = d.plain_text().encode_utf16().count().saturating_sub(200) as u32;
+            let copied = "0\t0\t0\t0\t0\t0\t0\t0\n".repeat(4);
+            let start = std::time::Instant::now();
+            let out = selected(
+                &d,
+                &Source::Markdown(md),
+                &Reported {
+                    text: copied,
+                    start: Some(near_end),
+                },
+                TextSelectionFormat::Markdown,
+            );
+            let elapsed = start.elapsed();
+            assert!(out.contains("| 0 |"));
+            eprintln!("bench 1 formula + {rows}x8 zeros table: {elapsed:?}");
+        }
+
+        let code = "=".repeat(40_000);
+        let md = format!("![logo](l.png)\n\n```\n{code}\n```");
+        let d = doc(&md);
+        let near_end = d.plain_text().encode_utf16().count().saturating_sub(600) as u32;
+        let copied = "=".repeat(500);
+        let start = std::time::Instant::now();
+        let out = selected(
+            &d,
+            &Source::Markdown(md),
+            &Reported {
+                text: copied.clone(),
+                start: Some(near_end),
+            },
+            TextSelectionFormat::Markdown,
+        );
+        let elapsed = start.elapsed();
+        assert!(out.contains(&copied));
+        eprintln!("bench 1 image + 40,000 '=' code block: {elapsed:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_selected_4000_formulas() {
+        let mut md = String::with_capacity(64_000);
+        for i in 0..4_000 {
+            let _ = write!(md, "$x_{{{i}}} + 1$ ");
+        }
+        md.push_str("\n\n$$\n\\unknowncmd\n$$");
+        let d = doc(&md);
+        let source = Source::Markdown(md);
+        for query in ["not_present", "$not_present$"] {
+            // Run twice to measure steady-state (second call should hit the
+            // validity cache / fast gates with zero repeated typesetting).
+            for run in 1..=2 {
+                let start = std::time::Instant::now();
+                let _ = selected(
+                    &d,
+                    &source,
+                    &Reported {
+                        text: query.into(),
+                        start: Some(0),
+                    },
+                    TextSelectionFormat::Markdown,
+                );
+                let elapsed = start.elapsed();
+                eprintln!("bench 4,000 formulas miss {query:?} run {run}: {elapsed:?}");
+                if run == 2 {
+                    assert!(
+                        elapsed < std::time::Duration::from_millis(25),
+                        "4,000 formulas miss {query:?} took {elapsed:?}"
+                    );
+                }
+            }
+        }
+        let near_end = d.plain_text().encode_utf16().count().saturating_sub(40) as u32;
+        let query = "$x_{3999} + 1$\n\n\\unknowncmd";
+        for run in 1..=2 {
+            let start = std::time::Instant::now();
+            let out = selected(
+                &d,
+                &source,
+                &Reported {
+                    text: query.into(),
+                    start: Some(near_end),
+                },
+                TextSelectionFormat::Markdown,
+            );
+            let elapsed = start.elapsed();
+            assert!(out.contains("$$\\n\\unknowncmd") || out.contains("$$\n\\unknowncmd\n$$"));
+            eprintln!("bench 4,000 formulas mixed tail hit run {run}: {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(25),
+                "4,000 formulas mixed tail hit run {run} took {elapsed:?}"
+            );
+        }
+
+        // 8,000 formulas with a half-document selection (~40k+ bytes) containing
+        // `$` and `\unknowncmd`, forcing `hay_for_typeset` across all 8,000 formulas.
+        let mut md8 = String::with_capacity(128_000);
+        for i in 0..8_000 {
+            let _ = write!(md8, "$z_{{{i}}} + 1$ ");
+        }
+        md8.push_str("\n\n$$\n\\unknowncmd\n$$");
+        let d8 = doc(&md8);
+        let mut half = String::with_capacity(64_000);
+        for i in 4_000..8_000 {
+            let _ = write!(half, "$z_{{{i}}} + 1$ ");
+        }
+        half.push_str("absent_marker");
+        let plain8 = d8.plain_text();
+        let (_, atoms8) = atom_spans(&d8, &plain8);
+        for run in 1..=2 {
+            let start = std::time::Instant::now();
+            let hay8 = hay_for_typeset(&plain8, &atoms8, &half).unwrap();
+            let elapsed = start.elapsed();
+            assert!(!hay8.is_empty());
+            eprintln!(
+                "bench 8,000 formulas hay_for_typeset (half-doc selection) run {run}: {elapsed:?}"
+            );
+            if run == 2 {
+                assert!(
+                    elapsed < std::time::Duration::from_millis(15),
+                    "8,000 formulas hay_for_typeset run {run} took {elapsed:?}"
+                );
+            }
+        }
     }
 }

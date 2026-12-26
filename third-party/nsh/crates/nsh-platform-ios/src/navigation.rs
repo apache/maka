@@ -3957,21 +3957,16 @@ impl ScreenHost {
             return;
         };
         // Weak: the page below may let the view go (a list recycling its
-        // cell); UIKit then zooms from the page's center.
+        // cell), or hide, fade out, detach, or scroll it out of sight; UIKit
+        // then zooms from the page's center instead of towards an off-screen
+        // or invisible position.
         let source = objc2::rc::Weak::from(source);
         type Context = objc2_ui_kit::UIZoomTransitionSourceViewProviderContext;
-        let provider = block2::RcBlock::new(move |context: NonNull<Context>| -> *mut UIView {
-            // SAFETY: UIKit supplies a live context for the duration of this callback.
-            let context = unsafe { context.as_ref() };
+        let provider = block2::RcBlock::new(move |_: NonNull<Context>| -> *mut UIView {
+            // Autoreleased, as the block's return is not retained.
             source
                 .load()
-                .and_then(visible_zoom_source)
-                .filter(|view| {
-                    context
-                        .sourceViewController(view.mtm())
-                        .viewIfLoaded()
-                        .is_some_and(|root| view.isDescendantOfView(&root))
-                })
+                .filter(|view| crate::keyboard::visible(view) && crate::sight::shown(view))
                 .map_or(std::ptr::null_mut(), Retained::autorelease_return)
         });
         // SAFETY: the block returns a view or null, as UIKit expects.

@@ -377,6 +377,11 @@ pub(crate) fn align(a: [f64; 2], b: [f64; 2], max: usize) -> Option<(Aligned, Al
             if divisions == 0 || divisions > max {
                 continue;
             }
+            // Rounded out, an extent near the largest number may pass it.
+            let length = |(lo, hi): (i64, i64), step: f64| hi as f64 * step - lo as f64 * step;
+            if !(length(ka, sa).is_finite() && length(kb, sb).is_finite()) {
+                continue;
+            }
             let fill =
                 (a[1] - a[0]) / (divisions as f64 * sa) + (b[1] - b[0]) / (divisions as f64 * sb);
             let is_dense = divisions >= dense;
@@ -416,7 +421,9 @@ fn steps([lo, hi]: [f64; 2], max: usize) -> Vec<(f64, i64, i64)> {
                 (lo / step + EPS).floor() as i64,
                 (hi / step - EPS).ceil() as i64,
             );
-            if h - l >= 1 && (h - l) as usize <= max && !out.iter().any(|(s, ..)| *s == step) {
+            let divisions = h.checked_sub(l).unwrap_or(0);
+            if divisions >= 1 && divisions as usize <= max && !out.iter().any(|(s, ..)| *s == step)
+            {
                 out.push((step, l, h));
             }
         }
@@ -1170,6 +1177,15 @@ mod tests {
 
         // A single value has no steps.
         assert_eq!(align([5.0, 5.0], [0.0, 1.0], 5), None);
+        // Extents whose steps or rounded ends no number holds are not aligned.
+        for extent in [[0.0, 1.7e308], [-1.7e308, 1.7e308], [0.0, 1e-320]] {
+            for max in [1, 5, 10] {
+                if let Some((a, _)) = align(extent, [0.0, 1.0], max) {
+                    assert!((a.domain[1] - a.domain[0]).is_finite() && a.step > 0.0);
+                }
+            }
+        }
+        assert_eq!(align([0.0, 1.7e308], [0.0, 1.0], 5), None);
     }
 
     #[test]

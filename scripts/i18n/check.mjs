@@ -25,7 +25,7 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
 const CATALOGS = [
   'products/maka/workbench/locales',
-  'products/maka/ios-shell/locales',
+  'products/maka/mobile-core/locales',
   'plugins/shared/manifest-locales',
   'platform/computer-use/locales',
   'plugins/agent/facts/locales',

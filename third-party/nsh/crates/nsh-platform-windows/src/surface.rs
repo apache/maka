@@ -4396,6 +4396,14 @@ mod tests {
                 None => assert_eq!(info.flags.0 & CURSOR_SHOWING.0, 0, "cursor stayed visible"),
             }
         }
+
+        // `vertical-text` shows a cursor of NSH's, not the upright I-beam.
+        apply_cursor(&surface, Cursor::Text);
+        let upright = cursor_info().hCursor;
+        apply_cursor(&surface, Cursor::VerticalText);
+        let info = cursor_info();
+        assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
+        assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
     }
 
     /// The opacity the animator has written into view `id`.

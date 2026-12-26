@@ -451,10 +451,16 @@ pub(crate) fn pointer_style(
     Some(match cursor {
         Cursor::Auto | Cursor::Default => return None,
         Cursor::None => UIPointerStyle::hiddenPointerStyle(mtm),
-        Cursor::Text => {
+        Cursor::Text | Cursor::VerticalText => {
+            let size = view.bounds().size;
+            let (length, axis) = if cursor == Cursor::Text {
+                (size.height, UIAxis::Vertical)
+            } else {
+                (size.width, UIAxis::Horizontal)
+            };
             let beam = UIPointerShape::beamWithPreferredLength_axis(
-                (view.bounds().size.height as CGFloat).min(24.0),
-                UIAxis::Vertical,
+                (length as CGFloat).min(24.0),
+                axis,
                 mtm,
             );
             UIPointerStyle::styleWithShape_constrainedAxes(&beam, UIAxis::empty())

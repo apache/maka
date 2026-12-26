@@ -1255,7 +1255,10 @@ impl<M: TextEngine> Core<M> {
                     // where it is, over the time it has run so far.
                     Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
                         let elapsed = now.saturating_duration_since(since);
-                        state.run = Some((before, now - (d - elapsed), d));
+                        // A clock may not reach back past the computer's
+                        // start (Windows): a longer run starts over.
+                        let since = now.checked_sub(d - elapsed).unwrap_or(now);
+                        state.run = Some((before, since, d));
                         self.transition_starts.push(MountItem::ShaderTransition {
                             id,
                             duration,

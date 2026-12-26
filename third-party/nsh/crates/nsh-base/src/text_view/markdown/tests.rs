@@ -1721,6 +1721,82 @@ fn deep_nesting_past_the_bound_is_read_as_text() {
         .unwrap();
 }
 
+/// A wide header does not fill every row with as many empty cells.
+#[test]
+fn rows_far_shorter_than_the_header_stay_short() {
+    let table = |columns: usize, rows: usize| {
+        let source = format!(
+            "{}\n{}\n{}",
+            "|a".repeat(columns),
+            "|-".repeat(columns),
+            "|b|\n".repeat(rows)
+        );
+        let [Block::Table(table)] = &blocks(&source)[..] else {
+            panic!("one table");
+        };
+        table.clone()
+    };
+    assert_eq!(table(3, 1).rows[0].len(), 3);
+    assert_eq!(table(65, 1).rows[0].len(), 65);
+    let wide = table(1_000, 1_000);
+    assert_eq!(wide.columns(), 1_000);
+    assert!(wide.rows.iter().all(|row| row.len() == 1));
+}
+
+/// Containers inside others, and lines of a tag that is text each starting
+/// the next, are read to a depth: past it they are text, on the stack of a
+/// small thread too.
+#[test]
+fn deep_containers_and_unknown_tags_are_read_as_text() {
+    fn depth(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match b {
+                Block::Custom(node) => 1 + depth(&node.children),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let notes = Parser::new().extension(MarkdownExtension::container("note", "note"));
+            let nested = |n: usize| {
+                let fences = |i: usize| ":".repeat(3 + n - i);
+                let open: String = (0..n).map(|i| format!("{}note\n", fences(i))).collect();
+                let close: String = (0..n).rev().map(|i| fences(i) + "\n").collect();
+                format!("{open}deep\n{close}after\n")
+            };
+            for (n, read) in [(3, 3), (32, 32), (40, 32)] {
+                let doc = notes.markdown(&nested(n));
+                assert_eq!(depth(&doc.blocks), read, "{n}");
+                assert!(format!("{doc:?}").contains("deep"), "{n}");
+                assert_eq!(doc.blocks.last(), Some(&p(vec![t("after")])), "{n}");
+            }
+            let doc = notes.markdown(&":::note\n".repeat(5_000));
+            assert_eq!(depth(&doc.blocks), 32);
+
+            // The levels of both count together.
+            let mixed = format!("{}<x>\n", ":::note\n".repeat(20)).repeat(20);
+            assert!(depth(&notes.markdown(&mixed).blocks) <= 32);
+
+            let headings = |n: usize| {
+                let blocks = blocks(&"<x>\n# a\n".repeat(n));
+                let read = |b: &&Block| matches!(b, Block::Heading { .. });
+                (blocks.iter().filter(read).count(), blocks.len())
+            };
+            assert_eq!(headings(10), (10, 20));
+            let (read, all) = headings(500);
+            assert!((20..=32).contains(&read), "{read}");
+            // The rest is one paragraph, as written.
+            assert_eq!(all, 2 * read + 1);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn a_long_reply_parses_quickly() {
     let chunk = "## Section\n\nSome **bold** text with `code`, a [link](https://example.com) and $x^2$.\n\n- item one\n- item two with *emphasis*\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> [!NOTE]\n> A note.\n\n";

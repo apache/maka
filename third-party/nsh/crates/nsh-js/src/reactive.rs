@@ -576,6 +576,7 @@ unsafe extern "C" fn setter_call(
     };
     // An updater gets the previous value.
     if unsafe { qjs::JS_IsFunction(cx, value) } {
+        let generation = unsafe { graph(cx) }.generation(id);
         let prev = unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) };
         let mut args = [prev];
         let r = unsafe { qjs::JS_Call(cx, value, UNDEFINED, 1, args.as_mut_ptr()) };
@@ -585,6 +586,11 @@ unsafe extern "C" fn setter_call(
         }
         if unsafe { qjs::JS_IsException(r) } {
             return r;
+        }
+        // The updater may have dropped the signal; another node may have its
+        // slot by now.
+        if !unsafe { graph(cx) }.live(id, generation, u32::MAX) {
+            return finish(cx, r);
         }
         value = r;
     }
@@ -1402,6 +1408,7 @@ fn write_value(cx: *mut JsContext, id: u32, value: JsValue) -> JsValue {
 
 /// Sets signal `id` to `f(current value)`.
 fn update_value(cx: *mut JsContext, id: u32, f: JsValue) -> JsValue {
+    let generation = unsafe { graph(cx) }.generation(id);
     let prev = unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) };
     let mut args = [prev];
     // SAFETY: a live value; the graph is not borrowed across the call.
@@ -1410,7 +1417,13 @@ fn update_value(cx: *mut JsContext, id: u32, f: JsValue) -> JsValue {
     if unsafe { qjs::JS_IsException(next) } {
         return next;
     }
-    r::write(Js::new(cx), id, next);
+    // As in `setter_call`: `f` may have dropped the signal.
+    if unsafe { graph(cx) }.live(id, generation, u32::MAX) {
+        r::write(Js::new(cx), id, next);
+    } else {
+        // SAFETY: the owned result, written nowhere.
+        unsafe { qjs::JS_FreeValue(cx, next) };
+    }
     finish(cx, UNDEFINED)
 }
 
@@ -1975,6 +1988,34 @@ mod tests {
             "#),
             r#"["2/2","4/3","read 6","6/4"]"#
         );
+    }
+
+    /// An updater may drop the signal it is for, and a new one take its
+    /// slot: what it returns is written to neither.
+    #[test]
+    fn an_updater_that_drops_its_signal_writes_nothing() {
+        assert_eq!(
+            run(r#"
+                let a = R.createSignal(1);
+                const setA = a[1];
+                let b;
+                const returned = setA(() => { a = null; b = R.createSignal("safe"); return "late"; });
+                return [b[0](), returned];
+            "#),
+            r#"["safe","late"]"#
+        );
+        let host = crate::Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            let a = signal(1);
+            const update = a.update;
+            let b;
+            update(() => { a = null; b = signal("safe"); return { late: true }; });
+            if (b() !== "safe") throw new Error("wrote another signal");
+            "#,
+        )
+        .unwrap();
     }
 
     #[test]

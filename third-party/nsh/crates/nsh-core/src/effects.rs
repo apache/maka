@@ -1574,6 +1574,9 @@ pub enum Cursor {
     SeResize,
     /// Move the southwest corner (`sw-resize`).
     SwResize,
+    /// Select vertical text (`vertical-text`): [`Cursor::Text`]'s I-beam
+    /// lying on its side.
+    VerticalText,
 }
 
 impl Cursor {
@@ -1609,6 +1612,7 @@ impl Cursor {
             Cursor::NwResize => "nw-resize",
             Cursor::SeResize => "se-resize",
             Cursor::SwResize => "sw-resize",
+            Cursor::VerticalText => "vertical-text",
         }
     }
 
@@ -1618,7 +1622,8 @@ impl Cursor {
             "auto" => Cursor::Auto,
             "default" | "context-menu" | "alias" | "copy" | "cell" => Cursor::Default,
             "pointer" => Cursor::Pointer,
-            "text" | "vertical-text" => Cursor::Text,
+            "text" => Cursor::Text,
+            "vertical-text" => Cursor::VerticalText,
             "wait" => Cursor::Wait,
             "progress" => Cursor::Progress,
             "help" => Cursor::Help,

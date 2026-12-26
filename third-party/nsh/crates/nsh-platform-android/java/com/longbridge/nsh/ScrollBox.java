@@ -261,6 +261,8 @@ final class ScrollBox extends FrameLayout implements Node {
                 mounter.zoom(id, 1);
             }
         }
+        // The new one has no edge effect yet, and a zoomed one never.
+        stretching = false;
         scroller = zooms ? new ZScroll(getContext()) : horizontal ? new HScroll(getContext()) : new VScroll(getContext());
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
@@ -530,6 +532,19 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.invalidate();
     }
 
+    /** The scroller draws itself, not into a backdrop's picture. */
+    private boolean drawing;
+    /**
+     * Whether the scroller's edge effect showed as it was last drawn: held past an end, or going back from there. The
+     * platform has no way to ask, but asks for the next frame while it draws the effect, and for nothing else then.
+     */
+    private boolean stretching;
+
+    /** Whether the scroller shows stretched, which only its render node does ({@link #inPicture}). */
+    boolean stretching() {
+        return stretching;
+    }
+
     /**
      * Whether `canvas` is a backdrop's picture ({@link Backdrop#recording} in software). Android 12's stretch
      * ({@link android.widget.EdgeEffect}) draws only into a render node's canvas: drawn anywhere else it ends
@@ -543,7 +558,8 @@ final class ScrollBox extends FrameLayout implements Node {
     /**
      * Draws scroll view {@code v} as {@code View.draw} does (its background, its children: {@code children}, its
      * scroll bars), leaving out the edge effects {@code ScrollView.draw} adds after it: a picture cannot show the
-     * stretch anyway, and drawing it there ends it ({@link #inPicture}).
+     * stretch anyway, and drawing it there ends it ({@link #inPicture}). A backdrop over a scroll view that shows
+     * stretched uses no picture, but for the frame the stretch starts on ({@link #stretching}).
      */
     private static void drawWithoutEdgeEffects(View v, Canvas canvas, Runnable children) {
         android.graphics.drawable.Drawable background = v.getBackground();
@@ -977,9 +993,18 @@ final class ScrollBox extends FrameLayout implements Node {
             if (inPicture(canvas)) {
                 drawWithoutEdgeEffects(this, canvas, () -> dispatchDraw(canvas));
             } else {
+                drawing = true;
+                stretching = false;
                 super.draw(canvas);
+                drawing = false;
             }
             frames++;
+        }
+
+        @Override
+        public void postInvalidateOnAnimation() {
+            if (drawing) stretching = true;
+            super.postInvalidateOnAnimation();
         }
 
         @Override
@@ -1100,9 +1125,18 @@ final class ScrollBox extends FrameLayout implements Node {
             if (inPicture(canvas)) {
                 drawWithoutEdgeEffects(this, canvas, () -> dispatchDraw(canvas));
             } else {
+                drawing = true;
+                stretching = false;
                 super.draw(canvas);
+                drawing = false;
             }
             frames++;
+        }
+
+        @Override
+        public void postInvalidateOnAnimation() {
+            if (drawing) stretching = true;
+            super.postInvalidateOnAnimation();
         }
 
         @Override

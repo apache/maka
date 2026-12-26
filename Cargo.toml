@@ -43,7 +43,9 @@ members = [
     "products/maka/cli",
     "plugins/settings/store",
     "products/maka/desktop-shell",
+    "products/maka/mobile-core",
     "products/maka/ios-shell",
+    "products/maka/android-shell",
     "products/maka/host-shell",
     "products/maka/client",
     "products/maka/terminal-shell",
@@ -113,6 +115,7 @@ maka-python-runtime = { path = "platform/python-runtime" }
 maka-mcp = { path = "plugins/agent/mcp" }
 hex = "0.4.3"
 maka-app-client = { path = "products/maka/client" }
+maka-mobile-core = { path = "products/maka/mobile-core" }
 nsh-terminal = { path = "third-party/nsh/crates/nsh-terminal" }
 nsh-updater = { path = "third-party/nsh/crates/nsh-updater" }
 nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", default-features = false, features = ["js", "shader", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }

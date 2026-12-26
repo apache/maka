@@ -31,7 +31,6 @@ import {
   type CanvasRenderingContext2D,
 } from 'nsh';
 import {
-  BAKA_MOTION_TOKENS,
   createBakaAvatarDriver,
   sampleBakaAvatarPose,
   type BakaEyeStyle,
@@ -129,49 +128,6 @@ function drawEye(
   cx.restore();
 }
 
-function drawOrbitComet(cx: CanvasRenderingContext2D, phase: number, alpha: number, color: string) {
-  if (alpha <= 0.01) return;
-  const r = 13.8;
-  const headAngle = phase * Math.PI * 2 - Math.PI / 2;
-  const arcSpan = BAKA_MOTION_TOKENS.thinking.orbitArcRad;
-  const segments = 10;
-
-  cx.save();
-  cx.translate(HEAD_CENTER_X, HEAD_CENTER_Y);
-  cx.lineCap = 'round';
-
-  // Faint full orbit guide ring gives physical continuity (kubai-design 031).
-  cx.globalAlpha = alpha * 0.16;
-  cx.strokeStyle = color;
-  cx.lineWidth = 1.25;
-  cx.beginPath();
-  cx.arc(0, 0, r, 0, Math.PI * 2);
-  cx.stroke();
-
-  // Tapered glowing comet tail chasing around the orbit.
-  for (let i = 0; i < segments; i += 1) {
-    const f0 = i / segments;
-    const f1 = (i + 1) / segments;
-    const a0 = headAngle - arcSpan * (1 - f0);
-    const a1 = headAngle - arcSpan * (1 - f1);
-    cx.globalAlpha = alpha * Math.pow(f1, 1.7) * 0.92;
-    cx.lineWidth = 1.1 + f1 * 1.45;
-    cx.beginPath();
-    cx.arc(0, 0, r, a0, a1);
-    cx.stroke();
-  }
-
-  // Crisp leading bead on the orbit head.
-  const hx = Math.cos(headAngle) * r;
-  const hy = Math.sin(headAngle) * r;
-  cx.globalAlpha = alpha;
-  cx.fillStyle = color;
-  cx.beginPath();
-  cx.arc(hx, hy, 1.75, 0, Math.PI * 2);
-  cx.fill();
-  cx.restore();
-}
-
 function drawWaitingRipple(
   cx: CanvasRenderingContext2D,
   progress: number,
@@ -247,7 +203,7 @@ function drawCornerBadge(
 /**
  * Lively, physically-animated 5-state sidebar Baka avatar.
  * Keeps an exact `size x size` layout footprint while giving the Canvas an internal
- * bleed margin so hops, tilts, orbits, ripples, and shakes never clip or shift labels.
+ * bleed margin so hops, tilts, ripples, and shakes never clip or shift labels.
  */
 export function BakaSidebarAvatar(props: {
   state(): BakaAvatarState;
@@ -297,7 +253,7 @@ export function BakaSidebarAvatar(props: {
   cleanup(driver.stop);
 
   const iconSize = () => props.size();
-  // Bleed margin in layout pixels (around 42% each side) so orbit, ripple, hop, and shake never clip.
+  // Bleed margin in layout pixels (around 42% each side) so ripple, hop, and shake never clip.
   const pad = () => Math.max(6, Math.round(iconSize() * 0.42));
   const canvasSize = () => iconSize() + pad() * 2;
 
@@ -342,7 +298,7 @@ export function BakaSidebarAvatar(props: {
           const scale = size / 24;
           cx.scale(scale, scale);
 
-          // 1. Soft ambient glow & active rings behind the head.
+          // 1. Soft ambient glow & waiting ripple behind the head.
           if (pose.glowAlpha > 0.005) {
             cx.save();
             cx.translate(HEAD_CENTER_X + pose.dx * 0.35, HEAD_CENTER_Y + pose.dy * 0.35);
@@ -357,10 +313,6 @@ export function BakaSidebarAvatar(props: {
 
           if (pose.rippleAlpha > 0.01) {
             drawWaitingRipple(cx, pose.rippleProgress, pose.rippleAlpha, C.warning);
-          }
-
-          if (pose.orbitAlpha > 0.01) {
-            drawOrbitComet(cx, pose.orbitPhase, pose.orbitAlpha, C.accent);
           }
 
           // 2. Living Baka head silhouette + expressive eyes.

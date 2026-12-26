@@ -794,7 +794,9 @@ pub struct KeyBinding {
     /// The window it belongs to, as its root node (a dialog root for a
     /// window of the app's own): it fires only for keys pressed there.
     /// `None`: in any window. [`crate::ROOT_ID`] is the app root, which is
-    /// app-wide in window model v2 (it is not a user window).
+    /// app-wide in window model v2 (it is not a user window): its bindings
+    /// carry `None`, except the keys of its focus ([`Self::for_focus`]) on a
+    /// desktop, which carry its id and fire only in the main window.
     pub window: Option<crate::NodeId>,
     /// It is the keys of the view with the keyboard focus (a component's,
     /// bound while its part has the focus or its popup is open): Return

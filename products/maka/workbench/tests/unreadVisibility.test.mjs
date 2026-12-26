@@ -318,3 +318,185 @@ test('filterNotificationSessions and collectUnread silence Bot descendants and o
   );
   assert.deepEqual(summary.bot, { sessionId: 's-bot', through: 4 });
 });
+
+test('collectUnread excludes sessions with explicit null or empty tailMessageId', () => {
+  const sessions = [
+    makeSession('s-clearable', { hasUnread: true, tailMessageId: 'm-1' }),
+    makeSession('s-null-tail', { hasUnread: true, tailMessageId: null }),
+    makeSession('s-empty-tail', { hasUnread: true, tailMessageId: '' }),
+  ];
+
+  const summary = collectUnread(sessions, null);
+  assert.equal(summary.count, 1);
+  assert.deepEqual(
+    summary.sessions.map((s) => s.id),
+    ['s-clearable'],
+  );
+});
+
+test('every session counted by collectUnread surfaces in Time, Project, and Group sidebar views', () => {
+  const projects = [makeProject('proj-1', 'Maka')];
+  const customGroups = [{ id: 'g-1', name: 'Ops' }];
+
+  const loadedRoots = [makeSession('root-visible', { hasUnread: false, tailMessageId: 'm-0' })];
+  const activeOrUnread = [
+    makeSession('root-visible', { hasUnread: false, tailMessageId: 'm-0' }),
+    makeSession('root-offpage', { hasUnread: true, tailMessageId: 'm-1' }),
+    makeSession('child-grouped', {
+      parentSessionId: 'root-offpage',
+      groupId: 'g-1',
+      activity: 'idle',
+      hasUnread: true,
+      tailMessageId: 'm-2',
+    }),
+    makeSession('child-waiting-visible-parent', {
+      parentSessionId: 'root-visible',
+      activity: 'waiting',
+      hasUnread: true,
+      tailMessageId: 'm-3',
+    }),
+    makeSession('child-waiting-offpage-parent', {
+      parentSessionId: 'root-missing',
+      activity: 'waiting',
+      hasUnread: true,
+      tailMessageId: 'm-4',
+    }),
+    makeSession('grandchild-waiting', {
+      parentSessionId: 'child-waiting-offpage-parent',
+      ancestorIds: ['child-waiting-offpage-parent', 'root-missing'],
+      activity: 'waiting',
+      hasUnread: true,
+      tailMessageId: 'm-5',
+    }),
+    makeSession('child-pinned', {
+      parentSessionId: 'root-missing',
+      pinned: true,
+      activity: 'idle',
+      hasUnread: true,
+      tailMessageId: 'm-6',
+    }),
+  ];
+
+  const summary = collectUnread(activeOrUnread, null);
+  const expectedIds = summary.sessions.map((s) => s.id).sort();
+  assert.deepEqual(expectedIds, [
+    'child-grouped',
+    'child-pinned',
+    'child-waiting-offpage-parent',
+    'child-waiting-visible-parent',
+    'grandchild-waiting',
+    'root-offpage',
+  ]);
+
+  const bubbles = activeOrUnread.filter(
+    (s) => s.parentSessionId !== null && s.activity === 'waiting',
+  );
+  const merged = mergeUnreadSessions(loadedRoots, summary.sessions, bubbles);
+
+  // Waiting child with visible parent stays deferred to attachBubbledChildren, while
+  // grouped child and off-page waiting child are promoted into top-level rows.
+  assert.equal(
+    merged.some((s) => s.id === 'child-waiting-visible-parent'),
+    false,
+  );
+  assert.equal(
+    merged.some((s) => s.id === 'child-grouped'),
+    true,
+  );
+  assert.equal(
+    merged.some((s) => s.id === 'child-waiting-offpage-parent'),
+    true,
+  );
+  assert.equal(
+    merged.some((s) => s.id === 'grandchild-waiting'),
+    false,
+  );
+
+  for (const mode of ['time', 'project', 'group']) {
+    const groups = desktopSidebarGroups(merged, projects, bubbles, {
+      mode,
+      customGroups,
+      withEmpty: false,
+      attachBubbles: true,
+    });
+    const rendered = groups.flatMap((group) => group.sessions);
+    const renderedIds = new Set(rendered);
+    assert.equal(renderedIds.size, rendered.length, `expected no duplicate rows in ${mode} mode`);
+    for (const id of expectedIds) {
+      assert.equal(renderedIds.has(id), true, `expected ${id} to render in ${mode} mode`);
+    }
+    const hostGroup = groups.find((group) => group.sessions.includes('root-visible'));
+    assert.equal(hostGroup?.nested.has('child-waiting-visible-parent'), true);
+    const promotedHost = groups.find((group) =>
+      group.sessions.includes('child-waiting-offpage-parent'),
+    );
+    assert.equal(promotedHost?.nested.has('grandchild-waiting'), true);
+  }
+
+  // Without bubbles (e.g. terminal idiom or before waitingChildren syncs), waiting children still surface.
+  const withoutBubbles = mergeUnreadSessions(loadedRoots, summary.sessions, []);
+  for (const id of expectedIds) {
+    assert.equal(
+      withoutBubbles.some((s) => s.id === id),
+      true,
+      `expected ${id} to surface without bubbles`,
+    );
+  }
+});
+
+test('mergeUnreadSessions upgrades stale loaded rows to unread in-place without reordering', () => {
+  const loaded = [
+    makeSession('s-1', { hasUnread: false, tailMessageId: 'm-1' }),
+    makeSession('s-2', { hasUnread: false, tailMessageId: 'm-2' }),
+  ];
+  const unread = [makeSession('s-1', { hasUnread: true, tailMessageId: 'm-1b' })];
+
+  const merged = mergeUnreadSessions(loaded, unread);
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ['s-1', 's-2'],
+  );
+  assert.equal(merged[0].hasUnread, true);
+  assert.equal(merged[0].tailMessageId, 'm-1b');
+});
+
+test('mergeUnreadSessions never drops a waiting child when bubble snapshot is stale pinned or archived', () => {
+  const projects = [makeProject('proj-1', 'Maka')];
+  const loadedRoots = [makeSession('root-visible', { hasUnread: false, tailMessageId: 'm-0' })];
+  const unpinnedWaiting = makeSession('child-unpinned-waiting', {
+    parentSessionId: 'root-visible',
+    pinned: false,
+    archived: false,
+    activity: 'waiting',
+    hasUnread: true,
+    tailMessageId: 'm-1',
+  });
+  const staleBubbles = [
+    {
+      id: 'child-unpinned-waiting',
+      parentSessionId: 'root-visible',
+      pinned: true,
+      archived: false,
+    },
+  ];
+
+  const merged = mergeUnreadSessions(loadedRoots, [unpinnedWaiting], staleBubbles);
+  assert.equal(
+    merged.some((s) => s.id === 'child-unpinned-waiting'),
+    true,
+  );
+  for (const mode of ['time', 'project', 'group']) {
+    const groups = desktopSidebarGroups(merged, projects, staleBubbles, {
+      mode,
+      customGroups: [],
+      withEmpty: false,
+      attachBubbles: true,
+    });
+    const rendered = groups.flatMap((group) => group.sessions);
+    assert.equal(
+      rendered.filter((id) => id === 'child-unpinned-waiting').length,
+      1,
+      `expected child-unpinned-waiting exactly once in ${mode} mode`,
+    );
+  }
+});

@@ -762,7 +762,8 @@ impl WebLayout {
     /// characters of run `r` (`false`: before the line's break after them)
     /// or before them (`true`). It goes after the last run before it on its
     /// line, else before the first after it on its line, else before the
-    /// first run of a later line, else after the last run. `None` when it is
+    /// first run of a later line, else after the last run (or `(0, false)`
+    /// when the laid-out text holds only attachments). `None` when it is
     /// not laid out (cut off with the lines after `numberOfLines`).
     pub(crate) fn attachment_place(&self, index: u32) -> Option<(usize, bool)> {
         let run_of = |p: &HitPart| p.text.as_ref().map(|t| t.run);
@@ -787,7 +788,7 @@ impl WebLayout {
             {
                 return Some((r, true));
             }
-            return self.runs.len().checked_sub(1).map(|r| (r, false));
+            return Some((self.runs.len().saturating_sub(1), false));
         }
         None
     }
