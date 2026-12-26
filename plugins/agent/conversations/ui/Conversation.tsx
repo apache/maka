@@ -2962,16 +2962,23 @@ export function Conversation(props: ConversationProps) {
     });
     if (!trajectorySideBySide()) pendingTrajectoryAnchor = targetKey;
     const window = historyWindow();
-    if (window && window.view !== 'conversation') {
-      const position: HistoryPosition = row?.position
-        ? {
-            kind: 'row',
-            position: row.position,
-            field: row.field === 'thinking' ? 'thinking' : 'body',
-          }
-        : { kind: 'tail' };
+    if (
+      window
+        ? window.view !== 'conversation'
+        : windowTask !== null && windowTaskView !== 'conversation'
+    ) {
+      const position: HistoryPosition =
+        window && row?.position
+          ? {
+              kind: 'row',
+              position: row.position,
+              field: row.field === 'thinking' ? 'thinking' : 'body',
+            }
+          : { kind: 'tail' };
       const through =
-        position.kind === 'row' && row ? historyRowThrough(row, window.through) : window.through;
+        window && position.kind === 'row' && row
+          ? historyRowThrough(row, window.through)
+          : (window?.through ?? null);
       void resetHistory(
         position,
         through,
@@ -3288,6 +3295,7 @@ export function Conversation(props: ConversationProps) {
   let historyScrolled = false;
   let deferOlderUntilScroll = false;
   let windowTask: Promise<boolean> | null = null;
+  let windowTaskView: HistoryListView | null = null;
   let historyDestination: {
     position: HistoryPosition;
     explicit: boolean;
@@ -3639,9 +3647,13 @@ export function Conversation(props: ConversationProps) {
         throw reason;
       })
       .finally(() => {
-        if (windowTask === task) windowTask = null;
+        if (windowTask === task) {
+          windowTask = null;
+          windowTaskView = null;
+        }
       });
     windowTask = task;
+    windowTaskView = view;
     return task;
   };
   const loadTurnPages = (key: string, through: number, start: HistoryPosition): void => {
@@ -4988,6 +5000,7 @@ export function Conversation(props: ConversationProps) {
       const current = historyWindow();
       if (current) historyWindow.set({ ...current, identity: historyIdentity });
       windowTask = null;
+      windowTaskView = null;
       olderTask = null;
       newerTask = null;
       followTask = null;
@@ -6513,9 +6526,9 @@ export function Conversation(props: ConversationProps) {
       rowsAtAnchor?.find((row) => row.role === 'user' && !activityMessage(row.origin)) ??
       rowsAtAnchor?.find((row) => row.finalOutput) ??
       rowsAtAnchor?.[0];
-    if (window && window.view !== desired) {
+    if (window ? window.view !== desired : windowTask !== null && windowTaskView !== desired) {
       const position: HistoryPosition =
-        !atTail && row?.position
+        window && !atTail && row?.position
           ? {
               kind: 'row',
               position: row.position,
@@ -6523,7 +6536,9 @@ export function Conversation(props: ConversationProps) {
             }
           : { kind: 'tail' };
       const through =
-        position.kind === 'row' && row ? historyRowThrough(row, window.through) : window.through;
+        window && position.kind === 'row' && row
+          ? historyRowThrough(row, window.through)
+          : (window?.through ?? null);
       void resetHistory(position, through, undefined, () => reading() === mode, desired)
         .then((opened) => {
           if (!opened || reading() !== mode) return;

@@ -548,6 +548,7 @@ pub(super) async fn desktop_room_reply_wakes_an_agent_without_mixing_drafts() {
     desktop
         .press("Open conversation Room reviewer · Working")
         .await;
+    desktop.control("Trajectory").await;
     desktop.press("Focus message composer").await;
     let summary = "Release review · You mentioned this session · Please review @Room reviewer";
     assert!(desktop.controls(summary).is_empty());
