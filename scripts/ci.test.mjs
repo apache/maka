@@ -352,6 +352,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     'platform/host-runtime/src/ipc/windows.rs',
     'platform/process/tests/integration/conpty.rs',
     'products/maka/cli/tests/integration/sandbox/windows/isolated.rs',
+    'plugins/agent/native/src/executor/external/candidates.rs',
     'plugins/agent/native/src/executor/external/claude/interactive.rs',
     'platform/sandbox/src/lib.rs',
   ]) {
@@ -375,6 +376,11 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     assert.match(plan.suites['windows-shell'].filter, /ipc::windows::tests::/);
     assert.ok(
       plan.suites['windows-shell'].filter.includes(
+        '(package(=maka-agent-native) & kind(lib) & test(executor::external::candidates::tests::))',
+      ),
+    );
+    assert.ok(
+      plan.suites['windows-shell'].filter.includes(
         '(binary_id(=maka-cli::blackbox) & test(sandbox::isolated::))',
       ),
     );
@@ -389,6 +395,7 @@ test('Windows process, sandbox and account-guard regressions are selected from t
     for (const pkg of [
       'maka-process',
       'maka-cli',
+      'maka-agent-native',
       'maka-settings-native',
       'maka-host-runtime',
       'maka-sandbox',
