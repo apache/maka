@@ -56,6 +56,14 @@ on:
         description: Whether the macOS ARM64 V8 prebuilt is pinned
         required: true
         type: string
+      v8_win32_x64_key:
+        description: V8 cache key for x86_64-pc-windows-msvc
+        required: true
+        type: string
+      v8_win32_x64_pinned:
+        description: Whether the Windows x64 V8 prebuilt is pinned
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -412,6 +420,337 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  v8-win32-x64:
+    if: ${{ !cancelled() && inputs.v8_win32_x64_pinned != 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Update Rust
+        run: rustup update stable --no-self-update
+
+      - name: Configure Windows V8 build environment
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE\target"
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Restore Windows x64 V8 cache
+        id: v8-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: target/v8/${{ inputs.v8_win32_x64_key }}
+          key: maka-v8-win32-x64-${{ inputs.v8_win32_x64_key }}
+
+      - name: Build V8 for x86_64-pc-windows-msvc on Windows
+        run: |
+          node scripts/rust/build-v8.mjs --build \
+            --target x86_64-pc-windows-msvc \
+            --cache target/v8 \
+            --export v8-staged
+
+      - name: Save Windows x64 V8 cache
+        uses: actions/cache/save@v6
+        if: ${{ !cancelled() && steps.v8-cache.outputs.cache-hit != 'true' && hashFiles(format('target/v8/{0}/receipt.json', inputs.v8_win32_x64_key)) != '' }}
+        with:
+          path: target/v8/${{ inputs.v8_win32_x64_key }}
+          key: maka-v8-win32-x64-${{ inputs.v8_win32_x64_key }}
+
+      - name: Upload staged Windows x64 V8 bundle for Linux cross-compile
+        uses: actions/upload-artifact@v7
+        with:
+          name: v8-win32-x64-staged
+          path: v8-staged/*
+          if-no-files-found: error
+          compression-level: 0
+
+  build-windows-x64:
+    needs: [v8-win32-x64, v8-linux-arm64]
+    if: >-
+      !cancelled() &&
+      (needs.v8-win32-x64.result == 'success' || needs.v8-win32-x64.result == 'skipped') &&
+      (needs.v8-linux-arm64.result == 'success' || needs.v8-linux-arm64.result == 'skipped')
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 180
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MAKA_UPDATE_REPO: ${{ github.repository }}
+      MAKA_UPDATE_PUBLIC_KEY: ${{ inputs.update_public_key }}
+      FORGE_EXPERIMENTAL_WINDOWS: "1"
+      FORGE_NO_LLVM_FALLBACK: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Configure swap space for LTO
+        run: |
+          set -euo pipefail
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/powershell
+          sudo apt-get clean
+          avail_gb="$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')"
+          existing_swap_kb="$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)"
+          existing_swap_kb="${existing_swap_kb:-0}"
+          existing_swap_gb=$(( existing_swap_kb / 1024 / 1024 ))
+          min_free_gb=14
+          target_swap_gb=16
+          needed_swap_gb=$(( target_swap_gb > existing_swap_gb ? target_swap_gb - existing_swap_gb : 0 ))
+          max_add_gb=$(( avail_gb > min_free_gb ? avail_gb - min_free_gb : 0 ))
+          swap_gb=$(( needed_swap_gb < max_add_gb ? needed_swap_gb : max_add_gb ))
+          swapfile="/maka-lto-swapfile"
+          if (( needed_swap_gb == 0 )); then
+            echo "Existing swap (${existing_swap_gb}G) already meets target (${target_swap_gb}G)."
+          elif (( swap_gb > 0 )); then
+            sudo rm -f "$swapfile"
+            if ! sudo fallocate -l "${swap_gb}G" "$swapfile"; then
+              sudo dd if=/dev/zero of="$swapfile" bs=1M count="$(( swap_gb * 1024 ))" status=none
+            fi
+            sudo chmod 600 "$swapfile"
+            sudo mkswap "$swapfile"
+            sudo swapon "$swapfile"
+            sudo sysctl -w vm.swappiness=20
+          else
+            echo "::warning::Insufficient free disk space (${avail_gb}G) to add swap (existing=${existing_swap_gb}G, target=${target_swap_gb}G); continuing with current memory."
+          fi
+          df -h /
+          free -h
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - uses: ./.github/actions/setup-forge
+        with:
+          targets: x86_64-pc-windows-msvc,wasm32-unknown-unknown
+
+      - name: Install Linux host and Windows cross-compile dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang libclang-dev llvm-dev llvm nasm libssl-dev
+          echo "LIBCLANG_PATH=$(/usr/bin/llvm-config --libdir)" >> "$GITHUB_ENV"
+          if ! command -v llvm-rc >/dev/null 2>&1; then
+            rc_bin="$(command -v llvm-rc-21 || command -v llvm-rc-20 || command -v llvm-rc-19 || true)"
+            if [[ -z "$rc_bin" ]]; then
+              echo "::error::llvm-rc not found after installing llvm"
+              exit 1
+            fi
+            echo "RC=$rc_bin" >> "$GITHUB_ENV"
+          fi
+
+      - uses: ./.github/actions/install-cargo-portable
+
+      - name: Cache Windows MSVC SDK
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/cargo-portable/msvc-sdk
+          key: cargo-portable-msvc-sdk-x86_64-v1
+
+      - name: Fetch Windows MSVC SDK
+        run: |
+          set -euo pipefail
+          msvc_sdk="$(cargo-portable fetch-msvc-sdk --accept-license --arch x86_64 | tail -n 1)"
+          if [[ -z "$msvc_sdk" || ! -d "$msvc_sdk" ]]; then
+            echo "::error::Failed to fetch Windows MSVC SDK via cargo-portable"
+            exit 1
+          fi
+          echo "CARGO_PORTABLE_MSVC_SDK=$msvc_sdk" >> "$GITHUB_ENV"
+          CARGO_PORTABLE_MSVC_SDK="$msvc_sdk" cargo-portable doctor --target x86_64-pc-windows-msvc
+
+      - name: Install JavaScript build dependencies
+        run: |
+          npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+          node scripts/apply-dependency-patches.mjs
+
+      - name: Identify Rust downloads cache
+        id: rust-cache-keys
+        env:
+          MAKA_CI_ROLE: nightly-release-win32-x64
+          MAKA_CI_WORKSPACE: root
+          MAKA_CI_PROFILE: dist
+        run: node scripts/ci/setup.mjs keys
+
+      - name: Restore shared Cargo downloads
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/.rusty_v8
+          key: ${{ steps.rust-cache-keys.outputs.downloads }}
+          restore-keys: ${{ steps.rust-cache-keys.outputs.downloads_prefix }}
+          enableCrossOsArchive: true
+
+      - name: Restore Windows V8 cache
+        id: v8-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: target/v8/${{ inputs.v8_win32_x64_key }}
+          key: maka-v8-win32-x64-${{ inputs.v8_win32_x64_key }}
+
+      - name: Download staged Windows V8 bundle
+        if: >-
+          inputs.v8_win32_x64_pinned != 'true' &&
+          steps.v8-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: v8-win32-x64-staged
+          path: v8-staged
+
+      - name: Stage Windows V8 bundle into cache
+        if: >-
+          inputs.v8_win32_x64_pinned != 'true' &&
+          steps.v8-cache.outputs.cache-hit != 'true'
+        env:
+          V8_KEY: ${{ inputs.v8_win32_x64_key }}
+        run: |
+          dest="target/v8/$V8_KEY"
+          mkdir -p "$dest"
+          tar -xzf "v8-staged/v8-x86_64-pc-windows-msvc-${V8_KEY}.tar.gz" -C "$dest"
+
+      - name: Restore host Linux ARM64 V8 cache
+        id: v8-host-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: target/v8/${{ inputs.v8_linux_arm64_key }}
+          key: maka-v8-linux-arm64-gnu-${{ inputs.v8_linux_arm64_key }}
+
+      - name: Download staged host Linux ARM64 V8 bundle
+        if: >-
+          inputs.v8_linux_arm64_pinned != 'true' &&
+          steps.v8-host-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: v8-linux-arm64-staged
+          path: v8-staged-host
+
+      - name: Stage host Linux ARM64 V8 bundle into cache
+        if: >-
+          inputs.v8_linux_arm64_pinned != 'true' &&
+          steps.v8-host-cache.outputs.cache-hit != 'true'
+        env:
+          V8_KEY: ${{ inputs.v8_linux_arm64_key }}
+        run: |
+          dest="target/v8/$V8_KEY"
+          mkdir -p "$dest"
+          tar -xzf "v8-staged-host/v8-aarch64-unknown-linux-gnu-${V8_KEY}.tar.gz" -C "$dest"
+
+      - name: Cross-compile Windows x64 binaries
+        env:
+          V8_CACHE_KEY: ${{ inputs.v8_win32_x64_key }}
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/rust/package-nightly.mjs compile \
+            --channel "$RELEASE_CHANNEL" \
+            --target win32-x64 \
+            --version "$RELEASE_VERSION" \
+            --output win-bins-out \
+            --v8-output v8-out
+
+      - name: Save Windows V8 cache
+        uses: actions/cache/save@v6
+        if: ${{ !cancelled() && inputs.v8_win32_x64_pinned == 'true' && steps.v8-cache.outputs.cache-hit != 'true' && hashFiles(format('target/v8/{0}/receipt.json', inputs.v8_win32_x64_key)) != '' }}
+        with:
+          path: target/v8/${{ inputs.v8_win32_x64_key }}
+          key: maka-v8-win32-x64-${{ inputs.v8_win32_x64_key }}
+
+      - name: Upload cross-compiled Windows x64 binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.channel }}-bins-win32-x64
+          path: win-bins-out/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload newly built Windows V8 prebuilt (when not yet pinned)
+        if: ${{ hashFiles('v8-out/*.json') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: v8-prebuilt-win32-x64
+          path: v8-out/*
+          if-no-files-found: error
+          compression-level: 0
+
+  package-windows-x64:
+    needs: [build-windows-x64]
+    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - name: Download cross-compiled Windows x64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.channel }}-bins-win32-x64
+          path: win-bins
+
+      - name: Smoke test and package Windows x64 artifacts
+        id: package
+        env:
+          RELEASE_CHANNEL: ${{ inputs.channel }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          PACK_NPM: ${{ inputs.pack_npm }}
+        run: |
+          outputs=()
+          if [[ "$PACK_NPM" == true ]]; then
+            outputs+=(--npm-output npm-out)
+          fi
+          node scripts/rust/package-nightly.mjs package \
+            --channel "$RELEASE_CHANNEL" \
+            --target win32-x64 \
+            --version "$RELEASE_VERSION" \
+            --prebuilt-dir win-bins \
+            --output dist-out \
+            "${outputs[@]}"
+
+      - name: Upload installers and update archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.channel }}-pkg-win32-x64
+          path: dist-out/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload npm platform package
+        if: inputs.pack_npm
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.channel }}-npm-win32-x64
+          path: npm-out/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
   build:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
@@ -419,9 +758,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: win32-x64
-            runner: windows-latest
-            variant: desktop
           - target: linux-x64-gnu
             runner: ubuntu-latest
             variant: headless

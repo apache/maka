@@ -62,6 +62,8 @@ jobs:
       v8_linux_arm64_pinned: ${{ steps.v8.outputs.pinned }}
       v8_darwin_arm64_key: ${{ steps.v8.outputs.darwin_key }}
       v8_darwin_arm64_pinned: ${{ steps.v8.outputs.darwin_pinned }}
+      v8_win32_x64_key: ${{ steps.v8.outputs.win32_key }}
+      v8_win32_x64_pinned: ${{ steps.v8.outputs.win32_pinned }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -109,10 +111,14 @@ jobs:
           pinned=$(node scripts/rust/build-v8.mjs --pinned --target aarch64-unknown-linux-gnu)
           darwin_key=$(node scripts/rust/build-v8.mjs --cache-key --target aarch64-apple-darwin)
           darwin_pinned=$(node scripts/rust/build-v8.mjs --pinned --target aarch64-apple-darwin)
+          win32_key=$(node scripts/rust/build-v8.mjs --cache-key --target x86_64-pc-windows-msvc)
+          win32_pinned=$(node scripts/rust/build-v8.mjs --pinned --target x86_64-pc-windows-msvc)
           echo "key=${key}" >> "$GITHUB_OUTPUT"
           echo "pinned=${pinned}" >> "$GITHUB_OUTPUT"
           echo "darwin_key=${darwin_key}" >> "$GITHUB_OUTPUT"
           echo "darwin_pinned=${darwin_pinned}" >> "$GITHUB_OUTPUT"
+          echo "win32_key=${win32_key}" >> "$GITHUB_OUTPUT"
+          echo "win32_pinned=${win32_pinned}" >> "$GITHUB_OUTPUT"
 
   artifacts:
     needs: [prepare]
@@ -127,6 +133,8 @@ jobs:
       v8_linux_arm64_pinned: ${{ needs.prepare.outputs.v8_linux_arm64_pinned }}
       v8_darwin_arm64_key: ${{ needs.prepare.outputs.v8_darwin_arm64_key }}
       v8_darwin_arm64_pinned: ${{ needs.prepare.outputs.v8_darwin_arm64_pinned }}
+      v8_win32_x64_key: ${{ needs.prepare.outputs.v8_win32_x64_key }}
+      v8_win32_x64_pinned: ${{ needs.prepare.outputs.v8_win32_x64_pinned }}
 
   build-ios:
     needs: [prepare]
@@ -267,11 +275,16 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify macOS nightly artifacts are present
+      - name: Verify cross-compiled macOS and Windows nightly artifacts are present
         run: |
-          for name in Maka-nightly-macos-arm64.dmg Maka-nightly-macos-arm64.tar.gz; do
+          for name in \
+            Maka-nightly-macos-arm64.dmg \
+            Maka-nightly-macos-arm64.tar.gz \
+            Maka-nightly-windows-x64.zip \
+            Maka-nightly-windows-x64-setup.exe \
+            THIRD_PARTY_NOTICES-win32-x64.txt; do
             if [[ ! -s "dist/${name}" ]]; then
-              echo "::error::Expected macOS nightly artifact dist/${name} is missing or empty"
+              echo "::error::Expected nightly artifact dist/${name} is missing or empty"
               exit 1
             fi
           done

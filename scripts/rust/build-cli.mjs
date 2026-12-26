@@ -75,6 +75,7 @@ const MACOS_DEPLOYMENT_FLOOR = '11.0';
 export function cargoPortableTargetSpec(triple) {
   if (triple.includes('-linux-')) return `${triple}.${LINUX_GLIBC_FLOOR}`;
   if (triple.includes('-apple-darwin')) return `${triple}.${MACOS_DEPLOYMENT_FLOOR}`;
+  if (triple.includes('-pc-windows-msvc')) return triple;
   throw new Error(`Unsupported cargo-portable target: ${triple}`);
 }
 
@@ -191,14 +192,18 @@ export async function compileCli({
   const isRelease = release || (profile !== undefined && profile !== 'dev');
   const linuxRelease = isRelease && target !== undefined && triple.includes('-linux-');
   const macosCross = platform !== 'darwin' && triple.includes('-apple-darwin');
-  const useCargoPortable = linuxRelease || macosCross;
+  const windowsCross = platform !== 'win32' && triple.includes('-pc-windows-msvc');
+  const useCargoPortable = linuxRelease || macosCross || windowsCross;
   if (linuxRelease && !/^(x86_64|aarch64)-unknown-linux-gnu$/u.test(triple)) {
     throw new Error('Linux releases require an x86_64 or aarch64 GNU target');
   }
   if (macosCross && !/^(x86_64|aarch64)-apple-darwin$/u.test(triple)) {
     throw new Error('macOS cross-compilation requires an x86_64 or aarch64 Darwin target');
   }
-  // Pin Linux glibc and cross-compiled macOS deployment floors via cargo-portable env
+  if (windowsCross && !/^(x86_64|aarch64)-pc-windows-msvc$/u.test(triple)) {
+    throw new Error('Windows cross-compilation requires an x86_64 or aarch64 MSVC target');
+  }
+  // Pin Linux glibc and cross-compiled macOS/Windows MSVC toolchains via cargo-portable env
   // so plain Cargo (or Forge on Linux) builds under the standard Rust triple.
   const args = [
     'build',

@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, matchesGlob } from 'node:path';
+import { basename, join, matchesGlob } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
@@ -101,6 +101,61 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
   const macPkgUpload = macPackage.steps.find((step) => step.with?.path === 'dist-out/*');
   assert.equal(macPkgUpload.with.name, '${{ inputs.channel }}-pkg-darwin-arm64');
 
+  assert.ok(
+    !jobs.build.strategy.matrix.include.some((entry) => entry.target === 'win32-x64'),
+    'win32-x64 must be built via cross-compile jobs rather than the generic build matrix',
+  );
+  const winBuild = jobs['build-windows-x64'];
+  const winPackage = jobs['package-windows-x64'];
+  assert.equal(winBuild['runs-on'], 'ubuntu-26.04-arm');
+  assert.deepEqual(winBuild.needs, ['v8-win32-x64', 'v8-linux-arm64']);
+  assert.equal(winBuild.env.FORGE_EXPERIMENTAL_WINDOWS, '1');
+  assert.equal(winBuild.env.FORGE_NO_LLVM_FALLBACK, '1');
+  assert.ok(
+    winBuild.steps.some((step) => step.with?.name === 'v8-linux-arm64-staged'),
+    'build-windows-x64 should stage host Linux ARM64 V8 when unpinned',
+  );
+  const winSwapStep = winBuild.steps.find((step) => step.name === 'Configure swap space for LTO');
+  assert.ok(
+    winSwapStep &&
+      !winSwapStep.run.includes('/swapfile') &&
+      winSwapStep.run.includes('/maka-lto-swapfile'),
+    'Windows cross-compile swap step must use /maka-lto-swapfile rather than runner /swapfile',
+  );
+  assert.ok(
+    winBuild.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
+    'build-windows-x64 should reuse install-cargo-portable action',
+  );
+  const winForgeStep = winBuild.steps.find((step) => step.uses === './.github/actions/setup-forge');
+  assert.ok(winForgeStep, 'build-windows-x64 must use setup-forge');
+  assert.equal(winForgeStep.with?.targets, 'x86_64-pc-windows-msvc,wasm32-unknown-unknown');
+  const winDepsStep = winBuild.steps.find(
+    (step) => step.name === 'Install Linux host and Windows cross-compile dependencies',
+  );
+  assert.ok(
+    winDepsStep && winDepsStep.run.includes('llvm') && winDepsStep.run.includes('nasm'),
+    'build-windows-x64 must install llvm (llvm-rc) and nasm (aws-lc-sys)',
+  );
+  const winSdkStep = winBuild.steps.find((step) => step.name === 'Fetch Windows MSVC SDK');
+  assert.ok(
+    winSdkStep && winSdkStep.run.includes('fetch-msvc-sdk --accept-license --arch x86_64'),
+    'build-windows-x64 must fetch the x86_64 MSVC SDK via cargo-portable',
+  );
+  assert.equal(winPackage['runs-on'], 'windows-latest');
+  assert.deepEqual(winPackage.needs, ['build-windows-x64']);
+  assert.equal(
+    winPackage.if,
+    "${{ !cancelled() && needs.build-windows-x64.result == 'success' }}",
+    'package-windows-x64 must explicitly guard on build-windows-x64 so skipped v8 ancestors never skip packaging',
+  );
+  assert.ok(
+    !winPackage.steps.some((step) => step.uses === './.github/actions/setup-forge'),
+    'package-windows-x64 must not install Forge or compile Rust',
+  );
+  const winPkgStep = winPackage.steps.find((step) => step.id === 'package');
+  const winPkgUpload = winPackage.steps.find((step) => step.with?.path === 'dist-out/*');
+  assert.equal(winPkgUpload.with.name, '${{ inputs.channel }}-pkg-win32-x64');
+
   const { runs } = await github('actions/build-distribution-target/action.yml');
   assert.ok(
     runs.steps.some((step) => step.uses === './.github/actions/install-cargo-portable'),
@@ -171,6 +226,28 @@ test('Linux release jobs publish disjoint archives and unblock compatibility on 
     const macArtifact = macPkgUpload.with.name.replace('${{ inputs.channel }}', channel);
     assert.ok(matchesGlob(macArtifact, collector.with.pattern), macArtifact);
     artifacts.push(macArtifact);
+
+    const winStdout = execFileSync(
+      'bash',
+      ['-ec', 'node() { printf "%s\\n" "$@"; }\n' + winPkgStep.run],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          RELEASE_CHANNEL: channel,
+          RELEASE_VERSION: '1.2.3',
+          PACK_NPM: String(packNpm),
+        },
+      },
+    );
+    const winArgs = winStdout.trim().split('\n');
+    assert.equal(winArgs[1], 'package');
+    assert.equal(winArgs[winArgs.indexOf('--target') + 1], 'win32-x64');
+    assert.equal(winArgs[winArgs.indexOf('--prebuilt-dir') + 1], 'win-bins');
+    assert.equal(winArgs.includes('--npm-output'), packNpm);
+    const winArtifact = winPkgUpload.with.name.replace('${{ inputs.channel }}', channel);
+    assert.ok(matchesGlob(winArtifact, collector.with.pattern), winArtifact);
+    artifacts.push(winArtifact);
 
     const download = gate.steps.find((step) => step.with?.path === 'compat-pkg');
     assert.equal(artifacts[0], download.with.name.replace('${{ inputs.channel }}', channel));
@@ -333,6 +410,84 @@ test('compileDistributionBinaries stages a dual-target RUSTY_V8_MIRROR for cross
   assert.equal(noticedText, 'notices-for-aarch64-apple-darwin');
   assert.equal(capturedEnv.MAKA_UPDATE_CHANNEL, 'release');
   assert.equal(result.binaries.length, 4);
+  await assert.rejects(stat(capturedMirror), { code: 'ENOENT' });
+});
+
+test('compileDistributionBinaries stages Windows .lib.gz and Linux host .a.gz for win32-x64 cross-compilation', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'maka-cross-win-v8-mirror-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cacheDir = join(root, 'v8-cache');
+  const outDir = join(root, 'bins-out');
+  const compiledDir = join(root, 'target-dist');
+  await mkdir(cacheDir, { recursive: true });
+  await mkdir(compiledDir, { recursive: true });
+  for (const name of distributionBinaries('win32-x64')) {
+    await writeFile(join(compiledDir, name), 'pe:' + name);
+  }
+  const fakeV8 = {};
+  for (const triple of ['x86_64-pc-windows-msvc', 'aarch64-unknown-linux-gnu']) {
+    const dir = join(cacheDir, triple);
+    await mkdir(dir, { recursive: true });
+    const archive = join(dir, triple.includes('windows') ? 'rusty_v8.lib' : 'librusty_v8.a');
+    const binding = join(dir, 'src_binding.rs');
+    await writeFile(archive, 'archive-for-' + triple);
+    await writeFile(binding, 'binding-for-' + triple);
+    fakeV8[triple] = {
+      environment: {
+        RUSTY_V8_ARCHIVE: archive,
+        RUSTY_V8_SRC_BINDING_PATH: binding,
+      },
+      notices: 'notices-for-' + triple,
+    };
+  }
+  let capturedMirror = null;
+  const result = await compileDistributionBinaries({
+    target: 'win32-x64',
+    version: '1.2.3',
+    channel: 'nightly',
+    output: outDir,
+    repositoryRoot: root,
+    hostTarget: 'aarch64-unknown-linux-gnu',
+    baseEnv: { PATH: '/usr/bin' },
+    loadMetadata: async () => ({
+      packages: [{ id: 'v8-id', name: 'v8', version: '150.4.0' }],
+      resolve: {
+        nodes: [{ id: 'v8-id', features: ['default', 'simdutf', 'use_custom_libcxx'] }],
+      },
+    }),
+    buildV8Fn: async ({ target }) => fakeV8[target],
+    assembleNoticesFn: async (_repo, text, dest) => {
+      await writeFile(dest, text);
+    },
+    buildCliFn: async ({ env }) => {
+      capturedMirror = env.RUSTY_V8_MIRROR;
+      assert.ok(capturedMirror);
+      assert.equal(env.RUSTY_V8_ARCHIVE, undefined);
+      assert.equal(
+        await readFile(
+          join(capturedMirror, 'v150.4.0/rusty_v8_simdutf_release_x86_64-pc-windows-msvc.lib.gz'),
+          'utf8',
+        ),
+        'archive-for-x86_64-pc-windows-msvc',
+      );
+      assert.equal(
+        await readFile(
+          join(
+            capturedMirror,
+            'v150.4.0/librusty_v8_simdutf_release_aarch64-unknown-linux-gnu.a.gz',
+          ),
+          'utf8',
+        ),
+        'archive-for-aarch64-unknown-linux-gnu',
+      );
+      return { binary: join(compiledDir, 'maka.exe') };
+    },
+  });
+
+  assert.deepEqual(
+    result.binaries.map((p) => basename(p)),
+    ['maka.exe', 'maka-desktop-shell.exe', 'maka-python-worker.exe', 'maka-service.exe'],
+  );
   await assert.rejects(stat(capturedMirror), { code: 'ENOENT' });
 });
 

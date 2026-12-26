@@ -2040,7 +2040,7 @@ test('web-nsh build script isolates nested Cargo builds from outer Forge wrapper
   assert.equal(plain.env.PATH, '/usr/bin');
 });
 
-test('release and nightly workflows wire both Linux and Darwin ARM64 V8 pins into build-release-artifacts', () => {
+test('release and nightly workflows wire Linux ARM64, Darwin ARM64, and Windows x64 V8 pins and verify artifacts', () => {
   const buildArtifacts = readFileSync(
     join(root, '.github/workflows/build-release-artifacts.yml'),
     'utf8',
@@ -2050,11 +2050,29 @@ test('release and nightly workflows wire both Linux and Darwin ARM64 V8 pins int
     'v8_linux_arm64_pinned',
     'v8_darwin_arm64_key',
     'v8_darwin_arm64_pinned',
+    'v8_win32_x64_key',
+    'v8_win32_x64_pinned',
   ]) {
     assert.ok(buildArtifacts.includes(`${key}:`), key);
     for (const caller of ['.github/workflows/release.yml', '.github/workflows/nightly.yml']) {
       const text = readFileSync(join(root, caller), 'utf8');
       assert.ok(text.includes(`${key}:`), `${caller} missing ${key}`);
     }
+  }
+  const nightly = readFileSync(join(root, '.github/workflows/nightly.yml'), 'utf8');
+  for (const artifact of [
+    'Maka-nightly-windows-x64.zip',
+    'Maka-nightly-windows-x64-setup.exe',
+    'THIRD_PARTY_NOTICES-win32-x64.txt',
+  ]) {
+    assert.ok(nightly.includes(artifact), `nightly.yml missing check for ${artifact}`);
+  }
+  const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  for (const artifact of [
+    'Maka-${VERSION}-windows-x64.zip',
+    'Maka-${VERSION}-windows-x64-setup.exe',
+    'THIRD_PARTY_NOTICES-win32-x64.txt',
+  ]) {
+    assert.ok(release.includes(artifact), `release.yml missing check for ${artifact}`);
   }
 });
