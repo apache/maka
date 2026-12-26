@@ -877,7 +877,7 @@ impl ToolTotalsAcc {
     fn finish(mut self) -> ToolTotals {
         let settled = self.totals.success.saturating_add(self.totals.error);
         self.totals.mean_latency_ms = (!self.missing_duration && settled > 0)
-            .then(|| self.totals.duration_ms / settled as f64);
+            .then_some(self.totals.duration_ms / settled as f64);
         self.totals
     }
 }
@@ -897,7 +897,7 @@ impl MeanMs {
     }
 
     fn mean(self) -> Option<f64> {
-        (self.count > 0).then(|| self.sum as f64 / self.count as f64)
+        (self.count > 0).then_some(self.sum as f64 / self.count as f64)
     }
 }
 
