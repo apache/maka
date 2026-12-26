@@ -89,6 +89,7 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.unregisterSpaceWebAssets",
 ];
 
+#[cfg(target_os = "ios")]
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
@@ -466,6 +467,7 @@ impl DirectorySync {
 #[derive(Default)]
 struct State {
     refreshed: BTreeMap<String, refresh::Head>,
+    #[cfg(any(target_os = "ios", test))]
     refresh_cursor: usize,
     generation: u64,
     pairing: Option<Attempt>,
@@ -996,44 +998,45 @@ impl Bridge {
                 Ok(snapshot)
             }
             "ios.liveActivity" => {
-                let action: LiveActivity = decode(data)?;
                 #[cfg(target_os = "ios")]
-                match action {
-                    LiveActivity::Update {
-                        running,
-                        waiting,
-                        observed_at,
-                        partial,
-                        offline_waiting,
-                    } if running >= 0
-                        && waiting >= 0
-                        && observed_at.is_finite()
-                        && observed_at >= 0.0 =>
-                    {
-                        // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
-                        unsafe {
-                            maka_activity_update(
-                                running,
-                                waiting,
-                                observed_at,
-                                partial,
-                                offline_waiting,
-                            )
-                        };
+                {
+                    let action: LiveActivity = decode(data)?;
+                    match action {
+                        LiveActivity::Update {
+                            running,
+                            waiting,
+                            observed_at,
+                            partial,
+                            offline_waiting,
+                        } if running >= 0
+                            && waiting >= 0
+                            && observed_at.is_finite()
+                            && observed_at >= 0.0 =>
+                        {
+                            // SAFETY: The native bridge copies these scalar values before dispatching to the main queue.
+                            unsafe {
+                                maka_activity_update(
+                                    running,
+                                    waiting,
+                                    observed_at,
+                                    partial,
+                                    offline_waiting,
+                                )
+                            };
+                        }
+                        LiveActivity::Update { .. } => {
+                            return Err("invalid Live Activity snapshot".into());
+                        }
+                        LiveActivity::Reconcile => unsafe { maka_activity_control(false) },
+                        LiveActivity::Clear => unsafe { maka_activity_control(true) },
                     }
-                    LiveActivity::Update { .. } => {
-                        return Err("invalid Live Activity snapshot".into());
-                    }
-                    LiveActivity::Reconcile => unsafe { maka_activity_control(false) },
-                    LiveActivity::Clear => unsafe { maka_activity_control(true) },
+                    Ok(Value::Null)
                 }
                 #[cfg(not(target_os = "ios"))]
                 {
-                    let _ = action;
-                    return Err("Live Activities require iOS".into());
+                    let _ = data;
+                    Err("Live Activities require iOS".into())
                 }
-                #[cfg(target_os = "ios")]
-                Ok(Value::Null)
             }
             "ios.beginPairing" => self.begin(decode(data)?).await,
             "ios.confirmPairing" => self

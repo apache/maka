@@ -19,7 +19,9 @@
 
 pub(super) mod quick_look;
 
-use super::{Loaded, MediaBlob, Selection, Source, StagedFile, check_size, error, exported_video};
+use super::{
+    Loaded, MediaBlob, Selection, Source, StagedFile, UploadFile, check_size, error, exported_video,
+};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use nsh_core::{element::JsError, geometry::DevicePixels, picker::PickRequest};
@@ -56,10 +58,9 @@ use tokio_util::sync::CancellationToken;
 #[link(name = "PhotosUI", kind = "framework")]
 unsafe extern "C" {}
 
-fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+fn root_presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
     let app = UIApplication::sharedApplication(mtm);
-    let mut top = app
-        .connectedScenes()
+    app.connectedScenes()
         .iter()
         .find_map(|scene| {
             if scene.activationState() != UISceneActivationState::ForegroundActive {
@@ -70,7 +71,11 @@ fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsErro
                 .keyWindow()?
                 .rootViewController()
         })
-        .ok_or_else(|| error("No active window"))?;
+        .ok_or_else(|| error("No active window"))
+}
+
+fn presenter(mtm: MainThreadMarker) -> Result<Retained<UIViewController>, JsError> {
+    let mut top = root_presenter(mtm)?;
     while let Some(next) = top.presentedViewController() {
         if next.isBeingDismissed() {
             return Err(error("Presentation in transition"));
@@ -301,6 +306,11 @@ fn library_item(provider: &NSItemProvider) -> Selection {
             if video {
                 inspect(Arc::new(file))
             } else {
+                if file.path.metadata().map_err(error)?.len()
+                    > nsh_platform_ios::file_budget::CAPACITY as u64
+                {
+                    return Err(error("Not enough photo memory").with_code("memory"));
+                }
                 photo(std::fs::read(file.path).map_err(error)?, &name)
             }
         });
@@ -367,7 +377,7 @@ fn photo(bytes: Vec<u8>, name: &str) -> Result<Loaded, JsError> {
     Ok(Loaded {
         metadata: json!({"name": file.name}),
         source: Source::Photo(MediaBlob {
-            data: file.data,
+            data: super::retain_media(file.data)?,
             mime: file.mime,
         }),
     })
@@ -476,7 +486,7 @@ fn thumbnail(asset: &AVAsset) -> Result<String, JsError> {
     ))
 }
 
-pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob, JsError> {
+pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<UploadFile, JsError> {
     let file = StagedFile::new("clip.mp4")?;
     let (tx, rx) = mpsc::channel();
     // SAFETY: immutable local asset, fresh output URL, and a copied Send completion.
@@ -521,7 +531,7 @@ pub(super) fn export(path: &Path, cancel: CancellationToken) -> Result<MediaBlob
         }
         Ok(())
     })?;
-    exported_video(&file.path)
+    exported_video(file)
 }
 
 pub(super) async fn share(file: Arc<StagedFile>) -> Result<(), JsError> {

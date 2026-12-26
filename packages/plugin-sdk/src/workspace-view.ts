@@ -123,6 +123,8 @@ export interface WorkspaceViewInput {
   sessions(): readonly string[];
   blocked(): boolean;
   directory(sessionId: string): string | undefined;
+  /** Active Bot session ID on the current Host, used to back root-scoped human-only Quick terminal. */
+  botSession?(): string | null;
   /** When true for a session (e.g. Baka), hide workspace/files/changes/terminals tools in StageLaunchpad. */
   hideWorkspaceTools?(sessionId: string): boolean;
   prompt?(

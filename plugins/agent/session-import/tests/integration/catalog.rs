@@ -358,12 +358,11 @@ async fn catalog_titles_follow_import_filtering_without_hiding_user_tag_mentions
     owner.finish().await.unwrap();
 }
 
-struct MockCodexDbSource {
+struct SqliteCodexDbSource {
     view: ReadDirectory,
-    rows: Vec<Vec<database::Cell>>,
 }
 
-impl ReadSource for MockCodexDbSource {
+impl ReadSource for SqliteCodexDbSource {
     fn open_file(
         &self,
         _path: String,
@@ -377,60 +376,23 @@ impl ReadSource for MockCodexDbSource {
         &self,
         input: database::Read,
     ) -> BoxFuture<'_, Result<Vec<database::Table>, database::Error>> {
-        let rows = self.rows.clone();
         Box::pin(async move {
-            let sql = input
-                .queries
-                .first()
-                .map(|q| q.sql.as_str())
-                .unwrap_or_default();
-            if sql.starts_with("PRAGMA table_info(threads)") {
-                let cols = [
-                    "id",
-                    "rollout_path",
-                    "cwd",
-                    "title",
-                    "updated_at",
-                    "archived",
-                    "source",
-                ];
-                return Ok(vec![database::Table {
-                    columns: vec!["name".into()],
-                    rows: cols
-                        .into_iter()
-                        .map(|name| vec![database::Cell::Text(name.into())])
-                        .collect(),
-                }]);
-            }
-            Ok(vec![database::Table {
-                columns: vec![
-                    "id".into(),
-                    "rollout_path".into(),
-                    "cwd".into(),
-                    "name".into(),
-                    "title".into(),
-                    "preview".into(),
-                    "first_user_message".into(),
-                    "created_at_ms".into(),
-                    "created_at".into(),
-                    "updated_at_ms".into(),
-                    "updated_at".into(),
-                    "archived".into(),
-                    "source".into(),
-                ],
-                rows,
-            }])
+            input.validate()?;
+            let cancel = CancellationToken::new();
+            let stop = CancellationToken::new();
+            database::query::read(Path::new(&input.path), input.queries, &cancel, &stop)
         })
     }
+}
+
+fn write_codex_state_db(path: &Path, queries: &[database::Query]) {
+    database::query::execute_fixture(path, queries).unwrap();
 }
 
 #[tokio::test]
 async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
     let directory = tempfile::tempdir().unwrap();
     let root_path = directory.path().canonicalize().unwrap();
-
-    // Write dummy state_5.sqlite marker so catalog::codex chooses database path.
-    write(directory.path(), "state_5.sqlite", b"sqlite", 5_000);
 
     let zst_a = zstd::bulk::compress(&rollout("aaa", Some("/work/a"), "Compressed A"), 3).unwrap();
     let zst_b = zstd::bulk::compress(&rollout("bbb", Some("/work/b"), "Compressed B"), 3).unwrap();
@@ -506,8 +468,9 @@ async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
     assert_eq!(fs_page.entries[2].id, "aaa");
     assert_eq!(fs_page.entries[2].title, "Compressed A");
 
-    // 2. Database-backed catalog resolves `.jsonl` DB paths to `.jsonl.zst` on disk
-    // and accepts `.jsonl.zst` DB paths directly.
+    // 2. Database-backed catalog against an older 7-column schema (omitting `name`,
+    // `preview`, `first_user_message`, `created_at*`, `updated_at_ms`) resolves `.jsonl`
+    // DB paths to `.jsonl.zst` on disk and accepts `.jsonl.zst` DB paths directly.
     let db_path_a = root_path
         .join("sessions/2026/12/rollout-2026-12-01-aaa.jsonl")
         .to_string_lossy()
@@ -516,30 +479,32 @@ async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
         .join("sessions/2026/12/rollout-2026-12-02-bbb.jsonl.zst")
         .to_string_lossy()
         .into_owned();
-    let row = |id: &str, rollout_path: String, title: &str, updated_at: i64| {
-        vec![
-            database::Cell::Text(id.into()),
-            database::Cell::Text(rollout_path),
-            database::Cell::Text("/work".into()),
-            database::Cell::Null,
-            database::Cell::Text(title.into()),
-            database::Cell::Null,
-            database::Cell::Null,
-            database::Cell::Null,
-            database::Cell::Null,
-            database::Cell::Null,
-            database::Cell::Integer(updated_at),
-            database::Cell::Integer(0),
-            database::Cell::Text("vscode".into()),
-        ]
+    let insert_legacy_row = |id: &str, rollout_path: String, title: &str, updated_at: i64| {
+        database::Query {
+            sql: "INSERT INTO threads (id, rollout_path, cwd, title, updated_at, archived, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)".into(),
+            parameters: vec![
+                database::Cell::Text(id.into()),
+                database::Cell::Text(rollout_path),
+                database::Cell::Text("/work".into()),
+                database::Cell::Text(title.into()),
+                database::Cell::Integer(updated_at),
+                database::Cell::Integer(0),
+                database::Cell::Text("vscode".into()),
+            ],
+        }
     };
-    let db_source = MockCodexDbSource {
-        view: view.clone(),
-        rows: vec![
-            row("aaa", db_path_a, "Compressed A", 1_790_000_001),
-            row("bbb", db_path_b, "Compressed B", 1_790_000_002),
+    write_codex_state_db(
+        &root_path.join("state_5.sqlite"),
+        &[
+            database::Query {
+                sql: "CREATE TABLE threads (id TEXT NOT NULL, rollout_path TEXT NOT NULL, cwd TEXT, title TEXT, updated_at INTEGER, archived INTEGER, source TEXT)".into(),
+                parameters: vec![],
+            },
+            insert_legacy_row("aaa", db_path_a, "Compressed A", 1_790_000_001),
+            insert_legacy_row("bbb", db_path_b, "Compressed B", 1_790_000_002),
         ],
-    };
+    );
+    let db_source = SqliteCodexDbSource { view: view.clone() };
     let db_page = catalog::codex(
         &db_source,
         root_path.to_string_lossy().into_owned(),
@@ -549,11 +514,13 @@ async fn codex_catalog_discovers_zst_rollouts_via_sqlite_and_filesystem() {
     .unwrap();
     assert_eq!(db_page.entries.len(), 2);
     assert_eq!(db_page.entries[0].id, "bbb");
+    assert_eq!(db_page.entries[0].title, "Compressed B");
     assert_eq!(
         db_page.entries[0].path,
         "sessions/2026/12/rollout-2026-12-02-bbb.jsonl.zst"
     );
     assert_eq!(db_page.entries[1].id, "aaa");
+    assert_eq!(db_page.entries[1].title, "Compressed A");
     assert_eq!(
         db_page.entries[1].path,
         "sessions/2026/12/rollout-2026-12-01-aaa.jsonl.zst"
@@ -990,6 +957,7 @@ async fn claude_desktop_catalog_discovers_local_agent_mode_sessions_and_applies_
     let denied_parent_dir = tempfile::tempdir().unwrap();
     let denied_desktop_dir = denied_parent_dir.path().join("local-agent-mode-sessions");
     std::fs::create_dir_all(&denied_desktop_dir).unwrap();
+    let denied_desktop_dir = denied_desktop_dir.canonicalize().unwrap();
     let decoy_cli = "aa999999-9999-4999-8999-999999999999";
     write(
         denied_parent_dir.path(),
@@ -1050,6 +1018,165 @@ async fn claude_desktop_catalog_discovers_local_agent_mode_sessions_and_applies_
     );
 
     owner.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_catalog_skips_imported_session_placeholder_title_and_keeps_forked_rollouts() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_path = directory.path().canonicalize().unwrap();
+
+    write(
+        directory.path(),
+        "sessions/2026/08/rollout-2026-08-19-old1.jsonl",
+        &rollout("old1", Some("/work/sssa-guardrail"), "Filesystem rollout 1"),
+        10_000,
+    );
+    write(
+        directory.path(),
+        "sessions/2026/08/rollout-2026-08-19-old2.jsonl",
+        &rollout("old2", Some("/work/sssa-guardrail"), "Filesystem rollout 2"),
+        20_000,
+    );
+
+    // Full 13-column schema including `preview` and `first_user_message`.
+    let insert_full_row = |parameters: Vec<database::Cell>| {
+        database::Query {
+        sql: "INSERT INTO threads (id, rollout_path, cwd, name, title, preview, first_user_message, created_at_ms, created_at, updated_at_ms, updated_at, archived, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)".into(),
+        parameters,
+    }
+    };
+    write_codex_state_db(
+        &root_path.join("state_5.sqlite"),
+        &[
+            database::Query {
+                sql: "CREATE TABLE threads (id TEXT NOT NULL, rollout_path TEXT NOT NULL, cwd TEXT, name TEXT, title TEXT, preview TEXT, first_user_message TEXT, created_at_ms INTEGER, created_at INTEGER, updated_at_ms INTEGER, updated_at INTEGER, archived INTEGER, source TEXT)".into(),
+                parameters: vec![],
+            },
+            insert_full_row(vec![
+                database::Cell::Text("old1".into()),
+                database::Cell::Text(
+                    root_path
+                        .join("sessions/2026/08/rollout-2026-08-19-old1.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                database::Cell::Text("/work/sssa-guardrail".into()),
+                database::Cell::Null,
+                database::Cell::Text("Imported session".into()),
+                database::Cell::Text("Real preview title".into()),
+                database::Cell::Text("Fallback first prompt".into()),
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Integer(1_760_000_000),
+                database::Cell::Integer(0),
+                database::Cell::Text("cli".into()),
+            ]),
+            insert_full_row(vec![
+                database::Cell::Text("old2".into()),
+                database::Cell::Text(
+                    root_path
+                        .join("sessions/2026/08/rollout-2026-08-19-old2.jsonl")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                database::Cell::Text("/work/sssa-guardrail".into()),
+                database::Cell::Null,
+                database::Cell::Text("  imported   session  ".into()),
+                database::Cell::Text("".into()),
+                database::Cell::Text("From first user message".into()),
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Null,
+                database::Cell::Integer(1_760_000_010),
+                database::Cell::Integer(0),
+                database::Cell::Text("cli".into()),
+            ]),
+        ],
+    );
+
+    let call_owner = owner();
+    let dir_root = ReadRoot::open(directory.path()).await.unwrap();
+    let dir_view = dir_root.bind_scope(&call_owner);
+    let db = SqliteCodexDbSource { view: dir_view };
+
+    let page = catalog::codex(
+        &db,
+        root_path.to_string_lossy().into_owned(),
+        catalog::Query {
+            cwd: None,
+            text: String::new(),
+            include_archived: false,
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].id, "old2");
+    assert_eq!(page.entries[0].title, "From first user message");
+    assert_eq!(page.entries[1].id, "old1");
+    assert_eq!(page.entries[1].title, "Real preview title");
+
+    // Filesystem fallback keeps forked sessions with ancestor session_meta rows.
+    let fs_dir = tempfile::tempdir().unwrap();
+    let forked = [
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "fork-child",
+                "forked_from_id": "fork-parent",
+                "cwd": "/work/fork",
+                "source": "cli"
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": "fork-parent",
+                "cwd": "/work/parent",
+                "source": "cli"
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "event_msg",
+            "payload": {
+                "type": "user_message",
+                "message": "Forked rollout prompt"
+            }
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    write(
+        fs_dir.path(),
+        "sessions/2026/08/rollout-2026-08-19-fork-child.jsonl",
+        forked.as_bytes(),
+        30_000,
+    );
+    let fs_root = ReadRoot::open(fs_dir.path()).await.unwrap();
+    let fs_view = fs_root.bind_scope(&call_owner);
+    let fs_page = catalog::list(
+        &fs_view,
+        catalog::Format::Codex,
+        catalog::Query {
+            cwd: None,
+            text: String::new(),
+            include_archived: false,
+            limit: 10,
+            cursor: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs_page.entries.len(), 1);
+    assert_eq!(fs_page.entries[0].id, "fork-child");
+    assert_eq!(fs_page.entries[0].title, "Forked rollout prompt");
+    assert_eq!(fs_page.entries[0].cwd.as_deref(), Some("/work/fork"));
 }
 
 #[tokio::test]

@@ -40,8 +40,9 @@ struct Binding {
 }
 
 /// How a binding fires: `keymap.bind`'s options.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Options {
+    title: Option<Arc<str>>,
     when: When,
     repeat: bool,
     pass_through: bool,
@@ -67,6 +68,8 @@ enum Scope {
 pub(crate) struct Keymap {
     bindings: RefCell<Vec<Binding>>,
     next: Cell<u32>,
+    /// The view or component whose event handler runs.
+    event_view: Cell<Option<NodeId>>,
     /// The action keymap: the platform's defaults and the app's tables
     /// (made on first use).
     actions: RefCell<Option<ActionKeymap>>,
@@ -93,6 +96,20 @@ impl Keymap {
         self.bindings.borrow_mut().clear();
         self.handlers.borrow_mut().clear();
     }
+}
+
+/// Runs `f`, the handler of an event of node `view`: a `forFocus` binding it
+/// makes is of that view's window.
+pub(crate) fn in_event_of<T>(cx: Ctx, view: NodeId, f: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a Cell<Option<NodeId>>, Option<NodeId>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let at = &keymap(cx).event_view;
+    let _restore = Restore(at, at.replace(Some(view)));
+    f()
 }
 
 /// Runs `f` on the action keymap, made with the platform's defaults first.
@@ -140,7 +157,7 @@ fn make(cx: Ctx) -> Raw {
     made.map_or(qjs::JS_EXCEPTION, V::take)
 }
 
-/// The options: `when` (`undefined`, `"always"` or `"notEditing"`),
+/// The options: `title` (a non-empty string), `when` (`undefined`, `"always"` or `"notEditing"`),
 /// `repeat`, `passThrough`, `forFocus`, `overFocused` (a boolean or
 /// `"pointer"`) and `scope` (`"app"` or `"window"`).
 fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
@@ -150,6 +167,21 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
     if !js::is_object(options) {
         return Err(type_error(cx, "keymap.bind: options must be an object"));
     }
+    let title = js::get(cx, options, "title")?;
+    let title = if title.is_undefined() {
+        None
+    } else {
+        let invalid = || type_error(cx, "keymap.bind: title must be a non-empty string");
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsString(title.raw()) } {
+            return Err(invalid());
+        }
+        let text = js::to_string(cx, title.raw())?;
+        if text.trim().is_empty() {
+            return Err(invalid());
+        }
+        Some(Arc::from(text))
+    };
     let repeat = js::to_bool(cx, js::get(cx, options, "repeat")?.raw());
     let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
     let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());
@@ -192,6 +224,7 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
     let value = js::get(cx, options, "when")?;
     if value.is_undefined() {
         return Ok(Options {
+            title,
             when: When::Auto,
             repeat,
             pass_through,
@@ -211,6 +244,7 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
         }
     };
     Ok(Options {
+        title,
         when,
         repeat,
         pass_through,
@@ -275,21 +309,27 @@ native! {
             (vec![(text, V::dup(cx, args.get(1)))], args.get(2))
         };
         let options = parse_options(cx, options)?;
-        let current = crate::window::current_node(cx);
-        let window = match options.scope {
-            Some(Scope::App) => None,
+        let current = crate::window::keymap_window(cx);
+        let window = match (options.scope, current) {
+            (Some(Scope::App), _) => None,
+            (Some(Scope::Window), crate::window::KeymapWindow::Window(id)) => Some(id),
+            (Some(Scope::Window), crate::window::KeymapWindow::Surface) => None,
             // The app root is not a window: an explicit window scope there
             // is a mistake, not an app-wide binding.
-            Some(Scope::Window) => match current {
-                Some(id) => Some(id),
-                None => {
-                    return Err(type_error(
-                        cx,
-                        "keymap.bind: scope \"window\" needs a window: bind it in a component inside <Window>, or use scope \"app\"",
-                    ));
-                }
-            },
-            None => current,
+            (Some(Scope::Window), crate::window::KeymapWindow::None) => {
+                return Err(type_error(
+                    cx,
+                    "keymap.bind: scope \"window\" needs a window: bind it in a component inside <Window>, or use scope \"app\"",
+                ));
+            }
+            (None, crate::window::KeymapWindow::Window(id)) => Some(id),
+            (
+                None,
+                crate::window::KeymapWindow::Surface | crate::window::KeymapWindow::None,
+            ) if !options.for_focus => None,
+            // The focus of a window stays while another has the keyboard,
+            // whose keys are not that focus' own.
+            (None, _) => crate::window::focus_window(cx, keymap(cx).event_view.get()),
         };
         let (os, apple) = (os(cx), apple(cx));
         // Every binding is checked before any is made.
@@ -321,7 +361,7 @@ native! {
                 id: first_id + i as u32,
                 text,
                 keystroke,
-                options,
+                options: options.clone(),
                 window,
                 handler,
             },
@@ -502,10 +542,16 @@ fn send(cx: Ctx) -> R<()> {
         }
     });
     table.extend(views);
+    let titles = bindings
+        .iter()
+        .filter_map(|b| Some((b.id, b.options.title.clone()?)))
+        .collect();
     drop(bindings);
     let op = Op::SetProp {
         id: ROOT_ID,
-        prop: Prop::Keymap(Arc::new(nsh_core::keymap::Keymap::new(table))),
+        prop: Prop::Keymap(Arc::new(
+            nsh_core::keymap::Keymap::new(table).with_titles(titles),
+        )),
     };
     crate::dom::push_op(cx, op).map_err(|_| js::Throw)
 }
@@ -633,6 +679,8 @@ export interface ActionEvent {
 }
 
 export interface KeyBindingOptions {
+  /** Localized shortcut menu title for Command character bindings on iPad. */
+  title?: string;
   /** When the binding fires while a text input (or a web view) has the
    * keyboard focus. By default it does unless the input uses the keystroke
    * itself: keys that type, move the caret or delete, and select all, cut,
@@ -651,7 +699,9 @@ export interface KeyBindingOptions {
    * (`onPress`), and other bindings of those keys give way to it; a
    * `forFocus` binding takes them first. Bind it while your view has the
    * focus (`onFocus`) and remove it as the focus leaves (`onBlur`): a tile
-   * whose Space flips its switch and whose Return opens it. */
+   * whose Space flips its switch and whose Return opens it. On the desktops
+   * it fires only in that view's window, which keeps its focus while another
+   * window has the keyboard. */
   forFocus?: boolean;
   /** What the binding takes from the control with the keyboard focus
    * (default false: a focused component's own binding of the keystroke and
@@ -676,7 +726,8 @@ export interface KeyBindingOptions {
   overFocused?: boolean | "pointer";
   /** Where the binding fires. By default it fires in the window it is bound
    * in (a component inside `<Window>`), and in every window when it is bound
-   * in the app root. `"app"`: every window, even when bound inside one.
+   * in the app root (a `forFocus` binding: in the window of the view with
+   * the focus). `"app"`: every window, even when bound inside one.
    * `"window"`: only the window it is bound in; binding it in the app root
    * is an error. */
   scope?: "app" | "window";

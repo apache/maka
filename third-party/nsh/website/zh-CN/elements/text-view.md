@@ -323,7 +323,7 @@ fn reply(text: Signal<SharedString>, done: Signal<bool>) -> impl IntoElement {
 
 ## 链接
 
-链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
+链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在 Android、终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
 
 ```tsx tabs
 <TextView
@@ -502,12 +502,12 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 
 如果 `renderImage` 只显示图片，读屏软件会把它读作按钮，用图片的替代文本作为名称。激活按钮会触发 `onImagePress`。如果你在图片里加入控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
 
-`Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
+`Highlighted` 和 `MathView`（Rust 中是 `highlighted` 和 `math_view`）代表应用自己的组件（高亮器、公式渲染器，或应用 Rust crate 中的组件）。没有 `renderMath` 时，`TextView` 自己排版公式（`math` 和 `mathBlock` 部件）：支持 KaTeX 的 TeX 语法并使用 KaTeX 字体，字号与颜色跟随文本，在各平台上效果一致；无法解析的 TeX 以等宽字体显示其源码。
 
-复制选中的段落时，文字中的公式（`$…$`）给出它的源码 `$x^2$`。公式块（`$$…$$`）不在文字中，复制时仍不包含。`renderMath` 返回的视图把源码设为它的
-[`copyText`](./text.md#行内视图和图片)，复制时也会保留公式：
+复制选区时，排版的行内公式（`$…$`）输出为 `$x^2$`，排版的公式块（`$$…$$`）输出为 `"$$\nx^2\n$$"`。无法排版的 TeX 按原始源码复制，不加 `$` 分隔符。使用 `renderMath` 时，在返回的行内视图上设置
+[`copyText`](./text.md#行内视图和图片) 即可在复制时保留源码：
 `` renderMath={(math) => <MathView tex={math.tex} copyText={`$${math.tex}$`} />} ``（Rust 中为
-`.copy_text(format!("${}$", math.tex))`）。
+`.copy_text(format!("${}$", math.tex))`）。由 `renderMath` 渲染的公式块是独立视图，不包含在复制结果中。
 
 <a id="markdown-extensions"></a>
 

@@ -12,7 +12,7 @@ use std::{ops::Range, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::{point, px, size},
-    selection::{KeptRows, SelectionModel, SelectionTexts},
+    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts},
 };
 
 use super::Headless;
@@ -56,6 +56,7 @@ struct Text {
     id: NodeId,
     text: Arc<AttributedText>,
     frame: Bounds<Points>,
+    hit_frame: Bounds<Points>,
     advance: f32,
     line: f32,
     /// Its lines: where each starts (UTF-16 units) and its characters'
@@ -65,6 +66,8 @@ struct Text {
     marker: Option<String>,
     /// It continues the text before it (`continuesText`).
     continues: bool,
+    /// The line of the area's document it shows.
+    shows: Option<u32>,
 }
 
 impl Text {
@@ -107,11 +110,13 @@ impl Text {
             id,
             text,
             frame,
+            hit_frame: frame,
             advance,
             line: line.0,
             lines,
             marker: None,
             continues: false,
+            shows: None,
         }
     }
 
@@ -123,7 +128,7 @@ impl Text {
 }
 
 /// The texts of a selectable view at one moment, in document order.
-struct Texts(Vec<Text>);
+struct Texts(Vec<Text>, Option<SelectionDocument>);
 
 impl SelectionTexts for Texts {
     fn len(&self) -> usize {
@@ -140,6 +145,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.0[i].frame
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.0[i].hit_frame
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {
@@ -161,6 +170,14 @@ impl SelectionTexts for Texts {
 
     fn continues(&self, i: usize) -> bool {
         self.0[i].continues
+    }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.1.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.0[i].shows
     }
 
     fn range_bounds(&self, i: usize, range: Range<u32>) -> Option<Bounds<Points>> {
@@ -192,20 +209,24 @@ impl Headless {
             self.screen
                 .area_texts(area)
                 .into_iter()
-                .map(|(id, text, frame, marker)| Text {
+                .map(|(id, text, frame, hit_frame, marker)| Text {
+                    hit_frame,
                     marker,
                     continues: self.screen.continues_text(id),
+                    shows: self.screen.document_line(id),
                     ..Text::new(id, text, frame)
                 })
                 .collect(),
+            self.screen.selection_document(area),
         )
     }
 
     /// The mouse went down at `at` (root points) on `target`, `over_press`
     /// if a press target is under it: a selectable view around `target`
     /// puts the selection's anchor there (Shift held extends it), and a
-    /// press anywhere else clears the selection. The selectable view, if
-    /// any: the drag selects in it.
+    /// press anywhere else clears the selection, except on a control
+    /// ([`nsh_core::input::keeps_selection`]). The selectable view, if any:
+    /// the drag selects in it.
     pub(super) fn selection_down(
         &mut self,
         target: NodeId,
@@ -215,6 +236,9 @@ impl Headless {
         let area = (!self.screen.in_input(target))
             .then(|| self.screen.selection_area(target))
             .flatten();
+        if area.is_none() && self.screen.keeps_selection(target) {
+            return None;
+        }
         if self.selection.as_ref().map(|s| s.area) != area {
             self.clear_selection();
         }
@@ -344,6 +368,29 @@ impl Headless {
         selection.model.texts_changed(&texts);
         selection.model.select_all(&texts);
         self.report_area_selection(&texts);
+    }
+
+    /// Select All's key: every text of the selectable view last pressed.
+    /// False without one.
+    pub(super) fn select_all_active(&mut self) -> bool {
+        let Some(area) = self.selection.as_ref().map(|s| s.area) else {
+            return false;
+        };
+        self.select_all_in(area);
+        true
+    }
+
+    /// Copy's key: puts what is selected in a selectable view on the
+    /// clipboard. False without a selection.
+    pub(super) fn copy_selection(&mut self) -> bool {
+        let Some(selection) = self.selection.as_ref().filter(|s| !s.model.is_empty()) else {
+            return false;
+        };
+        let text = selection.model.text(&self.area_texts(selection.area));
+        if !text.is_empty() {
+            self.screen.set_clipboard(Some(text));
+        }
+        true
     }
 
     /// Clears the selection; its view hears it if it heard of one.

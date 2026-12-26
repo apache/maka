@@ -85,7 +85,7 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 - **Full reload instead:** first import of a new NSH module, a `capabilities` change, a host on an older build, or a patch that cannot apply.
 - **`--release`:** minified, no hot updates. Hardening stays off for anything loaded from a dev server. On `nsh run` and `nsh test`, an app with Rust crates also builds its development hosts (and `nsh test`'s headless runner and `cargo test`) in release mode (`--release`).
 - **The host is the app:** on iOS and Android `nsh run` installs the development host under `nsh.json` `id`, with its `name` and `icon`, so its keychain items and data are the app's own. Without an `id` it is the shared `com.longbridge.nsh.host` (NshDev); `nsh test` always uses that one.
-- **Devices:** the server prints LAN URLs. A device needs the port reachable. Android uses `adb reverse`, which `nsh run` sets up.
+- **Devices:** the server prints LAN URLs. A device needs the port reachable. Android uses `adb reverse`, which `nsh run` sets up; host-process runtimes such as `apksim` share `127.0.0.1` directly and skip it.
 - **A physical iPhone or iPad:** `nsh run --target ios --device <name or UDID>` and `nsh test --target ios --device <name or UDID>` take a device `xcrun devicectl list devices` lists as paired, when no simulator has that name. They build the development host for `iphoneos`, sign it with `--sign "Apple Development: …" --profile Dev.mobileprovision` (as `nsh package --target ios` takes them), install it with `devicectl` and launch it. The profile must be a development profile that lists the device and covers the host's bundle id (`nsh.json` `id` for `nsh run`, `com.longbridge.nsh.host` for `nsh test`; a wildcard profile covers both, and a profile for one explicit id signs the host as that id). The device must be paired and trusted, unlocked, with Developer Mode on, and on the same network as the Mac: it reaches the dev server at the Mac's LAN address, and iOS asks once whether the host may use the local network (allow it). The host stays installed afterwards, as the simulator's does. `setColorScheme` needs a simulator.
 - **Keychain on macOS:** the host is signed ad hoc, a signature every build changes, so macOS asks for the keychain password before a rebuilt app reads its items. `nsh run --sign "Apple Development: …"` signs it with the identity `nsh package --sign` takes, a signature that stays the same across builds.
 
@@ -98,7 +98,7 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 
 - An unhandled rejection is logged as an error with a mapped stack. A handler attached in the same turn counts as handling it.
 - **Error overlay** in development: a build failure with a code frame, an error evaluating the bundle, an uncaught exception in a handler, timer or effect. Tap to dismiss.
-- `nsh symbolicate <map> [input]` maps `bundle.js:LINE:COL` from a reported error back to sources.
+- `nsh symbolicate <map> [input]` maps `bundle.js:LINE:COL` from a reported error back to sources. For a packaged app the map is `<Name>-<target>.map`, which `nsh package` writes next to the package; keep it with each release.
 
 ## Trace and performance
 

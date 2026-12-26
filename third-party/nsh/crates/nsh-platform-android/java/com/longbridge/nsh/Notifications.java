@@ -10,6 +10,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.net.Uri;
 import android.os.Build;
@@ -18,18 +22,23 @@ import android.service.notification.StatusBarNotification;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 
 /**
  * {@code Notifications} of {@code nsh}: the system's notifications. They show in one channel; a press opens the app's
  * launcher activity with the notification's id in an extra, which {@link #handleIntent} reports, so
  * {@link NshView#handleNotificationIntent} must get the activity's intents (the packaged and development activities do).
+ * A button opens it the same way, with the button's id in another extra.
  *
  * <p>Android has no badge count to set: launchers mark an app that has notifications showing. The app's count goes with
  * the notifications shown after it ({@code Notification.Builder.setNumber}), which launchers that show numbers read.
@@ -40,7 +49,11 @@ import java.util.WeakHashMap;
 final class Notifications {
     private static final String TAG = "nsh";
     private static final String CHANNEL = "com.longbridge.nsh.notifications";
+    /** What the channels of the app's own sounds start with, the sound's name after it. */
+    private static final String SOUND_CHANNEL = CHANNEL + ".sound.";
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
+    /** With {@link #EXTRA}, the id of the button pressed. */
+    private static final String ACTION_EXTRA = "com.longbridge.nsh.NOTIFICATION_ACTION";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
     /** The id of every notification, the app's id being its tag. */
@@ -50,12 +63,17 @@ final class Notifications {
 
     /** The mounter that listens to presses, once the app does. UI thread. */
     private static Mounter listener;
-    /** Presses before the app listens. UI thread. */
-    private static final List<String> presses = new ArrayList<>();
+    /** Presses before the app listens: the notification's id and the button's, null for none. UI thread. */
+    private static final List<String[]> presses = new ArrayList<>();
     /** The count {@code setBadge} set. UI thread. */
     private static int badge;
     /** The permission requests waiting for the prompt showing: their mounters and ids. UI thread. */
     private static final List<Object[]> waiting = new ArrayList<>();
+    /**
+     * The request that shows each notification waiting for its icon, by its id: one shown again or closed since is not
+     * shown once its icon arrives. UI thread.
+     */
+    private static final Map<String, Object> iconWaits = new HashMap<>();
     /** The intents {@link #foreign} looked at, by identity, for as long as their activities keep them. UI thread. */
     private static final Set<Intent> foreignHandled = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -85,19 +103,38 @@ final class Notifications {
                 String body = (String) objects[b.getInt()];
                 boolean silent = b.getInt() != 0;
                 String sound = (String) objects[b.getInt()];
-                boolean shown = show(context, id, title, body, silent, sound);
-                mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
+                String[][] actions = new String[b.getInt()][];
+                for (int i = 0; i < actions.length; i++) {
+                    actions[i] = new String[] {(String) objects[b.getInt()], (String) objects[b.getInt()]};
+                }
+                String icon = (String) objects[b.getInt()];
+                boolean pixels = b.getInt() != 0;
+                if (icon.isEmpty()) {
+                    iconWaits.remove(id);
+                    answerShown(mounter, request, show(context, id, title, body, silent, sound, actions, null));
+                    return;
+                }
+                Object wait = new Object();
+                iconWaits.put(id, wait);
+                loadIcon(mounter, icon, pixels, bitmap -> {
+                    // Shown again or closed since: it counts as shown and replaced.
+                    boolean shown = !iconWaits.remove(id, wait)
+                            || show(context, id, title, body, silent, sound, actions, bitmap);
+                    answerShown(mounter, request, shown);
+                });
                 return;
             }
             case 2: {
-                manager(context).cancel((String) objects[b.getInt()], NOTIFICATION_ID);
+                String id = (String) objects[b.getInt()];
+                iconWaits.remove(id);
+                manager(context).cancel(id, NOTIFICATION_ID);
                 return;
             }
             case 3: {
                 listener = mounter;
-                List<String> waiting = new ArrayList<>(presses);
+                List<String[]> waiting = new ArrayList<>(presses);
                 presses.clear();
-                for (String id : waiting) pressed(id);
+                for (String[] press : waiting) pressed(press[0], press[1]);
                 return;
             }
             case 4: {
@@ -105,11 +142,13 @@ final class Notifications {
                 return;
             }
             case 5: {
+                iconWaits.clear();
                 // NSH's own, those an earlier run left included; an embedding app's notifications stay.
                 NotificationManager manager = manager(context);
                 for (StatusBarNotification n : manager.getActiveNotifications()) {
-                    if (n.getId() == NOTIFICATION_ID && n.getTag() != null
-                            && CHANNEL.equals(n.getNotification().getChannelId())) {
+                    String channel = n.getNotification().getChannelId();
+                    if (n.getId() == NOTIFICATION_ID && n.getTag() != null && channel != null
+                            && (channel.equals(CHANNEL) || channel.startsWith(SOUND_CHANNEL))) {
                         manager.cancel(n.getTag(), NOTIFICATION_ID);
                     }
                 }
@@ -129,16 +168,22 @@ final class Notifications {
      * other code showed (an intent {@link ForeignIntents#isPress} takes for one) to the handler Rust code set
      * ({@code notifications.rs}). UI thread.
      */
-    static void handleIntent(Intent intent) {
+    static void handleIntent(Context context, Intent intent) {
         if (intent == null) return;
         String id = intent.getStringExtra(EXTRA);
         if (id == null) {
             foreign(intent);
             return;
         }
+        // Recents opens a finished app again with the intent its task started with, which was reported then.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         // Once: an activity recreated with the same intent has not been pressed again.
         intent.removeExtra(EXTRA);
-        pressed(id);
+        String action = intent.getStringExtra(ACTION_EXTRA);
+        intent.removeExtra(ACTION_EXTRA);
+        // The system removes a notification that was pressed itself (`setAutoCancel`), not one whose button was.
+        if (action != null) manager(context).cancel(id, NOTIFICATION_ID);
+        pressed(id, action);
     }
 
     /**
@@ -203,17 +248,57 @@ final class Notifications {
     /** The extras ({@code extras}, JSON), action and data URI ({@code ""} for none) of a press. UI thread. */
     private static native void nativeForeignPressed(String extras, String action, String data);
 
-    private static void pressed(String id) {
+    /** Reports a press of the notification {@code id}, or of its button {@code action}. */
+    private static void pressed(String id, String action) {
         if (listener == null) {
-            presses.add(id);
+            presses.add(new String[] {id, action});
             return;
         }
-        listener.eventMap(1, Native.NOTIFICATION, new String[] {"pressed"}, new Object[] {id});
+        String[] keys = action == null ? new String[] {"pressed"} : new String[] {"pressed", "action"};
+        Object[] values = action == null ? new Object[] {id} : new Object[] {id, action};
+        listener.eventMap(1, Native.NOTIFICATION, keys, values);
     }
 
     private static void answerPermission(Mounter mounter, int request) {
         mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "permission"},
                 new Object[] {(double) request, permission(mounter.context)});
+    }
+
+    private static void answerShown(Mounter mounter, int request, boolean shown) {
+        mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
+    }
+
+    /**
+     * Loads the image {@code uri} at the size of a large icon for {@code done}, which gets null when it does not load
+     * and may run before this returns. UI thread.
+     */
+    private static void loadIcon(Mounter mounter, String uri, boolean pixels, Consumer<Bitmap> done) {
+        int side = mounter.context.getResources().getDimensionPixelSize(android.R.dimen.notification_large_icon_width);
+        Images.Image cached = mounter.images.request(uri, side, 0, 0, 0, pixels, (image, error) -> {
+            if (image == null) Log.w(TAG, "a notification shows without its icon " + uri + ": " + error);
+            done.accept(image == null ? null : bitmap(image, side));
+        });
+        if (cached != null) done.accept(bitmap(cached, side));
+    }
+
+    /**
+     * {@code image} as a bitmap at most {@code side} pixels long, an animation's first frame: the system takes a copy
+     * of its pixels through a transaction of limited size.
+     */
+    private static Bitmap bitmap(Images.Image image, int side) {
+        boolean still = image.content instanceof Bitmap;
+        Bitmap bitmap = still ? (Bitmap) image.content : null;
+        Drawable drawable = still ? null : (Drawable) image.content;
+        int width = still ? bitmap.getWidth() : drawable.getIntrinsicWidth();
+        int height = still ? bitmap.getHeight() : drawable.getIntrinsicHeight();
+        float scale = Math.min(1, side / (float) Math.max(1, Math.max(width, height)));
+        if (still && scale == 1) return bitmap;
+        int w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+        if (still) return Bitmap.createScaledBitmap(bitmap, w, h, true);
+        Bitmap frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        drawable.setBounds(0, 0, w, h);
+        drawable.draw(new Canvas(frame));
+        return frame;
     }
 
     private static NotificationManager manager(Context context) {
@@ -235,7 +320,8 @@ final class Notifications {
     }
 
     @SuppressWarnings("deprecation")
-    private static boolean show(Context context, String id, String title, String body, boolean silent, String sound) {
+    private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
+            String[][] actions, Bitmap largeIcon) {
         if (!permission(context).equals("granted")) return false;
         NotificationManager manager = manager(context);
         // The app's sound, a raw resource `nsh package` added; none found plays the default.
@@ -251,7 +337,7 @@ final class Notifications {
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= 26) {
             // A channel's sound is fixed once made, so each sound has its own channel.
-            String channelId = soundUri == null ? CHANNEL : CHANNEL + ".sound." + sound;
+            String channelId = soundUri == null ? CHANNEL : SOUND_CHANNEL + sound;
             if (manager.getNotificationChannel(channelId) == null) {
                 String name = soundUri == null ? "Notifications" : "Notifications (" + sound + ")";
                 NotificationChannel channel = new NotificationChannel(channelId, name, NotificationManager.IMPORTANCE_HIGH);
@@ -285,14 +371,21 @@ final class Notifications {
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
-        if (!body.isEmpty()) builder.setContentText(body);
+        if (!body.isEmpty()) {
+            // Without the style the text is cut after a line or two, also when the user expands the notification.
+            builder.setContentText(body).setStyle(new Notification.BigTextStyle().bigText(body));
+        }
+        if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
-        Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
-        if (launch != null) {
-            launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            launch.putExtra(EXTRA, id);
-            builder.setContentIntent(PendingIntent.getActivity(context, id.hashCode(), launch,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
+        PendingIntent press = pressIntent(context, id, null, id.hashCode());
+        if (press != null) builder.setContentIntent(press);
+        for (String[] action : actions) {
+            // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often
+            // alike (`msg-1`, `msg-1A`), and a digest keeps their codes apart where `String.hashCode` would not.
+            byte[] key = (id + '\0' + action[0]).getBytes(StandardCharsets.UTF_8);
+            PendingIntent button = pressIntent(context, id, action[0], UUID.nameUUIDFromBytes(key).hashCode());
+            if (button == null) break;
+            builder.addAction(new Notification.Action.Builder((Icon) null, action[1], button).build());
         }
         try {
             manager.notify(id, NOTIFICATION_ID, builder.build());
@@ -301,6 +394,20 @@ final class Notifications {
             Log.w(TAG, "cannot show a notification", e);
             return false;
         }
+    }
+
+    /**
+     * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
+     * with both in its extras, null for an app without one.
+     */
+    private static PendingIntent pressIntent(Context context, String id, String action, int code) {
+        Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
+        if (launch == null) return null;
+        launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        launch.putExtra(EXTRA, id);
+        if (action != null) launch.putExtra(ACTION_EXTRA, action);
+        return PendingIntent.getActivity(context, code, launch,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     /**

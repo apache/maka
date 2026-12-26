@@ -11,6 +11,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::ThreadId,
 };
 
 use nsh_core::{
@@ -95,8 +96,9 @@ pub type EventListener = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
 /// the screen: what a view registers with [`EditorSession::attach_geometry`].
 /// Coordinates are the view's own.
 pub trait ViewGeometry: Send + Sync {
-    /// The caret's box at `pos`.
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>>;
+    /// The caret's box at `pos`; at a soft line break, `side < 0` gives the
+    /// end of the line before and `side >= 0` the start of the line after.
+    fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>>;
     /// The document position at `point`.
     fn pos_at_coords(&self, point: Point<Points>) -> Option<usize>;
     /// The box around the selection (a node selection's: its node's).
@@ -287,6 +289,9 @@ pub(crate) type ViewHook = Arc<dyn Fn(ViewRequest) + Send + Sync>;
 
 struct Inner {
     state: EditorState,
+    /// The threads applying a transaction now: their plugins' hooks run
+    /// outside the lock ([`Applying`]).
+    applying: Vec<ThreadId>,
     node_views: NodeViews,
     dispatch: Option<DispatchTransaction>,
     subscribers: Vec<(SubscriptionId, Subscriber)>,
@@ -301,6 +306,17 @@ struct Shared {
     composing: AtomicBool,
     focused: AtomicBool,
     editable: AtomicBool,
+}
+
+/// This thread is applying a transaction to the session while it lives:
+/// what its plugins' hooks may read but not change.
+struct Applying<'a>(&'a EditorSession);
+
+impl Drop for Applying<'_> {
+    fn drop(&mut self) {
+        let thread = std::thread::current().id();
+        self.0.lock().applying.retain(|t| *t != thread);
+    }
 }
 
 /// The one live editor a `RichEditor` view and the app's code share:
@@ -330,6 +346,7 @@ impl EditorSession {
         Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 state,
+                applying: Vec::new(),
                 node_views,
                 dispatch: None,
                 subscribers: Vec::new(),
@@ -373,31 +390,89 @@ impl EditorSession {
     /// applying it to the current state (plugins' filters and appended
     /// transactions included) and notifying the subscribers. A transaction
     /// the state refuses changes nothing.
+    ///
+    /// The plugins' `filter_transaction` and `append_transaction` may read
+    /// the session, which has the state from before `tr` until all of them
+    /// answered. They do not change it: a dispatch from inside one is
+    /// refused ([`StateError::DispatchInHook`]).
+    ///
+    /// Another thread's change does not wait for the hooks. When one lands
+    /// meanwhile, `tr` applies again to the new state, asking them again;
+    /// if that change edited the document, `tr` no longer fits it and fails
+    /// with [`StateError::MismatchedTransaction`], although it started
+    /// first. The caller then makes the transaction again from
+    /// [`EditorSession::state`].
     pub fn dispatch(&self, tr: Transaction) -> Result<(), StateError> {
+        self.try_dispatch(tr).map(|_| ())
+    }
+
+    /// [`EditorSession::dispatch`], and whether a plugin's filter let `tr`
+    /// through. The app's `dispatch_transaction` may commit it later, so
+    /// one it takes counts as let through.
+    fn try_dispatch(&self, tr: Transaction) -> Result<bool, StateError> {
         let custom = self.lock().dispatch.clone();
         if let Some(custom) = custom {
             custom(self, tr);
-            return Ok(());
+            return Ok(true);
         }
-        let (old, state, applied) = {
-            let mut inner = self.lock();
-            let old = inner.state.clone();
+        let mut tr = tr;
+        let (old, state, applied) = loop {
+            let (old, applying) = self.start_applying()?;
+            // Outside the lock: the plugins' hooks read the session.
             let (state, applied) = old.apply_transaction(tr)?;
+            drop(applying);
             if applied.is_empty() {
                 // A filter dropped it.
-                return Ok(());
+                return Ok(false);
             }
-            inner.state = state.clone();
-            (old, state, applied)
+            let mut inner = self.lock();
+            if inner.state.ptr_eq(&old) {
+                inner.state = state.clone();
+                break (old, state, applied);
+            }
+            // Another thread changed the state meanwhile: `tr` (the first
+            // of those applied) goes to the new one, or is refused by it.
+            drop(inner);
+            let Some(root) = applied.into_iter().next() else {
+                return Ok(false);
+            };
+            tr = root;
         };
         self.after_change(&old, &state, &applied);
+        Ok(true)
+    }
+
+    /// The state to apply a transaction to, and the mark that this thread
+    /// is at it. Fails inside a hook of a transaction it is applying.
+    fn start_applying(&self) -> Result<(EditorState, Applying<'_>), StateError> {
+        let thread = std::thread::current().id();
+        let mut inner = self.lock();
+        if inner.applying.contains(&thread) {
+            return Err(StateError::DispatchInHook);
+        }
+        inner.applying.push(thread);
+        Ok((inner.state.clone(), Applying(self)))
+    }
+
+    /// Fails inside a plugin's hook of a transaction this thread is
+    /// applying, where the session does not change.
+    pub(crate) fn check_not_applying(&self) -> Result<(), StateError> {
+        if self.lock().applying.contains(&std::thread::current().id()) {
+            return Err(StateError::DispatchInHook);
+        }
         Ok(())
     }
 
     /// Makes `state` the state, as `applied` (the transactions that made
     /// it from the current one, from the app's own commit) did: notifies
-    /// the subscribers and posts the events.
+    /// the subscribers and posts the events. Inside a plugin's hook of a
+    /// transaction [`EditorSession::dispatch`] is applying it does nothing
+    /// (the state is the transaction's to make) and logs so.
     pub fn commit(&self, state: EditorState, applied: &[Transaction]) {
+        if let Err(e) = self.check_not_applying() {
+            log::warn!("RichEditor: a new state was refused: {e}");
+            return;
+        }
         let old = std::mem::replace(&mut self.lock().state, state.clone());
         self.after_change(&old, &state, applied);
     }
@@ -426,15 +501,18 @@ impl EditorSession {
     }
 
     /// Runs `command` on the current state, dispatching what it does:
-    /// whether it applied.
+    /// whether it applied. It did not when the state refuses its
+    /// transaction (a plugin's filter, such as the character limit). With a
+    /// `dispatch_transaction` set, the answer is the command's own.
     pub fn run(&self, command: &BoxCommand) -> bool {
         let state = self.state();
         let mut trs = Vec::new();
-        let applied = command(&state, Some(&mut |tr| trs.push(tr)));
+        let mut applied = command(&state, Some(&mut |tr| trs.push(tr)));
         for tr in trs {
-            if let Err(e) = self.dispatch(tr) {
+            applied &= self.try_dispatch(tr).unwrap_or_else(|e| {
                 log::warn!("RichEditor: a command's transaction was refused: {e}");
-            }
+                false
+            });
         }
         applied
     }
@@ -448,7 +526,8 @@ impl EditorSession {
     /// `Paste`). Whether it pasted: HTML that parses to nothing, or HTML
     /// into code, pastes nothing. A plugin's `handle_paste` taking it
     /// counts as pasted; a transaction the state refuses is logged, and
-    /// does not change the answer.
+    /// does not change the answer, except inside a plugin's transaction
+    /// hook, where nothing can be pasted (see [`EditorSession::dispatch`]).
     ///
     /// The app's JS paste hooks are not asked: they answer a JS turn later,
     /// and this is what one calls to go on with a paste it handled
@@ -481,12 +560,14 @@ impl EditorSession {
         if !handled {
             trs.push(paste_transaction(&state, slice));
         }
+        let mut pasted = true;
         for tr in trs {
             if let Err(e) = self.dispatch(tr) {
                 log::warn!("RichEditor: a paste's transaction was refused: {e}");
+                pasted &= e != StateError::DispatchInHook;
             }
         }
-        true
+        pasted
     }
 
     /// Whether `command` applies to the current state (it dispatches
@@ -597,9 +678,11 @@ impl EditorSession {
     }
 
     /// The caret's box at `pos` in the view showing the session, if one
-    /// is (Tiptap's `coordsAtPos`).
-    pub fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        self.geometry()?.coords_at_pos(pos)
+    /// is (ProseMirror's `coordsAtPos(pos, side)`): at a soft line break,
+    /// `side < 0` gives the end of the line before and `side >= 0` the
+    /// start of the line after.
+    pub fn coords_at_pos(&self, pos: usize, side: i32) -> Option<Bounds<Points>> {
+        self.geometry()?.coords_at_pos(pos, side)
     }
 
     /// The document position at `point` in the view showing the session
@@ -631,7 +714,7 @@ impl EditorSession {
         let geometry = self.geometry()?;
         self.refresh_geometry();
         let shift = geometry.page_shift()?;
-        let b = geometry.coords_at_pos(pos)?;
+        let b = geometry.coords_at_pos(pos, 1)?;
         Some(Bounds::new(
             Point::new(b.origin.x - shift.x, b.origin.y - shift.y),
             b.size,
@@ -878,9 +961,13 @@ mod tests {
 
     use super::*;
     use crate::rich_editor::{
-        commands::command,
-        extensions::starter,
-        state::{EditorStateConfig, TextSelection},
+        commands::{command, tiptap},
+        extensions::{
+            character_count::{CharacterCountOptions, character_count},
+            starter,
+        },
+        model::Fragment,
+        state::{EditorStateConfig, PluginSpec, TextSelection},
     };
 
     fn session() -> EditorSession {
@@ -910,6 +997,149 @@ mod tests {
         tr.insert_text("!", None, None);
         s.dispatch(tr).unwrap();
         assert_eq!(heard.load(Ordering::Relaxed), 1);
+    }
+
+    type Hook = Box<dyn Fn(&EditorSession) + Send + Sync>;
+
+    /// A plugin whose transaction hooks call `hook` with the session.
+    struct Hooked {
+        session: OnceLock<EditorSession>,
+        hook: Hook,
+        append: bool,
+    }
+
+    impl Hooked {
+        fn call(&self) {
+            if let Some(session) = self.session.get() {
+                (self.hook)(session);
+            }
+        }
+    }
+
+    impl PluginSpec for Hooked {
+        fn filter_transaction(&self, _tr: &Transaction, _state: &EditorState) -> bool {
+            if !self.append {
+                self.call();
+            }
+            true
+        }
+
+        fn append_transaction(
+            &self,
+            _trs: &[Transaction],
+            _old: &EditorState,
+            _new: &EditorState,
+        ) -> Option<Transaction> {
+            if self.append {
+                self.call();
+            }
+            None
+        }
+    }
+
+    fn hooked(append: bool, hook: Hook) -> EditorSession {
+        let schema = starter::schema();
+        let plugin = Arc::new(Hooked {
+            session: OnceLock::new(),
+            hook,
+            append,
+        });
+        let mut plugins = starter::plugins(&schema);
+        plugins.push(plugin.clone());
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).plugins(plugins)).unwrap();
+        let session = EditorSession::new(state, NodeViews::new());
+        plugin.session.set(session.clone()).unwrap();
+        session
+    }
+
+    fn insert(session: &EditorSession, text: &str) -> Result<(), StateError> {
+        let mut tr = session.state().tr();
+        tr.insert_text(text, None, None);
+        session.dispatch(tr)
+    }
+
+    #[test]
+    fn a_transaction_hook_reads_the_state_from_before() {
+        for append in [false, true] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let s = seen.clone();
+            let session = hooked(
+                append,
+                Box::new(move |session| {
+                    let state = session.state();
+                    let text = state.doc().text_content();
+                    s.lock().unwrap().push((state.revision(), text));
+                }),
+            );
+            insert(&session, "a").unwrap();
+            insert(&session, "b").unwrap();
+            assert_eq!(session.state().doc().text_content(), "ab");
+            assert_eq!(*seen.lock().unwrap(), [(0, "".into()), (1, "a".into())]);
+        }
+    }
+
+    #[test]
+    fn a_transaction_hook_does_not_change_the_session() {
+        for append in [false, true] {
+            let answers = Arc::new(Mutex::new(Vec::new()));
+            let a = answers.clone();
+            let other = session().state();
+            let session = hooked(
+                append,
+                Box::new(move |session| {
+                    a.lock().unwrap().push(insert(session, "no"));
+                    assert!(!session.paste_text("no"));
+                    assert!(!session.paste_html("<p>no</p>"));
+                    session.update_state(other.clone());
+                }),
+            );
+            insert(&session, "a").unwrap();
+            assert_eq!(*answers.lock().unwrap(), [Err(StateError::DispatchInHook)]);
+            assert_eq!(session.state().doc().text_content(), "a");
+            assert_eq!(session.state().revision(), 1);
+        }
+    }
+
+    #[test]
+    fn a_change_from_another_thread_during_a_hook_is_kept() {
+        // What the other thread does meanwhile: a transaction that leaves
+        // the document as it is, so `a` still goes in, or an edit.
+        for edit in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let session = hooked(
+                false,
+                Box::new(move |session| {
+                    if c.fetch_add(1, Ordering::Relaxed) != 0 {
+                        return;
+                    }
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        let mut tr = session.state().tr();
+                        if edit {
+                            tr.insert_text("other", None, None);
+                        } else {
+                            tr.set_meta("other", Value::Bool(true));
+                        }
+                        session.dispatch(tr).unwrap();
+                    })
+                    .join()
+                    .unwrap();
+                }),
+            );
+            let result = insert(&session, "a");
+            // The hook: for `a`, for the other thread's, for `a` again.
+            assert_eq!(calls.load(Ordering::Relaxed), 3);
+            let text = session.state().doc().text_content();
+            if edit {
+                assert_eq!(result, Err(StateError::MismatchedTransaction));
+                assert_eq!((text.as_str(), session.state().revision()), ("other", 1));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!((text.as_str(), session.state().revision()), ("a", 2));
+            }
+        }
     }
 
     #[test]
@@ -945,6 +1175,43 @@ mod tests {
         assert!(s.is_active(Some("bold"), None));
         assert!(s.is_active(Some("paragraph"), None));
         assert!(!s.run(&command(|_, _| false)));
+    }
+
+    #[test]
+    fn a_command_the_state_refuses_did_not_apply() {
+        let schema = starter::schema();
+        let mut plugins = starter::plugins(&schema);
+        plugins.push(character_count(CharacterCountOptions {
+            limit: Some(5),
+            ..Default::default()
+        }));
+        let state =
+            EditorState::create(EditorStateConfig::new(schema.clone()).plugins(plugins)).unwrap();
+        let s = EditorSession::new(state, NodeViews::new());
+        let insert = |text: &str| {
+            tiptap::insert_content(
+                Fragment::from(vec![schema.text(text, vec![])]),
+                Default::default(),
+            )
+        };
+        assert!(s.run(&insert("four")));
+        assert!(!s.run(&insert("{ticket_no}")));
+        assert_eq!(s.state().doc().text_content(), "four");
+        assert!(s.run(&insert("5")));
+        assert_eq!(s.state().doc().text_content(), "four5");
+        // Another state's transaction fails to apply.
+        let stale = s.state();
+        let mut tr = s.state().tr();
+        tr.delete(1, 2).unwrap();
+        s.dispatch(tr).unwrap();
+        assert!(!s.run(&command(move |_, dispatch| {
+            if let Some(dispatch) = dispatch {
+                let mut tr = stale.tr();
+                tr.delete(1, 2).unwrap();
+                dispatch(tr);
+            }
+            true
+        })));
     }
 
     #[test]
@@ -1027,6 +1294,6 @@ mod tests {
         assert!(s.is_editable());
         s.set_editable(false);
         assert!(!s.is_editable());
-        assert!(s.coords_at_pos(0).is_none());
+        assert!(s.coords_at_pos(0, 1).is_none());
     }
 }

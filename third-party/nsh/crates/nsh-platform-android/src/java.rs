@@ -69,7 +69,10 @@ pub(crate) struct Java {
     pub(crate) updater_staging_dir: JStaticMethodID,
     #[cfg(feature = "updater")]
     pub(crate) updater_install_apk: JStaticMethodID,
-    /// `com.longbridge.nsh.NshView` instance methods.
+    /// `com.longbridge.nsh.NshView`: its class and the constructor of a Rust
+    /// `AppView`'s, then its instance methods.
+    pub(crate) view: GlobalRef,
+    pub(crate) view_new: JMethodID,
     pub(crate) view_submit: JMethodID,
     pub(crate) view_report_error: JMethodID,
     pub(crate) view_read_asset: JMethodID,
@@ -257,8 +260,14 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "installApk",
             "(Ljava/lang/String;J)V",
         )?,
+        view: view.clone(),
+        view_new: env.get_method_id(view_class, "<init>", "(Landroid/content/Context;J)V")?,
         view_submit: env.get_method_id(view_class, "submit", "([B[Ljava/lang/Object;J)V")?,
-        view_report_error: env.get_method_id(view_class, "reportError", "(Ljava/lang/String;)V")?,
+        view_report_error: env.get_method_id(
+            view_class,
+            "reportError",
+            "(ILjava/lang/String;Ljava/lang/String;)V",
+        )?,
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
         view_request_frame: env.get_method_id(view_class, "requestJsFrame", "()V")?,
         view_run_main_thread_tasks: env.get_method_id(view_class, "runMainThreadTasks", "()V")?,

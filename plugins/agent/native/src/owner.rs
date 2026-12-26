@@ -21,6 +21,14 @@ use crate::{
     Configuration, IMPLEMENTATION, NativeContext, configuration_schema, contract::*, workspace,
 };
 use futures_util::future::BoxFuture;
+
+#[inline(never)]
+pub(crate) fn box_future<'a, T, F>(make: impl FnOnce() -> F) -> BoxFuture<'a, T>
+where
+    F: std::future::Future<Output = T> + std::marker::Send + 'a,
+{
+    Box::pin(make())
+}
 use maka_agent_engine::{Engine, RunError};
 
 pub(crate) mod access;
@@ -209,6 +217,8 @@ struct Runs {
     failed_frontiers: BTreeMap<String, (maka_agent_facts::durable::RunId, u64)>,
     /// Original execution custody retained after its worker has ended.
     retained_cleanup: BTreeMap<String, Vec<Arc<driver_cleanup::RetainedScope>>>,
+    /// Original cleanup publications whose commit outcome is still unresolved.
+    pending_cleanup: BTreeMap<String, cleanup_driver::PendingCleanup>,
 }
 impl Runs {
     fn busy(&self, session: &str) -> bool {
@@ -216,6 +226,7 @@ impl Runs {
             || self.preparing.contains_key(session)
             || self.finishing.contains_key(session)
             || self.retained_cleanup.contains_key(session)
+            || self.pending_cleanup.contains_key(session)
     }
 }
 struct AgentCaller {
@@ -383,6 +394,8 @@ pub(crate) struct Owner {
     recoverable_close: std::sync::atomic::AtomicBool,
     stop: CancellationToken,
     pub(crate) retiring: CancellationToken,
+    acp_probe: crate::executor::external::AcpProbeSlot,
+    acp_probe_next: std::sync::atomic::AtomicU64,
 }
 impl Owner {
     pub(super) fn execution_contains_session(&self, session: &str) -> bool {
@@ -912,6 +925,8 @@ impl Owner {
             recoverable_close: std::sync::atomic::AtomicBool::new(false),
             stop,
             retiring: CancellationToken::new(),
+            acp_probe: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
+            acp_probe_next: std::sync::atomic::AtomicU64::new(0),
         });
         if let Err(error) = owner.durable.ensure_diagnostics(owner.run_owner()).await {
             return Err(initialization::InitializationError::instance(
@@ -1435,6 +1450,13 @@ impl Owner {
                     )
                     .await?
                     else {
+                        return Ok(creation::PreparedCreation::Rejected(
+                            Rejection::WorkspaceUnavailable,
+                        ));
+                    };
+                    (workspace, None, None)
+                } else if parent_session_id.is_some() {
+                    let Some((workspace, _)) = self.child_directory_workspace(&path).await? else {
                         return Ok(creation::PreparedCreation::Rejected(
                             Rejection::WorkspaceUnavailable,
                         ));
@@ -2029,6 +2051,7 @@ impl Owner {
                     "Agent configuration store cleanup failed");
             }
             owner.try_confirm_retained_scopes().await;
+            let _ = owner.reconcile_pending_cleanup().await;
             let component_result = projects
                 .and(mcp)
                 .and(scheduler)
@@ -2041,6 +2064,7 @@ impl Owner {
             let runs = owner.runs.lock().await;
             let preparing_pending = !runs.preparing.is_empty();
             let retained_pending = !runs.retained_cleanup.is_empty();
+            let cleanup_pending = !runs.pending_cleanup.is_empty();
             let observer_exited = runs
                 .retained_cleanup
                 .values()
@@ -2049,14 +2073,14 @@ impl Owner {
             drop(runs);
             if component_result.is_ok()
                 && !preparing_pending
-                && retained_pending
+                && (retained_pending || cleanup_pending)
                 && !observer_exited
             {
                 owner
                     .recoverable_close
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            if retained_pending || preparing_pending {
+            if retained_pending || preparing_pending || cleanup_pending {
                 return Err("agent_cleanup_unconfirmed".into());
             }
             component_result
@@ -2074,9 +2098,13 @@ impl Owner {
             let mut changes = owner.physical_changes();
             loop {
                 changes.borrow_and_update();
-                {
+                let _ = owner.reconcile_pending_cleanup().await;
+                let pending_cleanup = {
                     let runs = owner.runs.lock().await;
-                    if runs.retained_cleanup.is_empty() && runs.preparing.is_empty() {
+                    if runs.retained_cleanup.is_empty()
+                        && runs.preparing.is_empty()
+                        && runs.pending_cleanup.is_empty()
+                    {
                         return Ok(());
                     }
                     if !runs.preparing.is_empty()
@@ -2088,8 +2116,16 @@ impl Owner {
                     {
                         return Err("agent_cleanup_unconfirmed".into());
                     }
-                }
-                if changes.changed().await.is_err() {
+                    !runs.pending_cleanup.is_empty()
+                };
+                if pending_cleanup {
+                    tokio::select! {
+                        changed = changes.changed() => if changed.is_err() {
+                            return Err("agent_cleanup_unconfirmed".into());
+                        },
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
+                } else if changes.changed().await.is_err() {
                     return Err("agent_cleanup_unconfirmed".into());
                 }
             }

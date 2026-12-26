@@ -22,10 +22,8 @@
 mod app_icons;
 mod assets;
 mod browser_export;
-mod community;
 mod diagrams;
 mod dictation;
-mod exchange_rates;
 mod file_search;
 mod files;
 mod links;
@@ -490,6 +488,9 @@ impl Bindings {
             let fleet_stop = self.owner.fleet.shutdown_token();
             let owner_stop = self.owner.stopping.child_token();
             let _ = self.owner.spawn(async move {
+                if let Some(owner) = weak_owner.upgrade() && !owner.is_desktop_local_host().await {
+                    return;
+                }
                 let mut tick = tokio::time::interval(maka_app_client::SLEEP_WATCH_TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut last_wall = std::time::SystemTime::now();
@@ -561,15 +562,22 @@ impl Bindings {
                 }
             });
         }
+        registry(self.application_host_factory(initial_session))
+    }
+
+    pub fn application_host_factory(
+        &self,
+        initial_session: Option<String>,
+    ) -> impl Fn() -> Instance<ApplicationHost> + use<> {
         let owner = self.owner.clone();
-        registry(move || {
+        move || {
             Instance::new(ApplicationHost {
                 owner: owner.clone(),
                 client: ApplicationClient::Root,
                 initial_session: initial_session.clone(),
                 web_mounts: maka_plugin_core::space_web::SpaceWebMountScope::global(),
             })
-        })
+        }
     }
 
     /// Invalidate file drags before detaching this connection.
@@ -655,7 +663,6 @@ fn register_space_web_scheme() {
 pub fn ui_registry() -> Registry {
     let mut registry = Registry::ui_set("maka/host");
     registry.register::<crate::composer_input::ComposerInput>();
-    registry.register::<crate::live_image::LiveImage>();
     registry.register::<crate::composer_input::file::MarkdownFileEditor>();
     registry.class::<crate::composer_input::ComposerInputState>();
     registry.register::<uploads::AttachmentPicker>();
@@ -672,6 +679,10 @@ pub fn ui_registry() -> Registry {
 impl Owner {
     fn client(&self) -> &Client {
         self.fleet.local()
+    }
+
+    async fn is_desktop_local_host(&self) -> bool {
+        self.desktop_owner.is_none() && self.client().is_local_owner().await
     }
 
     async fn read_ui(&self, input: JsonValue) -> Result<JsonValue, String> {
@@ -954,7 +965,7 @@ impl ApplicationHost {
     }
 
     pub async fn enroll_server(this: Instance<Self>, input: JsonValue) -> Result<(), String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         let input: ServerEnrollment =
             serde_json::from_value(input).map_err(|_| "Invalid Maka Server enrollment")?;
@@ -965,7 +976,7 @@ impl ApplicationHost {
     }
 
     pub async fn refresh_directory(this: Instance<Self>) -> Result<(), String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             let _ = remote_access::sync_builtin_fleet(&owner).await;
@@ -975,7 +986,7 @@ impl ApplicationHost {
     }
 
     pub async fn notify_network_change(this: Instance<Self>) -> Result<(), String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             let _ = remote_access::sync_builtin_fleet(&owner).await;
@@ -989,7 +1000,7 @@ impl ApplicationHost {
         instance_id: String,
         request: JsonValue,
     ) -> Result<JsonValue, String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             owner.fleet.server_update(&instance_id, request).await
@@ -1002,7 +1013,7 @@ impl ApplicationHost {
         scope: String,
     ) -> Result<JsonValue, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             if scope == maka_app_client::ServerScope::Builtin {
@@ -1067,7 +1078,7 @@ impl ApplicationHost {
         peer_id: String,
         request: JsonValue,
     ) -> Result<JsonValue, String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         let scope = remote_access::parse_server_scope(&scope)?;
         let request = serde_json::from_value(request).map_err(|error| error.to_string())?;
@@ -1089,7 +1100,7 @@ impl ApplicationHost {
         purge_mirror: bool,
     ) -> Result<bool, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             // Never auto-rebind to a different server instance during confirmation; enforce the
@@ -1111,7 +1122,7 @@ impl ApplicationHost {
         peer_id: String,
     ) -> Result<bool, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         execute(owner.clone(), async move {
             // Never auto-rebind to a different server instance during confirmation; enforce the
@@ -1159,7 +1170,7 @@ impl ApplicationHost {
         this: Instance<Self>,
         input: ConnectRoot,
     ) -> Result<RootInfo, String> {
-        let owner = roots::fleet_owner(&this)?;
+        let owner = roots::desktop_fleet_owner(&this).await?;
         drop(this);
         let input = WebSocketRoot {
             root_id: input
@@ -1320,6 +1331,37 @@ impl ApplicationHost {
         maka_host_runtime::application::host::remote_access::normalize_relay_url(url)
     }
 
+    pub async fn can_manage_host(this: Instance<Self>) -> Result<bool, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            use maka_host_runtime::application::host::protocol::{Request, Response};
+            match owner.client().host_control(Request::CanManageHost).await? {
+                Response::CanManageHost(allowed) => Ok(allowed),
+                _ => Err("unexpected Host management response".into()),
+            }
+        })
+        .await
+    }
+
+    pub async fn set_host_admin(
+        this: Instance<Self>,
+        roster_id: String,
+        peer_id: String,
+        enabled: bool,
+    ) -> Result<JsonValue, String> {
+        let roster_id = uuid::Uuid::parse_str(&roster_id).map_err(|error| error.to_string())?;
+        remote_access::control(
+            this,
+            remote_access::Action::SetHostAdmin {
+                roster_id,
+                peer_id,
+                enabled,
+            },
+        )
+        .await
+    }
+
     pub async fn remote_access_status(
         this: Instance<Self>,
         invite_id: Option<String>,
@@ -1335,8 +1377,11 @@ impl ApplicationHost {
         remote_access::update(this, config, tokens).await
     }
 
-    pub async fn prepare_device_pairing(this: Instance<Self>) -> Result<JsonValue, String> {
-        remote_access::control(this, remote_access::Action::Pair).await
+    pub async fn prepare_device_pairing(
+        this: Instance<Self>,
+        host_name: String,
+    ) -> Result<JsonValue, String> {
+        remote_access::control(this, remote_access::Action::Pair(host_name)).await
     }
 
     pub async fn list_paired_devices(this: Instance<Self>) -> Result<JsonValue, String> {
@@ -1390,28 +1435,6 @@ impl ApplicationHost {
         remote_access::leave_maka_server(this, role).await
     }
 
-    pub async fn community_plugins(
-        this: Instance<Self>,
-        query: String,
-        page: u32,
-        locale: String,
-    ) -> Result<community::Page, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::search(query, page, locale)).await
-    }
-
-    pub async fn community_room_plugins(
-        this: Instance<Self>,
-        query: String,
-        page: u32,
-        locale: String,
-    ) -> Result<community::Page, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::search_room(query, page, locale)).await
-    }
-
     pub fn register_space_web_assets(
         &self,
         space_id: String,
@@ -1439,24 +1462,6 @@ impl ApplicationHost {
 
     pub fn unregister_space_web_assets(&self, mount_id: String) {
         self.web_mounts.unregister(&mount_id);
-    }
-
-    pub async fn community_plugin(
-        this: Instance<Self>,
-        repo: String,
-        locale: String,
-    ) -> Result<community::Repository, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, community::inspect(repo, locale)).await
-    }
-
-    pub async fn exchange_rates(
-        this: Instance<Self>,
-    ) -> Result<exchange_rates::ExchangeRates, String> {
-        let owner = this.with(|host| host.owner.clone());
-        drop(this);
-        execute(owner, exchange_rates::fetch()).await
     }
 
     pub async fn installed_applications(
@@ -1741,6 +1746,15 @@ impl ApplicationHost {
         drop(this);
         uploads::stage_intake(owner, input).await
     }
+
+    /// Open the native OS file picker and stage selected files before a session exists.
+    pub async fn pick_staged_attachments(
+        this: Instance<Self>,
+    ) -> Result<uploads::DialogStaged, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        uploads::pick_staged(owner).await
+    }
     pub fn asset_uri(&self, uri: String) -> Result<String, String> {
         self.client.asset_uri(uri)
     }
@@ -1771,18 +1785,20 @@ impl ApplicationHost {
         Ok(())
     }
 
-    pub fn markdown_link(&self, target: String) -> Result<links::MarkdownLink, String> {
-        links::markdown_link(&target)
-    }
-
     /// Convert diagram labels to paths locally; NSH keeps its existing SVG loader.
-    pub async fn diagram_image(this: Instance<Self>, svg: String) -> Result<String, String> {
+    pub async fn diagram_image(
+        this: Instance<Self>,
+        svg: String,
+        reject_omitted_images: Option<bool>,
+    ) -> Result<String, String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);
         execute(owner, async move {
-            tokio::task::spawn_blocking(move || diagrams::image(&svg))
-                .await
-                .map_err(|error| format!("Diagram worker failed: {error}"))?
+            tokio::task::spawn_blocking(move || {
+                diagrams::image(&svg, reject_omitted_images.unwrap_or_default())
+            })
+            .await
+            .map_err(|error| format!("Diagram worker failed: {error}"))?
         })
         .await
     }
@@ -2929,6 +2945,13 @@ impl ScopedHost {
     /// Admit attachment input under this editor's session owner.
     pub fn begin_intake(&self, input: uploads::IntakeInput) -> Instance<uploads::UploadIntake> {
         Instance::new(uploads::UploadIntake::begin(self.scope.clone(), input))
+    }
+
+    /// Open the native OS file picker and begin uploading selected files under this session.
+    pub async fn pick_attachments(this: Instance<Self>) -> Result<uploads::DialogUpload, String> {
+        let scope = this.with(|host| host.scope.clone());
+        drop(this);
+        uploads::pick_upload(scope).await
     }
 
     /// Upload a file that was selected before the session was created.

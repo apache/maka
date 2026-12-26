@@ -73,6 +73,19 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// The temporary file of a video's `blob:` or `data:` source is written,
+    /// or could not be.
+    #[cfg(not(target_arch = "wasm32"))]
+    VideoWritten(crate::core::VideoWritten),
+    /// The temporary file of a player's `blob:` or `data:` source is written,
+    /// or could not be.
+    #[cfg(not(target_arch = "wasm32"))]
+    AudioWritten(crate::core::AudioWritten),
+    /// The key that fired binding `binding` goes on to the bindings below it
+    /// ([`super::KeyBindingHandle::pass_on`]).
+    PassKey {
+        binding: u32,
+    },
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
     /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
@@ -167,7 +180,7 @@ pub(crate) enum Action {
         AnswerSlot<Result<Vec<u8>, super::JsError>>,
     ),
     /// A notification's request ([`crate::notifications`]).
-    Notification(NotificationAction),
+    Notification(NotificationRequest),
     /// A media session update ([`crate::media_session`]).
     MediaSession(MediaSessionRequest),
     /// Reads whether the app launches at login (`None`) or turns it on
@@ -324,6 +337,8 @@ pub(crate) enum AudioAction {
     Open {
         command: crate::audio::AudioCommand,
         sink: crate::audio::AudioSink,
+        /// The media type and bytes of a player's `blob:` URL.
+        blob: Option<(String, crate::image::ImageData)>,
     },
     /// A command of an open sound or player; an unload or close ends it.
     Command(crate::audio::AudioCommand),
@@ -332,7 +347,7 @@ pub(crate) enum AudioAction {
 }
 
 /// What the app asks about notifications ([`Action::Notification`]).
-pub(crate) enum NotificationAction {
+pub(crate) enum NotificationRequest {
     /// The permission; with `ask`, the user is asked first when they were
     /// not yet. The answer resolves the slot.
     Permission {
@@ -350,8 +365,8 @@ pub(crate) enum NotificationAction {
     CloseAll,
     /// Sets the app's badge.
     SetBadge(u32),
-    /// The id of the next notification pressed resolves the slot.
-    NextPress(AnswerSlot<String>),
+    /// The next press resolves the slot.
+    NextPress(AnswerSlot<crate::notifications::NotificationPress>),
 }
 
 /// What the app asks of the system's media controls ([`Action::MediaSession`]).

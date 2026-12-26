@@ -21,10 +21,13 @@ import {
   batch,
   cleanup,
   computed,
+  createAnimatedValue,
+  Easing,
   effect,
   host as nativeShell,
   keymap,
   platform,
+  reduceMotion,
   signal,
   Storage,
   type ViewRef,
@@ -34,6 +37,7 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
+import { Tabs } from 'nsh/base';
 import { host as nativeHost } from 'maka/host';
 import type {
   AgentWorkspaceSelection,
@@ -69,6 +73,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Application, currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { revealFromLauncher } from './systemPermissionsCore';
 import { startDesktopQuickToolsSync } from './quickToolsSettingsSync';
 import { createLegacyQuickNotesMigrator } from './quick-notes-migration';
 import { settingsValue } from './settingsOperations';
@@ -88,13 +93,17 @@ import {
   createTopChromeSidebar,
   inlineTitleBar,
   ownTitleBar,
+  panelTopInset,
   routeRootCreation,
+  sidebarIconSize,
+  sidebarRowHeight,
   TITLE_BAR_HEIGHT,
   topChromeBar,
   sidebarShortcut,
   windowDrag,
   windowTitle,
 } from './chrome';
+import { CONTROL_RADIUS } from './sideCardLayout';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -108,6 +117,7 @@ import {
 } from './Workbench';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
 import { Toaster } from './Feedback';
+import { HoldDictationOverlay } from './holdDictation';
 import { UpdateCountdownBanner } from './UpdateCountdownBanner';
 import { WhatsNewOverlay } from './WhatsNew';
 import {
@@ -117,7 +127,7 @@ import {
   SidebarListSkeleton,
 } from './Loading';
 import { Icon } from './Icon';
-import { currentLocale, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
+import { currentLocale, isRtlLayout, setLocaleAuthorityRoot, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
   Button,
@@ -125,17 +135,23 @@ import {
   C,
   controlHoverStyle,
   controlStyle,
+  controlWellRadius,
   ink,
   lineWidth,
+  motion,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   radius,
-  raisedControlStyle,
+  segmentedThumbStyle,
+  sidebarLabelStyle,
   SidebarToggle,
   fontSizes,
   menuDetailTextStyle,
-  controlDisabledStyle,
   fontWeights,
+  isTouchIdiom,
+  ViewSegment,
+  ViewSegmentGroup,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { resolveScopedCreateBackend } from './modelSelection';
@@ -1635,7 +1651,7 @@ function App(
       if (leavingPanes && panes().some((pane) => pane?.hasUnsavedDraft?.())) return false;
       if (!current()) return false;
       if (changesRoot) {
-        closePreview();
+        preview()?.hide?.();
         batch(() => {
           sides.set([]);
           sideCard.set(null);
@@ -2424,7 +2440,10 @@ function App(
   };
   cleanup(
     registerDesktopLeaseSystemPermissionsOpener(() => {
-      shell.openSettings(undefined, 'system-permissions');
+      void revealFromLauncher({ opened: launcherOpened, close: closeLauncher }, () => {
+        shell.openSettings(undefined, 'system-permissions');
+        mainWindow?.focus();
+      });
     }),
   );
   cleanup(
@@ -2559,54 +2578,170 @@ function App(
       options,
     );
   };
-  const modeSwitch = () => (
-    <View
-      role="tablist"
-      accessibilityLabel={tr('Workspace mode')}
-      style={{
-        flexDirection: 'row',
-        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
-        padding: 2,
-        gap: 2,
-        borderRadius: radius(8),
-      }}
-    >
-      <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
-        {(mode) => (
-          <Button
-            role="tab"
-            accessibilityLabel={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            selected={workspaceMode() === mode()}
-            disabled={blocked()}
-            onPress={() => void switchWorkspace(mode())}
-            style={{
-              flex: 1,
-              height: 28,
-              alignItems: 'center',
-              justifyContent: 'center',
-              ...(workspaceMode() === mode()
-                ? raisedControlStyle()
-                : { backgroundColor: 'transparent' }),
-              borderRadius: radius(6),
-            }}
-            surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
-          >
-            <Text
+  let modeSlideSeq = 0;
+  let lastWorkspaceMode = untracked(workspaceMode);
+  const modeSwitchVisible = () => !settingsOpened() && sidebarExpanded();
+  const modeSlide = signal<{
+    seq: number;
+    from: 'conversations' | 'rooms';
+    to: 'conversations' | 'rooms';
+  } | null>(null);
+  effect(() => {
+    const next = workspaceMode();
+    if (next !== lastWorkspaceMode) {
+      const from = lastWorkspaceMode;
+      lastWorkspaceMode = next;
+      if (untracked(modeSwitchVisible) && !untracked(reduceMotion)) {
+        modeSlide.set({ seq: ++modeSlideSeq, from, to: next });
+      } else {
+        modeSlide.set(null);
+      }
+    }
+  });
+  effect(() => {
+    if (!modeSwitchVisible() && untracked(modeSlide) !== null) {
+      modeSlide.set(null);
+    }
+  });
+  const handledModeSlideSeq: Record<'conversations' | 'rooms', number> = {
+    conversations: 0,
+    rooms: 0,
+  };
+  const makeModeSwitch = (surfaceMode: 'conversations' | 'rooms') => () => {
+    const terminal = platform.idiom === 'terminal';
+    if (terminal) {
+      return (
+        <ViewSegmentGroup accessibilityLabel={tr('Workspace mode')}>
+          <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
+            {(mode) => (
+              <ViewSegment
+                label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
+                selected={workspaceMode() === mode()}
+                disabled={blocked()}
+                onPress={() => void switchWorkspace(mode())}
+                style={{
+                  flex: 1,
+                  height: isTouchIdiom() ? 32 : 26,
+                  paddingHorizontal: 0,
+                  alignItems: 'center',
+                }}
+                textStyle={{
+                  fontSize: 13,
+                  lineHeight: 16,
+                  fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
+                }}
+              />
+            )}
+          </Each>
+        </ViewSegmentGroup>
+      );
+    }
+    const targetIndex = surfaceMode === 'rooms' ? 1 : 0;
+    const initialEvent = untracked(modeSlide);
+    const startIndex =
+      initialEvent &&
+      initialEvent.to === surfaceMode &&
+      initialEvent.seq !== handledModeSlideSeq[surfaceMode] &&
+      !untracked(reduceMotion)
+        ? initialEvent.from === 'rooms'
+          ? 1
+          : 0
+        : targetIndex;
+    const trackWidth = signal(0);
+    const slide = createAnimatedValue(startIndex);
+    cleanup(() => slide.stop());
+    effect(() => {
+      const active = workspaceMode() === surfaceMode && modeSwitchVisible();
+      const event = modeSlide();
+      const width = trackWidth();
+      if (!active) {
+        slide.stop();
+        return;
+      }
+      if (
+        event &&
+        event.to === surfaceMode &&
+        event.seq !== handledModeSlideSeq[surfaceMode] &&
+        width > 6
+      ) {
+        handledModeSlideSeq[surfaceMode] = event.seq;
+        slide.stop();
+        if (reduceMotion()) {
+          slide.set(targetIndex);
+          return;
+        }
+        slide.set(event.from === 'rooms' ? 1 : 0);
+        void slide.timing(targetIndex, {
+          duration: motion.slide,
+          easing: Easing.bezier(...motion.easeCurve),
+        });
+      } else if (!event || event.to !== surfaceMode) {
+        slide.set(targetIndex);
+      }
+    });
+    const rtl = isRtlLayout();
+    return (
+      <Tabs
+        orientation="horizontal"
+        accessibilityLabel={tr('Workspace mode')}
+        onLayout={({ bounds }) => {
+          if (bounds.size.width > 0) trackWidth.set(bounds.size.width);
+        }}
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 2,
+          padding: 2,
+          borderRadius: controlWellRadius(radius(PILL), 2),
+          backgroundColor: ink(0.055),
+        }}
+      >
+        <If when={trackWidth() > 6}>
+          <View
+            accessibilityElementsHidden
+            style={[
+              {
+                position: 'absolute',
+                top: 2,
+                bottom: 2,
+                ...(rtl ? { right: 2 } : { left: 2 }),
+                width: (trackWidth() - 6) / 2,
+                ...segmentedThumbStyle(),
+                borderRadius: radius(PILL),
+                transform: [{ translateX: slide.mul(((trackWidth() - 2) / 2) * (rtl ? -1 : 1)) }],
+              },
+              { pointerEvents: 'none' },
+            ]}
+          />
+        </If>
+        <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
+          {(mode) => (
+            <ViewSegment
+              label={mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
+              selected={workspaceMode() === mode()}
+              disabled={blocked()}
+              onPress={() => void switchWorkspace(mode())}
               style={{
-                ...menuDetailTextStyle,
-                fontWeight: fontWeights.medium,
-                color: workspaceMode() === mode() ? C.text : C.secondary,
+                flex: 1,
+                height: isTouchIdiom() ? 32 : 26,
+                paddingHorizontal: 0,
+                alignItems: 'center',
+                ...(trackWidth() <= 6 && workspaceMode() === mode() ? segmentedThumbStyle() : {}),
               }}
-            >
-              {mode() === 'rooms' ? tr('Rooms') : tr('Conversations')}
-            </Text>
-          </Button>
-        )}
-      </Each>
-    </View>
-  );
+              textStyle={{
+                fontSize: 13,
+                lineHeight: 16,
+                fontWeight: workspaceMode() === mode() ? fontWeights.medium : fontWeights.regular,
+                transform: [{ translateY: -0.5 }],
+              }}
+            />
+          )}
+        </Each>
+      </Tabs>
+    );
+  };
+  const modeSwitch = makeModeSwitch('conversations');
+  const roomsModeSwitchBar = makeModeSwitch('rooms');
 
   function openBeside(id: string) {
     if (!alive || blocked() || id === selected() || sideFor(id)) return;
@@ -2698,7 +2833,7 @@ function App(
   const openRemoteRooms = (root: RootInfo) => openRoomsOn(root.rootId);
   const roomsModeSwitch = () => (
     <View style={{ gap: 8 }}>
-      {modeSwitch()}
+      {roomsModeSwitchBar()}
       <If when={hasMultiComputer()}>
         <ComputerSwitcher
           title={tr('Rooms')}
@@ -3516,9 +3651,17 @@ function App(
                     style={{
                       flexDirection: 'row',
                       alignItems: 'center',
-                      paddingHorizontal: 12,
+                      paddingHorizontal: platform.idiom === 'terminal' ? 8 : 16,
                       paddingTop:
-                        topChromeBar || (!topChromeBar && showSettingsComputerSwitcher()) ? 8 : 12,
+                        platform.idiom === 'terminal'
+                          ? 0
+                          : topChromeBar
+                            ? 0
+                            : showSettingsComputerSwitcher()
+                              ? 8
+                              : inlineTitleBar
+                                ? TITLE_BAR_HEIGHT
+                                : panelTopInset(),
                     }}
                   >
                     <Button
@@ -3527,17 +3670,27 @@ function App(
                       onPress={closeSettings}
                       style={{
                         ...controlStyle(),
+                        ...(platform.idiom === 'terminal'
+                          ? {
+                              minHeight: 16,
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: 0,
+                            }
+                          : {
+                              minHeight: sidebarRowHeight(),
+                              height: sidebarRowHeight(),
+                              paddingHorizontal: 8,
+                              paddingVertical: 0,
+                              borderRadius: radius(CONTROL_RADIUS),
+                            }),
                         flexDirection: 'row',
                         alignItems: 'center',
                         gap: 8,
-                        paddingHorizontal: 8,
-                        paddingVertical: 6,
-                        borderRadius: radius(8),
                       }}
-                      focusStyle={quietFocusStyle()}
                     >
-                      <Icon name="back" color={C.secondary} />
-                      <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                      <Icon name="back" size={sidebarIconSize()} color={C.secondary} />
+                      <Text style={{ ...sidebarLabelStyle, color: C.secondary }}>
                         {tr('Back to app')}
                       </Text>
                     </Button>
@@ -3624,6 +3777,7 @@ function App(
                       opened: settingsOpened,
                       navigation: settingsNavigation,
                       close: closeSettings,
+                      sidebarWidth,
                       topChrome: () => !topChromeBar && showSettingsComputerSwitcher(),
                       isLocalTarget: () => ownerScope === 'local',
                       attach: (handle) => {
@@ -3876,6 +4030,7 @@ function App(
         </Each>
       </HostProvider>
       <Toaster />
+      <HoldDictationOverlay />
       <UpdateCountdownBanner />
       <WhatsNewOverlay mobileDrawerOpen={whatsNewMobileDrawerOpen} />
     </View>

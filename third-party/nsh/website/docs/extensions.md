@@ -106,6 +106,8 @@ An extension is a directory with its own `nsh.json` and an entry module:
 - `id` is the extension's own id. Certificates, revocations and rollback protection work by it, so a certificate
   for `com.example.notes.*` can cover your app's extensions.
 - The entry's default export is `activate`. The app calls it with its API. A build without a default export fails.
+  `activate` may optionally return a cleanup function (`() => void | Promise<void>`) that NSH calls before activating an
+  in-place upgrade or uninstalling the extension at run time.
 - `capabilities` declares what the extension uses. It must be within the app's grant, or the app refuses it.
 - It may not have Rust code of its own (`"rust"`, `"root"`). It runs in the app's binary, which has only the app's
   native code.
@@ -174,16 +176,47 @@ nsh update-manifest --package .nsh/out/com.example.notes.tools-2.nshpkg --key ke
 The manifest offers the package by the extension's id. To have the command check the signature too, list the host's
 extension roots as `updater.packages.roots` in the extension's `nsh.json`.
 
-In the app, [`nsh/updater`](../modules/nsh-updater.md) checks and downloads it:
+In the app, [`nsh/updater`](../modules/nsh-updater.md) checks and downloads it, and `nsh/extensions` can activate it
+immediately without restarting:
 
 ```tsx
+import { Extensions } from "nsh/extensions";
 import { checkForExtension, downloadExtension, installedExtensions } from "nsh/updater";
 
-const available = await checkForExtension("com.example.notes.tools");
-if (available) await downloadExtension(available); // runs from the next start
+const available = await checkForExtension("com.example.notes.tools", { url });
+if (available) {
+  await downloadExtension(available);
+  const result = await Extensions.install("com.example.notes.tools");
+  if (!result.ok) console.warn(result.error);
+}
 ```
 
 `installedExtensions()` lists each installed extension with its version, build and state.
+
+## Install, upgrade and uninstall at run time
+
+Apps with an in-app extension catalog or on-demand add-ons can install, upgrade and remove signed `.nshpkg` extension
+packages without restarting:
+
+```tsx
+import { Extensions } from "nsh/extensions";
+
+// Install or upgrade directly from signed .nshpkg bytes (uses the api passed to Extensions.activate)
+const bytes = new Uint8Array(await response.arrayBuffer());
+const result = await Extensions.install(bytes);
+if (!result.ok) console.warn(result.error);
+
+// Deactivate (runs the extension's returned cleanup function) and remove from disk
+await Extensions.uninstall("com.example.notes.tools");
+```
+
+To download and verify an update without activating it until the next launch, use `downloadExtension()` from
+[`nsh/updater`](../modules/nsh-updater.md). Every runtime install enforces the same cryptographic and policy checks as
+launch before touching disk or the VM: trusted `extensions.roots`, revocation lists, rollback floor, host id, API
+version, host profile (`minRuntime` and required nshm), and capability ceiling. An extension whose `activate(api)`
+returns a cleanup function detaches cleanly on upgrade and uninstall; if activation throws, the trial rolls back and
+any previously running build stays active without affecting the app. Uninstalling removes the extension's files while
+keeping its rollback floor in the trust store.
 
 ## Trial and rollback
 
@@ -209,5 +242,7 @@ The app must declare `"extensions"` in its `nsh.json`. `--extension` may be give
 
 - An extension is as trusted as your app's code. It runs in the same VM, with the same access. For code you must
   isolate from the app, embed a mini app ([Embedding](./embedding.md)) instead.
-- An extension cannot be unloaded. Disabling one takes effect at the next start.
+- QuickJS retains evaluated ES module records in memory until the app restarts. Return a cleanup function from
+  `activate(api)` so runtime upgrades and `Extensions.uninstall()` cleanly release UI registrations, timers and
+  listeners.
 - An extension shares the app's storage. Prefix its keys with its id.

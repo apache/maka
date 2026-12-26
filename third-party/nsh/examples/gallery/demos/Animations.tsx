@@ -193,7 +193,7 @@ function PresetTile(props: { name: MotionName; tone: string; onPlay: (status: st
         transitionDuration: 120,
       }}
       hoverStyle={{ ...finish.hover, borderColor: looping() ? props.tone : finish.hover.borderColor }}
-      activeStyle={{ transform: "scale(0.97)" }}
+      activeStyle={{ opacity: 0.7 }}
     >
       <View
         style={{
@@ -233,20 +233,14 @@ function MotionPresets() {
   const names = () => presetNames.filter((n) => motions[n].kind === kind());
   return (
     <Card icon="spark" title="Motion presets" subtitle={`${presetNames.length} ready-made motions, played natively`} right={<Badge label={status()} tone="accent" />}>
-      <ChipRow>
-          <Each of={kinds}>
-            {(k) => (
-              <Chip
-                label={k().label}
-                active={kind() === k().value}
-                onPress={() => {
-                  kind.set(k().value);
-                  status.set("tap a tile");
-                }}
-              />
-            )}
-          </Each>
-      </ChipRow>
+      <Segmented
+        options={kinds}
+        value={kind()}
+        onChange={(v) => {
+          kind.set(v);
+          status.set("tap a tile");
+        }}
+      />
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         <Each of={names()}>{(name, i) => <PresetTile name={name()} tone={tones()[i() % tones().length]} onPlay={(s) => status.set(s)} />}</Each>
       </View>
@@ -311,11 +305,15 @@ function StaggeredEntrance() {
           {(it) => <StaggerBar height={it().height} tone={tones()[it().i % tones().length]} delay={staggerSteps(it().i, BARS.length, from()) * 70} />}
         </Each>
       </View>
-      <Tabs style={{ flexDirection: "row", gap: 8 }}>
-        <Chip label="From first" active={from() === "first"} onPress={() => replay("first")} />
-        <Chip label="Center" active={from() === "center"} onPress={() => replay("center")} />
-        <Chip label="Last" active={from() === "last"} onPress={() => replay("last")} />
-      </Tabs>
+      <Segmented
+        options={[
+          { value: "first", label: "From first" },
+          { value: "center", label: "Center" },
+          { value: "last", label: "Last" },
+        ]}
+        value={from()}
+        onChange={replay}
+      />
       <Button label="Replay" variant="secondary" icon="play" onPress={() => replay(from())} />
     </Card>
   );
@@ -738,7 +736,7 @@ function EasingPlot() {
             )}
           </Each>
       </ChipRow>
-      <Button label="Play" icon="play" onPress={play} />
+      <Button variant="secondary" label="Play" icon="play" onPress={play} />
     </Card>
   );
 }
@@ -786,7 +784,6 @@ function EasingRace() {
   );
 }
 
-/** A selectable capsule, a tab of the curves (36 pt, with hit slop up to 44). */
 /** A row of chips: scrolled sideways, or wrapped in a terminal, whose
  * columns would cut the last chips off. */
 function ChipRow(props: { children: JSX.Element }) {
@@ -798,6 +795,7 @@ function ChipRow(props: { children: JSX.Element }) {
   );
 }
 
+/** A selectable chip, a tab of the curves (32 pt, with hit slop up to 44). */
 function Chip(props: { label: string; active?: boolean; onPress: () => void }) {
   return (
     <Tab
@@ -807,9 +805,9 @@ function Chip(props: { label: string; active?: boolean; onPress: () => void }) {
         ...tabPress.style,
         margin: 0,
         padding: 0,
-        height: 36,
-        paddingHorizontal: 14,
-        borderRadius: 18,
+        height: 32,
+        paddingHorizontal: 12,
+        borderRadius: radius.control,
         justifyContent: "center",
         backgroundColor: props.active ? colors.light : colors.raised,
         ...(props.active ? finish.light : finish.raised),
@@ -1030,7 +1028,7 @@ function Springs() {
           )}
         </Each>
       </View>
-      <Button label="Release" onPress={play} />
+      <Button variant="secondary" label="Release" onPress={play} />
     </Card>
   );
 }
@@ -1296,7 +1294,7 @@ function Layout() {
       </View>
       <View style={{ flexDirection: "row", gap: 8 }}>
         <View style={{ flex: 1 }}>
-          <Button label={column() ? "Row" : "Column"} onPress={() => change(() => column.set(!column()))} />
+          <Button variant="secondary" label={column() ? "Row" : "Column"} onPress={() => change(() => column.set(!column()))} />
         </View>
         <View style={{ flex: 1 }}>
           <Button
@@ -1350,7 +1348,7 @@ function ScopedLayout() {
           </Each>
         </View>
       </View>
-      <Button label={compact() ? "Expand header" : "Collapse header"} onPress={toggle} />
+      <Button variant="secondary" label={compact() ? "Expand header" : "Collapse header"} onPress={toggle} />
     </Card>
   );
 }

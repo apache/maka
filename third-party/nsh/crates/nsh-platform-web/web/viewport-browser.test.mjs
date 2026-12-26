@@ -134,7 +134,7 @@ for (const crossOrigin of [false, true]) {
           throw Error(`${chromium} failed: ${error.message}\n${error.stderr ?? ''}`, { cause: error });
         }
         assert.equal(result.match(/data-result="([^"]*)"/)?.[1], 'passed');
-      } finally { await rm(dir,{recursive:true,force:true}); }
+      } finally { await rm(dir,{ recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
     });
 }
 
@@ -187,7 +187,7 @@ for (const viewport of [false, true]) {
           '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
         assert.equal(result.match(/data-result="([^"]*)"/)?.[1], 'passed');
-      } finally { await rm(dir, { recursive: true, force: true }); }
+      } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
     });
 }
 
@@ -287,6 +287,6 @@ for (const viewport of [false, true]) {
           '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
         assert.equal(result.match(/data-result="([^"]*)"/)?.[1], 'passed');
-      } finally { await rm(dir, { recursive: true, force: true }); }
+      } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
     });
 }

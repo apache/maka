@@ -1,0 +1,969 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use nsh_core::{
+    Size,
+    element::Instance,
+    platform::{Environment, Idiom, Os},
+    prelude::px,
+};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct DictationHostState {
+    storage_prefix: Option<String>,
+    revision: u64,
+    include_loopback_choice: bool,
+    include_openai_choice: bool,
+    fail_connections_query: bool,
+    created_connection_credential_configured: bool,
+    allow_loopback: bool,
+    target_connection_id: String,
+    target_protocol: String,
+    target_model: Option<String>,
+    language: Option<String>,
+    prompt: Option<String>,
+    query_log: Vec<String>,
+    seen_expected_revisions: Vec<Option<u64>>,
+}
+
+#[nsh_core::element::class]
+struct DictationTestHost {
+    state: Arc<Mutex<DictationHostState>>,
+}
+
+#[nsh_core::element::class]
+impl DictationTestHost {
+    #[getter]
+    pub fn system_locale(&self) -> String {
+        "en".into()
+    }
+
+    #[getter]
+    pub fn root_id(&self) -> String {
+        "local".into()
+    }
+
+    pub fn refresh_directory(&self) {}
+
+    pub fn notify_network_change(&self) {}
+
+    pub fn list_roots(&self) -> Vec<maka_workbench::bindings::RootInfo> {
+        vec![]
+    }
+
+    pub fn pending_settings(&self) -> Vec<Value> {
+        vec![]
+    }
+
+    pub fn dictation_storage_prefix(&self) -> String {
+        self.state
+            .lock()
+            .unwrap()
+            .storage_prefix
+            .clone()
+            .unwrap_or_else(|| "test-dictation:".into())
+    }
+
+    pub fn dictation_microphones(&self) -> Vec<Value> {
+        vec![json!({ "id": "built-in-mic", "name": "MacBook Pro Microphone" })]
+    }
+
+    pub fn legacy_dictation_key(&self) -> bool {
+        false
+    }
+
+    pub fn query(&self, endpoint: String, method: String, input: Value) -> Result<Value, String> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.query_log.push(format!("{endpoint}.{method}"));
+        }
+        if endpoint == "settings" && method == "connections" {
+            let state = self.state.lock().unwrap();
+            if state.fail_connections_query {
+                return Err("catalog offline".into());
+            }
+            return Ok(json!({
+                "kind": "page",
+                "revision": 7,
+                "connections": [{
+                    "basis": { "connectionId": "conn-ds", "revision": 1 },
+                    "slug": "deepseek",
+                    "name": "Existing DeepSeek Connection",
+                    "provider": {
+                        "name": "deepseek",
+                        "namespace": "builtin",
+                        "version": "1.0.0"
+                    },
+                    "enabled": true,
+                    "enabledModelCount": 1
+                }],
+                "defaultTarget": null,
+                "next": null
+            }));
+        }
+        if endpoint == "settings" && method == "providers" {
+            return Ok(json!({
+                "providers": [
+                    {
+                        "customEndpoint": false,
+                        "identity": {
+                            "name": "openai",
+                            "namespace": "builtin",
+                            "version": "1.0.0"
+                        },
+                        "label": "OpenAI",
+                        "authentication": [{ "label": "API Key", "interactive": false }]
+                    },
+                    {
+                        "customEndpoint": true,
+                        "identity": {
+                            "name": "openai-compatible",
+                            "namespace": "builtin",
+                            "version": "1.0.0"
+                        },
+                        "label": "OpenAI Compatible",
+                        "authentication": [{ "label": "API Key", "interactive": false }]
+                    },
+                    {
+                        "customEndpoint": false,
+                        "identity": {
+                            "name": "deepseek",
+                            "packageId": "maka.providers",
+                            "entryId": "maka.providers",
+                            "scope": "profile"
+                        },
+                        "label": "DeepSeek",
+                        "authentication": [{ "label": "API Key", "interactive": false }]
+                    }
+                ],
+                "next": null
+            }));
+        }
+        if endpoint == "authentication" && method == "provider" {
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("openai");
+            let is_compat = name == "openai-compatible";
+            let is_deepseek = name == "deepseek";
+            return Ok(json!({
+                "identity": if is_deepseek {
+                    json!({
+                        "name": "deepseek",
+                        "packageId": "maka.providers",
+                        "entryId": "maka.providers",
+                        "scope": "profile"
+                    })
+                } else {
+                    json!({
+                        "name": name,
+                        "namespace": "builtin",
+                        "version": "1.0.0"
+                    })
+                },
+                "descriptor": {
+                    "label": if is_compat {
+                        "OpenAI Compatible"
+                    } else if is_deepseek {
+                        "DeepSeek"
+                    } else {
+                        "OpenAI"
+                    },
+                    "customEndpoint": is_compat,
+                    "anonymous": false,
+                    "authentication": [{ "id": "api-key", "label": "API Key", "interactive": false }],
+                    "configurationSchema": {
+                        "type": "object",
+                        "properties": {
+                            "baseUrl": { "type": "string" }
+                        }
+                    },
+                    "configurationDefaults": {
+                        "baseUrl": if is_compat {
+                            ""
+                        } else if is_deepseek {
+                            "https://api.deepseek.com"
+                        } else {
+                            "https://api.openai.com/v1"
+                        }
+                    }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "connection" {
+            let id = input
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .unwrap_or("conn-local");
+            let is_local = id == "conn-local";
+            let rev = if is_local {
+                1
+            } else if self
+                .state
+                .lock()
+                .unwrap()
+                .created_connection_credential_configured
+            {
+                2
+            } else {
+                1
+            };
+            return Ok(json!({
+                "kind": "ready",
+                "target": {
+                    "connectionId": id,
+                    "revision": rev,
+                    "slug": if is_local { "local-whisper" } else { "openai" },
+                    "provider": {
+                        "name": if is_local { "openai-compatible" } else { "openai" },
+                        "namespace": "builtin",
+                        "version": "1.0.0"
+                    },
+                    "configuration": {
+                        "baseUrl": if is_local { "http://127.0.0.1:8000/v1" } else { "https://api.openai.com/v1" }
+                    }
+                },
+                "name": if is_local { "Local Whisper" } else { "OpenAI" },
+                "enabled": true,
+                "models": [],
+                "editing": {
+                    "enabledModelIds": [],
+                    "discoveredModelIds": [],
+                    "modelOverrides": {},
+                    "requestBodyOverlay": null
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "credentialStatus" {
+            let configured = self
+                .state
+                .lock()
+                .unwrap()
+                .created_connection_credential_configured;
+            return Ok(json!({
+                "kind": "status",
+                "status": {
+                    "locator": input.get("locator").cloned().unwrap_or(Value::Null),
+                    "configured": configured,
+                    "revision": if configured { json!(1) } else { Value::Null }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "dictationStatus" {
+            let state = self.state.lock().unwrap();
+            let loopback_ready = state.allow_loopback;
+            let blocked_reason = if loopback_ready {
+                Value::Null
+            } else {
+                Value::String("loopback_not_authorized".into())
+            };
+
+            let mut choices = vec![json!({
+                "name": "Official DeepSeek",
+                "providerName": "deepseek",
+                "basis": { "connectionId": "conn-ds", "revision": 1 },
+                "supportedProtocols": ["deepseek_tools_asr"],
+                "defaultProtocol": "deepseek_tools_asr",
+                "defaultModel": null,
+                "audioDestination": "remote_endpoint",
+                "endpointHost": "api.deepseek.com",
+                "hasCredential": true,
+                "apiKeyRequired": true,
+                "ready": true,
+                "blockedReason": null
+            })];
+
+            if state.include_loopback_choice {
+                choices.push(json!({
+                    "name": "Local Whisper",
+                    "providerName": "openai-compatible",
+                    "basis": { "connectionId": "conn-local", "revision": 1 },
+                    "supportedProtocols": ["openai_audio_transcriptions"],
+                    "defaultProtocol": "openai_audio_transcriptions",
+                    "defaultModel": "whisper-1",
+                    "audioDestination": "host_loopback",
+                    "endpointHost": "127.0.0.1:8000",
+                    "hasCredential": false,
+                    "apiKeyRequired": false,
+                    "ready": loopback_ready,
+                    "blockedReason": blocked_reason
+                }));
+            }
+
+            if state.include_openai_choice {
+                choices.push(json!({
+                    "name": "OpenAI",
+                    "providerName": "openai",
+                    "basis": { "connectionId": "conn-openai", "revision": 2 },
+                    "supportedProtocols": ["openai_audio_transcriptions"],
+                    "defaultProtocol": "openai_audio_transcriptions",
+                    "defaultModel": "gpt-4o-mini-transcribe",
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.openai.com",
+                    "hasCredential": true,
+                    "apiKeyRequired": true,
+                    "ready": true,
+                    "blockedReason": null
+                }));
+            }
+
+            let resolved = if state.target_connection_id == "conn-local" {
+                json!({
+                    "connectionId": "conn-local",
+                    "name": "Local Whisper",
+                    "providerName": "openai-compatible",
+                    "basis": { "connectionId": "conn-local", "revision": 1 },
+                    "protocol": state.target_protocol,
+                    "model": state.target_model,
+                    "audioDestination": "host_loopback",
+                    "endpointHost": "127.0.0.1:8000",
+                    "ready": loopback_ready,
+                    "blockedReason": blocked_reason
+                })
+            } else if state.target_connection_id == "conn-openai" {
+                json!({
+                    "connectionId": "conn-openai",
+                    "name": "OpenAI",
+                    "providerName": "openai",
+                    "basis": { "connectionId": "conn-openai", "revision": 2 },
+                    "protocol": state.target_protocol,
+                    "model": state.target_model,
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.openai.com",
+                    "ready": true,
+                    "blockedReason": null
+                })
+            } else {
+                json!({
+                    "connectionId": "conn-ds",
+                    "name": "Official DeepSeek",
+                    "providerName": "deepseek",
+                    "basis": { "connectionId": "conn-ds", "revision": 1 },
+                    "protocol": "deepseek_tools_asr",
+                    "model": null,
+                    "audioDestination": "remote_endpoint",
+                    "endpointHost": "api.deepseek.com",
+                    "ready": true,
+                    "blockedReason": null
+                })
+            };
+
+            return Ok(json!({
+                "revision": state.revision,
+                "policy": {
+                    "target": {
+                        "kind": "connection",
+                        "connectionId": state.target_connection_id,
+                        "protocol": state.target_protocol,
+                        "model": state.target_model
+                    },
+                    "allowLoopback": state.allow_loopback,
+                    "language": state.language,
+                    "prompt": state.prompt
+                },
+                "choices": choices,
+                "resolved": resolved
+            }));
+        }
+        Ok(Value::Null)
+    }
+
+    pub fn settings_mutation(
+        &self,
+        endpoint: String,
+        method: String,
+        input: Value,
+        _secret: Option<String>,
+    ) -> Result<Value, String> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.query_log.push(format!("mutate:{endpoint}.{method}"));
+        }
+        if endpoint == "settings" && method == "create" {
+            let mut state = self.state.lock().unwrap();
+            let provider_name = input["connection"]["provider"]["name"]
+                .as_str()
+                .unwrap_or("openai");
+            let is_compat = provider_name == "openai-compatible";
+            let id = if is_compat {
+                state.include_loopback_choice = true;
+                "conn-local"
+            } else {
+                state.include_openai_choice = true;
+                "conn-openai"
+            };
+            return Ok(json!({
+                "operationId": "op-create",
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": {
+                                "kind": "success",
+                                "value": {
+                                    "kind": "committed",
+                                    "connection": { "connectionId": id, "revision": 1 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "saveCredential" {
+            let mut state = self.state.lock().unwrap();
+            state.created_connection_credential_configured = true;
+            return Ok(json!({
+                "operationId": "op-cred",
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": {
+                                "kind": "success",
+                                "value": { "kind": "saved" }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        if endpoint == "settings" && method == "updateAssistantPreferences" {
+            let mut state = self.state.lock().unwrap();
+            let expected_revision = input.get("expectedRevision").and_then(Value::as_u64);
+            state.seen_expected_revisions.push(expected_revision);
+            if expected_revision != Some(state.revision) {
+                return Ok(json!({
+                    "reply": {
+                        "receipt": {
+                            "kind": "recorded",
+                            "outcome": {
+                                "kind": "returned",
+                                "result": {
+                                    "kind": "success",
+                                    "value": {
+                                        "kind": "revision_conflict",
+                                        "currentRevision": state.revision
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            let value = &input["mutation"]["value"];
+            state.allow_loopback = value
+                .get("allowLoopback")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(target) = value.get("target") {
+                if let Some(id) = target.get("connectionId").and_then(Value::as_str) {
+                    state.target_connection_id = id.to_owned();
+                }
+                if let Some(proto) = target.get("protocol").and_then(Value::as_str) {
+                    state.target_protocol = proto.to_owned();
+                }
+                state.target_model = target
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+            state.language = value
+                .get("language")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state.prompt = value
+                .get("prompt")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state.revision += 1;
+            let rev = state.revision;
+            return Ok(json!({
+                "reply": {
+                    "receipt": {
+                        "kind": "recorded",
+                        "outcome": {
+                            "kind": "returned",
+                            "result": {
+                                "kind": "success",
+                                "value": { "kind": "committed", "revision": rev }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        Err("unexpected mutation".into())
+    }
+}
+
+fn dictation_settings_app(state: Arc<Mutex<DictationHostState>>) -> nsh_testing::Headless {
+    dictation_settings_app_for_os(state, Os::MacOs)
+}
+
+fn dictation_settings_app_for_os(
+    state: Arc<Mutex<DictationHostState>>,
+    os: Os,
+) -> nsh_testing::Headless {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut registry = maka_workbench::bindings::ui_registry();
+    let host_state = Arc::clone(&state);
+    registry.value("host", move || {
+        Instance::new(DictationTestHost {
+            state: Arc::clone(&host_state),
+        })
+    });
+    let sets = vec![nsh_base::registry(), registry];
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: manifest_dir
+            .join("tests/fixtures/dictation-settings-page.tsx")
+            .canonicalize()
+            .unwrap(),
+        minify: false,
+        split: false,
+        ui_sets: sets
+            .iter()
+            .flat_map(nsh_core::element::Registry::sets)
+            .map(Into::into)
+            .collect(),
+        asset_root_from: Some(manifest_dir.join("../../..")),
+        ..Default::default()
+    })
+    .unwrap();
+    nsh_testing::Headless::start(nsh_engine::EngineConfig {
+        viewport: Size::new(px(1080.0), px(760.0)),
+        environment: Environment {
+            os,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ui_sets: sets,
+        ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+    })
+    .unwrap()
+}
+
+#[test]
+fn cloud_only_dictation_hides_loopback_toggle_and_protocol_row() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        revision: 1,
+        include_loopback_choice: false,
+        allow_loopback: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        target_model: None,
+        language: None,
+        prompt: None,
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+
+    app.wait_for("text:dictation-revision:1").unwrap();
+    let initial_status_queries = state
+        .lock()
+        .unwrap()
+        .query_log
+        .iter()
+        .filter(|entry| entry.as_str() == "settings.dictationStatus")
+        .count();
+    assert_eq!(initial_status_queries, 1);
+
+    // Dictation search items live under Dictation, no longer duplicated under General.
+    assert!(app.shows("general-has-dictation:false"));
+    let search_summary = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("dictation-search-ids:"))
+        .expect("dictation search ids text");
+    assert!(search_summary.contains("dictation-connection"));
+    assert!(search_summary.contains("dictation-allow-loopback"));
+    assert!(search_summary.contains("dictation-model"));
+
+    // Progressive disclosure: transcription section stays hidden while dictation is off.
+    assert!(!app.shows("Transcription"));
+
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Cloud · api.deepseek.com").unwrap();
+    assert!(app.shows("Official DeepSeek"));
+
+    // Cloud-only users never see the local-connection toggle or a single-option protocol row.
+    assert!(!app.shows("Allow local connections"));
+    assert!(!app.shows("Protocol"));
+    assert!(!app.shows("Settings Host"));
+}
+
+#[test]
+fn loopback_progressive_disclosure_fail_closed_and_sticky_footer_discard() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        revision: 1,
+        include_loopback_choice: true,
+        allow_loopback: false,
+        target_connection_id: "conn-local".into(),
+        target_protocol: "openai_audio_transcriptions".into(),
+        target_model: Some("whisper-large-v3-turbo".into()),
+        language: None,
+        prompt: None,
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+
+    // Enable dictation -> reveals local connection, fail-closed warning, local toggle, and model.
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Local · 127.0.0.1:8000").unwrap();
+    assert!(app.shows("Allow local connections"));
+    assert!(app.shows("Model"));
+    assert!(!app.shows("Protocol"));
+    assert!(app.shows(r#"Turn on "Allow local connections" to use this endpoint."#));
+
+    // Advanced fields stay collapsed until opened.
+    assert!(!app.shows("Language"));
+    app.press("text:Advanced").unwrap();
+    app.wait_for("text:Language").unwrap();
+    assert!(app.shows("Prompt"));
+
+    // Sticky footer stays hidden until a text field becomes dirty.
+    assert!(!app.shows("Discard changes"));
+
+    // Edit Model FIRST while dirty, then toggle Allow local connections on the same page.
+    app.type_text("label:Model", "-custom").unwrap();
+    app.wait_for("text:Discard changes").unwrap();
+    assert!(app.shows("Save"));
+
+    // Toggling Allow local connections commits rev 1 -> 2 and advances local draft baseline.
+    app.press("role:switch[Allow local connections]").unwrap();
+    app.wait_for_gone(
+        r#"text:Turn on "Allow local connections" to use this endpoint."#,
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(state.lock().unwrap().allow_loopback);
+    assert_eq!(state.lock().unwrap().revision, 2);
+
+    // Navigating away while dirty opens the standard SettingsDiscard confirmation dialog.
+    app.press("role:button[Settings section General]").unwrap();
+    app.wait_for("text:Discard unsaved changes?").unwrap();
+    assert!(app.shows("Keep editing"));
+
+    // Choosing Keep editing preserves the draft on Dictation.
+    app.press("text:Keep editing").unwrap();
+    app.wait_for_gone(
+        "text:Discard unsaved changes?",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(app.shows("Discard changes"));
+
+    // Pressing Save commits Model cleanly without false revision_conflict (expectedRevision = 2 -> 3).
+    app.press("role:button[Save dictation settings]").unwrap();
+    app.wait_for_gone("text:Discard changes", std::time::Duration::from_secs(3))
+        .unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(
+        final_state.target_model.as_deref(),
+        Some("whisper-large-v3-turbo-custom")
+    );
+    assert_eq!(final_state.revision, 3);
+    assert_eq!(final_state.seen_expected_revisions, vec![Some(1), Some(2)]);
+}
+
+#[test]
+fn revision_zero_baseline_still_detects_concurrent_conflict() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        revision: 0,
+        include_loopback_choice: true,
+        allow_loopback: true,
+        target_connection_id: "conn-local".into(),
+        target_protocol: "openai_audio_transcriptions".into(),
+        target_model: Some("whisper-1".into()),
+        language: None,
+        prompt: None,
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Local · 127.0.0.1:8000").unwrap();
+
+    // Edit Model while server is at revision 0.
+    app.type_text("label:Model", "-v0").unwrap();
+    app.wait_for("text:Discard changes").unwrap();
+
+    // Simulate a concurrent write from another window advancing server revision 0 -> 1.
+    state.lock().unwrap().revision = 1;
+
+    // Saving must send expectedRevision = 0 (not treat 0 as falsy), trigger revision_conflict,
+    // preserve the dirty draft, and surface the conflict notice WITHOUT a Retry button.
+    app.press("role:button[Save dictation settings]").unwrap();
+    app.wait_for(
+        "text:Dictation settings were updated elsewhere. Review your changes and save again.",
+    )
+    .unwrap();
+    assert!(app.shows("Discard changes"));
+    assert!(!app.shows("Retry"));
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.seen_expected_revisions, vec![Some(0)]);
+    assert_eq!(final_state.target_model.as_deref(), Some("whisper-1"));
+}
+
+#[test]
+fn add_connection_from_dictation_loads_catalog_revision_before_opening_providers() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        revision: 1,
+        include_loopback_choice: false,
+        allow_loopback: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        target_model: None,
+        language: None,
+        prompt: None,
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    // User has never visited Models yet; clicking Add a connection must load settings.connections
+    // first so connections.revision() is populated before entering the provider picker.
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI").unwrap();
+
+    let log = state.lock().unwrap().query_log.clone();
+    let conn_idx = log
+        .iter()
+        .position(|entry| entry == "settings.connections")
+        .expect("settings.connections must be queried to populate catalog revision");
+    let prov_idx = log
+        .iter()
+        .position(|entry| entry == "settings.providers")
+        .expect("settings.providers must be queried after opening new connection");
+    assert!(
+        conn_idx < prov_idx,
+        "expected settings.connections before settings.providers, got: {log:?}"
+    );
+}
+
+#[test]
+fn quick_tools_add_connection_hides_connection_list_on_load_failure() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-fail:".into()),
+        revision: 1,
+        fail_connections_query: true,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    // Clicking Add a connection when catalog load fails must show the problem view under
+    // "Add connection" and NEVER expose the full Models ConnectionList.
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:quick-title:Add connection").unwrap();
+    app.wait_for("text:Retry").unwrap();
+    assert!(!app.shows("Existing DeepSeek Connection"));
+}
+
+#[test]
+fn quick_tools_add_connection_saves_keyless_loopback_and_selects_it() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-loopback:".into()),
+        revision: 1,
+        include_loopback_choice: false,
+        allow_loopback: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    // Open Add a connection from Quick Tools -> pick OpenAI Compatible and enter loopback Base URL.
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI Compatible").unwrap();
+    assert!(!app.shows("Existing DeepSeek Connection"));
+    app.press("text:OpenAI Compatible").unwrap();
+    app.wait_for("label:Base URL").unwrap();
+    app.type_text("label:Base URL", "http://127.0.0.1:8000/v1")
+        .unwrap();
+
+    // Save WITHOUT entering an API key (credential.configured remains false).
+    // Keyless loopback endpoint must still trigger connectionSaved, return to Dictation,
+    // refresh dictationStatus, and auto-select conn-local.
+    app.press("role:button[Save connection]").unwrap();
+    app.wait_for("text:quick-title:Dictation").unwrap();
+    app.wait_for("text:Local · 127.0.0.1:8000").unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.target_connection_id, "conn-local");
+    assert!(!final_state.created_connection_credential_configured);
+}
+
+#[test]
+fn quick_tools_add_connection_saves_cloud_with_key_and_selects_it() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("quick-cloud:".into()),
+        revision: 1,
+        include_openai_choice: false,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Add a connection").unwrap();
+
+    app.press("text:Add a connection").unwrap();
+    app.wait_for("text:OpenAI").unwrap();
+    app.press("text:OpenAI").unwrap();
+    app.wait_for("label:API key").unwrap();
+    app.type_text("label:API key", "sk-test-1234").unwrap();
+    app.press("role:button[Save connection]").unwrap();
+
+    // Returns to Quick Tools Dictation, refreshes dictationStatus, and selects the new conn-openai.
+    app.wait_for("text:quick-title:Dictation").unwrap();
+    app.wait_for("text:Cloud · api.openai.com").unwrap();
+    let final_state = state.lock().unwrap();
+    assert_eq!(final_state.target_connection_id, "conn-openai");
+    assert!(final_state.created_connection_credential_configured);
+}
+
+#[test]
+fn non_local_windows_settings_hides_dictation_and_isolates_local_dictation_state() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("remote-wsl:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app_for_os(Arc::clone(&state), Os::Windows);
+
+    // Local dictation preferences load at revision 1, while the non-local settings instance
+    // redirects restored `dictation` to General and loads remote assistantPreferences (rev 99).
+    app.wait_for("text:dictation-revision:1").unwrap();
+    app.wait_for("text:Ada").unwrap();
+
+    // Non-local General preferences must NOT overwrite local dictationPreferences revision.
+    assert!(app.shows("dictation-revision:1"));
+    assert!(!app.shows("dictation-revision:99"));
+
+    // Dictation page and search entries are hidden on non-local targets.
+    assert!(!app.shows("Dictation"));
+    assert!(!app.shows("Enable dictation"));
+    let search_summary = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("dictation-search-ids:"))
+        .expect("dictation search ids text");
+    assert_eq!(search_summary, "dictation-search-ids:");
+
+    // Opening Add connection -> DeepSeek on a non-local target must NOT offer local dictation.
+    app.press("role:button[Settings section Models]").unwrap();
+    app.wait_for("text:Add connection").unwrap();
+    app.press("text:Add connection").unwrap();
+    app.wait_for("text:DeepSeek").unwrap();
+    app.press("text:DeepSeek").unwrap();
+    app.wait_for("label:API key").unwrap();
+    assert!(!app.shows("Use for dictation"));
+}
+
+#[test]
+fn local_windows_models_add_deepseek_offers_dictation_toggle() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("local-win:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app_for_os(Arc::clone(&state), Os::Windows);
+    app.wait_for("text:Enable dictation").unwrap();
+
+    app.press("role:button[Settings section Models]").unwrap();
+    app.wait_for("text:Add connection").unwrap();
+    app.press("text:Add connection").unwrap();
+    app.wait_for("text:DeepSeek").unwrap();
+    app.press("text:DeepSeek").unwrap();
+    app.wait_for("label:API key").unwrap();
+    assert!(app.shows("Use for dictation"));
+}
+
+#[test]
+fn hold_input_to_dictate_defaults_off_and_toggles_when_enabled() {
+    let state = Arc::new(Mutex::new(DictationHostState {
+        storage_prefix: Some("hold-toggle:".into()),
+        revision: 1,
+        target_connection_id: "conn-ds".into(),
+        target_protocol: "deepseek_tools_asr".into(),
+        ..Default::default()
+    }));
+    let mut app = dictation_settings_app(Arc::clone(&state));
+    app.wait_for("text:Enable dictation").unwrap();
+    let hold_switch = "role:switch[Hold input to dictate]";
+    app.wait_for(hold_switch).unwrap();
+
+    // Off and disabled while dictation is off.
+    let initial = app.screen().accessibility_state(hold_switch).unwrap();
+    assert_eq!(initial.checked, Some(nsh_core::Checked::False));
+    assert!(initial.disabled);
+
+    // Enable dictation first: switch becomes interactive and remains off by default.
+    app.press("role:switch[Enable dictation]").unwrap();
+    app.wait_for("text:Transcription").unwrap();
+    let enabled_before = app.screen().accessibility_state(hold_switch).unwrap();
+    assert_eq!(enabled_before.checked, Some(nsh_core::Checked::False));
+    assert!(!enabled_before.disabled);
+
+    // Toggle "Hold input to dictate" on and verify checked state flips to True.
+    app.press(hold_switch).unwrap();
+    app.wait_until(
+        "hold-input-to-dictate checked",
+        std::time::Duration::from_secs(3),
+        |screen| {
+            screen
+                .accessibility_state(hold_switch)
+                .ok()
+                .and_then(|s| s.checked)
+                == Some(nsh_core::Checked::True)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        app.screen()
+            .accessibility_state(hold_switch)
+            .unwrap()
+            .checked,
+        Some(nsh_core::Checked::True)
+    );
+}

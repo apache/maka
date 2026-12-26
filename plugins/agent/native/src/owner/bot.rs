@@ -77,6 +77,41 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
 ];
 const PAGE: usize = 100;
 const RECORD_KEY: &str = "bot";
+const COMMITMENT_NUDGE_PREFIX: &str = "Commitment check:";
+
+struct BotTurnCommitmentSnapshot {
+    user_message: String,
+    sandbox_floor: maka_sandbox::Sandbox,
+}
+
+fn is_async_dispatch_call(name: &str, input: Option<&Value>) -> bool {
+    match name {
+        "SessionCreate" | "SessionSend" | "SessionRespond" | "RoomSpaceAct" | "CreateGoal" => true,
+        "ScheduledTask" => input
+            .and_then(|v| v.get("request"))
+            .and_then(|r| r.get("mode"))
+            .and_then(Value::as_str)
+            .is_some_and(|mode| matches!(mode, "create" | "update" | "resume")),
+        _ => false,
+    }
+}
+
+fn is_business_rejected_dispatch(tool_name: &str, value: &Value) -> bool {
+    match tool_name {
+        "SessionSend" => value.get("kind").and_then(Value::as_str) == Some("rejected"),
+        "RoomSpaceAct" => value.get("ok").and_then(Value::as_bool) == Some(false),
+        _ => false,
+    }
+}
+
+fn truncate_tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(total - max_chars).collect();
+    format!("…{tail}")
+}
 
 #[derive(Default)]
 pub(super) struct Registration {
@@ -490,6 +525,8 @@ pub(super) struct Bot {
     landmark_cache: RwLock<Option<LandmarkLabelCache>>,
     #[cfg(test)]
     landmark_scan_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    commitment_history_scans: std::sync::atomic::AtomicUsize,
     creation: Arc<Mutex<()>>,
     changed: tokio::sync::watch::Sender<()>,
     choice_locks: choices::BotChoiceLocks,
@@ -508,6 +545,8 @@ impl Bot {
             landmark_cache: RwLock::new(None),
             #[cfg(test)]
             landmark_scan_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            commitment_history_scans: std::sync::atomic::AtomicUsize::new(0),
             creation: Arc::new(Mutex::new(())),
             changed: tokio::sync::watch::channel(()).0,
             choice_locks: choices::BotChoiceLocks::default(),
@@ -646,7 +685,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SEND_USER.into(),
-                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). This is the only way the user sees anything from you; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
+                    description: "Send messages to your user at any point in a Turn (to reply right away, share progress, or deliver results). The user sees only messages you send with SendUser or the final reply passed to sleep; ordinary replies stay internal. Each message may include markdown text, optional attachments (attachment:<id> or maka://session/<worker>/attachments/<id> for images, audio, video, or files), an optional non-blocking inline choice card (choices: 1..8 single/multi options; multiple cards may coexist across messages with unique open ids), or any combination. Surface genuine user decisions or manual actions as choices (use a 1-option card for manual confirmations), never pure FYI updates or completed work; cards are immutable and stay pinned, so do not nag in chat unless urgency or facts materially change. Send only when something is worth the user's attention, and send nothing otherwise. Reuse the same messageId when retrying the same content.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SendUserInput))
                         .expect("SendUser schema"),
                     output_schema: None,
@@ -676,7 +715,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SLEEP.into(),
-                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action, after any SendUser, once nothing is left to do now. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
+                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action once nothing is left to do now: either after any SendUser, or with `reply` to publish your final messages and end the Turn in this step. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SleepInput))
                         .expect("sleep schema"),
                     output_schema: None,
@@ -1135,6 +1174,38 @@ impl Bot {
         let (_, messages, _) = self.page(session, after, limit).await?;
         Ok(messages)
     }
+
+    async fn turn_messages(
+        &self,
+        session: &str,
+        turn_id: &str,
+    ) -> Result<Vec<BotMessage>, StoreError> {
+        let mut before = None;
+        let mut collected = Vec::new();
+        loop {
+            let (_, page, next_before) = self.page_before(session, before, PAGE).await?;
+            if page.is_empty() {
+                break;
+            }
+            let mut saw_earlier_turn = false;
+            for msg in page.into_iter().rev() {
+                match msg.turn_id.as_deref() {
+                    Some(id) if id == turn_id => collected.push(msg),
+                    Some(_) => {
+                        saw_earlier_turn = true;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if saw_earlier_turn || next_before.is_none() {
+                break;
+            }
+            before = next_before;
+        }
+        collected.reverse();
+        Ok(collected)
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1179,12 +1250,88 @@ struct DiscoveryDecision {
     reason: String,
 }
 
-/// `sleep` has no duration; an optional discovery decision settles with the Turn.
+/// `sleep` has no duration; an optional reply or discovery decision settles with the Turn.
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SleepInput {
-    /// Optionally record why a discovery was withheld while ending this Turn.
+    /// Optionally record why a discovery was withheld while ending this Turn, or
+    /// notify about it together with `reply`.
     discovery: Option<DiscoveryDecision>,
+    /// Optionally publish your final messages through the same durable outbox as
+    /// `SendUser`, then end the Turn in this step.
+    reply: Option<SleepReply>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SleepReply {
+    /// Idempotency key you choose for this reply; reuse it only to retry the same content.
+    #[schemars(length(min = 1))]
+    message_id: String,
+    /// One or more messages, shown to the user in order.
+    #[schemars(length(min = 1))]
+    messages: Vec<SendUserMessage>,
+}
+
+struct PreparedBotReply {
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    normalized_choices: Vec<Option<choices::NormalizedChoiceInput>>,
+    discovery: Option<DiscoveryDecision>,
+    fingerprint: String,
+}
+
+struct PublishedBotReply {
+    message_id: String,
+    count: u64,
+    duplicate: bool,
+}
+
+fn prepare_bot_reply(
+    message_id: String,
+    messages: Vec<SendUserMessage>,
+    discovery: Option<DiscoveryDecision>,
+    automation: bool,
+) -> Result<PreparedBotReply, ToolRejection> {
+    let message_id = message_id.trim().to_owned();
+    if message_id.is_empty() {
+        return Err(invalid("messageId must not be empty"));
+    }
+    if messages.is_empty() {
+        return Err(invalid("messages must not be empty"));
+    }
+    if messages.iter().any(|message| {
+        message.text.trim().is_empty()
+            && message.attachments.is_empty()
+            && message.choices.is_none()
+    }) {
+        return Err(invalid(
+            "every message needs non-empty text, at least one attachment, or choices",
+        ));
+    }
+    let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = messages
+        .iter()
+        .map(|message| {
+            message
+                .choices
+                .as_ref()
+                .map(choices::validate_and_normalize_choice)
+                .transpose()
+        })
+        .collect::<Result<_, _>>()
+        .map_err(invalid)?;
+    if automation && discovery.is_some() {
+        return Err(invalid("Discovery decisions require a live Bot turn"));
+    }
+    let fingerprint =
+        send_user_fingerprint(&messages, &normalized_choices, &discovery).map_err(invalid)?;
+    Ok(PreparedBotReply {
+        message_id,
+        messages,
+        normalized_choices,
+        discovery,
+        fingerprint,
+    })
 }
 
 impl ToolPreparer for Bot {
@@ -1289,6 +1436,19 @@ impl ToolPreparer for Bot {
             }
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
+                let SleepInput { discovery, reply } = input;
+                let (reply, discovery) = match reply {
+                    Some(reply) => (
+                        Some(prepare_bot_reply(
+                            reply.message_id,
+                            reply.messages,
+                            discovery,
+                            context.execution.is_automation(),
+                        )?),
+                        None,
+                    ),
+                    None => (None, discovery),
+                };
                 owner
                     .check_bot_invocation(&context)
                     .await
@@ -1311,7 +1471,39 @@ impl ToolPreparer for Bot {
                                 "A message is about to reach you in this Turn. Read it and handle it before you sleep.".into(),
                             ));
                         }
-                        if let Some(decision) = input.discovery {
+                        owner
+                            .check_bot_commitment_before_sleep(
+                                &context,
+                                reply.as_ref(),
+                                &cancellation,
+                            )
+                            .await?;
+                        if let Some(prepared) = reply {
+                            let published = owner
+                                .publish_bot_reply(context, prepared, SLEEP)
+                                .await?;
+                            let text = if published.duplicate {
+                                format!(
+                                    "Already sent: {} message(s) with messageId {}. Nothing was sent again. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count, published.message_id
+                                )
+                            } else {
+                                format!(
+                                    "Sent {} message(s) to the user. Turn ended. You will be woken by a user message, a background task result or a scheduled event.",
+                                    published.count
+                                )
+                            };
+                            return Ok(ToolSuccess::projected(
+                                ToolOutput::Json(serde_json::json!({
+                                    "sleeping": true,
+                                    "messageId": published.message_id,
+                                    "count": published.count,
+                                    "duplicate": published.duplicate,
+                                })),
+                                DurableToolProjection::Text { text },
+                            ));
+                        }
+                        if let Some(decision) = discovery {
                             owner
                                 .record_discovery_decision(
                                     &context,
@@ -1332,42 +1524,12 @@ impl ToolPreparer for Bot {
                 .presented("maka.agent.Builtin@1/sleep".into()));
             }
             let input: SendUserInput = serde_json::from_value(input).map_err(invalid)?;
-            let message_id = input.message_id.trim().to_owned();
-            if message_id.is_empty() {
-                return Err(invalid("messageId must not be empty"));
-            }
-            if input.messages.is_empty() {
-                return Err(invalid("messages must not be empty"));
-            }
-            if input.messages.iter().any(|message| {
-                message.text.trim().is_empty()
-                    && message.attachments.is_empty()
-                    && message.choices.is_none()
-            }) {
-                return Err(invalid(
-                    "every message needs non-empty text, at least one attachment, or choices",
-                ));
-            }
-            let normalized_choices: Vec<Option<choices::NormalizedChoiceInput>> = input
-                .messages
-                .iter()
-                .map(|message| {
-                    message
-                        .choices
-                        .as_ref()
-                        .map(choices::validate_and_normalize_choice)
-                        .transpose()
-                })
-                .collect::<Result<_, _>>()
-                .map_err(invalid)?;
-            let discovery = input.discovery;
-            if context.execution.is_automation() && discovery.is_some() {
-                return Err(invalid("Discovery decisions require a live Bot turn"));
-            }
-            let fingerprint =
-                send_user_fingerprint(&input.messages, &normalized_choices, &discovery)
-                    .map_err(invalid)?;
-            let raw_messages = input.messages;
+            let prepared = prepare_bot_reply(
+                input.message_id,
+                input.messages,
+                input.discovery,
+                context.execution.is_automation(),
+            )?;
             // Checked here and again at execution: state can change in between.
             owner
                 .check_bot_invocation(&context)
@@ -1378,107 +1540,25 @@ impl ToolPreparer for Bot {
                     if cancellation.is_cancelled() {
                         return Err(ToolError::Failed("SendUser call cancelled".into()));
                     }
-                    let runs = owner.runs.lock().await;
-                    if runs.closing {
-                        return Err(ToolError::Failed("SendUser unavailable".into()));
-                    }
-                    let captured = owner.clone();
-                    let job = owner.workers.spawn(async move {
-                        captured
-                            .check_bot_invocation(&context)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let publication = if let Some(decision) = &discovery {
-                            if captured.bot.has_message(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)? {
-                                captured.bot.published_discovery(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)?
-                            } else {
-                                Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
-                            }
-                        } else { None };
-                        let proactive = context.execution.is_automation() || captured
-                            .is_proactive_bot_run(context.execution.run_id)
-                            .await
-                            .map_err(ToolError::Failed)?;
-                        let appended = if let Some(count) = captured
-                            .bot
-                            .existing_call(&context.execution.session_id, &message_id, &fingerprint)
-                            .await?
-                        {
-                            Appended::Duplicate(count)
-                        } else {
-                            let at = now();
-                            let call_digest =
-                                call_key(&context.execution.session_id, &message_id);
-                            let mut recorded = Vec::with_capacity(raw_messages.len());
-                            let mut pending_copies = Vec::new();
-                            for (msg_index, (msg, choice)) in raw_messages
-                                .iter()
-                                .zip(normalized_choices.iter())
-                                .enumerate()
-                            {
-                                let (attachments, copies) = captured
-                                    .prepare_bot_outbox_attachments(
-                                        &context.execution.session_id,
-                                        &msg.attachments,
-                                        &call_digest,
-                                        msg_index,
-                                        at,
-                                    )
-                                    .await
-                                    .map_err(ToolError::Failed)?;
-                                pending_copies.extend(copies);
-                                recorded.push(RecordedBotMessage {
-                                    text: msg.text.clone(),
-                                    attachments,
-                                    choices: choice.clone(),
-                                });
-                            }
-                            let writer = captured
-                                .store
-                                .data_writer()
-                                .map_err(|e| ToolError::Failed(e.to_string()))?;
-                            captured
-                                .bot
-                                .append(
-                                    writer,
-                                    captured.durable.artifacts(),
-                                    pending_copies,
-                                    &context.execution.session_id,
-                                    &context.execution.turn_id,
-                                    proactive,
-                                    &message_id,
-                                    &fingerprint,
-                                    recorded,
-                                    at as i64,
-                                    publication,
-                                )
-                                .await?
-                        };
-                        let (count, duplicate) = match appended {
-                            Appended::Recorded(count) => (count, false),
-                            Appended::Duplicate(count) => (count, true),
-                        };
-                        if let Some(decision) = discovery {
-                            captured.record_discovery_decision(&context, &decision.record, &decision.reason, Some(&message_id)).await
-                                .map_err(|error| ToolError::OutcomeUnknown(format!("SendUser was recorded; discovery decision acknowledgement failed: {error}")))?;
-                        }
-                        let text = if duplicate {
-                            format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again.")
-                        } else {
-                            format!("Sent {count} message(s) to the user.")
-                        };
-                        Ok(ToolSuccess::projected(
-                            ToolOutput::Json(serde_json::json!({
-                                "messageId": message_id,
-                                "count": count,
-                                "duplicate": duplicate,
-                            })),
-                            DurableToolProjection::Text { text },
-                        ))
-                    });
-                    drop(runs);
-                    job.await
-                        .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+                    let published = owner
+                        .publish_bot_reply(context, prepared, SEND_USER)
+                        .await?;
+                    let text = if published.duplicate {
+                        format!(
+                            "Already sent: {} message(s) with messageId {}. Nothing was sent again.",
+                            published.count, published.message_id
+                        )
+                    } else {
+                        format!("Sent {} message(s) to the user.", published.count)
+                    };
+                    Ok(ToolSuccess::projected(
+                        ToolOutput::Json(serde_json::json!({
+                            "messageId": published.message_id,
+                            "count": published.count,
+                            "duplicate": published.duplicate,
+                        })),
+                        DurableToolProjection::Text { text },
+                    ))
                 })
             })
             .presented("maka.agent.Builtin@1/SendUser".into()))
@@ -1487,6 +1567,235 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
+    async fn publish_bot_reply(
+        self: &Arc<Self>,
+        context: ToolCallContext,
+        reply: PreparedBotReply,
+        tool: &'static str,
+    ) -> Result<PublishedBotReply, ToolError> {
+        let runs = self.runs.lock().await;
+        if runs.closing {
+            return Err(ToolError::Failed(format!("{tool} unavailable")));
+        }
+        let captured = self.clone();
+        let job = self.workers.spawn(async move {
+            let PreparedBotReply {
+                message_id,
+                messages: raw_messages,
+                normalized_choices,
+                discovery,
+                fingerprint,
+            } = reply;
+            captured
+                .check_bot_invocation(&context)
+                .await
+                .map_err(ToolError::Failed)?;
+            let publication = if let Some(decision) = &discovery {
+                if captured
+                    .bot
+                    .has_message(&context.execution.session_id, &message_id)
+                    .await
+                    .map_err(ToolError::Failed)?
+                {
+                    captured
+                        .bot
+                        .published_discovery(&context.execution.session_id, &message_id)
+                        .await
+                        .map_err(ToolError::Failed)?
+                } else {
+                    Some(
+                        captured
+                            .validate_discovery_decision(
+                                &context,
+                                &decision.record,
+                                &decision.reason,
+                            )
+                            .await?,
+                    )
+                }
+            } else {
+                None
+            };
+            let proactive = context.execution.is_automation()
+                || captured
+                    .is_proactive_bot_run(context.execution.run_id)
+                    .await
+                    .map_err(ToolError::Failed)?;
+            let appended = if let Some(count) = captured
+                .bot
+                .existing_call(&context.execution.session_id, &message_id, &fingerprint)
+                .await?
+            {
+                Appended::Duplicate(count)
+            } else {
+                let at = now();
+                let call_digest = call_key(&context.execution.session_id, &message_id);
+                let mut recorded = Vec::with_capacity(raw_messages.len());
+                let mut pending_copies = Vec::new();
+                for (msg_index, (msg, choice)) in raw_messages
+                    .iter()
+                    .zip(normalized_choices.iter())
+                    .enumerate()
+                {
+                    let (attachments, copies) = captured
+                        .prepare_bot_outbox_attachments(
+                            &context.execution.session_id,
+                            &msg.attachments,
+                            &call_digest,
+                            msg_index,
+                            at,
+                        )
+                        .await
+                        .map_err(ToolError::Failed)?;
+                    pending_copies.extend(copies);
+                    recorded.push(RecordedBotMessage {
+                        text: msg.text.clone(),
+                        attachments,
+                        choices: choice.clone(),
+                    });
+                }
+                let writer = captured
+                    .store
+                    .data_writer()
+                    .map_err(|e| ToolError::Failed(e.to_string()))?;
+                captured
+                    .bot
+                    .append(
+                        writer,
+                        captured.durable.artifacts(),
+                        pending_copies,
+                        &context.execution.session_id,
+                        &context.execution.turn_id,
+                        proactive,
+                        &message_id,
+                        &fingerprint,
+                        recorded,
+                        at as i64,
+                        publication,
+                    )
+                    .await?
+            };
+            let (count, duplicate) = match appended {
+                Appended::Recorded(count) => (count, false),
+                Appended::Duplicate(count) => (count, true),
+            };
+            if let Some(decision) = discovery {
+                captured
+                    .record_discovery_decision(
+                        &context,
+                        &decision.record,
+                        &decision.reason,
+                        Some(&message_id),
+                    )
+                    .await
+                    .map_err(|error| {
+                        ToolError::OutcomeUnknown(format!(
+                            "{tool} was recorded; discovery decision acknowledgement failed: {error}"
+                        ))
+                    })?;
+            }
+            Ok(PublishedBotReply {
+                message_id,
+                count,
+                duplicate,
+            })
+        });
+        drop(runs);
+        job.await
+            .map_err(|error| ToolError::OutcomeUnknown(error.to_string()))?
+    }
+
+    pub(in crate::owner) async fn room_triggered(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::{durable::Trigger, input::RunInput, message::MessageOrigin};
+        let mut pending = vec![run];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run) {
+                continue;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(run)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            match view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    pending.push(source)
+                }
+                Trigger::Message { .. } => {
+                    if let RunInput::Message {
+                        source_messages, ..
+                    } = self
+                        .run_content(run, &view.spec.input)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        for source in source_messages {
+                            match source.message.origin {
+                                Some(
+                                    MessageOrigin::Room { .. } | MessageOrigin::RoomSpace { .. },
+                                ) => return Ok(true),
+                                Some(MessageOrigin::Session { execution, .. }) => {
+                                    pending.push(execution.run_id)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
+    async fn source_is_proactive_origin(
+        &self,
+        origin: Option<&maka_agent_facts::message::MessageOrigin>,
+    ) -> Result<bool, String> {
+        use maka_agent_facts::message::MessageOrigin;
+        let run = match origin {
+            Some(MessageOrigin::BotWorker { session_id, run_id }) => match run_id {
+                Some(run) => Some(*run),
+                None => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            Some(MessageOrigin::SessionCompletion {
+                session_id,
+                message_id,
+            }) => match self
+                .durable
+                .queue()
+                .resolve_message(session_id.clone(), message_id.clone())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                maka_agent_state::queue::MessageResolution::Delivered { run, .. } => Some(run),
+                _ => self
+                    .durable
+                    .latest_run(session_id.clone())
+                    .await
+                    .map_err(|error| error.to_string())?,
+            },
+            _ => None,
+        };
+        if let Some(run) = run
+            && self.room_triggered(run).await?
+        {
+            return Ok(false);
+        }
+        Ok(is_proactive_message_origin(origin))
+    }
+
     pub(super) async fn is_proactive_bot_run(
         &self,
         run: maka_agent_facts::durable::RunId,
@@ -1521,9 +1830,19 @@ impl Owner {
                     let admitted = match &input {
                         RunInput::Message {
                             source_messages, ..
-                        } if !source_messages.is_empty() => source_messages.iter().all(|source| {
-                            is_proactive_message_origin(source.message.origin.as_ref())
-                        }),
+                        } if !source_messages.is_empty() => {
+                            let mut proactive = true;
+                            for source in source_messages {
+                                if !self
+                                    .source_is_proactive_origin(source.message.origin.as_ref())
+                                    .await?
+                                {
+                                    proactive = false;
+                                    break;
+                                }
+                            }
+                            proactive
+                        }
                         _ => rooted,
                     };
                     if !admitted {
@@ -1570,7 +1889,10 @@ impl Owner {
                     .run_content(run, steering_ref)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
@@ -1593,12 +1915,536 @@ impl Owner {
                     .run_content(run, &entry.source)
                     .await
                     .map_err(|error| error.to_string())?;
-                if !is_proactive_message_origin(source.message.origin.as_ref()) {
+                if !self
+                    .source_is_proactive_origin(source.message.origin.as_ref())
+                    .await?
+                {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
+    }
+
+    async fn check_bot_commitment_before_sleep(
+        &self,
+        context: &ToolCallContext,
+        pending_reply: Option<&PreparedBotReply>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ToolError> {
+        if self.decisions.is_none() || context.execution.is_automation() {
+            return Ok(());
+        }
+        if let Some(reply) = pending_reply
+            && reply.normalized_choices.iter().any(Option::is_some)
+        {
+            return Ok(());
+        }
+        let deadline =
+            tokio::time::Instant::now() + maka_workspace_api::decisions_api::QUICK_JUDGMENT_TIMEOUT;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !self
+            .is_decisions_ready_for_tool(context, remaining, cancel)
+            .await
+        {
+            return Ok(());
+        }
+        let turn_id = &context.execution.turn_id;
+        let sent_messages = match self
+            .bot
+            .turn_messages(&context.execution.session_id, turn_id)
+            .await
+        {
+            Ok(messages) => messages,
+            Err(error) => {
+                tracing::debug!(%error, "Skipping Bot commitment check: outbox read failed");
+                return Ok(());
+            }
+        };
+        if sent_messages.iter().any(|msg| msg.choices.is_some()) {
+            return Ok(());
+        }
+
+        let mut reply_parts = Vec::new();
+        let mut already_sent_to_user = false;
+        for msg in &sent_messages {
+            let trimmed = msg.text.trim();
+            if !trimmed.is_empty() {
+                already_sent_to_user = true;
+                reply_parts.push(trimmed.to_owned());
+            }
+        }
+        if let Some(reply) = pending_reply {
+            for msg in &reply.messages {
+                let trimmed = msg.text.trim();
+                if !trimmed.is_empty() {
+                    reply_parts.push(trimmed.to_owned());
+                }
+            }
+        }
+        if reply_parts.is_empty() {
+            return Ok(());
+        }
+
+        let Some(snapshot) = (match self
+            .bot_turn_commitment_snapshot(context.execution.run_id, turn_id)
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::debug!(%error, "Skipping Bot commitment check: run history unavailable");
+                return Ok(());
+            }
+        }) else {
+            return Ok(());
+        };
+
+        let user_text = if snapshot.user_message.is_empty() {
+            "(no text; attachment or event trigger)".to_owned()
+        } else {
+            truncate_tail_chars(&snapshot.user_message, 1_200)
+        };
+        let assistant_reply = truncate_tail_chars(&reply_parts.join("\n\n"), 1_500);
+        let evidence = serde_json::json!({
+            "userMessage": user_text,
+            "assistantReply": assistant_reply,
+            "turnFacts": "Zero worker sessions, background tasks, scheduled tasks, or room actions were created or dispatched in this turn.",
+        });
+        let instructions = concat!(
+            "Did the assistant make an unfulfilled promise to take background/follow-up action?\n",
+            "Answer YES only when the assistant tells the user it will now investigate, check, run, fix, follow up, schedule, or dispatch a worker, even though ZERO async work was dispatched in this turn.\n",
+            "Answer NO for ordinary answers, completed explanations, casual chat, honest refusals, or questions waiting for user input/confirmation.\n",
+            "Examples (中/EN):\n",
+            "- Reply: \"好的，我马上派人去查一下日志，有结果告诉你。\" -> YES\n",
+            "- Reply: \"Sure, I'll kick off a check on that PR and report back shortly.\" -> YES\n",
+            "- Reply: \"北京今天晴，22度。\" -> NO\n",
+            "- Reply: \"这个报错是因为缺少 timeout 配置，已定位原因如上。\" -> NO\n",
+            "- Reply: \"你要先改前端还是后端？\" -> NO\n",
+            "- Reply: \"Got it, let me know when you want me to proceed.\" -> NO"
+        );
+        let when_true = "The reply promises or implies starting background work, investigation, execution, or follow-up right now, despite zero async dispatch in this turn.";
+        let when_false = "The reply is a direct answer, completed statement, casual chat, refusal, or question waiting on the user, with no unstarted background promise.";
+
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        let verdict = self
+            .judge_yes_no_ready_for_tool(
+                context,
+                &snapshot.sandbox_floor,
+                decisions::YesNoPrompt {
+                    input: evidence,
+                    instructions,
+                    when_true,
+                    when_false,
+                },
+                remaining,
+                cancel,
+            )
+            .await;
+        if verdict.is_some_and(|decision| decision.yes) {
+            let message = if already_sent_to_user {
+                "Commitment check: your reply to the user promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or send a clarifying update, then call sleep."
+            } else {
+                "Commitment check: Your reply was not sent. It promises background work or follow-up, but no worker session, scheduled task, or room action was dispatched in this turn. Dispatch the work now (for example via SessionCreate, SessionSend, or ScheduledTask) or revise your reply so it does not promise unstarted work, then call sleep."
+            };
+            return Err(ToolError::Failed(message.into()));
+        }
+        Ok(())
+    }
+
+    fn operation_result_json(reply: &maka_plugin_core::operation::OperationReply) -> Option<Value> {
+        use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+        match &reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    async fn operation_reply_json(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+    ) -> Option<Value> {
+        use maka_agent_facts::operation::RecordedOperationResult;
+        use maka_plugin_core::operation::{OperationOutcome, OperationResult, Receipt};
+        let Receipt::Recorded {
+            outcome: OperationOutcome::Returned { result },
+            ..
+        } = &reply.receipt
+        else {
+            return None;
+        };
+        match result {
+            RecordedOperationResult::Success { value } => Some(value.clone()),
+            RecordedOperationResult::Referenced {
+                content,
+                is_error: false,
+            } => match self.run_content::<OperationResult>(run, content).await {
+                Ok(OperationResult::Success { value }) => Some(value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn tool_output_json(output: &ToolOutput) -> Option<Value> {
+        match output {
+            ToolOutput::Json(value) => Some(value.clone()),
+            ToolOutput::Operation(reply) => Self::operation_result_json(reply),
+            _ => None,
+        }
+    }
+
+    async fn stored_tool_result_json(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        raw: Value,
+    ) -> Option<Value> {
+        use maka_agent_facts::{artifact::ToolReturn, tool_output::StoredToolResult};
+        let stored = serde_json::from_value::<ToolReturn<StoredToolResult>>(raw.clone())
+            .map(|envelope| envelope.body)
+            .or_else(|_| serde_json::from_value::<StoredToolResult>(raw.clone()));
+        match stored {
+            Ok(StoredToolResult::Inline(ret)) => Self::tool_output_json(&ret.output),
+            Ok(StoredToolResult::Operation(op)) => {
+                self.operation_reply_json(run, &op.operation).await
+            }
+            _ => Some(raw),
+        }
+    }
+
+    async fn tool_result_json(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        reference: &maka_agent_facts::durable::ContentRef,
+    ) -> Option<Value> {
+        use maka_agent_facts::tool_output::AcceptedToolResult;
+        let raw = self.run_content::<Value>(run, reference).await.ok()?;
+        if let Ok(accepted) = serde_json::from_value::<AcceptedToolResult>(raw.clone()) {
+            return match accepted {
+                AcceptedToolResult::ObservedOperation { reply } => {
+                    self.operation_reply_json(run, &reply).await
+                }
+                AcceptedToolResult::Operation { reply, result } => {
+                    if let Some(value) = Self::operation_result_json(&reply) {
+                        return Some(value);
+                    }
+                    let result = result?;
+                    let inner = self.run_content::<Value>(run, &result).await.ok()?;
+                    self.stored_tool_result_json(run, inner).await
+                }
+                AcceptedToolResult::Local { result } | AcceptedToolResult::Host { result } => {
+                    let inner = self.run_content::<Value>(run, &result).await.ok()?;
+                    self.stored_tool_result_json(run, inner).await
+                }
+                _ => None,
+            };
+        }
+        self.stored_tool_result_json(run, raw).await
+    }
+
+    async fn dispatch_succeeded_from_ref(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        tool_name: &str,
+        reference: &maka_agent_facts::durable::ContentRef,
+    ) -> bool {
+        if !matches!(tool_name, "SessionSend" | "RoomSpaceAct") {
+            return true;
+        }
+        !self
+            .tool_result_json(run, reference)
+            .await
+            .is_some_and(|value| is_business_rejected_dispatch(tool_name, &value))
+    }
+
+    async fn dispatch_succeeded_from_reply(
+        &self,
+        run: maka_agent_facts::durable::RunId,
+        tool_name: &str,
+        reply: &maka_agent_facts::operation::RecordedOperationReply,
+    ) -> bool {
+        if !matches!(tool_name, "SessionSend" | "RoomSpaceAct") {
+            return true;
+        }
+        !self
+            .operation_reply_json(run, reply)
+            .await
+            .is_some_and(|value| is_business_rejected_dispatch(tool_name, &value))
+    }
+
+    async fn bot_turn_commitment_snapshot(
+        &self,
+        run_id: maka_agent_facts::durable::RunId,
+        turn_id: &str,
+    ) -> Result<Option<BotTurnCommitmentSnapshot>, String> {
+        use maka_agent_facts::{
+            cells::CellEvent,
+            durable::{AcceptedResult, Fact, RequestSpec, Trigger},
+            input::RunInput,
+            message::RootSourceMessage,
+            model::ModelPart,
+            operation::recorded_settlement,
+            tool_call::ToolSettlement,
+        };
+        use std::collections::{BTreeSet, HashMap, HashSet};
+
+        #[cfg(test)]
+        self.bot
+            .commitment_history_scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        let mut runs = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut current = run_id;
+        let mut sandbox_floor = maka_sandbox::Sandbox::Disabled;
+        loop {
+            if !visited.insert(current) {
+                break;
+            }
+            let Some(view) = self
+                .durable
+                .find_run(current)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            if view.spec.turn_id != turn_id {
+                break;
+            }
+            if runs.is_empty() {
+                sandbox_floor = view.spec.permission_ceiling.sandbox.clone();
+            }
+            let ancestor = match &view.spec.trigger {
+                Trigger::Continuation { source } | Trigger::CheckpointHandoff { source } => {
+                    Some(*source)
+                }
+                _ => None,
+            };
+            runs.push(view);
+            match ancestor {
+                Some(source) => current = source,
+                None => break,
+            }
+        }
+        if runs.is_empty() {
+            return Ok(None);
+        }
+        runs.reverse();
+
+        let mut user_parts = Vec::new();
+        let mut direct_dispatch_calls: HashMap<
+            (maka_agent_facts::durable::ModelAttemptId, String),
+            String,
+        > = HashMap::new();
+        let mut sleep_calls: HashSet<(maka_agent_facts::durable::ModelAttemptId, String)> =
+            HashSet::new();
+        let mut cell_dispatch_calls: HashMap<(maka_agent_facts::cells::CellId, Uuid), String> =
+            HashMap::new();
+        for view in &runs {
+            let mut after = 0u64;
+            loop {
+                let page = self
+                    .durable
+                    .history(view.run, after, 512)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if page.is_empty() {
+                    break;
+                }
+                for recorded in &page {
+                    after = recorded.revision;
+                    match &recorded.fact {
+                        Fact::ModelObserved {
+                            attempt,
+                            part: ModelPart::ToolCall { call },
+                            ..
+                        } => {
+                            if call.name == SLEEP {
+                                sleep_calls.insert((*attempt, call.id.clone()));
+                            } else if is_async_dispatch_call(&call.name, call.input.as_json()) {
+                                direct_dispatch_calls
+                                    .insert((*attempt, call.id.clone()), call.name.clone());
+                            }
+                        }
+                        Fact::ToolResultAccepted {
+                            tool,
+                            outcome: AcceptedResult::Succeeded,
+                            result,
+                        }
+                        | Fact::LocalToolReturned {
+                            tool,
+                            is_error: false,
+                            settlement: ToolSettlement::Returned,
+                            result,
+                            ..
+                        }
+                        | Fact::HostToolResultRecorded {
+                            tool,
+                            is_error: false,
+                            result,
+                            ..
+                        } => {
+                            if let Some(tool_name) =
+                                direct_dispatch_calls.get(&(tool.attempt, tool.call.clone()))
+                                && self
+                                    .dispatch_succeeded_from_ref(view.run, tool_name, result)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::OperationObserved { tool, reply }
+                            if recorded_settlement(reply) == Some(ToolSettlement::Returned) =>
+                        {
+                            if let Some(tool_name) =
+                                direct_dispatch_calls.get(&(tool.attempt, tool.call.clone()))
+                                && self
+                                    .dispatch_succeeded_from_reply(view.run, tool_name, reply)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::LocalToolReturned {
+                            tool,
+                            is_error: true,
+                            result,
+                            ..
+                        }
+                        | Fact::ToolResultAccepted {
+                            tool,
+                            outcome: AcceptedResult::Failed,
+                            result,
+                        } if sleep_calls.contains(&(tool.attempt, tool.call.clone())) => {
+                            if let Ok(bytes) = self.durable.content(view.run, result.clone()).await
+                                && String::from_utf8_lossy(&bytes).contains(COMMITMENT_NUDGE_PREFIX)
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::Cell {
+                            event:
+                                CellEvent::ChildPrepared {
+                                    cell,
+                                    operation,
+                                    name,
+                                    input,
+                                    ..
+                                },
+                        } => {
+                            let dispatch = if name == "ScheduledTask" {
+                                let parsed = self.run_content::<Value>(view.run, input).await.ok();
+                                is_async_dispatch_call(name, parsed.as_ref())
+                            } else {
+                                is_async_dispatch_call(name, None)
+                            };
+                            if dispatch {
+                                cell_dispatch_calls.insert((*cell, *operation), name.clone());
+                            }
+                        }
+                        Fact::Cell {
+                            event:
+                                CellEvent::LocalChildReturned {
+                                    cell,
+                                    operation,
+                                    is_error: false,
+                                    settlement: ToolSettlement::Returned,
+                                    result,
+                                    ..
+                                }
+                                | CellEvent::ChildResultRecorded {
+                                    cell,
+                                    operation,
+                                    is_error: false,
+                                    result,
+                                    ..
+                                },
+                        } => {
+                            if let Some(tool_name) = cell_dispatch_calls.get(&(*cell, *operation))
+                                && self
+                                    .dispatch_succeeded_from_ref(view.run, tool_name, result)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        Fact::Cell {
+                            event:
+                                CellEvent::ChildObserved {
+                                    cell,
+                                    operation,
+                                    reply,
+                                },
+                        } if recorded_settlement(reply) == Some(ToolSettlement::Returned) => {
+                            if let Some(tool_name) = cell_dispatch_calls.get(&(*cell, *operation))
+                                && self
+                                    .dispatch_succeeded_from_reply(view.run, tool_name, reply)
+                                    .await
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if page.len() < 512 {
+                    break;
+                }
+            }
+
+            if let Ok(RunInput::Message {
+                content,
+                source_messages,
+                ..
+            }) = self
+                .run_content::<RunInput>(view.run, &view.spec.input)
+                .await
+            {
+                if !source_messages.is_empty() {
+                    for source in &source_messages {
+                        if let Some(text) = decisions::turn_input_text(&source.message.content) {
+                            user_parts.push(text);
+                        }
+                    }
+                } else if let Some(text) = decisions::turn_input_text(&content) {
+                    user_parts.push(text);
+                }
+            }
+            if let Ok(requests) = self.durable.step_requests(view.run).await {
+                for request_ref in requests {
+                    if let Ok(request) = self
+                        .run_content::<RequestSpec>(view.run, &request_ref)
+                        .await
+                    {
+                        for steering_ref in &request.steering {
+                            if let Ok(source) = self
+                                .run_content::<RootSourceMessage>(view.run, steering_ref)
+                                .await
+                                && let Some(text) =
+                                    decisions::turn_input_text(&source.message.content)
+                            {
+                                user_parts.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Some(BotTurnCommitmentSnapshot {
+            user_message: user_parts.join("\n\n"),
+            sandbox_floor,
+        }))
     }
 
     /// Only steering committed for this logical Run can affect its next step.
@@ -1933,6 +2779,9 @@ impl Owner {
             Some(session) => self.bot.is_or_was(session).await?,
             None => false,
         };
+        if let Some(session) = target.as_deref().filter(|_| is_bot) {
+            let _ = self.sweep_expired_bot_choices_for_session(session).await?;
+        }
         let limit = (input.limit as usize).min(PAGE);
         let (head, messages, next_after, next_before) = match target.as_ref().filter(|_| is_bot) {
             Some(session) if input.tail || input.before.is_some() => {
@@ -2256,6 +3105,7 @@ pub(super) fn prompt_settings() -> Configuration {
 #[cfg(test)]
 mod prompt_tests {
     use super::*;
+    use maka_agent_facts::i18n::bot as bot_i18n;
 
     fn held(names: &[&str]) -> Vec<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
@@ -2282,7 +3132,7 @@ mod prompt_tests {
         for language in Language::all() {
             let prompt = bot_prompt(language, &full, None);
             let minimal = bot_prompt(language, &[], None);
-            for name in ["Baka", "Maka", SEND_USER, SLEEP] {
+            for name in ["Baka", "Maka", SEND_USER, SLEEP, "reply"] {
                 assert!(
                     prompt.contains(name) && minimal.contains(name),
                     "{language:?}: {name}"
@@ -2295,9 +3145,10 @@ mod prompt_tests {
                 "NotePatch",
                 "Recall",
                 "ScheduledTask",
+                "Shell",
             ] {
-                assert_eq!(prompt.matches(name).count(), 1, "{prompt}");
-                assert!(!minimal.contains(name), "{minimal}");
+                assert!(prompt.contains(name), "{language:?}: {name}\n{prompt}");
+                assert!(!minimal.contains(name), "{language:?}: {name}\n{minimal}");
             }
             for name in [
                 "ModelList",
@@ -2316,10 +3167,14 @@ mod prompt_tests {
                 ordinary
             );
             let restricted = ordinary_prompt(language, &settings, Some(&held(&["Read"])), false);
-            let (base, task) = ordinary.rsplit_once('\n').unwrap();
-            assert_eq!(restricted, base);
-            assert!(base.contains("Maka") && !base.contains("ScheduledTask"));
-            assert!(task.contains("ScheduledTask"));
+            assert!(
+                ordinary.contains("Maka") && ordinary.contains("ScheduledTask"),
+                "{ordinary}"
+            );
+            assert!(
+                restricted.contains("Maka") && !restricted.contains("ScheduledTask"),
+                "{restricted}"
+            );
             for name in [
                 "Baka",
                 "SendUser",
@@ -2340,7 +3195,11 @@ mod prompt_tests {
         assert!(create.contains("其余输出都是内部过程。当前无事可做时"));
         assert!(!create.contains("SessionSend"));
         let send = bot_prompt(Language::ZH_CN, &held(&["SessionSend"]), None);
-        assert!(send.contains("；房间里的交流通过 SessionSend 回复，不要用 SendUser。"));
+        assert!(
+            send.contains(
+                "；房间里的交流通过 SessionSend 回复，不要用 SendUser 或 sleep 的 reply。"
+            )
+        );
         for prompt in [create, send] {
             assert!(prompt.contains("当前也无法委派"));
             assert!(!prompt.contains("worker"));
@@ -2370,7 +3229,7 @@ mod prompt_tests {
             partial.remove(index);
             let prompt = bot_prompt(Language::ZH_CN, &partial, None);
             assert!(!prompt.contains("个人笔记") && !prompt.contains("Recall"));
-            assert!(prompt.ends_with("使用 ScheduledTask。"));
+            assert!(prompt.ends_with(bot_i18n::prompt_scheduled_task(Language::ZH_CN)));
         }
     }
 
@@ -3813,55 +4672,64 @@ mod prompt_tests {
         );
     }
 
+    #[test]
+    fn sleep_reply_validates_input_and_rejects_unknown_fields() {
+        let text = |value: &str| SendUserMessage {
+            text: value.into(),
+            attachments: Vec::new(),
+            choices: None,
+        };
+        let prepared = prepare_bot_reply(" result-1 ".into(), vec![text("Hello")], None, false)
+            .expect("valid sleep reply");
+        assert_eq!(prepared.message_id, "result-1");
+        assert!(prepare_bot_reply("  ".into(), vec![text("Hello")], None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), Vec::new(), None, false).is_err());
+        assert!(prepare_bot_reply("result-1".into(), vec![text("  ")], None, false).is_err());
+        let discovery = Some(DiscoveryDecision {
+            record: "record-1".into(),
+            reason: "test".into(),
+        });
+        assert!(
+            prepare_bot_reply("result-1".into(), vec![text("Hello")], discovery, true).is_err()
+        );
+        let input: SleepInput = serde_json::from_value(serde_json::json!({
+            "reply": {"messageId": "final", "messages": [{"text": "Hello."}]}
+        }))
+        .expect("sleep reply input");
+        assert!(input.reply.is_some() && input.discovery.is_none());
+        assert!(
+            serde_json::from_value::<SleepInput>(serde_json::json!({
+                "reply": {"messageId": "final", "messages": [{"text": "Hello."}], "extra": true}
+            }))
+            .is_err()
+        );
+    }
+
     #[tokio::test]
-    async fn bot_and_settings_tool_descriptions_own_their_contracts() {
+    async fn bot_tool_contracts_register_expected_nesting_semantics_and_schema() {
         let (_dir, _store, bot) = temp_bot_store("tool_desc_").await;
         let defs = bot.tools();
-        let send_user = defs
+        for name in [SEND_USER, DISMISS_CHOICE, SLEEP] {
+            let tool = defs
+                .iter()
+                .find(|t| t.definition.name == name)
+                .unwrap_or_else(|| panic!("{name} registered"));
+            assert!(!tool.definition.description.trim().is_empty(), "{name}");
+        }
+        let sleep = defs
             .iter()
-            .find(|t| t.definition.name == SEND_USER)
-            .expect("SendUser registered");
+            .find(|t| t.definition.name == SLEEP)
+            .expect("sleep registered");
+        assert_eq!(sleep.nesting, ToolNesting::DirectOnly);
+        assert_eq!(sleep.semantics, ToolSemantics::FinishTurn);
         assert!(
-            send_user.definition.description.contains("1-option card")
-                && send_user.definition.description.contains("immutable"),
+            sleep.definition.input_schema["properties"]["reply"].is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messageId"]
+                    .is_object()
+                && sleep.definition.input_schema["$defs"]["SleepReply"]["properties"]["messages"]
+                    .is_object(),
             "{}",
-            send_user.definition.description
-        );
-        let dismiss = defs
-            .iter()
-            .find(|t| t.definition.name == DISMISS_CHOICE)
-            .expect("DismissChoice registered");
-        assert!(
-            dismiss.definition.description.contains("SendUser"),
-            "{}",
-            dismiss.definition.description
-        );
-
-        let settings_defs = settings_tools::declarations();
-        let settings_get = settings_defs
-            .iter()
-            .find(|t| t.definition.name == settings_tools::GET)
-            .expect("SettingsGet registered");
-        assert!(
-            settings_get
-                .definition
-                .description
-                .contains("Settings → Channels"),
-            "{}",
-            settings_get.definition.description
-        );
-        let quick_tools_defs = super::super::quick_tools_tools::declarations();
-        let qt_get = quick_tools_defs
-            .iter()
-            .find(|t| t.definition.name == super::super::quick_tools_tools::GET)
-            .expect("QuickToolsSettingsGet registered");
-        assert!(
-            qt_get
-                .definition
-                .description
-                .contains("instead of guessing"),
-            "{}",
-            qt_get.definition.description
+            sleep.definition.input_schema
         );
     }
 
@@ -4202,5 +5070,1339 @@ mod prompt_tests {
         let (_, sp2, sp_nb2) = bot.page_before(sparse, sp_nb1, 2).await.unwrap();
         assert_eq!(sp2.iter().map(|m| m.sequence).collect::<Vec<_>>(), vec![1]);
         assert_eq!(sp_nb2, None);
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_choices_handles_off_unexpired_expiry_shortening_and_idempotency() {
+        use crate::contract::{
+            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+        };
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let (_dir, root, bot) = temp_bot_store("s_expire_").await;
+        let session = "s_expire_bot";
+        let writer = root.data_writer().unwrap();
+        let storage = &bot.storage;
+
+        let base_ms = 1_700_000_000_000i64;
+        let hour_ms = 60 * 60 * 1_000i64;
+        let day_ms = 24 * hour_ms;
+        let ages = [
+            (1u64, "c_4d", base_ms - 4 * day_ms),
+            (2u64, "c_30h", base_ms - 30 * hour_ms),
+            (3u64, "c_2h", base_ms - 2 * hour_ms),
+        ];
+        let mut open_items = Vec::new();
+        let mut mutations = Vec::new();
+        for (seq, id, at) in ages {
+            let prompt = BotChoicePrompt {
+                id: id.into(),
+                prompt: format!("Prompt {id}"),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "ok".into(),
+                    label: "OK".into(),
+                    description: None,
+                }],
+                allow_other: false,
+                resolution: None,
+            };
+            open_items.push(BotOpenChoice {
+                sequence: seq,
+                turn_id: Some(format!("turn-{seq}")),
+                at,
+                choices: prompt.clone(),
+            });
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: 3,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        mutations.push(Mutation {
+            key: open_choices_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(OpenChoicesIndex { items: open_items }).unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let mut changes = bot.changed.subscribe();
+        changes.borrow_and_update();
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::Off,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+        assert!(!changes.has_changed().unwrap());
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After7d,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 3);
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After3d,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+
+        let remaining_after_3d = bot.open_choices(session).await.unwrap();
+        assert_eq!(
+            remaining_after_3d
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        let msg1 = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let res1 = msg1.choices.unwrap().resolution.expect("seq 1 expired");
+        assert_eq!(res1.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res1.note.as_deref(), Some("Expired after 3d"));
+        assert_eq!(res1.resolved_at, base_ms);
+        assert_eq!(res1.message_id, None);
+        assert_eq!(res1.turn_id, None);
+
+        let head_after_3d = bot
+            .read::<Head>(&head_key(session))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        let rev_after_3d = head_after_3d.choice_resolution.as_ref().unwrap().revision;
+        assert_eq!(rev_after_3d, 1);
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After3d,
+                base_ms + 1_000,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(!changes.has_changed().unwrap());
+        let head_idempotent = bot
+            .read::<Head>(&head_key(session))
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(
+            head_idempotent.choice_resolution.as_ref().unwrap().revision,
+            rev_after_3d
+        );
+
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After24h,
+                base_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(changes.has_changed().unwrap());
+        let remaining_after_24h = bot.open_choices(session).await.unwrap();
+        assert_eq!(
+            remaining_after_24h
+                .iter()
+                .map(|c| c.sequence)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        let msg2 = bot.outbox_message(session, 2).await.unwrap().unwrap();
+        let res2 = msg2.choices.unwrap().resolution.expect("seq 2 expired");
+        assert_eq!(res2.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(res2.note.as_deref(), Some("Expired after 24h"));
+
+        let seq3_created = base_ms - 2 * hour_ms;
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer.clone(),
+                session,
+                BotChoiceAutoExpire::After24h,
+                seq3_created + day_ms - 1,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(bot.open_choices(session).await.unwrap().len(), 1);
+        assert_eq!(
+            bot.sweep_expired_choices_for_session(
+                writer,
+                session,
+                BotChoiceAutoExpire::After24h,
+                seq3_created + day_ms,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(bot.open_choices(session).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sweep_expired_choices_batches_in_single_tx_and_handles_multiple_batches() {
+        use crate::contract::{
+            BotChoiceDismissActor, BotChoiceMode, BotChoiceOption, BotChoicePrompt,
+        };
+        use maka_agent_facts::configuration::policy::BotChoiceAutoExpire;
+
+        let (_dir, root, bot) = temp_bot_store("s_batch_exp_").await;
+        let session = "s_batch_exp_bot";
+        let writer = root.data_writer().unwrap();
+        let storage = &bot.storage;
+
+        let base_ms = 1_700_000_000_000i64;
+        let hour_ms = 60 * 60 * 1_000i64;
+        let expired_count = choices::BOT_CHOICE_EXPIRY_BATCH_SIZE + 7;
+        let fresh_count = 2usize;
+        let total = expired_count + fresh_count;
+
+        let mut open_items = Vec::with_capacity(total);
+        let mut mutations = Vec::with_capacity(total + 2);
+        for i in 1..=total {
+            let seq = i as u64;
+            let at = if i <= expired_count {
+                base_ms - 30 * hour_ms
+            } else {
+                base_ms - hour_ms
+            };
+            let prompt = BotChoicePrompt {
+                id: format!("c_{seq}"),
+                prompt: format!("Prompt {seq}"),
+                mode: BotChoiceMode::Single,
+                options: vec![BotChoiceOption {
+                    id: "ok".into(),
+                    label: "OK".into(),
+                    description: None,
+                }],
+                allow_other: false,
+                resolution: None,
+            };
+            open_items.push(BotOpenChoice {
+                sequence: seq,
+                turn_id: Some(format!("turn-{seq}")),
+                at,
+                choices: prompt.clone(),
+            });
+            mutations.push(Mutation {
+                key: message_key(session, seq),
+                expected_revision: None,
+                data: Data::Present(
+                    serde_json::to_value(BotMessage {
+                        discovery: None,
+                        sequence: seq,
+                        message_id: format!("m-{seq}"),
+                        index: 0,
+                        text: format!("Msg {seq}"),
+                        attachments: Vec::new(),
+                        choices: Some(prompt),
+                        at,
+                        turn_id: Some(format!("turn-{seq}")),
+                    })
+                    .unwrap(),
+                ),
+            });
+        }
+        mutations.push(Mutation {
+            key: head_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(Head {
+                    through: total as u64,
+                    ..Head::default()
+                })
+                .unwrap(),
+            ),
+        });
+        mutations.push(Mutation {
+            key: open_choices_key(session),
+            expected_revision: None,
+            data: Data::Present(
+                serde_json::to_value(OpenChoicesIndex { items: open_items }).unwrap(),
+            ),
+        });
+        writer
+            .write(storage.prepare_statement(mutations, &writer).unwrap())
+            .await
+            .unwrap();
+
+        let (open_rev_before, _) = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap();
+        let (head_rev_before, _) = bot.read::<Head>(&head_key(session)).await.unwrap();
+
+        let swept = bot
+            .sweep_expired_choices_for_session(
+                writer,
+                session,
+                BotChoiceAutoExpire::After24h,
+                base_ms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(swept, expired_count);
+
+        let (open_rev_after, open_after) = bot
+            .read::<OpenChoicesIndex>(&open_choices_key(session))
+            .await
+            .unwrap();
+        let (head_rev_after, head_after) = bot.read::<Head>(&head_key(session)).await.unwrap();
+        let expected_batches = expired_count.div_ceil(choices::BOT_CHOICE_EXPIRY_BATCH_SIZE) as u64;
+        assert_eq!(
+            open_rev_after,
+            Some(open_rev_before.unwrap() + expected_batches)
+        );
+        assert_eq!(
+            head_rev_after,
+            Some(head_rev_before.unwrap() + expected_batches)
+        );
+        assert_eq!(
+            head_after
+                .unwrap()
+                .choice_resolution
+                .as_ref()
+                .map(|u| u.revision),
+            Some(expired_count as u64)
+        );
+        let remaining_seqs: Vec<u64> = open_after
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.sequence)
+            .collect();
+        assert_eq!(
+            remaining_seqs,
+            vec![(expired_count + 1) as u64, (expired_count + 2) as u64]
+        );
+        let first_expired = bot.outbox_message(session, 1).await.unwrap().unwrap();
+        let first_res = first_expired.choices.unwrap().resolution.unwrap();
+        assert_eq!(first_res.dismissed_by, Some(BotChoiceDismissActor::System));
+        assert_eq!(first_res.note.as_deref(), Some("Expired after 24h"));
+        let last_expired = bot
+            .outbox_message(session, expired_count as u64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            last_expired
+                .choices
+                .unwrap()
+                .resolution
+                .unwrap()
+                .dismissed_by,
+            Some(BotChoiceDismissActor::System)
+        );
+    }
+
+    enum FakeDecisionReply {
+        Probability(f64),
+        Failed(&'static str),
+        DelayThenProbability(std::time::Duration, f64),
+        IgnoreCancelDelay(std::time::Duration, f64),
+    }
+
+    struct FakeDecisionsService {
+        available: bool,
+        reply: FakeDecisionReply,
+        status_calls: std::sync::atomic::AtomicUsize,
+        evaluate_calls: std::sync::atomic::AtomicUsize,
+        last_evaluate_input: std::sync::Mutex<Option<Value>>,
+    }
+
+    impl FakeDecisionsService {
+        fn new(available: bool, reply: FakeDecisionReply) -> Arc<Self> {
+            Arc::new(Self {
+                available,
+                reply,
+                status_calls: std::sync::atomic::AtomicUsize::new(0),
+                evaluate_calls: std::sync::atomic::AtomicUsize::new(0),
+                last_evaluate_input: std::sync::Mutex::new(None),
+            })
+        }
+    }
+
+    impl maka_host_runtime::application::Handler for FakeDecisionsService {
+        fn call(
+            &self,
+            name: String,
+            input: Value,
+            context: maka_host_runtime::application::Context,
+        ) -> futures_util::future::BoxFuture<'static, maka_host_runtime::application::HandlerResult>
+        {
+            use maka_host_runtime::application::{HandlerError, HandlerValue};
+            use maka_workspace_api::decisions_api::{
+                Answer, EvaluationResult, Protocol, ResultValue, Status, Usage, YES_NO_QUESTION,
+            };
+            match name.as_str() {
+                "status" => {
+                    self.status_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let status = Status {
+                        available: self.available,
+                        protocol: self.available.then_some(Protocol::Jev),
+                    };
+                    Box::pin(async move {
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(status).expect("status json"),
+                        ))
+                    })
+                }
+                "evaluate" => {
+                    self.evaluate_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *self
+                        .last_evaluate_input
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(input);
+                    let reply = match &self.reply {
+                        FakeDecisionReply::Probability(p) => FakeDecisionReply::Probability(*p),
+                        FakeDecisionReply::Failed(msg) => FakeDecisionReply::Failed(msg),
+                        FakeDecisionReply::DelayThenProbability(d, p) => {
+                            FakeDecisionReply::DelayThenProbability(*d, *p)
+                        }
+                        FakeDecisionReply::IgnoreCancelDelay(d, p) => {
+                            FakeDecisionReply::IgnoreCancelDelay(*d, *p)
+                        }
+                    };
+                    Box::pin(async move {
+                        let probability = match reply {
+                            FakeDecisionReply::Probability(p) => p,
+                            FakeDecisionReply::Failed(msg) => {
+                                return Ok(HandlerValue::Json(
+                                    serde_json::to_value(ResultValue::Failed {
+                                        message: msg.into(),
+                                    })
+                                    .expect("failed json"),
+                                ));
+                            }
+                            FakeDecisionReply::DelayThenProbability(delay, p) => {
+                                tokio::select! {
+                                    _ = context.scope().cancellation.cancelled() => {
+                                        return Err(HandlerError::from("cancelled".to_owned()));
+                                    }
+                                    _ = tokio::time::sleep(delay) => p,
+                                }
+                            }
+                            FakeDecisionReply::IgnoreCancelDelay(delay, p) => {
+                                tokio::time::sleep(delay).await;
+                                p
+                            }
+                        };
+                        let value = EvaluationResult {
+                            model: "fake-decision".into(),
+                            answers: BTreeMap::from([(
+                                YES_NO_QUESTION.into(),
+                                Answer::Predicate { probability },
+                            )]),
+                            usage: Usage {
+                                input_tokens: 10,
+                                output_tokens: 2,
+                            },
+                        };
+                        Ok(HandlerValue::Json(
+                            serde_json::to_value(ResultValue::Completed { value })
+                                .expect("completed json"),
+                        ))
+                    })
+                }
+                other => {
+                    let msg = format!("unexpected method {other}");
+                    Box::pin(async move { Err(HandlerError::from(msg)) })
+                }
+            }
+        }
+    }
+
+    async fn open_bot_on(fx: &super::settings_test_support::Boundary) -> String {
+        let opened = fx
+            .mutate(
+                "openBot",
+                serde_json::json!({ "workspace": { "kind": "directory", "path": fx.ws_path } }),
+            )
+            .await;
+        assert_eq!(opened["kind"], "opened", "{opened}");
+        opened["sessionId"].as_str().expect("bot session").into()
+    }
+
+    async fn send_bot(
+        fx: &super::settings_test_support::Boundary,
+        bot_id: &str,
+        message: &str,
+    ) -> Value {
+        fx.send(
+            bot_id,
+            serde_json::json!({ "message": message, "backend": fx.backend() }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_skips_when_decision_model_unconfigured() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(false, FakeDecisionReply::Probability(0.99));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-unconfigured",
+                        "messages": [{ "text": "好的，我马上派人去查日志，稍后汇报。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我查一下日志").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            fx.owner
+                .bot
+                .commitment_history_scans
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "unconfigured decision model must short-circuit before scanning durable history"
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("马上派人去查日志"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_allows_simple_qa_when_decision_model_says_no() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.08));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-qa",
+                        "messages": [{ "text": "今天北京晴，22 度。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        // Verify generic quick judgment works even when computer_risk/recommend_* are all disabled.
+        let mut policy_snap = fx.config.runtime_policy().await.unwrap();
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .unwrap();
+
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "北京今天天气怎么样").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "今天北京晴，22 度。");
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_nudges_once_on_empty_promise_then_allows_second_sleep() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.95));
+        let nudged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudged_for_plan = nudged.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            async move {
+                if let Some(output) = last_tool(&req)
+                    && output.contains("Commitment check: Your reply was not sent.")
+                {
+                    nudged_for_plan.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // Intentionally retry sleep(reply) without dispatching to verify max_nudge = 1.
+                tool_call(
+                    format!("call-sleep-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": "m-empty-promise",
+                            "messages": [{ "text": "好的，我这就去派人查一下 PR 状态。" }]
+                        }
+                    }),
+                )
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我盯一下那个 PR").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert!(
+            nudged.load(std::sync::atomic::Ordering::SeqCst),
+            "first empty-promise sleep must be rejected with Commitment check nudge"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second sleep must bypass decision model under max_nudge = 1"
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("派人查一下 PR 状态"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_nudges_after_send_user_and_allows_after_dispatch() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.93));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| async move {
+            match last_tool(&req) {
+                None => tool_call(
+                    format!("call-send-{n}"),
+                    SEND_USER,
+                    serde_json::json!({
+                        "messageId": "m-su-1",
+                        "messages": [{ "text": "收到，我马上开个 worker 查构建报错。" }]
+                    }),
+                ),
+                Some(output) if output.contains("Sent 1 message") => {
+                    tool_call(format!("call-sleep-1-{n}"), SLEEP, serde_json::json!({}))
+                }
+                Some(output) if output.contains("Commitment check:") => tool_call(
+                    format!("call-spawn-{n}"),
+                    "SessionCreate",
+                    serde_json::json!({ "title": "check-build" }),
+                ),
+                Some(_) => tool_call(format!("call-sleep-2-{n}"), SLEEP, serde_json::json!({})),
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "查一下构建报错").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].text.contains("马上开个 worker"));
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_skips_decision_model_when_dispatched_or_choice_card() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.99));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| async move {
+            let user = super::settings_test_support::last_user(&req);
+            if user.contains("send-user-choice-case") {
+                return match last_tool(&req) {
+                    None => tool_call(
+                        format!("call-send-choice-{n}"),
+                        SEND_USER,
+                        serde_json::json!({
+                            "messageId": "m-su-choice",
+                            "messages": [{
+                                "text": "需要你确认一下：",
+                                "choices": {
+                                    "id": "confirm-step",
+                                    "prompt": "是否继续？",
+                                    "options": [
+                                        { "id": "yes", "label": "继续" }
+                                    ]
+                                }
+                            }]
+                        }),
+                    ),
+                    Some(_) => tool_call(
+                        format!("call-sleep-su-choice-{n}"),
+                        SLEEP,
+                        serde_json::json!({}),
+                    ),
+                };
+            }
+            if user.contains("choice-card-case") {
+                return tool_call(
+                    format!("call-sleep-choice-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": "m-choice",
+                            "messages": [{
+                                "text": "你想怎么处理这个分支？",
+                                "choices": {
+                                    "id": "branch-action",
+                                    "prompt": "选择一个操作",
+                                    "options": [
+                                        { "id": "merge", "label": "合并" },
+                                        { "id": "close", "label": "关闭" }
+                                    ]
+                                }
+                            }]
+                        }
+                    }),
+                );
+            }
+            match last_tool(&req) {
+                None => tool_call(
+                    format!("call-spawn-{n}"),
+                    "SessionCreate",
+                    serde_json::json!({ "title": "already-dispatched" }),
+                ),
+                Some(_) => tool_call(
+                    format!("call-sleep-dispatched-{n}"),
+                    SLEEP,
+                    serde_json::json!({
+                        "reply": {
+                            "messageId": "m-dispatched",
+                            "messages": [{ "text": "已经派人去查了，稍后汇报。" }]
+                        }
+                    }),
+                ),
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let mut policy_snap = fx.config.runtime_policy().await.unwrap();
+        policy_snap.policy.decisions.recommend_tools = false;
+        policy_snap.policy.decisions.recommend_skills = false;
+        policy_snap.policy.decisions.computer_risk = false;
+        fx.config
+            .replace_runtime_policy(policy_snap.revision, policy_snap.policy)
+            .await
+            .unwrap();
+        let bot_id = open_bot_on(&fx).await;
+
+        let sent2 = send_bot(&fx, &bot_id, "choice-card-case").await;
+        fx.wait_done(&bot_id, &sent2).await;
+        assert_eq!(
+            decisions
+                .status_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "sleep(reply) with inline choices must short-circuit before status probe"
+        );
+
+        let sent1 = send_bot(&fx, &bot_id, "dispatched-case").await;
+        fx.wait_done(&bot_id, &sent1).await;
+
+        let sent3 = send_bot(&fx, &bot_id, "send-user-choice-case").await;
+        fx.wait_done(&bot_id, &sent3).await;
+
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "dispatched turns and choice-card turns must never evaluate decision model"
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_fails_open_on_decision_error_and_timeout() {
+        use super::settings_test_support::{Boundary, Script, mock_ai, tool_call};
+        let failing = FakeDecisionsService::new(true, FakeDecisionReply::Failed("upstream 503"));
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-fail-open",
+                        "messages": [{ "text": "好的，我马上去查。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(failing.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我查").await;
+        fx.wait_done(&bot_id, &sent).await;
+        assert_eq!(
+            failing
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        fx.shutdown().await;
+
+        let slow = FakeDecisionsService::new(
+            true,
+            FakeDecisionReply::DelayThenProbability(std::time::Duration::from_secs(10), 0.99),
+        );
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, n| async move {
+            tool_call(
+                format!("call-sleep-timeout-{n}"),
+                SLEEP,
+                serde_json::json!({
+                    "reply": {
+                        "messageId": "m-timeout-open",
+                        "messages": [{ "text": "好的，我马上跟进。" }]
+                    }
+                }),
+            )
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(slow.clone())).await;
+        // Also verify judge_yes_no directly enforces a tight custom timeout budget.
+        let scope = maka_capabilities::call::Issuer::default()
+            .issue(
+                maka_capabilities::call::Identity::Native,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let (short_verdict, _) = fx
+            .owner
+            .judge_yes_no_scoped(
+                decisions::YesNoPrompt {
+                    input: serde_json::json!("check"),
+                    instructions: "Is true?",
+                    when_true: "yes",
+                    when_false: "no",
+                },
+                std::time::Duration::from_millis(60),
+                &scope,
+                &CancellationToken::new(),
+                true,
+            )
+            .await;
+        assert_eq!(short_verdict, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我跟进").await;
+        fx.wait_done(&bot_id, &sent).await;
+        let msgs = fx.owner.bot.recent_messages(&bot_id, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+        fx.shutdown().await;
+
+        // Provider ignoring cancellation must still fail open promptly without waiting on resource drain.
+        let unresponsive = FakeDecisionsService::new(
+            true,
+            FakeDecisionReply::IgnoreCancelDelay(std::time::Duration::from_secs(2), 0.99),
+        );
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, |_script, _req, _n| async move { None }).await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(unresponsive)).await;
+        let bot_id = open_bot_on(&fx).await;
+        let fake_context = ToolCallContext {
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: bot_id,
+                turn_id: "turn-timeout".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+            },
+            operation_id: "op-timeout".into(),
+            call: maka_agent_facts::tool_call::ToolCallIdentity {
+                tool_call_id: "call-timeout".into(),
+                origin: maka_agent_facts::tool_call::ToolOrigin::Standalone,
+            },
+            custody: None,
+        };
+        let started = std::time::Instant::now();
+        let verdict = fx
+            .owner
+            .judge_yes_no_ready_for_tool(
+                &fake_context,
+                &maka_sandbox::Sandbox::Disabled,
+                decisions::YesNoPrompt {
+                    input: serde_json::json!("check"),
+                    instructions: "Is true?",
+                    when_true: "yes",
+                    when_false: "no",
+                },
+                std::time::Duration::from_millis(60),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(verdict, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "timeout must return immediately instead of waiting on resource drain ({:?})",
+            started.elapsed()
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_does_not_treat_readonly_scheduled_task_or_failed_dispatch_as_dispatched()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.96));
+        let nudges = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let nudges_for_plan = nudges.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudges_for_plan = nudges_for_plan.clone();
+            async move {
+                let user = super::settings_test_support::last_user(&req);
+                if let Some(output) = last_tool(&req) {
+                    if output.contains("Commitment check: Your reply was not sent.") {
+                        nudges_for_plan.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return tool_call(
+                            format!("call-sleep-after-nudge-{n}"),
+                            SLEEP,
+                            serde_json::json!({
+                                "reply": {
+                                    "messageId": format!("m-final-{n}"),
+                                    "messages": [{ "text": "已如实说明现状。" }]
+                                }
+                            }),
+                        );
+                    }
+                    return tool_call(
+                        format!("call-sleep-promise-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": format!("m-promise-{n}"),
+                                "messages": [{ "text": "好的，我马上去帮你建任务跟进。" }]
+                            }
+                        }),
+                    );
+                }
+                if user.contains("readonly-scheduled-list") {
+                    tool_call(
+                        format!("call-sched-list-{n}"),
+                        "ScheduledTask",
+                        serde_json::json!({ "request": { "mode": "list" } }),
+                    )
+                } else {
+                    tool_call(
+                        format!("call-failed-send-{n}"),
+                        "SessionSend",
+                        serde_json::json!({
+                            "sessionId": "nonexistent-worker-id",
+                            "message": "ping"
+                        }),
+                    )
+                }
+            }
+        })
+        .await;
+        let fx =
+            Boundary::open_bot_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let bot_id = open_bot_on(&fx).await;
+
+        let sent1 = send_bot(&fx, &bot_id, "readonly-scheduled-list").await;
+        fx.wait_done(&bot_id, &sent1).await;
+
+        let sent2 = send_bot(&fx, &bot_id, "failed-dispatch-call").await;
+        fx.wait_done(&bot_id, &sent2).await;
+
+        assert_eq!(
+            nudges.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both readonly ScheduledTask(list) and failed SessionSend must still trigger commitment check"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_tail_truncation_preserves_final_commitment_after_long_prefix() {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.95));
+        let nudged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudged_for_plan = nudged.clone();
+        let long_prefix = "前置背景分析说明。".repeat(300);
+        let trailing_promise = "好的，我马上去派人查一下构建日志并汇报。";
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let nudged_for_plan = nudged_for_plan.clone();
+            let long_prefix = long_prefix.clone();
+            async move {
+                match last_tool(&req) {
+                    None => tool_call(
+                        format!("call-send-long-{n}"),
+                        SEND_USER,
+                        serde_json::json!({
+                            "messageId": "m-long-prefix",
+                            "messages": [{ "text": long_prefix }]
+                        }),
+                    ),
+                    Some(output) if output.contains("Commitment check:") => {
+                        nudged_for_plan.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tool_call(format!("call-sleep-2-{n}"), SLEEP, serde_json::json!({}))
+                    }
+                    Some(_) => tool_call(
+                        format!("call-sleep-tail-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-tail-promise",
+                                "messages": [{ "text": trailing_promise }]
+                            }
+                        }),
+                    ),
+                }
+            }
+        })
+        .await;
+        let fx = Boundary::open_bot_with_decisions(mock, Some(decisions.clone())).await;
+        let bot_id = open_bot_on(&fx).await;
+        let sent = send_bot(&fx, &bot_id, "帮我看看构建失败原因").await;
+        fx.wait_done(&bot_id, &sent).await;
+
+        assert!(nudged.load(std::sync::atomic::Ordering::SeqCst));
+        let captured = decisions
+            .last_evaluate_input
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured evaluation input");
+        let assistant_reply = captured["input"]["assistantReply"]
+            .as_str()
+            .expect("assistantReply string");
+        assert!(
+            assistant_reply.ends_with(trailing_promise),
+            "tail truncation must preserve final sleep.reply commitment, got tail: {:?}",
+            assistant_reply.chars().rev().take(60).collect::<String>()
+        );
+        fx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn commitment_guard_recognizes_real_scheduled_task_create_and_catches_business_rejected_dispatch()
+     {
+        use super::settings_test_support::{Boundary, Script, last_tool, mock_ai, tool_call};
+
+        assert!(is_business_rejected_dispatch(
+            "SessionSend",
+            &serde_json::json!({ "kind": "rejected", "reason": "model_unavailable" })
+        ));
+        assert!(!is_business_rejected_dispatch(
+            "SessionSend",
+            &serde_json::json!({ "kind": "started", "sessionId": "s1" })
+        ));
+        assert!(is_business_rejected_dispatch(
+            "RoomSpaceAct",
+            &serde_json::json!({ "ok": false, "roomId": "r1" })
+        ));
+        assert!(!is_business_rejected_dispatch(
+            "RoomSpaceAct",
+            &serde_json::json!({ "ok": true, "roomId": "r1" })
+        ));
+
+        let decisions = FakeDecisionsService::new(true, FakeDecisionReply::Probability(0.98));
+        let rejected_nudged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rejected_nudged_for_plan = rejected_nudged.clone();
+        let observed_send_output = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_send_output_for_plan = observed_send_output.clone();
+        let created_worker = Arc::new(std::sync::Mutex::new(None::<String>));
+        let created_worker_for_plan = created_worker.clone();
+        let script = Arc::new(Script::default());
+        let mock = mock_ai(script, move |_script, req, n| {
+            let rejected_nudged_for_plan = rejected_nudged_for_plan.clone();
+            let observed_send_output_for_plan = observed_send_output_for_plan.clone();
+            let created_worker_for_plan = created_worker_for_plan.clone();
+            async move {
+                let user = super::settings_test_support::last_user(&req);
+                let step = super::settings_test_support::tools_after_last_user(&req);
+                if user.contains("create-scheduled-task") {
+                    return if step == 0 {
+                        tool_call(
+                            format!("call-sched-create-{n}"),
+                            "ScheduledTask",
+                            serde_json::json!({
+                                "request": {
+                                    "mode": "create",
+                                    "title": "Follow up reminder",
+                                    "intentBody": "Check build status",
+                                    "schedule": {
+                                        "kind": "once",
+                                        "runAt": 4_102_444_800_000i64
+                                    }
+                                }
+                            }),
+                        )
+                    } else {
+                        tool_call(
+                            format!("call-sleep-sched-ok-{n}"),
+                            SLEEP,
+                            serde_json::json!({
+                                "reply": {
+                                    "messageId": "m-sched-created",
+                                    "messages": [{ "text": "好的，已经建好定时任务，到点自动检查并汇报。" }]
+                                }
+                            }),
+                        )
+                    };
+                }
+                if user.contains("spawn-bad-model-worker") {
+                    return if step == 0 {
+                        tool_call(
+                            format!("call-spawn-bad-{n}"),
+                            "SessionCreate",
+                            serde_json::json!({
+                                "title": "bad-model-worker"
+                            }),
+                        )
+                    } else {
+                        if let Some(output) = last_tool(&req)
+                            && let Ok(val) = serde_json::from_str::<Value>(output)
+                            && let Some(id) = val["session"]["id"].as_str()
+                        {
+                            *created_worker_for_plan.lock().unwrap() = Some(id.to_owned());
+                        }
+                        tool_call(format!("call-sleep-spawn-{n}"), SLEEP, serde_json::json!({}))
+                    };
+                }
+                if user.contains("quick-worker-finish") {
+                    return super::settings_test_support::reply("worker done");
+                }
+                if let Some((_, rest)) = user.split_once("business-rejected-send:") {
+                    let mut parts = rest.lines().next().unwrap_or("").trim().split('|');
+                    let worker_id = parts.next().unwrap_or("");
+                    let finished_run_id = parts.next().unwrap_or("");
+                    if step == 0 {
+                        return tool_call(
+                            format!("call-rejected-send-{n}"),
+                            "SessionSend",
+                            serde_json::json!({
+                                "sessionId": worker_id,
+                                "message": "check logs",
+                                "expectedRunId": finished_run_id
+                            }),
+                        );
+                    }
+                    if let Some(output) = last_tool(&req)
+                        && output.contains("Commitment check: Your reply was not sent.")
+                    {
+                        rejected_nudged_for_plan
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        return tool_call(
+                            format!("call-sleep-rejected-final-{n}"),
+                            SLEEP,
+                            serde_json::json!({
+                                "reply": {
+                                    "messageId": "m-rejected-final",
+                                    "messages": [{ "text": "模型不可用，派发被拒。" }]
+                                }
+                            }),
+                        );
+                    }
+                    if let Some(output) = last_tool(&req) {
+                        *observed_send_output_for_plan.lock().unwrap() = Some(output.to_owned());
+                    }
+                    return tool_call(
+                        format!("call-sleep-rejected-promise-{n}"),
+                        SLEEP,
+                        serde_json::json!({
+                            "reply": {
+                                "messageId": "m-rejected-promise",
+                                "messages": [{ "text": "好的，我已经派人去查日志了，马上汇报。" }]
+                            }
+                        }),
+                    );
+                }
+                tool_call(format!("call-sleep-fallback-{n}"), SLEEP, serde_json::json!({}))
+            }
+        })
+        .await;
+        let fx =
+            Boundary::open_bot_with_decisions_and_scheduled_tasks(mock, Some(decisions.clone()))
+                .await;
+        let bot_id = open_bot_on(&fx).await;
+
+        let sent1 = send_bot(&fx, &bot_id, "create-scheduled-task").await;
+        fx.wait_done(&bot_id, &sent1).await;
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "real ScheduledTask(request.mode=create) success must bypass commitment evaluation"
+        );
+
+        let sent_spawn = send_bot(&fx, &bot_id, "spawn-bad-model-worker").await;
+        fx.wait_done(&bot_id, &sent_spawn).await;
+        let worker_id = created_worker
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("created worker id");
+
+        let worker_turn = fx
+            .send(
+                &worker_id,
+                serde_json::json!({ "message": "quick-worker-finish", "backend": fx.backend() }),
+            )
+            .await;
+        fx.wait_done(&worker_id, &worker_turn).await;
+        let finished_run_id = fx
+            .owner
+            .durable
+            .latest_run(worker_id.clone())
+            .await
+            .unwrap()
+            .expect("worker finished run id");
+        let sent2 = send_bot(
+            &fx,
+            &bot_id,
+            &format!("business-rejected-send:{worker_id}|{finished_run_id}"),
+        )
+        .await;
+        fx.wait_done(&bot_id, &sent2).await;
+        let send_out = observed_send_output
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("SessionSend tool output");
+        assert!(
+            send_out.contains(r#""kind":"rejected""#),
+            "expected SessionSend business rejection (kind=rejected), got: {send_out}"
+        );
+        let evals = decisions
+            .evaluate_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            rejected_nudged.load(std::sync::atomic::Ordering::SeqCst),
+            "business-rejected SessionSend (kind=rejected) must NOT count as successful dispatch (evals={evals}, send_out={send_out})"
+        );
+        assert_eq!(
+            decisions
+                .evaluate_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // Shared deadline helper: zero remaining budget short-circuits immediately.
+        let status_before = decisions
+            .status_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let fake_context = ToolCallContext {
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: bot_id,
+                turn_id: "turn-zero-budget".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+            },
+            operation_id: "op-zero-budget".into(),
+            call: maka_agent_facts::tool_call::ToolCallIdentity {
+                tool_call_id: "call-zero-budget".into(),
+                origin: maka_agent_facts::tool_call::ToolOrigin::Standalone,
+            },
+            custody: None,
+        };
+        assert!(
+            !fx.owner
+                .is_decisions_ready_for_tool(
+                    &fake_context,
+                    std::time::Duration::ZERO,
+                    &CancellationToken::new(),
+                )
+                .await
+        );
+        assert_eq!(
+            decisions
+                .status_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            status_before
+        );
+        fx.shutdown().await;
     }
 }

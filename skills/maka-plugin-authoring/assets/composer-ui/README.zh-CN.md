@@ -23,7 +23,7 @@
 
 这个精简 UI 包通过公开的 `maka.composer` 视图契约提供 `composer` 贡献。源码只导入 NSH 和 SDK 类型。会话插件提供当前草稿、上传操作、排队／发送／停止操作及原始回执恢复能力，并继续拥有状态和变更链；本包负责输入界面。模型选择器和待处理交互通过契约的 `models`、`request` 槽传入。
 
-将本目录文件一起复制，使用 Node.js 26 和支持该视图契约的 Maka 可执行文件构建：
+将本目录文件一起复制，使用 Node.js 24+ 和支持该视图契约的 Maka 可执行文件构建：
 
 ```sh
 node build.mjs --output ./composer-build --maka /path/to/maka

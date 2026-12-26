@@ -76,10 +76,9 @@ fn start(app: &str) -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// What happened since the last call: the texts shown and the newest table.
@@ -136,6 +135,9 @@ const errors: string[] = [];
 for (const k of ["cmd+kk", "mod+q"]) {
   try { keymap.bind(k, () => {}); } catch (e) { errors.push(String(e.message)); }
 }
+for (const title of [null, "  "]) {
+  try { keymap.bind("mod+x", () => {}, { title }); } catch (e) { errors.push(String(e.message)); }
+}
 say(errors.join(" | "));
 
 keymap.bind("mod+k", ({ keystroke: k }) => say(`k ${k}`));
@@ -164,6 +166,10 @@ fn key_commands_run_their_handlers() {
     let errors = seen.texts.iter().find(|t| t.starts_with("log ")).unwrap();
     assert!(errors.contains("invalid keystroke \"cmd+kk\": unknown key \"kk\""));
     assert!(errors.contains("\"mod+q\" cannot be bound: it quits the app"));
+    assert_eq!(
+        errors.matches("title must be a non-empty string").count(),
+        2
+    );
     let keymap = seen.keymap.expect("a table");
     // mod+k, mod+s, escape (always), alt+down (repeats), Mod+Shift+J,
     // mod+p (the panel's).
@@ -316,4 +322,42 @@ fn js_bindings_made_after_a_rust_view_mounts_join_its_own() {
     let keymap = table_of(&rx, 2);
     press(&engine, &keymap, "escape", false);
     assert!(shows(&rx, "log escape 2"), "JS's Escape outlives the view");
+}
+
+#[test]
+fn an_escape_a_rich_editor_has_no_use_for_reaches_jss_binding() {
+    let app = r#"import { mount, signal, Text, View, keymap } from "nsh";
+import { RichEditor } from "nsh/base";
+const log = signal("ready");
+keymap.bind("escape", () => log.set("escaped"), { when: "always" });
+mount(() => <View><RichEditor /><Text>{log()}</Text></View>);"#;
+    let (engine, rx) = crate::rust_classes::start_with(app, vec![nsh_base::registry()], Some("{}"));
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    let mut focused = false;
+    let keymap = loop {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut table = None;
+        for item in batch.items {
+            match item {
+                MountItem::Events { id, events }
+                    if !focused && events.contains(EventKind::Paste) =>
+                {
+                    focused = true;
+                    engine
+                        .control()
+                        .dispatch_event(id, EventKind::Focus, EventPayload::None);
+                }
+                MountItem::Keymap(k) => table = Some(k),
+                _ => {}
+            }
+        }
+        // The editor's binding, above JS's, once it has the focus.
+        if let Some(k) = table
+            && matches!(k.find(escape, true, false), KeyMatch::Fire(id) if id >= 1 << 31)
+        {
+            break k;
+        }
+    };
+    press(&engine, &keymap, "escape", true);
+    assert_eq!(crate::rust_classes::shown(&rx, "escaped"), "escaped");
 }

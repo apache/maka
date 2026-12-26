@@ -323,6 +323,58 @@ impl DockNode {
         }
     }
 
+    /// Prepares a center written without ids to stay under the root of
+    /// `prior`, the center as the area last read it. That root is always a
+    /// split, so a lone tab group gets the split the area would put around
+    /// it. The split then takes the root's id if it has the same axis and
+    /// shares any panel: it is the same root whichever panel comes first.
+    fn keep_root(&mut self, prior: &DockNode, taken: &mut HashSet<NodeId>) {
+        let DockNode::Split {
+            id: Some(root),
+            axis: was,
+            ..
+        } = prior
+        else {
+            return;
+        };
+        if taken.contains(root) || !self.shares_panel(prior) {
+            return;
+        }
+        if matches!(self, DockNode::Tabs { .. }) {
+            let group = std::mem::take(self);
+            *self = DockNode::Split {
+                id: None,
+                axis: Axis::Horizontal,
+                children: vec![group],
+                sizes: vec![None],
+            };
+        }
+        if let DockNode::Split { id, axis, .. } = self
+            && id.is_none()
+            && axis == was
+        {
+            taken.insert(*root);
+            *id = Some(*root);
+        }
+    }
+
+    /// Whether a panel of it is also in `other`.
+    fn shares_panel(&self, other: &DockNode) -> bool {
+        let mut panels = HashSet::new();
+        other.walk(&mut |node| {
+            if let DockNode::Tabs { panels: of, .. } = node {
+                panels.extend(of.iter().cloned());
+            }
+        });
+        let mut shared = false;
+        self.walk(&mut |node| {
+            if let DockNode::Tabs { panels: of, .. } = node {
+                shared |= of.iter().any(|panel| panels.contains(panel));
+            }
+        });
+        shared
+    }
+
     /// Gives each node without an id the id of the node of `prior` it
     /// continues, unless `taken`.
     fn adopt_ids(&mut self, prior: &DockNode, taken: &mut HashSet<NodeId>) {
@@ -355,8 +407,9 @@ impl DockNode {
 impl DockAreaLayout {
     /// The layout with each node it left without an id given the id of the
     /// node of `prior` that it continues (same region, and a group sharing
-    /// a panel, or a split of the same axis starting with the same panel),
-    /// so a layout the app writes anew keeps its containers' identity.
+    /// a panel, or a split of the same axis starting with the same panel;
+    /// for the center's root, sharing any panel), so a layout the app
+    /// writes anew keeps its containers' identity.
     pub(crate) fn keeping_ids_of(&self, prior: &DockAreaLayout) -> DockAreaLayout {
         let mut layout = self.clone();
         let mut taken = HashSet::new();
@@ -365,6 +418,7 @@ impl DockAreaLayout {
                 taken.insert(id);
             }
         });
+        layout.center.keep_root(&prior.center, &mut taken);
         layout.center.adopt_ids(&prior.center, &mut taken);
         for placement in DockPlacement::DOCKS {
             if let (Some(region), Some(was)) = (layout.dock_mut(placement), prior.dock(placement)) {

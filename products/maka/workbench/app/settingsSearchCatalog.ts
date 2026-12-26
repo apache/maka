@@ -55,6 +55,11 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ],
     ['language', 'Language', '语言 中文 英文'],
     ['default-sandbox-policy', 'Default sandbox policy', 'sandbox 沙盒 权限'],
+    [
+      'auto-dismiss-pending-choices',
+      'Auto-dismiss pending choices',
+      'bot baka choice expire dismiss auto close 选择卡 过期 自动关闭',
+    ],
     ['workspace-instructions', 'Workspace instructions', '工作区指令'],
     ['global-instructions', 'Global instructions', '全局指令'],
     [
@@ -108,7 +113,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   ],
   storage: [
     ['storage', 'Storage', '存储 磁盘 空间 清理 cleanup disk space'],
-    ['conversations-media', 'Conversations & media', '会话 媒体 附件 归档'],
+    ['conversations-media', 'Conversations & media', '对话 会话 媒体 附件 归档'],
     ['isolated-workspaces', 'Isolated workspaces', '工作区 worktree subagent'],
     ['history-checkpoints', 'History checkpoints', '检查点 checkpoint 快照'],
     ['search-memory', 'Search & memory', '搜索索引 记忆 recall memory'],
@@ -119,7 +124,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     [
       'imports',
       'Import',
-      '导入 会话 历史 迁移 claude codex opencode antigravity deepseek harness dsh import',
+      '导入 对话 会话 历史 迁移 claude codex opencode antigravity deepseek harness dsh import',
     ],
     [
       'sources',
@@ -163,6 +168,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
   dictation: [
     ['enable-dictation', 'Enable dictation', '语音 听写 voice speech'],
     ['listen-when-quick-tools-opens', 'Listen when Quick Tools opens', '打开快捷面板时听写'],
+    ['hold-input-to-dictate', 'Hold input to dictate', '按住 输入框 语音 听写 长按 hold'],
     ['microphone', 'Microphone', '麦克风'],
     ['dictation-connection', 'Connection', '语音转写 连接 听写模型 asr whisper'],
     ['dictation-allow-loopback', 'Allow local connections', '本机 本地 听写 loopback'],

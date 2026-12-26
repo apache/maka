@@ -46,6 +46,7 @@ import type {
 import type { Host } from './host';
 import {
   buildImportLocation,
+  describeImportPreviewFailure,
   groupImportEntries,
   IMPORT_DEFAULT_PROBES,
   IMPORT_TOOLS,
@@ -143,6 +144,7 @@ export function createImportSettings(
   const loadingPreview = signal(false);
   const loadingMorePreview = signal(false);
   const previewError = signal('');
+  const previewErrorDetail = signal('');
   const previewMoreError = signal('');
   const expandedPreviewIndices = signal<ReadonlySet<number>>(new Set());
 
@@ -217,6 +219,7 @@ export function createImportSettings(
     loadingPreview.set(false);
     loadingMorePreview.set(false);
     previewError.set('');
+    previewErrorDetail.set('');
     previewMoreError.set('');
     changedNotice.set(false);
   };
@@ -397,6 +400,7 @@ export function createImportSettings(
       loadingPreview.set(true);
       loadingMorePreview.set(false);
       previewError.set('');
+      previewErrorDetail.set('');
       previewMoreError.set('');
       actionError.set('');
       if (!options?.keepTitle) {
@@ -409,7 +413,7 @@ export function createImportSettings(
       }
     });
 
-    const failPreview = (message: string) => {
+    const failPreview = (message: string, detail = '') => {
       batch(() => {
         changedNotice.set(false);
         if (options?.clearOnError) {
@@ -417,6 +421,7 @@ export function createImportSettings(
           previewItems.set([]);
         }
         previewError.set(message);
+        previewErrorDetail.set(detail);
         loadingPreview.set(false);
       });
     };
@@ -470,7 +475,8 @@ export function createImportSettings(
         failPreview(tr('A source folder changed on disk. Re-select it in Sources…'));
         return;
       }
-      failPreview(tr('Could not load conversation preview.'));
+      const failure = describeImportPreviewFailure(page);
+      failPreview(tr(failure.key), failure.detail);
     } catch (reason) {
       if (!alive || myLoadGen !== loadGeneration || myPreviewGen !== previewGeneration) return;
       failPreview(renderText(errorText(reason, 'Could not load conversation preview.')));
@@ -1324,6 +1330,7 @@ export function createImportSettings(
     loadingPreview,
     loadingMorePreview,
     previewError,
+    previewErrorDetail,
     previewMoreError,
     expandedPreviewIndices,
     titleDraft,

@@ -63,8 +63,12 @@ import { registerMediaOpener, type MediaPreview } from '../viewers/MediaViewer';
 import { selectionLeaveDialog } from '../viewers/SelectionAsk';
 import { tr } from '../locale';
 import {
+  canOpenTerminalSection,
+  canOpenWorkspaceResource,
+  isHumanOnlyTerminalScope,
   isWorkspaceStageContribution,
   parseStageUriTarget,
+  resolveTerminalBackingSession,
   shouldDispatchFileToExtensionStage,
 } from './launchpadCore';
 import {
@@ -168,8 +172,10 @@ export function createResources(
   options: {
     runtime?: UiRuntime<JSX.Element> | null;
     sessions(): readonly string[];
+    onToggle?(open: boolean): void;
     blocked(): boolean;
     directory(sessionId: string): string | undefined;
+    botSession?(): string | null;
     hideWorkspaceTools?(sessionId: string): boolean;
     prompt?(
       sessionId: string,
@@ -213,7 +219,7 @@ export function createResources(
   });
   let pendingPreview: { sessionId: string } | null = null;
   let alive = true;
-  let root: ViewRef | undefined;
+  const root = signal<ViewRef | undefined>(undefined);
   const focused = signal(false);
   const headers = new Map<string, WorkspaceFocusTarget>();
   let opener: (() => boolean) | undefined;
@@ -409,6 +415,34 @@ export function createResources(
 
   const workspaceToolsHidden = (sessionId: string | null) =>
     sessionId !== null && (options.hideWorkspaceTools?.(sessionId) ?? false);
+
+  const localHost = () => host.localFolderPicker !== false;
+
+  const terminalBackingFor = (sessionId: string | null) =>
+    resolveTerminalBackingSession(
+      sessionId,
+      options.sessions(),
+      options.hideWorkspaceTools,
+      options.botSession?.() ?? null,
+    );
+
+  const terminalBackingSession = computed(() => terminalBackingFor(session()));
+
+  const humanOnlyTerminal = computed(() =>
+    isHumanOnlyTerminalScope(session(), workspaceToolsHidden(session())),
+  );
+
+  const canOpenTerminalFor = (sessionId: string | null) =>
+    canOpenTerminalSection(sessionId, terminalBackingFor(sessionId), {
+      hideWorkspaceTools: workspaceToolsHidden(sessionId),
+      localHost: localHost(),
+    });
+
+  const terminalSectionAllowed = computed(() => scope() !== null && canOpenTerminalFor(session()));
+
+  const canOpenHumanQuickTerminal = (sessionId: string | null) =>
+    isHumanOnlyTerminalScope(sessionId, workspaceToolsHidden(sessionId)) &&
+    canOpenTerminalFor(sessionId);
 
   const reveal = () => {
     if (!shown()) {
@@ -915,8 +949,12 @@ export function createResources(
   };
 
   const inventory = (target: { sessionId: string | null; kind: ResourceSection }) => {
-    if (target.sessionId === null && target.kind !== 'launchpad') return;
-    if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
+    if (target.kind === 'terminals') {
+      if (!canOpenTerminalFor(target.sessionId)) return;
+    } else {
+      if (target.sessionId === null && target.kind !== 'launchpad') return;
+      if (target.kind !== 'launchpad' && workspaceToolsHidden(target.sessionId)) return;
+    }
     const targetScope = scopeForSession(target.sessionId);
     if (!admitsScope(targetScope)) return;
     if (deferSelectionLeave(() => inventory(target))) return;
@@ -1130,7 +1168,9 @@ export function createResources(
     )
       return;
     if (target.section === 'terminals') {
-      if (target.sessionId !== null) terminals.requestCloseAll(target.sessionId);
+      const terminalSession = terminalBackingFor(target.sessionId);
+      if (terminalSession !== null) terminals.requestCloseAll(terminalSession);
+      else removeSection('terminals');
     } else removeSection(target.section);
   };
 
@@ -1169,6 +1209,7 @@ export function createResources(
       return;
     if (deferSelectionLeave(() => close(target))) return;
     hide();
+    options.onToggle?.(false);
     opener?.();
   };
 
@@ -1215,6 +1256,7 @@ export function createResources(
     if (deferSelectionLeave(() => toggleStage(target))) return;
     if (shown() && (session() === target.sessionId || scope()?.kind === 'root')) {
       hide();
+      options.onToggle?.(false);
       opener?.();
       return;
     }
@@ -1225,6 +1267,7 @@ export function createResources(
     }
     opener = headerOpener(target.sessionId);
     reveal();
+    options.onToggle?.(true);
   };
 
   const openFiles = (target: { sessionId: string }) => {
@@ -1515,18 +1558,37 @@ export function createResources(
     imageViewer.set(state);
   };
 
+  const terminalSessions = () => {
+    const mounted = options.sessions();
+    const bot = options.botSession?.();
+    return bot && !mounted.includes(bot) ? [...mounted, bot] : mounted;
+  };
+
   const terminals = createTerminals(host, {
-    sessionId: session,
-    sessions: options.sessions,
+    sessionId: terminalBackingSession,
+    sessions: terminalSessions,
     active: () => {
       const section = active();
-      return shown() && (section === 'terminals' || section === 'agent-terminals') ? section : null;
+      if (!shown()) return null;
+      if (section === 'terminals') return terminalSectionAllowed() ? 'terminals' : null;
+      if (section === 'agent-terminals')
+        return !workspaceToolsHidden(session()) ? 'agent-terminals' : null;
+      return null;
     },
-    keepAlive: () => shown() && openSections().includes('terminals'),
+    keepAlive: () => shown() && openSections().includes('terminals') && terminalSectionAllowed(),
+    humanOnly: humanOnlyTerminal,
     empty: (id) => {
-      if (session() === id) removeSection('terminals');
+      if (terminalBackingSession() === id) removeSection('terminals');
     },
     report: options.report,
+  });
+
+  effect(() => {
+    const currentScope = scope();
+    const allowed = terminalSectionAllowed();
+    const sections = openSections();
+    if (!currentScope || allowed || !sections.includes('terminals')) return;
+    untracked(() => removeSection('terminals'));
   });
 
   const encodeUtf8Base64 = (text: string): string => {
@@ -1543,7 +1605,8 @@ export function createResources(
     line?: number,
     column?: number,
   ) => {
-    if (!admits(sessionId)) return;
+    if (!admits(sessionId) || !canOpenWorkspaceResource(sessionId, options.hideWorkspaceTools))
+      return;
     const resolved = resolveTerminalFileTarget(target, cwd, options.directory(sessionId));
     if (!resolved) return;
     const anchor: WorkspaceFileAnchor | undefined =
@@ -1574,14 +1637,16 @@ export function createResources(
   };
 
   const openShellInDir = (sessionId: string, cwd: string) => {
-    if (!admits(sessionId)) return;
+    if (!admits(sessionId) || !canOpenTerminalFor(sessionId)) return;
     inventory({ sessionId, kind: 'terminals' });
     void terminals.openShellInDir(cwd);
   };
 
-  const toggleTerminal = (sessionId: string) => {
-    if (!admits(sessionId)) return;
-    if (shown() && session() === sessionId && active() === 'terminals') {
+  const toggleTerminal = (sessionId: string | null) => {
+    const targetScope = scopeForSession(sessionId);
+    if (!admitsScope(targetScope)) return;
+    if (!canOpenTerminalFor(sessionId)) return;
+    if (shown() && sameScope(scope(), targetScope) && active() === 'terminals') {
       const onlyTerminal =
         openSections().length === 1 && openSections()[0] === 'terminals' && tabs().length === 0;
       if (onlyTerminal) {
@@ -1637,7 +1702,7 @@ export function createResources(
     openFile,
   });
   effect(() => {
-    const visible = shown();
+    const visible = shown() || root() !== undefined;
     const selected = active();
     const current = tabs();
     untracked(() =>
@@ -1705,6 +1770,8 @@ export function createResources(
     },
     runtime: options.runtime ?? null,
     hideWorkspaceTools: workspaceToolsHidden,
+    humanOnlyTerminal,
+    canOpenHumanQuickTerminal,
     stageContributions: () => options.runtime?.stages() ?? [],
     openPluginStage,
     openPluginStageInScope,
@@ -1789,9 +1856,12 @@ export function createResources(
           ? externalBasename(path.absolute)
           : tr('Attachment'),
     attach(node: ViewRef) {
-      root = node;
+      root.set(node);
+      cleanup(() => {
+        if (untracked(root) === node) root.set(undefined);
+      });
     },
-    root: () => root,
+    root,
     focused: () => {
       const question = activeSelectionQuestion();
       return focused() || !!question?.editing() || !!question?.hasText();

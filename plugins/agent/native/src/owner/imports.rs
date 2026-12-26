@@ -36,41 +36,123 @@ mod preview;
 mod tests;
 use access::SourceRead;
 
-#[derive(Clone, Copy)]
 enum Failure {
     Changed,
     Unavailable,
+    UnavailableDetail(String),
     Invalid,
+    InvalidDetail(String),
     Unknown,
+}
+fn sanitize_detail(value: &str) -> Option<String> {
+    let mut output = String::new();
+    let mut remaining = 160usize;
+    for word in value.split_whitespace() {
+        if word.chars().any(char::is_control) {
+            continue;
+        }
+        if !output.is_empty() {
+            if remaining <= 1 {
+                break;
+            }
+            output.push(' ');
+            remaining -= 1;
+        }
+        for ch in word.chars().take(remaining) {
+            output.push(ch);
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    (!output.is_empty()).then_some(output)
+}
+pub(super) fn safe_source_detail(error: &maka_session_import::Error) -> Option<String> {
+    use maka_capabilities::filesystem::ReadError;
+    use maka_session_import::Error;
+    match error {
+        Error::Invalid(reason) => sanitize_detail(reason),
+        Error::Unsupported(_) => Some("Unsupported source record or content block".into()),
+        Error::Decode { line, .. } => Some(format!("Invalid JSONL record at line {line}")),
+        Error::Encoding(_) => Some("Source media base64 payload could not be decoded".into()),
+        Error::Json(_) => Some("Source JSON payload could not be decoded".into()),
+        Error::Read(ReadError::Io(io)) => match io.kind() {
+            std::io::ErrorKind::NotFound => Some("Source file was not found".into()),
+            std::io::ErrorKind::PermissionDenied => {
+                Some("Permission denied while reading the source file".into())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 impl From<maka_session_import::Error> for Failure {
     fn from(error: maka_session_import::Error) -> Self {
+        tracing::warn!(
+            stage = "session_import_source",
+            error = ?error,
+            "Source import read failed"
+        );
+        Self::classify_source_error(error)
+    }
+}
+impl Failure {
+    pub(super) fn from_source_error(
+        error: maka_session_import::Error,
+        source_id: Uuid,
+        adapter: &'static str,
+        session_id: Option<&str>,
+        path: Option<&str>,
+    ) -> Self {
+        tracing::warn!(
+            stage = "session_import_source",
+            source_id = %source_id,
+            adapter,
+            session_id = session_id.unwrap_or(""),
+            path = path.unwrap_or(""),
+            error = ?error,
+            "Source import read failed"
+        );
+        Self::classify_source_error(error)
+    }
+    fn classify_source_error(error: maka_session_import::Error) -> Self {
         use maka_session_import::Error;
-        tracing::warn!(stage = "session_import_source", error = ?error, "Source import read failed");
+        let detail = safe_source_detail(&error);
         match error {
             Error::AttachmentChanged => Self::Changed,
             Error::Invalid(_)
             | Error::Decode { .. }
             | Error::Json(_)
             | Error::Encoding(_)
-            | Error::Unsupported(_) => Self::Invalid,
-            _ => Self::Unavailable,
+            | Error::Unsupported(_) => match detail {
+                Some(detail) => Self::InvalidDetail(detail),
+                None => Self::Invalid,
+            },
+            _ => match detail {
+                Some(detail) => Self::UnavailableDetail(detail),
+                None => Self::Unavailable,
+            },
         }
     }
-}
-impl Failure {
     fn page(self) -> ImportsPage {
         match self {
             Self::Changed => ImportsPage::Changed,
-            Self::Invalid => ImportsPage::Invalid,
-            Self::Unavailable | Self::Unknown => ImportsPage::Unavailable,
+            Self::Invalid => ImportsPage::Invalid { detail: None },
+            Self::InvalidDetail(detail) => ImportsPage::Invalid {
+                detail: Some(detail),
+            },
+            Self::Unavailable | Self::Unknown => ImportsPage::Unavailable { detail: None },
+            Self::UnavailableDetail(detail) => ImportsPage::Unavailable {
+                detail: Some(detail),
+            },
         }
     }
     fn result(self) -> Result<ImportResult, String> {
         Ok(match self {
             Self::Changed => ImportResult::Changed,
-            Self::Invalid => ImportResult::Invalid,
-            Self::Unavailable => ImportResult::Unavailable,
+            Self::Invalid | Self::InvalidDetail(_) => ImportResult::Invalid,
+            Self::Unavailable | Self::UnavailableDetail(_) => ImportResult::Unavailable,
             Self::Unknown => return Err("agent_import_unknown".into()),
         })
     }
@@ -175,6 +257,7 @@ impl Owner {
             }
             ImportsRead::Catalog { source, query } => {
                 let reader = self.import_source(&source, scope).await?;
+                let adapter = adapter_name(&reader.source.location);
                 let page = reader
                     .adapter
                     .catalog_with_cache(
@@ -188,7 +271,16 @@ impl Owner {
                         },
                         Some(self.import_summaries.clone()),
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        Failure::from_source_error(
+                            error,
+                            source.id,
+                            adapter,
+                            None,
+                            Some(&reader.source.path),
+                        )
+                    })?;
                 reader.validate(self).await?;
                 let external_ids: Vec<String> =
                     page.entries.iter().map(|entry| entry.id.clone()).collect();
@@ -241,11 +333,21 @@ impl Owner {
                     session_id: entry.session_id.clone(),
                     path: entry.path.clone(),
                 };
+                let adapter = adapter_name(&reader.source.location);
                 let mut page = preview::Preview::new(after);
                 let transcript = reader
                     .adapter
                     .read_exact(&reader, &selected, &mut page)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        Failure::from_source_error(
+                            error,
+                            source.id,
+                            adapter,
+                            Some(&entry.session_id),
+                            Some(&entry.path),
+                        )
+                    })?;
                 reader.validate(self).await?;
                 let actual = preview::digest(&transcript.fingerprint)?;
                 if digest.is_some_and(|digest| digest != actual) {

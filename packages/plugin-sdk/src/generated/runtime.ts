@@ -94,6 +94,8 @@ export type RuntimeProtocol =
   | AgentExecutors
   | AgentExternalAgentsRead
   | AgentExternalAgents
+  | AgentExternalAcpCandidatesRead
+  | AgentExternalAcpCandidates
   | ExecutorExecute
   | AgentExecutorSetup
   | ExecutorSetupAction
@@ -107,6 +109,7 @@ export type RuntimeProtocol =
   | ComputerStageSnapshot
   | HostCapabilities
   | DecisionPolicy
+  | BotChoiceAutoExpire
   | ComputerWatchFrames
   | ComputerFrameNotice
   | ComputerReadFrame
@@ -917,6 +920,7 @@ export type AgentModelsRead =
   | {
       kind: 'start';
       query?: string;
+      limit?: number | null;
     }
   | {
       kind: 'continue';
@@ -1380,6 +1384,7 @@ export type StorageRef =
       absolutePath: string;
     };
 export type ComputerStageTargetKind = 'app' | 'browser';
+export type BotChoiceAutoExpire = 'off' | '24h' | '3d' | '7d';
 export type ComputerPresentationResult =
   | {
       kind: 'presented';
@@ -2060,6 +2065,10 @@ export type SettingsPreferencesMutation =
   | {
       kind: 'dictation';
       value: DictationPolicy;
+    }
+  | {
+      kind: 'bot_choice_auto_expire';
+      value: BotChoiceAutoExpire;
     };
 export type SettingsPreferencesUpdated =
   | {
@@ -3620,9 +3629,11 @@ export type AgentImportsPage =
     }
   | {
       kind: 'unavailable';
+      detail?: string | null;
     }
   | {
       kind: 'invalid';
+      detail?: string | null;
     };
 export type AgentImportLocation =
   | {
@@ -5047,6 +5058,7 @@ export type MessageOrigin =
   | {
       kind: 'bot_worker';
       sessionId: string;
+      runId?: RunId | null;
     }
   | {
       kind: 'discovery_report';
@@ -6900,6 +6912,7 @@ export interface WebProbe {
 export interface AgentModelsCursor {
   query: string;
   offset: number;
+  limit?: number | null;
 }
 export interface AgentModelChoice {
   hostRootId?: string | null;
@@ -6988,6 +7001,18 @@ export interface AgentExternalRuntime {
   installation: AgentExternalInstallation;
   authentication: AgentExternalAuthentication;
   models: AgentExternalModels;
+}
+export interface AgentExternalAcpCandidatesRead {
+  probe?: boolean;
+}
+export interface AgentExternalAcpCandidates {
+  candidates: AgentExternalAcpCandidate[];
+}
+export interface AgentExternalAcpCandidate {
+  name: string;
+  executable: string;
+  args: string[];
+  configured: boolean;
 }
 /**
  * Observations and text; immutable attachments travel in the actual request resources.
@@ -7613,6 +7638,7 @@ export interface SettingsAssistantPreferences {
   memory: MemoryPolicy;
   defaultSandboxMode: Mode;
   shell: ShellPolicy;
+  gitBashCandidates: string[];
   decisions: DecisionPolicy;
   promptTemplates: PromptTemplate[];
   imageGeneration: ImageGenerationPolicy;
@@ -7621,6 +7647,7 @@ export interface SettingsAssistantPreferences {
   storageLifecycle: StorageLifecyclePolicy;
   remoteModelSharing: RemoteModelSharingPolicy;
   dictation: DictationPolicy;
+  botChoiceAutoExpire?: BotChoiceAutoExpire;
 }
 export interface MessagePredictionSettings {
   enabled: boolean;
@@ -9465,10 +9492,19 @@ export interface AgentGitDiffRead {
 export interface TerminalList {
   sessionId: string;
   offset?: number;
+  /**
+   * Filter listed resources by visibility: `true` for human-only (`ShellVisibility::User`),
+   * `false` for model-visible (`ShellVisibility::Model`), or omitted for all resources.
+   */
+  humanOnly?: boolean | null;
 }
 export interface TerminalTarget {
   sessionId: string;
   ref: string;
+  /**
+   * Optional visibility guard: when set, rejects resources outside that visibility scope.
+   */
+  humanOnly?: boolean | null;
 }
 /**
  * Exclusive cursor in this original target's native Data/Resize log. A Data
@@ -9494,6 +9530,10 @@ export interface TerminalStart {
   command?: string | null;
   size?: TerminalSize | null;
   cwd?: string | null;
+  /**
+   * Launch as a human-only terminal invisible to the model.
+   */
+  humanOnly?: boolean | null;
 }
 export interface TerminalController {
   target: TerminalTarget;
@@ -9860,6 +9900,9 @@ export interface ModelPartIdentity {
  * Display preview only; the original input retains complete text and provenance.
  */
 export interface HistoryQuote {
+  sourceMessageId?: string | null;
+  sourceTurnId?: string | null;
+  sourceSessionId?: string | null;
   text: string;
   label?: string | null;
   truncated: boolean;

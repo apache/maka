@@ -23,6 +23,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
 const ACTIVE_LOG_NAME: &str = "host.stderr.log";
 const BACKUP_LOG_NAME: &str = "host.stderr.log.1";
 const TEMP_LOG_NAME: &str = "host.stderr.log.tmp";

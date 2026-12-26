@@ -231,6 +231,7 @@ struct Scan {
     harness: deepseek_harness::Summary,
     generation: Option<u64>,
     id: Option<String>,
+    allowed_ancestors: std::collections::BTreeSet<String>,
     cwd: Option<String>,
     title: Option<String>,
     title_priority: u8,
@@ -329,13 +330,22 @@ fn observe(bytes: &[u8], last_complete: bool, format: Format, scan: &mut Scan) {
                         scan.sidechain = true;
                         continue;
                     }
-                    if let Some(id) = meta.session_id.or(meta.id) {
-                        if scan.id.as_ref().is_some_and(|previous| previous != &id) {
+                    if let Some(id) = meta.id.or(meta.session_id) {
+                        let is_ancestor = scan.allowed_ancestors.contains(&id);
+                        if scan.id.as_ref().is_some_and(|previous| previous != &id) && !is_ancestor
+                        {
                             scan.sidechain = true;
                         }
-                        scan.id = Some(id);
+                        if scan.id.is_none() {
+                            scan.id = Some(id);
+                        }
                     }
-                    scan.cwd = meta.cwd.or(scan.cwd.take());
+                    if let Some(parent) = meta.forked_from_id.filter(|value| !value.is_empty()) {
+                        scan.allowed_ancestors.insert(parent);
+                    }
+                    if scan.cwd.is_none() {
+                        scan.cwd = meta.cwd;
+                    }
                 } else if head.kind == Kind::Event && scan.title.is_none() {
                     let Ok(event) = jsonl::decode::<UserEvent>(payload, 0) else {
                         continue;
@@ -462,6 +472,7 @@ struct Head<'a> {
 struct Meta {
     id: Option<String>,
     session_id: Option<String>,
+    forked_from_id: Option<String>,
     cwd: Option<String>,
     source: Option<Origin>,
 }

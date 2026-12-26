@@ -23,7 +23,7 @@ import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, untracked, View } from 'nsh';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Signal } from 'nsh';
-import { Input } from 'nsh/base';
+import { WorkbenchInput as Input } from './WorkbenchInput';
 import { useHost } from './host';
 import {
   canRegenerateFromText,
@@ -115,7 +115,12 @@ export function MessageEdit(
   });
   return (
     <If when={!props.menuOnly && target() !== null}>
-      <IconButton label={tr('Edit message')} icon="edit" onPress={inputAction(edit, target())} />
+      <IconButton
+        compact
+        label={tr('Edit message')}
+        icon="edit"
+        onPress={inputAction(edit, target())}
+      />
     </If>
   );
 }
@@ -185,6 +190,7 @@ export function RegenerateInFork(
   return (
     <If when={!props.menuOnly && target() !== null}>
       <IconButton
+        compact
         label={tr('Regenerate in a fork')}
         tooltip={pending() ? tr('Creating fork…') : undefined}
         icon="refresh"

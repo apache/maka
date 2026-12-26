@@ -1137,20 +1137,12 @@ fn outermost_list(
     (at.before(depth), at.node(depth).clone())
 }
 
-// Tiptap's `findNodePosition`: where `target` (that very node) is in `root`.
-fn find_node_position(root: &Node, target: &Node) -> Option<usize> {
-    let mut found = None;
-    root.descendants(&mut |node, pos, _, _| {
-        if found.is_some() {
-            return false;
-        }
-        if node.ptr_eq(target) {
-            found = Some(pos);
-            return false;
-        }
-        true
-    });
-    found
+// Where the parent of `at` is in the content of the node at `root_pos`
+// (Tiptap's `findNodePosition`, by position: equal nodes can be one node).
+fn parent_position_in(root_pos: usize, at: &ResolvedPos) -> Option<usize> {
+    (at.depth > 0)
+        .then(|| at.before(at.depth))?
+        .checked_sub(root_pos + 1)
 }
 
 /// Lifts the selected items of `item_ty` out of a list of `list_ty`, turns
@@ -1289,8 +1281,8 @@ pub fn toggle_list(
                             // The converted list keeps the textblocks, so
                             // the selection's parents are where they were
                             // in the source list.
-                            let anchor_at = find_node_position(&list_node, anchor.parent());
-                            let head_at = find_node_position(&list_node, head.parent());
+                            let anchor_at = parent_position_in(list_pos, &anchor);
+                            let head_at = parent_position_in(list_pos, &head);
                             if let (Some(a), Some(h)) = (anchor_at, head_at) {
                                 let size = tr.doc().content().size();
                                 let anchor = (list_pos + a + 2 + anchor.parent_offset).min(size);

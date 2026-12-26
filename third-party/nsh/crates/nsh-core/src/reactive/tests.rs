@@ -109,6 +109,41 @@ fn render_effect(f: impl Fn() + 'static) -> u32 {
     )
 }
 
+/// An effect whose value is what `f` gives, as a host's effect that sets a
+/// prop keeps it.
+fn binding(f: impl Fn() -> i64 + 'static) -> TextBinding {
+    let id = effect(Test, Kind::Effect, func(move |_| f()), 0);
+    TextBinding {
+        id,
+        generation: graph().generation(id),
+    }
+}
+
+/// An effect that reads `beside` and makes the binding of input 7 again on
+/// each of its runs, as a spread does: the binding gives what `f` gives.
+fn spread(beside: u32, f: impl Fn() -> i64 + Clone + 'static) -> Rc<Cell<TextBinding>> {
+    let last = Rc::new(Cell::new(None));
+    let current = Rc::new(Cell::new(TextBinding {
+        id: NONE,
+        generation: 0,
+    }));
+    let now = current.clone();
+    render_effect(move || {
+        get(beside);
+        let text = binding(f.clone());
+        let given = *graph().value(text.id);
+        graph().rebound(7, text, last.replace(Some(given)) == Some(given));
+        now.set(text);
+    });
+    current
+}
+
+/// The inputs that go back to their bindings' texts, since the last call.
+fn rewritten() -> Vec<u32> {
+    let rewritten = graph().take_rewritten();
+    rewritten.into_iter().map(|(input, _)| input).collect()
+}
+
 fn user_effect(f: impl Fn() + 'static) -> u32 {
     effect(
         Test,
@@ -177,6 +212,328 @@ fn equal_writes_and_equal_memos_stop_there() {
     assert_eq!(runs.get(), 1, "a memo that stays equal stops the change");
     set(a, 4);
     assert_eq!(runs.get(), 2);
+}
+
+#[test]
+fn an_equal_write_gives_an_edited_input_back_and_runs_no_one() {
+    let a = signal(1);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    render_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+    let text = binding(move || get(a));
+    set(a, 1);
+    assert!(rewritten().is_empty(), "no one typed");
+    graph().edited(7, &[text]);
+    assert!(
+        rewritten().is_empty(),
+        "a write made before the edit is not one"
+    );
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+    assert!(rewritten().is_empty(), "given once");
+    assert_eq!(runs.get(), 1, "an equal write notifies no one");
+    assert!(!graph().has_edits());
+}
+
+#[test]
+fn a_write_an_edited_text_does_not_read_leaves_it() {
+    let (a, b) = (signal(1), signal(1));
+    let text = binding(move || get(a));
+    graph().edited(7, &[text]);
+    set(b, 1);
+    set(b, 2);
+    assert!(rewritten().is_empty());
+    set(a, 1);
+    assert_eq!(rewritten(), [7], "still watched");
+}
+
+#[test]
+fn a_write_that_a_memo_stops_gives_an_edited_input_back() {
+    let a = signal(1);
+    let parity = computed(move || get(a) % 2);
+    let named = computed(move || get(parity) + 10);
+    let text = binding(move || get(named));
+    for value in [1, 3] {
+        graph().edited(7, &[text]);
+        set(a, value);
+        assert_eq!(rewritten(), [7], "wrote {value}");
+    }
+    graph().edited(7, &[text]);
+    set(a, 4);
+    assert!(
+        rewritten().is_empty(),
+        "another text goes to the input by itself"
+    );
+    assert!(!graph().has_edits());
+}
+
+#[test]
+fn a_run_that_gives_the_same_text_gives_an_edited_input_back() {
+    let a = signal(1);
+    let text = binding(move || get(a) % 2);
+    graph().edited(7, &[text]);
+    set(a, 3);
+    assert_eq!(rewritten(), [7]);
+    // Written away and back before anything runs.
+    graph().edited(7, &[text]);
+    batch(Test, || {
+        set(a, 4);
+        set(a, 3);
+    });
+    assert_eq!(rewritten(), [7]);
+    graph().edited(7, &[text]);
+    set(a, 4);
+    assert!(
+        rewritten().is_empty(),
+        "another text goes to the input by itself"
+    );
+    set(a, 4);
+    assert!(rewritten().is_empty(), "and it shows that one");
+}
+
+/// A Rust view's binding is a memo: what it gives goes on to the input
+/// through what reads it.
+#[test]
+fn a_memo_that_gives_an_edited_text_ends_the_watch_with_another_one() {
+    let a = signal(1);
+    let id = computed(move || get(a) % 2);
+    let text = TextBinding {
+        id,
+        generation: graph().generation(id),
+    };
+    graph().edited(7, &[text]);
+    set(a, 3);
+    assert_eq!(rewritten(), [7]);
+    graph().edited(7, &[text]);
+    set(a, 4);
+    assert!(rewritten().is_empty());
+    assert!(
+        !graph().has_edits(),
+        "an edit the app takes leaves no watch"
+    );
+}
+
+#[test]
+fn a_later_edit_is_not_answered_by_a_write_before_it() {
+    let a = signal(1);
+    let text = binding(move || get(a));
+    graph().edited(7, &[text]);
+    set(a, 1);
+    graph().edited(7, &[text]);
+    assert!(rewritten().is_empty());
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+}
+
+#[test]
+fn only_the_input_typed_into_goes_back() {
+    let a = signal(1);
+    let (one, other) = (binding(move || get(a)), binding(move || get(a)));
+    graph().edited(7, &[one]);
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+    graph().edited(7, &[one]);
+    graph().edited(9, &[other]);
+    set(a, 1);
+    assert_eq!(rewritten(), [7, 9]);
+}
+
+#[test]
+fn a_binding_disposed_after_the_edit_gives_nothing_back() {
+    let a = signal(1);
+    let (root, text) = with_root(Test, || binding(move || get(a)));
+    graph().edited(7, &[text]);
+    set(a, 1);
+    dispose_owner(Test, root);
+    assert!(rewritten().is_empty());
+    graph().edited(7, &[text]);
+    assert!(!graph().has_edits(), "one that is gone is not watched");
+}
+
+#[test]
+fn a_binding_made_again_takes_the_edit_over() {
+    let (a, beside) = (signal(1), signal(1));
+    let text = spread(beside, move || get(a));
+    graph().edited(7, &[text.get()]);
+    set(beside, 2);
+    set(beside, 2);
+    assert!(rewritten().is_empty(), "nothing its text reads was written");
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+    // Both are written for one edit, in either order.
+    for (first, then) in [((a, 1), (beside, 3)), ((beside, 4), (a, 1))] {
+        graph().edited(7, &[text.get()]);
+        batch(Test, || {
+            set(first.0, first.1);
+            set(then.0, then.1);
+        });
+        assert_eq!(rewritten(), [7], "{first:?}, {then:?}");
+    }
+    graph().edited(7, &[text.get()]);
+    batch(Test, || {
+        set(a, 2);
+        set(beside, 5);
+    });
+    assert!(
+        rewritten().is_empty(),
+        "another text goes to the input by itself"
+    );
+    assert!(!graph().has_edits());
+}
+
+/// An input may have a binding beside the one that is made again.
+#[test]
+fn a_binding_made_again_leaves_the_edit_over_another() {
+    let (a, b, beside) = (signal(1), signal(1), signal(1));
+    let text = spread(beside, move || get(a));
+    let other = binding(move || get(b));
+    graph().edited(7, &[text.get(), other]);
+    batch(Test, || {
+        set(a, 2);
+        set(beside, 2);
+    });
+    assert!(rewritten().is_empty());
+    set(b, 1);
+    assert_eq!(rewritten(), [7]);
+}
+
+/// No write is for the new binding's text; one for the old one's counts.
+#[test]
+fn an_edit_goes_with_a_binding_made_again_that_reads_nothing() {
+    for write in [false, true] {
+        let (a, beside) = (signal(1), signal(1));
+        let text = spread(beside, move || {
+            if untracked(Test, || get(beside)) == 1 {
+                get(a)
+            } else {
+                1
+            }
+        });
+        graph().edited(7, &[text.get()]);
+        if write {
+            set(a, 1);
+        }
+        set(beside, 2);
+        assert_eq!(rewritten(), if write { vec![7] } else { vec![] });
+        assert!(!graph().has_edits());
+    }
+}
+
+/// What is read for several props is written for one of the others.
+#[test]
+fn a_binding_that_goes_beside_shared_reads_leaves_an_edited_input() {
+    let (a, beside, ready) = (signal(1), signal(1), signal(0));
+    let memo = computed(move || {
+        if get(ready) == 0 {
+            return 1;
+        }
+        shared_reads(Test, || {
+            get(beside);
+            get(a)
+        })
+    });
+    let text = spread(beside, move || get(memo));
+    // From here on the memo reads `beside` after what makes the binding
+    // again, which therefore runs first.
+    set(ready, 1);
+    graph().edited(7, &[text.get()]);
+    set(beside, 2);
+    assert!(rewritten().is_empty());
+}
+
+/// The binding is to run for a write, and goes before it does: what made it
+/// runs first.
+#[test]
+fn a_write_counts_for_a_binding_that_goes_before_it_runs() {
+    let (a, beside) = (signal(1), signal(1));
+    let parity = computed(move || get(a) % 2);
+    let direct = spread(beside, move || get(a) % 2);
+    graph().edited(7, &[direct.get()]);
+    batch(Test, || {
+        set(beside, 2);
+        set(a, 3);
+    });
+    assert_eq!(rewritten(), [7]);
+    let through = spread(beside, move || get(parity));
+    graph().edited(7, &[through.get()]);
+    batch(Test, || {
+        set(beside, 3);
+        set(a, 5);
+    });
+    assert_eq!(rewritten(), [7]);
+}
+
+/// A function that gives several props reads for all of them: which one a
+/// write is for cannot be told, and what the user typed stays.
+#[test]
+fn a_write_of_what_is_read_for_several_props_leaves_an_edited_input() {
+    let (a, beside) = (signal(1), signal(1));
+    let props = move || {
+        shared_reads(Test, move || {
+            get(beside);
+            get(a)
+        })
+    };
+    let direct = binding(props);
+    graph().edited(7, &[direct]);
+    assert!(!graph().has_edits(), "there is nothing to watch for");
+    // Through a memo, beside a signal of the text's own.
+    let (memo, own) = (computed(props), signal(1));
+    let text = binding(move || get(memo) + get(own));
+    for (id, value) in [(a, 1), (beside, 1), (beside, 2)] {
+        graph().edited(7, &[text]);
+        set(id, value);
+        assert!(rewritten().is_empty(), "wrote {value}");
+    }
+    set(own, 1);
+    assert_eq!(rewritten(), [7]);
+    // A function that reads nothing itself tells its props apart.
+    let getter = binding(move || {
+        shared_reads(Test, || ());
+        get(a)
+    });
+    graph().edited(7, &[getter]);
+    set(beside, 1);
+    assert!(rewritten().is_empty());
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+}
+
+/// A host may hand the edit over while the new binding runs.
+#[test]
+fn the_first_run_of_a_binding_does_not_answer_an_edit() {
+    let a = signal(1);
+    let (root, gone) = with_root(Test, || binding(move || get(a)));
+    graph().edited(7, &[gone]);
+    dispose_owner(Test, root);
+    let text = binding(move || {
+        let text = get(a);
+        let id = graph().owner();
+        let generation = graph().generation(id);
+        graph().rebound(7, TextBinding { id, generation }, true);
+        text - 1
+    });
+    assert!(rewritten().is_empty());
+    set(a, 1);
+    assert_eq!(rewritten(), [7]);
+    assert!(graph().is_bound(text));
+}
+
+/// A component's own signal of a prop its parent bound: what is written is
+/// the parent's signal, and the copy stays as it was.
+#[test]
+fn a_text_read_through_a_copied_signal_follows_what_it_copies() {
+    let theirs = signal(1);
+    let own = signal(1);
+    let copy = render_effect(move || set(own, get(theirs)));
+    graph().set_copied_by(own, copy);
+    let text = binding(move || get(own));
+    graph().edited(7, &[text]);
+    set(theirs, 1);
+    assert_eq!(rewritten(), [7]);
 }
 
 #[test]
@@ -726,6 +1083,77 @@ fn handles_free_signals_and_reuse_slots_with_new_generations() {
     assert_eq!(b, a, "the slot is reused");
     assert!(graph().live(b, graph().generation(b), u32::MAX));
     assert_ne!(graph().generation(b), generation);
+}
+
+/// A parked memo runs only when it is read, which gives its current value; one
+/// that something follows, or that made something of its own, goes on.
+#[test]
+fn a_parked_memo_runs_when_it_is_read() {
+    let a = signal(1);
+    let runs = Rc::new(Cell::new(0));
+    let ran = runs.clone();
+    let m = computed(move || {
+        ran.set(ran.get() + 1);
+        get(a) * 10
+    });
+    graph().set_handle(m);
+    let (follower, ()) = with_root(Test, || {
+        render_effect(move || {
+            get(m);
+        });
+    });
+    assert!(!park(Test, m));
+    dispose_owner(Test, follower);
+    assert!(park(Test, m));
+    set(a, 2);
+    assert_eq!(runs.get(), 1);
+    assert_eq!((get(m), runs.get()), (20, 2));
+    // Read, it goes on; parked again, it goes with its handle.
+    set(a, 3);
+    assert_eq!(runs.get(), 3);
+    assert!(!graph().held_by_handle(m));
+    batch(Test, || {
+        set(a, 4);
+        assert!(park(Test, m));
+    });
+    assert_eq!(runs.get(), 3, "the batch queued it before it was parked");
+    graph().drop_handle(m).unwrap().free(Test);
+
+    let owner = computed(move || {
+        render_effect(move || {
+            get(a);
+        });
+        get(a)
+    });
+    assert!(!park(Test, owner));
+    // Nothing can read one that no handle names.
+    let unnamed = computed(move || get(a));
+    assert!(park(Test, unnamed));
+    assert!(graph().disposed(unnamed));
+    check_links();
+}
+
+#[test]
+fn a_running_memo_is_not_parked() {
+    let a = signal(1);
+    let memo = Rc::new(Cell::new(None));
+    let parked = Rc::new(Cell::new(false));
+    let (this, result) = (memo.clone(), parked.clone());
+    let m = computed(move || {
+        if let Some(id) = this.get() {
+            result.set(park(Test, id));
+        }
+        get(a) * 10
+    });
+    graph().set_handle(m);
+    memo.set(Some(m));
+    set(a, 2);
+    assert!(!parked.get());
+    assert_eq!(get(m), 20);
+    check_links();
+    dispose(Test, m);
+    graph().drop_handle(m).unwrap().free(Test);
+    check_links();
 }
 
 /// The graph's links and arena invariants hold: every edge has its back edge,

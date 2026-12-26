@@ -829,6 +829,65 @@ async fn antigravity_source_catalog_preview_and_copy_imports_media_end_to_end() 
     fixture.shutdown().await;
 }
 
+#[tokio::test]
+async fn preview_surfaces_safe_detail_for_invalid_source() {
+    let fixture = ImportFixture::open().await;
+    let codex_dir = fixture.source_root.join(".codex-invalid");
+    let session_dir = codex_dir.join("sessions/2026/08");
+    std::fs::create_dir_all(&session_dir).expect("session dir");
+    let session_id = "bad-codex-session";
+    let rollout_path = session_dir.join(format!("rollout-2026-08-19-{session_id}.jsonl"));
+    let sensitive_payload_type = "/Users/secret/private/notes.txt";
+    let body = format!(
+        "{}\n{}\n",
+        json!({"type":"session_meta","payload":{"id":session_id,"cwd":"/work/repo"}}),
+        json!({"type":"response_item","payload":{"type":sensitive_payload_type}}),
+    );
+    std::fs::write(&rollout_path, body).expect("write rollout");
+
+    let saved = fixture
+        .mutate(
+            "import",
+            json!({
+                "kind": "save_source",
+                "revision": 0,
+                "id": null,
+                "name": "Codex invalid",
+                "location": { "kind": "codex", "path": codex_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+    assert_eq!(saved["kind"], "sources");
+    let revision = saved["revision"].as_u64().unwrap();
+    let source_id = saved["sources"][0]["id"].as_str().unwrap().to_owned();
+
+    let preview = fixture
+        .query(json!({
+            "kind": "preview",
+            "source": { "id": source_id, "revision": revision },
+            "entry": {
+                "sessionId": session_id,
+                "path": format!("sessions/2026/08/rollout-2026-08-19-{session_id}.jsonl")
+            },
+            "digest": null,
+            "after": 0
+        }))
+        .await;
+    assert_eq!(preview["kind"], "invalid");
+    let detail = preview["detail"].as_str().expect("safe diagnostic detail");
+    assert_eq!(detail, "Unsupported source record or content block");
+    assert!(
+        !detail.contains(sensitive_payload_type),
+        "detail must not echo untrusted JSON values: {detail}"
+    );
+    assert!(
+        !detail.contains(&codex_dir.to_string_lossy().to_string()),
+        "detail must not leak host paths: {detail}"
+    );
+
+    fixture.shutdown().await;
+}
+
 struct AdoptedImport(String);
 impl maka_event_log::connection::Query for AdoptedImport {
     type Output = (

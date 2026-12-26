@@ -123,6 +123,19 @@ function App() {
       <Frame id="ratio-stretch" style={{ height: 160 }}>
         <View testID="ratio-stretch-a" style={{ aspectRatio: 3 }} />
       </Frame>
+      {/* aspectRatio from the size the item is flexed to: grown from nothing, shrunk */}
+      <Frame id="ratio-grow" style={{ height: 160, flexDirection: "row", alignItems: "flex-start" }}>
+        <View testID="ratio-grow-a" style={{ flex: 1, aspectRatio: 3 }} />
+      </Frame>
+      <Frame id="ratio-shrink" style={{ height: 160, flexDirection: "row", alignItems: "flex-start" }}>
+        <View testID="ratio-shrink-a" style={{ width: 400, flexShrink: 1, aspectRatio: 4 }} />
+      </Frame>
+      {/* percentages in it are of the height the ratio gives */}
+      <Frame id="ratio-fill" style={{ height: 160, flexDirection: "row", alignItems: "center" }}>
+        <View style={{ width: 80, aspectRatio: 2 }}>
+          <View testID="ratio-fill-a" style={{ width: "100%", height: "100%" }} />
+        </View>
+      </Frame>
       {/* position: absolute boxes leave the flow, inset from the frame's edges */}
       <Frame id="absolute" style={{ padding: 4 }}>
         <Box id="absolute-tl" style={{ position: "absolute", top: 10, left: 20 }} />
