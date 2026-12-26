@@ -255,7 +255,7 @@ const CHANNEL_DENIED_REASON: &str = "Application settings cannot be modified fro
 
 fn denied_reason_for_origin(origin: &MessageOrigin) -> &'static str {
     match origin {
-        MessageOrigin::DiscoveryReport { .. } => {
+        MessageOrigin::Discovery { .. } | MessageOrigin::DiscoveryReport { .. } => {
             "Application settings cannot be modified during discovery patrols or reports."
         }
         MessageOrigin::BotWorker { .. } => {

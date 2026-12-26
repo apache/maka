@@ -1127,6 +1127,7 @@
   "Discovery updates disconnected": "상태 업데이트 연결이 끊어졌습니다. 다시 연결하려면 새로고침하세요.",
   "Discovery web tools": "웹 도구",
   "Discovery workspace scope": "워크스페이스 접근: {access}.",
+  "Discovery: {title}": "능동 탐색: {title}",
   "Dismiss": "닫기",
   "Dismiss Goal": "목표 닫기",
   "Dismiss action feedback": "작업 피드백 닫기",

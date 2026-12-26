@@ -98,7 +98,7 @@ pub(crate) fn live_positions_sql(
             r#"(d.run<>?7 OR (
                     d.role='"compaction"'
                     OR (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
-                        NOT IN ('session','session_completion','automation','bot_worker','discovery_report','room'))
+                        NOT IN ('session','session_completion','automation','bot_worker','discovery_report','discovery','room'))
                     OR (?8 IS NOT NULL AND d.role='"assistant"' AND d.internal=0 AND h.attempt=?8)
                     OR (?9 IS NOT NULL AND d.sequence=?9 AND d.ordinal=?10)
                 ))"#
@@ -651,7 +651,7 @@ fn load_completed_work_group(
            WHERE d.namespace_id=?1 AND d.turn=?2 AND d.sequence<=?3 AND d.run=?4
              AND d.transcript_visible=1{visible_thinking}{TRANSCRIPT_CELL_SQL}
              AND NOT (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
-                      NOT IN ('session','session_completion','automation','bot_worker','discovery_report'))
+                      NOT IN ('session','session_completion','automation','bot_worker','discovery_report','discovery'))
              AND d.role NOT IN ('"failure"','"compaction"')
              AND NOT (d.role='"assistant"' AND d.internal=0)
              AND NOT (d.internal=1 AND d.block_id IS NULL AND trim(d.body)='')
@@ -745,7 +745,7 @@ fn load_completed_work_group(
 pub(crate) const COMPLETED_WORK_AGGREGATE_SQL: &str = r#"WITH visible AS (
                      SELECT d.sequence, d.role, d.internal, d.body, d.block_id, d.body_bytes,
                             coalesce(json_extract(d.origin_json,'$.kind'),'') IN
-                              ('session','session_completion','automation','bot_worker','discovery_report') AS activity,
+                              ('session','session_completion','automation','bot_worker','discovery_report','discovery') AS activity,
                             h.tool_use_id, h.tool_start, h.attempt
                      FROM agent_recall_messages d INDEXED BY agent_recall_turn
                      JOIN agent_session_history h
