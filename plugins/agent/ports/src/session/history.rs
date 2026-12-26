@@ -532,6 +532,13 @@ pub struct HistoryNote {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryTranscriptRef {
+    pub id: uuid::Uuid,
+    pub count: usize,
+}
+
 /// Display preview only; the original input retains complete text and provenance.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -547,6 +554,8 @@ pub struct HistoryQuote {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<HistoryNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<HistoryTranscriptRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

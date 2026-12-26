@@ -30,18 +30,22 @@ import {
   type ViewRef,
 } from 'nsh';
 import { Input } from 'nsh/base';
-import type { AgentRoomMessage } from '../../../../../packages/plugin-sdk/src/index.js';
+import type { AgentRoomMessage, QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
+import { UiError } from '../../app/text';
 import { HostProvider, type Host } from '../../app/host';
 import { currentLocale } from '../../app/locale';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { MessageRow } from '../../app/MessageRow';
+import { MessageQuotes } from '../../app/MessageQuotes';
 import { FinalActions } from '../../app/FinalActions';
 import { RoomMessageRow } from '../../app/RoomMessageRow';
 import { BotReply } from '../../app/BotReply';
 import { SideNotes } from '../../app/SideQuestionCard';
 import { isRunningQuote } from '../../app/sideQuestionAnchors';
 import { DraftQuotes } from '../../../../../plugins/agent/composer/ui/DraftQuotes';
-import type { QuoteRef } from '../../../../../packages/plugin-sdk/src/index.js';
+import { ConversationSelectionBar } from '../../../../../plugins/agent/conversations/ui/ForwardMessagesDialog';
+import { appendDistinctDraftQuotes } from '../../../../../plugins/agent/conversations/ui/sendReceipt';
+import { hasOpenModalSurface } from '../../app/ModalDialog';
 import { resolveHistoryRowExportMessage } from '../../app/MessageExportMenu';
 import { Button } from '../../app/ui';
 import {
@@ -58,10 +62,7 @@ import {
   isRoomMessageExportable,
   selectOrderedExportables,
 } from '../../app/messageExportSelectionCore';
-import {
-  createMessageBatchExportController,
-  MessageSelectionBar,
-} from '../../app/MessageSelectionBar';
+import { createMessageBatchExportController } from '../../app/MessageSelectionBar';
 import type { UiService } from '../../../../../packages/plugin-sdk/src/index.js';
 import type {
   QuickPanelInput,
@@ -95,8 +96,22 @@ mount(() => {
 
   const waitTick = () => new Promise<void>((resolve) => setTimeout(resolve, 15));
 
+  const sessionNames = ['Almost full', 'Implementation', 'Offline'];
   const host = {
     query: async (_endpoint: string, method: string, input: Record<string, unknown>) => {
+      if (method === 'list') {
+        return {
+          revision: '1',
+          after: null,
+          sessions: sessionNames.map((id) => ({
+            id,
+            title: id,
+            kind: 'agent',
+            archived: false,
+            workspace: { path: '/project/fixture' },
+          })),
+        };
+      }
       if (method === 'source') {
         await waitTick();
         const source = input.source as {
@@ -197,6 +212,7 @@ mount(() => {
     field: 'body' as const,
     role: 'assistant' as const,
     text: ASSISTANT_TEXT,
+    totalBytes: ASSISTANT_TEXT.length,
     prefix: true,
     finalOutput: true,
     position: { kind: 'live' as const, sequence: 1, fact: 'f1', itemIndex: 0 },
@@ -209,6 +225,8 @@ mount(() => {
     field: 'body' as const,
     role: 'user' as const,
     text: USER_TEXT,
+    totalBytes: USER_TEXT.length,
+    hasReferences: false,
     prefix: true,
     position: { kind: 'live' as const, sequence: 2, fact: 'f2', itemIndex: 0 },
     attachments: [],
@@ -569,8 +587,60 @@ mount(() => {
   };
 
   function FixtureContent() {
+    const pendingQuotes = signal<QuoteRef[]>([]);
+    const destination = (name: string, existing: QuoteRef[]) => ({
+      sessionId: name,
+      async forwardDraftQuotes(incoming: QuoteRef): Promise<'saved' | 'full'> {
+        const next = appendDistinctDraftQuotes(existing, [incoming], []);
+        if (!next) return 'full';
+        await waitTick();
+        existing = next;
+        pendingQuotes.set(next);
+        const ids = existing.flatMap((q) =>
+          q.transcript
+            ? q.transcript.items.map(
+                (m) => `${q.transcript!.source.sessionId}/${m.sourceMessageId}`,
+              )
+            : [q.text],
+        );
+        exportState.set(`${name}:${ids.join(',')}`);
+        return 'saved';
+      },
+      focus: () => siblingButton?.focus(),
+    });
+    const destinations = [
+      destination(
+        'Almost full',
+        Array.from({ length: 16 }, (_, n) => ({ text: String(n) })),
+      ),
+      destination('Implementation', [{ text: 'prior' }]),
+      {
+        ...destination('Offline', []),
+        async forwardDraftQuotes(): Promise<never> {
+          throw new UiError('Could not save the draft.');
+        },
+      },
+    ];
+    let createdCount = 0;
+    let failNextSave = true;
+    const createDestination = async () => {
+      const id = `Created ${++createdCount}`;
+      const draft = destination(id, []);
+      destinations.push({
+        ...draft,
+        async forwardDraftQuotes(incoming: QuoteRef) {
+          if (failNextSave) {
+            failNextSave = false;
+            throw new UiError('Could not save the draft.');
+          }
+          return draft.forwardDraftQuotes(incoming);
+        },
+      });
+      return { id, kind: 'agent' as const, archived: false };
+    };
     const batchExport = createMessageBatchExportController({
       focused: primaryFocused,
+      canHandleEscape: () => !hasOpenModalSurface(),
       canSelect: () => readingMode() === 'chat',
       resetKey: activeSession,
       countSelected: (selectedIds) =>
@@ -926,7 +996,30 @@ mount(() => {
             }}
             focusEditor={() => primaryInput?.focus()}
           />
-          <MessageSelectionBar controller={batchExport} />
+          <ConversationSelectionBar
+            controller={batchExport}
+            enabled
+            sessionId="s1"
+            through={() => 10}
+            title={() => 'Fixture Thread'}
+            destinations={{
+              projects: () => [],
+              botSession: () => null,
+              target: (id) => destinations.find((target) => target.sessionId === id) ?? null,
+              create: createDestination,
+              open: () => {
+                throw new Error('Expected an open draft');
+              },
+            }}
+            collect={(ids) =>
+              orderedEntries().flatMap((entry) =>
+                entry.kind === 'row' && ids.has(entry.id)
+                  ? [{ kind: 'row' as const, rowId: entry.row.key, row: entry.row }]
+                  : [],
+              )
+            }
+          />
+          <MessageQuotes quotes={pendingQuotes} />
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
             <Button accessibilityLabel="Focus primary draft" onPress={() => primaryInput?.focus()}>
               <Text>Focus primary draft</Text>

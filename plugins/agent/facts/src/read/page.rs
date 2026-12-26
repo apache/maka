@@ -500,7 +500,7 @@ pub(crate) fn json_string_body_utf16_len(text: &str) -> usize {
     text.chars().map(json_char_utf16_len).sum()
 }
 
-pub(crate) fn json_char_utf16_len(ch: char) -> usize {
+pub fn json_char_utf16_len(ch: char) -> usize {
     match ch {
         '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
         '\u{00}'..='\u{1f}' => 6,

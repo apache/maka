@@ -186,6 +186,8 @@ pub(super) fn citation_body(chunk: &mut Chunk, mut citation: wire::HistoryCitati
     chunk.citation = Some(citation);
     body
 }
+pub(super) const MAX_QUOTES: usize = 16;
+
 pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::HistoryQuote> {
     fn json_char_len(ch: char) -> usize {
         match ch {
@@ -222,8 +224,9 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
     const EXCERPT_JSON_LIMIT: usize = 1024;
     const LABEL_RAW_LIMIT: usize = 64;
     const LABEL_JSON_LIMIT: usize = 256;
+    const FORWARDED_REF_JSON_LIMIT: usize = 72;
 
-    let slice = &input[..input.len().min(16)];
+    let slice = &input[..input.len().min(MAX_QUOTES)];
     let mut used_json = 0usize;
     let mut items = Vec::with_capacity(slice.len());
     for quote in slice {
@@ -231,8 +234,13 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
         let truncated = text.len() < quote.text.len();
         used_json += text_json;
         let label = quote
-            .label
-            .as_deref()
+            .transcript
+            .as_ref()
+            .map(|card| {
+                used_json += FORWARDED_REF_JSON_LIMIT;
+                card.source.session_name.as_str()
+            })
+            .or(quote.label.as_deref())
             .or_else(|| quote.source.as_ref().map(|s| s.session_name.as_str()))
             .map(|label| {
                 let (bounded, label_json) =
@@ -248,6 +256,13 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
             source_message_id: None,
             source_turn_id: None,
             source_session_id: None,
+            forwarded: quote
+                .transcript
+                .as_ref()
+                .map(|card| wire::HistoryTranscriptRef {
+                    id: card.id,
+                    count: card.items.len(),
+                }),
         };
         // Never truncate an identity or drop just its session qualifier. Reserve
         // 512 bytes per quote (28 KiB / 16 minus excerpt and label), keys included.
@@ -263,7 +278,7 @@ pub(super) fn quotes(input: &[maka_agent_facts::input::QuoteRef]) -> Vec<wire::H
                 .flatten()
                 .map(|id| 24 + json_str_len(id))
                 .sum();
-            if bytes <= TOTAL_JSON_BUDGET / 16 - EXCERPT_JSON_LIMIT - LABEL_JSON_LIMIT {
+            if bytes <= TOTAL_JSON_BUDGET / MAX_QUOTES - EXCERPT_JSON_LIMIT - LABEL_JSON_LIMIT {
                 used_json += bytes;
                 preview
                     .source_message_id
@@ -310,14 +325,13 @@ fn user(
     item: &HistoryItem,
     turn: &str,
     index: u64,
-    content: &MessageInput,
-    message_id: Option<String>,
-    origin: Option<MessageOrigin>,
+    message: UserInput,
     address: &wire::HistoryRowAddress,
 ) -> Result<Row, String> {
     let mut row = base(item, turn, index, Role::User, address)?;
-    row.chunk.message_id = message_id;
-    row.chunk.origin = origin;
+    let content = message.content;
+    row.chunk.message_id = Some(message.id);
+    row.chunk.origin = message.origin;
     row.chunk.quotes = quotes(content.quotes.as_deref().unwrap_or_default());
     row.chunk.recommendations = content
         .turn_recommendations
@@ -348,15 +362,8 @@ fn user(
             .is_some_and(|value| !value.is_empty());
     input(
         &mut row,
-        Field::Text(
-            content
-                .display_text
-                .as_ref()
-                .unwrap_or(&content.text)
-                .clone()
-                .into(),
-        ),
-        content.attachments.clone().unwrap_or_default(),
+        Field::Text(content.display_text.unwrap_or(content.text).into()),
+        content.attachments.unwrap_or_default(),
         has_references,
     );
     Ok(row)
@@ -516,6 +523,64 @@ pub(super) struct RunProjection<'a> {
 
 type RunViews = std::collections::BTreeMap<RunId, std::sync::Arc<maka_agent_state::fold::RunView>>;
 
+pub(super) async fn message_row(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    address: &wire::HistoryRowAddress,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Option<Row>, String> {
+    let run = item.recorded.run;
+    let mut views = RunViews::new();
+    let mut final_attempt = None;
+    let executor = match &item.recorded.fact {
+        Fact::ModelObserved {
+            part:
+                ModelPart::Text {
+                    text_kind: TextKind::Text,
+                    ..
+                },
+            ..
+        } => {
+            final_attempt = reader.final_attempt(run).await.map_err(|e| e.to_string())?;
+            None
+        }
+        Fact::RunAdmitted { .. }
+        | Fact::StepPrepared { .. }
+        | Fact::ExternalTaskPrepared { .. } => None,
+        Fact::ExternalTaskObserved {
+            output: maka_agent_facts::executor::Output::OutputDelta { .. },
+            ..
+        } => {
+            let (view, transcript) = reader
+                .executor_view(run, &mut Default::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            views.insert(run, view);
+            Some(transcript)
+        }
+        _ => return Ok(None),
+    };
+    let source = reader.run_source(run).await.map_err(|e| e.to_string())?;
+    let rows = project(
+        reader,
+        item,
+        address,
+        &mut views,
+        RunProjection {
+            source: &source,
+            executor: executor.as_deref(),
+            final_attempt,
+            terminated: false,
+        },
+        stop,
+    )
+    .await?;
+    rows.into_iter()
+        .find(|row| row.chunk.position == *address)
+        .map(Some)
+        .ok_or_else(|| "agent_history_source_missing".into())
+}
+
 pub(super) async fn project(
     reader: &data::DataSource,
     item: &HistoryItem,
@@ -524,18 +589,24 @@ pub(super) async fn project(
     run: RunProjection<'_>,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Row>, String> {
-    let ordinal = match address {
-        wire::HistoryRowAddress::Live { item_index, .. }
-        | wire::HistoryRowAddress::Snapshot { item_index, .. } => *item_index,
-        wire::HistoryRowAddress::Imported { .. } => {
-            return Err("agent_history_canonical_address_invalid".into());
-        }
-    };
     match &item.recorded.fact {
         Fact::RunAdmitted { .. }
         | Fact::StepPrepared { .. }
         | Fact::ExternalTaskPrepared { .. } => {
-            project_input(reader, item, address, ordinal, run.source).await
+            let turn = run.source.spec.turn_id.as_str();
+            let ordinal = input_ordinal(address)?;
+            let row = match read_input(reader, item, ordinal, Some(run.source)).await? {
+                Some(HistoryInput::Message(message)) => {
+                    user(item, turn, ordinal, *message, address)?
+                }
+                Some(HistoryInput::Code(source)) => {
+                    let mut row = base(item, turn, ordinal, Role::User, address)?;
+                    text(&mut row, SourceField::Body, source.into());
+                    row
+                }
+                None => return Ok(Vec::new()),
+            };
+            Ok(vec![row])
         }
         Fact::ModelObserved { .. }
         | Fact::LocalToolReturned { .. }
@@ -546,96 +617,116 @@ pub(super) async fn project(
     }
 }
 
-async fn project_input(
+fn input_ordinal(address: &wire::HistoryRowAddress) -> Result<u64, String> {
+    match address {
+        wire::HistoryRowAddress::Live { item_index, .. }
+        | wire::HistoryRowAddress::Snapshot { item_index, .. } => Ok(*item_index),
+        wire::HistoryRowAddress::Imported { .. } => {
+            Err("agent_history_canonical_address_invalid".into())
+        }
+    }
+}
+
+struct UserInput {
+    content: MessageInput,
+    id: String,
+    origin: Option<MessageOrigin>,
+}
+
+enum HistoryInput {
+    Message(Box<UserInput>),
+    Code(String),
+}
+
+impl From<maka_agent_facts::message::RootSourceMessage> for HistoryInput {
+    fn from(source: maka_agent_facts::message::RootSourceMessage) -> Self {
+        Self::Message(Box::new(UserInput {
+            content: source.message.content,
+            id: source.message.message_id,
+            origin: source.message.origin,
+        }))
+    }
+}
+
+pub(super) async fn input_quotes(
     reader: &data::DataSource,
     item: &HistoryItem,
     address: &wire::HistoryRowAddress,
-    ordinal: u64,
-    source: &maka_agent_state::session_history::RunSource,
-) -> Result<Vec<Row>, String> {
-    let turn = source.spec.turn_id.as_str();
-    let mut result = Vec::new();
-    if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
-        return Ok(vec![user(
-            item,
-            turn,
-            ordinal,
-            &message.message.content,
-            Some(message.message.message_id),
-            message.message.origin,
-            address,
-        )?]);
+) -> Result<Vec<maka_agent_facts::input::QuoteRef>, String> {
+    if !matches!(
+        item.recorded.fact,
+        Fact::RunAdmitted { .. } | Fact::StepPrepared { .. } | Fact::ExternalTaskPrepared { .. }
+    ) {
+        return Err("agent_history_source_missing".into());
     }
+    match read_input(reader, item, input_ordinal(address)?, None).await? {
+        Some(HistoryInput::Message(message)) => Ok(message.content.quotes.unwrap_or_default()),
+        _ => Err("agent_history_source_missing".into()),
+    }
+}
+
+async fn read_input(
+    reader: &data::DataSource,
+    item: &HistoryItem,
+    ordinal: u64,
+    cached: Option<&maka_agent_state::session_history::RunSource>,
+) -> Result<Option<HistoryInput>, String> {
+    if let Some(message) = data::input(reader, item.sequence, ordinal).await? {
+        return Ok(Some(message.into()));
+    }
+    let index = usize::try_from(ordinal).map_err(|_| "agent_history_ordinal_invalid")?;
     match &item.recorded.fact {
         Fact::RunAdmitted { .. } => {
+            let loaded;
+            let source = match cached {
+                Some(source) => source,
+                None => {
+                    loaded = reader
+                        .run_source(item.recorded.run)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    &loaded
+                }
+            };
             let input: RunInput =
                 data::content(reader, item.recorded.run, &source.spec.input).await?;
-            match input {
+            Ok(match input {
                 RunInput::Message {
                     content,
                     source_messages,
                     ..
-                } => {
-                    if source_messages.is_empty() {
-                        let id = match &source.spec.trigger {
-                            Trigger::Message { message_id } => Some(message_id.clone()),
-                            _ => Some(item.recorded.id.to_string()),
-                        };
-                        result.push(user(item, turn, 0, &content, id, None, address)?);
-                    } else {
-                        if let Some(source) = source_messages.into_iter().nth(
-                            usize::try_from(ordinal)
-                                .map_err(|_| "agent_history_ordinal_invalid")?,
-                        ) {
-                            result.push(user(
-                                item,
-                                turn,
-                                ordinal,
-                                &source.message.content,
-                                Some(source.message.message_id),
-                                source.message.origin,
-                                address,
-                            )?);
-                        }
-                    }
+                } if source_messages.is_empty() && index == 0 => {
+                    let id = match &source.spec.trigger {
+                        Trigger::Message { message_id } => message_id.clone(),
+                        _ => item.recorded.id.to_string(),
+                    };
+                    Some(HistoryInput::Message(Box::new(UserInput {
+                        content,
+                        id,
+                        origin: None,
+                    })))
                 }
-                RunInput::Code { source } => {
-                    let mut row = base(item, turn, 0, Role::User, address)?;
-                    text(&mut row, SourceField::Body, source.into());
-                    result.push(row);
-                }
-                RunInput::Continuation { .. }
-                | RunInput::CheckpointHandoff { .. }
-                | RunInput::ContextCompact { .. }
-                | RunInput::HistorySource { .. } => {}
-            }
+                RunInput::Message {
+                    source_messages, ..
+                } => source_messages.into_iter().nth(index).map(Into::into),
+                RunInput::Code { source } if index == 0 => Some(HistoryInput::Code(source)),
+                _ => None,
+            })
         }
         Fact::StepPrepared { step, .. } => {
             let request = reader
                 .request(item.recorded.run, *step)
                 .await
                 .map_err(|e| e.to_string())?;
-            if let Some(reference) = request
-                .steering
-                .get(usize::try_from(ordinal).map_err(|_| "agent_history_ordinal_invalid")?)
-            {
-                let source: maka_agent_facts::message::RootSourceMessage =
-                    data::content(reader, item.recorded.run, reference).await?;
-                result.push(user(
-                    item,
-                    turn,
-                    ordinal,
-                    &source.message.content,
-                    Some(source.message.message_id),
-                    source.message.origin,
-                    address,
-                )?);
-            }
+            let Some(reference) = request.steering.get(index) else {
+                return Ok(None);
+            };
+            let source: maka_agent_facts::message::RootSourceMessage =
+                data::content(reader, item.recorded.run, reference).await?;
+            Ok(Some(source.into()))
         }
-        Fact::ExternalTaskPrepared { .. } => {}
-        _ => unreachable!(),
+        _ => Ok(None),
     }
-    Ok(result)
 }
 
 async fn project_model(
@@ -661,53 +752,18 @@ async fn project_model(
             ..
         } => {
             let mut row = base(item, turn, 0, Role::Assistant, address)?;
+            let step = item.scope.step.ok_or("agent_history_step_missing")?;
             row.chunk.model_part = Some(wire::ModelPartIdentity {
-                step_id: item.scope.step.ok_or("agent_history_step_missing")?,
+                step_id: step,
                 attempt_id: *attempt,
                 ordinal: *index,
             });
             row.chunk.message_id = Some(item.recorded.id.to_string());
             if let BackendSpec::Model { binding, .. } = &source.spec.backend {
-                let reported_model_id = if let Some(step) = item.scope.step
-                    && matches!(reader, data::DataSource::Live { .. })
-                {
-                    reader
-                        .reported_model(item.recorded.run, step, *attempt)
-                        .await
-                        .map_err(|error| error.to_string())?
-                } else {
-                    if let std::collections::btree_map::Entry::Vacant(e) =
-                        views.entry(item.recorded.run)
-                    {
-                        e.insert(std::sync::Arc::new(
-                            reader
-                                .view_at(item.recorded.run)
-                                .await
-                                .map_err(|error| error.to_string())?,
-                        ));
-                    }
-                    let original = views[&item.recorded.run]
-                        .attempts
-                        .get(attempt)
-                        .ok_or("agent_history_original_attempt_missing")?;
-                    original
-                        .closed
-                        .as_ref()
-                        .filter(|closed| {
-                            closed.outcome == maka_agent_facts::accounting::Outcome::Success
-                        })
-                        .map(|closed| {
-                            serde::Deserialize::deserialize(&closed.protocol)
-                                .map(
-                                    |protocol: maka_agent_facts::context::ModelClosureProtocol| {
-                                        protocol.model
-                                    },
-                                )
-                                .map_err(|error| error.to_string())
-                        })
-                        .transpose()?
-                        .flatten()
-                };
+                let reported_model_id = reader
+                    .reported_model(item.recorded.run, step, *attempt)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 row.chunk.model = Some(wire::HistoryModel::Native {
                     requested_model_id: binding.model.clone(),
                     reported_model_id,

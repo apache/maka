@@ -28,6 +28,7 @@
     "../../../products/maka/workbench/tests/fixtures/room-composer-delivery.tsx",
     "../../../products/maka/workbench/tests/fixtures/dictation-settings-page.tsx",
     "../../../products/maka/workbench/tests/fixtures/hold-dictation.tsx",
+    "../../../products/maka/workbench/tests/fixtures/inline-dictation.tsx",
     "../../../products/maka/workbench/tests/fixtures/local-day-clock.tsx",
     "../../../products/maka/workbench/tests/fixtures/reply-footer-timestamp.tsx",
     "../../../products/maka/workbench/tests/fixtures/selection-context-copy.tsx",

@@ -2140,6 +2140,41 @@ async fn resolve_tool_use_source(
     Err("agent_history_source_missing".into())
 }
 
+async fn source_row(
+    tree: &SourceTree,
+    address: &wire::HistoryRowAddress,
+    field: SourceField,
+    cache: &mut Cache,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<Selected, String> {
+    if stop.is_cancelled() {
+        return Err("agent_history_cancelled".into());
+    }
+    let (item, order) = tree
+        .item_with_order(address)
+        .await
+        .map_err(|e| e.to_string())?;
+    if field == SourceField::Body
+        && let SourceItem::Canonical(fact) = &item
+    {
+        let data = tree
+            .source_for_path(address.path(), snapshot_id(address))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(mut row) = projection::message_row(&data, fact, address, stop).await? {
+            row.chunk.order = order;
+            return Ok(Selected {
+                data,
+                item,
+                row,
+                tool_collision: false,
+                tool_superseded: false,
+            });
+        }
+    }
+    project_item(tree, address, order, item, cache, true, stop).await
+}
+
 pub(crate) async fn source(
     owner: &Owner,
     scope: &Scope,
@@ -2153,7 +2188,14 @@ pub(crate) async fn source(
     let mut cache = Cache::default();
     let mut selected = match input.source {
         ui::HistorySourceReference::Row { position } => {
-            unpaired(&tree, &position, None, &mut cache, &scope.cancellation).await?
+            source_row(
+                &tree,
+                &position,
+                input.field,
+                &mut cache,
+                &scope.cancellation,
+            )
+            .await?
         }
         ui::HistorySourceReference::ToolUse { tool_use_id } => {
             resolve_tool_use_source(
@@ -2204,7 +2246,9 @@ pub(crate) async fn snapshot_source(
     let tree = SourceTree::snapshot(snapshot)
         .await
         .map_err(|error| error.to_string())?;
-    let selected = selected(&tree, &address, &mut Cache::default(), stop).await?;
+    let mut cache = Cache::default();
+    let mut selected = source_row(&tree, &address, field, &mut cache, stop).await?;
+    pair(&tree, &mut selected, &mut cache, stop).await?;
     source_value(&selected, field, path, position, stop).await
 }
 fn canonical_position(address: &wire::HistoryRowAddress) -> Option<(u64, FactId)> {
@@ -2413,8 +2457,18 @@ pub(super) fn excerpt_ref(
         ValueRef::Text(body) => {
             let total = body.len_bytes() as u64;
             let (start, end) = resolve_range(position, total, limit)?;
-            let mut window = Window::new(start, end);
-            for chunk in body.chunks() {
+            let (base, slice) = (start.saturating_sub(3)..=start)
+                .rev()
+                .find_map(|base| {
+                    body.slice(base as usize..body.len_bytes())
+                        .map(|slice| (base, slice))
+                })
+                .ok_or("agent_cursor_invalid")?;
+            let mut window = Window::new(start - base, end - base);
+            for chunk in slice.chunks() {
+                if window.total >= window.end {
+                    break;
+                }
                 window
                     .write_all(chunk.as_bytes())
                     .map_err(|error| error.to_string())?;
@@ -2686,6 +2740,31 @@ impl Write for TailWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rope_and_contiguous_text_agree_on_utf8_page_boundaries() {
+        let text = "a\u{00e9}你🌱".repeat(200);
+        let rope = Field::Text(text.as_str().into());
+        let flat = Field::Json(Value::String(text));
+        let read = |field: &Field, position, limit| {
+            excerpt_ref(field, None, position, limit)
+                .map(|part| (part.offset, part.total, part.text))
+        };
+        for offset in (993..1008).chain(1996..=2001) {
+            for limit in [1, 2, 3, 4, 17, 1024] {
+                for position in [
+                    SourcePosition::After { offset },
+                    SourcePosition::Before { offset },
+                ] {
+                    assert_eq!(
+                        read(&rope, position, limit),
+                        read(&flat, position, limit),
+                        "{position:?}, {limit} bytes"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn excerpt_ref_json_single_pass_matches_all_positions_and_errors() {

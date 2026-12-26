@@ -369,6 +369,40 @@ mod tests {
         nsh_testing::Headless::start(config).unwrap()
     }
 
+    #[test]
+    fn dictation_sends_only_if_the_draft_quotes_are_unchanged() {
+        use nsh_core::platform::{Environment, Idiom, Os};
+        for add_quote in [true, false] {
+            let mut app = start_export_fixture(
+                "inline-dictation.tsx",
+                (800.0, 640.0),
+                None,
+                Environment {
+                    os: Os::MacOs,
+                    idiom: Idiom::Desktop,
+                    ..Environment::default()
+                },
+            );
+            app.wait_for("role:button[Microphone]").unwrap();
+            app.press("role:button[Microphone]").unwrap();
+            app.wait_for("role:button[Transcribe and send]").unwrap();
+            app.press("role:button[Transcribe and send]").unwrap();
+            app.wait_for("text:Transcribing…").unwrap();
+            if add_quote {
+                app.press("role:button[Add forwarded quote]").unwrap();
+            }
+            app.press("role:button[Complete transcription]").unwrap();
+            app.wait_for("role:button[Microphone]").unwrap();
+            app.wait_for("text:周五下午开会").unwrap();
+            app.wait_for(if add_quote {
+                "text:Unsent"
+            } else {
+                "text:Sent: 周五下午开会"
+            })
+            .unwrap();
+        }
+    }
+
     fn start_selection_context_fixture(idiom: nsh_core::platform::Idiom) -> nsh_testing::Headless {
         use nsh_core::platform::{Environment, Os};
         use std::time::{Duration, SystemTime};
@@ -719,6 +753,101 @@ mod tests {
             app.screen().matches("text:/samples=1/").unwrap(),
             "fresh selection must complete cleanly as a single new sample"
         );
+    }
+
+    #[test]
+    fn multi_select_forward_preserves_selection_on_cancel_and_appends_a_whole_batch() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Select message] >> nth=0").unwrap();
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.wait_for("role:button[Preview 2 messages]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:dialog[Forward to conversation] >> text:/Alpha beta gamma/")
+                .unwrap()
+        );
+        app.press("role:button[Preview 2 messages]").unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/Alpha beta gamma/")
+            .unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/User first second/")
+            .unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("role:button[Preview 2 messages]").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+        app.press_key("escape").unwrap();
+        app.wait_for("text:2 messages selected").unwrap();
+        app.wait_for("text:export-state:idle|toast:none").unwrap();
+
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Almost full]")
+            .unwrap();
+        app.wait_for("text:You can attach up to 16 quotes.")
+            .unwrap();
+        app.press("role:button[Add to draft · Implementation]")
+            .unwrap();
+        app.wait_for("text:export-state:Implementation:prior,s1/a1,s1/u1|toast:none")
+            .unwrap();
+        app.press("role:button[Expand 2 messages]").unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/Alpha beta gamma/")
+            .unwrap();
+        app.wait_for("role:dialog[Fixture Thread] >> text:/User first second/")
+            .unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:dialog[Fixture Thread] >> role:button[Show message source]")
+                .unwrap()
+        );
+        app.press("role:dialog[Fixture Thread] >> role:button[Close]")
+            .unwrap();
+        app.wait_for("role:button[Expand 2 messages]").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:button[Forward to conversation]")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn retry_forward_to_new_conversation_saves_to_the_already_created_draft() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[New conversation]").unwrap();
+        app.press("text:Current workspace").unwrap();
+        app.press("role:button[New conversation in Current workspace]")
+            .unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.press("role:button[Retry]").unwrap();
+        app.wait_for("text:export-state:Created 1:s1/u1|toast:none")
+            .unwrap();
+        app.wait_for("role:button[Expand 1 message]").unwrap();
+    }
+
+    #[test]
+    fn multi_select_forward_keeps_selection_when_saving_the_draft_fails() {
+        let mut app = start_selection_context_fixture(nsh_core::platform::Idiom::Desktop);
+        app.wait_for("text:/User first second/").unwrap();
+        app.right_click("text:/User first second/").unwrap();
+        select_export_action(&mut app, "Select messages");
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Offline]").unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.wait_for("role:button[Preview 1 message]").unwrap();
+        app.press("role:button[Close]").unwrap();
+        app.wait_for("text:1 message selected").unwrap();
+        app.press("role:button[Forward to conversation]").unwrap();
+        app.press("role:button[Add to draft · Offline]").unwrap();
+        app.wait_for("text:Could not save the draft.").unwrap();
+        app.press("role:button[Add to draft · Implementation]")
+            .unwrap();
+        app.wait_for("text:export-state:Implementation:prior,s1/u1|toast:none")
+            .unwrap();
+        app.wait_for("role:button[Expand 1 message]").unwrap();
     }
 
     #[test]

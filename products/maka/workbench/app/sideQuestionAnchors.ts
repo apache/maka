@@ -33,6 +33,7 @@ export type SideAnchorRow = {
 
 /** Whether a draft quote belongs to the current conversation (or carries no session provenance). */
 export function quoteFromSession(quote: QuoteRef, sessionId: string): boolean {
+  if (quote.transcript) return false;
   return !quote.source?.sessionId || quote.source.sessionId === sessionId;
 }
 

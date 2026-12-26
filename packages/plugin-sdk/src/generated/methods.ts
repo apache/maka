@@ -3449,7 +3449,11 @@ export type AgentSessionManageOutput_AgentRejection =
   | 'history_unavailable'
   | 'closed';
 export type AgentSessionMetadataOutput_AgentSessionKind = 'agent' | 'room';
-export type AgentSessionReadInput_AgentSessionTranscriptView = 'turns' | 'raw' | 'status_only';
+export type AgentSessionReadInput_AgentSessionTranscriptView =
+  | 'turns'
+  | 'raw'
+  | 'status_only'
+  | 'source';
 export type AgentSessionReadInput_AgentSessionWindowPosition = 'tail' | 'start';
 export type AgentSessionReadInput_AgentRoomAnchorMode = 'at' | 'before' | 'after' | 'around';
 /**
@@ -3947,6 +3951,11 @@ export type AgentSessionReadOutput_AgentRoomActor =
       kind: 'guest_agent';
       membershipId: string;
     };
+export type AgentSessionReadOutput_AgentSessionSourceRole = 'user' | 'assistant';
+export type AgentSessionReadOutput_AgentSessionSourceNext = {
+  view: 'source';
+  cursor: string;
+};
 export type AgentSessionSendInput_AgentSendDelivery = 'steer' | 'queue';
 export type AgentSessionSendInput_AgentSessionNotifyMode = 'notify_caller' | 'none';
 /**
@@ -5844,6 +5853,21 @@ export interface ServiceMethods {
         [k: string]: unknown | undefined;
       };
     };
+    historyTranscript: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        through: number;
+        position: Runtime.HistoryRowAddress;
+        transcriptId: string;
+        offset: number;
+      };
+      output: {
+        offset: number;
+        totalBytes: number;
+        text: string;
+      };
+    };
     hostPermissions: {
       mode: 'query';
       input: {
@@ -7355,7 +7379,7 @@ export interface ServiceMethods {
         view?: AgentSessionReadInput_AgentSessionTranscriptView;
         position?: AgentSessionReadInput_AgentSessionWindowPosition | null;
         /**
-         * Opaque pagination token (beforeCursor or afterCursor) from a previous SessionRead.
+         * Opaque pagination token from beforeCursor, afterCursor or a source page's next.
          */
         cursor?: string | null;
         /**
@@ -7372,17 +7396,9 @@ export interface ServiceMethods {
          */
         row?: AgentSessionReadInput_AgentSessionRowLookup | null;
       };
-      output: {
-        session: AgentSessionReadOutput_AgentSessionSummary;
-        systemPrompt?: string | null;
-        run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
-        pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
-        queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
-        queueRevision?: number | null;
-        liveOutputPreview?: string | null;
-        room?: AgentSessionReadOutput_AgentRoomOverview | null;
-        transcript?: AgentSessionReadOutput_AgentSessionTranscript | null;
-      };
+      output:
+        | AgentSessionReadOutput_AgentSessionReadOutput
+        | AgentSessionReadOutput_AgentSessionSourcePage;
     };
     sessionSend: {
       mode: 'mutation';
@@ -11979,6 +11995,17 @@ export interface AgentSessionReadInput_AgentSessionRowLookup {
   position: AgentSessionReadInput_HistoryRowAddress;
   field?: AgentSessionReadInput_HistoryField;
 }
+export interface AgentSessionReadOutput_AgentSessionReadOutput {
+  session: AgentSessionReadOutput_AgentSessionSummary;
+  systemPrompt?: string | null;
+  run?: AgentSessionReadOutput_AgentSessionRunOverview | null;
+  pendingInteractions?: AgentSessionReadOutput_InteractionRecord[];
+  queuedMessages?: AgentSessionReadOutput_AgentQueuedMessageOverview[];
+  queueRevision?: number | null;
+  liveOutputPreview?: string | null;
+  room?: AgentSessionReadOutput_AgentRoomOverview | null;
+  transcript?: AgentSessionReadOutput_AgentSessionTranscript | null;
+}
 export interface AgentSessionReadOutput_AgentSessionSummary {
   hostCapabilities?: AgentSessionReadOutput_HostCapabilities;
   id: string;
@@ -12227,6 +12254,13 @@ export interface AgentSessionReadOutput_AgentPublishedRoomEvidence {
 export interface AgentSessionReadOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentSessionReadOutput_AgentRoomActor[];
+}
+export interface AgentSessionReadOutput_AgentSessionSourcePage {
+  role: AgentSessionReadOutput_AgentSessionSourceRole;
+  offset: number;
+  totalBytes: number;
+  text: string;
+  next: AgentSessionReadOutput_AgentSessionSourceNext | null;
 }
 export interface AgentSessionSendInput_AgentExecutorSelection {
   hostRootId?: string | null;

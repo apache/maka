@@ -125,12 +125,7 @@ impl HistoryDataSource {
                     ))
                     .await
             }
-            Self::Snapshot(source) => {
-                let view = source.view_at(run).await?;
-                Ok(view
-                    .current_attempt
-                    .filter(|_| view.terminal == Some(Terminal::Completed)))
-            }
+            Self::Snapshot(source) => source.final_attempt(run).await,
         }
     }
     pub async fn completed_work(
@@ -196,7 +191,7 @@ impl HistoryDataSource {
                     ))
                     .await
             }
-            Self::Snapshot(_) => Err(invalid("Native model metadata query requires live history")),
+            Self::Snapshot(snapshot) => snapshot.reported_model(run, step, attempt).await,
         }
     }
     pub async fn projected_tool(

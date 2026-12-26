@@ -70,6 +70,31 @@ pub use metrics::{
 
 pub const CONTENT_READ_BATCH_SIZE: usize = 64;
 
+fn reported_model(fact: Fact, attempt: ModelAttemptId) -> Result<Option<String>, StoreError> {
+    let Fact::ModelClosed {
+        attempt: actual,
+        outcome,
+        protocol,
+        ..
+    } = fact
+    else {
+        return Err(crate::store::invalid(
+            "Model closure index names another fact",
+        ));
+    };
+    if actual != attempt {
+        return Err(crate::store::invalid(
+            "Model closure index names another attempt",
+        ));
+    }
+    if outcome != maka_agent_facts::accounting::Outcome::Success {
+        return Ok(None);
+    }
+    let protocol: maka_agent_facts::context::ModelClosureProtocol =
+        serde::Deserialize::deserialize(&protocol)?;
+    Ok(protocol.model)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HistoryScope {

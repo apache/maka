@@ -1292,6 +1292,7 @@ impl Owner {
         );
         let quote_text: String = prompt.prompt.chars().take(240).collect();
         let quote = QuoteRef {
+            transcript: None,
             source_message_id: Some(format!("bot/{}", message.sequence)),
             text: quote_text,
             label: Some("Maka".to_owned()),

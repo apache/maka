@@ -899,6 +899,7 @@ impl Owner {
             };
             if !quote_text.is_empty() {
                 base_forwarded.quotes = Some(vec![maka_agent_facts::input::QuoteRef {
+                    transcript: None,
                     text: quote_text,
                     label: Some(format!("Reply to {replied_author} · {}", replied.id)),
                     source_turn_id: None,

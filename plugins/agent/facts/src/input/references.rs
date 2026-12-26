@@ -69,6 +69,8 @@ pub struct QuoteRef {
     pub source: Option<SessionQuoteSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<QuoteNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<Box<super::ForwardedTranscript>>,
 }
 
 /// Display provenance of an immutable excerpt, never authority to read its source.
@@ -266,7 +268,7 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
     found
 }
 
-fn escape_xml_json(json: &str, out: &mut String) {
+pub(super) fn escape_xml_json(json: &str, out: &mut String) {
     for ch in json.chars() {
         match ch {
             '<' => out.push_str("\\u003c"),
@@ -277,7 +279,7 @@ fn escape_xml_json(json: &str, out: &mut String) {
     }
 }
 
-fn append_escaped_quote(output: &mut String, value: &str, attribute: bool) {
+pub(super) fn append_escaped_quote(output: &mut String, value: &str, attribute: bool) {
     for character in value.chars() {
         match character {
             '&' => output.push_str("&amp;"),
@@ -299,6 +301,10 @@ pub fn render_quotes(
     for (index, quote) in quotes.iter().enumerate() {
         if index != 0 {
             text.push('\n');
+        }
+        if let Some(transcript) = &quote.transcript {
+            transcript.render(&mut text, quote.note.as_ref())?;
+            continue;
         }
         let Some(note) = &quote.note else {
             text.push_str("<quoted_excerpt");

@@ -17,7 +17,10 @@
  * under the License.
  */
 
-import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  HistoryRowAddress,
+  SourcePosition,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { UiError, errorText, renderText } from './text';
 import { tr } from './locale';
 import { toast } from './toastStore';
@@ -48,6 +51,7 @@ export type OriginalMessage = {
   role: 'user' | 'assistant';
   position: HistoryRowAddress;
   through: number;
+  totalBytes?: number;
 };
 const sameMessage = (left: OriginalMessage | null, right: OriginalMessage | null) =>
   left === right ||
@@ -58,47 +62,71 @@ const sameMessage = (left: OriginalMessage | null, right: OriginalMessage | null
     left.role === right.role &&
     sameHistoryRow(left.position, right.position));
 
-/** The whole original text of a message, read page by page; null once it is no longer current. */
+export type OriginalPagePosition = Exclude<SourcePosition, { kind: 'tail' }>;
+
+export async function readOriginalPage(
+  host: ReturnType<typeof useHost>,
+  original: Omit<OriginalMessage, 'key'>,
+  position: OriginalPagePosition,
+  current: () => boolean,
+) {
+  const page = await host.query('agent', 'source', {
+    sessionId: original.sessionId,
+    through: original.through,
+    source: { kind: 'row', position: original.position },
+    field: 'body',
+    position,
+  });
+  if (!current()) return null;
+  const source = page.source;
+  const { offset, totalBytes, text } = source;
+  const end = offset + messageBytes(text);
+  const aligned =
+    position.kind === 'before'
+      ? end === position.offset
+      : offset === (position.kind === 'start' ? 0 : position.offset);
+  if (
+    page.kind !== 'ready' ||
+    page.through !== original.through ||
+    !sameHistoryRow(source.position, original.position) ||
+    source.field !== 'body' ||
+    source.role !== original.role ||
+    source.format !== 'text' ||
+    source.path != null ||
+    !aligned ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    !Number.isSafeInteger(totalBytes) ||
+    (original.totalBytes !== undefined && totalBytes !== original.totalBytes) ||
+    end > totalBytes ||
+    (end === offset && totalBytes !== 0)
+  ) {
+    throw new UiError('The original message source could not be verified.');
+  }
+  return { text, offset, end, totalBytes };
+}
+
 export async function readOriginal(
   host: ReturnType<typeof useHost>,
   original: OriginalMessage,
   current: () => boolean,
+  firstPageOnly = false,
 ): Promise<string | null> {
   let content = '';
   let offset = 0;
-  let total: number | null = null;
+  let pinned = original;
   for (;;) {
-    const page = await host.query('agent', 'source', {
-      sessionId: original.sessionId,
-      through: original.through,
-      source: { kind: 'row', position: original.position },
-      field: 'body',
-      position: offset === 0 ? { kind: 'start' } : { kind: 'after', offset },
-    });
-    if (!current()) return null;
-    const source = page.source;
-    const end = offset + messageBytes(source.text);
-    if (
-      page.kind !== 'ready' ||
-      page.through !== original.through ||
-      !sameHistoryRow(source.position, original.position) ||
-      source.field !== 'body' ||
-      source.role !== original.role ||
-      source.format !== 'text' ||
-      source.path != null ||
-      source.offset !== offset ||
-      !Number.isSafeInteger(source.totalBytes) ||
-      source.totalBytes < 0 ||
-      (total !== null && source.totalBytes !== total) ||
-      end > source.totalBytes ||
-      (end === offset && end !== source.totalBytes)
-    ) {
-      throw new UiError('The original message source could not be verified.');
-    }
-    total = source.totalBytes;
-    content += source.text;
-    offset = end;
-    if (offset === total) break;
+    const page = await readOriginalPage(
+      host,
+      pinned,
+      offset === 0 ? { kind: 'start' } : { kind: 'after', offset },
+      current,
+    );
+    if (!page) return null;
+    content += page.text;
+    offset = page.end;
+    if (firstPageOnly || offset === page.totalBytes) break;
+    if (pinned.totalBytes === undefined) pinned = { ...original, totalBytes: page.totalBytes };
   }
   return content;
 }

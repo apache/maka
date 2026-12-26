@@ -1065,18 +1065,7 @@ impl Query for ReportedModelAt {
             return Ok(None);
         };
         sql::check_bytes(&bytes, &digest)?;
-        let Fact::ModelClosed {
-            outcome, protocol, ..
-        } = sql::decode_record(version, &bytes)?.fact
-        else {
-            return Err(invalid("Model closure index names another fact"));
-        };
-        if outcome != maka_agent_facts::accounting::Outcome::Success {
-            return Ok(None);
-        }
-        let protocol: maka_agent_facts::context::ModelClosureProtocol =
-            serde::Deserialize::deserialize(&protocol)?;
-        Ok(protocol.model)
+        super::super::reported_model(sql::decode_record(version, &bytes)?.fact, self.4)
     }
 }
 

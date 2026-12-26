@@ -90,6 +90,7 @@ import type {
 import {
   backendName,
   nativeModelSelection,
+  resolveScopedCreateBackend,
   sameBackend,
   sameRoute,
   selectionForChoice,
@@ -174,6 +175,7 @@ import {
   type Control,
   type ConversationHandle,
 } from './Conversation';
+import type { ForwardDestinations, ForwardTarget } from './forwardMessages';
 import {
   createSessionHistoryCache,
   createStableProjectionCache,
@@ -444,6 +446,7 @@ type Submission =
   | { kind: 'finishing'; attempt: SubmissionAttempt };
 export type ConversationWindow = {
   workspace: Signal<WorkspaceViewHandle | null>;
+  forwardTarget: ForwardDestinations['target'];
   fileDropTarget(sessionId: string): WorkspaceFileDropTarget | null;
   sessions(): readonly string[];
   sideViewing(id: string): boolean;
@@ -1391,6 +1394,34 @@ export function createConversationUi(
         activeControls.set(next);
       }
     }
+  };
+  const createForwardSession: ForwardDestinations['create'] = async (workspace, current) => {
+    const backend = await resolveScopedCreateBackend({
+      hasSettings: await host.hasService('settings'),
+      recentModel: async () => {
+        await recentModelWrite;
+        return host.recentModel();
+      },
+      checkModel: (backend) => host.query('agent', 'model', { backend }),
+      defaultTarget: async () => {
+        const page = await host.query('settings', 'connections', { kind: 'start' });
+        return page.kind === 'ready' ? (page.defaultTarget ?? null) : null;
+      },
+    });
+    if (!alive || !current() || switching() || reloading() || pendingSending())
+      throw new UiError('This conversation action is no longer current.');
+    const result = await control('create', {
+      title: tr('New conversation'),
+      automaticTitle: true,
+      labels: [],
+      workspace,
+      ...(backend ? { backend } : {}),
+    });
+    if (result.kind !== 'created')
+      throw new UiError('Conversation creation rejected: {reason}', {
+        reason: result.reason ?? result.kind,
+      });
+    return result.session;
   };
   const closeOverlay = (instance: number) => {
     if (!alive || overlay()?.instance !== instance) return false;
@@ -3171,8 +3202,14 @@ export function createConversationUi(
         bot: botHead,
         viewing: (id) => viewing(id) || window.sideViewing(id),
         rootId: host.rootId,
-        readSession: (sessionId) =>
-          host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
+        async readSession(sessionId) {
+          const detail = await host.query('agent', 'sessionRead', {
+            sessionId,
+            view: 'status_only',
+          });
+          if (!('session' in detail)) throw new Error('Expected session status from SessionRead');
+          return detail;
+        },
       });
     } else if (!side) {
       const botHead = watchBotHead(host);
@@ -4042,6 +4079,7 @@ export function createConversationUi(
           container = node;
         }}
         style={{
+          display: presentedHandle()?.selectingMessages() ? 'none' : 'flex',
           flex: composerEmpty() ? 1 : 'initial',
           flexShrink: 1,
           minHeight: 0,
@@ -4486,6 +4524,18 @@ export function createConversationUi(
   };
   return {
     sessionId: selected,
+    forwardTarget(id: string): ForwardTarget | 'busy' | null {
+      const owner = handles().get(id);
+      if (!owner) return selected() === id || hotPool().mounted.includes(id) ? 'busy' : null;
+      if (!owner.canReceiveForward()) return 'busy';
+      return {
+        forwardDraftQuotes: owner.forwardDraftQuotes,
+        focus: () => {
+          if (selected() === id) owner.focus();
+          else void switchSession(id);
+        },
+      };
+    },
     viewing,
     fileDropTarget,
     selectionAskMode,
@@ -5057,6 +5107,13 @@ export function createConversationUi(
                           }
                     }
                     compact={input.compact !== undefined}
+                    forwardDestinations={{
+                      projects: browsing.projects,
+                      botSession,
+                      target: window.forwardTarget,
+                      create: createForwardSession,
+                      open: (sessionId) => void switchSession(sessionId),
+                    }}
                     side={input.compact?.side !== undefined}
                     onTurnNavActive={(active) => setTurnNavActive(id(), active)}
                     askBeside={shell()?.askBeside}

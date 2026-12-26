@@ -48,7 +48,7 @@ export type BotHead = Pick<
 >;
 export type UnreadSummary = GenericUnreadSummary<BrowserSession>;
 export const collectUnread = collectUnreadCore;
-export type SessionDetail = Output<'agent', 'sessionRead'>;
+export type SessionDetail = Extract<Output<'agent', 'sessionRead'>, { session: unknown }>;
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
