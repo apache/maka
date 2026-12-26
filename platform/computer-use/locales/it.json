@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive sta usando il computer",
+    "working_in": "bakadive sta usando {app}",
+    "thinking": "Penso al prossimo passo…",
+    "your_turn": "In attesa che completi la verifica",
+    "how_to_stop": "Premi Esc due volte per fermare",
+    "open": "Apri",
+    "type_text": "Scrivi",
+    "choose": "Scegli",
+    "scroll": "Scorri",
+    "look": "Guarda",
+    "wait": "Attendi",
+    "select": "Seleziona",
+    "arrange": "Disponi finestra",
+    "done": "Fatto",
+    "not_done": "Non completato",
+    "stopped": "Fermato"
+  },
   "browser": {
     "created_tab_not_observable": "la scheda creata non è osservabile",
     "page_not_observable": "la pagina non ha raggiunto un documento osservabile; chiama nuovamente observe senza ripetere la navigazione",

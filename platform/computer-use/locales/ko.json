@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive가 컴퓨터를 조작하는 중",
+    "working_in": "bakadive가 {app} 조작 중",
+    "thinking": "다음 단계를 생각하는 중…",
+    "your_turn": "인증을 완료해 주세요",
+    "how_to_stop": "Esc를 두 번 누르면 중지",
+    "open": "열기",
+    "type_text": "입력",
+    "choose": "선택",
+    "scroll": "스크롤",
+    "look": "보기",
+    "wait": "대기",
+    "select": "범위 선택",
+    "arrange": "창 정렬",
+    "done": "완료",
+    "not_done": "완료하지 못함",
+    "stopped": "중지됨"
+  },
   "browser": {
     "created_tab_not_observable": "생성된 탭을 관찰할 수 없습니다",
     "page_not_observable": "페이지가 관찰 가능한 문서 상태에 도달하지 않았습니다. 탐색을 반복하지 말고 observe를 다시 호출하세요",

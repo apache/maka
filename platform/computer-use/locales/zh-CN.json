@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive 正在操作电脑",
+    "working_in": "bakadive 正在操作 {app}",
+    "thinking": "正在想下一步…",
+    "your_turn": "等你完成验证",
+    "how_to_stop": "连按两次 Esc 停止",
+    "open": "打开",
+    "type_text": "输入",
+    "choose": "选择",
+    "scroll": "滚动",
+    "look": "查看",
+    "wait": "等待",
+    "select": "选中",
+    "arrange": "调整窗口",
+    "done": "完成",
+    "not_done": "没有完成",
+    "stopped": "已停止"
+  },
   "browser": {
     "created_tab_not_observable": "已创建的标签页不可观察",
     "page_not_observable": "页面尚无可观察的文档；请再次调用 observe，不要重复导航",

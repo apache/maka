@@ -42,6 +42,10 @@ native-desktop = [
     "dep:platform-macos",
     "dep:core-foundation",
     "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-quartz-core",
+    "dep:dispatch2",
     "dep:unicode-segmentation",
     "dep:image",
     "dep:tracing",
@@ -108,8 +112,12 @@ platform-macos = { git = "https://github.com/maka-agent/cua", rev = "adb403b03fc
 maka-desktop-script = { workspace = true, optional = true }
 core-foundation = { version = "0.10.1", optional = true }
 objc2 = { version = "0.6.5" }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSData", "NSString", "NSURL"] }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPasteboard", "NSPasteboardItem", "NSRunningApplication"], optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSAttributedString", "NSBundle", "NSData", "NSDictionary", "NSGeometry", "NSRange", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSAccessibilityProtocols", "NSApplication", "NSAttributedString", "NSColor", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSPanel", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSStringDrawing", "NSView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"], optional = true }
+objc2-core-foundation = { version = "0.3.2", optional = true }
+objc2-core-graphics = { version = "0.3.2", optional = true }
+objc2-quartz-core = { version = "0.3.2", optional = true }
+dispatch2 = { version = "0.3", optional = true }
 
 [[example]]
 name = "cursor-preview"

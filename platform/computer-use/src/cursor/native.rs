@@ -28,7 +28,15 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod activity;
+#[cfg(target_os = "macos")]
+mod hand;
 mod helper;
+#[cfg(target_os = "macos")]
+mod pace;
+#[cfg(target_os = "macos")]
+mod panel;
 use super::{Color, theme};
 
 const ENTRY: &str = "__maka-cua-cursor";
@@ -138,6 +146,10 @@ enum Request {
         point: Option<[f64; 2]>,
         action: cursor_overlay::CursorAction,
         window: Option<u64>,
+    },
+    #[cfg(target_os = "macos")]
+    Show {
+        activity: activity::Activity,
     },
     #[cfg(target_os = "macos")]
     PrepareConfirm,
@@ -254,6 +266,16 @@ impl Host {
                 ConfirmOutcome::Dismissed
             }
         }
+    }
+
+    /// Shows the person what a goal does. The helper answers before anything has moved.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn show(
+        &self,
+        activity: activity::Activity,
+    ) -> impl std::future::Future<Output = Result<(), ToolError>> + Send + 'static {
+        let shown = self.schedule(Request::Show { activity });
+        async move { shown.await.map(drop) }
     }
 
     pub(crate) fn update(
@@ -376,6 +398,8 @@ impl Process {
                     Request::Update { .. } => "cursor update",
                     Request::Remove { .. } => "cursor removal",
                     #[cfg(target_os = "macos")]
+                    Request::Show { .. } => "goal activity",
+                    #[cfg(target_os = "macos")]
                     _ => "confirmation preparation",
                 };
                 tokio::time::timeout_at(deadline, read)
@@ -400,7 +424,8 @@ impl Process {
             (Request::Update { .. }, Response::Render { .. } | Response::UpdateFailed { .. })
             | (Request::Remove { .. }, Response::Render { .. }) => Ok(response),
             #[cfg(target_os = "macos")]
-            (Request::PrepareConfirm, Response::Prepared { .. })
+            (Request::Show { .. }, Response::Render { .. })
+            | (Request::PrepareConfirm, Response::Prepared { .. })
             | (Request::ShowConfirm { .. }, Response::Confirm { .. }) => Ok(response),
             _ => Err(failed("display host returned an unexpected reply")),
         }

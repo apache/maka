@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive bedient den Computer",
+    "working_in": "bakadive bedient {app}",
+    "thinking": "Nächster Schritt wird überlegt …",
+    "your_turn": "Bitte schließe die Überprüfung ab",
+    "how_to_stop": "Zum Stoppen zweimal Esc drücken",
+    "open": "Öffnen",
+    "type_text": "Eingeben",
+    "choose": "Auswählen",
+    "scroll": "Scrollen",
+    "look": "Ansehen",
+    "wait": "Warten auf",
+    "select": "Markieren",
+    "arrange": "Fenster anordnen",
+    "done": "Fertig",
+    "not_done": "Nicht abgeschlossen",
+    "stopped": "Gestoppt"
+  },
   "browser": {
     "created_tab_not_observable": "erstellter Tab ist nicht beobachtbar",
     "page_not_observable": "Seite hat noch kein beobachtbares Dokument erreicht; observe erneut aufrufen, ohne die Navigation zu wiederholen",

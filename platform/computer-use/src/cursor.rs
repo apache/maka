@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 mod native;
 #[cfg(feature = "native-desktop")]
 pub mod theme;
+#[cfg(all(feature = "native-desktop", target_os = "macos"))]
+pub(crate) use native::activity;
 #[cfg(feature = "native-desktop")]
 pub use native::bootstrap;
 #[cfg(feature = "native-desktop")]

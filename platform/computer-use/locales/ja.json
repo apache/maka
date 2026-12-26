@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive がパソコンを操作中",
+    "working_in": "bakadive が {app} を操作中",
+    "thinking": "次の手順を考えています…",
+    "your_turn": "確認の完了をお待ちしています",
+    "how_to_stop": "Esc を 2 回押すと停止",
+    "open": "開く",
+    "type_text": "入力",
+    "choose": "選択",
+    "scroll": "スクロール",
+    "look": "確認",
+    "wait": "待機",
+    "select": "範囲選択",
+    "arrange": "ウインドウを配置",
+    "done": "完了",
+    "not_done": "完了できませんでした",
+    "stopped": "停止しました"
+  },
   "browser": {
     "created_tab_not_observable": "作成したタブを観察できません",
     "page_not_observable": "ページがまだ観察可能なドキュメントに到達していません。ナビゲーションを繰り返さず、observe を再度呼び出してください",

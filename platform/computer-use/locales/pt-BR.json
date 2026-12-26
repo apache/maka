@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive está usando o computador",
+    "working_in": "bakadive está usando {app}",
+    "thinking": "Pensando no próximo passo…",
+    "your_turn": "Aguardando você concluir a verificação",
+    "how_to_stop": "Pressione Esc duas vezes para parar",
+    "open": "Abrir",
+    "type_text": "Digitar",
+    "choose": "Escolher",
+    "scroll": "Rolar",
+    "look": "Ver",
+    "wait": "Aguardar",
+    "select": "Selecionar",
+    "arrange": "Organizar janela",
+    "done": "Concluído",
+    "not_done": "Não concluído",
+    "stopped": "Interrompido"
+  },
   "browser": {
     "created_tab_not_observable": "a aba criada não é observável",
     "page_not_observable": "a página ainda não atingiu um documento observável; chame observe novamente, sem repetir a navegação",

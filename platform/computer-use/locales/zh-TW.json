@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive 正在操作電腦",
+    "working_in": "bakadive 正在操作 {app}",
+    "thinking": "正在想下一步…",
+    "your_turn": "等你完成驗證",
+    "how_to_stop": "連按兩次 Esc 停止",
+    "open": "開啟",
+    "type_text": "輸入",
+    "choose": "選擇",
+    "scroll": "捲動",
+    "look": "查看",
+    "wait": "等待",
+    "select": "選取",
+    "arrange": "調整視窗",
+    "done": "完成",
+    "not_done": "沒有完成",
+    "stopped": "已停止"
+  },
   "browser": {
     "created_tab_not_observable": "已建立的分頁無法觀察",
     "page_not_observable": "頁面尚無可觀察的文件；請再次呼叫 observe，不要重複導覽",

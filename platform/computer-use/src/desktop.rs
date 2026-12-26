@@ -349,9 +349,10 @@ impl Session {
         model: Arc<dyn crate::Completion>,
         safety: Arc<dyn crate::Safety>,
         cancel: CancellationToken,
+        language: Language,
     ) -> Result<Value, ToolError> {
         #[cfg(not(all(feature = "native-desktop", target_os = "macos")))]
-        let _ = &model;
+        let _ = (&model, language);
         match work {
             Work::Steps(request) => self.desktop(destination, request, safety, cancel).await,
             #[cfg(all(feature = "native-desktop", target_os = "macos"))]
@@ -363,7 +364,9 @@ impl Session {
                     return Ok(goal::cancelled());
                 };
                 let replies = tokio_util::task::TaskTracker::new();
+                let host = self.desktop.lock().map_err(failed)?.cursor.clone();
                 let job = goal::Job {
+                    show: goal::Show::new(host, language, &goal),
                     goal,
                     model,
                     safety,

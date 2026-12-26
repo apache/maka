@@ -201,6 +201,7 @@ impl Computer {
                         model,
                         safety,
                         cancel.clone(),
+                        language,
                     )
                     .await?
             } else {

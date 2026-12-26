@@ -1,4 +1,22 @@
 {
+  "activity": {
+    "working": "bakadive is using your computer",
+    "working_in": "bakadive is using {app}",
+    "thinking": "Thinking about the next step…",
+    "your_turn": "Waiting for you to pass a check",
+    "how_to_stop": "Press Esc twice to stop",
+    "open": "Open",
+    "type_text": "Type",
+    "choose": "Choose",
+    "scroll": "Scroll",
+    "look": "Look at",
+    "wait": "Wait for",
+    "select": "Select",
+    "arrange": "Arrange window",
+    "done": "Done",
+    "not_done": "Not finished",
+    "stopped": "Stopped"
+  },
   "browser": {
     "created_tab_not_observable": "created tab is not observable",
     "page_not_observable": "page has not reached an observable document; call observe again, without repeating navigation",

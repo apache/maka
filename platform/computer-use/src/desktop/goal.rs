@@ -19,6 +19,8 @@
 
 //! A whole goal on the desktop: the script engine asks the model for a short script and runs
 //! each line as it arrives.
+mod show;
+
 use super::{failed, steps};
 use crate::{Completion, Decision, Evidence, Prompt, Safety, Turn};
 use maka_agent_facts::{model::ModelFinishReason, tools::ToolError};
@@ -44,6 +46,8 @@ use tokio::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+pub(super) use show::Show;
+
 pub(super) struct Job {
     pub goal: String,
     pub model: Arc<dyn Completion>,
@@ -52,6 +56,7 @@ pub(super) struct Job {
     pub cancel: CancellationToken,
     pub runtime: Handle,
     pub replies: TaskTracker,
+    pub show: Show,
 }
 
 /// The one input device of this Mac, which steps of any Session take for each batch of input. A
@@ -187,6 +192,7 @@ impl Iterator for Reply {
 
 impl Model for Replies<'_> {
     fn stream(&self, messages: &[Message]) -> Pieces {
+        self.job.show.think();
         let round = self.round.get() + 1;
         self.round.set(round);
         let mut system = String::new();
@@ -262,11 +268,12 @@ const POLL: Duration = Duration::from_millis(100);
 /// The desktop of one goal. No line starts after the call is stopped, and a long wait ends early.
 struct Halting<'a> {
     desktop: &'a mut dyn Desktop,
+    show: &'a Show,
     halted: &'a dyn Fn() -> bool,
 }
 
-impl Desktop for Halting<'_> {
-    fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
+impl Halting<'_> {
+    fn run_in_slices(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
         let stopped = || Outcome::Failed {
             reason: STOPPED.into(),
             nearby: String::new(),
@@ -304,6 +311,29 @@ impl Desktop for Halting<'_> {
             }
         }
     }
+}
+
+impl Desktop for Halting<'_> {
+    fn run(&mut self, command: &Command, gate: &mut Gate) -> Outcome {
+        self.show.start(command);
+        let outcome = self.run_in_slices(command, gate);
+        self.show.settle(!matches!(
+            outcome,
+            Outcome::Failed { .. } | Outcome::Withheld { .. }
+        ));
+        if !command.is_read_only()
+            && let Some((app, window)) = self.desktop.place()
+        {
+            self.show.focus(&app, window);
+        }
+        outcome
+    }
+    fn only_opens(&mut self, goal: &str) -> Option<String> {
+        self.desktop.only_opens(goal)
+    }
+    fn place(&mut self) -> Option<(String, Option<u32>)> {
+        self.desktop.place()
+    }
     fn context(&mut self, goal: &str) -> String {
         self.desktop.context(goal)
     }
@@ -340,7 +370,9 @@ impl Desktop for Halting<'_> {
         if (self.halted)() {
             return None;
         }
-        self.desktop.wall()
+        let wall = self.desktop.wall()?;
+        self.show.hand_over();
+        Some(wall)
     }
     fn pause(&mut self, time: Duration) {
         let end = Instant::now() + time;
@@ -470,7 +502,10 @@ fn run(job: &Job, desktop: &mut dyn Desktop, emergency: Stopped) -> Result<Value
             return Some(STOPPED.to_owned());
         }
         let refused = match answer {
-            Ok(None) => return None,
+            Ok(None) => {
+                job.show.point(reach);
+                return None;
+            }
             Ok(Some(end)) => end,
             Err(error) => {
                 failure.replace(Some(error));
@@ -491,6 +526,7 @@ fn run(job: &Job, desktop: &mut dyn Desktop, emergency: Stopped) -> Result<Value
     desktop.heed(stopped.clone());
     let mut desktop = Halting {
         desktop,
+        show: &job.show,
         halted: &halted,
     };
     let report = Driver::gated(&job.goal, &mut desktop, &model, &mut watch, &mut gate);
@@ -500,6 +536,8 @@ fn run(job: &Job, desktop: &mut dyn Desktop, emergency: Stopped) -> Result<Value
     if report.outcome.is_err() {
         halted();
     }
+    job.show
+        .end(report.outcome.as_ref().ok(), end.get().is_some());
     let executed = report
         .lines
         .iter()
@@ -528,6 +566,7 @@ fn run(job: &Job, desktop: &mut dyn Desktop, emergency: Stopped) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::activity::{Activity, Ending};
     use futures_util::future::BoxFuture;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -549,6 +588,7 @@ mod tests {
         wall: Option<Wall>,
         pauses: usize,
         during_pause: Option<Arc<AtomicBool>>,
+        only_opens: bool,
     }
 
     impl Desktop for Scene {
@@ -607,6 +647,12 @@ mod tests {
         fn prepare(&mut self, goal: &str, _: &mut Gate) -> Option<String> {
             self.goal = Some(goal.into());
             None
+        }
+        fn only_opens(&mut self, _: &str) -> Option<String> {
+            self.only_opens.then(|| "Notes".into())
+        }
+        fn place(&mut self) -> Option<(String, Option<u32>)> {
+            Some(("Notes".into(), Some(7)))
         }
         fn heed(&mut self, stopped: Stopped) {
             self.heeds = Some(stopped);
@@ -739,6 +785,7 @@ mod tests {
         policy: Arc<Policy>,
         cancel: CancellationToken,
         escape: Arc<AtomicBool>,
+        shown: Vec<Activity>,
     }
 
     const SCRIPT: &str =
@@ -770,6 +817,7 @@ mod tests {
                 }),
                 cancel: CancellationToken::new(),
                 escape: Arc::default(),
+                shown: Vec::new(),
             }
         }
 
@@ -787,6 +835,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap();
+            let (show, mut shown) = Show::recorded();
             let job = Job {
                 goal: "Press OK in Notes and tell me the total".into(),
                 model: self.model.clone(),
@@ -794,6 +843,7 @@ mod tests {
                 cancel: self.cancel.clone(),
                 runtime: runtime.handle().clone(),
                 replies: TaskTracker::new(),
+                show,
             };
             let escape = self.escape.clone();
             let emergency: Stopped = Arc::new(move || escape.load(Ordering::SeqCst));
@@ -803,6 +853,8 @@ mod tests {
                 job.replies.close();
                 job.replies.wait().await;
             });
+            drop(job);
+            self.shown = std::iter::from_fn(|| shown.try_recv().ok()).collect();
             result
         }
 
@@ -850,6 +902,49 @@ mod tests {
             ]
         );
         assert_eq!(assessed[1].anchor, Some([120.0, 48.0]));
+    }
+
+    #[test]
+    fn a_goal_that_only_opens_an_app_needs_no_model() {
+        let mut goal = Goal::new(Decision::Allow, false);
+        goal.scene.only_opens = true;
+        let result = goal.run();
+        assert_eq!(result["error"], Value::Null);
+        assert_eq!(goal.scene.ran.len(), 1);
+        assert!(goal.model.rounds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_person_sees_each_line_and_one_end() {
+        let ends = |goal: &Goal| {
+            let ends = goal.shown.iter().filter_map(|activity| match activity {
+                Activity::End { ending, .. } => Some(*ending),
+                _ => None,
+            });
+            ends.collect::<Vec<_>>()
+        };
+        let mut goal = Goal::new(Decision::Allow, false);
+        goal.run();
+        let count = |is: fn(&Activity) -> bool| goal.shown.iter().filter(|a| is(a)).count();
+        assert_eq!(count(|a| matches!(a, Activity::Start { .. })), 4);
+        assert_eq!(count(|a| matches!(a, Activity::Settle { done: true })), 4);
+        assert_eq!(count(|a| matches!(a, Activity::Point { .. })), 2);
+        assert_eq!(
+            count(|a| matches!(
+                a,
+                Activity::Focus {
+                    window: Some(7),
+                    ..
+                }
+            )),
+            1
+        );
+        assert_eq!(ends(&goal), [Ending::Done]);
+
+        let mut goal = Goal::new(Decision::Allow, false);
+        goal.scene.panics = true;
+        assert!(goal.attempt().is_err());
+        assert_eq!(ends(&goal), [Ending::Failed]);
     }
 
     #[test]
