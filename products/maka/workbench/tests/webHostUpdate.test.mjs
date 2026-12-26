@@ -22,6 +22,7 @@ import test from 'node:test';
 import {
   directoryAfterDisconnect,
   HostOfflineError,
+  MakaWebRpcClient,
   requireUpdateHost,
 } from '../../web-nsh/src/lib/webRpc.ts';
 
@@ -42,4 +43,32 @@ test('a waiting Host can reconnect after going offline but not after revocation 
   requireUpdateHost(next, other);
   const replacement = { ...host, joinedAtMs: 2 };
   requireUpdateHost(directoryAfterDisconnect({ hosts: [replacement] }, host, revoked), replacement);
+});
+
+test('a network failure requesting a Web ticket becomes an offline disconnect', async () => {
+  const tickets = {
+    requestWebTicket: async () => {
+      throw new TypeError('Load failed');
+    },
+  };
+  await assert.rejects(
+    MakaWebRpcClient.connect(tickets, 'root-a', { origin: 'http://127.0.0.1:3341' }),
+    (error) =>
+      error instanceof HostOfflineError &&
+      error.code === 'disconnected' &&
+      error.message === 'Load failed',
+  );
+});
+
+test('a temporary HTTP ticket failure keeps its status for the reconnect policy', async () => {
+  const unavailable = Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+  const tickets = {
+    requestWebTicket: async () => {
+      throw unavailable;
+    },
+  };
+  await assert.rejects(
+    MakaWebRpcClient.connect(tickets, 'root-a', { origin: 'http://127.0.0.1:3341' }),
+    (error) => error === unavailable,
+  );
 });
