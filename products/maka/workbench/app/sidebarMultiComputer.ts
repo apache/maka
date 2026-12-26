@@ -846,8 +846,6 @@ export function mergeMultiComputerSidebar(input: MergeMultiComputerInput): {
   return { groups: resultGroups, entriesByKey };
 }
 
-export const MAX_SIDEBAR_BOT_WORKERS = 3;
-
 export type RootBotSummary = {
   readonly sessionId: string | null;
   readonly unread: boolean;
@@ -869,104 +867,6 @@ export type FleetMarkReadTarget =
       readonly through: number;
       readonly markSessionRead: boolean;
     };
-
-export type MultiComputerBotWorker = {
-  readonly key: string;
-  readonly rootId: string | null;
-  readonly sessionId: string;
-  readonly title: string;
-  readonly activity: CatalogSession['activity'];
-  readonly updatedAt: number;
-  readonly computerLabel: string | null;
-  readonly rootKind: RootInfo['kind'] | null;
-};
-
-const botWorkerActivityRank = (activity: CatalogSession['activity']): number =>
-  activity === 'waiting' ? 0 : activity === 'working' ? 1 : 2;
-
-/**
- * Collect active or currently selected Bot worker sessions across local and connected peer Roots.
- * Local workers stay unmarked; non-local workers carry their computer label.
- */
-export function collectMultiComputerBotWorkers(input: {
-  localRootId: string | null;
-  roots: readonly RootInfo[];
-  localWorkers: readonly CatalogSession[];
-  botStates: ReadonlyMap<string, RootBotSummary>;
-  selectedRef: ScopedSessionRef | null;
-  localSelectedId: string | null;
-  computerFilter: string | null;
-  limit?: number;
-}): { visible: MultiComputerBotWorker[]; overflowCount: number } {
-  const {
-    localRootId,
-    roots,
-    localWorkers,
-    botStates,
-    selectedRef,
-    localSelectedId,
-    computerFilter,
-    limit = MAX_SIDEBAR_BOT_WORKERS,
-  } = input;
-  const hasLocalRoot = localRootId !== null;
-  const includeLocal = hasLocalRoot && (computerFilter === null || computerFilter === localRootId);
-  const all: MultiComputerBotWorker[] = [];
-
-  if (includeLocal) {
-    for (const session of localWorkers) {
-      if (session.archived) continue;
-      const isSelected =
-        selectedRef !== null
-          ? selectedRef.rootId === localRootId && selectedRef.sessionId === session.id
-          : localSelectedId === session.id;
-      if (session.activity === 'idle' && !isSelected) continue;
-      all.push({
-        key: session.id,
-        rootId: localRootId,
-        sessionId: session.id,
-        title: session.title,
-        activity: session.activity,
-        updatedAt: session.updatedAt,
-        computerLabel: null,
-        rootKind: 'local',
-      });
-    }
-  }
-
-  for (const root of roots) {
-    if (!root.connected) continue;
-    if (localRootId !== null && root.rootId === localRootId) continue;
-    if (computerFilter !== null && root.rootId !== computerFilter) continue;
-    const bot = botStates.get(root.rootId);
-    if (!bot) continue;
-    for (const session of bot.workers) {
-      if (session.archived) continue;
-      const isSelected =
-        selectedRef?.rootId === root.rootId && selectedRef.sessionId === session.id;
-      if (session.activity === 'idle' && !isSelected) continue;
-      all.push({
-        key: remoteRowKey({ rootId: root.rootId, sessionId: session.id }),
-        rootId: root.rootId,
-        sessionId: session.id,
-        title: session.title,
-        activity: session.activity,
-        updatedAt: session.updatedAt,
-        computerLabel: root.kind === 'local' && hasLocalRoot ? null : root.name,
-        rootKind: root.kind,
-      });
-    }
-  }
-
-  all.sort(
-    (a, b) =>
-      botWorkerActivityRank(a.activity) - botWorkerActivityRank(b.activity) ||
-      b.updatedAt - a.updatedAt,
-  );
-  return {
-    visible: all.slice(0, limit),
-    overflowCount: Math.max(0, all.length - limit),
-  };
-}
 
 export function isAnyBotSelected(input: {
   automationsActive: boolean;

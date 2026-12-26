@@ -3900,7 +3900,6 @@ export function createConversationUi(
         ? (browsing.sessions().find((session) => session.id === botId) ?? null)
         : null;
     },
-    botWorkers: botWorkers.sessions,
     botActiveWorkers: botWorkers.activeSessions,
     botWorkerReceipts: botWorkers.receipts,
     botOpenChoicesCount: () => botOpenChoices().length + localWaitingBotWorkersCount(),
