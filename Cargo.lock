@@ -8305,6 +8305,7 @@ name = "maka-room-media"
 version = "0.4.0"
 dependencies = [
  "bytes",
+ "cc",
  "log",
  "serde",
  "serde_json",
