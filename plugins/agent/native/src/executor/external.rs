@@ -56,7 +56,9 @@ pub(crate) use attachments::{
     MaterializedFile, Materials, append_file_summary, prepare as prepare_attachments,
     remove_materialized_dir,
 };
-pub(crate) use candidates::acp_candidates;
+pub(crate) use candidates::{
+    AcpProbeOutcome, AcpProbeSlot, AcpProbeWaiter, acp_candidates, mark_configured, start_acp_probe,
+};
 pub(crate) use history::{HistoryDelivery, Inputs};
 pub(crate) use tools::{HostEffects, HostTools, RemoteToolProxy, Tools as HostBoundTools};
 

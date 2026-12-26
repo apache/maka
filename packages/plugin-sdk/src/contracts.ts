@@ -15318,6 +15318,12 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AgentExternalAcpCandidatesRead',
             type: 'object',
+            properties: {
+              probe: {
+                type: 'boolean',
+                default: false,
+              },
+            },
             additionalProperties: false,
           },
           output: {
@@ -15350,9 +15356,12 @@ export const contracts: {
                       type: 'string',
                     },
                   },
+                  configured: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['name', 'executable', 'args'],
+                required: ['name', 'executable', 'args', 'configured'],
               },
             },
           },

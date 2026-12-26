@@ -5055,5 +5055,9 @@
   "Hold input to dictate": "入力欄を長押しして音声入力",
   "Press and hold in any text field to record, then release to insert.": "任意の入力欄を長押しして録音し、離すと文字起こしして挿入します。",
   "Release to insert · Esc to cancel": "離して挿入 · Esc でキャンセル",
-  "Used for permission checks and quick automatic decisions.": "権限チェックや素早い自動判断に使用されます。"
+  "Used for permission checks and quick automatic decisions.": "権限チェックや素早い自動判断に使用されます。",
+  "Configured": "設定済み",
+  "Verify ACP support": "ACP 対応を確認",
+  "Verifying local ACP agents…": "ローカル ACP エージェントを確認中…",
+  "Verification starts each detected agent locally to complete the ACP handshake.": "検証では、検出された各エージェントをローカルで起動して ACP ハンドシェイクを完了します。"
 }

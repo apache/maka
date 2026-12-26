@@ -5055,5 +5055,9 @@
   "Hold input to dictate": "입력란을 길게 눌러 음성 입력",
   "Press and hold in any text field to record, then release to insert.": "아무 입력란이나 길게 눌러 녹음한 뒤 손을 떼면 텍스트가 삽입됩니다.",
   "Release to insert · Esc to cancel": "손을 떼면 삽입 · Esc로 취소",
-  "Used for permission checks and quick automatic decisions.": "권한 확인과 빠른 자동 판단에 사용됩니다."
+  "Used for permission checks and quick automatic decisions.": "권한 확인과 빠른 자동 판단에 사용됩니다.",
+  "Configured": "구성됨",
+  "Verify ACP support": "ACP 지원 확인",
+  "Verifying local ACP agents…": "로컬 ACP 에이전트 확인 중…",
+  "Verification starts each detected agent locally to complete the ACP handshake.": "검증은 감지된 각 에이전트를 로컬에서 실행하여 ACP 핸드셰이크를 완료합니다."
 }
