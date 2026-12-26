@@ -214,6 +214,7 @@ type MessageRowToggle = {
 
 export function MessageRow({
   item,
+  canRepairSpec,
   originalRequest,
   localQuickReply,
   compactChat,
@@ -272,6 +273,7 @@ export function MessageRow({
   highlighted?: () => boolean;
   /** How many identical failures this row stands for. */
   repeats?: () => number;
+  canRepairSpec?(): boolean;
   originalRequest?(): string | undefined;
   sessionId: string;
   through: () => number;
@@ -859,6 +861,7 @@ export function MessageRow({
                             })()}
                           >
                             <MarkdownBody
+                              canRepairSpec={canRepairSpec}
                               originalRequest={originalRequest}
                               citations={citations}
                               bindToc={bindToc}
@@ -1101,6 +1104,7 @@ export function MessageRow({
                               when={sourceMode()}
                               else={
                                 <MarkdownBody
+                                  canRepairSpec={canRepairSpec}
                                   originalRequest={originalRequest}
                                   citations={citations}
                                   sessionId={sessionId}

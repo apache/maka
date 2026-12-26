@@ -63,8 +63,11 @@ function stripFenceIndent(body: string, indentLen: number): string {
  * stream into stable keyed segments so streaming chunks update SpecView in
  * place without remounting native inputs/signals or colliding sibling blocks.
  */
-export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegment[] {
-  if (!/[`~]{3,}[ \t]*spec(?:[ \t\r\n]|$)/i.test(markdown)) {
+export function splitSpecMarkdown(
+  markdown: string,
+  mode: 'reply' | 'repair' = 'reply',
+): readonly SpecMarkdownSegment[] {
+  if (mode === 'reply' && !/[`~]{3,}[ \t]*spec(?:[ \t\r\n]|$)/i.test(markdown)) {
     return [{ kind: 'markdown', key: 'm:0', start: 0, text: markdown }];
   }
 
@@ -104,7 +107,7 @@ export function splitSpecMarkdown(markdown: string): readonly SpecMarkdownSegmen
         const info = open[4]!;
         if (!(markerChar === '`' && info.includes('`'))) {
           const lang = (info.trim().split(/[ \t]+/, 1)[0] ?? '').toLowerCase();
-          if (lang === 'spec') {
+          if (lang === 'spec' || (mode === 'repair' && ['', 'json', 'jsonl'].includes(lang))) {
             const before = markdown.slice(mdStart, pos);
             if (before.trim().length > 0) {
               segments.push({

@@ -6653,6 +6653,7 @@ export function Conversation(props: ConversationProps) {
     return 'sent';
   };
   const connected = () => transcriptStatus() === 'live' && !props.connectionLost();
+  const canRepairSpec = () => ready() && connected() && !archived();
   effect(() => {
     const check = connected() && !archived() && !!workspace();
     workspaceUnavailable.set(false);
@@ -9867,6 +9868,7 @@ export function Conversation(props: ConversationProps) {
             };
             return (
               <BotReply
+                canRepairSpec={canRepairSpec}
                 originalRequest={() => originalRequest(initial.turnId)}
                 highlighted={() => highlightedAnchor() === initial.key}
                 conversationTitle={() => displayTitle() ?? undefined}
@@ -10057,6 +10059,7 @@ export function Conversation(props: ConversationProps) {
           return (
             <MessageRow
               item={row}
+              canRepairSpec={canRepairSpec}
               originalRequest={() => originalRequest(historyTurnKey(row()))}
               isLive={() => liveMotion.consumeEntrance(initial.rowId)}
               fillingPrefix={pendingPrefixFill}

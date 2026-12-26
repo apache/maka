@@ -19,9 +19,8 @@
 
 import type { Spec } from '@json-render/core';
 import { cleanup, computed, effect, linkedSignal, signal, Text, View } from 'nsh';
-import { Menu, MenuItem, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { useOptionalHost } from './host';
-import { Icon } from './Icon';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { mermaidExtensions } from './MermaidView';
@@ -32,19 +31,7 @@ import { SpecSession } from './spec/session.ts';
 import { SpecProblem } from './spec/SpecProblem';
 import { repairSpec, validateRepair, type RepairContext } from './spec/repair.ts';
 import { errorMessage } from './text-value';
-import {
-  ActionButton,
-  Button,
-  C,
-  captionTextStyle,
-  quietActiveStyle,
-  quietHoverStyle,
-  dropdownMotionProps,
-  floatingStyle,
-  menuRowHoverStyle,
-  menuRowStyle,
-  quietFocusStyle,
-} from './ui';
+import { ActionButton, Button, C, captionTextStyle, PILL, quietFocusStyle, radius } from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
@@ -61,37 +48,20 @@ function SpecSource(props: { source(): string }) {
   );
 }
 
-function SpecSourceMenu(props: { source(): string }) {
+function SpecSourceToggle(props: { source(): string }) {
   const shown = signal(false);
   const label = () => (shown() ? tr('Hide spec source') : tr('Show spec source'));
   return (
     <>
       <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
-        <Menu
-          {...dropdownMotionProps('bottom', 'end')}
-          popupStyle={floatingStyle()}
-          trigger={
-            <Button
-              accessibilityLabel={tr('More')}
-              style={{ padding: 4 }}
-              hoverStyle={quietHoverStyle()}
-              activeStyle={quietActiveStyle()}
-              focusStyle={quietFocusStyle()}
-            >
-              <Icon name="more" size={16} color={C.muted} />
-            </Button>
-          }
+        <Button
+          accessibilityLabel={label()}
+          style={{ padding: 4, borderRadius: radius(PILL) }}
+          focusStyle={quietFocusStyle()}
+          onPress={() => shown.set(!shown())}
         >
-          <MenuItem
-            accessibilityLabel={label()}
-            onSelect={() => shown.set(!shown())}
-            style={menuRowStyle()}
-            hoverStyle={menuRowHoverStyle()}
-            focusStyle={menuRowHoverStyle()}
-          >
-            <Text style={{ ...captionTextStyle, color: C.text }}>{label()}</Text>
-          </MenuItem>
-        </Menu>
+          <Text style={{ ...captionTextStyle, color: C.muted }}>{label()}</Text>
+        </Button>
       </View>
       <If when={shown()}>
         <SpecSource source={props.source} />
@@ -102,7 +72,7 @@ function SpecSourceMenu(props: { source(): string }) {
 
 type Repair =
   | { kind: 'idle' }
-  | { kind: 'running'; controller: AbortController }
+  | { kind: 'running' | 'cancelling'; controller: AbortController }
   | { kind: 'failed'; reason: string };
 
 function FailedSpec(props: {
@@ -118,16 +88,22 @@ function FailedSpec(props: {
     props.sessionId;
     return { kind: 'idle' };
   });
-  effect(() => {
+  const active = computed(() => {
     const current = repair();
-    if (current.kind === 'running') cleanup(() => current.controller.abort());
+    return 'controller' in current ? current.controller : undefined;
+  });
+  const actionWidth = signal<number | undefined>(undefined);
+  effect(() => {
+    const controller = active();
+    if (controller) cleanup(() => controller.abort());
   });
 
   async function regenerate() {
     const current = repair();
+    if (current.kind === 'cancelling') return;
     if (current.kind === 'running') {
+      repair.set({ kind: 'cancelling', controller: current.controller });
       current.controller.abort();
-      repair.set({ kind: 'idle' });
       return;
     }
     if (!host || !props.sessionId) return;
@@ -142,13 +118,15 @@ function FailedSpec(props: {
         props.repairContext?.(),
         controller.signal,
       );
-      if (!controller.signal.aborted) props.apply(result);
+      if (active() !== controller) return;
+      if (result === null || controller.signal.aborted) repair.set({ kind: 'idle' });
+      else props.apply(result);
     } catch (error) {
-      if (!controller.signal.aborted) repair.set({ kind: 'failed', reason: errorMessage(error) });
+      if (active() === controller) repair.set({ kind: 'failed', reason: errorMessage(error) });
     }
   }
 
-  const busy = () => repair().kind === 'running';
+  const busy = () => !!active();
   const details = () => {
     const current = repair();
     return current.kind === 'failed' && current.reason !== props.reason
@@ -169,12 +147,20 @@ function FailedSpec(props: {
       source={() => <SpecSource source={() => props.source} />}
       actions={
         <If when={!!host && !!props.sessionId && !!props.source.trim()}>
-          <ActionButton
-            label={busy() ? tr('Cancel') : tr('Regenerate interface')}
-            tone={busy() ? 'default' : 'primary'}
-            icon={busy() ? 'close' : 'refresh'}
-            onPress={() => void regenerate()}
-          />
+          <View
+            style={{ width: busy() ? actionWidth() : undefined }}
+            onLayout={({ bounds }) => {
+              if (!busy()) actionWidth.set(bounds.size.width);
+            }}
+          >
+            <ActionButton
+              label={busy() ? tr('Cancel') : tr('Regenerate interface')}
+              tone="default"
+              icon={busy() ? 'close' : 'refresh'}
+              disabled={repair().kind === 'cancelling'}
+              onPress={() => void regenerate()}
+            />
+          </View>
         </If>
       }
     />
@@ -184,6 +170,7 @@ function FailedSpec(props: {
 export function SpecView(props: {
   source(): string;
   streaming?(): boolean;
+  canRepairSpec?(): boolean;
   sessionId?: string;
   repairContext?(): RepairContext;
   openLink?(target: string, restoreFocus: () => boolean): Promise<void>;
@@ -214,7 +201,7 @@ export function SpecView(props: {
           sessionId={props.sessionId}
           openLink={props.openLink}
         />
-        <SpecSourceMenu source={() => card().text} />
+        <SpecSourceToggle source={() => card().text} />
       </If>
       <If when={card().frame.kind === 'loading'}>
         <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('Rendering interface…')}</Text>
@@ -223,7 +210,7 @@ export function SpecView(props: {
         <FailedSpec
           source={card().text}
           reason={reason()}
-          sessionId={card().sessionId}
+          sessionId={props.canRepairSpec?.() ? card().sessionId : undefined}
           repairContext={props.repairContext}
           apply={(text) => {
             const candidate = new SpecSession();

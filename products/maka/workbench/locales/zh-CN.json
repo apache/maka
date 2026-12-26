@@ -1621,7 +1621,7 @@
   "Interface scale could not be read.": "无法读取界面缩放。",
   "Interface scale could not be saved.": "无法保存界面缩放。",
   "Interface selected.": "已选择界面。",
-  "Could not display this interface.": "这个交互界面暂时无法显示。",
+  "Could not display this interface.": "界面暂时无法显示。",
   "Show error details": "查看错误详情",
   "Hide error details": "收起错误详情",
   "Regenerate interface": "重新生成界面",

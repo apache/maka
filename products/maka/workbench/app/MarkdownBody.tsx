@@ -178,6 +178,7 @@ export function chatMarkdownStyles(options: {
 
 export function MarkdownBody(props: {
   row: () => Row;
+  canRepairSpec?(): boolean;
   originalRequest?(): string | undefined;
   citations?(): readonly InlineCitation[] | undefined;
   bindToc?: BindTextViewToc;
@@ -368,7 +369,8 @@ export function MarkdownBody(props: {
           >
             {(seg) => {
               const segKey = seg().key;
-              const context = () => repairContext(segments(), segKey, props.originalRequest?.());
+              const context = (source?: string) =>
+                repairContext(segments(), segKey, props.originalRequest?.(), source);
               let sawStreaming = isStreaming();
               cleanup(() => {
                 if (segmentMatches.delete(segKey)) reportMatches();
@@ -436,7 +438,8 @@ export function MarkdownBody(props: {
                           return <ThemeCard source={() => node.text ?? ''} />;
                         return node.name === 'spec' ? (
                           <SpecView
-                            repairContext={context}
+                            canRepairSpec={props.canRepairSpec}
+                            repairContext={() => context(node.text)}
                             source={() => node.text ?? ''}
                             streaming={isStreaming}
                             sessionId={props.sessionId}
@@ -504,6 +507,7 @@ export function MarkdownBody(props: {
                 >
                   <View>
                     <SpecView
+                      canRepairSpec={props.canRepairSpec}
                       repairContext={context}
                       source={() => {
                         const current = seg();
