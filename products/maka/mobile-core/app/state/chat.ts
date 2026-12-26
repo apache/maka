@@ -36,6 +36,7 @@ import {
   matchingOutcome,
   reconnectInteractions,
 } from '../approvalDeck';
+import { steerMenuKeys } from './steerQueue';
 import { fileQuote, prepareQuote } from '../draftQuotes';
 import {
   queueOrder,
@@ -919,6 +920,9 @@ export function createConversationController(
   };
   const order = computed(() => queueOrder(queue()));
   const queuedMessages = computed(() => visibleQueuedEntries(queue()));
+  const steerKeys = computed(() => steerMenuKeys(queue(), activeHostInfo(rootId)?.generation));
+  const editableMessage = (id: string) =>
+    steerKeys().has(id) || queuedMessages().some((row) => row.messageId === id);
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();
@@ -1667,9 +1671,7 @@ export function createConversationController(
       queueSnapshot.set({ generation, value });
       // A watched steer is authoritative even if Confirm's reply never arrives.
       // Retain its local draft until delivery or cancellation is known.
-      const steering = new Set(
-        value.entries.filter((entry) => entry.kind === 'steering').map((entry) => entry.messageId),
-      );
+      const steering = steerKeys();
       if (steering.size)
         updateSends((sends) =>
           sends.map((send) => {
@@ -2671,6 +2673,23 @@ export function createConversationController(
       if (!isCurrent(generation)) return false;
       if (result.kind === 'committed') {
         committed = result.revision;
+        if (edit.kind === 'retract') {
+          batch(() => {
+            forgetSteering(new Set([edit.messageId]));
+            updateSends((sends) => sends.filter((send) => send.messageId !== edit.messageId));
+          });
+        } else if (edit.kind === 'update') {
+          updateSends((sends) =>
+            sends.map((send) =>
+              send.messageId === edit.messageId && sendText(send.draft) !== edit.message
+                ? {
+                    ...send,
+                    draft: { ...send.draft, input: { text: edit.message }, links: [] },
+                  }
+                : send,
+            ),
+          );
+        }
         if (active() && committed !== expectedRevision) hapticSelection();
         return true;
       }
@@ -2718,7 +2737,7 @@ export function createConversationController(
       if (
         result.kind === 'ready' &&
         result.revision === queue()?.revision &&
-        queuedMessages().some((item) => item.messageId === messageId)
+        editableMessage(messageId)
       )
         return { ...result, generation };
       reportQueueError(generation, result.kind === 'missing' ? queueMissing() : queueChanged());
@@ -3078,6 +3097,8 @@ export function createConversationController(
     error,
     queue,
     queuedMessages,
+    steerKeys,
+    editableMessage,
     steeringMessages,
     pendingSends,
     editPendingSend,
