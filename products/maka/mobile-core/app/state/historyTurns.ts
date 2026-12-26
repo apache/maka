@@ -184,3 +184,12 @@ export function messageDetails(row: DisplayTurn, body?: HistoryRow) {
   const rate = cache && cache.inputTokens > 0 ? cache.readTokens / cache.inputTokens : null;
   return { timestamp: last.timestamp, name, elapsed, usage, rate };
 }
+
+// Only Host-attributed completions use the worker envelope. The body is editable text.
+export function workerReceipt(row: HistoryRow) {
+  const origin = row.first.origin;
+  if (origin?.kind !== 'session_completion') return;
+  const result = /<worker_result>\n([\s\S]*?)\n<\/worker_result>/.exec(row.text)?.[1];
+  const failure = /<failure_reason>\n([\s\S]*?)\n<\/failure_reason>/.exec(row.text)?.[1];
+  return { sessionId: origin.sessionId, excerpt: failure ?? result };
+}
