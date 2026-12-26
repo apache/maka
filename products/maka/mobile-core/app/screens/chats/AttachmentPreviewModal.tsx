@@ -294,6 +294,43 @@ function PreviewBody(
     return state?.kind === 'file' ? state : null;
   };
   const content = () => (
+    <If when={fileDetails()} else={media()}>
+      {(file) => (
+        <View
+          style={{
+            flex: 1,
+            justifyContent: 'center',
+            alignItems: 'center',
+            paddingHorizontal: 24,
+            gap: 16,
+          }}
+        >
+          <Icon name="file" size={48} color={token('image-viewer-muted')} />
+          <Text
+            style={{
+              ...type.body,
+              textAlign: 'center',
+              color: token('image-viewer-foreground'),
+            }}
+          >
+            {file().path}
+          </Text>
+          <PreviewAction
+            icon="share"
+            label={tr('Download and share…')}
+            disabled={!!props.exporting}
+            onPress={() => {
+              if (props.exporting) return;
+              const { path, version } = file();
+              props.preview.close();
+              props.onShareFile(path, version);
+            }}
+          />
+        </View>
+      )}
+    </If>
+  );
+  const media = () => (
     <If
       when={size().width > 0 && size().height > 0 ? url() : null}
       else={
@@ -518,91 +555,52 @@ function PreviewBody(
         <PreviewButton name="close" label={tr('Close')} onPress={props.preview.close} />
       </View>
       <View style={{ flex: 1 }} onLayout={({ bounds }) => size.set(bounds.size)}>
-        <If
-          when={fileDetails()}
-          else={
-            <If when={gallery() && pageWidth() > 0} else={content()}>
-              <Each of={[pageWidth()]} key={(width) => width}>
-                {(width) => (
-                  <List
-                    testID="chat-image-pager"
-                    each={gallery()!.items}
-                    horizontal
-                    pagingEnabled
-                    scrollable={!zoomed()}
-                    scrollbar={false}
-                    estimatedItemSize={width()}
-                    initialScrollIndex={gallery()!.index}
-                    style={{ flex: 1 }}
-                    onScrollEnd={({ offset }) => {
-                      if (!zoomed()) props.preview.goTo(Math.round(offset.x / width()));
-                    }}
-                  >
-                    {(_, index) => (
-                      <View style={{ width: width(), height: size().height }}>
-                        <If
-                          when={gallery()?.index === index()}
-                          else={
-                            <If when={props.preview.cachedImage(index())}>
-                              {(src) => (
-                                <Image
-                                  src={src()}
-                                  style={{
-                                    width: width(),
-                                    height: size().height,
-                                    objectFit: 'contain',
-                                  }}
-                                />
-                              )}
-                            </If>
-                          }
-                        >
-                          {content()}
-                        </If>
-                      </View>
-                    )}
-                  </List>
-                )}
-              </Each>
-            </If>
-          }
-        >
-          {(file) => (
-            <View
-              style={{
-                flex: 1,
-                justifyContent: 'center',
-                alignItems: 'center',
-                paddingHorizontal: 24,
-                gap: 16,
-              }}
-            >
-              <Icon name="file" size={48} color={token('image-viewer-muted')} />
-              <Text
-                style={{
-                  ...type.body,
-                  textAlign: 'center',
-                  color: token('image-viewer-foreground'),
+        <If when={gallery() && pageWidth() > 0} else={content()}>
+          <Each of={[pageWidth()]} key={(width) => width}>
+            {(width) => (
+              <List
+                testID="chat-image-pager"
+                each={gallery()!.items}
+                horizontal
+                pagingEnabled
+                scrollable={!zoomed()}
+                scrollbar={false}
+                estimatedItemSize={width()}
+                initialScrollIndex={gallery()!.index}
+                style={{ flex: 1 }}
+                onScrollEnd={({ offset }) => {
+                  if (!zoomed()) props.preview.goTo(Math.round(offset.x / width()));
                 }}
               >
-                {file().path}
-              </Text>
-              <PreviewAction
-                icon="share"
-                label={tr('Download and share…')}
-                disabled={!!props.exporting}
-                onPress={() => {
-                  if (props.exporting) return;
-                  const { path, version } = file();
-                  props.preview.close();
-                  props.onShareFile(path, version);
-                }}
-              />
-            </View>
-          )}
+                {(_, index) => (
+                  <View style={{ width: width(), height: size().height }}>
+                    <If
+                      when={gallery()?.index === index()}
+                      else={
+                        <If when={props.preview.cachedImage(index())}>
+                          {(src) => (
+                            <Image
+                              src={src()}
+                              style={{
+                                width: width(),
+                                height: size().height,
+                                objectFit: 'contain',
+                              }}
+                            />
+                          )}
+                        </If>
+                      }
+                    >
+                      {content()}
+                    </If>
+                  </View>
+                )}
+              </List>
+            )}
+          </Each>
         </If>
       </View>
-      <If when={url() || gallery()}>
+      <If when={url() || (gallery() && !fileDetails())}>
         <View style={{ alignItems: 'center', gap: 8, paddingHorizontal: 12, paddingBottom: 8 }}>
           <If when={shareFailed()}>
             <Text style={{ ...type.footnote, color: token('image-viewer-destructive') }}>

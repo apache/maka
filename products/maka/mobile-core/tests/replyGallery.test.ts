@@ -19,15 +19,18 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { replyAttachment } from '../app/state/replyAttachment.ts';
+import { replyGallery } from '../app/state/replyImages.ts';
 import { collectReplyImages } from '../app/screens/chats/replyGallery.ts';
 
+const text = (text: string) => ({ type: 'text' as const, text });
+const link = (url: string, label = url) => ({
+  type: 'link' as const,
+  url,
+  content: [text(label)],
+});
+
 test('picture paragraphs become strips without swallowing prose, file links or code', () => {
-  const text = (text: string) => ({ type: 'text' as const, text });
-  const link = (url: string, label: string) => ({
-    type: 'link' as const,
-    url,
-    content: [text(label)],
-  });
   const files = {
     type: 'paragraph' as const,
     content: [text('Build: '), link('app.ipa', 'Install')],
@@ -55,5 +58,68 @@ test('picture paragraphs become strips without swallowing prose, file links or c
   assert.deepEqual(
     sources.map((source) => source.kind === 'workspace' && source.path),
     ['one.png', 'two.png', 'three.png'],
+  );
+});
+
+test('workspace aliases share the first tile and pager position without swallowing other links', () => {
+  const a = { kind: 'workspace' as const, path: 'a.png' };
+  const b = { kind: 'workspace' as const, path: 'b.png' };
+  const { document, groups, sources } = collectReplyImages(
+    {
+      blocks: [
+        { type: 'paragraph', content: [link('a.png', 'First'), link('b.png'), link('./a.png')] },
+        { type: 'paragraph', content: [link('readme.md'), link('b.png')] },
+      ],
+    },
+    (url) =>
+      url.endsWith('.png') ? { kind: 'workspace', path: url.replace(/^\.\//, '') } : undefined,
+  );
+  assert.deepEqual(
+    document.blocks.map((block) => block.type),
+    ['custom', 'paragraph', 'custom'],
+  );
+  assert.deepEqual(
+    groups[0].map((tile) => tile.label),
+    ['First', 'b.png'],
+  );
+  assert.deepEqual(sources, [a, b]);
+  assert.equal(replyGallery(sources, { ...a }).gallery?.index, 0);
+  assert.equal(replyGallery(sources, groups[0][1].source).gallery?.index, 1);
+});
+
+test('artifact aliases merge only within their owning session and select the exact page', () => {
+  const resolve = (url: string) => replyAttachment(url, 'home', undefined, () => new Map());
+  const other = 'maka://session/other/attachments/photo';
+  const { groups, sources } = collectReplyImages(
+    {
+      blocks: [
+        {
+          type: 'paragraph',
+          content: [
+            link('attachment:photo'),
+            link(other),
+            link('maka://session/home/attachments/photo'),
+            link('maka://runtime/attachments/photo'),
+          ],
+        },
+      ],
+    },
+    resolve,
+  );
+  assert.deepEqual(
+    groups[0].map((tile) => tile.source),
+    [
+      { kind: 'artifact', id: 'photo' },
+      { kind: 'artifact', id: 'photo', sessionId: 'other' },
+    ],
+  );
+  const preview = replyGallery(sources, resolve(other)!);
+  assert.equal(preview.gallery?.items.length, 2);
+  assert.equal(preview.gallery?.index, 1);
+  assert.deepEqual(preview.gallery.items[1].location.source, preview.location.source);
+  assert.equal(replyGallery(sources, resolve('attachment:photo')!).gallery?.index, 0);
+  assert.equal(
+    replyGallery(sources, resolve('maka://session/third/attachments/photo')!).gallery,
+    undefined,
   );
 });
