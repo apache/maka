@@ -155,7 +155,7 @@ pub(super) fn run() {
         },
     );
     window.setContentView(Some(&app.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     app.register_component(
         COMPONENT,
         Rc::new(|_context: ComponentContext| -> Box<dyn NativeComponent> { Box::new(Spin::new()) }),

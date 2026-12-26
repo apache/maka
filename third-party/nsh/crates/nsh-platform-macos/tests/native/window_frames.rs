@@ -151,7 +151,7 @@ pub(super) fn run() {
 
     // The main window shows and the app's window hides (its content still
     // asks for frames): the link moves back to the main window's root.
-    main.orderFrontRegardless();
+    crate::test_window::show_invisible(&main);
     own.orderOut(None);
     until("the main window on the screen", || {
         shows(&main).then_some(())

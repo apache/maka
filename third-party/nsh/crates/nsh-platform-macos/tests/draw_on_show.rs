@@ -11,6 +11,9 @@
 #[cfg(target_os = "macos")]
 #[path = "support/display.rs"]
 mod display;
+#[path = "support/window.rs"]
+#[cfg(target_os = "macos")]
+mod test_window;
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -426,7 +429,7 @@ mod macos {
 
         let window = window(mtm);
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         until("the text's drawing", || drawn(&label));
 
         app.stop();
@@ -441,7 +444,7 @@ mod macos {
         let app = app_view(mtm);
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(Root::of::<Changing>().into());
         until("the first mount", || {
             find(&root, "label").is_some_and(|l| value(&l).as_deref() == Some("Orders"))
@@ -480,7 +483,7 @@ mod macos {
         let app = app_view(mtm);
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(Root::of::<Hiding>().into());
         until("the first mount", || {
             find(&root, "label").is_some() && find(&root, "beside").is_some()
@@ -536,7 +539,7 @@ mod macos {
         );
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(Root::of::<Scaled>().into());
         until("the scaled mount", || find(&root, "clipped").is_some());
         let inside = find(&root, "inside").unwrap();
@@ -565,7 +568,7 @@ mod macos {
         );
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(Root::of::<Sharpened>().into());
         until("the sharpened mount", || find(&root, "sharp").is_some());
         let text = find(&root, "sharp").unwrap();
@@ -606,7 +609,7 @@ mod macos {
         );
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(Root::of::<NestedSharpened>().into());
         until("the nested mount", || find(&root, "nested").is_some());
         let text = find(&root, "nested").unwrap();
@@ -642,7 +645,7 @@ mod macos {
         let app = app_view(mtm);
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(Root::of::<Animated>().into());
         until("the animated mount", || find(&root, "clipped").is_some());
         spin(0.2);
@@ -852,7 +855,7 @@ mod macos {
             } else {
                 window.setContentView(Some(&root));
             }
-            window.orderFrontRegardless();
+            crate::test_window::show_invisible(&window);
             app.load(Root::of::<MomentumStop>().into());
             until("scroll mount", || find(&root, "scroll").is_some());
             until("row-0 mount", || find(&root, "row-0").is_some());
@@ -998,7 +1001,7 @@ mod macos {
     fn grown(mtm: MainThreadMarker) {
         let window = window(mtm);
         window.setContentSize(NSSize::new(360.0, 460.0));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         let content = window.contentView().expect("a content view");
         let container = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -1046,7 +1049,7 @@ mod macos {
         let app = app_view(mtm);
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         let code = SHARED_SCALE.replace("FLIGHT_MS", &FLIGHT_MS.to_string());
         app.load(nsh_platform_macos::Bundle::source(code).into());
         until("the tile's mount", || find(&root, "tile").is_some());
@@ -1117,7 +1120,7 @@ mod macos {
 
         let window = window(mtm);
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
 
         let bands_drawn = |view: &NSView| {
             let rep = view
@@ -1287,7 +1290,7 @@ mod macos {
         let root = app.view();
         let window = window(mtm);
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_invisible(&window);
         app.load(nsh_platform_macos::Bundle::source(code.to_owned()).into());
 
         until("shader activity row mount", || {

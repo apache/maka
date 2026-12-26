@@ -146,7 +146,7 @@ pub(super) fn run() {
     );
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     let root = app.view();
     until("the scroll view is laid out with its mask", || {
         find(&root, "list")

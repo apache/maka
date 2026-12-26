@@ -125,7 +125,7 @@ pub(super) fn run() {
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Lists>()));
     // In front, but neither key nor active: the user's app keeps the focus.
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     let root = app.view();
     until("the lists' mount", || {
         find(&root, "alone").is_some() && find(&root, "inside").is_some()

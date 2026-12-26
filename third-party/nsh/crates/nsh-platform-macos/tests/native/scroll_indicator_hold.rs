@@ -113,7 +113,7 @@ pub(super) fn run() {
     app.set_fps_monitor(false);
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
 
     let root = app.view();
     until("list mount", Duration::from_secs(5), || {

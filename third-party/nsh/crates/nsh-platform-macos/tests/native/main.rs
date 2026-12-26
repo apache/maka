@@ -208,6 +208,9 @@ mod stale_text_overflow;
 mod sticky_lookup;
 #[cfg(target_os = "macos")]
 mod tap_feedback;
+#[path = "../support/window.rs"]
+#[cfg(target_os = "macos")]
+mod test_window;
 #[cfg(target_os = "macos")]
 mod text_clip;
 #[cfg(target_os = "macos")]

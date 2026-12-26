@@ -104,7 +104,7 @@ pub(super) fn run() {
     );
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Long>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     pump(800);
 
     notch(&window, 1);

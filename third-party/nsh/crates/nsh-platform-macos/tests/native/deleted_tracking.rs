@@ -104,7 +104,7 @@ pub(super) fn run() {
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Rows>()));
     // In front, but neither key nor active: the user's app keeps the focus.
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible_interactive(&window);
     let root = app.view();
     // Let the empty scene settle: what it tracks is the baseline. It must
     // hold for a while (each poll is about 5 ms), not for two polls: the

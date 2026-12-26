@@ -216,7 +216,7 @@ pub(super) fn run() {
     );
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Lists>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     let root = app.view();
 
     let ids = ["with_handler", "controlled_only", "with_inset"];

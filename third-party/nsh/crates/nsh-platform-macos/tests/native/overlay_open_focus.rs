@@ -214,7 +214,7 @@ fn with_page(mtm: MainThreadMarker, page: platform::Root, check: impl Fn(&NSWind
     let content = surface.view();
     window.setContentView(Some(&content));
     surface.load(platform::App::Rust(page));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     pump(200);
     check(&window, &content);
     surface.stop();

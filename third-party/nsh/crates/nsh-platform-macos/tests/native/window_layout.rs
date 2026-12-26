@@ -106,7 +106,7 @@ pub(super) fn run() {
     };
     let surface = platform::AppView::new(mtm, options);
     main.setContentView(Some(&surface.view()));
-    main.orderFrontRegardless();
+    crate::test_window::show_invisible(&main);
     surface.load(platform::App::Rust(platform::Root::of::<Opener>()));
 
     let deadline = Instant::now() + Duration::from_secs(5);

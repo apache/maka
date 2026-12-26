@@ -135,7 +135,7 @@ fn check(name: &str, drags: usize, momentum: bool) -> f64 {
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Shrinking>()));
     // In front, but neither key nor active: the user's app keeps the focus.
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     pump(1000);
     // The view AppKit hands the pointer's events to there: NSH's root,
     // whose `hitTest:` takes every mouse event inside it.

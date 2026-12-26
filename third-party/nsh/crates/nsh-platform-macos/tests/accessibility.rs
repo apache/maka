@@ -39,6 +39,9 @@ mod sink_text;
 #[cfg(target_os = "macos")]
 #[path = "accessibility/table.rs"]
 mod table;
+#[path = "support/window.rs"]
+#[cfg(target_os = "macos")]
+mod test_window;
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -827,7 +830,7 @@ mod macos {
             },
         );
         window.setContentView(Some(&app.view()));
-        window.orderFrontRegardless();
+        crate::test_window::show_background(&window);
         app.load(Root::of::<Screen>().into());
         let root = app.view();
 

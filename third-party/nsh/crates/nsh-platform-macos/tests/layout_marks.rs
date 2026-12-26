@@ -14,6 +14,10 @@ fn main() {
 #[cfg(not(target_os = "macos"))]
 fn main() {}
 
+#[path = "support/window.rs"]
+#[cfg(target_os = "macos")]
+mod test_window;
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::time::{Duration, Instant};
@@ -110,7 +114,7 @@ mod macos {
         );
         let root = app.view();
         window.setContentView(Some(&root));
-        window.orderFrontRegardless();
+        crate::test_window::show_background(&window);
         app.load(Root::of::<Boxes>().into());
         until("the first mount", || find(&root, "box").is_some());
         let boxed = find(&root, "box").expect("the box");

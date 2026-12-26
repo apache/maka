@@ -81,7 +81,7 @@ fn check(root: Root, expected: &[(&str, &str)]) {
         },
     );
     window.setContentView(Some(&app.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     app.load(root.into());
     let texts = expected.iter().filter(|(_, text)| !text.is_empty()).count();
     let mut read = Vec::new();

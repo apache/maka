@@ -247,7 +247,7 @@ pub(super) fn run() {
     );
     window.setContentView(Some(&app.view()));
     app.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible_interactive(&window);
 
     let content = app.view();
     until("scene mount", Duration::from_secs(5), || {

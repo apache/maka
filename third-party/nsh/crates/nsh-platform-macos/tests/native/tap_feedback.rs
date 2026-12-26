@@ -132,7 +132,7 @@ fn check(animated: bool) {
     );
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Pad>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     pump(1000);
     let content = surface.view();
     let id = if animated { "pad" } else { "plain" };

@@ -255,7 +255,7 @@ pub(super) fn run() {
     window.setContentView(Some(&container));
     OPEN.store(0, Ordering::SeqCst);
     surface.load(platform::App::Rust(platform::Root::of::<Scene>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     surface.set_fps_mode(FpsMode::Hidden);
     until("the page mounting", || {
         find(&container, "sidebar").is_some()

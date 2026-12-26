@@ -179,7 +179,7 @@ fn check(app: fn() -> platform::Root, name: &str, horizontal: bool, ids: &[&str]
     );
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(app()));
-    window.orderFrontRegardless();
+    crate::test_window::show_invisible(&window);
     pump(1200);
     let root = surface.view();
 

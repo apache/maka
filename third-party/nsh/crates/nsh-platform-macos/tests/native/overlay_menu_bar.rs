@@ -168,7 +168,7 @@ pub(super) fn run() {
     let surface = platform::AppView::new(mtm, options);
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Header>()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     let shown = until(|| PLACED.load(Ordering::SeqCst) && panel_of(&window).is_some());
     assert!(shown, "the overlay never showed in a panel");
     pump(200);
