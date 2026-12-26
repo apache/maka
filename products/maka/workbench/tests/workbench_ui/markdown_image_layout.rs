@@ -90,7 +90,8 @@ fn assert_approx(actual: (f32, f32), expected: (f32, f32), label: &str) {
 #[test]
 fn inline_and_block_markdown_images_fit_their_containing_width() {
     let mut app = start();
-    const SMALL: &[&str] = &["small-inline", "small-block"];
+    const SMALL: &[&str] = &["small-inline", "small-block", "bubble-small-block"];
+    const MEDIUM: &[&str] = &["bubble-medium-block"];
     const ALL: &[&str] = &[
         "inline-in-list",
         "linked-inline",
@@ -101,8 +102,11 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
         "standalone-block",
         "linked-block",
         "small-block",
+        "bubble-small-block",
+        "bubble-medium-block",
+        "bubble-wide-block",
     ];
-    app.wait_until("all 9 images mounted", Duration::from_secs(3), |screen| {
+    app.wait_until("all 12 images mounted", Duration::from_secs(3), |screen| {
         screen
             .layout_nodes()
             .iter()
@@ -117,6 +121,8 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
         let id = app.screen().id(&format!("role:image[{label}]")).unwrap();
         let size = if SMALL.contains(label) {
             Size::new(DevicePixels(160), DevicePixels(100))
+        } else if MEDIUM.contains(label) {
+            Size::new(DevicePixels(400), DevicePixels(220))
         } else {
             Size::new(DevicePixels(2400), DevicePixels(1600))
         };
@@ -175,6 +181,21 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
         (160.0, 100.0),
         "small-block",
     );
+    assert_approx(
+        image_bounds(&app, "bubble-small-block"),
+        (160.0, 100.0),
+        "bubble-small-block",
+    );
+    assert_approx(
+        image_bounds(&app, "bubble-medium-block"),
+        (400.0, 220.0),
+        "bubble-medium-block",
+    );
+    assert_approx(
+        image_bounds(&app, "bubble-wide-block"),
+        (409.0, 273.0),
+        "bubble-wide-block",
+    );
 
     // Narrowing container width re-clamps inline images alongside block images.
     app.press("role:button[Width 400]").unwrap();
@@ -198,6 +219,21 @@ fn inline_and_block_markdown_images_fit_their_containing_width() {
         image_bounds(&app, "small-inline"),
         (160.0, 100.0),
         "narrow small-inline",
+    );
+    assert_approx(
+        image_bounds(&app, "bubble-small-block"),
+        (160.0, 100.0),
+        "narrow bubble-small-block",
+    );
+    assert_approx(
+        image_bounds(&app, "bubble-medium-block"),
+        (253.0, 139.0),
+        "narrow bubble-medium-block",
+    );
+    assert_approx(
+        image_bounds(&app, "bubble-wide-block"),
+        (253.0, 169.0),
+        "narrow bubble-wide-block",
     );
 
     // Widening past the natural 2400px width restores natural size without stretching.

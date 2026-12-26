@@ -161,6 +161,13 @@ terminal surfaces. Desktop window operations take explicit `WindowRef` values.
   link-only matches as prose hits) and mark `Inline::Code` pills atomically.
   `TextView.headingOffset` reports the laid-out top of a heading by block
   index without switching the document to a virtual list.
+  `TextView.virtualized` allows opting out of parent-viewport list
+  virtualization while keeping `sourceId` text anchors, `contentStyle` spacing
+  and padding, and non-circular flex layout for block images inside
+  shrink-to-fit containers (desktop and terminal); `Core::check_attachments`
+  clears cached `attachment_width` when an attachment's layout dirties so
+  asynchronously sized images inside shrink-to-fit text blocks expand to their
+  loaded width before re-clamping.
   Custom Markdown image renderers expose their own accessible
   controls instead of a labelled wrapper that hides them from screen readers.
   List `viewabilityConfig.viewportInset` excludes floating chrome from the

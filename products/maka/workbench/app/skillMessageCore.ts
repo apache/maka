@@ -29,8 +29,6 @@ export function userMessagePresentation(row: Row) {
   if (prefix && MULTILINE_OR_IMAGE_MARKDOWN_RE.test(row.text)) return { kind: 'markdown' as const };
   const groups = skillTextGroups(row.fragments ?? [{ offset: 0, text: row.text }]);
   if (groups.some(hasComposerToken)) return { kind: 'tokens' as const, groups };
-  // Plain messages can keep their intrinsic bubble width. A block renderer
-  // needs a width up front and owns parsing the possible syntax.
   if (prefix && (LINE_START_MARKDOWN_RE.test(row.text) || INLINE_MARKDOWN_RE.test(row.text)))
     return { kind: 'markdown' as const };
   return { kind: 'plain' as const };

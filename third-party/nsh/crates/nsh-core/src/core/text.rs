@@ -1167,6 +1167,9 @@ impl<M: TextEngine> Core<M> {
                 })
             });
             if dirty {
+                if let Some(layout) = self.nodes[key as usize].layout {
+                    self.text_cx(layout).attachment_width = None;
+                }
                 self.mark(key, dirty::TEXT_BUILD);
             }
         }

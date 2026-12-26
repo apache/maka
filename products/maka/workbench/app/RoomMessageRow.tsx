@@ -41,7 +41,7 @@ import { MarkdownBody } from './MarkdownBody';
 import { hasOpenModalSurface } from './ModalDialog';
 import { RichInput } from './RichInput';
 import { isInvitationOnly } from './RoomInviteCard';
-import { UserMessageBody } from './UserMessageBody';
+import { UserMessageBody, userMessagePreviewText } from './UserMessageBody';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import {
   createMessageExporter,
@@ -194,6 +194,14 @@ export function RoomMessageRow(props: {
   const inlineSegments = computed(() =>
     isHuman() ? roomInlineSegments(props.message().content.text) : null,
   );
+  const ownMarkdownVirtualized = computed(
+    () =>
+      own() &&
+      inlineSegments() === null &&
+      !isInvitationOnly(props.message().content.text) &&
+      expanded() &&
+      userMessagePreviewText(props.message().content.text) !== null,
+  );
   const authorId = () => roomAuthorMember(props.message(), Boolean(props.guest));
   const authorName = () => roomAuthorName(props.message(), props.name, Boolean(props.guest));
   const normalizeReactionKey = (key: string) => key.replace(/^(guest_agent|guest_human):/, '$1_');
@@ -305,6 +313,7 @@ export function RoomMessageRow(props: {
               })}
               sourceId={props.message().id}
               sessionId={props.sessionId}
+              virtualized={own() && !ownMarkdownVirtualized() ? false : undefined}
               openLink={props.onOpenLink}
               userScroll={props.onUserScroll}
             />
@@ -605,8 +614,15 @@ export function RoomMessageRow(props: {
     </>
   );
 
-  const humanCardNeedsFixedWidth = () =>
-    !isDeleted() && (props.isEditing() || inlineSegments() === null);
+  const humanCardWidth = () => {
+    if (isDeleted()) return undefined;
+    if (props.isEditing()) return '78%';
+    if (inlineSegments() === null) {
+      if (isInvitationOnly(props.message().content.text)) return 350;
+      if (ownMarkdownVirtualized()) return '78%';
+    }
+    return undefined;
+  };
 
   return (
     <View
@@ -912,11 +928,7 @@ export function RoomMessageRow(props: {
                     >
                       <View
                         style={{
-                          width: humanCardNeedsFixedWidth()
-                            ? !props.isEditing() && isInvitationOnly(props.message().content.text)
-                              ? 350
-                              : '78%'
-                            : undefined,
+                          width: humanCardWidth(),
                           maxWidth: '78%',
                           paddingLeft: props.isEditing() ? 16 : 15,
                           paddingRight: props.isEditing()

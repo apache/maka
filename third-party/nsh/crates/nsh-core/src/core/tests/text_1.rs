@@ -3155,6 +3155,130 @@ fn an_attachment_sized_by_a_text_sized_by_it_settles() {
     }
 }
 
+#[test]
+fn dirty_attachment_in_shrink_to_fit_text_expands_past_cached_width() {
+    let mut c = Core::new(AttachmentWidthEngine, size_pt(500.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("flexDirection", StyleValue::Str("column")),
+                    ("alignItems", StyleValue::Str("flex-end")),
+                    ("width", StyleValue::Number(500.0)),
+                ],
+            ),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("flexDirection", StyleValue::Str("column")),
+                    ("maxWidth", StyleValue::Str("78%")),
+                ],
+            ),
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            style_op(
+                4,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(
+                5,
+                &[
+                    ("width", StyleValue::Str("100%")),
+                    ("maxWidth", StyleValue::Str("100%")),
+                ],
+            ),
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(
+                6,
+                &[
+                    ("width", StyleValue::Number(0.0)),
+                    ("maxWidth", StyleValue::Str("100%")),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let initial = c.commit().unwrap();
+    assert_eq!(frame_of(&initial, 5).map(|f| f.size.width.0), Some(0.0));
+
+    apply(
+        &mut c,
+        vec![style_op(
+            6,
+            &[
+                ("width", StyleValue::Number(240.0)),
+                ("maxWidth", StyleValue::Str("100%")),
+                ("height", StyleValue::Number(120.0)),
+            ],
+        )],
+    );
+    let loaded = c.commit().unwrap();
+    assert_eq!(frame_of(&loaded, 5).map(|f| f.size.width.0), Some(240.0));
+    assert_eq!(frame_of(&loaded, 3).map(|f| f.size.width.0), Some(240.0));
+
+    apply(
+        &mut c,
+        vec![style_op(
+            6,
+            &[
+                ("width", StyleValue::Number(800.0)),
+                ("maxWidth", StyleValue::Str("100%")),
+                ("height", StyleValue::Number(200.0)),
+            ],
+        )],
+    );
+    let clamped = c.commit().unwrap();
+    assert_eq!(frame_of(&clamped, 5).map(|f| f.size.width.0), Some(390.0));
+    assert_eq!(frame_of(&clamped, 3).map(|f| f.size.width.0), Some(390.0));
+}
+
 /// An attachment is laid out in the width of its text's content box, as
 /// CSS lays out an `inline-block` in its containing block: a percentage
 /// width is of that width, content wider than it wraps, and content

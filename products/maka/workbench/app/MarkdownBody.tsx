@@ -204,6 +204,8 @@ export function MarkdownBody(props: {
   text?(): string;
   /** True while the owning conversation is actively fetching older pages to fill a missing prefix. */
   fillingPrefix?(): boolean;
+  /** Disable parent-viewport virtualization so the body sizes to its content inside shrink-to-fit bubbles. */
+  virtualized?: boolean;
   openLink(target: string, restoreFocus: () => boolean): Promise<void>;
   userScroll(): void;
 }) {
@@ -359,7 +361,12 @@ export function MarkdownBody(props: {
           </If>
         }
       >
-        <View style={{ width: '100%', gap: blockGap }}>
+        <View
+          style={{
+            ...(props.virtualized === false ? { minWidth: 0 } : { width: '100%' }),
+            gap: blockGap,
+          }}
+        >
           <Each
             of={segments()}
             key={(seg) => (seg.kind === 'spec' ? `${ownerIdentity()}\0${seg.key}` : seg.key)}
@@ -446,6 +453,7 @@ export function MarkdownBody(props: {
                         const s = seg();
                         return s.kind === 'markdown' && s.start === 0 ? props.sourceId : undefined;
                       })()}
+                      virtualized={props.virtualized}
                       contentStyle={{ rowGap: blockGap }}
                       options={{
                         streaming: props.interactiveBlocks !== false && isStreaming(),

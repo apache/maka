@@ -81,6 +81,12 @@ pub struct TextViewProps {
     /// Padding and spacing of the native document rows, in points.
     /// Supplying a value replaces the complete content layout.
     pub content_style: Prop<Option<ListContentStyle>>,
+    /// Whether blocks virtualize in parent-viewport mode (`ListViewport::Parent`).
+    /// Defaults to `true` when `source_id` or `content_style` is set, and `false`
+    /// otherwise (a regular flex-column layout that sizes naturally inside
+    /// shrink-to-fit containers). Set `false` to keep intrinsic sizing while
+    /// retaining `source_id` text anchors and `content_style` spacing.
+    pub virtualized: Prop<Option<bool>>,
     /// Its mounted texts share one selection for copying (a long press,
     /// or a drag with a pointer), joined by a surrounding selectable View.
     #[prop(default)]
@@ -444,7 +450,7 @@ pub enum TextViewEvent {
     #[args(event)]
     HeadingsChange(TextViewHeadingsEvent),
     /// The range of document blocks intersecting the viewport changed
-    /// (virtualized `TextView`s with `sourceId` or `contentStyle`).
+    /// (virtualized `TextView`s).
     #[args(event)]
     VisibleBlocksChange(TextViewVisibleBlocksEvent),
     /// An item of the context menu was chosen (after a built-in one did
@@ -535,7 +541,7 @@ impl TextViewApi {
             .with_untracked(|doc| selected(&doc.document, &source, &reported, format))
     }
 
-    /// Scrolls a virtualized `TextView` (`sourceId` or `contentStyle`) so
+    /// Scrolls a virtualized `TextView` so
     /// document block `block_index` is positioned in its viewport. Returns
     /// `true` when the scroll command was issued.
     pub fn scroll_to_block(
@@ -952,6 +958,18 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             .context_menu
             .with(|items| items.iter().any(|item| item.visible_for(None)))
     });
+    let has_content_style = computed(move || props.content_style.with(Option::is_some));
+    // Virtualize in parent-viewport mode only when requested, or by default
+    // when source-addressed reading or explicit list content styling is active;
+    // non-virtualized TextViews keep regular flex-column layout so they size
+    // naturally inside shrink-to-fit containers while retaining `source_id`
+    // text anchors.
+    let virtualized = computed(move || {
+        props
+            .virtualized
+            .get()
+            .unwrap_or_else(|| props.source_id.with(Option::is_some) || has_content_style.get())
+    });
     view()
         .flex_col()
         .text_size(px(BODY_SIZE))
@@ -979,12 +997,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         .collect::<Vec<_>>()
                 })
             });
-            // Virtualize in parent-viewport mode only when source-addressed reading
-            // or explicit list content styling is active; plain TextViews keep
-            // regular flex-column layout so they size naturally inside shrink-to-fit
-            // (e.g. `align-items: flex-start`) containers as upstream does.
-            let virtualized =
-                props.source_id.with(Option::is_some) || props.content_style.with(Option::is_some);
+            let virtualized = virtualized.get();
             let block_offsets = computed(move || {
                 document.with(|d| {
                     let mut out = Vec::with_capacity(d.blocks.len() + 1);
@@ -1037,6 +1050,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     math_loaded,
                     found,
                     row_stream.clone(),
+                    virtualized,
                 );
                 match item.get_untracked() {
                     DocumentRow::Block(_, index, initial) => {
@@ -1293,10 +1307,52 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             .collect::<Vec<_>>()
                     })
                 });
+                let has_content_style = has_content_style.get();
                 view()
                     .when_some(text_menu.clone(), |v, menu| v.on_context_menu(menu))
                     .flex_col()
-                    .gap(move || Length::from(row_gap()))
+                    .gap(move || {
+                        Length::from(
+                            props
+                                .content_style
+                                .get()
+                                .map_or_else(row_gap, |style| style.row_gap),
+                        )
+                    })
+                    .when(has_content_style, |el| {
+                        el.pt(move || {
+                            Length::from(
+                                props
+                                    .content_style
+                                    .get()
+                                    .map_or(px(0.0), |style| style.padding.top),
+                            )
+                        })
+                        .pr(move || {
+                            Length::from(
+                                props
+                                    .content_style
+                                    .get()
+                                    .map_or(px(0.0), |style| style.padding.right),
+                            )
+                        })
+                        .pb(move || {
+                            Length::from(
+                                props
+                                    .content_style
+                                    .get()
+                                    .map_or(px(0.0), |style| style.padding.bottom),
+                            )
+                        })
+                        .pl(move || {
+                            Length::from(
+                                props
+                                    .content_style
+                                    .get()
+                                    .map_or(px(0.0), |style| style.padding.left),
+                            )
+                        })
+                    })
                     .accessibility_state({
                         let busy = stream.busy;
                         move || AccessibilityState {
@@ -1633,6 +1689,7 @@ impl InheritedDone {
 #[derive(Clone)]
 struct Cx {
     selectable: bool,
+    virtualized: bool,
     props: TextViewProps,
     source: DocumentState,
     choices: BlockChoices,
@@ -1688,9 +1745,11 @@ impl Cx {
         math_loaded: Signal<bool>,
         found: Found,
         stream: super::stream::StreamController,
+        virtualized: bool,
     ) -> Self {
         Self {
             selectable: props.selectable.get(),
+            virtualized,
             props: *props,
             source,
             choices,
@@ -1734,6 +1793,7 @@ impl Cx {
             self.math_loaded,
             self.found.clone(),
             self.stream.clone(),
+            self.virtualized,
         );
         next.stream_active = self.stream_active;
         next.stream_block_start = self.stream_block_start;
@@ -4518,27 +4578,16 @@ impl Cx {
     /// Images that stand alone (a paragraph or a cell with no text), one
     /// under another.
     fn image_column(&self, images: &[ImageOnly<'_>], key: &str) -> View {
-        let width = signal(px(0.0));
-        if is_terminal() {
-            return view()
-                .flex_col()
-                .items_start()
-                .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
-                .children(images.iter().enumerate().map(|(i, (image, link, _))| {
-                    let link = link.map(|(url, title)| {
-                        (
-                            SharedString::from(url.to_owned()),
-                            title.map(|t| SharedString::from(t.to_owned())),
-                        )
-                    });
-                    self.image(image, link, ImageFlow::Block(width), &format!("{key}.{i}"))
-                }));
-        }
+        let terminal = is_terminal();
+        let width = self.virtualized.then(|| signal(px(0.0)));
+        let flow = ImageFlow::Block(width);
         view()
             .flex_col()
-            .w_full()
+            .when(!terminal, |v| v.w_full())
             .items_start()
-            .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+            .when_some(width, |v, width| {
+                v.on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+            })
             .children(images.iter().enumerate().map(|(i, (image, link, source))| {
                 let link = link.map(|(url, title)| {
                     (
@@ -4546,11 +4595,15 @@ impl Cx {
                         title.map(|t| SharedString::from(t.to_owned())),
                     )
                 });
-                let image = self.image(image, link, ImageFlow::Block(width), &format!("{key}.{i}"));
+                let image = self.image(image, link, flow, &format!("{key}.{i}"));
+                if terminal {
+                    return image;
+                }
                 match source {
                     Some(segments) => self
                         .source(
                             text("")
+                                .when(!self.virtualized, |t| t.w_full().max_w(relative(1.0)))
                                 .when(self.selectable, |t| t.select_text())
                                 .child(image),
                             segments.to_vec(),
@@ -4618,7 +4671,8 @@ impl Cx {
                 view().__fallback_image_button(&image.alt)
             };
             let wrapper = match flow {
-                ImageFlow::Block(width) => wrapper.w(move || width.get()),
+                ImageFlow::Block(Some(width)) => wrapper.w(move || width.get()),
+                ImageFlow::Block(None) => wrapper.w_full().max_w(relative(1.0)),
                 ImageFlow::Inline(_) => wrapper.max_w(relative(1.0)),
             };
             return wrapper
@@ -4687,7 +4741,10 @@ impl Cx {
                     }
                     match (width, height) {
                         (Some(ImageLength::Points(w)), _) => w.into(),
-                        (Some(ImageLength::Fraction(w)), _) => (available.get() * w.0).into(),
+                        (Some(ImageLength::Fraction(w)), _) => match available {
+                            Some(available) => (available.get() * w.0).into(),
+                            None => relative(w.0).into(),
+                        },
                         (None, Some(ImageLength::Points(h))) => {
                             (h * aspect().unwrap_or(1.0)).into()
                         }
@@ -4711,9 +4768,12 @@ impl Cx {
                     .when_some(link_menu.clone(), |el, menu| el.on_context_menu(menu))
                     .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
-                return view()
-                    .w(box_width)
-                    .max_w(move || available.get())
+                let container = view().w(box_width);
+                let container = match available {
+                    Some(available) => container.max_w(move || available.get()),
+                    None => container.max_w(relative(1.0)),
+                };
+                return container
                     .child(self.part(el, Part::Image))
                     .child(when(failed, move || alt_text(alt.clone())))
                     .into_element();
@@ -4894,8 +4954,9 @@ impl IntoTooltip for LinkImageHint {
 /// Where an image is laid out.
 #[derive(Debug, Clone, Copy)]
 enum ImageFlow {
-    /// On its own: a block.
-    Block(Signal<Points>),
+    /// On its own: a block, with an explicit measured column width in
+    /// virtualized mode, or `None` in non-virtualized flex layout.
+    Block(Option<Signal<Points>>),
     /// In text whose lines are this tall.
     Inline(f32),
 }
