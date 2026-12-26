@@ -20,6 +20,7 @@
 import {
   hasAgentEndpoint,
   type AgentBackendPreference,
+  type AgentSession,
   type ServiceMethods,
   watchHost,
 } from '../../bridge';
@@ -27,7 +28,7 @@ import { tr } from '../../locale';
 import { settingsRpc } from '../../state/settings/rpc';
 import { modelBackend, readDefaultModel } from '../../state/settings/models';
 import { mentionDirectory } from '../../state/sessions';
-import { connectedHosts } from '../../state/hostPool';
+import { connectedHosts, hostById } from '../../state/hostPool';
 import { formatInlineMention, roomSessionId } from '../../../../workbench/app/roomMessage';
 import {
   fileInvocation,
@@ -42,7 +43,7 @@ import {
 
 export type Command = { trigger: string; title: string; run(): void };
 export type Candidate = { title: string; detail?: string } & (
-  | { kind: 'files' }
+  | { kind: 'session'; id: string; text: string }
   | { kind: 'command'; command: Command }
   | { kind: 'template' | 'insert' | 'directory' | 'history'; text: string }
 );
@@ -123,6 +124,38 @@ function cached<T>(load: () => Promise<T>) {
     }));
 }
 
+type MentionSession = Pick<AgentSession, 'id' | 'kind' | 'title'> &
+  Partial<Pick<AgentSession, 'workspace'>>;
+
+function sessionRow(session: MentionSession, name: string, remoteRoot?: string): Candidate {
+  const { id, kind } = session;
+  const title = session.title || id;
+  const folder = session.workspace?.path?.split(/[\\/]/).filter(Boolean).pop();
+  return {
+    kind: 'session',
+    id,
+    title,
+    detail: [name, folder, kind === 'agent' ? tr('Chat') : tr('Room')].filter(Boolean).join(' · '),
+    text: formatInlineMention(
+      roomSessionId(id, remoteRoot),
+      remoteRoot ? name + ' · ' + title : title,
+      kind,
+    ).trimEnd(),
+  };
+}
+
+export function distinguishSessions(rows: Candidate[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.kind === 'session') counts.set(row.title, (counts.get(row.title) ?? 0) + 1);
+  }
+  return rows.map((row) =>
+    row.kind === 'session' && counts.get(row.title)! > 1
+      ? { ...row, detail: row.id.slice(-6) + ' · ' + row.detail }
+      : row,
+  );
+}
+
 export function otherComputerSessions(rootId: string, query: string): Candidate[] {
   const rows: Candidate[] = [];
   const term = query.toLowerCase();
@@ -132,25 +165,14 @@ export function otherComputerSessions(rootId: string, query: string): Candidate[
     const { bot, items } = mentionDirectory(host.rootId, connection.generation);
     const name = host.hostName.trim() || host.rootId.slice(0, 12);
     const limit = rows.length + (query ? 6 : 3);
-    const add = (id: string, title: string, kind: 'agent' | 'room') => {
-      rows.push({
-        kind: 'insert',
-        title,
-        detail: name + ' · ' + (kind === 'agent' ? tr('Chat') : tr('Room')),
-        text: formatInlineMention(
-          roomSessionId(id, host.rootId),
-          name + ' · ' + title,
-          kind,
-        ).trimEnd(),
-      });
-    };
-    if (bot && matchesBotMentionQuery(query, name)) add(bot, 'Baka', 'agent');
+    if (bot && matchesBotMentionQuery(query, name))
+      rows.push(sessionRow({ id: bot, title: 'Baka', kind: 'agent' }, name, host.rootId));
     const matchHost = name.toLowerCase().includes(term);
     for (const { session } of items) {
       if (session.archived || session.incognito || session.id === bot) continue;
       const title = session.title || session.id;
       if (!matchHost && !title.toLowerCase().includes(term)) continue;
-      add(session.id, title, session.kind);
+      rows.push(sessionRow(session, name, host.rootId));
       if (rows.length >= limit) break;
     }
   }
@@ -168,27 +190,15 @@ export function candidateSources(rootId: string, sessionId: string) {
     const sources: Promise<Candidate[]>[] = [];
     if (token.kind === 'file') {
       const { bot, items } = mentionDirectory(rootId, read.generation);
+      const name = hostById(rootId)?.hostName ?? rootId.slice(0, 12);
+      const local = (session: MentionSession) => sessionRow(session, name);
+      const baka =
+        bot && bot !== sessionId ? local({ id: bot, title: 'Baka', kind: 'agent' }) : undefined;
       if (!query) {
-        const rows: Candidate[] = [];
-        if (bot && bot !== sessionId)
-          rows.push({
-            kind: 'insert',
-            title: 'Baka',
-            detail: tr('Chat'),
-            text: formatInlineMention(bot, 'Baka').trimEnd(),
-          });
+        const rows: Candidate[] = baka ? [baka] : [];
         for (const { session } of items) {
           if (session.id !== sessionId && session.id !== bot && !session.archived)
-            rows.push({
-              kind: 'insert',
-              title: session.title || session.id,
-              text: formatInlineMention(
-                session.id,
-                session.title || session.id,
-                session.kind,
-              ).trimEnd(),
-              detail: session.kind === 'agent' ? tr('Chat') : tr('Room'),
-            });
+            rows.push(local(session));
           if (rows.length >= 10) break;
         }
         return [Promise.resolve(rows)];
@@ -204,21 +214,8 @@ export function candidateSources(rootId: string, sessionId: string) {
         const rows: Candidate[] = page.sessions
           .filter((s) => s.id !== sessionId && s.id !== bot)
           .slice(0, 6)
-          .map((s) => ({
-            kind: 'insert',
-            text: formatInlineMention(s.id, s.title || s.id, s.kind).trimEnd(),
-            title: s.title || s.id,
-            detail: kind === 'agent' ? tr('Chat') : tr('Room'),
-          }));
-        if (kind === 'agent' && bot && bot !== sessionId && matchesBotMentionQuery(query)) {
-          const title = 'Baka';
-          rows.unshift({
-            kind: 'insert',
-            title,
-            detail: tr('Chat'),
-            text: formatInlineMention(bot, title).trimEnd(),
-          });
-        }
+          .map(local);
+        if (kind === 'agent' && baka && matchesBotMentionQuery(query)) rows.unshift(baka);
         return rows;
       };
       sources.push(sessions('agent'), sessions('room'));

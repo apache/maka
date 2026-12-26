@@ -55,6 +55,7 @@ import {
 import {
   candidateSources,
   otherComputerSessions,
+  distinguishSessions,
   fileCandidates,
   slashCandidates,
   type Candidate,
@@ -179,12 +180,19 @@ export function createSuggestions(options: {
   });
   const primary = signal<Candidate[]>([]);
   const loaded = signal(false);
-  const rows = computed(() => {
+  const mention = computed(() => {
     const target = read();
-    const local = primary();
-    if (!loaded() || target?.kind !== 'lookup' || target.files || target.token.kind !== 'file')
-      return local;
-    return [...local, ...otherComputerSessions(rootId, target.token.query)];
+    return target?.kind === 'lookup' && !target.files && target.token.kind === 'file'
+      ? target
+      : null;
+  });
+  const rows = computed(() => {
+    const target = mention();
+    if (!loaded() || !target) return primary();
+    return distinguishSessions([
+      ...primary(),
+      ...otherComputerSessions(rootId, target.token.query),
+    ]);
   });
   const highlight = signal<Candidate | null>(null);
   const index = computed(() => {
@@ -257,12 +265,7 @@ export function createSuggestions(options: {
     const { token, generation } = target;
     const current = () => displayed === target && read() === target;
     const commands = options.commands();
-    const local: Candidate[] =
-      token.kind === 'slash'
-        ? slashCandidates(token, commands, [])
-        : token.kind === 'file' && !target.files
-          ? [{ kind: 'files', title: tr('Search files'), detail: '@' }]
-          : [];
+    const local = token.kind === 'slash' ? slashCandidates(token, commands, []) : [];
     primary.set(local);
     const lookup = (sources ??= candidateSources(rootId, sessionId));
     const timer = setTimeout(() => {
@@ -283,7 +286,7 @@ export function createSuggestions(options: {
           error !== undefined
             ? tr('Could not load suggestions.')
             : done
-              ? value.length
+              ? rows().length
                 ? ''
                 : tr('No matches')
               : tr('Loading…'),
@@ -301,7 +304,7 @@ export function createSuggestions(options: {
         const values = results.flatMap((result) =>
           result.status === 'fulfilled' ? result.value : [],
         );
-        if (token.kind === 'file' || error) values.unshift(...local);
+        if (error) values.unshift(...local);
         update(values, true, error?.reason);
       };
       void drain();
@@ -349,9 +352,6 @@ export function createSuggestions(options: {
     }
     const { source, range, token } = target;
     switch (candidate.kind) {
-      case 'files':
-        mode.set({ source, fileStart: token.start });
-        break;
       case 'command':
         replace({ ...token, text: '' });
         candidate.command.run();
@@ -359,6 +359,7 @@ export function createSuggestions(options: {
       case 'template':
         replace(promptTemplateEdit(source, range, token, candidate.text));
         break;
+      case 'session':
       case 'insert':
         replace(referenceEdit(source, range, token, candidate.text));
         break;
@@ -382,7 +383,12 @@ export function createSuggestions(options: {
     rows,
     status,
     choose,
-    visible: () => !!read() && (!!rows().length || !!status()),
+    mention,
+    searchFiles: () => {
+      const target = mention();
+      if (target) mode.set({ source: target.source, fileStart: target.token.start });
+    },
+    visible: () => !!read() && (!!mention() || !!rows().length || !!status()),
     history: () => {
       if (canRecall()) mode.set(mode() === 'history' ? null : 'history');
     },
@@ -412,7 +418,14 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
   const fade = reduceMotion()
     ? undefined
     : createMotion({ enter: 'fadeIn', duration: motion.fast });
-  const rowHeight = () => Math.max(44, Math.ceil(type.subheadline.lineHeight * fontScale()) + 10);
+  const rowHeight = () =>
+    Math.max(
+      44,
+      Math.ceil(
+        (type.subheadline.lineHeight + (s.mention() ? type.caption.lineHeight : 0)) * fontScale(),
+      ) + 8,
+    );
+  const header = () => !!s.mention() && props.maxHeight >= 44 + rowHeight();
   effect(() => scroll?.scrollTo({ y: Math.max(0, s.index()) * rowHeight(), animated: false }));
   const message = () => (s.status() === tr('Loading…') && s.rows().length ? '' : s.status());
   return (
@@ -424,20 +437,50 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
         borderWidth: 0.5,
         borderRadius: 16,
         marginBottom: 4,
-        flexDirection: 'row',
+        flexDirection: header() ? 'column' : 'row',
         overflow: 'hidden',
       }}
     >
+      <If when={header()}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            height: 44,
+            paddingLeft: 12,
+            paddingRight: 44,
+          }}
+        >
+          <Text
+            style={{
+              ...type.subheadline,
+              fontWeight: '600',
+              color: token('foreground'),
+              flex: 1,
+              numberOfLines: 1,
+            }}
+          >
+            @ {tr('Chats')}
+          </Text>
+          <Button
+            onPress={s.searchFiles}
+            accessibilityLabel={tr('Search files')}
+            style={{ height: 44, paddingHorizontal: 8, justifyContent: 'center' }}
+          >
+            <Text style={{ ...type.footnote, color: token('primary') }}>{tr('Search files')}</Text>
+          </Button>
+        </View>
+      </If>
       <Scroll
         ref={(ref) => (scroll = ref)}
         keyboardShouldPersistTaps="always"
         style={{
-          flex: 1,
+          flex: header() ? undefined : 1,
           height:
             rowHeight() *
             Math.min(
               s.rows().length + (message() ? 1 : 0),
-              Math.max(1, Math.floor(props.maxHeight / rowHeight())),
+              Math.max(1, Math.floor((props.maxHeight - (header() ? 44 : 0)) / rowHeight())),
             ),
         }}
       >
@@ -449,10 +492,11 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
               style={{
                 backgroundColor: s.rows()[s.index()] === row() ? token('row-pressed') : undefined,
                 height: rowHeight(),
-                flexDirection: 'row',
-                alignItems: 'center',
-                paddingLeft: 12,
-                gap: 8,
+                flexDirection: s.mention() ? 'column' : 'row',
+                alignItems: s.mention() ? 'stretch' : 'center',
+                justifyContent: s.mention() ? 'center' : 'flex-start',
+                paddingHorizontal: 12,
+                gap: s.mention() ? 0 : 8,
               }}
             >
               <Text
@@ -470,9 +514,9 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
               <If when={row().detail}>
                 <Text
                   style={{
-                    ...type.footnote,
+                    ...(s.mention() ? type.caption : type.footnote),
                     color: token('muted-foreground'),
-                    maxWidth: '43%',
+                    maxWidth: s.mention() ? '100%' : '43%',
                     numberOfLines: 1,
                     textOverflow: 'ellipsis',
                   }}
@@ -491,10 +535,25 @@ export function SuggestionList(props: { state: Suggestions; maxHeight: number })
           </View>
         </If>
       </Scroll>
+      <If when={!!s.mention() && !header()}>
+        <Button
+          onPress={s.searchFiles}
+          accessibilityLabel={tr('Search files')}
+          style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+        >
+          <Icon name="folder" color={token('primary')} size={18} />
+        </Button>
+      </If>
       <Button
         accessibilityLabel={tr('Close')}
         onPress={s.close}
-        style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+        style={{
+          ...(header() && { position: 'absolute', top: 0, right: 0 }),
+          width: 44,
+          height: 44,
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
       >
         <Icon name="close" color={token('muted-foreground')} size={16} />
       </Button>
