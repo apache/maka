@@ -24,11 +24,19 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Target {
+pub struct Target {
     pub session_id: String,
     pub binding_id: String,
     pub target_id: String,
     pub revision: u64,
+}
+
+impl Target {
+    pub fn owns(&self, value: &Value) -> bool {
+        value["sessionId"] == self.session_id
+            && value["bindingId"] == self.binding_id
+            && value["targetId"] == self.target_id
+    }
 }
 
 pub(super) struct Stage {
@@ -74,14 +82,12 @@ impl Stage {
             .collect();
     }
 
-    #[cfg(any(target_os = "ios", test))]
     pub fn grant(&self, target: &Target) -> Option<CancellationToken> {
         self.targets.get(target).map(|grant| grant.token().clone())
     }
 }
 
-#[cfg(any(target_os = "ios", test))]
-pub(super) mod frames {
+pub mod frames {
     use std::time::Duration;
     use tokio_util::sync::CancellationToken;
 
@@ -122,7 +128,7 @@ pub(super) mod frames {
     }
 }
 
-#[cfg(all(test, not(target_os = "ios")))]
+#[cfg(all(test, not(target_os = "ios"), not(target_os = "android")))]
 mod tests {
     use super::{
         Stage, Target,

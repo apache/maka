@@ -26,7 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import localeManifest from '../../locales.manifest.json' with { type: 'json' };
-import canvas from '../../products/maka/ios-shell/app/theme/canvas.json' with { type: 'json' };
+import canvas from '../../products/maka/mobile-core/app/theme/canvas.json' with { type: 'json' };
 import { cargoBuild } from './cargo.mjs';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -483,7 +483,7 @@ export function appIcons(source) {
 
 export async function stageLocalizations(app) {
   const catalogs = new Map();
-  const directory = join(root, 'products/maka/ios-shell/locales');
+  const directory = join(root, 'products/maka/mobile-core/locales');
   for (const { tag } of localeManifest.locales) {
     catalogs.set(tag, JSON.parse(await readFile(join(directory, tag + '.json'), 'utf8')));
   }

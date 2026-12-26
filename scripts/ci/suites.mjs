@@ -122,8 +122,8 @@ const distributionConsumers = [
 // the normal root workspace suite, and the Node tests in tooling-tests.
 export const iosValidation = {
   scriptTest: 'scripts/rust/package-ios.test.mjs',
-  appTests: 'products/maka/ios-shell/tests/*.test.ts',
-  packages: ['maka-remote-client', 'maka-ios-shell'],
+  appTests: 'products/maka/mobile-core/tests/*.test.ts',
+  packages: ['maka-remote-client', 'maka-mobile-core', 'maka-ios-shell'],
   simulator: 'aarch64-apple-ios-sim',
 };
 
@@ -172,7 +172,7 @@ export const suites = {
           'products/maka/workbench/app/streamPacing.ts',
           'products/maka/workbench/app/timelineMarksCore.ts',
         ],
-        packages: ['maka-ios-shell'],
+        packages: ['maka-mobile-core', 'maka-ios-shell'],
       },
       { inputs: skillInputs, packages: skillConsumers },
       { inputs: distributionInputs, packages: distributionConsumers },
@@ -217,8 +217,8 @@ export const suites = {
     packages: ['maka-schema', 'maka-workbench'],
     extraInputs: [
       ...productInputs,
-      'products/maka/ios-shell/app',
-      'products/maka/ios-shell/locales',
+      'products/maka/mobile-core/app',
+      'products/maka/mobile-core/locales',
       'products/maka/terminal-shell/tests/real_host',
       'products/maka/web',
       'products/maka/web-nsh',

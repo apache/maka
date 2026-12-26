@@ -225,7 +225,7 @@ export function SettingSwitchControl(props: {
 }) {
   return (
     <If
-      when={platform.os === 'ios' || platform.os === 'android'}
+      when={platform.os === 'ios'}
       else={
         <BaseSwitch
           accessibilityLabel={props.accessibilityLabel}
