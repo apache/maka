@@ -73,6 +73,7 @@ public final class TouchRoutingRegression extends Instrumentation {
             }
             if (android.os.Build.VERSION.SDK_INT >= 33) glass(dp);
             interceptReset(dp);
+            selectionTap();
             result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent, glass, disallow reset)\n");
         } catch (Throwable error) {
             result.putString("stream", "TouchRoutingRegression: FAIL " + android.util.Log.getStackTraceString(error));
@@ -169,6 +170,28 @@ public final class TouchRoutingRegression extends Instrumentation {
             e = MotionEvent.obtain(next, next + 10, MotionEvent.ACTION_UP, x, y, 0);
             group.dispatchTouchEvent(e);
             e.recycle();
+        });
+    }
+
+    /**
+     * A touch no view takes: the surface leaves it, except while a text is selected. The release then ends the
+     * selection, so the surface hears the rest of the gesture.
+     */
+    private void selectionTap() {
+        onMain(() -> {
+            Mounter mounter = host.owner.mounter();
+            for (boolean selected : new boolean[] {false, true}) {
+                mounter.selectedArea = selected ? new SelectableView(mounter, host.owner, 20) : null;
+                long down = SystemClock.uptimeMillis();
+                MotionEvent e = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, 10, 10, 0);
+                boolean taken = host.owner.dispatchTouchEvent(e);
+                e.setAction(MotionEvent.ACTION_CANCEL);
+                host.owner.dispatchTouchEvent(e);
+                e.recycle();
+                mounter.selectedArea = null;
+                require(taken == selected, "a touch no view takes, " + (selected ? "with" : "without")
+                        + " a selection: the surface " + (taken ? "took" : "left") + " it");
+            }
         });
     }
 

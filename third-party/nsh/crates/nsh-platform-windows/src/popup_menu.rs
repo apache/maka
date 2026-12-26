@@ -1491,7 +1491,7 @@ fn register_class() {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(wnd_proc),
-            hInstance: crate::window::instance().into(),
+            hInstance: crate::window::instance(),
             // SAFETY: loading the standard system arrow cursor.
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             lpszClassName: CLASS_NAME,
@@ -1653,7 +1653,7 @@ fn spawn_level(
             ph,
             Some(session.owner),
             None,
-            Some(crate::window::instance().into()),
+            Some(crate::window::instance()),
             None,
         )
         .ok()?
@@ -2401,7 +2401,7 @@ mod tests {
                 100,
                 None,
                 None,
-                Some(crate::window::instance().into()),
+                Some(crate::window::instance()),
                 None,
             )
             .expect("owner window")

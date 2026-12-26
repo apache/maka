@@ -2717,3 +2717,596 @@ fn a_dialog_returns_to_the_current_item_and_not_a_recycled_cell() {
     apply(&mut c, shared_view(8, 4, &frame, "two", false));
     assert_eq!(pair(&c.commit().unwrap().items), Some((Some(5), Some(8))));
 }
+
+#[test]
+fn scrolling_past_first_row_of_shared_source_html_table_does_not_bounce_back() {
+    use crate::prelude::*;
+    use crate::text_source::{TextSource, TextSourceKind, TextSourceSegment};
+
+    thread_local! {
+        static TOP_HEIGHT: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn HtmlTableReader() -> impl IntoElement {
+        let top_h = signal(200.0f32);
+        TOP_HEIGHT.set(Some(top_h));
+        let shared_source = |label: &str| {
+            Some(std::sync::Arc::new(TextSource::Mapped {
+                id: "msg-1".into(),
+                segments: vec![TextSourceSegment {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    source_start: 100,
+                    source_end: 200,
+                    kind: TextSourceKind::Replacement,
+                }],
+            }))
+        };
+        list(1, move |_| {
+            view()
+                .flex_col()
+                .child(view().h(move || px(top_h.get())))
+                .child(
+                    // Multi-row HTML table: header and body cells share one
+                    // Replacement range `[100, 200)`.
+                    view()
+                        .flex_col()
+                        .child(
+                            view()
+                                .h(px(40.0))
+                                .child(text("Header").text_source(shared_source("Header"))),
+                        )
+                        .child(
+                            view()
+                                .h(px(40.0))
+                                .child(text("Value").text_source(shared_source("Value"))),
+                        ),
+                )
+                .child(view().h(px(1200.0)))
+        })
+        .h(px(400.0))
+        .follow_end(px(24.0))
+    }
+
+    let mut rig = ScrollRig::mount::<HtmlTableReader>();
+    // Scroll down past the header row (200..240) so the body row (240..280) is first visible.
+    let scrolls = rig.scroll_to(220.0);
+    assert!(
+        scrolls.is_empty(),
+        "scrolling down onto a later row of a shared-source HTML table must not bounce upward: {scrolls:?}"
+    );
+    assert_eq!(rig.y, 220.0);
+
+    // Continued downward scrolling must progress smoothly without snapping back.
+    let scrolls2 = rig.scroll_to(250.0);
+    assert!(
+        scrolls2.is_empty(),
+        "unexpected bounce on continued downward scroll: {scrolls2:?}"
+    );
+    assert_eq!(rig.y, 250.0);
+
+    // Growth strictly above the table still anchors cleanly via Pin::Reading.
+    let anchor = rig.update(|| {
+        TOP_HEIGHT.get().unwrap().set(260.0);
+    });
+    assert_eq!(rig.y, 310.0, "expected +60pt anchor shift, got {anchor:?}");
+}
+
+#[test]
+fn mid_table_with_culled_header_and_no_trailing_paragraph_does_not_bounce_back() {
+    use crate::prelude::*;
+    use crate::text_source::{TextSource, TextSourceKind, TextSourceSegment};
+
+    thread_local! {
+        static MID_TOP: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn MidCulledHeaderReader() -> impl IntoElement {
+        let top_h = signal(100.0f32);
+        MID_TOP.set(Some(top_h));
+        let shared_source = |label: &str| {
+            Some(std::sync::Arc::new(TextSource::Mapped {
+                id: "msg-mid".into(),
+                segments: vec![TextSourceSegment {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    source_start: 100,
+                    source_end: 200,
+                    kind: TextSourceKind::Replacement,
+                }],
+            }))
+        };
+        list(1, move |_| {
+            let mut root = view().flex_col().child(view().h(move || px(top_h.get())));
+            // Spend the PACE_AFTER (64) + PACE_VIEWS (32) per-turn budget above the table
+            // so the off-screen Header stays genuinely uncreated (`!created`).
+            for _ in 0..120 {
+                root = root.child(view().h(px(10.0)));
+            }
+            let mut table = view().flex_col().child(
+                view()
+                    .h(px(40.0))
+                    .child(text("Header").text_source(shared_source("Header"))),
+            );
+            // Keep enough uncreated spacer views closer to MidRow than Header so
+            // scrolling to MidRow and subsequent layout updates keep Header `!created`.
+            for _ in 0..110 {
+                table = table.child(view().h(px(10.0)));
+            }
+            root.child(
+                table
+                    .child(
+                        view()
+                            .h(px(40.0))
+                            .child(text("MidRow").text_source(shared_source("MidRow"))),
+                    )
+                    .child(view().h(px(600.0))),
+            )
+        })
+        .h(px(400.0))
+    }
+
+    let mut rig = ScrollRig::mount::<MidCulledHeaderReader>();
+    let find_text_key = |c: &Core<FakeEngine>, needle: &str| -> Key {
+        c.source_texts
+            .iter()
+            .copied()
+            .find(|&k| {
+                c.nodes[k as usize]
+                    .layout
+                    .and_then(|l| c.layout.get_node_context(l))
+                    .is_some_and(|cx| matches!(cx, LeafContext::Text(cx) if cx.text.text == needle))
+            })
+            .expect("sourced text node")
+    };
+    let header_key = find_text_key(&rig.c, "Header");
+    let mid_key = find_text_key(&rig.c, "MidRow");
+    assert!(
+        !rig.c.nodes[header_key as usize].created,
+        "Header must be genuinely held/culled past PACE_AFTER"
+    );
+
+    // Jump straight to MidRow (2440..2480) with NO trailing paragraph in view.
+    let scrolls = rig.scroll_to(2440.0);
+    assert!(
+        scrolls.is_empty(),
+        "scrolling to mid-table with culled header must not bounce upward: {scrolls:?}"
+    );
+    assert_eq!(rig.y, 2440.0);
+    assert!(
+        !rig.c.nodes[header_key as usize].created,
+        "Header must remain culled when jumping to MidRow"
+    );
+    assert!(
+        rig.c.nodes[mid_key as usize].created,
+        "MidRow must be realized once visible in viewport"
+    );
+
+    let list_key = rig.c.key(rig.list).unwrap();
+    // First update after MidRow is created: `lists.rs:924` runs `first_visible_source`
+    // with `flush = true` and must still skip MidRow while Header is culled.
+    let update1 = rig.update(|| {
+        MID_TOP.get().unwrap().set(140.0);
+    });
+    assert!(
+        update1.iter().all(|&(_, dy)| dy >= 0.0),
+        "first update must not bounce upward to culled Header: {update1:?}"
+    );
+    assert!(
+        !rig.c.nodes[header_key as usize].created,
+        "Header must remain culled across the first update"
+    );
+    assert!(
+        rig.c.nodes[list_key as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .reading_point()
+            .is_none(),
+        "flush=true capture must not establish a bogus Pin::Reading past culled Header"
+    );
+
+    // Second update: if a bogus pin had been established in update1, `reading_position`
+    // would uncull Header here and emit a large negative ScrollBy bounce.
+    let update2 = rig.update(|| {
+        MID_TOP.get().unwrap().set(180.0);
+    });
+    assert!(
+        update2.iter().all(|&(_, dy)| dy >= 0.0),
+        "second update must not bounce upward to culled Header: {update2:?}"
+    );
+    assert!(
+        rig.y >= 2440.0,
+        "viewport must not jump upward across repeated updates: y={}",
+        rig.y
+    );
+    assert!(
+        rig.c.nodes[list_key as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .reading_point()
+            .is_none(),
+        "reading_point must stay None while Header remains culled"
+    );
+}
+
+#[test]
+fn top_of_tall_shared_source_table_with_culled_tail_still_anchors() {
+    use crate::prelude::*;
+    use crate::text_source::{TextSource, TextSourceKind, TextSourceSegment};
+
+    thread_local! {
+        static TOP_GUARD: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn TopVisibleCulledTailReader() -> impl IntoElement {
+        let top_h = signal(100.0f32);
+        TOP_GUARD.set(Some(top_h));
+        let shared_source = |label: &str| {
+            Some(std::sync::Arc::new(TextSource::Mapped {
+                id: "msg-top".into(),
+                segments: vec![TextSourceSegment {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    source_start: 100,
+                    source_end: 200,
+                    kind: TextSourceKind::Replacement,
+                }],
+            }))
+        };
+        list(1, move |_| {
+            let mut table = view().flex_col().child(
+                view()
+                    .h(px(40.0))
+                    .child(text("Header").text_source(shared_source("Header"))),
+            );
+            // Push Tail past PACE_AFTER (64) + PACE_VIEWS (32) and far below the viewport
+            // so Tail stays genuinely uncreated while Header is visible at the top.
+            for _ in 0..140 {
+                table = table.child(view().h(px(20.0)));
+            }
+            table = table.child(
+                view()
+                    .h(px(40.0))
+                    .child(text("Tail").text_source(shared_source("Tail"))),
+            );
+            view()
+                .flex_col()
+                .child(view().h(move || px(top_h.get())))
+                .child(table)
+        })
+        .h(px(400.0))
+    }
+
+    let mut rig = ScrollRig::mount::<TopVisibleCulledTailReader>();
+    let find_text_key = |c: &Core<FakeEngine>, needle: &str| -> Key {
+        c.source_texts
+            .iter()
+            .copied()
+            .find(|&k| {
+                c.nodes[k as usize]
+                    .layout
+                    .and_then(|l| c.layout.get_node_context(l))
+                    .is_some_and(|cx| matches!(cx, LeafContext::Text(cx) if cx.text.text == needle))
+            })
+            .expect("sourced text node")
+    };
+    let header_key = find_text_key(&rig.c, "Header");
+    let tail_key = find_text_key(&rig.c, "Tail");
+
+    // Immediately after mount, Header (100..140) is realized while Tail is genuinely culled.
+    assert!(
+        rig.c.nodes[header_key as usize].created,
+        "Header must be visible and created"
+    );
+    assert!(
+        !rig.c.nodes[tail_key as usize].created,
+        "Tail must be genuinely culled past PACE_AFTER"
+    );
+
+    // Pre-commit capture (`flush = false`) must accept Header even while Tail
+    // (sharing the same SourcePoint further down) is still `!created`.
+    rig.y = 80.0;
+    rig.c
+        .set_scroll_offset(rig.list, point(px(0.0), px(80.0)), rig.applied);
+    assert!(
+        !rig.c.nodes[tail_key as usize].created,
+        "Tail must still be culled during pre-commit capture"
+    );
+    let list_key = rig.c.key(rig.list).unwrap();
+    assert_eq!(
+        rig.c.nodes[list_key as usize]
+            .list
+            .as_ref()
+            .unwrap()
+            .reading_point()
+            .map(|p| p.byte),
+        Some(100),
+        "culled later Tail must not invalidate visible Header anchor"
+    );
+    let scrolls = rig.commit();
+    assert!(scrolls.is_empty(), "unexpected scroll: {scrolls:?}");
+
+    // Growing content above Header must still anchor cleanly via Header despite culled Tail.
+    let anchor = rig.update(|| {
+        TOP_GUARD.get().unwrap().set(160.0);
+    });
+    assert_eq!(rig.y, 140.0, "expected +60pt anchor shift, got {anchor:?}");
+}
+
+#[test]
+fn shared_source_provider_rows_align_capture_with_target_row_geometry() {
+    use crate::text_source::{TextSource, TextSourceKind, TextSourceSegment};
+
+    let build_provider_case = |row0_has_text: bool| {
+        let mut c = core();
+        let source_id = "provider-shared-doc";
+        add(
+            &mut c,
+            2,
+            Tag::List,
+            ROOT_ID,
+            &[("height", StyleValue::Number(400.0))],
+        );
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1),
+            }],
+        );
+        c.commit();
+
+        add(&mut c, 100, Tag::Cell, 2, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 100,
+                    prop: Prop::Slot(CellSlot::Item(0)),
+                },
+                Op::SetProp {
+                    id: 100,
+                    prop: Prop::CellIndex(0),
+                },
+            ],
+        );
+        add(
+            &mut c,
+            3,
+            Tag::View,
+            100,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        add(&mut c, 5, Tag::List, 100, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::Count(3),
+                },
+                Op::SetProp {
+                    id: 5,
+                    prop: Prop::ListSourceRows(Some(Arc::new(crate::ListSourceRows {
+                        id: source_id.into(),
+                        source_len: 300,
+                        projection_len: 300,
+                        provisional: false,
+                        rows: vec![vec![100..200], vec![100..200], vec![200..300]].into(),
+                    }))),
+                },
+            ],
+        );
+        c.commit();
+
+        let shared = |label: &str| {
+            Some(Arc::new(TextSource::Mapped {
+                id: source_id.into(),
+                segments: vec![TextSourceSegment {
+                    start: 0,
+                    end: label.encode_utf16().count() as u32,
+                    source_start: 100,
+                    source_end: 200,
+                    kind: TextSourceKind::Replacement,
+                }],
+            }))
+        };
+
+        // Row 0 (y = 40..80): either carries shared-source Header text or is an empty spacer.
+        add(
+            &mut c,
+            101,
+            Tag::Cell,
+            5,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 101,
+                    prop: Prop::Slot(CellSlot::Item(0)),
+                },
+                Op::SetProp {
+                    id: 101,
+                    prop: Prop::CellIndex(0),
+                },
+            ],
+        );
+        if row0_has_text {
+            add(&mut c, 11, Tag::Text, 101, &[]);
+            apply(
+                &mut c,
+                vec![
+                    Op::SetProp {
+                        id: 11,
+                        prop: Prop::TextSource(shared("Header")),
+                    },
+                    Op::CreateText {
+                        id: 12,
+                        text: "Header".into(),
+                    },
+                    Op::Insert {
+                        parent: 11,
+                        child: 12,
+                        before: None,
+                    },
+                ],
+            );
+        }
+
+        // Row 1 (y = 80..120): carries shared-source Body text `[100, 200)`.
+        add(
+            &mut c,
+            102,
+            Tag::Cell,
+            5,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        add(&mut c, 13, Tag::Text, 102, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 102,
+                    prop: Prop::Slot(CellSlot::Item(1)),
+                },
+                Op::SetProp {
+                    id: 102,
+                    prop: Prop::CellIndex(1),
+                },
+                Op::SetProp {
+                    id: 13,
+                    prop: Prop::TextSource(shared("Body")),
+                },
+                Op::CreateText {
+                    id: 14,
+                    text: "Body".into(),
+                },
+                Op::Insert {
+                    parent: 13,
+                    child: 14,
+                    before: None,
+                },
+            ],
+        );
+
+        // Row 2 (y = 120..1200): distinct source range `[200, 300)` so the list is scrollable.
+        add(
+            &mut c,
+            103,
+            Tag::Cell,
+            5,
+            &[("height", StyleValue::Number(1080.0))],
+        );
+        add(&mut c, 15, Tag::Text, 103, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 103,
+                    prop: Prop::Slot(CellSlot::Item(2)),
+                },
+                Op::SetProp {
+                    id: 103,
+                    prop: Prop::CellIndex(2),
+                },
+                Op::SetProp {
+                    id: 15,
+                    prop: Prop::TextSource(Some(Arc::new(TextSource::Literal {
+                        id: source_id.into(),
+                        offset: 200,
+                    }))),
+                },
+                Op::CreateText {
+                    id: 16,
+                    text: "After".into(),
+                },
+                Op::Insert {
+                    parent: 15,
+                    child: 16,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c
+    };
+
+    // Case 1: Row 0 mounted with shared text; scrolling onto Row 1 must not bounce
+    // upward and growth above the provider must anchor cleanly.
+    {
+        let mut c = build_provider_case(true);
+        c.set_scroll_offset(2, point(px(0.0), px(85.0)), u32::MAX);
+        let batch = c.commit();
+        assert!(
+            batch
+                .as_ref()
+                .is_none_or(|b| !b.items.iter().any(
+                    |item| matches!(item, MountItem::ScrollBy { id: 2, dy, .. } if dy.0 < 0.0)
+                )),
+            "shared-source provider rows must not bounce upward on scroll"
+        );
+        let reader_key = c.key(2).unwrap();
+        assert_eq!(
+            c.nodes[reader_key as usize]
+                .list
+                .as_ref()
+                .unwrap()
+                .reading_point()
+                .map(|p| p.byte),
+            Some(100)
+        );
+        c.apply(style_op(3, &[("height", StyleValue::Number(80.0))]))
+            .unwrap();
+        let batch = c.commit().unwrap();
+        assert!(batch.items.iter().any(|item| matches!(
+            item,
+            MountItem::ScrollBy { id: 2, dy, .. } if *dy == px(40.0)
+        )));
+    }
+
+    // Case 2: Row 0 is mounted without valid text geometry for `[100, 200)`.
+    // Capture must skip Row 1's `[100, 200)` and pin cleanly onto Row 2 (`byte == 200`)
+    // instead of pinning and immediately dropping via `SourcePosition::Closed`.
+    {
+        let mut c = build_provider_case(false);
+        c.set_scroll_offset(2, point(px(0.0), px(85.0)), u32::MAX);
+        let batch = c.commit();
+        assert!(
+            batch
+                .as_ref()
+                .is_none_or(|b| !b.items.iter().any(
+                    |item| matches!(item, MountItem::ScrollBy { id: 2, dy, .. } if dy.0 < 0.0)
+                )),
+            "empty target row must not trigger upward bounce"
+        );
+        let reader_key = c.key(2).unwrap();
+        assert_eq!(
+            c.nodes[reader_key as usize]
+                .list
+                .as_ref()
+                .unwrap()
+                .reading_point()
+                .map(|p| p.byte),
+            Some(200),
+            "capture must skip shared-range point when provider target row lacks geometry"
+        );
+        c.apply(style_op(3, &[("height", StyleValue::Number(80.0))]))
+            .unwrap();
+        let batch = c.commit().unwrap();
+        assert!(batch.items.iter().any(|item| matches!(
+            item,
+            MountItem::ScrollBy { id: 2, dy, .. } if *dy == px(40.0)
+        )));
+    }
+}

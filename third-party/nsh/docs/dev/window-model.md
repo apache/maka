@@ -289,7 +289,9 @@ Events:
 - `Application.on("reopen", () => { ... })` runs when the OS asks the app to
   show itself: a macOS Dock or Finder reopen, or a second launch on
   Windows/Linux. The app opens the window it wants. There is no implicit
-  "show the main window" step.
+  "show the main window" step. On macOS, AppKit also brings a minimized
+  window back when no other window is on screen, as in any Mac app, with or
+  without a listener.
 - `Application.on("quitRequest")` keeps its meaning: while a listener exists,
   the Quit item and the platform quit key ask the app instead of quitting.
 - `Application.on("quit")` remains a best-effort cleanup hook with the
@@ -305,6 +307,8 @@ Events:
 - `nsh.json`'s `"window"` block supplies optional launch defaults for the
   first window (size, position, title bar) before JS runs; it does not create
   a window. The app declares the window explicitly.
+  A hot update that opens this window anew keeps its defaults; a window
+  opened after it closed opens as it asks.
 - An app can start with zero visible windows (macOS), one window, or several
   windows created from app-level code.
 - `defaultVisible` is retired: it is ignored with a build warning. The host
@@ -408,10 +412,12 @@ current default (the window the component renders in) stays.
   and examples say so; a per-window module singleton is an app bug, not a
   framework feature.
 - `currentWindow()` inside a window returns that window's `WindowRef`.
-  A Rust component inside a JS `<Window>` (one the app's TSX uses) gets that window too: with no Rust
-  component above it, the core renders it under an owner per window that provides a `WindowRef` for that window's
-  node, whose state and title bar area follow what the platform reports of it (`Core::js_window_owner`), so
-  `current_window().title_bar()` there is the window's, not the hidden host's.
+  A Rust component inside a JS `<Window>` (one the app's TSX uses) gets that window too, also when the
+  `<Window>` is among the children of another Rust component: the core provides it a `WindowRef` for that
+  window's node (`Core::js_window_owner`) and keeps the rest of the context around the `<Window>`. The ref's
+  state, title bar area and close presses follow what the platform reports of it, so `current_window().title_bar()`
+  and `on_close_press` there are the window's, not the hidden host's. Only the context comes from the window: a
+  component JS goes on showing elsewhere after the window went keeps working, and its ref then does nothing.
   `focusedWindow()` and `windows()` work in the app root and in any window.
 - A `<Window>` unmount disposes its owner, its effects and its bindings; the
   app root is not disposed.

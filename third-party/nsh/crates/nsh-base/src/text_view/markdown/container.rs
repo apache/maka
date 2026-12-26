@@ -275,7 +275,7 @@ fn strip_indent(line: &str) -> Option<&str> {
 
 /// The character and length of the code fence `line` opens (```` ``` ````,
 /// `~~~`).
-pub(super) fn fence_opens(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn fence_opens(line: &str) -> Option<(u8, usize)> {
     let rest = strip_indent(line)?;
     let ch = *rest.as_bytes().first()?;
     if ch != b'`' && ch != b'~' {
@@ -293,7 +293,7 @@ pub(super) fn fence_opens(line: &str) -> Option<(u8, usize)> {
 /// (U+00A0) or an ideographic space (U+3000) the line is content, as
 /// `markdown-rs` reads it. A tab before the sequence expands past three
 /// spaces, so the line is content.
-pub(super) fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
+pub(crate) fn fence_closes(line: &str, ch: u8, len: usize) -> bool {
     let bytes = line.as_bytes();
     let indent = bytes.iter().take_while(|&&b| b == b' ').count();
     if indent > 3 || bytes.get(indent) != Some(&ch) {
@@ -312,7 +312,7 @@ pub(super) fn is_blank_line(line: &str) -> bool {
 
 /// `line` without the quote markers and list markers before its content,
 /// so fences inside quotes and list items are seen.
-pub(super) fn strip_containers(mut line: &str) -> &str {
+pub(crate) fn strip_containers(mut line: &str) -> &str {
     loop {
         let trimmed = line.trim_start_matches([' ', '\t']);
         if let Some(rest) = trimmed.strip_prefix('>') {

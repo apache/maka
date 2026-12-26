@@ -259,8 +259,12 @@ fn borders_keep_whole_pixels_and_hairlines_stay_visible() {
     assert_eq!(border(0.8, 2.0, 0.5), px(0.5));
     // 2 points at 1.25 on a 2x display are 5 pixels.
     assert_eq!(border(1.25, 2.0, 2.0), px(2.5));
-    // At 1.0 a border is what the app set.
-    assert_eq!(border(1.0, 2.0, 0.3), px(0.3));
+    // The same minimum applies without UI zoom. Fractional pixels above
+    // the minimum round down even when nearest rounding would add a pixel.
+    assert_eq!(border(1.0, 2.0, 0.3), px(0.5));
+    assert_eq!(border(1.5, 1.0, 1.0), px(1.0));
+    assert_eq!(border(1.75, 1.0, 1.0), px(1.0));
+    assert_eq!(border(1.25, 2.0, 1.0), px(1.0));
 }
 
 #[test]

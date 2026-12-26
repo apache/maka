@@ -71,10 +71,10 @@ crates/
   nsh-updater/          App self-update: manifests and their signatures, verified downloads, replacing the installed app on the desktop (docs/dev/updater.md); `nsh-core`'s `runtime/updater.rs` is its JS face, `nsh/updater`
   nsh-extra/           NSH's official modules, an nshm apps install with `nsh add nsh-extra --features <name>`: one Cargo feature
                        per module (`camera`: `Camera`, photos from the system's camera on iOS and Android; `location`: `Location`, the
-                       device's position on macOS, iOS and the web; `photos`:
+                       device's position on macOS, iOS, Android, Windows and the web; `photos`:
                        `Photos`, the recent photos of the user's library on iOS; `push`: `Push`,
                        remote notifications on iOS and, through a push service's binding, Android; `share`: `Share`,
-                       the system's share sheet on iOS, Android, macOS and the web; `speech`:
+                       the system's share sheet on iOS, Android, macOS, Windows and the web; `speech`:
                        `Speech`, speech recognized as the user talks on macOS, iOS, Android, Windows and the web), its code in
                        `src/<name>/` on the platform crates' extension points, what the packaged app needs under
                        `[package.metadata.nsh.features.<name>]` (merged into packages by `nsh-cli`'s `module_meta.rs`)

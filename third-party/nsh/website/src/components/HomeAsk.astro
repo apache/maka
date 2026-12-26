@@ -1,0 +1,28 @@
+---
+// A chat: one screen on a phone, and with its list of chats beside it on a desktop.
+import { icon } from '../home/icons';
+import HomeSunrise from './HomeSunrise.astro';
+interface Props { wide?: boolean; talk: { title: string; question: string; answer: string[]; more: string; new: string; recent: string; chats: string[] } }
+const { wide = false, talk } = Astro.props;
+---
+
+<div class:list={['f-ask', { 'f-wide': wide }]} aria-hidden="true">
+  {wide && (
+    <aside class="f-glass" data-part="chats">
+      <p class="f-dots"><i></i></p>
+      <p class="f-new"><Fragment set:html={icon('plus', 14)} />{talk.new}</p>
+      <small>{talk.recent}</small>
+      {talk.chats.map((chat, i) => <p class:list={[{ on: i === 0 }]}>{chat}</p>)}
+    </aside>
+  )}
+  <section>
+    {!wide && <header>9:41<i></i></header>}
+    <h4 data-part="title">{talk.title}</h4>
+    <p class="mine" data-part="said">{talk.question}</p>
+    <div data-part="answer">
+      {talk.answer.map((line) => <p>{line}</p>)}
+      <HomeSunrise />
+    </div>
+    <footer class="f-glass" data-part="composer" data-lens="11,16,3.5"><span>{talk.more}</span><b set:html={icon('up', 16)} /></footer>
+  </section>
+</div>

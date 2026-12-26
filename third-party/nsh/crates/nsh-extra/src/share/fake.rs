@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nsh_core::{JsonValue, fake::Fake};
 
-use super::{Reply, ShareOutcome, ShareSheet};
+use super::{ShareBackend, ShareFuture, ShareOutcome, ShareRequest, ShareSheet};
 
 /// The name tests call the fake by.
 pub(crate) const NAME: &str = "nsh-extra/share";
@@ -54,34 +54,32 @@ impl FakeShare {
     fn sheets(&self) -> MutexGuard<'_, Sheets> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
 
-    /// Whether the platform shows a share sheet (the test answered).
-    pub(super) fn available(&self) -> bool {
+impl ShareBackend for FakeShare {
+    fn available(&self) -> bool {
         self.sheets().answer != Answer::None
     }
 
-    /// Records `sheet` and answers it as the test said. A sheet the user
-    /// leaves open never ends, as a platform's sheet stays up until it is
-    /// closed: only the next share answers it.
-    pub(super) async fn show(&self, sheet: ShareSheet, reply: Reply) {
+    fn show(&self, request: ShareRequest) -> ShareFuture {
+        let sheet = ShareSheet::new(request);
         let answer = {
             let mut sheets = self.sheets();
-            if sheets.answer == Answer::None {
-                drop(sheets);
-                return super::none::show(sheet, reply);
-            }
             sheets.shared.push(sheet);
             sheets.answer.clone()
         };
+        // A held share stays open until the next share replaces it.
         match answer {
-            Answer::With(outcome) => {
-                reply.send(Ok(outcome));
-            }
-            Answer::Hold => std::future::pending::<()>().await,
-            Answer::None => {}
+            Answer::With(outcome) => Box::pin(std::future::ready(Ok(outcome))),
+            Answer::Hold => Box::pin(std::future::pending()),
+            Answer::None => Box::pin(std::future::ready(Err(super::ShareError::unavailable(
+                "this platform has no share sheet",
+            )))),
         }
     }
+}
 
+impl FakeShare {
     fn shared(&self) -> JsonValue {
         let text = |value: &Option<String>| JsonValue::from(value.clone());
         JsonValue::Array(
@@ -123,7 +121,7 @@ impl Fake for FakeShare {
     fn install(&self) {
         // A new app: what an earlier one shared and was answered is gone.
         *self.sheets() = Sheets::default();
-        super::set_backend(Some(self.clone()));
+        super::set_backend(Some(Arc::new(self.clone())));
     }
 
     fn call(&self, method: &str, args: &[JsonValue]) -> Result<JsonValue, String> {

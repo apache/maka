@@ -464,6 +464,8 @@ pub const HOST_PROPS: &[&str] = &[
     "onFocusIn",
     "onFocusOut",
     "onAccessibilityAction",
+    "onTextInput",
+    "onCompositionChange",
     "ios",
     "android",
     "macos",
@@ -578,6 +580,49 @@ pub(crate) fn export_name(type_name: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
+/// The context a component sees where it is placed ([`Above::seen`]).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Seen(super::reactive::ContextMark, Option<crate::NodeId>);
+
+/// What a component finds above it where it is placed.
+#[derive(Clone, Copy)]
+pub(crate) struct Above {
+    /// The owner it is placed under, whose context it sees.
+    pub(crate) owner: super::Owner,
+    /// What a view JS made there cannot outlive: the view providing what it
+    /// may read. Detached when nothing does.
+    pub(crate) keeper: super::Owner,
+    /// `keeper` keeps all that is seen there: nothing between the two
+    /// provides more (a region of a view may, and goes before the view),
+    /// but for a window's ref, which may be read once the window went.
+    pub(crate) keeps_all: bool,
+    /// The window JS opened between it and the component above, if any.
+    pub(crate) window: Option<crate::NodeId>,
+    /// `owner`, but around [`Self::window`]: what that component made. An
+    /// owner in the window is made again now and then, and provides the
+    /// same.
+    pub(crate) place: super::Owner,
+}
+
+impl Above {
+    /// Placed under `owner`, in what `keeper` made.
+    pub(crate) fn new(owner: super::Owner, keeper: super::Owner) -> Self {
+        Self {
+            owner,
+            keeper,
+            keeps_all: keeper.is_live() && owner.context_mark() == keeper.context_mark(),
+            window: None,
+            place: owner,
+        }
+    }
+
+    /// Names the context seen there, as [`super::Owner::context_mark`]
+    /// does.
+    pub(crate) fn seen(&self) -> Seen {
+        Seen(self.place.context_mark(), self.window)
+    }
+}
+
 /// An instance: a component's props and view, their types erased.
 pub(crate) trait AnyInstance {
     fn set_prop(&mut self, name: &str, value: Option<AnyValue>) -> Result<bool, PropError>;
@@ -599,11 +644,21 @@ pub(crate) trait AnyInstance {
     /// Where a failure of its code goes first: its owner, or where it is
     /// made before it has one.
     fn failure_owner(&self) -> super::Owner;
-    /// Made by JS (where no owner is): its view will be made under
-    /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context, and goes with `keeper`, that
-    /// component's view.
-    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
+    /// Made by JS (where no owner is): its view will be made under the
+    /// owner of the nearest component above it in the tree, so it sees that
+    /// one's context, and goes with what keeps that context ([`Above`]).
+    fn adopt(&mut self, above: Above);
+    /// What content placed under `owner`, in this component's view (made
+    /// and live), finds above it.
+    fn above_content(&self, owner: super::Owner) -> Above;
+    /// JS moved it out of what it was placed in, which went, and its view
+    /// stayed: the view goes on under `above`, or ends (to be made again,
+    /// [`Self::renew`]) when it would see another context there.
+    fn moved(&mut self, above: Above);
+    /// Made by JS, and its view went with the one it was placed in: its
+    /// next view is made where it is placed now ([`Self::adopt`]), with
+    /// the props it has.
+    fn renew(&mut self);
     /// It is the component of `host`, made where `parent` owns: it goes
     /// with `parent` and reads its context (or that of where it is placed,
     /// [`Self::adopt`]), then what `caller`, where its Rust element was

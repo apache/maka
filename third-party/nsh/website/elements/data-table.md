@@ -87,6 +87,7 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `fixed` | Where it stays while the other columns scroll under it: `true` or `"left"` at the left, leading the others; `"right"` at the right, after them (right after the scrolling columns while they fit, at the table's right edge once they overflow it). Fixed columns keep their order. |
 | `resizable`, `movable` | Whether a drag of its edge resizes it and a drag of its title moves it. Default the table's `resizableColumns` and `movableColumns`. |
 | `selectable` | Whether presses and keys can select the column or its cells. A column of buttons or checkboxes sets `false`. Default `true`. |
+| `renderCell` | Draws the column's cells with the app's own content, in place of the table's `renderCell`: `(cell: DataTableCell) => JSX.Element`. A column with neither shows its text natively. |
 | `hidden` | Leaves the column out: no title, cells or width, and no part in selection. Its width and place stay, so showing it again restores them (`columnWidths()` still reports its width); group spans count the columns shown. Default `false`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
@@ -144,7 +145,8 @@ const page = signal({ start: 0, rows: load(0) });
 
 For a list that grows at its end, set `hasMore`: `onLoadMore` fires once for each number of rows when the rows in view
 come within `loadMoreThreshold` (default `20`) of the last. While `loading` is true it waits, and the `loadingView`
-slot shows over the rows. The `empty` slot shows when there are no rows.
+slot shows over the rows, which still scroll, and take presses where it draws nothing. The `empty` slot shows when
+there are no rows.
 
 Past a few million points of content the scroll bars span a scaled range, so a million rows still scroll to every row.
 
@@ -198,11 +200,11 @@ own data.
 
 Rows count from 0 in the data, and a column is its index among `columns`, whatever order the user moved them to.
 `onSelectionChange` reports what the user selected (`null` for nothing). The `selection` prop sets the selection from
-the app; leave it unset and the table keeps it. `onDoublePress` reports a row, a cell or a title pressed twice in a
-row, and `onContextMenu` a secondary or long press with the point to open the app's [`Menu`](./menu.md) at. Both name
-the cell under the pointer (its `row` and `column`), a row's number (`row` only) or a title (`column` only). Until the
-next press, the cell a menu was asked for has the `cellActive` part, or its row the `rowActive` part where cells do
-not select.
+the app, and going from a selection to `null` clears it; leave it unset and the table keeps it. `onDoublePress`
+reports a row, a cell or a title pressed twice in a row, and `onContextMenu` a secondary or long press with the point
+to open the app's [`Menu`](./menu.md) at. Both name the cell under the pointer (its `row` and `column`), a row's
+number (`row` only) or a title (`column` only). Until the next press, the cell a menu was asked for has the
+`cellActive` part, or its row the `rowActive` part where cells do not select.
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
 column headers and cells, the selected ones said to be selected.
@@ -247,6 +249,76 @@ table. Escape gives the keyboard and the focus back. Its columns' resize handles
 
 `loopSelection` (default `true`) makes the arrow keys go around the ends.
 
+### Checkboxes and the keyboard
+
+For an app-owned set of checked rows, keep it separate from `selection`, the
+table's keyboard cursor. Give selection checkboxes in `renderCell` and
+`renderHeaderCell` `focusable={false}` (Rust: `.focusable(false)`). This inherited
+host prop removes their separate Tab stops while keeping pointer presses and
+accessibility. The table's own Tab navigation stays unchanged.
+
+Use the inherited `onFocusIn` and `onFocusOut` to scope an app binding to this
+table. They follow focus within the whole component, including its hit layer.
+This example checks a row with Space and keeps Enter for `onRowActivate`:
+
+```tsx
+import { Text, effect, keymap, signal } from "nsh";
+import { Checkbox, DataTable, type DataTableSelection } from "nsh/base";
+
+function CheckedRows() {
+  const checked = signal([false, false]);
+  const cursor = signal<DataTableSelection | null>(null);
+  const within = signal(false);
+  effect(() => {
+    const selected = cursor();
+    if (within() && selected?.row !== undefined && selected.column === undefined) {
+      const row = selected.row;
+      keymap.bind("space", () => {
+        checked.set(checked().map((value, index) => index === row ? !value : value));
+      }, { when: "notEditing", forFocus: true, overFocused: true });
+    }
+  });
+  return (
+    <DataTable
+      style={{ height: 160 }}
+      rowHeader={false}
+      columns={[
+        { key: "check", width: 80, selectable: false },
+        { key: "name", title: "Name", width: 120 },
+      ]}
+      data={[{ name: "Pear" }, { name: "Apple" }]}
+      onSelectionChange={({ selection }) => cursor.set(selection)}
+      onFocusIn={() => within.set(true)}
+      onFocusOut={() => within.set(false)}
+      renderCell={(cell) => cell.key === "check" ? (
+        <Checkbox
+          focusable={false}
+          accessibilityLabel={`Check row ${cell.row + 1}`}
+          checked={checked()[cell.row]}
+          onChange={({ checked: value }) => checked.set(checked().map((old, index) => index === cell.row ? value : old))}
+        ><Text>Check</Text></Checkbox>
+      ) : <Text>{cell.text}</Text>}
+    />
+  );
+}
+```
+
+Bindings made inside `effect` go away when its condition changes. `overFocused`
+takes precedence over the table's existing Space binding. Bind only for a row
+cursor, so a selected column keeps Space-to-sort. With no selected row, Space
+checks nothing. `when: "notEditing"` leaves text input alone.
+
+This example's only cell controls are selection checkboxes. Focus-in/out describes
+the subtree, not exclusively the table's cursor. If you add other focusable cell
+controls, track their focus too and suspend the row binding while they have it.
+Keep checked state by domain ID across sorting, and account for `dataStart` when
+only a page is loaded. A header's select-all action remains the app's.
+
+In Rust, watch an enclosing view's `ElementRef::on_focus_in` / `on_focus_out`.
+Use `on_key_with("space", KeyOptions { when: When::NotEditing, for_focus: true,
+over_focused: OverFocused::Always, ..Default::default() }, handler)` inside an
+`effect` with the same focus and row-cursor conditions.
+
 ## Sorting
 
 A `sortable` column has a sort button at the end of its title, a small ghost button dimmed while the column is unsorted. Pressing it reports the next sort (`{ key, direction }`) in the cycle of unsorted,
@@ -271,16 +343,22 @@ title shows it. Because the app owns the order, sorting works the same over a mi
 
 A drag of a column's trailing edge resizes it within its `minWidth` and `maxWidth`, and `onColumnResize({ key, width })`
 reports every step. Pressing the edge twice in a row fits the column to its widest text and title. A drag of a title moves the column, and a line shows where it will drop; `onColumnMove` reports
-`{ key, from, to, order }`, `order` being the `key`s of all the columns in the order shown. Fixed columns stay among
+`{ key, from, to, order }`, with `order` containing every column's `key` in its current order, hidden columns included. Fixed columns stay among
 the ones fixed at their side. `resizableColumns` and `movableColumns` turn both off for the table, and a column's `resizable` and
 `movable` win over them.
+
+Changing the order of the keys in `columns` moves the columns within each fixed zone. Widths, titles, sort buttons and resize handles follow their keys.
+With the same key sequence, edits such as renaming or hiding a column keep the user's moves. To reset or restore
+an order after a drag, keep `columns` in sync by reordering its definitions to match `event.order` in `onColumnMove`;
+passing the same key sequence again does not reset the table.
 
 ## Filling the width
 
 Columns whose content the app does not know in advance (a query's results, a file's fields) take their width from it
-and from the table. A column with `autoFit` fits its widest text and title, as `fitColumn` does, once the table first
-holds rows with text in it; until then it has its `width`. It fits once per `key`: later data leaves the width as it is, so live
-rows do not move the columns, and a column of a new key fits when its rows come.
+and from the table. Like `fitColumn`, `autoFit` measures the rows in view and up to 500 rows on either side.
+If those rows have no text for the column, it keeps its `width`. When you scroll text into view or new data adds
+text to that range, the column fits its title and the widest text in the full range. It fits once per `key`:
+further scrolling and live updates leave that width alone. A column with a new key fits when its rows come.
 
 While the columns are narrower than the table, the width they leave free goes to the columns with a `grow`, in
 proportion to it, as CSS's `flex-grow`: on top of their width (or the width they fitted), each up to its `maxWidth`.
@@ -323,8 +401,11 @@ scroll, however long, changes texts and places only.
 
 ## Drawing cells and titles
 
+Native text cells show a run of line breaks as a space, including Unicode line and paragraph separators.
+`autoFit` and `fitColumn` measure that single line. `copy`, `dump` and `renderCell` keep the original text.
+
 `renderCell` draws the cells of the app's own where a column is not just text (a badge, a button). It is called for the
-cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (what the table would show) and `selected`.
+cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (the original cell text) and `selected`.
 The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
 column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`
@@ -332,21 +413,23 @@ the `group-hover:` classes of the row under the pointer. `renderHeaderCell` draw
 `column`, `key`, `title`, `sort` (the direction, or none) and `selected`.
 
 ```tsx
-<DataTable
-  columns={columns}
-  data={rows()}
-  renderCell={(cell) =>
-    cell.key === "status" ? (
-      <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
-        <Text class="text-xs">{cell.text}</Text>
-      </View>
-    ) : (
-      <Text class="px-2 text-sm">{cell.text}</Text>
-    )
-  }
-  class="flex-1"
-/>
+const status: DataTableColumn = {
+  key: "status",
+  title: "Status",
+  renderCell: (cell) => (
+    <View class={cell.text === "open" ? "rounded bg-green-500/20 px-2" : "rounded bg-muted px-2"}>
+      <Text class="text-xs">{cell.text}</Text>
+    </View>
+  ),
+};
+
+<DataTable columns={[...columns, status]} data={rows()} class="flex-1" />
 ```
+
+A column's own `renderCell` draws only that column; the other columns keep their native text, alignment, font and
+sign classes, and never call JavaScript. The table's `renderCell` draws the cells of every column without one of its
+own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`. Fitting, copying and
+`dump()` use the cell text, not what a renderer draws.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
 reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or
@@ -362,6 +445,8 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 
 | Method | Description |
 |---|---|
+| `scrollOffset()` | Returns a `Promise<Point>`. Use `await table.scrollOffset()` to read `{ x, y }` in points. |
+| `scrollToOffset({ x, y }, animated?)` | Scrolls to the given offset, clamped to the scroll range. Animation defaults to off. |
 | `scrollToRow(row, animated?)` | Scrolls a row into view. |
 | `scrollToColumn(key, animated?)` | Scrolls a column into view. |
 | `selection()` | What is selected, `null` for nothing. |
@@ -486,7 +571,8 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `onContextMenu` | `.on_context_menu(\|event: &DataTableContextMenu\| ..)` | A context menu was asked for: `{ row?, column?, x, y }`, the point in the root view. |
 | `onSortChange` | `.on_sort_change(\|sort: &Option<DataTableSort>\| ..)` | A sort button was pressed: `{ sort }`, the next sort `{ key, direction }` or `null`. |
 | `onColumnResize` | `.on_column_resize(\|key: &SharedString, width: &Points\| ..)` | A column was resized (`{ key, width }`), at every step of a drag and once more when a fit sets it. |
-| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. |
+| `onColumnMove` | `.on_column_move(\|event: &DataTableColumnMove\| ..)` | A column was moved: `{ key, from, to, order }`. `order` contains all column keys, hidden columns included. |
+| `onScroll` | `.on_scroll(\|e: &DataTableEvent\| ..)` | Reports `{ offset, contentSize, size }` after layout and when any of these changes, even within a row. Content and viewport sizes are in points and exclude headers, row numbers and fixed columns. |
 | `onVisibleRowsChange` | `.on_visible_rows_change(\|range: &DataTableRange\| ..)` | The rows in view changed: `{ range }`, a `{ start, end }`. Fetch rows from here. |
 | `onVisibleColumnsChange` | `.on_visible_columns_change(\|range: &DataTableRange\| ..)` | The scrolling columns in view changed: `{ range }`. |
 | `onLoadMore` | `.on_load_more(\|\| ..)` | The rows in view came within `loadMoreThreshold` of the last while `hasMore` and not `loading`. |

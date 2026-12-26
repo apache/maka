@@ -350,6 +350,7 @@ impl Owner {
             self.start_goals();
             self.start_schedules();
             self.start_bot_wake();
+            self.start_bot_choice_expiry();
             self.start_channels();
             self.start_completion_notifications();
             self.start_automatic_memory();
@@ -1318,9 +1319,10 @@ impl Owner {
             let current = view
                 .take()
                 .expect("driver view is read before each attempt");
-            let (result, cleanup) = self
-                .run_with_capabilities(current, claim.clone(), cancellation.clone())
-                .await;
+            let (result, cleanup) = box_future(|| {
+                self.run_with_capabilities(current, claim.clone(), cancellation.clone())
+            })
+            .await;
             drop(activity.take());
             let transient = matches!(cleanup, super::driver_cleanup::ScopeCleanup::Confirmed)
                 && result.as_ref().is_err_and(transient_driver_error);

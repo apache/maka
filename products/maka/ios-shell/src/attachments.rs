@@ -318,6 +318,42 @@ impl IosAttachments {
         }))
     }
 
+    pub fn copy_png(&self, sys: System, blob: PickedBlob) -> Result<Later<()>, JsError> {
+        if !sys.access.allows_clipboard() {
+            return Err(JsError::access_denied(
+                "Clipboard access is not granted",
+                "clipboard",
+                "",
+            ));
+        }
+        if sys.clipboard_images == Some(false) {
+            return Err(JsError::Error("Clipboard images are unavailable".into())
+                .with_code(nsh_core::element::codes::UNAVAILABLE));
+        }
+        if !blob.as_ref().starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(JsError::Type("Expected a PNG image".into()));
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Err(JsError::Error("Copying a PNG requires iOS".into()))
+        }
+
+        #[cfg(target_os = "ios")]
+        Ok(Later::new(async move {
+            use objc2_foundation::{NSData, NSString};
+            use objc2_ui_kit::UIPasteboard;
+
+            nsh_core::element::run_on_main_thread(move || {
+                UIPasteboard::generalPasteboard().setData_forPasteboardType(
+                    &NSData::with_bytes(blob.as_ref()),
+                    &NSString::from_str("public.png"),
+                );
+            })
+            .await
+            .map_err(|err| JsError::Error(err.to_string()))
+        }))
+    }
+
     pub fn share(&self, blob: PickedBlob, name: String) -> Later<()> {
         Later::new(media::share(blob.0, name))
     }
@@ -640,5 +676,101 @@ async fn recover(
             outcome["result"]["value"].clone()
         }
         _ => status("unconfirmed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{
+        access::{Access, Capabilities},
+        element::{ErrorClass, codes},
+    };
+
+    const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+    fn test_attachments() -> IosAttachments {
+        IosAttachments {
+            host: None,
+            scan: None,
+            attempts: Default::default(),
+            slot: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    fn system_with_clipboard(allowed: bool, images: Option<bool>) -> System {
+        let mut declared = Capabilities::all();
+        declared.clipboard = allowed;
+        let mut sys = System::default();
+        sys.access = Arc::new(Access {
+            declared,
+            granted: None,
+        });
+        sys.clipboard_images = images;
+        sys
+    }
+
+    #[test]
+    fn copy_png_denies_when_clipboard_access_is_denied() {
+        let attachments = test_attachments();
+        let sys = system_with_clipboard(false, Some(true));
+        let err = match attachments.copy_png(sys, PickedBlob(ImageData::new(PNG_HEADER))) {
+            Ok(_) => panic!("expected access denied"),
+            Err(err) => err,
+        };
+        match err {
+            JsError::Fields(fields) => {
+                assert_eq!(fields.class, ErrorClass::Error);
+                assert_eq!(fields.field("code"), Some(&json!(codes::ACCESS_DENIED)));
+                assert_eq!(fields.field("permission"), Some(&json!("clipboard")));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_png_rejects_when_clipboard_images_unavailable() {
+        let attachments = test_attachments();
+        let sys = system_with_clipboard(true, Some(false));
+        let err = match attachments.copy_png(sys, PickedBlob(ImageData::new(PNG_HEADER))) {
+            Ok(_) => panic!("expected unavailable error"),
+            Err(err) => err,
+        };
+        match err {
+            JsError::Fields(fields) => {
+                assert_eq!(fields.class, ErrorClass::Error);
+                assert_eq!(fields.field("code"), Some(&json!(codes::UNAVAILABLE)));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_png_rejects_non_png_magic_header() {
+        let attachments = test_attachments();
+        for invalid in [
+            b"\xff\xd8\xff\xe0jpeg".as_slice(),
+            b"\x89PNG\r\n".as_slice(),
+        ] {
+            let sys = system_with_clipboard(true, Some(true));
+            let err = match attachments.copy_png(sys, PickedBlob(ImageData::new(invalid))) {
+                Ok(_) => panic!("expected type error for non-PNG header"),
+                Err(err) => err,
+            };
+            assert!(matches!(err, JsError::Type(_)), "unexpected error: {err:?}");
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            let sys = system_with_clipboard(true, Some(true));
+            let err = match attachments.copy_png(sys, PickedBlob(ImageData::new(PNG_HEADER))) {
+                Ok(_) => panic!("expected non-iOS error"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, JsError::Error(_)),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 }

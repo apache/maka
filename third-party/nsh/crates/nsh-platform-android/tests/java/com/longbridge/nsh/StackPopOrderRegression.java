@@ -158,15 +158,30 @@ public final class StackPopOrderRegression extends Instrumentation {
         require(u > l, what + ": the page drawn on top is the wrong one (child " + u + " slides over " + l + ")");
     }
 
-    /** Once the transition ends the pages that left are gone and `top`, drawn last, is shown in place. */
+    /**
+     * Once the transition ends the pages that left are gone and `top`, drawn last, is shown in place. Its last frames
+     * can place the page in place before it ends, which clears the depth cues: it is waited for itself.
+     */
     private void settled(int top) throws Exception {
         await(() -> {
             int n = host.stack.getChildCount();
             return n == host.stack.screens.size() - host.stack.popped.size() && n > 0
                     && host.stack.getChildAt(n - 1) == host.screens[top]
                     && host.screens[top].getVisibility() == android.view.View.VISIBLE
-                    && host.screens[top].getTranslationX() == 0;
+                    && host.screens[top].getTranslationX() == 0
+                    && stackTransition() == null;
         });
+    }
+
+    /** The stack's push or pop still running, if any. */
+    private android.animation.Animator stackTransition() {
+        try {
+            java.lang.reflect.Field field = StackBox.class.getDeclaredField("transition");
+            field.setAccessible(true);
+            return (android.animation.Animator) field.get(host.stack);
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
     }
 
     private void await(BooleanSupplier condition) throws Exception {

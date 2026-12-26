@@ -1481,13 +1481,18 @@ unsafe extern "C" fn window_run(
             // The attributes follow the props (the core sends what changed).
             let effect = native(cx, attributes_effect, 0, 0, &mut [props, number(id as f64)]);
             free(cx, reactive::render_effect(cx, effect));
-            let children = get(cx, props, c"children");
-            if is_exception(children) {
-                return Err(children);
-            }
+            // Read tracked by the insert: a lone child's expression
+            // (`{items().map(..)}`) has no effect of its own.
+            let made = new_object(cx);
+            let children = native(cx, window_children, 0, 0, &mut [props, made]);
             let r = dom::insert_value_at(cx, node, children, None);
             free(cx, children);
-            r
+            let ready = flag(cx, made, c"ready");
+            free(cx, made);
+            r?;
+            // They threw, and the insert handed the error on: no window
+            // opens without its content.
+            if ready { Ok(()) } else { Err(qjs::JS_NULL) }
         });
         free(cx, handle);
         match result {
@@ -1499,6 +1504,25 @@ unsafe extern "C" fn window_run(
             }
         }
     })
+}
+
+/// A window's children (data: props, an object told `ready` once they were
+/// read).
+unsafe extern "C" fn window_children(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: two data values (props, the object).
+    let (props, made) = unsafe { (*data, *data.add(1)) };
+    let children = get(cx, props, c"children");
+    if !is_exception(children) {
+        set(cx, made, c"ready", qjs::JS_TRUE);
+    }
+    children
 }
 
 /// Calls `props[name]` (data: props, name) with the event, if it is set.
@@ -1853,7 +1877,7 @@ mod tests {
 
     fn opened_window_id(host: &Host, wanted: &str) -> u32 {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .find_map(|op| match op {
                 Op::Command {
@@ -1870,7 +1894,7 @@ mod tests {
 
     fn keymap_size(host: &Host) -> usize {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .rev()
             .find_map(|op| match op {
@@ -2007,10 +2031,47 @@ mod tests {
         assert_eq!(keymap_size(&host), 0);
     }
 
+    /// So does one opened later: the write that opens it throws, and no
+    /// empty window stays.
+    #[test]
+    fn an_element_window_opened_later_whose_content_throws_does_not_open() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { effect, mount, signal } from "nsh";
+            import { Window } from "nsh/desktop";
+            const open = signal(false);
+            const source = signal(0);
+            let fail = true, runs = 0;
+            mount(() => Window({
+                id: "later",
+                get open() { return open(); },
+                get children() {
+                    effect(() => { source(); runs++; });
+                    if (fail) throw Error("content failed");
+                    return "content";
+                },
+            }));
+            let thrown;
+            try { open.set(true); } catch (error) { thrown = error.message; }
+            if (thrown !== "content failed") throw Error(`the write threw ${thrown}`);
+            if (Window.get("later") !== null) throw Error("an empty window stays open");
+            const before = runs;
+            source.set(1);
+            if (runs !== before) throw Error("failed content still reacts");
+            fail = false;
+            open.set(false);
+            open.set(true);
+            if (Window.get("later") === null) throw Error("the window does not open again");
+            "#,
+        )
+        .unwrap();
+    }
+
     /// The animations the modals of `host`'s ops were given.
     fn modal_animations(host: &Host) -> Vec<(u32, nsh_core::ScreenAnimation)> {
         let mut ops = Vec::new();
-        host.take_ops(&mut ops);
+        ops.extend(host.take_ops().ops);
         ops.into_iter()
             .filter_map(|op| match op {
                 Op::SetProp {

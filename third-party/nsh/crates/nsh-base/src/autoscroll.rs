@@ -1,16 +1,13 @@
-//! Scrolling on its own while a drag selects past the viewport's edge: what
-//! the `Editor` and the `RichEditor` share of it.
+//! Edge scrolling for tab drags and editor selections.
 
-use nsh_core::{
-    geometry::{Point, Points, px},
-    prelude::Spawned,
-};
+use nsh_core::geometry::{Points, px};
+#[cfg(any(feature = "editor", feature = "rich-editor"))]
+use nsh_core::{geometry::Point, prelude::Spawned};
 
 /// How often a drag past the viewport's edge scrolls (about a frame).
 pub(crate) const AUTOSCROLL_PERIOD_MS: u64 = 16;
-/// How far inside the viewport's top and bottom edges a drag starts
-/// scrolling, so that it scrolls in a window filling the screen, where the
-/// pointer cannot leave the editor.
+/// Start scrolling inside the viewport so a drag can scroll even at
+/// the edge of the screen.
 pub(crate) const AUTOSCROLL_INNER_ZONE: Points = Points(16.0);
 /// Points scrolled per period at the edge.
 const MIN_SPEED: f32 = 12.0;
@@ -41,7 +38,9 @@ pub(crate) fn edge_speed(position: Points, length: Points, inner: Points) -> Poi
     }
 }
 
-/// A drag scrolling on its own past the viewport's edge.
+/// A selection drag in an editor.
+#[cfg(any(feature = "editor", feature = "rich-editor"))]
+#[derive(Default)]
 pub(crate) struct AutoScroll {
     /// The pointer's last position in the root view.
     pub(crate) page: Point<Points>,
@@ -51,16 +50,7 @@ pub(crate) struct AutoScroll {
     pub(crate) task: Option<Spawned<()>>,
 }
 
-impl Default for AutoScroll {
-    fn default() -> Self {
-        AutoScroll {
-            page: Point::new(px(0.0), px(0.0)),
-            speed: Point::new(px(0.0), px(0.0)),
-            task: None,
-        }
-    }
-}
-
+#[cfg(any(feature = "editor", feature = "rich-editor"))]
 impl AutoScroll {
     /// Stops scrolling.
     pub(crate) fn stop(&mut self) {

@@ -15,6 +15,7 @@ const ALL = Array.from({ length: 60 }, (_, i) => ({
 }));
 
 function App() {
+  const huge = signal(false);
   const cells = signal(false);
   const ranges = signal(false);
   const rows = signal(true);
@@ -78,6 +79,16 @@ function App() {
             range: { start: { row: 3, column: 3 }, end: { row: 2, column: 1 } },
           }),
         )}
+        {button("partial", () => table.scrollToOffset({ x: 17, y: 9 }))}
+        {button("nudge", () => table.scrollToOffset({ x: 18, y: 10 }, true))}
+        {button("huge", () => huge.set(true))}
+        {button("deep", () => table.scrollToOffset({ x: 0, y: 50_000_008 }))}
+        {button("restore", async () => table.scrollToOffset(await table.scrollOffset()))}
+        {button("edge", () => table.scrollToOffset({ x: -1, y: 3000 }, false))}
+        {button("offset", async () => {
+          const { x, y } = await table.scrollOffset();
+          put("offset", `${x},${y}`);
+        })}
         {button("to-note", () => table.scrollToColumn("note"))}
         {button("to-row-50", () => table.scrollToRow(50))}
         {button("set-width", () => table.setColumnWidth("name", 200))}
@@ -109,6 +120,7 @@ function App() {
           testID="t"
           accessibilityLabel="People"
           columns={columns}
+          rowCount={huge() ? 2_000_000 : undefined}
           data={data()}
           rowClasses={data().map((r) => (r.id % 5 === 0 ? "line-through" : ""))}
           groups={[[{ label: "Who", span: 2 }, { label: "Where", span: 1 }, { label: "Numbers", span: 2 }]]}
@@ -150,6 +162,7 @@ function App() {
           }}
           onColumnResize={({ key, width }) => put("resize", `${key} ${Math.round(width)}`)}
           onColumnMove={(e) => put("move", `${e.key} ${e.from}>${e.to} ${e.order.join(",")}`)}
+          onScroll={({ offset }) => put("scroll", `${offset.x},${offset.y}`)}
           onVisibleRowsChange={({ range: r }) => put("rows", `${r.start}-${r.end}`)}
           onLoadMore={() => put("more", `${Number(log().more ?? 0) + 1}`)}
           style={{ flex: 1 }}

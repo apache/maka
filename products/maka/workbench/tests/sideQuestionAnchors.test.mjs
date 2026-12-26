@@ -20,6 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  hasSettledSideAnswer,
   isRunningQuote,
   positionOfQuote,
   positionOfTurn,
@@ -123,4 +124,55 @@ test('active Bot turn quote is detected as running and resolves only after turn 
   assert.equal(isRunningQuote(runningBotQuote, 'bot-a', rows, null), false);
   assert.deepEqual(positionOfQuote(runningBotQuote, 'bot-a', rows, null), live(3));
   assert.deepEqual(positionOfQuote(runningMessageQuote, 'bot-a', rows, null), live(4));
+});
+
+test('hasSettledSideAnswer requires an own assistant text reply and ignores thinking, tool, work, and citation rows', () => {
+  const snapshotRows = [
+    { role: 'user', field: 'body', position: { kind: 'snapshot' } },
+    { role: 'assistant', field: 'body', position: { kind: 'snapshot' } },
+  ];
+  assert.equal(hasSettledSideAnswer(snapshotRows), false);
+
+  const userTurn = [...snapshotRows, { role: 'user', field: 'body', position: { kind: 'live' } }];
+  assert.equal(hasSettledSideAnswer(userTurn), false);
+
+  for (const nonAnswer of [
+    { role: 'assistant', field: 'thinking', position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', tool: { toolUseId: 't1' }, position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', work: { kind: 'folded' }, position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', sourceCitation: true, position: { kind: 'live' } },
+  ]) {
+    assert.equal(hasSettledSideAnswer([...userTurn, nonAnswer]), false);
+  }
+
+  const answered = [
+    ...userTurn,
+    { role: 'assistant', field: 'body', tool: { toolUseId: 't1' }, position: { kind: 'live' } },
+    { role: 'assistant', field: 'body', position: { kind: 'live' } },
+  ];
+  assert.equal(hasSettledSideAnswer(answered), true);
+
+  assert.equal(
+    hasSettledSideAnswer([
+      ...answered,
+      { role: 'user', field: 'body', position: { kind: 'live' } },
+    ]),
+    false,
+  );
+  assert.equal(
+    hasSettledSideAnswer([
+      ...answered,
+      { role: 'user', field: 'body', position: { kind: 'live' } },
+      { role: 'assistant', field: 'body', tool: { toolUseId: 't2' }, position: { kind: 'live' } },
+    ]),
+    false,
+  );
+  assert.equal(
+    hasSettledSideAnswer([
+      ...answered,
+      { role: 'user', field: 'body', position: { kind: 'live' } },
+      { role: 'assistant', field: 'body', position: { kind: 'live' } },
+    ]),
+    true,
+  );
 });

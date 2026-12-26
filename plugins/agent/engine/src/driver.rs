@@ -23,6 +23,22 @@ use crate::{
     reconcile::{self, Action, Live, PreparedStepPrompt, WorkKey},
 };
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+
+#[inline(never)]
+fn box_future<'a, T, F>(make: impl FnOnce() -> F) -> BoxFuture<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
+#[inline(never)]
+fn box_result<'a, F>(make: impl FnOnce() -> F) -> BoxFuture<'a, Result<(), RunError>>
+where
+    F: std::future::Future<Output = Result<(), RunError>> + Send + 'a,
+{
+    Box::pin(make())
+}
 use maka_agent_facts::{
     context::{CheckpointMode, SummaryOrigin},
     durable::*,
@@ -817,16 +833,18 @@ impl Engine {
                 cancellation.cancel();
             }
             if let Some(completion) = pending_completions.pop_front() {
-                Box::pin(self.complete_next(
-                    &claim,
-                    &ports,
-                    &mut live,
-                    &mut work,
-                    &mut pending_completions,
-                    completion,
-                    &cancellation,
-                    &retirement,
-                ))
+                box_future(|| {
+                    self.complete_next(
+                        &claim,
+                        &ports,
+                        &mut live,
+                        &mut work,
+                        &mut pending_completions,
+                        completion,
+                        &cancellation,
+                        &retirement,
+                    )
+                })
                 .await?;
                 continue;
             }
@@ -1799,16 +1817,18 @@ impl Engine {
                 None
             };
             if let Some(completion) = completion {
-                Box::pin(self.complete_next(
-                    &claim,
-                    &ports,
-                    &mut live,
-                    &mut work,
-                    &mut pending_completions,
-                    completion,
-                    &cancellation,
-                    &retirement,
-                ))
+                box_future(|| {
+                    self.complete_next(
+                        &claim,
+                        &ports,
+                        &mut live,
+                        &mut work,
+                        &mut pending_completions,
+                        completion,
+                        &cancellation,
+                        &retirement,
+                    )
+                })
                 .await?;
             }
         }
@@ -1885,8 +1905,8 @@ impl Engine {
             return Ok(());
         }
         if !ports.direct_tool_batching() {
-            return self
-                .complete(
+            return box_future(|| {
+                self.complete(
                     claim,
                     ports,
                     live,
@@ -1895,11 +1915,12 @@ impl Engine {
                     cancellation,
                     retirement,
                 )
-                .await;
+            })
+            .await;
         }
         let Some((attempt, control)) = batchable_decided_scope(&completion) else {
-            return self
-                .complete(
+            return box_future(|| {
+                self.complete(
                     claim,
                     ports,
                     live,
@@ -1908,7 +1929,8 @@ impl Engine {
                     cancellation,
                     retirement,
                 )
-                .await;
+            })
+            .await;
         };
         let mut batch = Vec::new();
         let mut seen = HashSet::new();
@@ -1965,17 +1987,19 @@ impl Engine {
             }
         }
 
-        self.complete_decided_batch(
-            claim,
-            ports,
-            live,
-            work,
-            attempt,
-            control,
-            batch,
-            cancellation,
-            retirement,
-        )
+        box_future(|| {
+            self.complete_decided_batch(
+                claim,
+                ports,
+                live,
+                work,
+                attempt,
+                control,
+                batch,
+                cancellation,
+                retirement,
+            )
+        })
         .await
     }
 
@@ -2167,27 +2191,33 @@ impl Engine {
             | Completion::PublicationValidated { .. }
             | Completion::PublicationLooked { .. }
             | Completion::PublicationRecorded { .. }) => {
-                self.complete_publication(
-                    claim, &view, ports, live, work, completion, now, retiring,
-                )
+                box_future(|| {
+                    self.complete_publication(
+                        claim, &view, ports, live, work, completion, now, retiring,
+                    )
+                })
                 .await?;
             }
             Completion::Cell { cell, result } => {
-                self.complete_cell(claim, &view, live, cell, result, now, retiring)
-                    .await?;
+                box_future(|| {
+                    self.complete_cell(claim, &view, live, cell, result, now, retiring)
+                })
+                .await?;
             }
             completion @ (Completion::ExternalPrepared { .. }
             | Completion::ExternalConnected { .. }
             | Completion::External { .. }) => {
-                self.complete_external(claim, ports, live, work, completion, retiring)
-                    .await?;
+                box_future(|| {
+                    self.complete_external(claim, ports, live, work, completion, retiring)
+                })
+                .await?;
             }
             Completion::Prepared {
                 control,
                 try_attempt,
                 compaction,
                 result,
-            } => {
+            } => box_result(|| async move {
                 live.work.remove(&WorkKey::Prepare);
                 if retiring
                     || control != view.control_version
@@ -2279,7 +2309,9 @@ impl Engine {
                     }
                     Err(error) => return Err(error.into()),
                 }
-            }
+                Ok(())
+            })
+            .await?,
             Completion::ProactiveSummaryPrepared { control, result } => {
                 live.work.remove(&WorkKey::PrepareProactiveSummary);
                 if retiring
@@ -2319,7 +2351,7 @@ impl Engine {
                 control,
                 result,
                 prevalidated,
-            } => {
+            } => box_result(|| async move {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 if retiring {
                     return Ok(());
@@ -2494,12 +2526,14 @@ impl Engine {
                     now,
                 )
                 .await?;
-            }
+                Ok(())
+            })
+            .await?,
             Completion::Looked {
                 key,
                 control,
                 result,
-            } => {
+            } => box_result(|| async move {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 if view.model_steered(key.attempt) && !view.tools[&tool_key(&key)].admitted {
                     return Ok(());
@@ -2568,12 +2602,14 @@ impl Engine {
                         }
                     }
                 }
-            }
+                Ok(())
+            })
+            .await?,
             Completion::Validated {
                 key,
                 control,
                 result,
-            } => {
+            } => box_result(|| async move {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 if retiring {
                     return Ok(());
@@ -2730,8 +2766,10 @@ impl Engine {
                         self.block(claim, &view, reason, now).await?
                     }
                 }
-            }
-            Completion::Dispatched { key, result } => {
+                Ok(())
+            })
+            .await?,
+            Completion::Dispatched { key, result } => box_result(|| async move {
                 live.work.remove(&WorkKey::Dispatch(key.clone()));
                 match result {
                     Ok(DispatchOutcome::Original(reply)) => {
@@ -2824,8 +2862,10 @@ impl Engine {
                         }
                     }
                 }
-            }
-            Completion::Observed { key, result } => {
+                Ok(())
+            })
+            .await?,
+            Completion::Observed { key, result } => box_result(|| async move {
                 live.work.remove(&WorkKey::Tool(key.clone()));
                 let result = match result {
                     Err(RunError::Tool(
@@ -2925,7 +2965,9 @@ impl Engine {
                         }
                     }
                 }
-            }
+                Ok(())
+            })
+            .await?,
             Completion::Assessed {
                 attempt,
                 basis,
@@ -3010,7 +3052,8 @@ impl Engine {
                 index,
                 connection,
                 observation,
-            } => match observation {
+            } => box_result(|| async move {
+                match observation {
                 Some(Ok(ModelObservation::Recorded { fact })) => {
                     let original = self.store.fact(run, fact).await?.ok_or_else(|| {
                         RunError::Internal(
@@ -3096,7 +3139,10 @@ impl Engine {
                         .await?;
                     }
                 }
-            },
+                }
+                Ok(())
+            })
+            .await?,
         }
         Ok(())
     }

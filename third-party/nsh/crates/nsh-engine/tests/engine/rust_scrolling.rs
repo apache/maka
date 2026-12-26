@@ -132,6 +132,7 @@ fn start() -> (Engine, Receiver<MountBatch>, Seen) {
         ChannelSink(tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut seen = Seen::default();
     seen.drain(&rx);
     (engine, rx, seen)

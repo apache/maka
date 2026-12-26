@@ -119,9 +119,56 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   packages, verifies it with the extension roots, checks `host`, `api` against the shipped (or running OTA) app's,
   `min_runtime`, capabilities; the chosen ones go to the engine as code entries `ext/<id>.js` (the chunk table, with a
   wider name rule) and their assets under `asset:/ext/<id>/…` (`AssetBase::Directories`).
+  Android reads its resources from the APK, so its launcher does the steps itself (`package.rs`, `extensions`): the
+  shipped `.nshpkg` files are copied to the cache directory once per install of the APK, and `NshView` looks
+  `ext/<id>/…` up in the extensions' directories before the app's assets.
+  Extensions installed at run time reach it through `MountSink::installed_extension_assets`, before the commit of the
+  turn that installed them; their directories come first, and the images of
+  extensions decoded so far are forgotten, as an upgraded one's have the same URIs.
 - `Extensions.activate(api)` imports each and calls its `activate` in a fixed order (by id), each in its own try: one
-  that throws is reported and failed, the others run. The app decides when (after its registries exist), or never.
-- Unloading is not possible in QuickJS: disabling an extension takes effect at the next start.
+  that throws is reported and failed, the others run. The app decides when (after its registries exist), or never. If
+  `activate(api)` returns a cleanup function (`() => void | Promise<void>`), `nsh/extensions` keeps it for runtime
+  upgrades and uninstallation.
+- **Runtime hot-install and restart-free activation (`Extensions.install`, `Extensions.uninstall`)**:
+  - `Extensions.install(source)` accepts either raw signed `.nshpkg` bytes (`Uint8Array` / `ArrayBuffer`, capped at 64
+    MiB) or an extension `id` already staged by `nsh/updater`'s `downloadExtension`
+    (`updates/extensions/<id>/next.nshpkg`), activates it immediately using the `api` passed to `Extensions.activate`,
+    and resolves with an `ExtensionActivation` (`{ id, ok, error? }`).
+  - Both `install` and `uninstall` bind exclusively to the immutable host-provided `updater_config` validated against
+    `bundle.app_id` at engine startup (never falling back to replaceable package assets).
+  - Off the engine thread, the engine runs the exact launch verification checks (Ed25519 signature and certificate chain
+    against shipped `extensions.roots`, revocation list, trust-store rollback floor, single-segment extension id,
+    symlink confinement and case-insensitive directory alias checks, host app id, API version compatibility,
+    `HostProfile`, capability ceiling, and bounded extracted asset count/bytes) before touching disk or the VM. Any
+    failure rejects without modifying running extensions or disk state.
+  - The verified package's assets are extracted into a fresh staged directory (`assets/<identity>`), the verified raw
+    package bytes are atomically written to an independent digest-scoped trial file `trying-<identity>.nshpkg` (leaving
+    any prior trial or `current.nshpkg` intact), and `DynamicAssets` overlays the new asset root ahead of launch-time
+    directories while clearing cached images so `asset:/ext/<id>/…` reads refresh immediately.
+  - Before disposing an active extension during an upgrade, `nsh/extensions` pre-imports the candidate module and checks
+    that `default` is a function. If candidate activation throws after the previous disposer ran, the candidate trial and
+    its extracted assets roll back and the previous working generation is automatically restored (re-activated with its
+    original `api`, assets, and working trial intact).
+  - Because QuickJS cannot unload an already-evaluated ES module record under the same specifier, first loads use
+    `ext/<id>.js` (running precompiled bytecode when `bytecode_version` matches) while subsequent runtime upgrades or
+    reinstalls of `id` in the same VM use a generation-qualified specifier `ext/<id>#<gen>.js` compiled from the verified
+    package's JS source. `nsh_core::js::extension_of_chunk` maps both forms back to `id`, preserving stack attribution,
+    source maps, and per-extension trial isolation.
+  - Each runtime-activated extension starts its own `TRIAL_PERIOD` (10s) timer on `Driver`: surviving the trial (or a
+    clean shutdown) cryptographically re-verifies `trying-<identity>.nshpkg` against its exact `(id, build, sha256)`
+    trial receipt before accepting the build in `updates/trust/`, atomically promoting it to `current.nshpkg`, cleaning
+    previous asset hashes, and transitioning `state` to `"running"`. A thrown `activate`, an uncaught/fatal error from
+    its module, a failed receipt re-check, or a crash during the trial deletes `trying-<identity>.nshpkg` and its failed
+    extracted assets, leaving any previous `current.nshpkg` intact and never marking the failed trial `"running"`.
+  - `Extensions.uninstall(id)` validates `id`, runs its disposer (catching disposer errors so a faulty extension cannot
+    block removal), cancels active trials, removes `updates/extensions/<id>/` with symlink/case-alias confinement while
+    preserving `updates/trust/` rollback floors, removes it from `Extensions.list()`, `installedExtensions()`, and
+    `DynamicAssets` once disk removal succeeds, and resolves `void`.
+  - Concurrent `activate`, `install`, and `uninstall` calls are serialized through a FIFO queue so on-disk state and
+    disposers never race; re-entrant `install`/`uninstall` calls from inside an extension's `activate` or `dispose`
+    callback reject immediately rather than deadlocking the queue.
+  - QuickJS still retains evaluated module records until the VM restarts; disposers release all app-side hooks, UI
+    registrations, and listeners.
 
 ### Trial and rollback, per extension
 
@@ -192,7 +239,8 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
 ## Limits
 
 - No isolation from the app: an extension is as trusted as the app's code.
-- No unloading without a restart.
+- QuickJS does not reclaim previously evaluated ES module records until the VM restarts; runtime upgrades and
+  uninstallation rely on the extension's returned cleanup function to detach UI, listeners, and host registrations.
 - The app's API compatibility is the app's discipline: NSH checks the declared versions, not the API's shape.
 
 ## Compatibility

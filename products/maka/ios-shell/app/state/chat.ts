@@ -36,7 +36,11 @@ import {
   reconnectInteractions,
 } from '../approvalDeck';
 import { fileQuote, prepareQuote } from '../draftQuotes';
-import { queueOrder, type QueueMove } from '../../../workbench/app/queueOrder';
+import {
+  queueOrder,
+  visibleQueuedEntries,
+  type QueueMove,
+} from '../../../workbench/app/queueOrder';
 import { trimHostWhitespace } from '../hostText';
 import { announce, batch, cleanup, computed, effect, lifecycle, signal, untracked } from 'nsh';
 import {
@@ -916,12 +920,7 @@ export function createConversationController(
       : undefined;
   };
   const order = computed(() => queueOrder(queue()));
-  const queuedMessages = computed(
-    () =>
-      queue()?.entries.filter(
-        (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
-      ) ?? [],
-  );
+  const queuedMessages = computed(() => visibleQueuedEntries(queue()));
   const key = conversationKey(rootId, sessionId);
   const observedSteering = signal<ReadonlyMap<string, SteeringObservation>>(new Map());
   const deliveryChecks = new Map<string, DeliveryCheck>();

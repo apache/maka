@@ -31,8 +31,6 @@
 //!   sheet and the backdrop are the app's to style (`drawerClass`,
 //!   `sheetClass`, `backdropClass`); NSH draws no scrim or card.
 
-use std::rc::Rc;
-
 use nsh_core::{
     geometry::{Bounds, Points},
     prelude::*,
@@ -82,12 +80,7 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
             .filter(|p| a.visible(p))
             .collect::<Vec<_>>()
     });
-    let refs = GroupRefs {
-        group: None,
-        bar: element_ref(),
-        content: None,
-        tabs: Rc::default(),
-    };
+    let refs = GroupRefs::new(None);
     a.register(refs.clone());
     let tab_refs = refs.tabs.clone();
     let strip = signal(None::<Points>);
@@ -114,6 +107,7 @@ pub(crate) fn compact_view(a: AreaCx) -> AnyElement {
                         .inline_style(a.props.tab_bar_style)
                         .child(super::tab_group::prefix(a, current))
                         .child(super::tab_group::tab_strip(
+                            &refs,
                             strip,
                             each(
                                 move || tabs.get(),
@@ -270,7 +264,9 @@ fn drawer(a: AreaCx, placement: DockPlacement) -> AnyElement {
                 .on_cancel(move || match a.drag.with_untracked(|d| d.is_some()) {
                     true => a.cancel_drag(),
                     false => close(),
-                });
+                })
+                // On its way out, Escape and back go to what is under it.
+                .closing(move || !info.with(|i| i.as_ref().is_some_and(|i| i.open)));
             let header = dynamic(move || {
                 let info = info.get()?;
                 a.props

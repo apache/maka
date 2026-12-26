@@ -11,27 +11,42 @@ import { url } from '../lib/site';
   <main class="not-found" id="main">
     <p class="not-found__code">404</p>
     <h1>This page does not exist.</h1>
-    <p class="not-found__zh" lang="zh-CN">页面不存在。</p>
     <div class="not-found__actions">
       <Button size="lg" href={url('')}>Go home</Button>
       <Button size="lg" variant="secondary" href={url('docs')}>Read the guide</Button>
     </div>
   </main>
   <SiteFooter lang="en" />
+  <!-- GitHub Pages serves this one page for every missing path: a Chinese path
+       gets the Chinese nav, page and footer, swapped in before the components'
+       scripts run. The template's own copies of those scripts are dropped: the
+       English page's copies bind the Chinese nav, and a second binding would
+       toggle the menu twice per click. -->
+  <template id="not-found-zh">
+    <Nav lang="zh-CN" currentPath="/zh-CN/404" langHref={url('')} />
+    <main class="not-found" id="main" lang="zh-CN">
+      <p class="not-found__code">404</p>
+      <h1>页面不存在</h1>
+      <div class="not-found__actions">
+        <Button size="lg" href={url('zh-CN')}>返回首页</Button>
+        <Button size="lg" variant="secondary" href={url('zh-CN/docs')}>阅读指南</Button>
+      </div>
+    </main>
+    <SiteFooter lang="zh-CN" />
+  </template>
+  <script is:inline>
+    if (/^\/(?:[^/]+\/)*zh-CN(?:\/|$)/.test(location.pathname)) {
+      var zh = document.getElementById('not-found-zh');
+      var parts = [document.querySelector('.site-nav'), document.getElementById('main'), document.querySelector('.site-footer')];
+      zh.content.querySelectorAll('script').forEach(function (s) { s.remove(); });
+      parts[0].before(zh.content);
+      for (var i = 0; i < parts.length; i++) parts[i].remove();
+      document.documentElement.lang = 'zh-CN';
+      document.title = '页面不存在 · Native Shell';
+    }
+  </script>
 </BaseLayout>
 
-<script is:inline>
-  // A Chinese URL that is missing gets Chinese links.
-  if (/^\/(?:[^/]+\/)*zh-CN(?:\/|$)/.test(location.pathname)) {
-    var links = document.querySelectorAll('.not-found__actions a');
-    links[0].textContent = '返回首页';
-    links[0].lang = 'zh-CN';
-    links[0].href = links[0].getAttribute('href').replace(/\/?$/, '/zh-CN').replace('//', '/');
-    links[1].textContent = '阅读指南';
-    links[1].lang = 'zh-CN';
-    links[1].href = links[1].getAttribute('href').replace(/docs$/, 'zh-CN/docs');
-  }
-</script>
 
 <style>
   .not-found {
@@ -44,8 +59,7 @@ import { url } from '../lib/site';
     padding: 4rem 1rem;
     text-align: center;
   }
-  .not-found__code { margin: 0; color: var(--muted-foreground); font: 600 0.75rem/1 var(--font-mono); letter-spacing: 0.14em; }
+  .not-found__code { margin: 0; color: var(--muted-foreground); font-size: 0.9375rem; font-variant-numeric: tabular-nums; }
   h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.6rem); font-weight: 680; letter-spacing: -0.04em; }
-  .not-found__zh { margin: 0; color: var(--muted-foreground); }
   .not-found__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6rem; margin-top: 1rem; }
 </style>

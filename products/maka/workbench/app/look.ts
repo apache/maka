@@ -24,7 +24,7 @@
 // The colors picked are used as they are; the ones derived from them (steps of
 // the surfaces, the accent as text and the text on the accent) are made to
 // stay readable.
-import { paletteTokens, parseHex, toHex, type PaletteRecipe } from './colorPalette';
+import { paletteTokens, parseHex, toHex, type PaletteRecipe } from './colorPalette.ts';
 
 export type LookId =
   | 'default'

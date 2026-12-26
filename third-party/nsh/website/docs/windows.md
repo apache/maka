@@ -34,7 +34,8 @@ nsh run                        # --target windows is the default on Windows
 `nsh` builds a debug runner with your crate and opens the app, with its logs (`log::info!` and the rest) in the
 terminal; a change to the crate's Rust code builds the runner again and restarts the app. `cargo run` starts the same
 root from the crate's `src/main.rs`, which `nsh init --template rust` writes: [`run_app`](#embedding-in-a-win32-app)
-with `AppSource::Rust`.
+with `AppSource::Rust`. When you build and ship that executable yourself instead of using `nsh package`, see
+[Using your own Rust executable](#using-your-own-rust-executable).
 
 A TSX app names its entry, and opens in a 1200×800 window by default, with hot reload, logs in the terminal and the
 error overlay as on the other targets:
@@ -111,6 +112,58 @@ A TSX app's executable has only the parts of `nsh/base` the app imports. On x86_
 runner again from its prebuilt objects (`runtime\windows\nsh-windows-app.link\`) and leaves out the other parts. This
 needs neither Rust nor Visual Studio: the linker is the `windows-linker` [component](./installation.md#components),
 which the first package downloads. If the link fails, the app gets the prebuilt runner, with every part.
+
+## Using your own Rust executable
+
+A Rust app that needs custom command-line handling, pre-window setup, or its own installer can build and ship its own
+Windows binary. That binary starts from `src/main.rs` and calls `nsh_platform_windows::run_app`, instead of using
+`nsh package`. The template from `nsh init --template rust` already adds
+`#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]` so Windows opens no console window.
+
+Because `nsh-platform-windows` is a library, it does not embed Windows resources into your binary. When you ship your
+own binary, handle three Windows details:
+
+- **Application manifest and resources.** On Windows, `nsh package` embeds a version resource (`RT_VERSION`, id `1`),
+  an icon group (`RT_GROUP_ICON`, id `1`), and an application manifest (`RT_MANIFEST`, id `1`). `nsh-platform-windows`
+  loads resource id `1` as the window class icon. Without that icon resource, pass an `.ico` path in `AppOptions::icon`
+  for window and notification icons. File Explorer still shows the default executable icon unless `RT_GROUP_ICON` id `1`
+  is embedded. The manifest enables Common Controls 6.0 for themed system dialogs and declares `PerMonitorV2` DPI
+  awareness. `run_app` still calls `SetProcessDpiAwarenessContext` with `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` as
+  a fallback before opening windows. Without the manifest, system dialogs lose visual styles and process DPI awareness
+  starts only when `run_app` runs. In `build.rs`, link a compiled `.res` file with `cargo:rustc-link-arg-bins` to embed
+  your manifest, icon, and version info. Both `link.exe` and `lld-link` accept a `.res` file without `mt.exe`. The
+  manifest `nsh package` embeds is:
+
+  ```xml
+  <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+  <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+    <dependency>
+      <dependentAssembly>
+        <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+      </dependentAssembly>
+    </dependency>
+    <application xmlns="urn:schemas-microsoft-com:asm.v3">
+      <windowsSettings>
+        <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      </windowsSettings>
+    </application>
+  </assembly>
+  ```
+
+- **Process exit and cleanup.** Once the UI thread starts, `nsh_platform_windows::run_app` ends the process with
+  `std::process::exit` while that thread stays parked. Parking the UI thread avoids deadlocks in graphics drivers that
+  release thread-local device resources under the Windows loader lock. Once running, `run_app` does not return on
+  Windows. Code after it and `Drop` guards in `main` never run. On macOS and Linux, `run_app` normally returns so
+  `main` can finish cleanup. Put shutdown cleanup in `on_app_quit` from `nsh_core::element::desktop`. The engine awaits
+  all `on_app_quit` futures together for at most `QUIT_TIMEOUT` (200 ms) before stopping. For confirmation prompts or
+  longer work before exit, register `on_quit_request` and call `quit()` when ready
+  ([Quitting](../modules/nsh-desktop.md#quitting)).
+- **Notifications and `--nsh-unregister`.** `run_app` always sets `AppOptions::notifications` to `true`. Set
+  `AppOptions::app_id` to your own identifier instead of the default `"com.longbridge.nsh.host"`. When your app uses
+  notifications, Windows registers that id under `HKEY_CURRENT_USER`. If your `main` parses command-line arguments, let
+  `--nsh-unregister` reach `run_app` with the same `app_id`. In a custom installer's uninstall step, invoke the
+  executable with `--nsh-unregister` to remove that registration without opening a window, as described in
+  [Packaging](#packaging).
 
 ## Embedding in a Win32 app
 
@@ -260,18 +313,16 @@ and scrolling; Alt+F4, F11 and Ctrl+Q cannot be bound.
 Different, or not supported:
 
 - **`WebView`**: a page inside a view with a 3D transform (perspective) is not shown, and a `backdropFilter` over a
-  page does not blur it. `baseUrl` takes `http(s)` URLs. A native component that brings a window of its own
+  page does not blur it. `baseUrl` takes `http(s)` URLs and those of a scheme the web view serves. A native component that brings a window of its own
   stays above everything NSH draws.
 - **Video**: the formats the installed codecs decode; the control bar always shows with `controls`.
 - **`mixBlendMode` and `backdropFilter`** are drawn, but not inside a view that has a `filter` or a 3D transform.
 - **`borderCurve: "continuous"`** smooths view backgrounds, borders, shadows and clips. Separate native surfaces
   such as WebView2 keep circular corners.
-- **Text**: head and middle ellipses on a single line only (more lines get a tail ellipsis); color emoji from COLR
-  fonts only; small caps only where the font has them.
+- **Text**: color emoji from COLR fonts only; small caps only where the font has them.
 - **Text inputs**: keyboard types and autofill do not apply (there is no software keyboard); Tab moves between text
   fields. A right click opens the edit menu (Undo, Cut, Copy, Paste, Delete, Select All), as on selectable text (Copy,
   Select All).
-- **Accessibility** (UI Automation): alert dialogs and toasts are not exposed.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also

@@ -1,103 +1,141 @@
 ---
-// The brand page: Native Shell's logo, app icon, banners and previews, ready to
-// download from `public/brand/`, with its colors and typeface.
+// The brand page: what the mark means, every file to download from
+// `public/brand/`, the colors and the typeface.
 import Button from './ui/Button.astro';
 import { url, type Lang } from '../lib/site';
+import { currentVersion, isLatestVersion } from '../lib/versions';
 
 export interface Props { lang: Lang }
 const { lang } = Astro.props;
 const isZh = lang === 'zh-CN';
-const asset = (name: string) => url(`brand/${name}`);
+// An earlier release is published without its own copy of these files
+// (`scripts/versions.js`): its page shows the root's.
+const own = currentVersion === 'main' || isLatestVersion;
+const asset = (name: string) => (own ? url(`brand/${name}`) : `/brand/${name}`);
 
 const t = isZh
   ? {
       title: '品牌',
+      lead: '外壳是玻璃，珠子是你的应用。它亮起来，表示正在起作用。',
       usage: '使用 Logo',
       usageLead: '采用 NSH 开发的应用，都可以自由使用 NSH 的品牌 Logo 进行宣传，以标识应用采用了 NSH。',
       logo: 'Logo',
-      logoLead: '外壳是一根发光的青柠色圆管，里面的圆珠是它运行的模块。深色背景和浅色背景各有一个版本。',
+      logoLead: '一道完整的绿色玻璃拱，光从左上方照下来。浅色背景用黑珠，深色背景用白珠。1024×1024，四周留了边，做圆形头像也不会被裁到。透明底用于排版，不透明版自带底色，方便直接贴图。',
+      clearGround: '透明',
+      opaque: '不透明',
       onDark: '深色背景',
       onLight: '浅色背景',
-      solid: '纯色 Logo',
-      solidLead: '同样的轮廓，只用一种颜色。适合单色印刷、水印、图标字体，以及放在图片或彩色背景上。',
+      colorsSet: '多色 Logo',
+      colorsSetLead: '同一块玻璃的另外几种颜色，用来区分场景、栏目和产品线。珠子始终是白色，每种颜色都有浅色和深色背景两个版本。',
+      hues: { red: '红色', yellow: '黄色', sky: '天蓝', blue: '蓝色', violet: '紫色', rainbow: '彩虹' },
+      forms: '玻璃与形象',
+      formsLead: '透明和纯白的玻璃适合放在图片上；进度表示应用正在加载；Mascot 用在插图和空状态里。',
+      form: { clear: '透明', white: '纯白', progress: '进度', mascot: 'Mascot' },
+      vector: '矢量 Logo',
+      vectorLead: '同一个 Logo 的简化画法，任意缩放都清晰。适合导航栏、favicon 和 64px 以下的尺寸。',
+      solid: '单色 Logo',
+      solidLead: '同样的轮廓，只用一种墨色。适合单色印刷、水印和图标字体。',
       white: '白色',
       black: '黑色',
-      citrusName: '青柠',
       icon: 'App 图标',
       iconLead: '1024×1024 的满版方形，圆角由系统裁切。适合应用商店和桌面图标。',
       banners: 'README Banner',
       bannersLead: '1600×500，以两倍分辨率导出，用于 README 和文章头图。',
       social: '社交预览图',
-      socialLead: '1280×640，用于 GitHub 仓库的 Social preview。图案位于中间区域，话题页裁切后依然完整。',
+      socialLead: '1280×640，用于 GitHub 仓库的 Social preview。内容位于中间区域，话题页裁切后依然完整。',
       link: '链接预览图',
       linkLead: '1200×630，网站的 og:image。',
       colors: '配色',
+      colorsLead: '品牌只有绿色和中性色。绿色用于 Logo、主操作和重点，其余交给中性色。',
       type: '字体',
-      typeLead: '标题、标语和平台名都使用 Figtree：标题 600，标语 400，平台名 300。',
+      typeLead: '名称、标语和平台名都使用 Figtree：名称 500，标语和平台名 400。',
       name: '名称',
       nameLead: '正式场合写 Native Shell，其他地方写 NSH；代码中使用小写的 nsh。',
       dark: '深色',
       light: '浅色',
-      citrus: '青柠（深色背景）',
-      olive: '橄榄（浅色背景）',
-      inkDark: '深色背景',
-      inkLight: '浅色背景上的文字',
+      green: '绿色',
+      ui: '界面参考色',
+      uiLead: '做图表、标签和提示时使用，不代表品牌。',
+      swatch: ['红色', '黄色', '天蓝', '蓝色', '紫色'],
+      neutral: '中性色',
     }
   : {
       title: 'Brand',
+      lead: 'The shell is glass and the bead is your app. Where it lights up, something is at work.',
       usage: 'Using the logo',
       usageLead: 'Any app built with NSH is free to use the NSH logo in its promotion, to show that it is built with NSH.',
       logo: 'Logo',
-      logoLead: 'The shell is a lit citrus tube, and the bead inside it is the module it runs. There is a version for dark backgrounds and one for light.',
+      logoLead: 'One unbroken arch of green glass, lit from the upper left. The bead is black on light backgrounds and white on dark ones. 1024×1024, with room for a round avatar crop. Use the transparent one in layouts, and the opaque one, on its own background, to paste as a picture.',
+      clearGround: 'Transparent',
+      opaque: 'Opaque',
       onDark: 'On dark',
       onLight: 'On light',
-      solid: 'Solid logo',
-      solidLead: 'The same outline in one color, for single-color print, watermarks, and photos or colored grounds.',
+      colorsSet: 'Color set',
+      colorsSetLead: 'The same glass in other colors, to tell scenes, sections and product lines apart. The bead stays white, and each color comes for light and dark backgrounds.',
+      hues: { red: 'Red', yellow: 'Yellow', sky: 'Sky', blue: 'Blue', violet: 'Violet', rainbow: 'Rainbow' },
+      forms: 'Glass and character',
+      formsLead: 'Clear and white glass sit well on photos, progress shows an app loading, and the mascot is for illustrations and empty states.',
+      form: { clear: 'Clear', white: 'White', progress: 'Progress', mascot: 'Mascot' },
+      vector: 'Vector logo',
+      vectorLead: 'A simpler drawing of the same logo that stays sharp at any scale, for navigation bars, favicons and sizes under 64px.',
+      solid: 'One-ink logo',
+      solidLead: 'The same outline in a single ink, for one-color print, watermarks and icon fonts.',
       white: 'White',
       black: 'Black',
-      citrusName: 'Citrus',
       icon: 'App icon',
       iconLead: '1024×1024 and full-bleed: the system rounds the corners. For app stores and home screens.',
       banners: 'README banner',
       bannersLead: '1600×500, exported at twice that resolution, for READMEs and article headers.',
       social: 'Social preview',
-      socialLead: "1280×640, for a GitHub repository's social preview. The mark sits in the middle band, so it stays whole when a topic page crops the image.",
+      socialLead: "1280×640, for a GitHub repository's social preview. The content sits in the middle band, so it stays whole when a topic page crops the image.",
       link: 'Link preview',
       linkLead: "1200×630, the site's og:image.",
       colors: 'Colors',
+      colorsLead: 'The brand is green and neutrals. Green is for the logo, the main action and key points; neutrals do the rest.',
       type: 'Typeface',
-      typeLead: 'The name, slogan and platforms are set in Figtree: the name at 600, the slogan at 400, the platforms at 300.',
+      typeLead: 'The name, slogan and platforms are set in Figtree: the name at 500, the slogan and platforms at 400.',
       name: 'Name',
       nameLead: 'Write Native Shell in formal places and NSH elsewhere. Lowercase nsh is for code.',
       dark: 'Dark',
       light: 'Light',
-      citrus: 'Citrus, on dark',
-      olive: 'Olive, on light',
-      inkDark: 'Dark ground',
-      inkLight: 'Ink, on light',
+      green: 'Green',
+      ui: 'Interface colors',
+      uiLead: 'For charts, tags and notices. They do not stand for the brand.',
+      swatch: ['Red', 'Yellow', 'Sky', 'Blue', 'Violet'],
+      neutral: 'Neutrals',
     };
 
 const banners = [
-  { name: 'nsh-banner-light.png', label: t.light, ratio: '1600 / 500' },
-  { name: 'nsh-banner-dark.png', label: t.dark, ratio: '1600 / 500' },
+  { name: 'nsh-banner-light.png', label: t.light },
+  { name: 'nsh-banner-dark.png', label: t.dark },
 ];
 const socials = [
-  { name: 'nsh-social-preview-light.png', label: t.light, ratio: '1280 / 640' },
-  { name: 'nsh-social-preview-dark.png', label: t.dark, ratio: '1280 / 640' },
+  { name: 'nsh-social-preview-light.png', label: t.light },
+  { name: 'nsh-social-preview-dark.png', label: t.dark },
 ];
-const swatches = [
-  { hex: '#a9d63f', label: t.citrus },
-  { hex: '#4a6d0a', label: t.olive },
-  { hex: '#0d1117', label: t.inkDark },
-  { hex: '#1f2328', label: t.inkLight },
-  { hex: '#e6edf3', label: isZh ? '深色背景上的文字' : 'Ink, on dark' },
-  { hex: '#f2f4f4', label: isZh ? '浅色背景' : 'Light ground' },
+// The rendered glass is the mark itself; the vector is its plainer drawing for small sizes.
+const logos = [
+  { type: 'png', title: t.logo, lead: t.logoLead },
+  { type: 'svg', title: t.vector, lead: t.vectorLead },
 ];
+// Pictures of the mark that come for both grounds; white glass is for dark ones only.
+const sets = [
+  { title: t.colorsSet, lead: t.colorsSetLead, columns: 3, items: Object.entries(t.hues).map(([id, label]) => ({ id, label, grounds: ['light', 'dark'] })) },
+  { title: t.forms, lead: t.formsLead, columns: 4, items: Object.entries(t.form).map(([id, label]) => ({ id, label, grounds: id === 'white' ? ['dark'] : ['light', 'dark'] })) },
+];
+// The green, light to deep, and the neutrals. The middle green is the brand's own.
+const scales = [
+  { steps: ['#d2f7a5', '#a3f06c', '#62dc2e', '#4cc81f', '#3aab0e'], label: t.green },
+  { steps: ['#f3f5f4', '#e7ebe9', '#5a6560', '#0e1412'], label: t.neutral },
+];
+// One of each for interfaces: the hues in examples/nsh-gallery-ui/theme.json.
+const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) => ({ hex, label: t.swatch[i] }));
 ---
 
 <div class="brand">
   <header class="brand__hero page-head">
     <h1>{t.title}</h1>
+    <p>{t.lead}</p>
   </header>
 
   <section>
@@ -105,30 +143,63 @@ const swatches = [
     <p>{t.usageLead}</p>
   </section>
 
-  <section>
-    <h2>{t.logo}</h2>
-    <p>{t.logoLead}</p>
-    <div class="brand__grid">
-      {[{ file: 'on-dark', label: t.onDark, cls: 'brand__tile--dark' }, { file: 'on-light', label: t.onLight, cls: 'brand__tile--light' }].map((logo) => (
-        <figure>
-          <div class:list={['brand__tile', logo.cls]}><img src={asset(`nsh-logo-${logo.file}.svg`)} alt={`Native Shell: ${t.logo}, ${logo.label}`} width="144" height="144" /></div>
-          <figcaption>
-            <span>{logo.label}</span>
-            <span class="brand__links">
-              <Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}.svg`)} download>SVG</Button>
-              <Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}.png`)} download>PNG</Button>
-            </span>
-          </figcaption>
-        </figure>
-      ))}
-    </div>
-  </section>
+  {logos.map((set) => (
+    <section>
+      <h2>{set.title}</h2>
+      <p>{set.lead}</p>
+      <div class="brand__grid">
+        {[{ file: 'on-light', label: t.onLight, cls: 'brand__tile--light' }, { file: 'on-dark', label: t.onDark, cls: 'brand__tile--dark' }].map((logo) => (
+          <figure>
+            <div class:list={['brand__tile', logo.cls]}><img class:list={[{ brand__render: set.type === 'png' }]} src={asset(`nsh-logo-${logo.file}.${set.type}`)} alt={`Native Shell: ${set.title}, ${logo.label}`} width={set.type === 'png' ? 1024 : 144} height={set.type === 'png' ? 1024 : 144} /></div>
+            <figcaption>
+              <span>{logo.label}</span>
+              <span class="brand__links">
+                <Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}.${set.type}`)} download>{set.type === 'png' ? t.clearGround : 'SVG'}</Button>
+                {set.type === 'png' && <Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}-opaque.png`)} download>{t.opaque}</Button>}
+              </span>
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </section>
+  ))}
+
+  {sets.map((set) => (
+    <section>
+      <h2>{set.title}</h2>
+      <p>{set.lead}</p>
+      <div class="brand__set" style={{ '--columns': set.columns }}>
+        {set.items.map((item) => (
+          <figure>
+            <div class="brand__pair" data-hue={item.id}>
+              {item.grounds.map((ground) => (
+                <a class={`brand__tile--${ground}`} href={asset(`nsh-${item.id}-on-${ground}.png`)} download title={`${item.label}, ${ground === 'dark' ? t.onDark : t.onLight}`}>
+                  <img src={asset(`nsh-${item.id}-on-${ground}.png`)} alt={`Native Shell: ${item.label}, ${ground === 'dark' ? t.onDark : t.onLight}`} width="1024" height="1024" loading="lazy" />
+                </a>
+              ))}
+            </div>
+            <figcaption class="brand__caption">
+              <span>{item.label}</span>
+              <span class="brand__kinds">
+                {[{ end: '', label: t.clearGround }, { end: '-opaque', label: t.opaque }].map((kind) => (
+                  <span class="brand__links">
+                    <span>{kind.label}</span>
+                    {item.grounds.map((ground) => <Button variant="outline" size="xs" href={asset(`nsh-${item.id}-on-${ground}${kind.end}.png`)} download aria-label={`${item.label}, ${kind.label}, ${ground === 'dark' ? t.dark : t.light}`}>{ground === 'dark' ? t.dark : t.light}</Button>)}
+                  </span>
+                ))}
+              </span>
+            </figcaption>
+          </figure>
+        ))}
+      </div>
+    </section>
+  ))}
 
   <section>
     <h2>{t.solid}</h2>
     <p>{t.solidLead}</p>
     <div class="brand__grid">
-      {[{ file: 'solid-white', label: t.white, cls: 'brand__tile--dark' }, { file: 'solid-black', label: t.black, cls: 'brand__tile--light' }, { file: 'solid-citrus', label: t.citrusName, cls: 'brand__tile--dark' }].map((logo) => (
+      {[{ file: 'solid-black', label: t.black, cls: 'brand__tile--light' }, { file: 'solid-white', label: t.white, cls: 'brand__tile--dark' }].map((logo) => (
         <figure>
           <div class:list={['brand__tile', logo.cls]}><img src={asset(`nsh-logo-${logo.file}.svg`)} alt={`Native Shell: ${t.solid}, ${logo.label}`} width="144" height="144" /></div>
           <figcaption>
@@ -147,7 +218,7 @@ const swatches = [
     <h2>{t.icon}</h2>
     <p>{t.iconLead}</p>
     <div class="brand__grid">
-      {[{ file: 'dark', label: t.dark, cls: 'brand__tile--light' }, { file: 'light', label: t.light, cls: 'brand__tile--dark' }].map((icon) => (
+      {[{ file: 'light', label: t.light, cls: 'brand__tile--light' }, { file: 'dark', label: t.dark, cls: 'brand__tile--dark' }].map((icon) => (
         <figure>
           <div class:list={['brand__tile', icon.cls]}><img class="brand__icon" src={asset(`nsh-app-icon-${icon.file}.png`)} alt={`Native Shell: ${t.icon}, ${icon.label}`} width="144" height="144" /></div>
           <figcaption>
@@ -167,7 +238,7 @@ const swatches = [
     <div class="brand__stack">
       {banners.map((item) => (
         <figure>
-          <img class="brand__image" src={asset(item.name)} alt={`Native Shell: ${t.banners}, ${item.label}`} style={{ aspectRatio: item.ratio }} loading="lazy" />
+          <img class="brand__image" width="3200" height="1000" src={asset(item.name)} alt={`Native Shell: ${t.banners}, ${item.label}`} loading="lazy" />
           <figcaption><span>{item.label}</span><Button variant="outline" size="xs" href={asset(item.name)} download>PNG</Button></figcaption>
         </figure>
       ))}
@@ -180,7 +251,7 @@ const swatches = [
     <div class="brand__grid">
       {socials.map((item) => (
         <figure>
-          <img class="brand__image" src={asset(item.name)} alt={`Native Shell: ${t.social}, ${item.label}`} style={{ aspectRatio: item.ratio }} loading="lazy" />
+          <img class="brand__image" width="1280" height="640" src={asset(item.name)} alt={`Native Shell: ${t.social}, ${item.label}`} loading="lazy" />
           <figcaption><span>{item.label}</span><Button variant="outline" size="xs" href={asset(item.name)} download>PNG</Button></figcaption>
         </figure>
       ))}
@@ -191,18 +262,30 @@ const swatches = [
     <h2>{t.link}</h2>
     <p>{t.linkLead}</p>
     <figure class="brand__single">
-      <img class="brand__image" src={url('og-image.png')} alt={`Native Shell: ${t.link}`} style={{ aspectRatio: '1200 / 630' }} loading="lazy" />
+      <img class="brand__image" width="1200" height="630" src={url('og-image.png')} alt={`Native Shell: ${t.link}`} loading="lazy" />
       <figcaption><span>og-image.png</span><Button variant="outline" size="xs" href={url('og-image.png')} download>PNG</Button></figcaption>
     </figure>
   </section>
 
   <section>
     <h2>{t.colors}</h2>
-    <ul class="brand__swatches">
-      {swatches.map((swatch) => (
-        <li><span class="brand__chip" style={{ background: swatch.hex }}></span><code>{swatch.hex}</code><span>{swatch.label}</span></li>
+    <p>{t.colorsLead}</p>
+    <div class="brand__scales">
+      {scales.map((scale) => (
+        <figure>
+          <figcaption>{scale.label}</figcaption>
+          <ul style={{ '--count': scale.steps.length }}>
+            {scale.steps.map((hex) => <li style={{ '--step': hex }}><code>{hex}</code></li>)}
+          </ul>
+        </figure>
       ))}
-    </ul>
+    </div>
+    <div class="brand__ui">
+      <p><strong>{t.ui}</strong>{t.uiLead}</p>
+      <ul>
+        {ui.map((color) => <li style={{ '--step': color.hex }}>{color.label}<code>{color.hex}</code></li>)}
+      </ul>
+    </div>
   </section>
 
   <section class="brand__notes">
@@ -219,28 +302,30 @@ const swatches = [
 </div>
 
 <style>
+  /* The nav's width, so the page's edge lines up with the logo. */
   .brand {
-    max-width: 1200px;
+    width: min(100% - 3rem, var(--layout-max-width));
     margin: 0 auto;
-    padding: 3rem clamp(1rem, 3vw, 2.5rem) 4rem;
+    padding: 2.5rem 0 4rem;
     color: var(--foreground);
   }
 
-  .brand__hero { max-width: 46rem; margin-bottom: clamp(2.5rem, 5vw, 3.5rem); }
+  .brand__hero { max-width: 46rem; margin-bottom: 2rem; }
 
 
+  .brand__hero p { margin-top: 0.75rem; font-size: 1.0625rem; }
   :global(html[lang^='zh']) .brand__hero h1 { letter-spacing: normal; }
 
   .brand p { color: var(--muted-foreground); line-height: 1.7; }
   .brand a:not([data-slot]) { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; }
 
-  .brand section { border-top: 1px solid var(--border); padding-block: 2rem 2.5rem; }
-  .brand h2 { font-size: 1.35rem; font-weight: 620; letter-spacing: -0.02em; }
+  .brand section { border-top: 1px solid var(--border); padding-block: 1.75rem 2.25rem; }
+  .brand h2 { font-size: 1.35rem; font-weight: 500; letter-spacing: -0.02em; }
   .brand section > p { margin-top: 0.5rem; max-width: 46rem; }
 
-  .brand__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: 1.25rem; margin-top: 1.5rem; }
-  .brand__stack { display: grid; gap: 1.25rem; margin-top: 1.5rem; }
-  .brand__single { margin-top: 1.5rem; max-width: 40rem; }
+  .brand__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1.25rem; margin-top: 1.25rem; }
+  .brand__stack { display: grid; gap: 1.25rem; margin-top: 1.25rem; }
+  .brand figure.brand__single { margin-top: 1.25rem; max-width: 40rem; }
 
   .brand figure { margin: 0; min-width: 0; }
 
@@ -254,36 +339,64 @@ const swatches = [
     font-size: 0.875rem;
   }
 
-  .brand__links { display: flex; gap: 0.4rem; }
+  .brand__links { display: flex; align-items: center; justify-content: flex-end; gap: 0.4rem; }
+  /* A picture's two kinds, a line each, their buttons in columns. */
+  .brand .brand__caption { align-items: flex-start; }
+  .brand__caption > span:first-child { line-height: 1.75rem; }
+  .brand__kinds { display: grid; gap: 0.4rem; }
+  .brand__kinds .brand__links > span { margin-right: 0.2rem; font-size: 0.8125rem; }
 
   .brand__tile {
     display: grid;
     place-items: center;
     aspect-ratio: 16 / 9;
-    border: 1px solid var(--border);
-    border-radius: 12px;
+    border-radius: 20px;
   }
 
   .brand__tile img { width: clamp(6rem, 30%, 9rem); height: auto; }
+  /* The PNGs keep room round the mark for a round crop, so they are shown larger than the SVGs. */
+  .brand__tile img.brand__render { width: clamp(11.6rem, 56.6%, 16.7rem); }
   .brand__tile img.brand__icon { border-radius: 22.37%; }
-  .brand__tile--dark { background: #0d1117; }
-  .brand__tile--light { background: #f2f4f4; }
+  /* The grounds take the color of the glass on them: a breath of it by day, a deep tone of it at night. */
+  .brand { --day: linear-gradient(155deg, #fbfefa, #edf5ea); --night: linear-gradient(155deg, #2a4035, #16241d); }
+  .brand__pair[data-hue='red'] { --day: linear-gradient(155deg, #fffafa, #ffeceb); --night: linear-gradient(155deg, #4d2a30, #2a161b); }
+  .brand__pair[data-hue='yellow'] { --day: linear-gradient(155deg, #fffdf5, #fff4d2); --night: linear-gradient(155deg, #45381d, #271f10); }
+  .brand__pair[data-hue='sky'] { --day: linear-gradient(155deg, #f8fdff, #e2f5ff); --night: linear-gradient(155deg, #1c4052, #10252f); }
+  .brand__pair[data-hue='blue'] { --day: linear-gradient(155deg, #f9fbff, #e6eeff); --night: linear-gradient(155deg, #253763, #141f3b); }
+  .brand__pair[data-hue='violet'] { --day: linear-gradient(155deg, #fcfaff, #f0e8ff); --night: linear-gradient(155deg, #3a2b60, #211839); }
+  .brand__pair[data-hue='rainbow'] { --day: linear-gradient(155deg, #fffaf4, #f1eeff); --night: linear-gradient(155deg, #33304f, #1b1d31); }
+  .brand__tile--dark { background: var(--night); }
+  .brand__tile--light { background: var(--day); }
 
-  .brand__image { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 12px; }
+  /* One mark on its two grounds, side by side in one rounded tile. */
+  .brand__set { display: grid; grid-template-columns: repeat(var(--columns), minmax(0, 1fr)); gap: 1.25rem; margin-top: 1.25rem; }
+  @media (max-width: 1100px) { .brand__set { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 640px) { .brand__set { grid-template-columns: minmax(0, 1fr); } }
+  .brand__pair { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-radius: 20px; overflow: hidden; position: relative; }
+  .brand__pair a { display: grid; place-items: center; height: 11rem; }
+  .brand__pair img { width: 9.65rem; height: 9.65rem; max-width: none; }
 
-  .brand__swatches {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 13rem), 1fr));
-    gap: 1rem;
-    margin: 1.25rem 0 0;
-    padding: 0;
-    list-style: none;
-  }
+  .brand__image { display: block; width: 100%; height: auto; border-radius: 20px; }
 
-  .brand__swatches li { display: grid; gap: 0.25rem; color: var(--muted-foreground); font-size: 0.875rem; }
-  .brand__swatches code { color: var(--foreground); font: 0.8rem var(--font-mono); }
-  .brand__chip { display: block; height: 4rem; margin-bottom: 0.35rem; border: 1px solid var(--border); border-radius: 10px; }
+  /* One rounded bar for a color, its steps side by side with no lines between them. */
+  .brand__scales { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1.75rem 1.25rem; margin-top: 1.25rem; }
+  .brand__scales figcaption { margin: 0 0 0.5rem; color: var(--foreground); }
+  .brand__scales ul { position: relative; display: grid; grid-template-columns: repeat(var(--count), minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; }
+  .brand__scales ul::before { content: ""; position: absolute; inset: 0 0 auto; height: 4.5rem; border-radius: 16px; }
+  .brand__scales li::before { content: ""; display: block; height: 4.5rem; background: var(--step); }
+  /* The interface hues: small and in one line, so they read as a note beside the brand's own colors. */
+  .brand__ui { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.75rem 2rem; margin-top: 2rem; }
+  .brand__ui p { margin: 0; }
+  .brand__ui strong { margin-right: 0.75rem; font-weight: 400; color: var(--foreground); }
+  .brand__ui ul { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin: 0; padding: 0; list-style: none; font-size: 0.875rem; }
+  .brand__ui li { display: flex; align-items: center; gap: 0.5rem; margin: 0; }
+  .brand__ui li::before { content: ""; width: 0.75rem; height: 0.75rem; border-radius: 50%; background: var(--step); }
+  .brand__ui code { color: var(--muted-foreground); }
+  .brand__scales li:first-child::before { border-radius: 16px 0 0 16px; }
+  .brand__scales li:last-child::before { border-radius: 0 16px 16px 0; }
+  .brand__scales code { display: block; margin-top: 0.4rem; color: var(--muted-foreground); font: 0.75rem var(--font-mono); }
 
   .brand__notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 2rem; }
   .brand__notes p { margin-top: 0.5rem; }
+  @media (max-width: 640px) { .brand { width: calc(100% - 2rem); } }
 </style>

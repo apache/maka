@@ -179,11 +179,12 @@ const _: () = {
 /// Makes a component for an element, given its context.
 pub type ComponentFactory = Rc<dyn Fn(ComponentContext) -> Box<dyn NativeComponent>>;
 
-/// The components registered for a surface (`NshView`).
-#[derive(Default)]
+/// The components registered for a surface (`NshView`, [`crate::AppView`]).
+/// Clones share their registrations.
+#[derive(Clone, Default)]
 pub struct Components {
-    factories: RefCell<FxHashMap<Arc<str>, ComponentFactory>>,
-    missing: RefCell<FxHashSet<Arc<str>>>,
+    factories: Rc<RefCell<FxHashMap<Arc<str>, ComponentFactory>>>,
+    missing: Rc<RefCell<FxHashSet<Arc<str>>>>,
 }
 
 impl std::fmt::Debug for Components {
@@ -273,21 +274,27 @@ pub(crate) struct HostComponents {
 }
 
 impl HostComponents {
-    pub(crate) fn new() -> Self {
-        let mut rust_names = FxHashSet::default();
-        if let Some(register) = crate::app_components_fn() {
-            let registry = Components::new();
-            let _ = call_user("register", || register(&registry));
-            for name in registry.names() {
-                rust_names.insert(name.into());
+    /// `own`: the components of an [`crate::AppView`]'s options, over the
+    /// app crate's; it is made on the UI thread.
+    pub(crate) fn new(own: Option<Components>) -> Self {
+        let registry = app_registry();
+        if let Some(own) = &own {
+            for (name, factory) in own.factories.borrow().iter() {
+                registry.register(name, factory.clone());
             }
         }
         Self {
             control: None,
-            rust_names,
+            rust_names: registry.names().into_iter().map(Arc::from).collect(),
             rust_nodes: FxHashSet::default(),
             steps: FxHashMap::default(),
-            ui: None,
+            // An `NshView` may be made ahead of time on another thread: its
+            // registry is made with its first component.
+            ui: own.is_some().then(|| UiBound {
+                thread: std::thread::current().id(),
+                registry,
+                instances: FxHashMap::default(),
+            }),
         }
     }
 
@@ -325,7 +332,8 @@ fn call_user<R>(what: &str, f: impl FnOnce() -> R) -> Option<R> {
     }
 }
 
-fn build_ui_registry() -> Components {
+/// The components of the app's Rust crate.
+fn app_registry() -> Components {
     let registry = Components::new();
     if let Some(register) = crate::app_components_fn() {
         let _ = call_user("register", || register(&registry));
@@ -567,7 +575,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_componentCreate<'local>(
         let control = comps.control.clone().or_else(|| host.control());
         let ui = comps.ui.get_or_insert_with(|| UiBound {
             thread: here,
-            registry: build_ui_registry(),
+            registry: app_registry(),
             instances: FxHashMap::default(),
         });
         if ui.thread != here {

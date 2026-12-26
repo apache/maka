@@ -17,9 +17,23 @@
  * under the License.
  */
 
-import type { AgentQueue, AgentQueueAction } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentQueue,
+  AgentQueueAction,
+  AgentQueueEntry,
+} from '../../../../packages/plugin-sdk/src/index.js';
 
 export type QueueMove = { messageId: string; direction: -1 | 1; revision: number };
+
+export function visibleQueuedEntries(
+  queue: AgentQueue | null | undefined,
+): readonly AgentQueueEntry[] {
+  return (
+    queue?.entries.filter(
+      (entry) => (entry.kind === 'followup' || entry.kind === 'held') && entry.origin == null,
+    ) ?? []
+  );
+}
 
 export function queueOrder(queue: AgentQueue | null | undefined) {
   const entries = queue?.entries.filter((entry) => entry.kind === 'followup') ?? [];

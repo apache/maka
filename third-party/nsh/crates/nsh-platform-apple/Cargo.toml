@@ -1,6 +1,6 @@
 [package]
 name = "nsh-platform-apple"
-description = "Code shared by the macOS and iOS backends: sound playback, the parts of a box the sides of a differing border draw in, offscreen canvas bitmaps and their encoding, which images of a decoded file to show, the notification center, the network path monitor, where layer trees draw and which shader backdrops one picture serves, the URL schemes web views serve from the app, web views' script evaluation, whether a view shows through the ancestors that clip it and the unified log as the release runners' logger."
+description = "Code shared by the macOS and iOS backends: sound playback, the parts of a box the sides of a differing border draw in, offscreen canvas bitmaps and their encoding, which images of a decoded file to show, the notification center, the network path monitor, pictures of layer trees, where they draw and which shader backdrops one picture serves, the URL schemes web views serve from the app, web views' script evaluation, whether a view shows through the ancestors that clip it and the unified log as the release runners' logger."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,8 @@ repository.workspace = true
 workspace = true
 
 [build-dependencies]
-# `os_log_with_type`, a C macro, compiled into a function (`src/os_log.c`).
+# `os_log_with_type`, a C macro, compiled into a function (`src/os_log.c`),
+# and the sound calls that raise, caught (`src/sound_calls.m`).
 cc.workspace = true
 
 # Empty off Apple platforms (like the platform crates off their targets).
@@ -25,7 +26,7 @@ nsh-engine.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
 objc2.workspace = true
-objc2-core-foundation.workspace = true
+objc2-core-foundation = { workspace = true, features = ["CFCharacterSet"] }
 objc2-core-graphics.workspace = true
 objc2-core-text.workspace = true
 objc2-foundation.workspace = true

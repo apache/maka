@@ -51,7 +51,7 @@
   "pairing.emptyPending": "暂无等待审批的发送者。",
   "pairing.proactiveAccessibility": "为 {senderId} 开启主动推送",
   "pairing.proactiveLabel": "主动推送",
-  "pairing.proactiveNote": "同时将定时任务、目标与后台工作的结果主动发送到此会话。",
+  "pairing.proactiveNote": "同时将定时任务、目标与后台工作的结果主动发送到此对话。",
   "pairing.revokeButton": "拒绝",
   "pairing.senderLabel": "发送者：{senderId}",
   "search.accounts": "Discord 机器人列表",

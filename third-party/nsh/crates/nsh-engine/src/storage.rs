@@ -12,14 +12,16 @@
 
 use std::{
     collections::BTreeMap,
-    io::{Seek, Write},
+    io::{Error, Seek, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    pin::Pin,
+    sync::{Arc, Mutex, OnceLock, Weak},
     thread::JoinHandle,
 };
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_core::storage::{StorageBackend, StorageChange};
+use tokio::sync::oneshot;
 
 /// An app's storage kept in `storage.json` of a directory: the app's data
 /// directory ([`crate::EngineConfig::data_dir`]), or one the embedding app
@@ -28,10 +30,18 @@ pub struct FileStorage {
     path: PathBuf,
     /// The entries as changed so far, once read.
     entries: Mutex<Option<Loaded>>,
-    /// The file could not be read: changes stay in memory, never replacing
-    /// what it holds.
-    in_memory: std::sync::atomic::AtomicBool,
-    writer: Mutex<Option<(Sender<StorageChange>, JoinHandle<()>)>>,
+    /// Why the file could not be read, if so: changes stay in memory, never
+    /// replacing what it holds.
+    in_memory: OnceLock<Error>,
+    writer: Mutex<Option<(Sender<Message>, JoinHandle<()>)>>,
+}
+
+/// What the writer thread is asked, in order.
+enum Message {
+    Change(StorageChange),
+    /// To be told once the changes before it are on disk
+    /// ([`StorageBackend::flush`]).
+    Flush(oneshot::Sender<std::io::Result<()>>),
 }
 
 /// The storages open in this process, by path ([`FileStorage::open`]),
@@ -61,7 +71,7 @@ impl FileStorage {
         let storage = Arc::new(Self {
             path,
             entries: Mutex::new(None),
-            in_memory: std::sync::atomic::AtomicBool::new(false),
+            in_memory: OnceLock::new(),
             writer: Mutex::new(None),
         });
         open.push((storage.path.clone(), Arc::downgrade(&storage)));
@@ -178,7 +188,7 @@ use crate::app_dir_name;
 enum ReadError {
     /// The file could not be read: it may still hold the app's data, so it
     /// is left alone.
-    Io(String),
+    Io(PathBuf, Error),
     /// The file was read but is no storage (not a JSON object of strings).
     Parse(String),
 }
@@ -200,6 +210,15 @@ struct Loaded {
     log_len: u64,
 }
 
+/// `error` once more, for each one waiting to be told: an I/O error cannot
+/// be cloned. The system's number is kept, which names it best.
+fn again(error: &Error) -> Error {
+    match error.raw_os_error() {
+        Some(number) => Error::from_raw_os_error(number),
+        None => Error::new(error.kind(), error.to_string()),
+    }
+}
+
 /// The entries in `path` with the changes logged since applied, none when
 /// there is no file. Each file is read once, so whether it is set aside
 /// depends on that one read alone.
@@ -212,27 +231,30 @@ fn read(path: &Path) -> Result<Loaded, ReadError> {
             log_len: 0,
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
-        Err(e) => return Err(ReadError::Io(format!("{}: {e}", path.display()))),
+        Err(e) => return Err(ReadError::Io(path.to_owned(), e)),
     };
     let log = log_path(path);
     match std::fs::read(&log) {
         Ok(bytes) => loaded.log_len = replay(&mut loaded.entries, &bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(ReadError::Io(format!("{}: {e}", log.display()))),
+        Err(e) => return Err(ReadError::Io(log, e)),
     }
     Ok(loaded)
 }
 
 /// [`read`], setting a file that is no storage aside (`storage.json.corrupt`,
 /// its log `storage.log.corrupt`) rather than letting the next write replace
-/// what it held. The error says whether the file may be written: not when
-/// it is still there, unread.
-fn read_or_set_aside(path: &Path) -> Result<Loaded, (String, bool)> {
+/// what it held. The error comes with why the file may not be written, if
+/// so: it is still there, unread.
+fn read_or_set_aside(path: &Path) -> Result<Loaded, (String, Option<Error>)> {
     match read(path) {
         Ok(loaded) => Ok(loaded),
         // Only a file that reads but does not parse is set aside: one that
         // cannot be read now, even for a moment, may hold the app's data.
-        Err(ReadError::Io(e)) => Err((format!("{e}; it is kept in memory"), false)),
+        Err(ReadError::Io(file, e)) => Err((
+            format!("{}: {e}; it is kept in memory", file.display()),
+            Some(e),
+        )),
         Err(ReadError::Parse(e)) => {
             let aside = path.with_extension("json.corrupt");
             // The log's changes were made to the entries set aside: they go
@@ -247,11 +269,11 @@ fn read_or_set_aside(path: &Path) -> Result<Loaded, (String, bool)> {
             Err(match set_aside {
                 Ok(()) => (
                     format!("{e}; it was set aside as {}", aside.display()),
-                    true,
+                    None,
                 ),
                 Err(rename) => (
                     format!("{e}; it could not be set aside ({rename}), so it is kept in memory"),
-                    false,
+                    Some(rename),
                 ),
             })
         }
@@ -276,11 +298,16 @@ fn write(path: &Path, entries: &BTreeMap<String, String>) -> std::io::Result<u64
 
 /// Makes the entries of `path`'s directory (a file renamed or made there)
 /// last a power loss before what follows: the log is removed only after
-/// the file written from it is there. Windows has no such step.
+/// the file written from it is there. Windows has no such step, and some
+/// file systems (network, FUSE) refuse it: there it is up to them.
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
+        use std::io::ErrorKind::{InvalidInput, Unsupported};
+        match std::fs::File::open(dir)?.sync_all() {
+            Err(e) if !matches!(e.kind(), InvalidInput | Unsupported) => return Err(e),
+            _ => {}
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -349,9 +376,9 @@ const LOG_MIN: u64 = 64 * 1024;
 /// the log removed) only once the log would grow past it, and past
 /// [`LOG_MIN`]. So a change costs about twice its own bytes, however much
 /// the other entries hold, where rewriting the file for each cost all of
-/// them. Replaying a log over the file written from it gives the same
-/// entries, so a crash between writing the file and removing the log loses
-/// nothing.
+/// them. A crash between writing the file and removing the log leaves both:
+/// replaying the log gives each key it names the value logged last, so only
+/// changes not answered yet ([`StorageBackend::flush`]) may be lost.
 struct Journal {
     path: PathBuf,
     entries: BTreeMap<String, String>,
@@ -376,14 +403,17 @@ impl Journal {
         }
     }
 
-    /// Keeps `changes`, made to the entries as kept so far.
+    /// Keeps `changes`, made to the entries as kept so far. When it
+    /// succeeds, every change since the storage was opened is on disk.
     fn commit(&mut self, changes: impl IntoIterator<Item = StorageChange>) -> std::io::Result<()> {
         let mut lines = Vec::new();
         for change in changes {
             encode(&change, &mut lines);
             apply(&mut self.entries, change);
         }
-        if lines.is_empty() {
+        // Without a change, what failed before is tried again: a flush
+        // asks whether it is on disk now.
+        if lines.is_empty() && !self.behind {
             return Ok(());
         }
         if self.behind || self.log_len + lines.len() as u64 > self.file_len.max(LOG_MIN) {
@@ -409,8 +439,7 @@ impl Journal {
                     .truncate(false)
                     .write(true)
                     .open(log_path(&self.path))?;
-                // Cuts off what a crash left of a change, and what a log
-                // the file was rewritten after still held.
+                // Cuts off what a crash left of a change.
                 log.set_len(self.log_len)?;
                 log.seek(std::io::SeekFrom::Start(self.log_len))?;
                 // The log just made is kept with the changes in it.
@@ -434,37 +463,56 @@ impl Journal {
                 return Err(e);
             }
         }
-        self.behind = false;
-        // A log left behind holds only changes the file has: it is cut
-        // off before the next is appended, and replays to the same
-        // entries until then.
-        self.log_len = 0;
-        match std::fs::remove_file(log_path(&self.path)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        // The changes written now are not in the log, which would replay
+        // what a key held before them: they are kept only once it is gone,
+        // for good (a power loss may bring back a file just removed).
+        let removed = match std::fs::remove_file(log_path(&self.path)) {
+            Ok(()) => sync_dir(&self.path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        self.behind = removed.is_err();
+        if removed.is_ok() {
+            self.log_len = 0;
         }
+        removed
     }
 }
 
 /// Keeps the changes as they come, starting from `journal`'s entries, the
-/// entries [`FileStorage`] had before the first of them, once per burst;
-/// rewrites the file when the storage is dropped, leaving it alone on
-/// disk. It never reads the file itself: a read failing here would turn
-/// into an empty storage written over the app's entries.
-fn run_writer(mut journal: Journal, changes: Receiver<StorageChange>) {
-    let failed = |e: std::io::Error, path: &Path| {
+/// entries [`FileStorage`] had before the first of them, once per burst,
+/// and answers the flushes in it with how that went; rewrites the file when
+/// the storage is dropped, leaving it alone on disk. It never reads the
+/// file itself: a read failing here would turn into an empty storage
+/// written over the app's entries.
+fn run_writer(mut journal: Journal, messages: Receiver<Message>) {
+    let failed = |e: &Error, path: &Path| {
         log::error!(target: "js", "the app's storage could not be written to {}: {e}", path.display());
     };
-    while let Ok(change) = changes.recv() {
-        let burst = std::iter::once(change).chain(changes.try_iter());
-        if let Err(e) = journal.commit(burst) {
+    while let Ok(first) = messages.recv() {
+        let mut flushes = Vec::new();
+        let burst = std::iter::once(first)
+            .chain(messages.try_iter())
+            .filter_map(|message| match message {
+                Message::Change(change) => Some(change),
+                Message::Flush(answer) => {
+                    flushes.push(answer);
+                    None
+                }
+            });
+        let kept = journal.commit(burst);
+        if let Err(e) = &kept {
             failed(e, &journal.path);
+        }
+        for answer in flushes {
+            // Nobody may wait for it any more: its app was closed.
+            let _ = answer.send(kept.as_ref().map(|_| ()).map_err(again));
         }
     }
     if (journal.log_len > 0 || journal.behind)
         && let Err(e) = journal.compact()
     {
-        failed(e, &journal.path);
+        failed(&e, &journal.path);
     }
 }
 
@@ -477,10 +525,9 @@ impl FileStorage {
         if slot.is_none() {
             *slot = Some(match read_or_set_aside(&self.path) {
                 Ok(read) => read,
-                Err((e, writable)) => {
-                    if !writable {
-                        self.in_memory
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                Err((e, unwritable)) => {
+                    if let Some(why) = unwritable {
+                        let _ = self.in_memory.set(why);
                     }
                     error = Some(e);
                     Loaded::default()
@@ -501,8 +548,9 @@ impl StorageBackend for FileStorage {
     }
 
     /// Hands `change` to the writer thread: the file is written after this
-    /// returns, so an error writing it is only logged, and the change stays
-    /// in memory, written with the next.
+    /// returns, so an error writing it is logged and given to the next
+    /// [`flush`](Self::flush), and the change stays in memory, written with
+    /// the next.
     fn write(&self, change: StorageChange) -> Result<(), String> {
         // Held until the change is sent, so the writer gets the changes in
         // the order they were applied here.
@@ -510,7 +558,7 @@ impl StorageBackend for FileStorage {
         // A write before any load reads the file as a load would; what went
         // wrong is the load's to report, and the write goes on from there.
         let (loaded, _) = self.established(&mut slot);
-        if self.in_memory.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.in_memory.get().is_some() {
             apply(&mut loaded.entries, change);
             return Ok(());
         }
@@ -528,8 +576,29 @@ impl StorageBackend for FileStorage {
         });
         apply(&mut loaded.entries, change.clone());
         // The writer only stops when this is dropped.
-        let _ = changes.send(change);
+        let _ = changes.send(Message::Change(change));
         Ok(())
+    }
+
+    /// Asks the writer thread, after the changes sent so far. What failed
+    /// before is written again first, so an error is about the disk now.
+    fn flush(&self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+        if let Some(why) = self.in_memory.get() {
+            return Box::pin(std::future::ready(Err(again(why))));
+        }
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((messages, _)) = &*writer else {
+            // Nothing was changed yet.
+            return Box::pin(std::future::ready(Ok(())));
+        };
+        let (answer, kept) = oneshot::channel();
+        // Sent now, not when first polled. Were the writer gone, `kept`
+        // would fail: it only stops when this is dropped, or on a panic.
+        let _ = messages.send(Message::Flush(answer));
+        Box::pin(async move {
+            kept.await
+                .unwrap_or_else(|_| Err(Error::other("the storage's writer stopped")))
+        })
     }
 }
 
@@ -756,10 +825,10 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         // A directory where the file should be reads as an I/O error.
         std::fs::create_dir(&file).unwrap();
-        assert!(matches!(read(&file), Err(ReadError::Io(_))));
+        assert!(matches!(read(&file), Err(ReadError::Io(..))));
         // Which is never set aside: it may hold the app's data.
-        let (error, writable) = read_or_set_aside(&file).unwrap_err();
-        assert!(!writable);
+        let (error, unwritable) = read_or_set_aside(&file).unwrap_err();
+        assert!(unwritable.is_some());
         assert!(error.contains("kept in memory"), "{error}");
         assert!(file.is_dir());
         assert!(!dir.join("storage.json.corrupt").exists());
@@ -1062,6 +1131,86 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.join("storage.json")).unwrap()).unwrap();
         assert_eq!(entries["i"], "49");
         assert_eq!(entries["big"].len(), 200 * 1024);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What [`StorageBackend::flush`] tells.
+    fn flushed(storage: &FileStorage) -> std::io::Result<()> {
+        let kept = storage.flush();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), kept).await
+            })
+            .expect("answered")
+    }
+
+    #[test]
+    fn a_flush_answers_once_the_changes_before_it_are_on_disk() {
+        let dir = scratch("flush");
+        let storage = FileStorage::open(&dir);
+        // Nothing changed: nothing to write, nor a file made.
+        flushed(&storage).unwrap();
+        storage.load().unwrap();
+        flushed(&storage).unwrap();
+        assert!(!dir.join("storage.log").exists());
+        for i in 0..20 {
+            storage
+                .write(StorageChange::Set("i".into(), i.to_string()))
+                .unwrap();
+            flushed(&storage).unwrap();
+            // As the next launch would read it, were the app killed now.
+            let entries = read(&dir.join("storage.json")).unwrap().entries;
+            assert_eq!(entries["i"], i.to_string());
+        }
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flush_tells_what_failed_until_it_is_written() {
+        let dir = scratch("flush-failed");
+        // No log can be made, nor the file: directories where they go.
+        std::fs::create_dir(dir.join("storage.log")).unwrap();
+        std::fs::create_dir(dir.join("storage.json.tmp")).unwrap();
+        let mut journal = Journal::new(dir.join("storage.json"), &Loaded::default());
+        assert!(
+            journal
+                .commit([StorageChange::Set("a".into(), "1".into())])
+                .is_err()
+        );
+        // Without another change, it is tried again and still fails.
+        assert!(journal.commit([]).is_err());
+        // The file is written, but the next launch would still read what is
+        // in the log's place: not kept yet.
+        std::fs::remove_dir(dir.join("storage.json.tmp")).unwrap();
+        assert!(journal.commit([]).is_err());
+        std::fs::remove_dir(dir.join("storage.log")).unwrap();
+        journal.commit([]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("storage.json")).unwrap(),
+            r#"{"a":"1"}"#
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flush_tells_when_changes_only_stay_in_memory() {
+        let dir = scratch("flush-in-memory");
+        // A directory where the file should be cannot be read, so it is
+        // never replaced.
+        std::fs::create_dir(dir.join("storage.json")).unwrap();
+        let storage = FileStorage::open(&dir);
+        assert!(storage.load().is_err());
+        storage
+            .write(StorageChange::Set("a".into(), "1".into()))
+            .unwrap();
+        // The system's own error, which apps get the code of.
+        let error = flushed(&storage).unwrap_err();
+        assert!(error.raw_os_error().is_some(), "{error}");
+        drop(storage);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -17,6 +17,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.LruCache;
 import android.util.TypedValue;
@@ -25,6 +26,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.ViewParent;
+import android.view.WindowManager;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -39,6 +43,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
@@ -66,9 +71,13 @@ final class SystemMenus {
         /** Checkable, checked or not (null: not checkable). */
         Boolean checked;
         boolean disabled, destructive, inline;
+        /** Choosing it closes the menu. */
+        boolean closeOnSelect = true;
         /** Its own actions are one choice: radio buttons. */
         boolean singleSelection;
         final List<Entry> items = new ArrayList<>();
+        /** What it is found again by in new items: its {@code id}, else its label, under its menus'. */
+        String key = "";
     }
 
     /** The menu on screen, which the test agent chooses from ({@link TestAgent}); null when none is. */
@@ -90,10 +99,10 @@ final class SystemMenus {
 
     /** The entries of an {@code items} prop; anything but objects is skipped. */
     static List<Entry> parse(Object value) {
-        return parse(value, 0);
+        return parse(value, "", 0);
     }
 
-    private static List<Entry> parse(Object value, int depth) {
+    private static List<Entry> parse(Object value, String under, int depth) {
         List<Entry> entries = new ArrayList<>();
         if (!(value instanceof List)) return entries;
         for (Object o : (List<?>) value) {
@@ -107,11 +116,32 @@ final class SystemMenus {
             e.disabled = Boolean.TRUE.equals(m.get("disabled"));
             e.destructive = Boolean.TRUE.equals(m.get("destructive"));
             e.inline = Boolean.TRUE.equals(m.get("inline"));
+            e.closeOnSelect = !Boolean.FALSE.equals(m.get("closeOnSelect"));
             e.singleSelection = Boolean.TRUE.equals(m.get("singleSelection"));
-            if (depth + 1 < MAX_DEPTH) e.items.addAll(parse(m.get("items"), depth + 1));
+            e.key = key(under, e, entries);
+            if (depth + 1 < MAX_DEPTH) e.items.addAll(parse(m.get("items"), e.key, depth + 1));
             entries.add(e);
         }
         return entries;
+    }
+
+    /**
+     * The {@link Entry#key} of {@code e} under the menu {@code under}, after {@code siblings}: no sibling's. Entries
+     * of one name (sections without id and label) are told apart by which of them each is, not by its place, which
+     * other entries change.
+     */
+    private static String key(String under, Entry e, List<Entry> siblings) {
+        String name = name(e);
+        int nth = 0;
+        for (Entry sibling : siblings) {
+            if (name(sibling).equals(name)) nth++;
+        }
+        String key = under + '\u001f' + name;
+        return nth == 0 ? key : key + '\u001f' + nth;
+    }
+
+    private static String name(Entry e) {
+        return e.id.isEmpty() ? e.label : e.id;
     }
 
     private static String text(Object o) {
@@ -136,11 +166,12 @@ final class SystemMenus {
     /**
      * A menu of {@code entries} below {@code anchor}, lined up with its
      * {@code gravity} edge, with {@code title} first when there is one; a
-     * chosen action calls {@code select} with its id, then closes the menu.
-     * The caller shows it and hears its dismissal.
+     * chosen action calls {@code select}, then closes the menu unless it
+     * keeps it open ({@link Entry#closeOnSelect}). The caller shows it,
+     * gives it new items ({@link Popup#update}) and hears its dismissal.
      */
     static Popup popup(Context context, boolean night, View anchor, int gravity, String title, List<Entry> entries,
-            Consumer<String> select) {
+            Consumer<Entry> select) {
         return new Popup(context, night, anchor, gravity, title, entries, select);
     }
 
@@ -183,16 +214,22 @@ final class SystemMenus {
         private final float density;
         private final View anchor;
         private final int gravity;
-        private final Consumer<String> select;
+        private final Consumer<Entry> select;
         private final PopupWindow window;
         private final FrameLayout root;
         private final LinearLayout list;
+        /** The level shown, line by line: the list's children. */
+        private List<Line> lines = new ArrayList<>();
+        /** Whether the level shown keeps a place for icons. */
+        private boolean icons;
         /** The item rows of the level shown, for the reader's positions. */
         private int rowCount;
+        /** The submenu shown ({@link Entry#key}); null for the menu itself. */
+        private String submenu;
         private Runnable onDismiss;
 
         Popup(Context context, boolean night, View anchor, int gravity, String title, List<Entry> entries,
-                Consumer<String> select) {
+                Consumer<Entry> select) {
             this.owner = context;
             this.context = new ContextThemeWrapper(context,
                     night ? android.R.style.Theme_Material : android.R.style.Theme_Material_Light);
@@ -275,6 +312,11 @@ final class SystemMenus {
 
         void show() {
             place(false);
+            // A menu that changes its size is at its new place at once: the system would slide the window there from
+            // the old one, off the anchor on the way. Before Android 14 an app cannot turn that off.
+            if (Build.VERSION.SDK_INT >= 34 && windowRoot().getLayoutParams() instanceof WindowManager.LayoutParams) {
+                ((WindowManager.LayoutParams) windowRoot().getLayoutParams()).setCanPlayMoveAnimation(false);
+            }
             open = this;
         }
 
@@ -285,6 +327,49 @@ final class SystemMenus {
         /** The root of the menu's window, where its touches and keys go. */
         View windowRoot() {
             return root.getRootView();
+        }
+
+        /**
+         * New items while it is open: the level shown takes them. A submenu
+         * gone from them gives way to the menu itself; without any items the
+         * menu closes.
+         */
+        void update(String title, List<Entry> entries) {
+            if (entries.isEmpty()) {
+                dismiss();
+                return;
+            }
+            Entry shown = submenu == null ? null : submenu(entries, submenu, true);
+            boolean resized;
+            if (shown != null) {
+                resized = fill(shown.label, shown.items, shown.singleSelection);
+            } else {
+                submenu = null;
+                resized = fill(title, entries, false);
+            }
+            if (resized) place(true);
+        }
+
+        /**
+         * The submenu of {@code key} in {@code entries}; null when none is
+         * there. {@code level}: they are a level's own, whose sections show
+         * in place; a section inside a section is a row that opens.
+         */
+        private static Entry submenu(List<Entry> entries, String key, boolean level) {
+            for (Entry e : entries) {
+                if (e.items.isEmpty()) continue;
+                boolean inPlace = level && e.inline;
+                if (!inPlace && !e.disabled && e.key.equals(key)) return e;
+                Entry under = submenu(e.items, key, !inPlace);
+                if (under != null) return under;
+            }
+            return null;
+        }
+
+        /** Whether choosing the row labelled {@code label} leaves the menu open. */
+        boolean keepsOpen(String label) {
+            View row = row(label);
+            return row instanceof Row && row.isEnabled() && !((Row) row).entry.closeOnSelect;
         }
 
         /** The row of the level shown labelled {@code label}; null when it has none. */
@@ -355,40 +440,84 @@ final class SystemMenus {
          * entries, an inline section's items between dividers. Checkable
          * items are independent checks, as on iOS, unless the level or
          * section is marked as one choice ({@code single}): then its
-         * actions are radio buttons.
+         * actions are radio buttons. A level of the same lines as the one
+         * shown changes them in place, so a check animates and the focus and
+         * the touch feedback stay; any other is made anew, the focus going
+         * to the new row of the item that had it. Returns whether the menu's size may differ.
          */
-        private void fill(String title, List<Entry> entries, boolean single) {
-            list.removeAllViews();
-            rowCount = 0;
-            boolean icons = hasIcon(entries);
-            if (title != null && !title.isEmpty()) list.addView(header(title));
+        private boolean fill(String title, List<Entry> entries, boolean single) {
+            List<Line> next = new ArrayList<>();
+            if (title != null && !title.isEmpty()) next.add(new Line(Line.HEADER, title, null));
             boolean afterSection = false;
+            boolean rows = false;
             for (Entry e : entries) {
                 if (e.inline && !e.items.isEmpty()) {
-                    if (rowCount > 0) list.addView(divider());
-                    if (!e.label.isEmpty()) list.addView(header(e.label));
-                    for (Entry item : e.items) list.addView(row(item, e.singleSelection, icons));
+                    if (rows) next.add(new Line(Line.DIVIDER, "", null));
+                    if (!e.label.isEmpty()) next.add(new Line(Line.HEADER, e.label, null));
+                    for (Entry item : e.items) next.add(Line.of(item, e.singleSelection));
                     afterSection = true;
                 } else {
                     if (afterSection) {
-                        list.addView(divider());
+                        next.add(new Line(Line.DIVIDER, "", null));
                         afterSection = false;
                     }
-                    list.addView(row(e, single, icons));
+                    next.add(Line.of(e, single));
+                }
+                rows = true;
+            }
+            boolean withIcons = hasIcon(entries);
+            boolean same = withIcons == icons && next.size() == lines.size();
+            for (int i = 0; same && i < next.size(); i++) same = next.get(i).replaces(lines.get(i));
+            boolean resized = !same;
+            icons = withIcons;
+            String focused = null, read = null;
+            if (!same) {
+                for (int i = 0; i < list.getChildCount(); i++) {
+                    if (!(list.getChildAt(i) instanceof Row)) continue;
+                    Row row = (Row) list.getChildAt(i);
+                    if (row.isFocused()) focused = row.entry.key;
+                    if (row.isAccessibilityFocused()) read = row.entry.key;
+                }
+                list.removeAllViews();
+                rowCount = 0;
+            }
+            for (int i = 0; i < next.size(); i++) {
+                Line line = next.get(i);
+                if (same) {
+                    if (!line.text.equals(lines.get(i).text)) resized = true;
+                    View view = list.getChildAt(i);
+                    if (view instanceof Row) ((Row) view).bind(line.entry);
+                    else if (view instanceof TextView) ((TextView) view).setText(line.text);
+                } else if (line.kind == Line.HEADER) {
+                    list.addView(header(line.text));
+                } else if (line.kind == Line.DIVIDER) {
+                    list.addView(divider());
+                } else {
+                    Row row = new Row(line.kind, icons, rowCount++);
+                    row.bind(line.entry);
+                    list.addView(row);
+                    if (line.entry.key.equals(focused)) row.requestFocus();
+                    if (line.entry.key.equals(read)) focusReader(row);
                 }
             }
+            lines = next;
+            return resized;
         }
 
         /** A submenu chosen: its items in place of the menu's. */
         private void open(Entry e) {
+            submenu = e.key;
             fill(e.label, e.items, e.singleSelection);
             place(true);
             // The reader goes on at the submenu's label.
             View first = list.getChildAt(0);
-            if (first != null) {
-                first.post(() -> first.performAccessibilityAction(
-                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null));
-            }
+            if (first != null) focusReader(first);
+        }
+
+        /** Puts a screen reader on {@code view}, once it is laid out. */
+        private void focusReader(View view) {
+            view.post(() -> view.performAccessibilityAction(
+                    AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null));
         }
 
         /** Whether a row of the level has an icon: then every row keeps its place. */
@@ -424,101 +553,163 @@ final class SystemMenus {
         }
 
         /**
-         * An item's row: its icon (or the icon's place, {@code icons}), its
-         * label, and a check, a radio button or a submenu's chevron at the
-         * end; in the error color when it is destructive.
+         * An item's row: its icon (or the icon's place), its label, and a
+         * check, a radio button or a submenu's chevron at the end; in the
+         * error color when it is destructive. Its {@code kind} (a
+         * {@link Line}'s) stays, its item may change ({@link #bind}).
          */
-        private View row(Entry e, boolean single, boolean icons) {
-            boolean submenu = !e.items.isEmpty();
-            boolean radio = !submenu && single;
-            boolean check = !submenu && !single && e.checked != null;
-            boolean checked = Boolean.TRUE.equals(e.checked);
-            int color = e.destructive ? palette.error : palette.text;
-            int position = rowCount++;
+        private final class Row extends LinearLayout {
+            private final int kind;
+            private final int position;
+            private final ImageView icon;
+            private final TextView label;
+            private final View end;
+            private Entry entry;
+            /** When a service last clicked it, its answer not told yet (0: none). */
+            private long clickedAt;
 
-            LinearLayout row = new LinearLayout(context) {
-                @Override
-                public CharSequence getAccessibilityClassName() {
-                    if (radio) return RadioButton.class.getName();
-                    if (check) return CheckBox.class.getName();
-                    return Button.class.getName();
-                }
-
-                @Override
-                public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
-                    super.onInitializeAccessibilityNodeInfo(info);
-                    if (radio || check) {
-                        info.setCheckable(true);
-                        info.setChecked(checked);
+            Row(int kind, boolean icons, int position) {
+                super(context);
+                this.kind = kind;
+                this.position = position;
+                setOrientation(HORIZONTAL);
+                setGravity(Gravity.CENTER_VERTICAL);
+                setMinimumHeight(dp(ROW_HEIGHT));
+                setPadding(dp(PADDING), 0, dp(PADDING), 0);
+                setBackground(new RippleDrawable(ColorStateList.valueOf(palette.ripple), null,
+                        new ColorDrawable(0xffffffff)));
+                setClickable(true);
+                setFocusable(true);
+                setOnClickListener(v -> {
+                    Entry e = entry;
+                    if (kind == Line.SUBMENU) {
+                        open(e);
+                    } else {
+                        select.accept(e);
+                        if (e.closeOnSelect) window.dismiss();
                     }
-                    info.setCollectionItemInfo(
-                            AccessibilityNodeInfo.CollectionItemInfo.obtain(position, 1, 0, 1, false));
-                }
-            };
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setMinimumHeight(dp(ROW_HEIGHT));
-            row.setPadding(dp(PADDING), 0, dp(PADDING), 0);
-            row.setBackground(new RippleDrawable(ColorStateList.valueOf(palette.ripple), null,
-                    new ColorDrawable(0xffffffff)));
-            row.setContentDescription(e.label);
-            row.setEnabled(!e.disabled);
-            row.setClickable(true);
-            row.setFocusable(true);
-            row.setOnClickListener(v -> {
-                if (submenu) {
-                    open(e);
+                });
+
+                if (icons) {
+                    icon = new ImageView(context);
+                    icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    icon.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    LayoutParams params = new LayoutParams(dp(ICON), dp(ICON));
+                    params.setMarginEnd(dp(GAP));
+                    addView(icon, params);
                 } else {
-                    select.accept(e.id);
-                    window.dismiss();
+                    icon = null;
                 }
-            });
-            float alpha = e.disabled ? DISABLED_ALPHA : 1f;
 
-            if (icons) {
-                ImageView icon = new ImageView(context);
-                Drawable drawable = icon(e, color);
-                if (drawable != null) icon.setImageDrawable(drawable);
-                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                icon.setAlpha(alpha);
-                icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(ICON), dp(ICON));
-                params.setMarginEnd(dp(GAP));
-                row.addView(icon, params);
+                label = new TextView(context);
+                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, LABEL_SP);
+                label.setSingleLine(true);
+                label.setEllipsize(TextUtils.TruncateAt.END);
+                label.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                addView(label, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+
+                if (kind == Line.SUBMENU) {
+                    ImageView chevron = new ImageView(context);
+                    chevron.setImageDrawable(new Chevron(palette.secondary, dp(1.5f)));
+                    end = chevron;
+                    addView(chevron, endParams(dp(ICON)));
+                } else if (checkable()) {
+                    CompoundButton button =
+                            kind == Line.RADIO ? new RadioButton(context) : new CheckBox(context);
+                    button.setButtonTintList(ColorStateList.valueOf(palette.text));
+                    button.setBackground(null);
+                    button.setClickable(false);
+                    button.setFocusable(false);
+                    end = button;
+                    addView(button, endParams(LayoutParams.WRAP_CONTENT));
+                } else {
+                    end = null;
+                }
+                if (end != null) end.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             }
 
-            TextView label = new TextView(context);
-            label.setText(e.label);
-            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, LABEL_SP);
-            label.setTextColor(color);
-            label.setSingleLine(true);
-            label.setEllipsize(TextUtils.TruncateAt.END);
-            label.setAlpha(alpha);
-            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            private boolean checkable() {
+                return kind == Line.RADIO || kind == Line.CHECK;
+            }
 
-            View end = null;
-            if (submenu) {
-                ImageView chevron = new ImageView(context);
-                chevron.setImageDrawable(new Chevron(palette.secondary, dp(1.5f)));
-                end = chevron;
-                row.addView(chevron, endParams(dp(ICON)));
-            } else if (radio || check) {
-                CompoundButton button = radio ? new RadioButton(context) : new CheckBox(context);
-                button.setChecked(checked);
-                button.jumpDrawablesToCurrentState();
-                button.setButtonTintList(ColorStateList.valueOf(palette.text));
-                button.setBackground(null);
-                button.setClickable(false);
-                button.setFocusable(false);
-                end = button;
-                row.addView(button, endParams(ViewGroup.LayoutParams.WRAP_CONTENT));
+            /** Shows {@code e}: the first item at once, a later one's check with its animation. */
+            void bind(Entry e) {
+                Entry before = entry;
+                entry = e;
+                int color = e.destructive ? palette.error : palette.text;
+                float alpha = e.disabled ? DISABLED_ALPHA : 1f;
+                boolean recolored = before == null || before.destructive != e.destructive;
+                if (icon != null) {
+                    if (recolored || !Objects.equals(before.svg, e.svg)) icon.setImageDrawable(icon(e, color));
+                    icon.setAlpha(alpha);
+                }
+                if (before == null || !before.label.equals(e.label)) {
+                    label.setText(e.label);
+                    setContentDescription(e.label);
+                }
+                if (recolored) label.setTextColor(color);
+                label.setAlpha(alpha);
+                setEnabled(!e.disabled);
+                if (end != null) end.setAlpha(alpha);
+                boolean checked = Boolean.TRUE.equals(e.checked);
+                if (checkable()) {
+                    CompoundButton button = (CompoundButton) end;
+                    button.setChecked(checked);
+                    if (before == null) button.jumpDrawablesToCurrentState();
+                }
+                if (before == null) return;
+                if (checkable() && checked != Boolean.TRUE.equals(before.checked)) checkChanged();
+                else if (before.disabled != e.disabled) nodeChanged();
             }
-            if (end != null) {
-                end.setAlpha(alpha);
-                end.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+            /**
+             * Tells a service the check changed: the answer to its click is
+             * the click ({@link A11yChanges}), which TalkBack reads the new
+             * state with; any other only refreshes its copy.
+             */
+            private void checkChanged() {
+                boolean answers = clickedAt != 0 && isAccessibilityFocused()
+                        && SystemClock.uptimeMillis() - clickedAt <= A11yChanges.CLICK_MS;
+                clickedAt = 0;
+                if (answers) super.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED);
+                else nodeChanged();
             }
-            return row;
+
+            private void nodeChanged() {
+                ViewParent parent = getParent();
+                if (parent == null) return;
+                parent.notifySubtreeAccessibilityStateChanged(this, this,
+                        AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED);
+            }
+
+            @Override
+            public void sendAccessibilityEvent(int type) {
+                // A click that keeps the menu open is told with the check it
+                // changes: now, a service would read the one before it.
+                if (type == AccessibilityEvent.TYPE_VIEW_CLICKED && checkable() && !entry.closeOnSelect) {
+                    clickedAt = SystemClock.uptimeMillis();
+                    return;
+                }
+                super.sendAccessibilityEvent(type);
+            }
+
+            @Override
+            public CharSequence getAccessibilityClassName() {
+                if (kind == Line.RADIO) return RadioButton.class.getName();
+                if (kind == Line.CHECK) return CheckBox.class.getName();
+                return Button.class.getName();
+            }
+
+            @Override
+            public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+                super.onInitializeAccessibilityNodeInfo(info);
+                if (checkable()) {
+                    info.setCheckable(true);
+                    info.setChecked(Boolean.TRUE.equals(entry.checked));
+                }
+                info.setCollectionItemInfo(
+                        AccessibilityNodeInfo.CollectionItemInfo.obtain(position, 1, 0, 1, false));
+            }
         }
 
         private LinearLayout.LayoutParams endParams(int size) {
@@ -536,6 +727,33 @@ final class SystemMenus {
             d.setTint(color);
             d.setTintMode(PorterDuff.Mode.SRC_IN);
             return d;
+        }
+    }
+
+    /** One line of a level: a title, a divider or an item's row. */
+    private static final class Line {
+        static final int HEADER = 0, DIVIDER = 1, ACTION = 2, CHECK = 3, RADIO = 4, SUBMENU = 5;
+
+        final int kind;
+        final String text;
+        /** A row's item (null: no row). */
+        final Entry entry;
+
+        Line(int kind, String text, Entry entry) {
+            this.kind = kind;
+            this.text = text;
+            this.entry = entry;
+        }
+
+        /** The row of {@code e}; {@code single}: one choice of its level or section. */
+        static Line of(Entry e, boolean single) {
+            int kind = !e.items.isEmpty() ? SUBMENU : single ? RADIO : e.checked != null ? CHECK : ACTION;
+            return new Line(kind, e.label, e);
+        }
+
+        /** Whether the view of {@code old} can show this line: the same item's, or another title or divider. */
+        boolean replaces(Line old) {
+            return kind == old.kind && (entry == null || entry.key.equals(old.entry.key));
         }
     }
 

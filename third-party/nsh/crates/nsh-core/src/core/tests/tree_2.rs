@@ -1978,6 +1978,13 @@ fn parent_corners_follow_the_parent_inside_its_border_and_padding() {
     // `rounded-3xl` is 24 points, `border` 1.
     assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [23.0; 4]);
     assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [23.0; 4]);
+    // The mounted radii track the used border even without a style edit.
+    at_ratio(&mut c, 1.25);
+    let batch = c.commit().unwrap();
+    for id in [3, 4] {
+        assert_eq!(radii(&view_style_of(&batch, id).unwrap()), [24.0 - 0.8; 4]);
+    }
+    at_ratio(&mut c, 1.0);
     // Padding moves the inner edge in further.
     c.apply(class_op(2, "rounded-3xl border p-2")).unwrap();
     let batch = c.commit().unwrap();
@@ -2834,6 +2841,8 @@ fn a_shared_element_replaced_at_the_same_zoomed_frame_does_not_move() {
         ],
     );
 
+    // Once it got there: on its way it goes on (`shared_motion.rs`).
+    c.settle_shared(30);
     let batch = replace_shared(&mut c, 30, 2, 32, 2, &target, "direct");
     assert_frames_close(&frames_of(&batch, 32), &[rect(20.0, 30.0, 40.0, 40.0)]);
     assert!(
@@ -3398,6 +3407,145 @@ fn retag_in_place_preserves_order_and_avoids_shifts() {
     let k3 = c.key(3).unwrap();
     assert!(c.nodes[k3 as usize].inline);
     assert!(c.nodes[k3 as usize].layout.is_none());
+}
+
+/// What the first commit mounts and reports for node 3 in a row, a `tag`:
+/// made one, or a view that becomes one in the same batch. `rare`: it has
+/// set one of the properties few nodes set before. `rtl`: the row lays out
+/// from right to left.
+fn mounted_as(tag: Tag, retagged: bool, rare: bool, rtl: bool) -> (Vec<String>, String) {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        web_views: false,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("height", StyleValue::Number(50.0)),
+                    (
+                        "direction",
+                        StyleValue::Str(if rtl { "rtl" } else { "ltr" }),
+                    ),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: if retagged { Tag::View } else { tag },
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    if rare {
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 3,
+                prop: Prop::ParentCorners(true),
+            }],
+        );
+    }
+    let key = c.key(3).unwrap() as usize;
+    assert_eq!(retagged && !rare, retagged && c.nodes[key].rare.is_none());
+    if retagged {
+        assert!(c.retag(3, tag));
+        c.end_retags();
+    }
+    if shader_role(tag).is_some() {
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 3,
+                prop: Prop::ShaderSource(Some(
+                    "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }".into(),
+                )),
+            }],
+        );
+    }
+    let mut items: Vec<String> = c
+        .commit()
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| match item {
+            // Each source set has a revision of its own.
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => {
+                let mut layer = (*layer).clone();
+                layer.source_revision = 0;
+                format!("Shader {id} {layer:?}")
+            }
+            item => format!("{item:?}"),
+        })
+        .collect();
+    items.sort();
+    (items, format!("{:?}", js_events(&mut c)))
+}
+
+/// A component's root makes its host's view a node of its kind: it has all
+/// that a node made of that kind starts with.
+#[test]
+fn a_retagged_view_mounts_what_a_node_made_of_its_kind_does() {
+    let mut differ = Vec::new();
+    for tag in [
+        Tag::View,
+        Tag::Text,
+        Tag::Image,
+        Tag::Scroll,
+        Tag::List,
+        Tag::Input,
+        Tag::Stack,
+        Tag::Screen,
+        Tag::Modal,
+        Tag::HeaderItem,
+        Tag::InputAccessory,
+        Tag::Canvas,
+        Tag::WebView,
+        Tag::Video,
+        Tag::Native,
+        Tag::Overlay,
+        Tag::Shader,
+        Tag::ShaderEffect,
+        Tag::ShaderTransition,
+        Tag::ScreenEffect,
+        Tag::ScreenTransition,
+        Tag::GpuView,
+    ] {
+        for (rare, rtl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let made = mounted_as(tag, false, rare, rtl);
+            let retagged = mounted_as(tag, true, rare, rtl);
+            if made != retagged {
+                differ.push(format!(
+                    "{tag:?} (rare: {rare}, rtl: {rtl})\n  made:     {made:?}\n  retagged: {retagged:?}"
+                ));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
 #[test]

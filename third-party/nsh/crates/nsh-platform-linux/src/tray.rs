@@ -15,7 +15,8 @@
 //! - A primary click is `Activate`: the app's `onClick`, or, without one,
 //!   `ItemIsMenu` asks the panel to open the menu instead. The menu's items
 //!   are chosen through `Event(id, "clicked")` and reported as the menu bar's
-//!   are ([`crate::chrome::choose`]).
+//!   are ([`crate::chrome::choose`]). A panel asking `AboutToShow` for
+//!   the root gets its reply after the app's menu-open handler has run.
 //! - Before a click, a panel on Wayland hands over an XDG activation token
 //!   (`ProvideXdgActivationToken`): it is kept for the app's next window
 //!   activation ([`crate::window::give_activation_token`]), so a window the
@@ -142,6 +143,23 @@ struct Entry {
     action: Option<(u32, Option<MenuRole>)>,
 }
 
+/// Requests for the same opening share one trip to the engine. Keep
+/// the invocations on the GTK thread, sending only the generation back.
+struct Opening {
+    generation: u64,
+    revision: u32,
+    requests: Vec<gio::DBusMethodInvocation>,
+}
+
+impl Opening {
+    fn reply(self, revision: u32) {
+        for request in self.requests {
+            let reply = show_reply(&request.method_name(), self.revision != revision);
+            request.return_value(Some(&reply));
+        }
+    }
+}
+
 /// One published D-Bus identity for the tray item. Rebinding on `ItemIsMenu`
 /// switches gives hosts such as Waybar 0.11.0 a fresh service name so they
 /// create a new proxy and re-read `ItemIsMenu` instead of ignoring a duplicate
@@ -171,6 +189,8 @@ struct Shown {
     /// of the icon, in its own color.
     label: String,
     click: u32,
+    menu_open: u32,
+    opening: Option<Opening>,
     /// `IconPixmap`'s value: empty until the icon has loaded.
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
     /// The loaded icon before painting, per side, if it is a template: it
@@ -304,7 +324,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
     struct Update {
         item_is_menu: Option<bool>,
         label: String,
-        revision: u32,
+        revision: Option<u32>,
         rebind: Option<(gio::DBusConnection, bool, bool)>,
         retired: Option<Binding>,
     }
@@ -314,16 +334,23 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
     let desired_item_is_menu = tray.click == 0;
     let update = TRAY.with(|t| {
         let mut t = t.borrow_mut();
-        let Some(shown) = t.as_mut() else {
-            return None;
-        };
+        let shown = t.as_mut()?;
+        if !std::ptr::eq(shown.surface.as_ptr(), surface.as_ref())
+            && let Some(opening) = shown.opening.take()
+        {
+            opening.reply(shown.revision);
+        }
         let previous_click = std::mem::replace(&mut shown.click, tray.click);
         let click_kind_changed = (previous_click == 0) != desired_item_is_menu;
         shown.surface = std::rc::Rc::downgrade(surface);
+        shown.menu_open = tray.menu_open;
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
-        shown.entries = entries.take().unwrap_or_default();
-        shown.revision += 1;
+        let previous = std::mem::replace(&mut shown.entries, entries.take().unwrap_or_default());
+        let revision = (!same_layout(&previous, &shown.entries)).then(|| {
+            shown.revision += 1;
+            shown.revision
+        });
         shown.generation = generation;
         let (rebind, retired) = match shown.handoff.reconcile_item_is_menu(desired_item_is_menu) {
             Reconcile::UpToDate { retired } => (None, retired),
@@ -339,7 +366,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         Some(Update {
             item_is_menu,
             label: shown.label.clone(),
-            revision: shown.revision,
+            revision,
             rebind,
             retired,
         })
@@ -363,12 +390,14 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
                 Some(item_is_menu_changed_args(item_is_menu)),
             );
         }
-        emit(
-            MENU_PATH,
-            MENU_INTERFACE,
-            "LayoutUpdated",
-            Some((update.revision, 0i32).to_variant()),
-        );
+        if let Some(revision) = update.revision {
+            emit(
+                MENU_PATH,
+                MENU_INTERFACE,
+                "LayoutUpdated",
+                Some((revision, 0i32).to_variant()),
+            );
+        }
         if let Some((shared_bus, is_sandboxed, target_item_is_menu)) = update.rebind {
             let fresh = if is_sandboxed {
                 create_sandbox_binding(generation)
@@ -452,7 +481,12 @@ fn register_objects(bus: &gio::DBusConnection) -> Option<Vec<gio::RegistrationId
             .register_object(path, &interface)
             .method_call(|_, _, _, interface, method, params, invocation| {
                 let reply = match interface {
-                    Some(MENU_INTERFACE) => menu_call(method, &params),
+                    Some(MENU_INTERFACE) => {
+                        if opens_root(method, &params) && prepare_menu(&invocation) {
+                            return;
+                        }
+                        menu_call(method, &params)
+                    }
                     _ => item_call(method, &params),
                 };
                 invocation.return_value(reply.as_ref());
@@ -601,6 +635,8 @@ fn publish(
         tooltip: tray.tooltip.clone(),
         label: label(tray),
         click: tray.click,
+        menu_open: tray.menu_open,
+        opening: None,
         pixmaps: Vec::new(),
         templates: Vec::new(),
         entries,
@@ -653,6 +689,9 @@ fn remove() {
     let Some(shown) = TRAY.with(|t| t.borrow_mut().take()) else {
         return;
     };
+    if let Some(opening) = shown.opening {
+        opening.reply(shown.revision);
+    }
     let bindings = shown.handoff.into_bindings();
     if let Some(first) = bindings.first() {
         for id in shown.shared_registrations {
@@ -877,6 +916,15 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
 
 // --- dbusmenu -----------------------------------------------------------------------------
 
+/// Rebinding actions does not change what the panel caches.
+fn same_layout(before: &[Entry], after: &[Entry]) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|(a, b)| a.parent == b.parent && a.props == b.props)
+}
+
 /// Numbers `items` for dbusmenu, depth first.
 fn number(items: &Arc<[MenuItem]>) -> Vec<Entry> {
     fn walk(items: &[MenuItem], parent: i32, out: &mut Vec<Entry>) {
@@ -985,6 +1033,73 @@ fn menu_property(name: &str) -> glib::Variant {
     }
 }
 
+fn opens_root(method: &str, params: &glib::Variant) -> bool {
+    match method {
+        "AboutToShow" => params.get::<(i32,)>() == Some((0,)),
+        "AboutToShowGroup" => params
+            .get::<(Vec<i32>,)>()
+            .is_some_and(|(ids,)| ids.contains(&0)),
+        _ => false,
+    }
+}
+
+fn show_reply(method: &str, changed: bool) -> glib::Variant {
+    if method == "AboutToShow" {
+        (changed,).to_variant()
+    } else {
+        let updated = if changed { vec![0i32] } else { Vec::new() };
+        (updated, Vec::<i32>::new()).to_variant()
+    }
+}
+
+/// Returns true if the reply is deferred until the handler's SetTray has
+/// been applied. The main loop must keep servicing the engine meanwhile.
+fn prepare_menu(request: &gio::DBusMethodInvocation) -> bool {
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(shown) = t.as_mut() else {
+            return false;
+        };
+        if let Some(opening) = &mut shown.opening {
+            opening.requests.push(request.clone());
+            return true;
+        }
+        let id = shown.menu_open;
+        if id == 0 || shown.entries.is_empty() {
+            return false;
+        }
+        let Some(surface) = shown.surface.upgrade() else {
+            return false;
+        };
+        let generation = shown.generation;
+        let mut sent = false;
+        surface.control(|control| {
+            sent = control.prepare_tray_menu(id, move || finish_menu(generation));
+        });
+        if sent {
+            shown.opening = Some(Opening {
+                generation,
+                revision: shown.revision,
+                requests: vec![request.clone()],
+            });
+        }
+        sent
+    })
+}
+
+fn finish_menu(generation: u64) {
+    TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        // SetTray advances the tray generation even in the handler itself.
+        // Match the opening so a late reply cannot finish a new tray's request.
+        if let Some(shown) = t.as_mut()
+            && let Some(opening) = shown.opening.take_if(|o| o.generation == generation)
+        {
+            opening.reply(shown.revision);
+        }
+    });
+}
+
 fn menu_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
     match method {
         "GetLayout" => {
@@ -1050,8 +1165,7 @@ fn menu_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             }
             Some((Vec::<i32>::new(),).to_variant())
         }
-        "AboutToShow" => Some((false,).to_variant()),
-        "AboutToShowGroup" => Some((Vec::<i32>::new(), Vec::<i32>::new()).to_variant()),
+        "AboutToShow" | "AboutToShowGroup" => Some(show_reply(method, false)),
         _ => None,
     }
 }
@@ -1095,6 +1209,35 @@ mod tests {
             destructive: false,
             subtitle: None,
         })
+    }
+
+    #[test]
+    fn only_the_root_opens_the_tray_menu() {
+        assert!(opens_root("AboutToShow", &(0i32,).to_variant()));
+        assert!(!opens_root("AboutToShow", &(1i32,).to_variant()));
+        assert!(opens_root(
+            "AboutToShowGroup",
+            &(vec![2i32, 0],).to_variant()
+        ));
+        assert!(!opens_root("AboutToShowGroup", &(vec![2i32],).to_variant()));
+        assert_eq!(show_reply("AboutToShow", true), (true,).to_variant());
+        assert_eq!(
+            show_reply("AboutToShowGroup", true),
+            (vec![0i32], Vec::<i32>::new()).to_variant()
+        );
+        assert_eq!(
+            menu_call("AboutToShowGroup", &(vec![2i32],).to_variant()),
+            Some((Vec::<i32>::new(), Vec::<i32>::new()).to_variant())
+        );
+    }
+
+    #[test]
+    fn layout_changes_ignore_rebound_actions() {
+        let menu = |id, label| number(&vec![action(id, label)].into());
+        let original = menu(1, "Open");
+        assert!(same_layout(&original, &menu(2, "Open")));
+        assert!(!same_layout(&original, &menu(1, "Close")));
+        assert!(!same_layout(&original, &[]));
     }
 
     #[test]

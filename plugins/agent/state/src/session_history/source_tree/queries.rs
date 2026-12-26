@@ -564,13 +564,15 @@ fn bot_run_slept(
     ))
 }
 
+type BotTurnWorkerMetadata = (Option<String>, Vec<(String, String)>);
+
 fn bot_turn_worker_metadata(
     c: &Connection,
     namespace_id: crate::namespace::NamespaceId,
     turn: &str,
     run: &str,
     through: i64,
-) -> Result<(Option<String>, Vec<(String, String)>), StoreError> {
+) -> Result<BotTurnWorkerMetadata, StoreError> {
     let mut stmt = c.prepare_cached(
         r#"SELECT d.origin_json,
                   maka_content_text(d.body,d.body_encoding),
@@ -601,7 +603,7 @@ fn bot_turn_worker_metadata(
             continue;
         };
         let sender = match &origin {
-            maka_agent_facts::message::MessageOrigin::BotWorker { session_id }
+            maka_agent_facts::message::MessageOrigin::BotWorker { session_id, .. }
             | maka_agent_facts::message::MessageOrigin::DiscoveryReport { session_id }
             | maka_agent_facts::message::MessageOrigin::SessionCompletion { session_id, .. } => {
                 if reported_worker.is_none() {
